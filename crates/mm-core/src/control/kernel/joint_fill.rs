@@ -31,6 +31,12 @@ pub(crate) struct State {
     /// quantity excluded; final design §3–§4: the visible same-price queue
     /// a new generation joins). None where the state does not track it.
     pub touch_lots: [Option<u64>; 2],
+    /// The displayed level at the side's own price while that price is
+    /// behind the best (final design §3 FIFO): the price of the working
+    /// order, else of the in-flight or held replacement, and the external
+    /// lots displayed there. None where that price is the best (tracked by
+    /// `touch_lots`), better than it, or not tracked.
+    pub own_level: [Option<OwnLevel>; 2],
     pub official_mark_exact_atoms: Option<i128>,
     /// Absolute nanoseconds. For economic cells this is the upper endpoint;
     /// the frontier carries the full support separately.
@@ -62,6 +68,13 @@ pub(crate) struct State {
     /// Keeping it on each branch preserves its dependence on the continuing
     /// portfolio. Its interval includes conditional fees and Funding.
     pub trading_cash_change: TradingCashChange,
+}
+
+/// A displayed level behind the best: its price and external whole lots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OwnLevel {
+    pub price_ticks: i64,
+    pub lots: u64,
 }
 
 /// The order as the Trader last saw it and the lots of that order (any of
@@ -160,6 +173,12 @@ pub(crate) enum Change {
     Report { side: usize },
     LevelAdd { side: usize, lots: u64 },
     LevelRemove { side: usize, lots: u64 },
+    /// The displayed level at the side's own price behind the best: set
+    /// (tracked from the level it was, or untracked when that price
+    /// becomes the best), added to or removed from.
+    OwnLevelSet { side: usize, level: Option<OwnLevel> },
+    OwnLevelAdd { side: usize, lots: u64 },
+    OwnLevelRemove { side: usize, lots: u64 },
     /// Identified removal ahead of the working order at this passive level.
     RemoveAhead {
         side: usize,
@@ -289,7 +308,31 @@ impl State {
         }
     }
 
+    /// The price whose displayed level `own_level` follows on `side`: the
+    /// working order's, else the in-flight replacement's (not once its
+    /// effect is applied), else the held intent's.
+    pub(crate) fn own_level_price(&self, side: usize) -> Option<i64> {
+        self.orders[side].map(|order| order.price_ticks)
+            .or_else(|| self.pending[side].filter(|_| self.awaiting_receipt[side].is_none())
+                .and_then(|command| command.replacement).map(|order| order.price_ticks))
+            .or_else(|| self.deferred[side].and_then(|deferred| deferred.command.replacement).map(|order| order.price_ticks))
+            .filter(|price| *price > 0)
+    }
+
+    /// One change, then the own levels whose price is no longer the side's
+    /// own price are dropped: a level is followed only for the price it
+    /// was read at.
     fn apply(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<Fill>> {
+        let fill = self.apply_inner(time_support, change)?;
+        for side in 0..2 {
+            if self.own_level[side].is_some_and(|level| Some(level.price_ticks) != self.own_level_price(side)) {
+                self.own_level[side] = None;
+            }
+        }
+        Ok(fill)
+    }
+
+    fn apply_inner(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<Fill>> {
         let side = match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. } => return Ok(None),
             Change::Report { side } => {
@@ -308,6 +351,23 @@ impl State {
                     _ => level.ok_or("Unknown: the displayed level is not tracked")?
                         .checked_sub(lots).ok_or("displayed level removal exceeds the level")?,
                 });
+                return Ok(None);
+            }
+            Change::OwnLevelSet { side, level } => {
+                if level.is_some_and(|level| Some(level.price_ticks) != self.own_level_price(side)) {
+                    return Err("an own displayed level at a price that is not the own price".into());
+                }
+                *self.own_level.get_mut(side).ok_or("unknown side of an own displayed level")? = level;
+                return Ok(None);
+            }
+            Change::OwnLevelAdd { side, lots } | Change::OwnLevelRemove { side, lots } => {
+                let level = self.own_level.get_mut(side).ok_or("unknown side of an own displayed level")?
+                    .as_mut().ok_or("Unknown: the own displayed level is not tracked")?;
+                level.lots = if matches!(change, Change::OwnLevelAdd { .. }) {
+                    level.lots.checked_add(lots).ok_or("own displayed level overflow")?
+                } else {
+                    level.lots.checked_sub(lots).ok_or("own displayed level removal exceeds the level")?
+                };
                 return Ok(None);
             }
             Change::Send { side, .. }
@@ -332,7 +392,8 @@ impl State {
         }
         match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. } | Change::LevelSet { .. } | Change::Report { .. }
-            | Change::LevelAdd { .. } | Change::LevelRemove { .. } => unreachable!(),
+            | Change::LevelAdd { .. } | Change::LevelRemove { .. } | Change::OwnLevelSet { .. }
+            | Change::OwnLevelAdd { .. } | Change::OwnLevelRemove { .. } => unreachable!(),
             Change::Reduction { command, filled_lots, cost_ticks, .. } => {
                 let pending = self.pending[side]
                     .filter(|pending| pending.id == command && pending.kind == CommandKind::Reduce)
@@ -731,6 +792,7 @@ pub(crate) mod tests {
             market: 0,
             economic_bbo_atoms: None,
             touch_lots: [None; 2],
+            own_level: [None; 2],
             official_mark_exact_atoms: None,
             time: 0,
             orders: [Some(Order {

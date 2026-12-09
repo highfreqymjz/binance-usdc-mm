@@ -23,7 +23,8 @@
 use crate::Result;
 use crate::control::model::{CommandOperation, ConfirmationLatencyLaw};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Phase {
     /// Answer rates by outcome: applied, terminated (Amend only), rejected.
     pub answer: [f64; 3],
@@ -42,7 +43,8 @@ pub(crate) struct Posterior {
     pub error: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PhaseLaw {
     /// Answer probability by outcome on sending (an atom at age 0).
     pub immediate: [f64; 3],

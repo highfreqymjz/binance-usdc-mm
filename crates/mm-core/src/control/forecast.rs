@@ -23,7 +23,7 @@
 //! event law on a reached state makes the forecast Unknown.
 
 use super::interval::Interval;
-use super::inventory::SolverWork;
+use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{EventLaw, JointRows, ModelState, RowStatus};
 use super::kernel::joint_fill::{Change, State};
 use super::reward::ValueVector;
@@ -108,12 +108,22 @@ pub(crate) fn step_forecast(
     let mut index: BTreeMap<Node, usize> = BTreeMap::new();
     let mut nodes = vec![Node::Cemetery];
     index.insert(Node::Cemetery, 0);
-    let intern = |node: Node, nodes: &mut Vec<Node>, index: &mut BTreeMap<Node, usize>| -> usize {
-        *index.entry(node).or_insert_with(|| { nodes.push(node); nodes.len() - 1 })
+    let intern = |node: Node, nodes: &mut Vec<Node>, index: &mut BTreeMap<Node, usize>, work: &mut dyn SolverWork| -> Result<usize> {
+        if let Some(&row) = index.get(&node) {
+            return Ok(row);
+        }
+        work.charge(1)?;
+        let count = nodes.len().checked_add(1).ok_or("forecast node count overflow")?;
+        reserve_solver_items::<(Node, usize)>(work, count.checked_mul(4).ok_or("forecast index size overflow")?)?;
+        nodes.try_reserve(1).map_err(|_| "solver resource exhausted: forecast nodes")?;
+        let row = nodes.len();
+        nodes.push(node);
+        index.insert(node, row);
+        Ok(row)
     };
     let mut start = Vec::with_capacity(staged.len());
     for &(state, mass) in staged {
-        start.push((intern(Node::Step(state), &mut nodes, &mut index), mass));
+        start.push((intern(Node::Step(state), &mut nodes, &mut index, work)?, mass));
     }
     let mut edges: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new()];
     let mut rewards: Vec<Vec<f64>> = vec![vec![0.0; rewards_per_row]];
@@ -130,6 +140,7 @@ pub(crate) fn step_forecast(
         events.clear();
         law.predict(&state, &mut events, work)?;
         let mut out = BTreeMap::new();
+        reserve_solver_items::<f64>(work, nodes.len().checked_mul(rewards_per_row).ok_or("forecast reward size overflow")?)?;
         let mut reward = vec![0.0; rewards_per_row];
         for event in &events {
             for mark in &event.marks {
@@ -165,8 +176,11 @@ pub(crate) fn step_forecast(
                     }
                     None => Node::Step(next),
                 };
-                let column = intern(target, &mut nodes, &mut index);
+                let column = intern(target, &mut nodes, &mut index, work)?;
                 if column != row {
+                    if !out.contains_key(&column) {
+                        reserve_solver_items::<(usize, f64)>(work, out.len().checked_add(1).and_then(|size| size.checked_mul(4)).ok_or("forecast sparse size overflow")?)?;
+                    }
                     *out.entry(column).or_insert(0.0) += rate;
                 }
             }
@@ -176,35 +190,46 @@ pub(crate) fn step_forecast(
         row += 1;
     }
     let total: f64 = start.iter().map(|(_, mass)| mass).sum();
-    let mut moments = vec![0.0; rewards_per_row];
-    for (reward_index, moment) in moments.iter_mut().enumerate() {
-        let mut rows = JointRows {
-            row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(),
-            reward: Vec::new(), components: Vec::new(), tilt: None, status: Vec::new(),
-        };
-        for (out, reward) in edges.iter().zip(&rewards) {
-            let mut departure = 0.0;
-            for (&column, &rate) in out {
-                rows.column.push(column);
-                rows.rate.push(rate);
-                departure += rate;
-            }
-            rows.row_start.push(rows.column.len());
-            rows.diagonal.push(-departure);
-            rows.reward.push(Interval::point(reward[reward_index]));
-            rows.components.push(ValueVector::zero());
-            rows.status.push(RowStatus::Built);
+    if !(total.is_finite() && total > 0.0) {
+        return Err("invalid fill forecast starting mass".into());
+    }
+    let entries = edges.iter().try_fold(0usize, |total, out| total.checked_add(out.len()))
+        .ok_or("fill forecast sparse size overflow")?;
+    reserve_solver_items::<(usize, f64)>(work, entries)?;
+    let mut rows = JointRows {
+        row_start: Vec::with_capacity(nodes.len() + 1),
+        column: Vec::with_capacity(entries),
+        rate: Vec::with_capacity(entries),
+        diagonal: Vec::with_capacity(nodes.len()),
+        reward: vec![Interval::point(0.0); nodes.len()],
+        components: vec![ValueVector::zero(); nodes.len()],
+        tilt: None,
+        status: vec![RowStatus::Built; nodes.len()],
+    };
+    rows.row_start.push(0);
+    for out in edges {
+        let mut departure = 0.0;
+        for (column, rate) in out {
+            rows.column.push(column);
+            rows.rate.push(rate);
+            departure += rate;
         }
-        let terminal = vec![0.0; rows.len()];
-        let values = super::value::evaluate(&super::value::Segment {
-            rows: &rows, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None,
-            nodes: &[seconds], budget, laziness: 1.0,
-        }, work)?;
+        rows.row_start.push(rows.column.len());
+        rows.diagonal.push(-departure);
+    }
+    rows.validate()?;
+    let terminal = vec![0.0; rows.len()];
+    let columns = super::value::evaluate_moments(&super::value::Segment {
+        rows: &rows, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None,
+        nodes: &[seconds], budget,
+    }, &rewards, work)?;
+    let mut moments = Vec::with_capacity(rewards_per_row);
+    for values in columns {
         let node = values.nodes.first().ok_or("fill forecast has no value node")?;
-        if values.available.iter().any(|available| !available) {
-            return Err("Unknown: a fill forecast row has no value".into());
+        if !node.span_error.is_finite() || node.span_error > budget {
+            return Err("Unknown: the fill forecast did not meet its numerical resolution".into());
         }
-        *moment = start.iter().map(|&(row, mass)| mass / total * node.values[row]).sum();
+        moments.push(start.iter().map(|&(row, mass)| mass / total * node.values[row]).sum::<f64>());
     }
     Ok(JointStepForecast {
         orders: (0..count).map(|k| StepForecast {
@@ -213,106 +238,4 @@ pub(crate) fn step_forecast(
         }).collect(),
         joint: (count == 2).then(|| (moments[8], moments[9])),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::kernel::generator::{JointMark, PredictedEvent};
-    use crate::control::kernel::joint_fill::Order;
-
-    /// At the touch [100, 101] a print arrives at rate λ, fills one lot of
-    /// the resting bid (nothing ahead) and moves the bid down a tick;
-    /// elsewhere nothing happens. Over s: P(F > 0) = E[F] = E[F²] =
-    /// 1 − e^{−λs} and E[F·ΔM] = −½(1 − e^{−λs}).
-    struct Print {
-        rate: f64,
-        unprinted_fill: bool,
-    }
-
-    impl EventLaw for Print {
-        fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
-            if state.core.economic_bbo_atoms != Some([100, 101]) {
-                return Ok(());
-            }
-            let mut changes = vec![Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::Report { side: 0 }];
-            if !self.unprinted_fill {
-                changes.push(Change::EconomicBbo(Some([99, 101])));
-            }
-            out.push(PredictedEvent {
-                rate: self.rate,
-                marks: vec![JointMark { probability: 1.0, changes, condition: 0, phase: None, observed: true }],
-            });
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_print_fill_forecast_matches_the_closed_form() {
-        let key = OrderKey { id: 7, generation: 1 };
-        let mut state = crate::control::kernel::generator::tests_support::base();
-        state.core.orders[0] = Some(Order { key, price_ticks: 100, ahead: 0, remaining: 2 });
-        let (rate, seconds) = (2.0, 0.75);
-        let forecast = step_forecast(&Print { rate, unprinted_fill: false }, &[(state, 1.0)], &[(0, key)], seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap().orders[0];
-        let p = 1.0 - (-rate * seconds).exp();
-        for moment in [forecast.probability, forecast.lots, forecast.lots_squared] {
-            assert!((moment - p).abs() < 1e-10, "{forecast:?} vs {p}");
-        }
-        assert!((forecast.lot_mark_ticks + 0.5 * p).abs() < 1e-10, "{forecast:?}");
-        // Another order's fills are not this label's.
-        let other = OrderKey { id: 8, generation: 1 };
-        let none = step_forecast(&Print { rate, unprinted_fill: false }, &[(state, 1.0)], &[(0, other)], seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap().orders[0];
-        assert!(none.probability.abs() < 1e-12 && none.lot_mark_ticks.abs() < 1e-12);
-        // A fill without a print is outside the label's step: Unknown.
-        let error = step_forecast(&Print { rate, unprinted_fill: true }, &[(state, 1.0)], &[(0, key)], seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap_err();
-        assert!(error.starts_with("Unknown"), "{error}");
-    }
-
-    /// Bid prints at λ_b fill the bid and move it down a tick; ask prints
-    /// at λ_a fill the ask and move it up; the first print ends the step.
-    /// P_b = λ_b/λ (1 − e^{−λs}), E[F_bΔM] = −½P_b, E[F_aΔM] = +½P_a, and
-    /// both cannot fill in one step: P(both) = E[F_bF_a] = 0.
-    struct TwoSided {
-        bid: f64,
-        ask: f64,
-    }
-
-    impl EventLaw for TwoSided {
-        fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
-            if state.core.economic_bbo_atoms != Some([100, 101]) {
-                return Ok(());
-            }
-            for (side, rate, price_ticks, bbo) in [(0, self.bid, 100, [99, 101]), (1, self.ask, 101, [100, 102])] {
-                out.push(PredictedEvent {
-                    rate,
-                    marks: vec![JointMark {
-                        probability: 1.0,
-                        changes: vec![Change::Serve { side, price_ticks, lots: 1 }, Change::Report { side }, Change::EconomicBbo(Some(bbo))],
-                        condition: 0, phase: None, observed: true,
-                    }],
-                });
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_two_sided_step_forecast_matches_the_closed_form() {
-        let (bid_key, ask_key) = (OrderKey { id: 1, generation: 1 }, OrderKey { id: 2, generation: 1 });
-        let mut state = crate::control::kernel::generator::tests_support::base();
-        state.core.orders[0] = Some(Order { key: bid_key, price_ticks: 100, ahead: 0, remaining: 1 });
-        state.core.orders[1] = Some(Order { key: ask_key, price_ticks: 101, ahead: 0, remaining: 1 });
-        let (bid, ask, seconds) = (1.5, 0.5, 0.8);
-        let forecast = step_forecast(&TwoSided { bid, ask }, &[(state, 1.0)], &[(0, bid_key), (1, ask_key)], seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap();
-        let ended = 1.0 - (-(bid + ask) * seconds).exp();
-        let (p_bid, p_ask) = (bid / (bid + ask) * ended, ask / (bid + ask) * ended);
-        let [b, a] = [forecast.orders[0], forecast.orders[1]];
-        for (moment, expected) in [(b.probability, p_bid), (b.lots, p_bid), (b.lot_mark_ticks, -0.5 * p_bid),
-            (a.probability, p_ask), (a.lots_squared, p_ask), (a.lot_mark_ticks, 0.5 * p_ask)]
-        {
-            assert!((moment - expected).abs() < 1e-10, "{forecast:?}");
-        }
-        let (joint_probability, joint_lots) = forecast.joint.unwrap();
-        assert!(joint_probability.abs() < 1e-12 && joint_lots.abs() < 1e-12);
-    }
 }

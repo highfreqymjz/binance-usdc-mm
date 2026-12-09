@@ -16,6 +16,7 @@ use super::*;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TouchDepthStatistics {
+    revision: u64,
     lot_atoms: Option<i64>,
     counts: [[std::collections::BTreeMap<u64, u64>; 2]; 2],
     /// The best prices and whether own quantity was displayed there, at the
@@ -33,7 +34,8 @@ impl TouchDepthStatistics {
             return;
         }
         if self.lot_atoms != Some(lot) {
-            *self = Self { lot_atoms: Some(lot), ..Self::default() };
+            let revision = self.revision.saturating_add(1);
+            *self = Self { lot_atoms: Some(lot), revision, ..Self::default() };
         }
         let book = &after.book;
         let (Some(_), None, Ok(own)) = (book.coverage.as_ref(), book.invalid.as_ref(), after.own_displayed_bounds()) else {
@@ -60,6 +62,7 @@ impl TouchDepthStatistics {
                 }
                 let improved = if side == 0 { price > old_price } else { price < old_price };
                 *self.counts[side][usize::from(!improved)].entry(lots).or_default() += 1;
+                self.revision = self.revision.saturating_add(1);
             }
         }
         self.last = Some(now.map(|(price, own_displayed, _)| (price, own_displayed)));
@@ -78,6 +81,8 @@ impl TouchDepthStatistics {
         let law = mm_core::control::model::TouchDepthLaw { lot_atoms, after_shift, observations };
         law.validate().ok().map(|()| law)
     }
+
+    pub(super) fn revision(&self) -> u64 { self.revision }
 }
 
 #[cfg(test)]

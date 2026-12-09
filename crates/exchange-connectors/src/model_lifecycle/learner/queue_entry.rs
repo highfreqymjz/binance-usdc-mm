@@ -27,7 +27,6 @@ struct Entry {
     effect_delay_ns: Option<[u64; 2]>,
     first_depth: Option<(u64, i64)>,
     booked_fill_lots: i64,
-    #[serde(default)]
     latest_fill_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_fill_after_depth_ms: Option<u64>,
@@ -46,9 +45,9 @@ pub(super) struct EntryFeedback {
     censored_keys: std::collections::BTreeMap<OrderKey, Option<CohortKey>>,
     /// The exchange-time exposure interval for identities whose terminal
     /// report was observed locally.
-    #[serde(default, with = "generation_index")]
+    #[serde(with = "generation_index")]
     censored_windows: std::collections::BTreeMap<OrderKey, CensoredWindow>,
-    #[serde(default, with = "generation_index")]
+    #[serde(with = "generation_index")]
     censored_anchors: std::collections::BTreeMap<OrderKey, CensoredAnchor>,
     /// Last joined record for inspection, with cumulative cohort counts.
     last: Option<(Entry, String)>,
@@ -56,14 +55,11 @@ pub(super) struct EntryFeedback {
     censored: u64,
     refused: u64,
     interrupted: u64,
-    #[serde(default)]
     fill_outcome_unidentified: u64,
     /// Queue-entry calibration admissions skipped because the adaptive
     /// correction-index budget could not reserve a durable generation slot.
-    #[serde(default)]
     memory_paused_samples: u64,
     /// Last clean account reconciliation with an explicit venue history window.
-    #[serde(default)]
     fill_integrity: Option<FillIntegrityWatermark>,
     /// The unmerged batch actually observed by the decision-label learner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,25 +143,6 @@ impl Entry {
 }
 
 impl EntryFeedback {
-    /// Feedback whose last clean reconciliation (`completed_ns`, the
-    /// snapshot `snapshot_sha256`) covered the venue fill history over
-    /// `history_ms` once the private sources reached `private_watermarks`,
-    /// as the decision-label learner observed it.
-    #[cfg(test)]
-    pub(super) fn covering_fill_history(
-        completed_ns: u64, snapshot_sha256: &str, history_ms: [u64; 2], private_watermarks: &[(&str, u64)],
-    ) -> Self {
-        Self {
-            fill_integrity: Some(FillIntegrityWatermark {
-                completed_ns, snapshot_sha256: snapshot_sha256.into(),
-                private_watermarks: private_watermarks.iter().map(|&(source, cursor)| (source.to_owned(), cursor)).collect(),
-                history_ms: Some(history_ms),
-            }),
-            decision_fill_history_ms: Some(history_ms),
-            ..Self::default()
-        }
-    }
-
     pub(super) fn interrupt(&mut self) {
         let interrupted = std::mem::take(&mut self.open);
         self.interrupted = self.interrupted.saturating_add(interrupted.len() as u64);

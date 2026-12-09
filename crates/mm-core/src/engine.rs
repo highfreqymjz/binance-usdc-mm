@@ -2802,6 +2802,7 @@ impl State {
         let domain = reference::Domain {
             quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
             maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
+            depth: None,
         };
         // The official Maker schedule with the private booked-fee residual
         // measured under it (final design §12); a residual measured under
@@ -2852,6 +2853,8 @@ impl State {
             let events = law.as_law();
             let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
             let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
+            // The cut's depth domain under this law's depth queue.
+            let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
             let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
@@ -2867,7 +2870,7 @@ impl State {
             } else {
                 publication::build(&inputs, work)?
             };
-            let table = published.table(tick, constraints, partition)?;
+            let table = published.table(tick, constraints, partition, law.phases.clone())?;
             let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), work)?;
             Ok((table, selection, law.chain.0.clone()))
         };
@@ -3815,6 +3818,47 @@ impl State {
         let intent = self.commands.get(&command_id).ok_or("unknown command")?;
         Ok(!matches!(intent.command.action, Action::Reduce { .. }))
     }
+    /// Identifiable order exposures at the exact decision cut, even when
+    /// the background moment solver cannot produce a forecast.
+    pub fn decision_fill_exposures(&self, decision: &crate::control::select::Decision) -> Result<Vec<crate::control::select::OrderFillForecast>> {
+        let inputs = self.control_inputs(decision.now_ns)?;
+        let endpoint_ns = self.config.mandate.expires_ns.map_or(decision.review_ns, |end| decision.review_ns.min(end));
+        crate::control::select::fill_exposures_of_decision(&inputs, decision, endpoint_ns)
+    }
+
+    /// The fill forecasts of `decision`'s chosen plan (Keep when none was
+    /// chosen), formed at this state, the cut the decision read, off the
+    /// decision path (final design §6.3, §12): the labels' frozen
+    /// forecasts. The decision's model and publication must be this
+    /// state's; the work is the publication's solver bound and half the
+    /// decision's review span (`ResourceLimitedWork::budget`). A failure
+    /// leaves their forecasts missing and never reaches the decision.
+    pub fn decision_fill_forecasts(
+        &self,
+        decision: &crate::control::select::Decision,
+        check_solver_resources: fn(usize) -> Result<()>,
+    ) -> Result<crate::control::select::FillForecastOutcome> {
+        let started = std::time::Instant::now();
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        if model.sha256()? != decision.model_sha256 {
+            return Err("the decision's model is not this cut's".into());
+        }
+        let control = self.economic_control(decision.now_ns)?;
+        if control.sha256()? != decision.basis_sha256 {
+            return Err("the decision's publication is not this cut's".into());
+        }
+        let inputs = self.control_inputs(decision.now_ns)?;
+        let mut work = crate::control::inventory::ResourceLimitedWork::new(
+            control.active_continuation().inventory_boundary.maximum_solver_work,
+            check_solver_resources,
+            started,
+            crate::control::inventory::ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
+        )?;
+        crate::control::select::fill_forecasts_of_decision(
+            &inputs, model, control, &self.condition_cache, decision, &mut work,
+        )
+    }
+
     /// Resolve the current published action at this cut. Without a current
     /// economic control nothing is quoted.
     pub fn decide(&self, now_ns: u64, check_solver_resources: fn(usize) -> Result<()>) -> Result<DecisionRecord> {
@@ -3851,7 +3895,7 @@ impl State {
             let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
             let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
-                &inputs, model, control, &self.condition_cache, review_ns, started, check_solver_resources,
+                &inputs, model, control, review_ns, started, check_solver_resources,
                 |plan, review_ns| {
                     if plan.commands.is_empty() {
                         return Err("live plan has no executable command".into());

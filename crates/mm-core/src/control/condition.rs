@@ -95,6 +95,21 @@ impl ConditionPartition {
         Self { boxes: vec![ConditionBox { lower: vec![None; channels], upper: vec![None; channels] }] }
     }
 
+    pub(crate) fn project(&self, rates: &[f64]) -> Result<usize> {
+        let mut matching = self.boxes.iter().enumerate().filter(|(_, leaf)| {
+            leaf.lower.len() == rates.len() && leaf.upper.len() == rates.len()
+                && rates.iter().enumerate().all(|(axis, rate)| {
+                    leaf.lower[axis].is_none_or(|lower| lower <= *rate)
+                        && leaf.upper[axis].is_none_or(|upper| *rate < upper)
+                })
+        });
+        let (index, _) = matching.next().ok_or("Unknown: intensity lies outside the released partition")?;
+        if matching.next().is_some() {
+            return Err("released condition partition overlaps".into());
+        }
+        Ok(index)
+    }
+
     pub(crate) fn validate(&self, channels: usize) -> Result<()> {
         if self.boxes.is_empty() || self.boxes.iter().any(|leaf| {
             leaf.lower.len() != channels || leaf.upper.len() != channels

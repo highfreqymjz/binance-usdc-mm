@@ -91,6 +91,8 @@ impl ReportDelayStatistics {
         };
         law.validate().ok().map(|()| law)
     }
+
+    pub(super) fn revision(&self) -> u64 { self.reports }
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 95;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 97;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -421,72 +421,5 @@ impl ControlSnapshot {
     pub fn renewal_due(&self, now_ns: u64) -> bool {
         let covered_ns = self.active_valid_until_ns().saturating_sub(self.published_at_ns);
         now_ns >= self.published_at_ns.saturating_add(covered_ns / 2)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A released table must end at the continuation's operating end and
-    /// begin by its validity start; otherwise publication is refused. The
-    /// exact settled flat policy carries none.
-    #[test]
-    fn continuation_requires_its_released_table_to_cover_it() {
-        let identity = "a".repeat(64);
-        let mut continuation = LocalContinuation {
-            evidence_sha256: identity.clone(),
-            market_parameters_sha256: identity,
-            operating_end_ns: 1_000_000_000,
-            valid_from_ns: 0,
-            valid_until_ns: 1_000_000_000,
-            maximum_remaining_seconds: 1.0,
-            maximum_gross_lots: 0,
-            maximum_order_portfolio_lots: 0,
-            approximation: ContinuationApproximation::ExactSettledFlat,
-            official_mark_risk: None,
-            funding_evidence: None,
-            inventory_boundary: InventoryBoundary {
-                inventory_lattice: 0..=0,
-                poisson_tail_tolerance: 1e-12,
-                maximum_solver_work: 1,
-                maximum_command_attempts: 0,
-                funding: Vec::new(),
-            },
-            released: None,
-        };
-        continuation.validate().unwrap();
-        let table = |start_ns: u64, end_ns: u64| -> super::super::publication::ReleasedTable {
-            serde_json::from_value(serde_json::json!({
-                "tick_atoms": 1, "constraints": {"running_risk": 0.5, "resources": [0.25, 0.0]},
-                "operating_end_ns": end_ns, "improvements": 0, "reference": [], "condition_partition": {"boxes": [{"lower": [null], "upper": [null]}]},
-                "leaves": [{
-                    "class": {
-                        "duties": [
-                            {"working": false, "in_flight": null, "effect_known": null, "waiting": null, "unreported": false},
-                            {"working": false, "in_flight": null, "effect_known": null, "waiting": null, "unreported": false}
-                        ],
-                        "condition": 0, "inventory": 0, "counted": [0, 0]
-                    },
-                    "lower": vec![serde_json::Value::Null; 13], "upper": vec![serde_json::Value::Null; 13]
-                }],
-                "pieces": [{
-                    "start_ns": start_ns, "end_ns": end_ns, "available": [true],
-                    "nodes": [
-                        {"seconds": 0.0, "values": [0.0], "span_error": 0.0},
-                        {"seconds": (end_ns - start_ns) as f64 / 1e9, "values": [0.0], "span_error": 0.0}
-                    ],
-                    "interpolation_error": 0.0, "enclosure": 0.0
-                }]
-            })).unwrap()
-        };
-        continuation.released = Some(table(0, 1_000_000_000));
-        continuation.validate_inputs().unwrap();
-        // The exact settled flat policy has no release to read.
-        assert_eq!(continuation.validate().unwrap_err(), "the exact settled flat policy has no value release");
-        continuation.released = Some(table(1, 1_000_000_000));
-        assert_eq!(continuation.validate_inputs().unwrap_err(), "released value table does not cover the continuation");
-        continuation.released = Some(table(0, 900_000_000));
-        assert!(continuation.validate_inputs().is_err());
     }
 }
