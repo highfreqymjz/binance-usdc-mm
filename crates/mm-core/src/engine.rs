@@ -3912,7 +3912,7 @@ impl State {
                 .transpose()?;
             let control = release.control;
             let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
-            let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline);
+            let review_ns = Self::next_legal_node_ns(&inputs, model, now_ns).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
                 |plan, review_ns| {
@@ -3987,6 +3987,29 @@ impl State {
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
     }
+    /// The first known legal clock node after the cut (final design §6.1:
+    /// there is no fixed review span or H). A decision holds only while its
+    /// cut applies: the next relevant observable event (market, Fill, ACK,
+    /// terminal state) triggers a new decision that supersedes it, and
+    /// without one it lapses at the earliest of
+    /// - the model's market freshness after the cut
+    ///   (`MarketSupport::maximum_market_age_ns`): the cut's market facts no
+    ///   longer stand for the market after it;
+    /// - the next reset of a request window in use (`WindowState::to_reset_ms`,
+    ///   an upper bound on the true reset): the legal command set changes.
+    ///
+    /// The calendar nodes (control validity, T, the Funding review limit)
+    /// are `economic_review_deadline`. The latest revalidation before each
+    /// send is unchanged.
+    fn next_legal_node_ns(inputs: &crate::control::select::ControlInputs<'_>, model: &Model, now_ns: u64) -> u64 {
+        let freshness = now_ns.saturating_add(model.support.maximum_market_age_ns);
+        inputs.request_windows.as_ref().ok().into_iter().flatten()
+            .filter(|window| window.state.to_reset_ms > 0
+                && (window.state.remaining < window.state.capacity || window.state.in_flight > 0))
+            .map(|window| now_ns.saturating_add(window.state.to_reset_ms.saturating_mul(1_000_000)))
+            .fold(freshness, u64::min)
+    }
+
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
         control.active_valid_until_ns().min(model.expires_ns)
             .min(funding_limit_ns.saturating_sub(1))
