@@ -24,3 +24,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "aws_l
 webpki-roots = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[dev-dependencies]
+# Test constructors of mm-core (`Model::test_minimal`) for the engine rig.
+mm-core = { path = "../mm-core", features = ["test-fixtures"] }
