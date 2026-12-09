@@ -358,33 +358,12 @@ impl ClockCheck {
                 )
                 .map(Some);
         }
-        let state = engine.state();
-        let wall_time_ns = measured.anchor_wall_ns;
-        engine.apply(Event::AuthorityObservation(
-            mm_core::input::AuthorityObservation {
-                endpoint: "/fapi/v1/time".into(),
-                evidence_hash: crate::hash(&response.body),
-                contract_sha256: mm_core::joint::controller::fingerprint(&state.config.contract)?,
-                receive_ns: measured.receive_ns,
-                request_started_ns: Some(measured.request_started_ns),
-                wall_time_ns: Some(wall_time_ns),
-                valid_until_ns: valid_until,
-                clock_offset_ms: Some(offset),
-                accounting_time_policy: crate::rest::check_binance_clock(
-                    offset,
-                    self.uncertainty_ms,
-                )
-                .is_ok()
-                .then_some(mm_core::input::AccountingTimePolicy {
-                    uncertainty_ms: self.uncertainty_ms,
-                    admission_ms: u64::try_from(self.admission.as_millis())
-                        .map_err(|_| "clock admission overflow")?,
-                    timeout_ms: u64::try_from(self.timeout.as_millis())
-                        .map_err(|_| "clock timeout overflow")?,
-                }),
-                rate_limits: Default::default(),
-            },
-        ))?;
+        let observation = clock_observation(
+            &engine.state().config.contract, &response.body, measured.receive_ns,
+            measured.request_started_ns, measured.anchor_wall_ns, valid_until, offset,
+            self.uncertainty_ms, self.admission, self.timeout,
+        )?;
+        engine.apply(Event::AuthorityObservation(observation))?;
         self.failures = 0;
         match crate::rest::check_binance_clock(offset, self.uncertainty_ms) {
             Ok(()) => Ok(Some(Outcome::Within(offset))),
@@ -423,4 +402,44 @@ impl ClockCheck {
         }
         Ok(Outcome::Tripped(reason))
     }
+}
+
+/// The venue clock proof of one measured `/fapi/v1/time` round trip: the
+/// server time inside [sent, received] gives the offset interval; the
+/// accounting-time policy is granted only when that interval lies within
+/// `uncertainty_ms` (`rest::check_binance_clock`). `wall_time_ns` is the
+/// wall clock anchored at the receipt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clock_observation(
+    contract: &mm_core::contracts::Contract,
+    body: &[u8],
+    receive_ns: u64,
+    request_started_ns: u64,
+    anchor_wall_ns: u64,
+    valid_until_ns: Option<u64>,
+    offset: (i64, i64),
+    uncertainty_ms: u64,
+    admission: Duration,
+    timeout: Duration,
+) -> Result<mm_core::input::AuthorityObservation> {
+    Ok(mm_core::input::AuthorityObservation {
+        endpoint: "/fapi/v1/time".into(),
+        evidence_hash: crate::hash(body),
+        contract_sha256: mm_core::joint::controller::fingerprint(contract)?,
+        receive_ns,
+        request_started_ns: Some(request_started_ns),
+        wall_time_ns: Some(anchor_wall_ns),
+        valid_until_ns,
+        clock_offset_ms: Some(offset),
+        accounting_time_policy: crate::rest::check_binance_clock(offset, uncertainty_ms)
+            .is_ok()
+            .then_some(mm_core::input::AccountingTimePolicy {
+                uncertainty_ms,
+                admission_ms: u64::try_from(admission.as_millis())
+                    .map_err(|_| "clock admission overflow")?,
+                timeout_ms: u64::try_from(timeout.as_millis())
+                    .map_err(|_| "clock timeout overflow")?,
+            }),
+        rate_limits: Default::default(),
+    })
 }

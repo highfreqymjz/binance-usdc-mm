@@ -99,6 +99,62 @@ impl Rig {
     }
 }
 
+impl Rig {
+    pub(crate) fn binding(&self) -> &crate::execution::Binding {
+        &self.session.binding
+    }
+
+    /// `GET /fapi/v1/exchangeInfo` for the rig's symbol: the bound grid,
+    /// GTX/IOC limits and MARKET, MAX_NUM_ORDERS 200, and the venue's
+    /// documented request-weight and order rate limits.
+    pub(crate) fn exchange_info() -> serde_json::Value {
+        json!({
+            "rateLimits": [
+                { "rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400 },
+                { "rateLimitType": "ORDERS", "interval": "MINUTE", "intervalNum": 1, "limit": 1200 },
+                { "rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300 }
+            ],
+            "symbols": [{
+                "symbol": SYMBOL, "status": "TRADING", "contractType": "PERPETUAL", "underlyingType": "COIN",
+                "baseAsset": "TEST", "quoteAsset": "USDC", "marginAsset": "USDC",
+                "timeInForce": ["GTC", "IOC", "FOK", "GTX"], "orderTypes": ["LIMIT", "MARKET"],
+                "filters": [
+                    { "filterType": "PRICE_FILTER", "tickSize": "1", "minPrice": "1", "maxPrice": "1000" },
+                    { "filterType": "LOT_SIZE", "stepSize": "1", "minQty": "1", "maxQty": "10" },
+                    { "filterType": "MIN_NOTIONAL", "notional": "0" },
+                    { "filterType": "MAX_NUM_ORDERS", "limit": 200 }
+                ]
+            }]
+        })
+    }
+
+    /// The exchangeInfo reply committed through `Session::official_rules_at`.
+    pub(crate) fn official_rules(&mut self, body: serde_json::Value, receive_ns: u64, valid_until_ns: Option<u64>) -> RigResult<u64> {
+        let raw = body.to_string();
+        let rules = crate::instrument::official_rules(self.binding(), &Ok(body));
+        Ok(self.session.official_rules_at(&mut self.engine, &rules, crate::hash(raw.as_bytes()), receive_ns, valid_until_ns)?)
+    }
+
+    /// One measured `/fapi/v1/time` round trip committed as the clock
+    /// proof (`clock_check::clock_observation`): the request left at
+    /// `request_started_ns` (wall `sent_ms`) and its reply `{"serverTime"}`
+    /// arrived at `receive_ns` (wall `received_ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn server_time(
+        &mut self, server_ms: u64, sent_ms: u64, received_ms: u64, request_started_ns: u64, receive_ns: u64,
+        validity_ns: u64, uncertainty_ms: u64,
+    ) -> RigResult<u64> {
+        let body = json!({ "serverTime": server_ms }).to_string();
+        let offset = crate::rest::binance_clock_offset(sent_ms, received_ms, body.as_bytes())?;
+        let observation = crate::clock_check::clock_observation(
+            &self.engine.state().config.contract, body.as_bytes(), receive_ns, request_started_ns,
+            received_ms * 1_000_000, request_started_ns.checked_add(validity_ns), offset, uncertainty_ms,
+            std::time::Duration::from_millis(50), std::time::Duration::from_millis(1_000),
+        )?;
+        Ok(self.engine.apply(mm_core::engine::Event::AuthorityObservation(observation))?)
+    }
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         // Only the files this rig's journal wrote, then its own (now empty)
@@ -120,8 +176,10 @@ mod tests {
 
     /// Raw venue messages through the production session: the REST depth
     /// snapshot makes the Core book valid, a bridging depth update that
-    /// follows it keeps it valid, and a trade and a book ticker commit
-    /// their public sources.
+    /// follows it keeps it valid, a trade and a book ticker commit their
+    /// public sources, the Mark stream commits the Official Mark and the
+    /// Funding forecast, and the exchangeInfo reply and a measured server
+    /// time commit the rules' rate limits and the venue clock proof.
     #[test]
     fn venue_messages_through_the_session_form_a_valid_book() -> RigResult {
         let mut rig = Rig::new("book")?;
@@ -146,7 +204,20 @@ mod tests {
             "e": "bookTicker", "u": 102, "s": SYMBOL, "b": "100", "B": "6", "a": "102", "A": "4",
             "T": ms + 30, "E": ms + 30
         }), 1_030_000_000)?;
+        rig.stream("testusdc@markPrice@1s", json!({
+            "e": "markPriceUpdate", "E": ms + 35, "s": SYMBOL, "p": "101", "i": "101",
+            "r": "0.0001", "T": ms + 3_600_000
+        }), 1_035_000_000)?;
+        assert!(rig.engine.state().official_mark.is_some());
+        assert!(rig.engine.state().funding_forecast.as_ref().is_some_and(|forecast| forecast.next_funding_ms == ms + 3_600_000));
+        rig.official_rules(Rig::exchange_info(), 1_040_000_000, Some(100_000_000_000))?;
+        rig.server_time(ms + 41, ms + 40, ms + 42, 1_040_000_000, 1_042_000_000, 60_000_000_000, 5)?;
         let state = rig.engine.state();
+        let rules = &state.authority_sources["/fapi/v1/exchangeInfo"];
+        assert!(rules.rate_limits.contains_key("x-mbx-used-weight-1m"));
+        let clock = &state.authority_sources["/fapi/v1/time"];
+        assert_eq!(clock.clock_offset_ms, Some((-1, 1)));
+        assert!(clock.accounting_time_policy.is_some());
         assert!(state.last_public_trade.is_some());
         assert!(state.last_ticker.as_ref().is_some_and(|ticker| ticker.bid == 100 && ticker.ask == 102));
         Ok(())
