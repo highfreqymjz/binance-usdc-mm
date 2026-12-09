@@ -7,23 +7,28 @@
 //! Conditions retain side, distance and quantities. The fitted allocation
 //! is applied to each public price mark under the explicit approximation
 //! that allocation is independent of that mark given these conditions.
-//! A fitted row applies only at its own condition. Everywhere else the
-//! public structural base law applies (final design §3 "有依据的公共结构律
-//! 可冷启动"; maintainer decision 2026-12-09: no implicit gate requiring a
-//! private sample at every condition). Its source is the venue's matching
-//! rule: Binance USDⓈ-M futures match by price-time priority, so an
-//! ordinary print at a price executes against the displayed queue at that
-//! price from the front and every ordinary lot reaches it, p = 1
-//! (`PUBLIC_FIFO_ALLOCATION`). The exceptions are not in the ordinary
-//! quantity: `nq` of the aggregate trade excludes the non-displayed retail
-//! price-improvement (RPI) orders, so lots matched against them are not
-//! counted as service of the displayed queue. Whether real observations
-//! contradict the rule is measured, not assumed:
-//! `joint::response::PriceResponse::base_service` gives, from the published
-//! aligned prints at the touch, the ordinary lots the displayed touch
-//! quantity did not lose (`PublicServiceBase::unexplained_lots`). The private rows are the
-//! shrunk residual of that base, learned by the private calibration; the
-//! base is never fitted to them.
+//! The parent law of every condition is one (maintainer decision
+//! 2026-12-09): where published public evidence identifies the allocation
+//! at the condition, its empirical share p0 with its information in prints
+//! (`joint::response::PriceResponse::base_service`); elsewhere the
+//! structural prior p = 1 (`PUBLIC_FIFO_ALLOCATION`). The prior's source is
+//! the venue's matching rule: Binance USDⓈ-M futures match by price-time
+//! priority, so an ordinary print at a price executes against the displayed
+//! queue at that price from the front. The non-displayed retail
+//! price-improvement (RPI) orders are not in the ordinary quantity `nq`.
+//! p = 1 is a structural prior, not a claim that public aggregate service
+//! is the own order's service (R4 §3; SYSTEM_INVARIANTS: own effective
+//! service is a conditional distribution calibrated on real order
+//! lifecycles): the queue position uncertainty is carried by the FIFO belief
+//! π_A, and departures by the private residual. It does not apply to an
+//! own order still in flight or not yet effective (the kernel's order
+//! state), nor across an aggregate-trade window that spans the effect of
+//! an own cancel or amend (the old generation can still fill before it).
+//!
+//! Current state: a private row, where one exists at exactly its
+//! condition, is the raw censored-binomial fit of the private calibration
+//! and replaces the parent; its shrinkage toward the parent is #725 (A6
+//! private).
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -74,15 +79,19 @@ impl ConditionalServiceLaw {
     }
 
     /// The allocation probability the production law uses: the private row
-    /// where one exists, the public FIFO base law elsewhere.
-    pub fn allocation_probability(&self, condition: ServiceCondition) -> f64 {
-        self.probability(condition).unwrap_or(PUBLIC_FIFO_ALLOCATION)
+    /// at exactly this condition where one exists, else the parent law —
+    /// the public evidence `public` of the condition
+    /// (`PriceResponse::base_service`) where published, else the structural
+    /// prior `PUBLIC_FIFO_ALLOCATION`.
+    pub fn allocation_probability(&self, condition: ServiceCondition, public: Option<&crate::joint::response::PublicServiceBase>) -> f64 {
+        self.probability(condition)
+            .unwrap_or_else(|| public.map_or(PUBLIC_FIFO_ALLOCATION, |base| base.probability))
     }
 }
 
-/// The public base allocation of an ordinary print's lots to the displayed
-/// FIFO queue at its price: price-time priority executes every ordinary lot
-/// against that queue from the front.
+/// The structural prior of the allocation of an ordinary print's lots to
+/// the displayed FIFO queue at its price: price-time priority executes every
+/// ordinary lot against that queue from the front.
 pub const PUBLIC_FIFO_ALLOCATION: f64 = 1.0;
 
 /// Mean of Binomial(n,p) conditional on lower <= S <= upper. Recurrences
@@ -140,15 +149,21 @@ pub(crate) fn service_distribution(n: u64, p: f64) -> Result<Vec<(u64, f64)>> {
 mod tests {
     use super::*;
 
-    /// No private row is no gate: the public FIFO base law applies; a
-    /// private row applies at its own condition only.
+    /// No private row is no gate: the parent law applies — published public
+    /// evidence, else the structural prior; a private row applies at its
+    /// own condition only.
     #[test]
     fn the_public_base_law_applies_without_a_private_row() {
         let condition = ServiceCondition { side: 0, distance_ticks: 0, order_lots: 2, ordinary_lots: 5 };
-        assert_eq!(ConditionalServiceLaw::default().allocation_probability(condition), PUBLIC_FIFO_ALLOCATION);
+        assert_eq!(ConditionalServiceLaw::default().allocation_probability(condition, None), PUBLIC_FIFO_ALLOCATION);
+        let public = crate::joint::response::PublicServiceBase {
+            probability: 0.8, logit_information: 0.16, served_lots: 8.0, ordinary_lots: 10.0,
+            prints: 1.0, effective_prints: 1.0, unexplained_lots: 2.0,
+        };
+        assert_eq!(ConditionalServiceLaw::default().allocation_probability(condition, Some(&public)), 0.8);
         let law = ConditionalServiceLaw { rows: vec![ServiceRow { condition, allocation_probability: 0.7, observations: 3, censored: 0 }] };
-        assert_eq!(law.allocation_probability(condition), 0.7);
+        assert_eq!(law.allocation_probability(condition, Some(&public)), 0.7);
         let other = ServiceCondition { ordinary_lots: 6, ..condition };
-        assert_eq!(law.allocation_probability(other), PUBLIC_FIFO_ALLOCATION);
+        assert_eq!(law.allocation_probability(other, None), PUBLIC_FIFO_ALLOCATION);
     }
 }
