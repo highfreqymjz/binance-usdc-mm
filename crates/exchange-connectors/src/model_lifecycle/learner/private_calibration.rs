@@ -3206,7 +3206,7 @@ mod price_label_tests {
     /// frozen forecast carries no window response enters none.
     #[test]
     fn zero_and_filled_labels_mature_into_the_tilt_fit() {
-        let state = State::new(crate::engine_rig::config().unwrap()).unwrap();
+        let state = State::new(crate::engine_rig::config_with(crate::engine_rig::mandate()).unwrap()).unwrap();
         let mut labels = DecisionLabels::default();
         labels.mature(label(&state, 0, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 1);
