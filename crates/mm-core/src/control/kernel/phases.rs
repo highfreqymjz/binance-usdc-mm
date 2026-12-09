@@ -259,7 +259,8 @@ impl PhaseLaw {
             let value = if age == 0.0 {
                 match outcome {
                     Some(y) => *self.immediate.get(y).ok_or("unknown command outcome")?,
-                    None => 1.0,
+                    // Censored at age 0: not answered on sending.
+                    None => 1.0 - self.immediate.iter().sum::<f64>(),
                 }
             } else {
                 let mut posterior = self.unanswered_posterior(age, work)?;
@@ -298,7 +299,7 @@ impl PhaseLaw {
             let score = match phases.log_score(samples, work) {
                 Ok(score) => score,
                 // The budget cannot score a larger law: keep the best so far.
-                Err(reason) if best.is_some() && (reason.contains("resource") || reason.contains("budget")) => break,
+                Err(reason) if best.is_some() && crate::control::inventory::solver_resource_exhausted(&reason) => break,
                 Err(reason) => return Err(reason),
             };
             if best.as_ref().is_none_or(|(_, top)| score > *top) {

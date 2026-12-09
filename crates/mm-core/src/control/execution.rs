@@ -1021,8 +1021,8 @@ impl QueueBelief {
     /// independently: each atom a becomes Binomial(a, survival(a)), exactly
     /// (final design §6: removals before the service of the event; the
     /// rate of a lot ahead depends on how many are ahead,
-    /// `QueueRemovalLaw::ahead_rate`). Mass below binary64 precision of each
-    /// binomial's mode is dropped, nothing else.
+    /// `QueueRemovalLaw::ahead_rate`). Only binomial terms that underflow
+    /// binary64 leave the support (`binomial`).
     pub fn thinned(&self, survival: impl Fn(i64) -> f64) -> Self {
         let mut atoms = Vec::new();
         for &(lots, weight) in &self.atoms {
@@ -1177,7 +1177,10 @@ impl QueueBelief {
     /// The joint law of the own fill f = min(Q, max(V − A, 0)) and the
     /// queue A' = max(A − V, 0) after one service episode of law `service`
     /// against an order with `remaining` lots: (f, P(f), belief of A' given
-    /// f), the point 0 whenever f > 0.
+    /// f), the point 0 whenever f > 0. A law of infinite support (Poisson)
+    /// is passed with its tail merged into one point v* ≥ max(A) + Q: f and
+    /// A' saturate there, so the merge is exact, whereas a truncated law is
+    /// refused.
     pub fn serve_outcomes(&self, service: &[(i64, f64)], remaining: i64) -> Result<Vec<(i64, f64, QueueBelief)>> {
         Self::checked_service(service)?;
         let mut filled: BTreeMap<i64, f64> = BTreeMap::new();

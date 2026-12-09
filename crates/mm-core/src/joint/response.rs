@@ -544,12 +544,19 @@ impl JointQuantityImpact {
 /// The public conditional service base law at one condition (final design
 /// §3 FIFO; maintainer decision 2026-12-09, "补齐有依据的公共条件服务基律"):
 /// p0 = Σw served / Σw ordinary lots over the identified aligned prints of
-/// the condition, the Fisher information of its logit n p0 (1 − p0) with
-/// n = Σw ordinary lots (0 at a boundary p0, where the weights are the
-/// evidence), the weighted lots and prints, and the weighted ordinary lots
-/// the displayed queue did not lose — the departure of the observations
-/// from price-time priority (`control::model::PUBLIC_FIFO_ALLOCATION`).
-/// Weights are the published discounted weights of the marks.
+/// the condition; the information of its logit n p0 (1 − p0) with n the
+/// effective number of prints (`effective_observations` of the print
+/// weights): the lots of one print share one node and are not independent
+/// trials, so the unit of evidence is the print (0 at a boundary p0, where
+/// the counts are the evidence); the weighted lots and prints; and the
+/// weighted ordinary lots the displayed queue did not lose, the departure
+/// of the observations from price-time priority
+/// (`control::model::PUBLIC_FIFO_ALLOCATION`). Weights are the published
+/// discounted weights of the marks. Coverage is what the publication
+/// retains: at most `MAX_ALIGNED_MARKS_PER_CLASS` (32) aligned marks per
+/// joint class, the lightest evicted whatever their outcome, so few recent
+/// prints enter. The touch fall is floored to whole lots, which can only
+/// understate the service.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PublicServiceBase {
     pub probability: f64,
@@ -557,6 +564,8 @@ pub struct PublicServiceBase {
     pub served_lots: f64,
     pub ordinary_lots: f64,
     pub prints: f64,
+    /// `effective_observations` of the print weights.
+    pub effective_prints: f64,
     pub unexplained_lots: f64,
 }
 
@@ -580,7 +589,7 @@ impl PriceResponse {
         }
         let resting = condition.side;
         let kind = if resting == 0 { super::hawkes::EventKind::ConsumeBid } else { super::hawkes::EventKind::ConsumeAsk };
-        let (mut served, mut ordinary, mut prints) = (0.0, 0.0, 0.0);
+        let (mut served, mut ordinary, mut prints, mut prints_squared) = (0.0, 0.0, 0.0, 0.0);
         for (channel, classes) in law.channels.iter().zip(&self.joint_classes) {
             if channel.kind != kind {
                 continue;
@@ -590,7 +599,7 @@ impl PriceResponse {
                     let change = if resting == 0 { mark.bid_change_ticks } else { mark.ask_change_ticks };
                     let (Some(lots), Some(quantities)) = (mark.ordinary_lots, mark.touch_quantities) else { continue };
                     if lots <= 0 || u64::try_from(lots).ok() != Some(condition.ordinary_lots)
-                        || mark.price_offset_ticks != 0 || change != 0
+                        || mark.event_offset_ms != Some(0) || mark.price_offset_ticks != 0 || change != 0
                     {
                         continue;
                     }
@@ -598,6 +607,7 @@ impl PriceResponse {
                     served += weight * fall.min(lots) as f64;
                     ordinary += weight * lots as f64;
                     prints += weight;
+                    prints_squared += weight * weight;
                 }
             }
         }
@@ -605,12 +615,14 @@ impl PriceResponse {
             return None;
         }
         let p = served / ordinary;
+        let effective_prints = effective_observations(prints, prints_squared);
         Some(PublicServiceBase {
             probability: p,
-            logit_information: ordinary * p * (1.0 - p),
+            logit_information: effective_prints * p * (1.0 - p),
             served_lots: served,
             ordinary_lots: ordinary,
             prints,
+            effective_prints,
             unexplained_lots: ordinary - served,
         })
     }
@@ -1375,7 +1387,10 @@ mod tests {
         let base = response.base_service(&parameters, condition, lot).unwrap();
         assert!((base.probability - 10.0 / 16.0).abs() < 1e-15);
         assert!((base.unexplained_lots - 6.0).abs() < 1e-15 && (base.prints - 4.0).abs() < 1e-15);
-        assert!((base.logit_information - 16.0 * (10.0 / 16.0) * (6.0 / 16.0)).abs() < 1e-12);
+        // Two prints of weights 1 and 3: n = (1 + 3)²/(1 + 9) = 1.6 prints,
+        // not 16 lots.
+        assert!((base.effective_prints - 1.6).abs() < 1e-15);
+        assert!((base.logit_information - 1.6 * (10.0 / 16.0) * (6.0 / 16.0)).abs() < 1e-12);
         // The ask side and an uncovered size have no base law.
         assert!(response.base_service(&parameters, crate::control::model::ServiceCondition { side: 1, ..condition }, lot).is_none());
         assert!(response.base_service(&parameters, crate::control::model::ServiceCondition { ordinary_lots: 5, ..condition }, lot).is_none());
