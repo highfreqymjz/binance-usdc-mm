@@ -41,8 +41,10 @@ fn gamma_bound(terms: usize) -> f64 {
 
 /// ln Γ(z) for z ≥ 1 (Lanczos, g = 7, nine terms) with an absolute
 /// error bound: the approximation's 1e−15 relative accuracy on Γ plus the
-/// rounding of its largest terms.
-fn ln_gamma(z: f64) -> (f64, f64) {
+/// rounding of its largest terms. Returns (value, absolute error bound).
+/// Public (`mm_core::control::value::ln_gamma`) so the Learner's
+/// likelihoods share this one implementation.
+pub fn ln_gamma(z: f64) -> (f64, f64) {
     const COEFFICIENTS: [f64; 9] = [
         0.999_999_999_999_809_9,
         676.520_368_121_885_1,
