@@ -522,6 +522,10 @@ pub(super) struct PublicState {
     /// The public layer of the own-service allocation, learned from the
     /// identified touch services the Official-Mark learner forms.
     public_service: mm_core::joint::service_base::PublicServiceLearner,
+    /// `identified_services_refused` as last seen: a rise means identified
+    /// services were lost, so the open blocks are incomplete.
+    #[serde(skip)]
+    identified_services_refused: u64,
     /// The latest observed record. No Core state is held here: a held
     /// `Arc` would make the writer's next in-place state update copy it.
     #[serde(skip)]
@@ -801,7 +805,13 @@ impl PublicState {
         } else {
             self.public_service.interrupt();
         }
-        // Every batch hands its identified services over, in node order.
+        // Every batch hands its identified services over, in node order. A
+        // refused record is a lost print: the open blocks are dropped.
+        let refused = self.official_mark.identified_services_refused();
+        if refused != self.identified_services_refused {
+            self.identified_services_refused = refused;
+            self.public_service.interrupt();
+        }
         let lot = state.config.contract.units().lot;
         for service in self.official_mark.drain_identified_services() {
             let observation = mm_core::joint::service_base::ServiceObservation::from_touch(
