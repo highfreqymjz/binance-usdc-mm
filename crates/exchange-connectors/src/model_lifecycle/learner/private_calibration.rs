@@ -2066,7 +2066,7 @@ impl DecisionLabels {
             match (realized, other.lot_mark_ticks, other.lot_mark_sensitivity) {
                 (Some(realized), Some(corrected), Some(response)) => {
                     self.price.label(usize::from(label.side >= 0), label.decided_ns, label.endpoint_ns,
-                        realized, corrected, response, label.tilt, other.base_lot_mark_ticks);
+                        other_filled as u64, realized, corrected, response, label.tilt, other.base_lot_mark_ticks);
                 }
                 _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
             }
@@ -2084,7 +2084,7 @@ impl DecisionLabels {
         match (lot_mark, label.corrected, label.corrected.and_then(|corrected| corrected.lot_mark_sensitivity)) {
             (Some(realized), Some(corrected), Some(response)) => {
                 self.price.label(usize::from(label.side < 0), label.decided_ns, label.endpoint_ns,
-                    realized, corrected.lot_mark_ticks, response, label.tilt,
+                    filled as u64, realized, corrected.lot_mark_ticks, response, label.tilt,
                     label.base.map(|base| base.lot_mark_ticks));
             }
             _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),

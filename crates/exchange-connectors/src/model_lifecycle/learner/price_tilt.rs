@@ -141,6 +141,24 @@ impl TiltFit {
     };
 }
 
+/// Fill-conditional markout of one side's matured labels, paired with
+/// their frozen forecasts (the report's data; its format is A4's): sums of
+/// the realized F·ΔM (lots × ticks), of the corrected (installed law) and
+/// base (public law) forecasts of the same labels, and the filled lots.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Markout {
+    labels: u64,
+    filled_labels: u64,
+    filled_lots: u64,
+    realized: f64,
+    corrected: f64,
+    /// Over the labels with a base forecast (`based`).
+    based: u64,
+    base: f64,
+    realized_based: f64,
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PriceTilt {
@@ -156,6 +174,7 @@ pub(super) struct PriceTilt {
     squared_error_corrected: f64,
     /// Σ e² of each block's forward error at the fit formed before it.
     squared_error_fit: f64,
+    markout: [Markout; 2],
 }
 
 impl PriceTilt {
@@ -164,7 +183,7 @@ impl PriceTilt {
     /// response d at the frozen tilt θ⁰, and the base forecast m_base.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn label(
-        &mut self, side: usize, from_ns: u64, through_ns: u64, realized: f64, corrected: f64,
+        &mut self, side: usize, from_ns: u64, through_ns: u64, filled_lots: u64, realized: f64, corrected: f64,
         response: [f64; 2], frozen_tilt: [f64; 2], base: Option<f64>,
     ) -> bool {
         let pseudo = realized - corrected + response[0] * frozen_tilt[0] + response[1] * frozen_tilt[1];
@@ -180,8 +199,20 @@ impl PriceTilt {
             corrected_error: realized - corrected,
         });
         self.labels = self.labels.saturating_add(1);
+        let markout = &mut self.markout[side];
+        markout.labels = markout.labels.saturating_add(1);
+        markout.filled_labels = markout.filled_labels.saturating_add(u64::from(filled_lots > 0));
+        markout.filled_lots = markout.filled_lots.saturating_add(filled_lots);
+        markout.realized += realized;
+        markout.corrected += corrected;
+        if let Some(base) = base.filter(|base| base.is_finite()) {
+            markout.based = markout.based.saturating_add(1);
+            markout.base += base;
+            markout.realized_based += realized;
+        }
         true
     }
+
 
     fn insert(&mut self, mut block: TiltBlock) {
         let first = self.pending.partition_point(|held| held.through_ns < block.from_ns);
@@ -313,6 +344,7 @@ impl PriceTilt {
             squared_error_base: self.squared_error_base,
             squared_error_corrected: self.squared_error_corrected,
             squared_error_fit: self.squared_error_fit,
+            markout: self.markout,
         }
     }
 }
@@ -329,6 +361,7 @@ pub(super) struct PriceTiltStatus {
     squared_error_base: f64,
     squared_error_corrected: f64,
     squared_error_fit: f64,
+    markout: [Markout; 2],
 }
 
 /// Eigenvalues and unit eigenvectors (rows) of the symmetric 2×2 matrix
@@ -433,9 +466,9 @@ mod tests {
     #[test]
     fn overlapping_label_windows_are_one_block() {
         let mut tilt = PriceTilt::default();
-        assert!(tilt.label(0, 0, 10, 1.0, 0.0, [1.0, 0.0], [0.0; 2], Some(0.0)));
-        assert!(tilt.label(1, 5, 20, 0.0, 0.5, [0.0, 1.0], [0.0; 2], None));
-        assert!(tilt.label(0, 30, 40, 0.0, 0.0, [1.0, 0.0], [0.0; 2], None));
+        assert!(tilt.label(0, 0, 10, 1, 1.0, 0.0, [1.0, 0.0], [0.0; 2], Some(0.0)));
+        assert!(tilt.label(1, 5, 20, 0, 0.0, 0.5, [0.0, 1.0], [0.0; 2], None));
+        assert!(tilt.label(0, 30, 40, 0, 0.0, 0.0, [1.0, 0.0], [0.0; 2], None));
         assert_eq!(tilt.open_blocks(), 2);
         tilt.close_before(25);
         assert_eq!((tilt.blocks, tilt.blocks_per_side), (1, [1, 1]));
@@ -457,7 +490,7 @@ mod tests {
             // y = m + dᵀ(θ* − θ⁰) to first order.
             let realized = corrected + response[0] * (truth[0] - frozen[0]) + response[1] * (truth[1] - frozen[1]);
             let at = 100 * k as u64;
-            assert!(tilt.label(k % 2, at, at + 10, realized, corrected, *response, frozen, None));
+            assert!(tilt.label(k % 2, at, at + 10, 1, realized, corrected, *response, frozen, None));
         }
         tilt.close_before(u64::MAX);
         let raw = tilt.fit().raw.unwrap();
