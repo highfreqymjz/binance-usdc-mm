@@ -268,16 +268,26 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         booked_funding: None,
         trading_cash_change: joint_fill::TradingCashChange::default(),
     };
-    // The displayed level at each side's own price behind the best: the
-    // covered public level there less the own resting quantity displayed
-    // at it, whole lots rounded up as at the best (untracked outside the
-    // covered book).
+    track_own_levels(cut, &mut initial)?;
+    Ok((initial, queue_orders))
+}
+
+
+/// The displayed level at each side's own price behind the best
+/// (`State::own_level_price`): the covered public level there less the own
+/// resting quantity displayed at it, whole lots rounded up as at the best
+/// (untracked outside the covered book). A side already tracked at its own
+/// price keeps its level.
+fn track_own_levels(cut: &ControlInputs<'_>, initial: &mut joint_fill::State) -> Result<()> {
     if let Some(quote) = cut.economic_bbo
         && cut.lot_atoms > 0 && cut.tick_atoms > 0 && cut.book.invalid.is_none()
         && let Some(coverage) = cut.book.coverage.as_ref()
     {
         for (side, sign) in [(0_usize, 1_i8), (1, -1)] {
             let Some(price_ticks) = initial.own_level_price(side) else { continue };
+            if initial.own_level[side].is_some_and(|level| level.price_ticks == price_ticks) {
+                continue;
+            }
             let price = price_ticks.checked_mul(cut.tick_atoms).ok_or("own level price overflow")?;
             let behind = if sign > 0 { price < quote.bid && price >= coverage.bid_floor } else { price > quote.ask && price <= coverage.ask_ceiling };
             if !behind {
@@ -294,7 +304,7 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
             initial.own_level[side] = Some(joint_fill::OwnLevel { price_ticks, lots });
         }
     }
-    Ok((initial, queue_orders))
+    Ok(())
 }
 
 /// The plan's commands in the model's terms.
@@ -497,6 +507,9 @@ pub(crate) fn stage(
         immediate.resources[super::reward::REQUESTS] =
             immediate.resources[super::reward::REQUESTS].add(Interval::point(1.0))?;
     }
+    // A plan's order behind the best starts behind the displayed level at
+    // its price in the cut's book.
+    track_own_levels(cut, &mut base)?;
     // A command sent now starts its answer law at age 0: its age-0 atom is
     // answered on sending.
     let mut sent_now: [Option<joint_fill::PendingCommand>; 2] = [None; 2];

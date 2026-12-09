@@ -1,7 +1,8 @@
 //! The live decision on the one published value (final design §2, §5.1;
 //! #407 A3): every legal joint plan at the cut — Keep, and per side Post,
-//! Cancel or Amend at the best or inside the spread with every legal size
-//! (`reference::candidates`, direct enumeration) — is staged
+//! Cancel or Amend at every passive price with a law (inside the spread, at
+//! the best, behind it within the depth domain) with every legal size
+//! (`reference::for_each_candidate`, streamed direct enumeration) — is staged
 //! (`pipeline::stage`: the post-submission state law S_a and the reward j_a
 //! of its requests) and valued on the release table:
 //!
@@ -21,7 +22,7 @@ use super::kernel::generator::{ModelState, Observable};
 use super::kernel::joint_fill::{Change, CommandKind};
 use super::pipeline::{CommandPhases, Staged, core_cut_state, stage};
 use super::publication::ReleasedTable;
-use super::reference::{Domain, candidates, materialize};
+use super::reference::{Domain, for_each_candidate, materialize};
 use super::reward::OperatingConstraints;
 use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg};
 use super::value::action_difference_error;
@@ -63,6 +64,14 @@ pub(crate) struct Selection {
     pub omitted: Vec<(Candidate, String)>,
     /// Index into `valued` of the largest positive B; None: Keep.
     pub choice: Option<usize>,
+    /// The resource that ended the enumeration before every plan was
+    /// visited: the plans valued before it keep their B.
+    pub search_ended: Option<String>,
+}
+
+/// Whether `work` has run out: its units or its time.
+fn exhausted(work: &dyn SolverWork) -> bool {
+    work.remaining() == 0 || work.time_left().is_some_and(|left| left.is_zero())
 }
 
 /// The Core plan of a relative plan at the cut: model Send changes mapped
@@ -149,22 +158,29 @@ fn mandate_admits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
     })
 }
 
-/// Every legal joint plan at the cut with its staged law (Keep first;
-/// a plan whose staging is Unknown is omitted with the reason, Keep's
-/// Unknown is the decision's).
-fn staged_candidates(
+/// One plan of the cut's enumeration: staged, or omitted with the reason.
+enum StagedPlan {
+    Staged(Candidate, Staged),
+    Omitted(Candidate, String),
+}
+
+/// Every legal joint plan at the cut, staged one at a time and handed to
+/// `visit` (Keep first; a plan whose staging is Unknown is omitted with the
+/// reason, Keep's Unknown is the decision's). Returns the resource that
+/// ended the enumeration early, if one did: the plans visited before it
+/// stand. Keep must be visited.
+fn visit_staged(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
-) -> Result<(Vec<(Candidate, Staged)>, Vec<(Candidate, String)>)> {
+    visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<()>,
+) -> Result<Option<String>> {
     let tick = cut.tick_atoms;
     let (mut core, _) = core_cut_state(cut)?;
     core.market = law.condition;
     let observed = Observable::of(&ModelState { core, phase: [0; 2] });
-    let plans = candidates(&observed, &law.domain, tick)?;
-    work.charge(plans.len())?;
-    let mut staged = Vec::with_capacity(plans.len());
-    let mut omitted = Vec::new();
-    for plan in plans {
-        let changes = materialize(&observed, &plan, tick)?;
+    let mut keep_visited = false;
+    let mut ended = None;
+    let result = for_each_candidate(&observed, &law.domain, tick, work, &mut |plan, work| {
+        let changes = materialize(&observed, plan, tick)?;
         let candidate = if changes.is_empty() {
             Candidate { label_style: CandidateLabelStyle::Keep, kind: CandidateKind::Keep, plan: Plan::default(), risk_increasing: false }
         } else {
@@ -173,42 +189,55 @@ fn staged_candidates(
         let keep = candidate.plan.commands.is_empty();
         if !keep {
             if !mandate_admits(cut, &candidate.plan) {
-                omitted.push((candidate, "the mandate does not admit the plan".into()));
-                continue;
+                return visit(StagedPlan::Omitted(candidate, "the mandate does not admit the plan".into()), work);
             }
             if let Err(reason) = legal(&candidate.plan) {
-                omitted.push((candidate, reason));
-                continue;
+                return visit(StagedPlan::Omitted(candidate, reason), work);
             }
         }
         match stage(cut, law.condition, (!keep).then_some(&candidate.plan), law.phases, work) {
-            Ok(mut law) => {
-                for (state, _) in &mut law.states {
+            Ok(mut staged) => {
+                for (state, _) in &mut staged.states {
                     *state = ModelState::normalized(state.core, state.phase, None);
                 }
-                staged.push((candidate, law));
+                keep_visited |= keep;
+                visit(StagedPlan::Staged(candidate, staged), work)
             }
-            Err(reason) if reason.starts_with("Unknown") && !keep => omitted.push((candidate, reason)),
-            Err(reason) => return Err(reason),
+            Err(reason) if !keep && exhausted(work) => {
+                ended = Some(reason.clone());
+                Err(reason)
+            }
+            Err(reason) if reason.starts_with("Unknown") && !keep => visit(StagedPlan::Omitted(candidate, reason), work),
+            Err(reason) => Err(reason),
         }
+    });
+    match result {
+        Ok(()) => Ok(None),
+        Err(reason) if keep_visited && (ended.is_some() || exhausted(work)) => Ok(Some(ended.unwrap_or(reason))),
+        Err(reason) => Err(reason),
     }
-    Ok((staged, omitted))
 }
 
 /// The decision exposure a release serves: the post-submission states of
-/// every legal plan at the cut, each plan's law with weight one.
+/// every legal plan at the cut, each plan's law with weight one. An
+/// enumeration ended by the resources is the release's error.
 pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
-    let (staged, _) = staged_candidates(cut, law, legal, work)?;
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-    for (_, staged) in staged {
-        let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
-        for (state, mass) in staged.states {
-            if mass > 0.0 {
-                *points.entry(state).or_insert(0.0) += mass / total;
+    let ended = visit_staged(cut, law, legal, work, &mut |plan, _| {
+        if let StagedPlan::Staged(_, staged) = plan {
+            let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
+            for (state, mass) in staged.states {
+                if mass > 0.0 {
+                    *points.entry(state).or_insert(0.0) += mass / total;
+                }
             }
         }
+        Ok(())
+    })?;
+    if let Some(reason) = ended {
+        return Err(reason);
     }
     Ok(points.into_iter().collect())
 }
@@ -224,15 +253,21 @@ pub(crate) fn decide(
     if table.tick_atoms != cut.tick_atoms {
         return Err("Unknown: the released value table uses another tick".into());
     }
-    let (staged, omitted) = staged_candidates(cut, law, legal, work)?;
-    let mut selection = Selection { omitted, ..Selection::default() };
+    let mut selection = Selection::default();
     let mut keep: Option<(f64, Vec<(usize, f64)>, f64, f64)> = None;
-    for (candidate, staged) in staged {
+    selection.search_ended = visit_staged(cut, law, legal, work, &mut |plan, _| {
+        let (candidate, staged) = match plan {
+            StagedPlan::Staged(candidate, staged) => (candidate, staged),
+            StagedPlan::Omitted(candidate, reason) => {
+                selection.omitted.push((candidate, reason));
+                return Ok(());
+            }
+        };
         let read = match table.read(&staged.states, cut.now_ns) {
             Ok(read) => read,
             Err(reason) if reason.starts_with("Unknown") && !candidate.plan.commands.is_empty() => {
                 selection.omitted.push((candidate, reason));
-                continue;
+                return Ok(());
             }
             Err(reason) => return Err(reason),
         };
@@ -257,7 +292,8 @@ pub(crate) fn decide(
                 });
             }
         }
-    }
+        Ok(())
+    })?;
     selection.choice = selection.valued.iter().enumerate().skip(1)
         .filter(|(_, valued)| valued.bound() > 0.0)
         .max_by(|a, b| a.1.bound().total_cmp(&b.1.bound()))
@@ -352,7 +388,7 @@ pub(crate) fn least_over_support(first: Selection, second: Selection) -> Selecti
         .filter(|(_, valued)| valued.bound() > 0.0)
         .max_by(|a, b| a.1.bound().total_cmp(&b.1.bound()))
         .map(|(index, _)| index);
-    Selection { valued, omitted, choice }
+    Selection { valued, omitted, choice, search_ended: first.search_ended.or(second.search_ended) }
 }
 
 /// The advantage interval of a valued plan as the decision records it.
@@ -387,7 +423,7 @@ mod tests {
         };
         let selection = |values: &[(usize, f64, f64)]| Selection {
             valued: values.iter().map(|&(commands, advantage, error)| Valued { candidate: plan(commands), advantage, error }).collect(),
-            omitted: Vec::new(), choice: None,
+            omitted: Vec::new(), choice: None, search_ended: None,
         };
         let coarse = selection(&[(0, 0.0, 0.0), (1, 0.010, 0.001), (2, 0.020, 0.001)]);
         assert_eq!(action_difference_change(&coarse, &selection(&[(0, 0.0, 0.0), (1, 0.0115, 0.001), (2, 0.020, 0.001)])), 0.0);
@@ -404,7 +440,7 @@ mod tests {
         let phases = CommandPhases { laws: [&unanswered, &unanswered, &unanswered] };
         let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
         let decision_law = DecisionLaw {
-            phases: &phases, condition: 0, domain: Domain { quote_sides: [true; 2], maximum_inventory_lots: 1 },
+            phases: &phases, condition: 0, domain: Domain { quote_sides: [true; 2], maximum_inventory_lots: 1, behind_ticks: [0; 2] },
             constraints: &constraints,
         };
         let legal = |_: &Plan| Ok(());
@@ -418,7 +454,7 @@ mod tests {
             law: &events, economics: &ordinary, disposal_economics: &disposal, contract: &facts.contract,
             exposure: &exposure, now_ns: NOW, operating_end_ns: NOW + 20_000_000_000, cutoff_ns: NOW + 20_000_000_000,
             funding: &[], after_cutoff: None, budget: 1e-3,
-            domain: Domain { quote_sides: [true; 2], maximum_inventory_lots: 1 }, reference: ReferencePolicy::default(),
+            domain: Domain { quote_sides: [true; 2], maximum_inventory_lots: 1, behind_ticks: [0; 2] }, reference: ReferencePolicy::default(),
         };
         let published = build(&inputs, &mut usize::MAX.clone()).unwrap();
         let table = published.table(1, &constraints, &crate::control::condition::ConditionPartition::coarse(1)).unwrap();
@@ -480,7 +516,7 @@ mod tests {
                             Valued { candidate: keep.clone(), advantage: 0.0, error: 0.0 },
                             Valued { candidate: plan.clone(), advantage, error: 0.1 },
                         ],
-                        omitted: Vec::new(), choice: None,
+                        omitted: Vec::new(), choice: None, search_ended: None,
                     }, leaves))
                 })();
                 (solved, std::time::Duration::from_millis(10))

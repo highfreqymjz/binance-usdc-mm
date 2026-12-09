@@ -2802,6 +2802,7 @@ impl State {
         let domain = reference::Domain {
             quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
             maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
+            behind_ticks: [0; 2],
         };
         // The official Maker schedule with the private booked-fee residual
         // measured under it (final design §12); a residual measured under
@@ -2852,6 +2853,8 @@ impl State {
             let events = law.as_law();
             let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
             let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
+            // The cut's depth domain under this law's depth queue.
+            let domain = reference::Domain { behind_ticks: reference::Domain::behind_at_cut(&cut, law.queue), ..domain };
             let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.

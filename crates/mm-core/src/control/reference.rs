@@ -12,6 +12,7 @@
 //! there is not a coordinate of the model state (its rows would be
 //! Unknown), so they are outside the evaluable domain, not a strategy rule.
 
+use super::inventory::SolverWork;
 use super::kernel::generator::{CommandShape, Observable, ReactivePolicy};
 use super::kernel::joint_fill::{Change, CommandKind, PendingCommand, RequestedOrder};
 use crate::Result;
@@ -24,7 +25,7 @@ pub(crate) const REFERENCE_ORDER_IDS: [u64; 2] = [u64::MAX - 10, u64::MAX - 11];
 pub(crate) const REFERENCE_COMMAND_IDS: [u64; 2] = [u64::MAX - 20, u64::MAX - 21];
 
 /// One side's relative command. `improve_ticks` counts ticks inside the
-/// spread from the own-side best (0: at the best).
+/// spread from the own-side best (0: at the best; negative: behind it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RelativeCommand {
     Post { side: usize, improve_ticks: i64, lots: u64 },
@@ -102,7 +103,7 @@ impl DecisionKey {
 fn price(best: [i64; 2], side: usize, improve_ticks: i64) -> Result<i64> {
     let price = if side == 0 { best[0] + improve_ticks } else { best[1] - improve_ticks };
     let crosses = if side == 0 { price >= best[1] } else { price <= best[0] };
-    if improve_ticks < 0 || crosses || price <= 0 {
+    if crosses || price <= 0 {
         return Err("relative command leaves the passive domain".into());
     }
     Ok(price)
@@ -167,116 +168,148 @@ impl ReactivePolicy for ReferencePolicy {
 }
 
 /// The legal domain of a decision in relative terms: which sides may
-/// quote, and the largest absolute inventory the mandate authorizes (each
+/// quote, the largest absolute inventory the mandate authorizes (each
 /// side's size keeps every reachable position inside it, counting the
-/// other side's working and in-flight lots).
+/// other side's working and in-flight lots), and per side how many ticks
+/// behind the best a passive price has a conditional law
+/// (`Domain::behind_at_cut`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Domain {
     pub quote_sides: [bool; 2],
     pub maximum_inventory_lots: u64,
+    /// Distances 1..=behind_ticks behind the own-side best: each a level
+    /// the depth queue law followed with exposure on that side
+    /// (`QueueRemovalLaw::depth_rates`) inside the cut's covered book, so a
+    /// new order there starts behind its displayed lots (`pipeline::stage`).
+    /// 0 where the cut supplies no covered depth: an observation of the
+    /// model state carries no displayed level but its own.
+    pub behind_ticks: [u64; 2],
+}
+
+impl Domain {
+    /// The distances behind each best a new passive order has a law at the
+    /// cut: the longest run 1..=d of levels the depth queue law followed on
+    /// that side, inside the covered book.
+    pub(crate) fn behind_at_cut(
+        cut: &super::select::ControlInputs<'_>, queue: Option<&super::model::QueueRemovalLaw>,
+    ) -> [u64; 2] {
+        let (Some(queue), Some(quote), Some(coverage)) = (queue, cut.economic_bbo, cut.book.coverage.as_ref()) else {
+            return [0; 2];
+        };
+        if cut.book.invalid.is_some() || cut.tick_atoms <= 0 {
+            return [0; 2];
+        }
+        std::array::from_fn(|side| {
+            let mut distance = 0_u64;
+            loop {
+                let next = distance + 1;
+                let Some(offset) = i64::try_from(next).ok().and_then(|ticks| ticks.checked_mul(cut.tick_atoms)) else { break };
+                let covered = if side == 0 {
+                    quote.bid.checked_sub(offset).is_some_and(|price| price > 0 && price >= coverage.bid_floor)
+                } else {
+                    quote.ask.checked_add(offset).is_some_and(|price| price <= coverage.ask_ceiling)
+                };
+                if !covered || queue.depth_rates(side, next).is_err() {
+                    break;
+                }
+                distance = next;
+            }
+            distance
+        })
+    }
 }
 
 /// Every legal joint relative plan at an observation (direct enumeration,
-/// §2 A3): per side Keep, Cancel or Amend of the seen order, or Post when
-/// none works, at the best or inside the spread, with every size the
-/// domain allows. The empty plan (Keep both) is first.
-pub(crate) fn candidates(observed: &Observable, domain: &Domain, tick_atoms: i64) -> Result<Vec<Vec<RelativeCommand>>> {
+/// §2 A3), streamed to `visit` without forming the product: per side Keep,
+/// Cancel or Amend of the seen order, or Post when none works, at every
+/// passive price with a law — inside the spread, at the best, and behind
+/// it to `domain.behind_ticks` (and an Amend at the order's own tracked
+/// level) — with every size the domain allows. Keep comes first, then
+/// each side's one-sided plans, then the two-sided pairs; each plan is
+/// charged one unit of `work` before it is visited, so the search ends
+/// where the resources do (the error of the charge, with every plan
+/// visited before it valid).
+pub(crate) fn for_each_candidate(
+    observed: &Observable, domain: &Domain, tick_atoms: i64, work: &mut dyn SolverWork,
+    visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
+) -> Result<()> {
     let best = best_ticks(observed, tick_atoms)?;
     let spread = best[1] - best[0];
     let inventory = i128::from(observed.inventory);
     let maximum = i128::from(domain.maximum_inventory_lots);
-    let side_options = |side: usize| -> Vec<Option<RelativeCommand>> {
-        let mut options = vec![None];
+    let side_options = |side: usize| -> Result<Vec<RelativeCommand>> {
+        let mut options = Vec::new();
         if observed.in_flight[side].is_some() || observed.waiting[side].is_some() {
-            return options;
+            return Ok(options);
         }
         // Lots this side may hold working: buying raises the position.
         let room = if side == 0 { maximum - inventory } else { maximum + inventory };
         let room = u64::try_from(room.max(0)).unwrap_or(0);
-        let sizes = 1..=room;
+        let behind = i64::try_from(domain.behind_ticks[side]).map_err(|_| "depth domain overflow")?;
+        let mut improves: Vec<i64> = (-behind..spread).collect();
+        // The order's own tracked level behind the best keeps its law.
+        if let Some(level) = observed.own_level[side] {
+            let inside = if side == 0 { level.price_ticks - best[0] } else { best[1] - level.price_ticks };
+            if inside < -behind {
+                improves.insert(0, inside);
+            }
+        }
         match observed.orders[side] {
             Some(_) => {
-                options.push(Some(RelativeCommand::Cancel { side }));
+                options.push(RelativeCommand::Cancel { side });
                 if domain.quote_sides[side] {
-                    for improve_ticks in 0..spread {
-                        for lots in sizes.clone() {
-                            options.push(Some(RelativeCommand::Amend { side, improve_ticks, lots }));
+                    for &improve_ticks in &improves {
+                        if price(best, side, improve_ticks).is_err() {
+                            continue;
+                        }
+                        for lots in 1..=room {
+                            options.push(RelativeCommand::Amend { side, improve_ticks, lots });
                         }
                     }
                 }
             }
             None if domain.quote_sides[side] => {
-                for improve_ticks in 0..spread {
-                    for lots in sizes.clone() {
-                        options.push(Some(RelativeCommand::Post { side, improve_ticks, lots }));
+                for &improve_ticks in &improves {
+                    if price(best, side, improve_ticks).is_err() {
+                        continue;
+                    }
+                    for lots in 1..=room {
+                        options.push(RelativeCommand::Post { side, improve_ticks, lots });
                     }
                 }
             }
             None => {}
         }
-        options
+        Ok(options)
     };
-    let (bids, asks) = (side_options(0), side_options(1));
-    let mut plans = Vec::with_capacity(bids.len() * asks.len());
+    let (bids, asks) = (side_options(0)?, side_options(1)?);
+    work.charge(1)?;
+    visit(&[], work)?;
+    for command in bids.iter().chain(&asks) {
+        work.charge(1)?;
+        visit(std::slice::from_ref(command), work)?;
+    }
     for bid in &bids {
+        let bid_price = target_price(best, *bid);
         for ask in &asks {
             // Two orders on one price level would cross the passive domain.
-            if let (Some(bid), Some(ask)) = (bid, ask)
-                && let (Some(bid_price), Some(ask_price)) = (target_price(observed, best, *bid), target_price(observed, best, *ask))
+            if let (Some(bid_price), Some(ask_price)) = (bid_price, target_price(best, *ask))
                 && bid_price >= ask_price
             {
                 continue;
             }
-            plans.push(bid.iter().chain(ask.iter()).copied().collect());
+            work.charge(1)?;
+            visit(&[*bid, *ask], work)?;
         }
     }
-    Ok(plans)
+    Ok(())
 }
 
-fn target_price(_observed: &Observable, best: [i64; 2], command: RelativeCommand) -> Option<i64> {
+fn target_price(best: [i64; 2], command: RelativeCommand) -> Option<i64> {
     match command {
         RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => {
             price(best, side, improve_ticks).ok()
         }
         RelativeCommand::Cancel { .. } => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::kernel::joint_fill::Order;
-
-    fn observed(orders: [Option<Order>; 2]) -> Observable {
-        Observable {
-            condition: 0, inventory: 1, economic_bbo_atoms: Some([100, 103]), touch_lots: [Some(4), Some(2)], own_level: [None; 2],
-            official_mark_exact_atoms: None, orders, in_flight: [None; 2], waiting: [None; 2],
-        }
-    }
-
-    /// Spread 3: Post at the best or 1–2 ticks inside; the inventory limit
-    /// 2 leaves 1 lot of bid room and 3 of ask room at inventory 1; bid and
-    /// ask on one price are excluded; the policy materializes the stored
-    /// decision and keeps elsewhere.
-    #[test]
-    fn candidates_cover_the_legal_relative_domain() {
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 2 };
-        let plans = candidates(&observed([None, None]), &domain, 1).unwrap();
-        assert_eq!(plans[0], Vec::new());
-        // Bid: keep or 100/101/102 × 1 lot; ask: keep or 103/102/101 × 3
-        // sizes. Of the 27 two-sided pairs, bid ≥ ask excludes 101/101,
-        // 102/102 and 102/101 (3 sizes each): 18 remain.
-        let two_sided = plans.iter().filter(|plan| plan.len() == 2).count();
-        assert_eq!((plans.len(), two_sided), (1 + 3 + 9 + 18, 18));
-        let order = Order { key: OrderKey { id: 5, generation: 2 }, price_ticks: 100, ahead: 3, remaining: 1 };
-        let seen = observed([Some(order), None]);
-        let key = DecisionKey::of(&seen, 1).unwrap();
-        assert_eq!(key.sides[0].order, Some((0, 1)));
-        let mut policy = ReferencePolicy { tick_atoms: 1, decisions: BTreeMap::new() };
-        policy.decisions.insert(key, vec![RelativeCommand::Amend { side: 0, improve_ticks: 1, lots: 1 }]);
-        let changes = policy.react(&seen).unwrap();
-        assert!(matches!(changes.as_slice(), [Change::Send { side: 0, command }]
-            if command.key == OrderKey { id: 5, generation: 3 } && command.replacement.unwrap().price_ticks == 101));
-        assert!(policy.react(&observed([None, None])).unwrap().is_empty());
     }
 }

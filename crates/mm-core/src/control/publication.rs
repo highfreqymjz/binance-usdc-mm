@@ -34,7 +34,7 @@ use super::kernel::generator::{
     RowEconomics, RowStatus, build_rows, mark_successor,
 };
 use super::kernel::joint_fill::Change;
-use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, candidates, materialize};
+use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, for_each_candidate, materialize};
 use super::release::{AfterCutoff, DisposalPolicy, Switch, funding_jump, settle_until_flat, settled};
 use super::reward::OperatingConstraints;
 use super::value::{
@@ -679,24 +679,27 @@ fn improved(
                     }
                     let key = DecisionKey::of(&observed, tick)?;
                     *occurrences.entry(key).or_insert(0) += 1;
-                    let plans = candidates(&observed, &inputs.domain, tick)?;
-                    work.charge(plans.len())?;
                     let entry = scores.entry(key).or_default();
-                    for plan in plans {
-                        let Ok(changes) = materialize(&observed, &plan, tick) else { continue };
+                    // An observation of the model state carries no displayed
+                    // level behind the best but its own order's: a reaction
+                    // there has no depth law (`Domain::behind_ticks`).
+                    let domain = Domain { behind_ticks: [0; 2], ..inputs.domain };
+                    for_each_candidate(&observed, &domain, tick, work, &mut |plan, _| {
+                        let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
                         let (q, error) = match score_reaction(state, mark, changes, evaluated, values, node, span_error, economics)? {
                             Reaction::Value(q, error) => (q, error),
                             Reaction::Outside(successor) => {
                                 outside.push((successor, flux));
-                                continue;
+                                return Ok(());
                             }
-                            Reaction::Unavailable => continue,
+                            Reaction::Unavailable => return Ok(()),
                         };
-                        let slot = entry.entry(plan).or_insert((0.0, 0.0, 0));
+                        let slot = entry.entry(plan.to_vec()).or_insert((0.0, 0.0, 0));
                         slot.0 += flux * q;
                         slot.1 += flux * error;
                         slot.2 += 1;
-                    }
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -1083,7 +1086,7 @@ pub(crate) mod tests {
         let mut a = base();
         a.core.orders[0] = Some(Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1 });
         let exposure = [(a, 1.0)];
-        let domain = Domain { quote_sides: [false; 2], maximum_inventory_lots: 1 };
+        let domain = Domain { quote_sides: [false; 2], maximum_inventory_lots: 1, behind_ticks: [0; 2] };
         let release_inputs = inputs(&law, &ordinary, &disposal, &exposure, domain, &[]);
         let published = build(&release_inputs, &mut usize::MAX.clone()).unwrap();
         assert_eq!(published.improvements, 0);
@@ -1126,7 +1129,7 @@ pub(crate) mod tests {
         let disposal = disposal_economics(&contract);
         let law = law(5.0, true);
         let exposure = [(base(), 1.0)];
-        let domain = Domain { quote_sides: [true; 2], maximum_inventory_lots: 1 };
+        let domain = Domain { quote_sides: [true; 2], maximum_inventory_lots: 1, behind_ticks: [0; 2] };
         let release_inputs = inputs(&law, &ordinary, &disposal, &exposure, domain, &[]);
         let published = build(&release_inputs, &mut usize::MAX.clone()).unwrap();
         assert!(published.improvements >= 1, "{:?}", published.bands);
@@ -1157,7 +1160,7 @@ pub(crate) mod tests {
         let mut flat_order = base();
         flat_order.core.orders[0] = Some(Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1 });
         let exposure = [(flat_order, 1.0), (long, 1.0)];
-        let domain = Domain { quote_sides: [false; 2], maximum_inventory_lots: 1 };
+        let domain = Domain { quote_sides: [false; 2], maximum_inventory_lots: 1, behind_ticks: [0; 2] };
         let settlement = [FundingSettlement { at_ns: 8_000_000_000, window_ns: 0, rate: Interval::point(0.01), point_rate: 0.01 }];
         let with = build(&inputs(&law, &ordinary, &disposal, &exposure, domain, &settlement), &mut usize::MAX.clone()).unwrap();
         let without = build(&inputs(&law, &ordinary, &disposal, &exposure, domain, &[]), &mut usize::MAX.clone()).unwrap();

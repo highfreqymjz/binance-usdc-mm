@@ -276,6 +276,9 @@ pub enum OmissionSubject {
     AmendPrice { order_id: u64, price_ticks: i64 },
     AmendOrder { order_id: u64 },
     NumericalUnresolved,
+    /// The enumeration of the cut's plans, ended by the decision's
+    /// resources: the plans valued before it keep their B.
+    Search,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -313,6 +316,7 @@ impl Omission {
             } => format!("amend-{order_id}-{price_ticks}"),
             OmissionSubject::AmendOrder { order_id } => format!("amend-{order_id}"),
             OmissionSubject::NumericalUnresolved => "numerical_unresolved".into(),
+            OmissionSubject::Search => "search".into(),
         }
     }
 
@@ -1130,6 +1134,7 @@ pub(crate) fn optimize_live_quotes(
             domain: super::reference::Domain {
                 quote_sides: [inputs.bid_lots.is_some(), inputs.ask_lots.is_some()],
                 maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
+                behind_ticks: super::reference::Domain::behind_at_cut(inputs, law.queue),
             },
             constraints: &control.constraints,
         };
@@ -1150,6 +1155,9 @@ pub(crate) fn optimize_live_quotes(
             });
         }
         let selection = selection.ok_or("empty unbooked inventory support")?;
+        if let Some(reason) = &selection.search_ended {
+            decision.omissions.push(Omission::text(OmissionSubject::Search, OmissionCode::SearchBudgetEnded, reason.clone()));
+        }
         let mut model_unidentified = false;
         for (candidate, reason) in selection.omitted {
             let unknown = reason.starts_with("Unknown");
