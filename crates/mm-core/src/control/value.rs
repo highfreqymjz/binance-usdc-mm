@@ -1183,6 +1183,35 @@ mod tests {
         }
     }
 
+    /// §5.0 "频繁进入快块导致物理时间损失": the earning state A (1/s)
+    /// enters a fast phase F at 100/s, F returns at 10⁴/s, and A and B swap
+    /// at 1/s. About 1% of A's time is spent in F earning nothing and not
+    /// moving to B. The reduced chain drops that time: its V_A − V_B tends
+    /// to 1/2 while the truth tends to 0.990/1.990 ≈ 0.4975. The
+    /// quasi-static bound (B) with κ = 0.01 covers the gap; a budget below
+    /// the bound refuses the reduction, one above accepts it.
+    #[test]
+    fn frequent_fast_entries_charge_their_lost_time() {
+        let rows = chain(3, &[(0, 1, 100.0), (1, 0, 1e4), (0, 2, 1.0), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let terminal = [0.0, 0.0, 0.0];
+        let nodes = [0.0, 10.0];
+        let loose = segment(&rows, &terminal, &nodes, 1.0);
+        let checked = check_segment(&loose, None).unwrap();
+        let (reduced, report) = reduction::try_reduce(&loose, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
+        assert_eq!(report.fast_rows, 1);
+        let truth = rk4(&rows, &terminal, 10.0, 2_000_000);
+        let node = &reduced.nodes[1];
+        let lost = (node.values[0] - node.values[2]) - (truth[0] - truth[2]);
+        assert!(lost > 0.002, "the reduced chain gives A the time spent in F: {lost}");
+        assert!(lost <= report.structural_error && lost <= node.span_error);
+        let tight = segment(&rows, &terminal, &nodes, 0.1);
+        let checked = check_segment(&tight, None).unwrap();
+        assert!(reduction::try_reduce(&tight, &checked, &mut usize::MAX.clone()).unwrap().is_none());
+        // The unreduced solve meets the tight budget against the truth.
+        let values = evaluate(&tight, &mut usize::MAX.clone()).unwrap();
+        within(&values.nodes[1], &truth, 1e-9);
+    }
+
     /// A closed class inside the fast candidate set (two fast states that
     /// only swap) makes A singular: they stay slow, nothing is eliminated.
     #[test]
