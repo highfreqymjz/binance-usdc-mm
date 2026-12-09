@@ -355,12 +355,6 @@ struct FrozenMoments {
     prospective: ProspectiveMoments,
     /// The score test of this law on the rows it predicted.
     departure: ScoreTest,
-    /// The coordinate-free renewal estimate ΣdM²/Σdt over the covered
-    /// increments through the freeze cut. It applies where the current
-    /// coordinates leave the fitted support, so the affine law would
-    /// extrapolate. Like the conditional law it is an estimate, not a bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    renewal_rate: Option<f64>,
 }
 
 impl FrozenMoments {
@@ -1386,8 +1380,6 @@ pub(super) struct Status<'a> {
     completed_laws_sha256: &'a Option<String>,
     conditioning_history_sha256: &'a Option<String>,
     last_missing: &'a Option<String>,
-    future_uncovered_mass: Interval,
-    mark_variance_ticks2_per_second: Option<Interval>,
     qualification: &'static str,
 }
 
@@ -1437,10 +1429,13 @@ impl Learning {
         Ok(rows)
     }
 
-    /// Local renewal-reward estimate at a committed discrete receipt cut.
-    pub(in crate::model_lifecycle) fn local_rate(
+    /// The Official Mark coverage of a committed valuation cut: the frozen
+    /// QR law, the continuous Mark source and the cut's own Mark agree. The
+    /// identity binds the evidence; no Mark variation is estimated from it
+    /// (the operating risk is R_X on the BBO, final design §2).
+    pub(in crate::model_lifecycle) fn coverage_at_cut(
         &self, state: &State, market: &MarketLaw, through: &mm_core::control::model::Watermark,
-    ) -> Result<(Interval, String)> {
+    ) -> Result<String> {
     let estimates = self;
     let cut = estimates.through.as_ref().ok_or("Official Mark has no committed QR evidence")?;
     let scored = mm_core::control::model::Watermark { sequence: cut.sequence, chain_sha256: cut.chain_hash.clone() };
@@ -1471,22 +1466,8 @@ impl Learning {
         return Err("Official Mark QR source does not match the committed valuation cut".into());
     }
     let current_coordinates = coordinates_for_market(state, market, state.clock_ns, &basis)?;
-    // The prospective residuals remain in the fitted law and public status.
-    // A residual band for single receipts cannot bound a stopped review.
-    // Outside the fitted support the affine law would extrapolate; the
-    // coordinate-free renewal estimate of the same training data applies.
-    let rate = match law.predict(&current_coordinates) {
-        Some(prediction) => Interval::point(prediction[2]).div_positive(Interval::point(prediction[0]))?,
-        // A law frozen before the rate was stored uses the covered
-        // increments these estimates hold at the cut.
-        None => Interval::point(law.renewal_rate
-            .or_else(|| (estimates.observed_seconds > 0.0)
-                .then(|| estimates.realized_ticks_squared / estimates.observed_seconds))
-            .filter(|rate| rate.is_finite() && *rate >= 0.0)
-            .ok_or("Official Mark coordinates outside fitted domain")?),
-    };
-    Ok((rate, fingerprint(&("local-mark-qr-renewal-v1", scored, law, prior, through,
-        &market.parameters_sha256, current_coordinates, mark, rate))?))
+    fingerprint(&("local-mark-qr-coverage-v2", scored, law, prior, through,
+        &market.parameters_sha256, current_coordinates, mark))
 }
 }
 
@@ -1531,8 +1512,6 @@ impl Learning {
             completed_scores: &self.completed_scores, last_missing: &self.last_missing,
             completed_laws_sha256: &self.completed_laws_sha256,
             conditioning_history_sha256: &self.conditioning_history_sha256,
-            future_uncovered_mass: Interval::new(0.0, 1.0).expect("probability interval"),
-            mark_variance_ticks2_per_second: None,
             qualification: "Unknown: discrete conditional moment estimates require future clock/state coverage and omitted-path second moments",
         }
     }
@@ -2099,10 +2078,7 @@ impl Learning {
             self.frozen = Some(FrozenMoments { sha256, market_basis_sha256,
                 training_information_sha256, coordinate_support, conditioning_history_sha256,
                 trained_through_sequence: batch.record_sequence, training_rows: self.moments.rows,
-                identified, coefficients, prospective: ProspectiveMoments::default(), departure: ScoreTest::default(),
-                renewal_rate: (self.observed_seconds > 0.0)
-                    .then(|| self.realized_ticks_squared / self.observed_seconds)
-                    .filter(|rate| rate.is_finite() && *rate >= 0.0) });
+                identified, coefficients, prospective: ProspectiveMoments::default(), departure: ScoreTest::default() });
         }
         Ok(())
     }
