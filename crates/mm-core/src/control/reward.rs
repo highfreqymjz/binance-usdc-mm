@@ -543,3 +543,139 @@ impl OperatingConstraints {
         Ok(score)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Counterexamples of #410: the X/M potential, partitioned fees, risk on
+    //! either inventory sign with a still Mark, and the one weighted reward.
+    //! Test contract: tick = lot = 1 atom, money at 2 decimals, so a value of
+    //! price atoms × quantity atoms is 1/100 USDC.
+    use super::*;
+    use crate::control::kernel::joint_fill::tests::test_contract;
+
+    fn x(bid: i64, ask: i64) -> EconomicPrice {
+        EconomicPrice::from_bbo_atoms(bid, ask).unwrap()
+    }
+
+    fn mark(atoms: i64) -> AccountingMark {
+        AccountingMark::from_exact_atoms(i128::from(atoms) * MARK_ATOM_SCALE).unwrap()
+    }
+
+    fn close(value: Interval, expected: f64) {
+        let slack = 1e-12 * expected.abs().max(1.0);
+        assert!(value.lower - slack <= expected && expected <= value.upper + slack, "{value:?} vs {expected}");
+    }
+
+    /// q_t = 3, X 10000 → 10005, M 10003 → 10002, buy 2 at 9999 with its
+    /// official fee F. D_X = 0.27 − F, D_M = 0.03 − F, Φ_t = −0.09,
+    /// Φ_H = 0.15: D_X = D_M + Φ_H − Φ_t, and a direct X change that
+    /// disagrees with the Mark-converted one is refused.
+    #[test]
+    fn x_wealth_is_mark_wealth_plus_the_basis_potential() {
+        let contract = test_contract();
+        let fee = MakerFee::new(&contract, 1_000_000).unwrap().official_execution(9999, 2).unwrap();
+        let cash = execution_cash(&contract, 2, 9999, fee).unwrap();
+        let (x_t, x_h) = (x(9999, 10001), x(10004, 10006));
+        let (m_t, m_h) = (mark(10003), mark(10002));
+        let d_x = wealth_change(
+            x_t.inventory_value(&contract, 3).unwrap(), x_h.inventory_value(&contract, 5).unwrap(), cash,
+        ).unwrap();
+        let d_m = wealth_change(
+            m_t.inventory_value(&contract, 3).unwrap(), m_h.inventory_value(&contract, 5).unwrap(), cash,
+        ).unwrap();
+        let phi_t = inventory_basis(&contract, 3, Some(x_t), Some(m_t)).unwrap();
+        let phi_h = inventory_basis(&contract, 5, Some(x_h), Some(m_h)).unwrap();
+        close(phi_t, -0.09);
+        close(phi_h, 0.15);
+        close(d_x.add(fee).unwrap(), 0.27);
+        close(d_m.add(fee).unwrap(), 0.03);
+        let reconciled = reconcile_wealth_change(d_x, d_m, phi_t, phi_h).unwrap();
+        close(reconciled.add(fee).unwrap(), 0.27);
+        // The same identity read as V_X = V_M − Φ at either end.
+        close(d_x.sub(d_m).unwrap(), 0.24);
+        close(phi_h.sub(phi_t).unwrap(), 0.24);
+        // A wrong direct change (X held at its opening value) disagrees.
+        let stale = wealth_change(
+            x_t.inventory_value(&contract, 3).unwrap(), x_t.inventory_value(&contract, 5).unwrap(), cash,
+        ).unwrap();
+        assert!(reconcile_wealth_change(stale, d_m, phi_t, phi_h).is_err());
+    }
+
+    /// X is never filled from M: an exposed inventory without the economic
+    /// BBO has no basis and no X reward; flat inventory has zero basis.
+    #[test]
+    fn missing_x_is_unknown_not_the_mark() {
+        let contract = test_contract();
+        assert!(inventory_basis(&contract, 3, None, Some(mark(10003))).unwrap_err().to_string().starts_with("Unknown"));
+        assert!(economic_quote_change(&contract, 3, None, Some(x(9999, 10001))).is_err());
+        assert!(economic_execution(&contract, 2, None, 9999, Interval::point(0.0)).is_err());
+        assert_eq!(inventory_basis(&contract, 0, None, None).unwrap(), Interval::point(0.0));
+    }
+
+    /// Fees come from the account's frozen official schedule: no schedule,
+    /// no fee law (never an assumed 0 or 2 bp). A fill split into
+    /// executions rounds each execution: the per-lot envelope encloses the
+    /// fee of every partition, while one identified execution rounds once.
+    #[test]
+    fn fees_follow_the_account_schedule_and_each_execution_rounds() {
+        let mut contract = test_contract();
+        let law = MakerFee::new(&contract, 1_000_000).unwrap();
+        // 10 bp on 199.98 USDC = 0.19998, rounded to the cent outward.
+        let whole = law.official_execution(9999, 2).unwrap();
+        close(whole, 0.19998);
+        assert!(whole.lower >= 0.19 - 1e-12 && whole.upper <= 0.20 + 1e-12);
+        // Two executions of one lot: 0.09999 each, each rounded.
+        let one = law.official_execution(9999, 1).unwrap();
+        let split = one.scale(2.0).unwrap();
+        let envelope = law.split_lot(9999).unwrap().scale(2.0).unwrap();
+        for partition in [whole, split] {
+            assert!(envelope.lower <= partition.lower && partition.upper <= envelope.upper);
+        }
+        assert!(split.upper > whole.upper || split.lower < whole.lower);
+        // The taker law of the same schedule is a different rate.
+        contract.fee_schedule.as_mut().unwrap().taker_fee_millibp = 50_000;
+        close(MakerFee::taker(&contract, 1_000_000).unwrap().official_execution(9999, 2).unwrap(), 0.9999);
+        // Without an eligible schedule no fee law exists.
+        contract.fee_schedule = None;
+        assert!(MakerFee::new(&contract, 1_000_000).is_err());
+    }
+
+    /// R_X charges the inventory just before each BBO jump, whatever its
+    /// sign, and does not read the Mark: a still Mark does not remove it.
+    /// Two jumps with a fill between them use the inventory current at each.
+    #[test]
+    fn running_risk_is_charged_on_both_inventory_signs_with_a_still_mark() {
+        let contract = test_contract();
+        let (a, b) = (x(9999, 10001), x(10001, 10003));
+        let (long_cash, long_risk) = economic_quote_change(&contract, 4, Some(a), Some(b)).unwrap();
+        let (short_cash, short_risk) = economic_quote_change(&contract, -4, Some(a), Some(b)).unwrap();
+        close(long_cash, 0.08);
+        close(short_cash, -0.08);
+        close(long_risk, 0.0064);
+        close(short_risk, 0.0064);
+        assert_eq!(economic_quote_change(&contract, 0, None, None).unwrap(), (Interval::point(0.0), Interval::point(0.0)));
+        // Jump on q = 4, sell 4 (flat), jump back: only the first jump is risk.
+        let (_, after_fill) = economic_quote_change(&contract, 0, Some(b), Some(a)).unwrap();
+        close(long_risk.add(after_fill).unwrap(), 0.0064);
+    }
+
+    /// r = D − μR − νᵀc is the one weighting, linear in the step so that
+    /// b = b_D − μ b_R − νᵀ b_c and the sum of two steps scores as the sum.
+    #[test]
+    fn the_net_reward_is_one_linear_weighting() {
+        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.001, 2e-6] };
+        let step = |profit: f64, risk: f64, requests: f64, capital: f64| ValueVector {
+            profit: Interval::point(profit),
+            running_risk: Interval::point(risk),
+            resources: [Interval::point(requests), Interval::point(capital)],
+        };
+        let a = step(0.27, 0.0064, 1.0, 1000.0);
+        let b = step(-0.05, 0.01, 2.0, 0.0);
+        close(constraints.score(&a).unwrap(), 0.27 - 0.0032 - 0.001 - 0.002);
+        let sum = constraints.score(&a.add(&b).unwrap()).unwrap();
+        close(sum, constraints.score(&a).unwrap().lower + constraints.score(&b).unwrap().lower);
+        let bad = OperatingConstraints { running_risk: -1.0, resources: vec![0.0, 0.0] };
+        assert!(bad.score(&a).is_err());
+        assert!(OperatingConstraints { running_risk: 0.0, resources: vec![0.0] }.validate().is_err());
+    }
+}
