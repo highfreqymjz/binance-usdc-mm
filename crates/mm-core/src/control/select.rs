@@ -647,14 +647,12 @@ pub struct AdvantageBound {
 pub struct LiveStatus {
     /// A command was chosen with Â − ε > 0 against a certified ε.
     pub positive_economic_advantage: bool,
-    /// A winner whose global ordering is not proven: the search is
-    /// incomplete, or another valued candidate's greatest advantage
-    /// reaches the winner's certified lower bound.
+    /// A winner whose ordering is not proven: the search is incomplete,
+    /// a plan's dependency is unidentified, or another valued plan's
+    /// greatest advantage reaches the winner's lower bound.
     pub ranking_unproven: bool,
-    /// Prices or pair quantities were not valued: the budget ended, the
-    /// support capped a range, a published table (the held queue
-    /// continuation, the value window, the covered book) ends before a
-    /// candidate's reads, or a two-sided domain was left open.
+    /// The decision's resources ended the enumeration before every legal
+    /// plan of the covered domain was reached.
     pub search_incomplete: bool,
     /// A dependency lacks applicable model support for some candidate.
     pub model_unidentified: bool,
@@ -663,8 +661,8 @@ pub struct LiveStatus {
     /// empirical estimate and no certificate, or a valuation whose
     /// arithmetic failed.
     pub numerical_unresolved: bool,
-    /// The whole legal domain was valued and identified, and no candidate
-    /// has a possible positive advantage.
+    /// Every legal plan of the covered domain was reached and identified,
+    /// and none has a possible positive advantage.
     pub no_positive_edge: bool,
 }
 
@@ -1019,6 +1017,7 @@ pub(crate) fn optimize_live_quotes(
                 valuations: u32::try_from(support[1] - support[0] + 1).unwrap_or(u32::MAX),
             });
         }
+        let search_ended = selection.search_ended.is_some();
         if let Some(reason) = &selection.search_ended {
             decision.omissions.push(Omission::text(OmissionSubject::Search, OmissionCode::SearchBudgetEnded, reason.clone()));
         }
@@ -1069,8 +1068,11 @@ pub(crate) fn optimize_live_quotes(
             }
         }
         let positive = best.is_some();
+        // Plans the quote gate, quota or reachable lattice refuse are
+        // outside the legal domain: not a gap of the search.
+        let search_incomplete = search_ended;
         let ranking_unproven = best.as_ref().is_some_and(|(position, winner, _)| {
-            !decision.omissions.is_empty() || decision.evaluated.iter().enumerate().any(|(index, candidate)| {
+            search_incomplete || model_unidentified || decision.evaluated.iter().enumerate().any(|(index, candidate)| {
                 index != 0 && index != *position && candidate.score.upper >= winner.bound()
             })
         });
@@ -1086,10 +1088,10 @@ pub(crate) fn optimize_live_quotes(
         decision.live_status = Some(LiveStatus {
             positive_economic_advantage: positive,
             ranking_unproven,
-            search_incomplete: !decision.omissions.is_empty(),
+            search_incomplete,
             model_unidentified,
             numerical_unresolved,
-            no_positive_edge: !positive && decision.omissions.is_empty() && !numerical_unresolved,
+            no_positive_edge: !positive && !search_incomplete && !model_unidentified && !numerical_unresolved,
         });
         Ok(())
     })();
