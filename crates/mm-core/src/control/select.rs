@@ -7,7 +7,7 @@ use super::kernel::{self};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
 use crate::Result;
-use crate::joint::control::{Action, Command, OrderKey, Plan};
+use crate::joint::control::{Action, OrderKey, Plan};
 use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
@@ -181,26 +181,9 @@ impl ControlInputs<'_> {
 #[serde(rename_all = "snake_case")]
 pub enum CandidateKind {
     Keep,
+    /// A protective Cancel (`EconomicQualification::QueueLawMissing`).
     Cancel {
         order_id: u64,
-    },
-    Post {
-        side: i8,
-        price_ticks: i64,
-        lots: i64,
-    },
-    PostPair {
-        first_side: i8,
-        first_price_ticks: i64,
-        first_lots: i64,
-        second_side: i8,
-        second_price_ticks: i64,
-        second_lots: i64,
-    },
-    Amend {
-        order_id: u64,
-        price_ticks: i64,
-        total_lots: i64,
     },
     /// A joint command plan: at most one leg per side (§2 A3 joint
     /// enumeration over Post, Cancel and Amend on both sides).
@@ -233,9 +216,10 @@ pub struct Candidate {
 #[serde(rename_all = "snake_case")]
 pub enum CandidateLabelStyle {
     Action,
+    /// a0 with a working order or command: keep the obligations.
     Keep,
+    /// a0 with none: no request.
     Wait,
-    ProtectiveCancel,
 }
 
 impl Candidate {
@@ -244,10 +228,6 @@ impl Candidate {
             CandidateLabelStyle::Action => candidate_label(&self.kind),
             CandidateLabelStyle::Keep => "keep".into(),
             CandidateLabelStyle::Wait => "wait".into(),
-            CandidateLabelStyle::ProtectiveCancel => match &self.kind {
-                CandidateKind::Cancel { order_id } => format!("protect-cancel-{order_id}"),
-                _ => candidate_label(&self.kind),
-            },
         }
     }
 }
@@ -257,25 +237,19 @@ impl Candidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OmissionCode {
+    /// A dependency of the plan has no applicable law or value.
     UnvaluedModel,
-    UnvaluedCoverage,
-    UnvaluedNumerical,
-    UnvaluedBudget,
+    /// The decision's resources ended the enumeration.
     SearchBudgetEnded,
+    /// The plan is not executable at the cut (quota, mandate, quote gate,
+    /// reachable inventory) or not valued at every inventory of the support.
     CandidateRejected,
-    NumericalUnresolved,
-    UnreachableCandidate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum OmissionSubject {
     Candidate(CandidateKind),
-    PostPrice { side: i8, price_ticks: i64 },
-    PostSide { side: i8 },
-    AmendPrice { order_id: u64, price_ticks: i64 },
-    AmendOrder { order_id: u64 },
-    NumericalUnresolved,
     /// The enumeration of the cut's plans, ended by the decision's
     /// resources: the plans valued before it keep their B.
     Search,
@@ -306,16 +280,6 @@ impl Omission {
     pub fn label(&self) -> String {
         match &self.subject {
             OmissionSubject::Candidate(kind) => candidate_label(kind),
-            OmissionSubject::PostPrice { side, price_ticks } => {
-                format!("post-{side}-{price_ticks}")
-            }
-            OmissionSubject::PostSide { side } => format!("post-{side}"),
-            OmissionSubject::AmendPrice {
-                order_id,
-                price_ticks,
-            } => format!("amend-{order_id}-{price_ticks}"),
-            OmissionSubject::AmendOrder { order_id } => format!("amend-{order_id}"),
-            OmissionSubject::NumericalUnresolved => "numerical_unresolved".into(),
             OmissionSubject::Search => "search".into(),
         }
     }
@@ -324,13 +288,10 @@ impl Omission {
         self.detail.to_string()
     }
 
+    /// Whether the omitted plan posts on `side` (+1 bid, −1 ask).
     pub fn is_post_side(&self, side: i8) -> bool {
-        matches!(
-            &self.subject,
-            OmissionSubject::PostPrice { side: omitted, .. }
-                | OmissionSubject::PostSide { side: omitted }
-                if *omitted == side
-        )
+        matches!(&self.subject, OmissionSubject::Candidate(CandidateKind::Joint { legs })
+            if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)))
     }
 }
 
@@ -448,156 +409,17 @@ impl DesiredState {
     }
 
     fn propose(&self, inputs: &ControlInputs<'_>, candidate: &Candidate) -> Result<Self> {
-        let mut target = self.clone();
-        let (quote, extra) = match &candidate.kind {
-            CandidateKind::Keep => return Ok(target),
-            CandidateKind::Joint { legs } => return self.propose_joint(inputs, candidate, legs),
+        match &candidate.kind {
+            CandidateKind::Keep => Ok(self.clone()),
+            CandidateKind::Joint { legs } => self.propose_joint(inputs, candidate, legs),
             &CandidateKind::Cancel { order_id } => {
+                let mut target = self.clone();
                 let index = self.working_order_index(inputs, order_id)?;
                 target.orders.remove(index);
                 // The old order remains executable until cancellation is confirmed.
-                return Ok(target);
+                Ok(target)
             }
-            &CandidateKind::Post {
-                side,
-                price_ticks,
-                lots,
-            } => {
-                let [
-                    Command {
-                        action: Action::Post { key, .. },
-                        ..
-                    },
-                ] = candidate.plan.commands.as_slice()
-                else {
-                    return Err("post target lacks a reserved order identity".into());
-                };
-                if self.orders.iter().any(|order| order.key.id == key.id) {
-                    return Err("post target reuses a working order identity".into());
-                }
-                (
-                    DesiredQuote {
-                        key: key.clone(),
-                        side,
-                        price_ticks,
-                        remaining_lots: lots,
-                    },
-                    lots,
-                )
-            }
-            &CandidateKind::PostPair {
-                first_side,
-                first_price_ticks,
-                first_lots,
-                second_side,
-                second_price_ticks,
-                second_lots,
-            } => {
-                let [first, second] = candidate.plan.commands.as_slice() else {
-                    return Err("two-sided target lacks two reserved order identities".into());
-                };
-                let expected = [
-                    (first_side, first_price_ticks, first_lots),
-                    (second_side, second_price_ticks, second_lots),
-                ];
-                let mut seen_sides = [false; 2];
-                for (command, (side, price_ticks, lots)) in
-                    [first, second].into_iter().zip(expected)
-                {
-                    let Action::Post {
-                        key,
-                        side: command_side,
-                        price,
-                        lots: command_lots,
-                    } = &command.action else {
-                        return Err("two-sided target contains a non-Post command".into());
-                    };
-                    if (*command_side, *price, *command_lots) != (side, price_ticks, lots)
-                        || !matches!(side, -1 | 1)
-                        || price_ticks <= 0
-                        || lots <= 0
-                    {
-                        return Err("two-sided target differs from its evaluated quote pair".into());
-                    }
-                    let side_index = usize::from(side > 0);
-                    if std::mem::replace(&mut seen_sides[side_index], true)
-                        || target.orders.iter().any(|order| order.key.id == key.id)
-                        || target.orders.iter().any(|order| order.side == side)
-                    {
-                        return Err("two-sided target conflicts with a working order".into());
-                    }
-                    target.reachable_inventory_lots[side_index] = target
-                        .reachable_inventory_lots[side_index]
-                        .checked_add(i64::from(side) * lots)
-                        .ok_or("desired exposure overflow")?;
-                    target.orders.push(DesiredQuote {
-                        key: key.clone(),
-                        side,
-                        price_ticks,
-                        remaining_lots: lots,
-                    });
-                }
-                if seen_sides != [true, true] {
-                    return Err("two-sided target must contain one Post on each side".into());
-                }
-                target.orders.sort_unstable_by_key(|quote| (quote.key.id, quote.key.generation));
-                return Ok(target);
-            }
-            &CandidateKind::Amend {
-                order_id,
-                price_ticks,
-                total_lots,
-            } => {
-                let index = self.working_order_index(inputs, order_id)?;
-                let previous = target.orders.remove(index);
-                let filled = inputs
-                    .orders
-                    .iter()
-                    .find(|order| {
-                        order.order_id == order_id && order.generation == previous.key.generation
-                    })
-                    .ok_or("missing amendment working order")?
-                    .filled_lots;
-                let remaining_lots = total_lots
-                    .checked_sub(filled)
-                    .ok_or("amendment quantity overflow")?;
-                let extra = remaining_lots
-                    .saturating_sub(previous.remaining_lots)
-                    .max(0);
-                let generation = previous
-                    .key
-                    .generation
-                    .checked_add(1)
-                    .ok_or("order generation overflow")?;
-                (
-                    DesiredQuote {
-                        key: OrderKey {
-                            id: order_id,
-                            generation,
-                        },
-                        side: previous.side,
-                        price_ticks,
-                        remaining_lots,
-                    },
-                    extra,
-                )
-            }
-        };
-        if !matches!(quote.side, -1 | 1) || quote.price_ticks <= 0 || quote.remaining_lots <= 0 {
-            return Err("invalid desired quote".into());
         }
-        let side = usize::from(quote.side > 0);
-        target.reachable_inventory_lots[side] = target.reachable_inventory_lots[side]
-            .checked_add(i64::from(quote.side) * extra)
-            .ok_or("desired exposure overflow")?;
-        if target.orders.iter().any(|other| other.side == quote.side) || target.orders.len() >= 2 {
-            return Err("ordinary target exceeds one quote per side".into());
-        }
-        target.orders.push(quote);
-        target
-            .orders
-            .sort_unstable_by_key(|quote| (quote.key.id, quote.key.generation));
-        Ok(target)
     }
 
     /// A joint target: each leg moves its own side, against the commands
@@ -788,12 +610,12 @@ pub struct Decision {
     /// Candidates generated but not evaluated, with the reason.
     pub omissions: Vec<Omission>,
     pub economic_qualification: EconomicQualification,
-    /// Coverage of the live price × quantity scan (#407 K7).
+    /// Coverage of the live direct enumeration (§6.1).
     #[serde(deserialize_with = "Option::deserialize")]
     pub live_scan: Option<LiveScanCoverage>,
-    /// Present when a command outcome had no point law at this cut: every
-    /// candidate was then judged over the support of that outcome's mass
-    /// and `Evaluated::score` is the envelope of its advantage (#407 K7).
+    /// Present when unbooked executions leave the cut's inventory within a
+    /// support: every plan was valued at each inventory of it and
+    /// `Evaluated::score` holds its least advantage interval (§2).
     #[serde(deserialize_with = "Option::deserialize")]
     pub outcome_support: Option<OutcomeSupport>,
     /// The winner's full action-advantage interval under the shared model.
@@ -950,26 +772,6 @@ fn candidate_label(kind: &CandidateKind) -> String {
     match *kind {
         CandidateKind::Keep => "keep".into(),
         CandidateKind::Cancel { order_id } => format!("cancel-{order_id}"),
-        CandidateKind::Post {
-            side,
-            price_ticks,
-            lots,
-        } => format!("post-{side}-{price_ticks}-{lots}"),
-        CandidateKind::PostPair {
-            first_side,
-            first_price_ticks,
-            first_lots,
-            second_side,
-            second_price_ticks,
-            second_lots,
-        } => format!(
-            "post-pair-{first_side}-{first_price_ticks}-{first_lots}-{second_side}-{second_price_ticks}-{second_lots}"
-        ),
-        CandidateKind::Amend {
-            order_id,
-            price_ticks,
-            total_lots,
-        } => format!("amend-{order_id}-{price_ticks}-{total_lots}"),
         CandidateKind::Joint { ref legs } => legs.iter().map(|leg| match *leg {
             JointLeg::Post { side, price_ticks, lots } => format!("post-{side}-{price_ticks}-{lots}"),
             JointLeg::Cancel { order_id } => format!("cancel-{order_id}"),
@@ -1208,6 +1010,16 @@ pub(crate) fn optimize_live_quotes(
             });
         }
         let selection = selection.ok_or("empty unbooked inventory support")?;
+        decision.live_scan = Some(LiveScanCoverage::of(
+            &selection.coverage, selection.search_ended.is_some(),
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        ));
+        if support != [0, 0] {
+            decision.outcome_support = Some(OutcomeSupport {
+                inventory: support,
+                valuations: u32::try_from(support[1] - support[0] + 1).unwrap_or(u32::MAX),
+            });
+        }
         if let Some(reason) = &selection.search_ended {
             decision.omissions.push(Omission::text(OmissionSubject::Search, OmissionCode::SearchBudgetEnded, reason.clone()));
         }
@@ -1219,6 +1031,9 @@ pub(crate) fn optimize_live_quotes(
             decision.omissions.push(Omission::text(OmissionSubject::Candidate(candidate.kind), code, reason));
         }
         decision.evaluated.clear();
+        super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
+        decision.evaluated.try_reserve_exact(selection.valued.len())
+            .map_err(|_| "solver resource exhausted: evaluated plans")?;
         let mut numerical_unresolved = false;
         let mut best: Option<(usize, super::decide::Valued, DesiredState)> = None;
         for (index, valued) in selection.valued.into_iter().enumerate() {
@@ -1290,90 +1105,86 @@ pub(crate) fn optimize_live_quotes(
 
 
 
-/// Coverage of the live price and quantity search. Quantity blocks
-/// excluded by a bound are counted separately from unvalued prices.
+/// Coverage of the live direct enumeration (§6.1: evaluated, eligible and
+/// uncovered counts). Plan counts saturate at u64::MAX. Sides are indexed
+/// ask 0, bid 1.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub depth_incomplete: bool,
-    pub prices_valued: u32,
-    #[serde(default, skip_serializing_if = "zero_u64")]
-    pub quantities_pruned: u64,
-    #[serde(default, skip_serializing_if = "zero_u64")]
-    pub pair_quantities_pruned: u64,
-    #[serde(default, skip_serializing_if = "zero_u64")]
-    pub pair_quantities_inadmissible: u64,
-    pub prices_uncovered: u32,
+    /// Plans of the covered legal domain: the baseline, every one-sided
+    /// command and every pair whose prices do not cross.
+    pub plans_domain: u64,
+    /// Plans the enumeration reached: valued, or omitted with a reason.
+    pub plans_visited: u64,
+    /// Plans valued after the baseline, one- and two-sided.
     pub quantities_valued: u64,
-    pub elapsed_ns: u64,
-    pub prices_without_quantity: u32,
-    pub prices_unknown: u32,
-    /// Price rows whose legal capacity exceeds the quantity support of the scan.
-    pub prices_support_capped: u32,
-    /// The decision budget ended the scan or the selection.
+    /// Passive prices of both sides whose every legal size was valued.
+    pub prices_valued: u32,
+    /// Passive prices of both sides with a legal size not reached.
+    pub prices_uncovered: u32,
+    /// The decision budget ended the enumeration.
     pub budget_ended: bool,
-    /// The post prices of each side without an order (0 the ask, 1 the
-    /// bid). Counts only: nothing reads them to value or choose.
+    pub elapsed_ns: u64,
     pub posts: [PostSideCoverage; 2],
-    /// Orders whose command is in flight at the cut: valued in flight,
-    /// not a target of this decision's command.
-    pub orders_in_flight: u32,
-    /// Two-sided plans with both Post commands sent at this cut, valued
-    /// over the first-leg × second-leg quantities of the two empty sides.
-    /// Pair combinations left unvalued or rejected are tracked separately.
+    /// Ticks behind each best through which the cut's depth has a law:
+    /// deeper legal prices are outside the covered domain.
+    pub covered_depth_ticks: [u64; 2],
+    /// Two-sided plans valued, and of the domain.
     pub pair_quantities_valued: u64,
     pub pair_quantities_domain: u64,
 }
 
-/// What became of one side's post prices in a live scan. `prices` is every
-/// covered price generated; each is in exactly one of the other counts, or
-/// was left out with its reason in `Decision::omissions`.
+impl LiveScanCoverage {
+    fn of(coverage: &super::decide::Coverage, budget_ended: bool, elapsed_ns: u64) -> Self {
+        let post = |side: &super::decide::SideCoverage| PostSideCoverage {
+            prices: side.prices, valued: side.valued, no_legal_quantity: side.no_legal_quantity, uncovered: side.uncovered,
+        };
+        Self {
+            plans_domain: coverage.plans,
+            plans_visited: coverage.visited,
+            quantities_valued: coverage.valued.saturating_sub(1),
+            prices_valued: coverage.sides[0].valued.saturating_add(coverage.sides[1].valued),
+            prices_uncovered: coverage.sides[0].uncovered.saturating_add(coverage.sides[1].uncovered),
+            budget_ended,
+            elapsed_ns,
+            posts: [post(&coverage.sides[0]), post(&coverage.sides[1])],
+            // Coverage holds bid 0, ask 1.
+            covered_depth_ticks: [coverage.covered_depth_ticks[1], coverage.covered_depth_ticks[0]],
+            pair_quantities_valued: coverage.pairs_valued,
+            pair_quantities_domain: coverage.pairs,
+        }
+    }
+}
+
+/// What became of one side's passive prices in a live enumeration. `prices`
+/// is every covered price with a law; `valued` and `no_legal_quantity` are
+/// disjoint, `uncovered` counts prices with a legal size not reached.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostSideCoverage {
     pub prices: u32,
-    /// All legal quantities valued.
+    /// Every legal size valued as a one-sided plan.
     pub valued: u32,
-    /// No legal quantity: the side's capacity or inventory room is below
-    /// the venue minimum at the price.
+    /// No legal size: the mandate capacity or inventory room is below the
+    /// venue minimum at the price.
     pub no_legal_quantity: u32,
-    /// Left unvalued by the deadline or the work budget.
+    /// A legal size the enumeration did not reach (deadline or budget).
     pub uncovered: u32,
 }
 
-/// The support of the command outcome masses that had no point law at the
-/// cut (#407 K7, final design §6/§7): no point is made up for them. Every
-/// candidate is valued at each end, paired with Keep/Wait at the same end,
-/// and can win only with a positive advantage at every one.
+/// The support of the inventory at the cut when unbooked executions or
+/// protective reduce-only fills leave it undetermined (§2): every plan is
+/// valued at each inventory of it, paired with the baseline there, and
+/// its B is the least over them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutcomeSupport {
-    /// The support of the inventory at the cut when unbooked executions or
-    /// protective reduce-only fills leave it undetermined, lots: every
-    /// inventory in it is valued.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub inventory: Option<[i64; 2]>,
-    /// Valuations per candidate: the ends of the two sides' supports.
+    /// Lots added to the booked inventory, [lower, upper].
+    pub inventory: [i64; 2],
+    /// Inventories valued per plan.
     pub valuations: u32,
-    /// The chosen action's value was a range over joint command states.
-    pub joint_states_open: bool,
 }
 
-
-
-
-
-
-
-
-
-
-
-
-fn zero_u64(value: &u64) -> bool {
-    *value == 0
-}
 
 
 
