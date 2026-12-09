@@ -735,7 +735,7 @@ enum Job {
 /// the model and of the reference that does not move with the cut alone.
 /// While these are unchanged and the reference in force serves, another pass
 /// would rebuild what is already published; the Core cut advancing is not by
-/// itself a reason to solve (final design K0, K5).
+/// itself a reason to solve (final design §6.2: publication driven by evidence).
 #[derive(PartialEq)]
 struct Dependencies {
     /// The public market law (parameters and the cut it is trained through).

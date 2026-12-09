@@ -1,5 +1,5 @@
 //! Read-only reconciliation of an operating period between two committed
-//! reconciliation cuts of the Core WAL (final design §17 信息与账务): the
+//! reconciliation cuts of the Core WAL (SYSTEM_INVARIANTS 信息与账务): the
 //! exact ledger trading cash change recomputed from booked fills, fees,
 //! Funding and other trading cash; each cut's position valued at its
 //! Official Mark, so the trading wealth change is that cash change plus the
@@ -74,7 +74,7 @@ pub struct Report {
     pub booked_other_trading_cash_18: i128,
     pub booked_capital_receipts: usize,
     pub booked_external_capital_18: i128,
-    /// Realized rates per elapsed second (final design §14.1), money units.
+    /// Realized rates per elapsed second (final design §6.3 报告), money units.
     pub maker_notional_rate: f64,
     pub net_profit_rate: f64,
     /// Net trading cash change per unit of recorded turnover, including exits.
@@ -87,7 +87,7 @@ pub struct Report {
     pub unresolved_evidence: Vec<&'static str>,
     /// The service identity of the run that wrote the closing cut.
     pub service_identity: Option<mm_core::engine::ServiceIdentity>,
-    /// Every command created in the period, one row each (R3 §17 分阶段
+    /// Every command created in the period, one row each (IMPLEMENTATION_STATUS 分阶段
     /// 「实际普通经营」): decision → Prepared → durable Attempt → send →
     /// receipt → fills → exit or residual obligation → fees and cash.
     pub commands: Vec<CommandRow>,

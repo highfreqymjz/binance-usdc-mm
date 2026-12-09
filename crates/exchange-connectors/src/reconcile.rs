@@ -166,7 +166,7 @@ fn matched_receipt(
     }
     // A generation took effect when it entered the book, and the order
     // record states that exchange time, so a generation whose private event
-    // is late or never arrives still has its effect time (final design §6).
+    // is late or never arrives still has its effect time (SYSTEM_INVARIANTS §2).
     // A new order's record gives its entry. An amendment's gives the time of
     // the record's last change: the amendment itself while nothing has
     // executed since the fills the Core has booked, a later fill otherwise

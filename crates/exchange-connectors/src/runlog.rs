@@ -250,7 +250,7 @@ pub enum Reason {
     FeeScheduleExpired,
     // Added with the deadman renewal interval.
     DeadmanRenewalLost,
-    // Added with the full-chain stage marks (final design §12.3).
+    // Added with the full-chain stage marks (final design §6.3 receive→commit→decide→Attempt→send→ACK).
     LatencyReceiveToDecode,
     LatencyReceiveToBook,
     LatencyReceiveToObserve,

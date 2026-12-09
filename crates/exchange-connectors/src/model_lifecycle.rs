@@ -1,4 +1,4 @@
-//! The Trader's model lifecycle (final design §10, §11): install the model
+//! The Trader's model lifecycle (final design §6.2): install the model
 //! and the control snapshot the in-process learning host releases, retire a
 //! faulted epoch after its obligations settle, re-form the market memory
 //! when coverage returns, and report the phase. The Trader evaluates
