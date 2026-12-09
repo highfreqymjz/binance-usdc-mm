@@ -219,6 +219,20 @@ pub enum CandidateKind {
         price_ticks: i64,
         total_lots: i64,
     },
+    /// A joint command plan: at most one leg per side (§2 A3 joint
+    /// enumeration over Post, Cancel and Amend on both sides).
+    Joint {
+        legs: Vec<JointLeg>,
+    },
+}
+
+/// One side's command of a joint candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointLeg {
+    Post { side: i8, price_ticks: i64, lots: i64 },
+    Cancel { order_id: u64 },
+    Amend { order_id: u64, price_ticks: i64, total_lots: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -408,15 +422,16 @@ impl DesiredState {
 
     fn propose(&self, inputs: &ControlInputs<'_>, candidate: &Candidate) -> Result<Self> {
         let mut target = self.clone();
-        let (quote, extra) = match candidate.kind {
+        let (quote, extra) = match &candidate.kind {
             CandidateKind::Keep => return Ok(target),
-            CandidateKind::Cancel { order_id } => {
+            CandidateKind::Joint { legs } => return self.propose_joint(inputs, candidate, legs),
+            &CandidateKind::Cancel { order_id } => {
                 let index = self.working_order_index(inputs, order_id)?;
                 target.orders.remove(index);
                 // The old order remains executable until cancellation is confirmed.
                 return Ok(target);
             }
-            CandidateKind::Post {
+            &CandidateKind::Post {
                 side,
                 price_ticks,
                 lots,
@@ -443,7 +458,7 @@ impl DesiredState {
                     lots,
                 )
             }
-            CandidateKind::PostPair {
+            &CandidateKind::PostPair {
                 first_side,
                 first_price_ticks,
                 first_lots,
@@ -501,7 +516,7 @@ impl DesiredState {
                 target.orders.sort_unstable_by_key(|quote| (quote.key.id, quote.key.generation));
                 return Ok(target);
             }
-            CandidateKind::Amend {
+            &CandidateKind::Amend {
                 order_id,
                 price_ticks,
                 total_lots,
@@ -558,6 +573,73 @@ impl DesiredState {
         Ok(target)
     }
 
+    /// A joint target: each leg moves its own side, against the commands
+    /// of the plan in order (one per leg), with the reachable inventory
+    /// widened by every added lot.
+    fn propose_joint(&self, inputs: &ControlInputs<'_>, candidate: &Candidate, legs: &[JointLeg]) -> Result<Self> {
+        if legs.is_empty() || legs.len() > 2 || legs.len() != candidate.plan.commands.len() {
+            return Err("joint target has no command per leg".into());
+        }
+        let mut target = self.clone();
+        let mut touched = [false; 2];
+        for (leg, command) in legs.iter().zip(&candidate.plan.commands) {
+            let (quote, extra) = match (leg, &command.action) {
+                (&JointLeg::Cancel { order_id }, Action::Cancel { key }) if key.id == order_id => {
+                    let index = target.working_order_index(inputs, order_id)?;
+                    let removed = target.orders.remove(index);
+                    let side = usize::from(removed.side > 0);
+                    if std::mem::replace(&mut touched[side], true) {
+                        return Err("joint target moves one side twice".into());
+                    }
+                    continue;
+                }
+                (&JointLeg::Post { side, price_ticks, lots }, Action::Post { key, side: s, price, lots: l })
+                    if (side, price_ticks, lots) == (*s, *price, *l) =>
+                {
+                    if target.orders.iter().any(|order| order.key.id == key.id) {
+                        return Err("joint post reuses a working order identity".into());
+                    }
+                    (DesiredQuote { key: *key, side, price_ticks, remaining_lots: lots }, lots)
+                }
+                (&JointLeg::Amend { order_id, price_ticks, total_lots }, Action::Amend { key, new_generation, price, total_lots: t })
+                    if key.id == order_id && (price_ticks, total_lots) == (*price, *t) =>
+                {
+                    let index = target.working_order_index(inputs, order_id)?;
+                    let previous = target.orders.remove(index);
+                    let filled = inputs.orders.iter()
+                        .find(|order| order.order_id == order_id && order.generation == previous.key.generation)
+                        .ok_or("missing amendment working order")?.filled_lots;
+                    let remaining_lots = total_lots.checked_sub(filled).ok_or("amendment quantity overflow")?;
+                    if *new_generation != previous.key.generation.checked_add(1).ok_or("order generation overflow")? {
+                        return Err("joint amendment skips a generation".into());
+                    }
+                    let extra = remaining_lots.saturating_sub(previous.remaining_lots).max(0);
+                    (DesiredQuote {
+                        key: OrderKey { id: order_id, generation: *new_generation },
+                        side: previous.side, price_ticks, remaining_lots,
+                    }, extra)
+                }
+                _ => return Err("joint target leg differs from its command".into()),
+            };
+            if !matches!(quote.side, -1 | 1) || quote.price_ticks <= 0 || quote.remaining_lots <= 0 {
+                return Err("invalid desired quote".into());
+            }
+            let side = usize::from(quote.side > 0);
+            if std::mem::replace(&mut touched[side], true) || target.orders.iter().any(|other| other.side == quote.side) {
+                return Err("joint target exceeds one quote per side".into());
+            }
+            target.reachable_inventory_lots[side] = target.reachable_inventory_lots[side]
+                .checked_add(i64::from(quote.side) * extra)
+                .ok_or("desired exposure overflow")?;
+            target.orders.push(quote);
+        }
+        if target.orders.len() > 2 {
+            return Err("ordinary target exceeds one quote per side".into());
+        }
+        target.orders.sort_unstable_by_key(|quote| (quote.key.id, quote.key.generation));
+        Ok(target)
+    }
+
     fn working_order_index(&self, inputs: &ControlInputs<'_>, order_id: u64) -> Result<usize> {
         if inputs
             .pending
@@ -598,45 +680,38 @@ impl DesiredState {
             .iter()
             .filter(|quote| !working.orders.contains(quote))
             .collect();
+        // Per side: nothing, a Post, a Cancel, or an Amend of the same order.
         let mut actions = Vec::with_capacity(expected.commands.len());
-        match (removed.as_slice(), added.as_slice()) {
-            ([], []) => {}
-            ([], [first]) => actions.push(Action::Post {
-                key: first.key.clone(),
-                side: first.side,
-                price: first.price_ticks,
-                lots: first.remaining_lots,
-            }),
-            ([], [first, second]) if first.side != second.side => {
-                actions.extend([first, second].into_iter().map(|quote| Action::Post {
+        for side in [1i8, -1] {
+            let old: Vec<_> = removed.iter().filter(|quote| quote.side == side).collect();
+            let new: Vec<_> = added.iter().filter(|quote| quote.side == side).collect();
+            match (old.as_slice(), new.as_slice()) {
+                ([], []) => {}
+                ([], [quote]) => actions.push(Action::Post {
                     key: quote.key.clone(),
                     side: quote.side,
                     price: quote.price_ticks,
                     lots: quote.remaining_lots,
-                }));
+                }),
+                ([quote], []) => actions.push(Action::Cancel { key: quote.key.clone() }),
+                ([old], [new]) if old.key.id == new.key.id => {
+                    let working_order = inputs
+                        .orders
+                        .iter()
+                        .find(|order| order.order_id == old.key.id && order.generation == old.key.generation)
+                        .ok_or("desired amendment has no working order generation")?;
+                    actions.push(Action::Amend {
+                        key: old.key.clone(),
+                        new_generation: new.key.generation,
+                        price: new.price_ticks,
+                        total_lots: new
+                            .remaining_lots
+                            .checked_add(working_order.filled_lots)
+                            .ok_or("desired amendment total overflow")?,
+                    });
+                }
+                _ => return Err("desired order set has no evaluated command transition".into()),
             }
-            ([quote], []) => actions.push(Action::Cancel {
-                key: quote.key.clone(),
-            }),
-            ([old], [new]) if old.key.id == new.key.id && old.side == new.side => {
-                let working_order = inputs
-                    .orders
-                    .iter()
-                    .find(|order| {
-                        order.order_id == old.key.id && order.generation == old.key.generation
-                    })
-                    .ok_or("desired amendment has no working order generation")?;
-                actions.push(Action::Amend {
-                    key: old.key.clone(),
-                    new_generation: new.key.generation,
-                    price: new.price_ticks,
-                    total_lots: new
-                        .remaining_lots
-                        .checked_add(working_order.filled_lots)
-                        .ok_or("desired amendment total overflow")?,
-                });
-            }
-            _ => return Err("desired order set has no evaluated command transition".into()),
         }
         if expected.commands.len() != actions.len()
             || expected.commands.iter().any(|command| !actions.contains(&command.action))
@@ -1241,6 +1316,11 @@ fn candidate_label(kind: &CandidateKind) -> String {
             price_ticks,
             total_lots,
         } => format!("amend-{order_id}-{price_ticks}-{total_lots}"),
+        CandidateKind::Joint { ref legs } => legs.iter().map(|leg| match *leg {
+            JointLeg::Post { side, price_ticks, lots } => format!("post-{side}-{price_ticks}-{lots}"),
+            JointLeg::Cancel { order_id } => format!("cancel-{order_id}"),
+            JointLeg::Amend { order_id, price_ticks, total_lots } => format!("amend-{order_id}-{price_ticks}-{total_lots}"),
+        }).collect::<Vec<_>>().join("+"),
     }
 }
 

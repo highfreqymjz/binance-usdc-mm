@@ -171,6 +171,10 @@ pub(crate) struct ValueRead {
     pub weights: Vec<(usize, f64)>,
     pub span_error: f64,
     pub enclosure: f64,
+    /// Span of the values over the available rows at the nodes read: a
+    /// mass e of the state law that is not resolved moves the read by at
+    /// most e times it.
+    pub span: f64,
 }
 
 impl PublishedValue {
@@ -210,7 +214,13 @@ impl PublishedValue {
                 + 4.0 * EPS * (a.abs() + b.abs());
             (value, error)
         };
-        Ok(ValueRead { value, weights, span_error, enclosure: piece.enclosure })
+        let node_span = |node: &NodeValue| {
+            let (low, high) = node.values.iter().zip(&piece.values.available).filter(|(_, available)| **available)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (value, _)| (low.min(*value), high.max(*value)));
+            if low <= high { high - low } else { 0.0 }
+        };
+        let span = node_span(&nodes[upper]).max(node_span(&nodes[upper.saturating_sub(1)]));
+        Ok(ValueRead { value, weights, span_error, enclosure: piece.enclosure, span })
     }
 }
 
@@ -763,14 +773,14 @@ pub(crate) fn requests_reward(requests: u32, constraints: &OperatingConstraints)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::control::kernel::generator::{PredictedEvent, tests::{base, economics}};
     use crate::control::kernel::joint_fill::{CommandKind, Effect, Order, tests::test_contract};
     use crate::control::reward::MakerFee;
     use crate::joint::control::OrderKey;
 
-    struct Law(Box<dyn Fn(&ModelState) -> Vec<PredictedEvent>>);
+    pub(crate) struct Law(Box<dyn Fn(&ModelState) -> Vec<PredictedEvent>>);
     impl EventLaw for Law {
         fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
             out.extend((self.0)(state));
@@ -786,7 +796,7 @@ mod tests {
     /// price); commands resolve at 10/s (Post installs at the front,
     /// Cancel removes, Reduce sweeps at the touch); with `ticks`, an
     /// observed public message that changes nothing arrives at 1/s.
-    fn law(fill: f64, ticks: bool) -> Law {
+    pub(crate) fn law(fill: f64, ticks: bool) -> Law {
         Law(Box::new(move |state: &ModelState| {
             let core = &state.core;
             let mut out = Vec::new();
@@ -842,7 +852,7 @@ mod tests {
         }
     }
 
-    fn disposal_economics(contract: &crate::contracts::Contract) -> RowEconomics<'static> {
+    pub(crate) fn disposal_economics(contract: &crate::contracts::Contract) -> RowEconomics<'static> {
         let mut disposal = economics(contract, &crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] });
         disposal.pricing.taker_fee = Some(MakerFee::taker(contract, 1_000_000).unwrap());
         disposal

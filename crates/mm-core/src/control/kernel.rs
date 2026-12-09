@@ -2779,7 +2779,7 @@ mod private_projection_tests {
 /// sided quotes, a partly filled order and a Post in flight, each through
 /// `InventoryReview::live` and `economic_core_review_from`.
 #[cfg(test)]
-mod end_to_end_tests {
+pub(crate) mod end_to_end_tests {
     use super::*;
     use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw, Parameters};
     use super::super::model::{
@@ -2788,7 +2788,7 @@ mod end_to_end_tests {
         QueueRemovalLaw, Watermark,
     };
 
-    const NOW: u64 = 1_000_000_000_000;
+    pub(crate) const NOW: u64 = 1_000_000_000_000;
     const REVIEW: u64 = NOW + 1_000_000_000;
     const OPERATING_END: u64 = NOW + 10_000_000_000;
 
@@ -2895,20 +2895,20 @@ mod end_to_end_tests {
         }
     }
 
-    struct Facts {
-        contract: crate::contracts::Contract,
-        mark: crate::facts::OfficialMark,
-        risk: super::super::mark_risk::OfficialMarkRiskEvidence,
-        funding: super::super::snapshot::HorizonFundingEvidence,
-        book: crate::facts::Book,
-        ticker: crate::facts::Ticker,
-        law: MarketLaw,
-        execution: ExecutionLaw,
-        support: MarketSupport,
-        constraints: super::super::reward::OperatingConstraints,
+    pub(crate) struct Facts {
+        pub(crate) contract: crate::contracts::Contract,
+        pub(crate) mark: crate::facts::OfficialMark,
+        pub(crate) risk: super::super::mark_risk::OfficialMarkRiskEvidence,
+        pub(crate) funding: super::super::snapshot::HorizonFundingEvidence,
+        pub(crate) book: crate::facts::Book,
+        pub(crate) ticker: crate::facts::Ticker,
+        pub(crate) law: MarketLaw,
+        pub(crate) execution: ExecutionLaw,
+        pub(crate) support: MarketSupport,
+        pub(crate) constraints: super::super::reward::OperatingConstraints,
     }
 
-    fn facts(own_at_touch: [i64; 2]) -> Facts {
+    pub(crate) fn facts(own_at_touch: [i64; 2]) -> Facts {
         let mut contract = joint_fill::tests::test_contract();
         contract.price_band = Some(crate::rules::PriceBand { multiplier_up: 110, multiplier_down: 90, multiplier_decimals: 2 });
         let units = contract.limits.units.clone();
@@ -2960,7 +2960,7 @@ mod end_to_end_tests {
         }
     }
 
-    fn cut<'a>(
+    pub(crate) fn cut<'a>(
         facts: &'a Facts,
         inventory: i64,
         orders: Vec<super::super::execution::OrderBelief>,

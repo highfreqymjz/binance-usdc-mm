@@ -1,0 +1,317 @@
+//! The live decision on the one published value (final design §2, §5.1;
+//! #407 A3): every legal joint plan at the cut — Keep, and per side Post,
+//! Cancel or Amend at the best or inside the spread with every legal size
+//! (`reference::candidates`, direct enumeration) — is staged
+//! (`pipeline::stage`: the post-submission state law S_a and the reward j_a
+//! of its requests) and valued on the release table:
+//!
+//!   Q(a) = j_a + Σ_j w_a(j) V_j(now),   A(a) = Q(a) − Q(Keep),
+//!   ε(a) = ‖w_a − w_Keep‖₁ E_V / 2 + (e_a + e_Keep)·span(V) + rounding,
+//!   B(a) = A(a) − ε(a),
+//!
+//! E_V the span error of the values read (tails, interpolation), e the
+//! staged phase posteriors' truncation mass. The plan of largest positive
+//! B is chosen; with none, Keep. ε is numerical only: the reward
+//! enclosures of the model are not an approximation of it
+//! (`publication::ValueRead::enclosure`).
+
+use super::interval::Interval;
+use super::inventory::SolverWork;
+use super::kernel::generator::{ModelState, Observable};
+use super::kernel::joint_fill::{Change, CommandKind};
+use super::pipeline::{CommandPhases, Staged, core_cut_state, stage};
+use super::publication::PublishedValue;
+use super::reference::{Domain, candidates, materialize};
+use super::reward::OperatingConstraints;
+use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg};
+use super::value::action_difference_error;
+use crate::Result;
+use crate::joint::control::{Action, Command, OrderKey, Plan};
+
+const EPS: f64 = f64::EPSILON;
+
+/// The laws a decision stages with, shared by the release exposure and
+/// the decision itself.
+pub(crate) struct DecisionLaw<'a> {
+    pub phases: &'a CommandPhases<'a>,
+    /// The cut's public condition leaf (`pipeline::cut_condition`).
+    pub condition: usize,
+    pub domain: Domain,
+    pub constraints: &'a OperatingConstraints,
+}
+
+/// One valued plan.
+#[derive(Clone, Debug)]
+pub(crate) struct Valued {
+    pub candidate: Candidate,
+    pub q: f64,
+    /// A(a) and ε(a) against Keep (0 and 0 for Keep itself).
+    pub advantage: f64,
+    pub error: f64,
+    /// The reward enclosures' span bound on the values read.
+    pub enclosure: f64,
+}
+
+impl Valued {
+    pub(crate) fn bound(&self) -> f64 {
+        self.advantage - self.error
+    }
+}
+
+/// Candidates not valued, with the reason.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Selection {
+    /// Keep first.
+    pub valued: Vec<Valued>,
+    pub omitted: Vec<(Candidate, String)>,
+    /// Index into `valued` of the largest positive B; None: Keep.
+    pub choice: Option<usize>,
+}
+
+/// The Core plan of a relative plan at the cut: model Send changes mapped
+/// to Core commands with fresh Core order and command identities.
+fn core_plan(cut: &ControlInputs<'_>, changes: &[Change]) -> Result<Candidate> {
+    let mut commands = Vec::with_capacity(changes.len());
+    let mut legs = Vec::with_capacity(changes.len());
+    let mut order_id = cut.next_order_id;
+    let mut command_id = cut.next_command_id;
+    let mut risk_increasing = false;
+    for change in changes {
+        let Change::Send { side, command } = *change else {
+            return Err("a decision plan holds only command sends".into());
+        };
+        let core_side: i8 = if side == 0 { 1 } else { -1 };
+        let (action, leg) = match command.kind {
+            CommandKind::Post => {
+                let requested = command.replacement.ok_or("a Post without its order")?;
+                let lots = i64::try_from(requested.lots).map_err(|_| "Post lots overflow")?;
+                let key = OrderKey { id: order_id, generation: 0 };
+                order_id = order_id.checked_add(1).ok_or("order identity overflow")?;
+                risk_increasing = true;
+                (
+                    Action::Post { key, side: core_side, price: requested.price_ticks, lots },
+                    JointLeg::Post { side: core_side, price_ticks: requested.price_ticks, lots },
+                )
+            }
+            CommandKind::Cancel => (Action::Cancel { key: command.key }, JointLeg::Cancel { order_id: command.key.id }),
+            CommandKind::Amend { previous_generation } => {
+                let requested = command.replacement.ok_or("an Amend without its order")?;
+                let order = cut.orders.iter()
+                    .find(|order| order.order_id == command.key.id && order.generation == previous_generation)
+                    .ok_or("an amendment names no Core order generation")?;
+                let remaining = i64::try_from(requested.lots).map_err(|_| "Amend lots overflow")?;
+                let total_lots = remaining.checked_add(order.filled_lots).ok_or("Amend total overflow")?;
+                risk_increasing = true;
+                (
+                    Action::Amend {
+                        key: OrderKey { id: command.key.id, generation: previous_generation },
+                        new_generation: command.key.generation,
+                        price: requested.price_ticks,
+                        total_lots,
+                    },
+                    JointLeg::Amend { order_id: command.key.id, price_ticks: requested.price_ticks, total_lots },
+                )
+            }
+            CommandKind::Reduce => return Err("a protective reduction is not an economic decision".into()),
+        };
+        commands.push(Command { id: command_id, after_ack: Vec::new(), action });
+        command_id = command_id.checked_add(1).ok_or("command identity overflow")?;
+        legs.push(leg);
+    }
+    Ok(Candidate {
+        label_style: CandidateLabelStyle::Action,
+        kind: CandidateKind::Joint { legs },
+        plan: Plan { commands },
+        risk_increasing,
+    })
+}
+
+/// Whether the cut's mandate admits a plan's commands: per-side Post
+/// capacity, Amend and Cancel permissions (the engine's quote gate checks
+/// the rest through `legal`).
+fn mandate_admits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
+    plan.commands.iter().all(|command| match &command.action {
+        Action::Post { side, lots, .. } => {
+            let capacity = if *side > 0 { cut.bid_lots } else { cut.ask_lots };
+            capacity.is_some_and(|capacity| *lots <= capacity)
+        }
+        Action::Amend { .. } => cut.amend_allowed,
+        Action::Cancel { .. } => cut.cancel_allowed,
+        Action::Reduce { .. } => false,
+    })
+}
+
+/// Every legal joint plan at the cut with its staged law (Keep first;
+/// a plan whose staging is Unknown is omitted with the reason, Keep's
+/// Unknown is the decision's).
+fn staged_candidates(
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
+) -> Result<(Vec<(Candidate, Staged)>, Vec<(Candidate, String)>)> {
+    let tick = cut.tick_atoms;
+    let (mut core, _) = core_cut_state(cut)?;
+    core.market = law.condition;
+    let observed = Observable::of(&ModelState { core, phase: [0; 2] });
+    let plans = candidates(&observed, &law.domain, tick)?;
+    work.charge(plans.len())?;
+    let mut staged = Vec::with_capacity(plans.len());
+    let mut omitted = Vec::new();
+    for plan in plans {
+        let changes = materialize(&observed, &plan, tick)?;
+        let candidate = if changes.is_empty() {
+            Candidate { label_style: CandidateLabelStyle::Keep, kind: CandidateKind::Keep, plan: Plan::default(), risk_increasing: false }
+        } else {
+            core_plan(cut, &changes)?
+        };
+        let keep = candidate.plan.commands.is_empty();
+        if !keep {
+            if !mandate_admits(cut, &candidate.plan) {
+                omitted.push((candidate, "the mandate does not admit the plan".into()));
+                continue;
+            }
+            if let Err(reason) = legal(&candidate.plan) {
+                omitted.push((candidate, reason));
+                continue;
+            }
+        }
+        match stage(cut, law.condition, (!keep).then_some(&candidate.plan), law.phases, work) {
+            Ok(mut law) => {
+                for (state, _) in &mut law.states {
+                    *state = ModelState::normalized(state.core, state.phase, None);
+                }
+                staged.push((candidate, law));
+            }
+            Err(reason) if reason.starts_with("Unknown") && !keep => omitted.push((candidate, reason)),
+            Err(reason) => return Err(reason),
+        }
+    }
+    Ok((staged, omitted))
+}
+
+/// The decision exposure a release serves: the post-submission states of
+/// every legal plan at the cut, each plan's law with weight one.
+pub(crate) fn exposure(
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
+) -> Result<Vec<(ModelState, f64)>> {
+    let (staged, _) = staged_candidates(cut, law, legal, work)?;
+    let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
+    for (_, staged) in staged {
+        let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
+        for (state, mass) in staged.states {
+            if mass > 0.0 {
+                *points.entry(state).or_insert(0.0) += mass / total;
+            }
+        }
+    }
+    Ok(points.into_iter().collect())
+}
+
+/// Value every legal joint plan at the cut and select (module doc).
+pub(crate) fn decide(
+    cut: &ControlInputs<'_>,
+    law: &DecisionLaw<'_>,
+    published: &PublishedValue,
+    legal: &dyn Fn(&Plan) -> Result<()>,
+    work: &mut dyn SolverWork,
+) -> Result<Selection> {
+    let tick = cut.tick_atoms;
+    let (staged, omitted) = staged_candidates(cut, law, legal, work)?;
+    let mut selection = Selection { omitted, ..Selection::default() };
+    let mut keep: Option<(f64, Vec<(usize, f64)>, f64, f64)> = None;
+    for (candidate, staged) in staged {
+        let read = match published.read(&staged.states, cut.now_ns, tick) {
+            Ok(read) => read,
+            Err(reason) if reason.starts_with("Unknown") && !candidate.plan.commands.is_empty() => {
+                selection.omitted.push((candidate, reason));
+                continue;
+            }
+            Err(reason) => return Err(reason),
+        };
+        let immediate = law.constraints.score(&staged.immediate)?;
+        let q = immediate.midpoint() + read.value;
+        let rounding_scale = immediate.width() / 2.0;
+        match &keep {
+            None => {
+                if !candidate.plan.commands.is_empty() {
+                    return Err("the first candidate is not Keep".into());
+                }
+                keep = Some((q, read.weights.clone(), read.span_error, staged.error * read.span));
+                selection.valued.push(Valued { candidate, q, advantage: 0.0, error: 0.0, enclosure: read.enclosure });
+            }
+            Some((keep_q, keep_weights, keep_span_error, keep_truncation)) => {
+                let span_error = read.span_error.max(*keep_span_error);
+                let other = staged.error * read.span + keep_truncation + rounding_scale
+                    + 4.0 * EPS * (q.abs() + keep_q.abs());
+                let error = action_difference_error(&read.weights, keep_weights, span_error, other)?;
+                selection.valued.push(Valued {
+                    candidate, q, advantage: q - keep_q, error, enclosure: read.enclosure,
+                });
+            }
+        }
+    }
+    selection.choice = selection.valued.iter().enumerate().skip(1)
+        .filter(|(_, valued)| valued.bound() > 0.0)
+        .max_by(|a, b| a.1.bound().total_cmp(&b.1.bound()))
+        .map(|(index, _)| index);
+    Ok(selection)
+}
+
+/// The advantage interval of a valued plan as the decision records it.
+pub(crate) fn advantage_interval(valued: &Valued) -> Result<Interval> {
+    Interval::new(valued.advantage - valued.error, valued.advantage + valued.error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::kernel::end_to_end_tests::{NOW, cut, facts};
+    use crate::control::kernel::generator::tests::economics;
+    use crate::control::kernel::phases::PhaseLaw;
+    use crate::control::publication::{ReleaseInputs, build, tests::{disposal_economics, law}};
+    use crate::control::reference::ReferencePolicy;
+
+    /// From a flat cut with frequent fills, the release built on the
+    /// cut's own decision exposure values every legal joint plan; the
+    /// chosen plan has the largest positive B and quotes both sides (the
+    /// round trip earns the spread less fees and requests), Keep is the
+    /// baseline with A = 0, and every valued plan's B ≤ its A.
+    #[test]
+    fn decision_on_the_release_quotes_both_sides_where_the_round_trip_pays() {
+        let facts = facts([0, 0]);
+        let cut = cut(&facts, 0, Vec::new(), Vec::new());
+        let unanswered: std::result::Result<PhaseLaw, String> =
+            Ok(PhaseLaw { immediate: [0.0; 3], phases: Vec::new(), breakpoints: Vec::new() });
+        let phases = CommandPhases { laws: [&unanswered, &unanswered, &unanswered] };
+        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
+        let decision_law = DecisionLaw {
+            phases: &phases, condition: 0, domain: Domain { quote_sides: [true; 2], maximum_inventory_lots: 1 },
+            constraints: &constraints,
+        };
+        let legal = |_: &Plan| Ok(());
+        let exposure = exposure(&cut, &decision_law, &legal, &mut usize::MAX.clone()).unwrap();
+        // Keep, 2 bid prices, 2 ask prices, and the non-crossing pairs.
+        assert!(exposure.len() > 4);
+        let ordinary = economics(&facts.contract, &constraints);
+        let disposal = disposal_economics(&facts.contract);
+        let events = law(5.0, true);
+        let inputs = ReleaseInputs {
+            law: &events, economics: &ordinary, disposal_economics: &disposal, contract: &facts.contract,
+            exposure: &exposure, now_ns: NOW, operating_end_ns: NOW + 20_000_000_000, cutoff_ns: NOW + 20_000_000_000,
+            funding: &[], after_cutoff: None, budget: 1e-3,
+            domain: Domain { quote_sides: [true; 2], maximum_inventory_lots: 1 }, reference: ReferencePolicy::default(),
+        };
+        let published = build(&inputs, &mut usize::MAX.clone()).unwrap();
+        let selection = decide(&cut, &decision_law, &published, &legal, &mut usize::MAX.clone()).unwrap();
+        assert!(selection.omitted.is_empty(), "{:?}", selection.omitted);
+        assert!(matches!(selection.valued[0].candidate.kind, CandidateKind::Keep));
+        assert_eq!((selection.valued[0].advantage, selection.valued[0].error), (0.0, 0.0));
+        assert!(selection.valued.iter().all(|valued| valued.error >= 0.0 && valued.bound() <= valued.advantage));
+        let chosen = &selection.valued[selection.choice.expect("a positive plan")];
+        let best = selection.valued.iter().skip(1).map(Valued::bound).fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(chosen.bound(), best);
+        let CandidateKind::Joint { legs } = &chosen.candidate.kind else { panic!("{:?}", chosen.candidate) };
+        assert!(legs.len() == 2 && legs.iter().all(|leg| matches!(leg, JointLeg::Post { .. })), "{legs:?}");
+        // Core identities: fresh order and command ids from the cut.
+        let ids: Vec<u64> = chosen.candidate.plan.commands.iter().map(|command| command.id).collect();
+        assert_eq!(ids, vec![10, 11]);
+    }
+}
