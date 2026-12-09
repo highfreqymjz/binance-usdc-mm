@@ -54,9 +54,205 @@ pub(crate) fn reduce_for_available(
     Err(refused)
 }
 
+/// The authorized disposal's next action at an observed model state (final
+/// design §5.2): the action Core itself would send there, from the same
+/// `reduce_for_available` rule, so the terminal value G prices only actions
+/// Core executes. Order sides follow the model: 0 buys (a short position),
+/// 1 sells (a long one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisposalAction {
+    /// Flat: nothing remains to dispose.
+    Settled,
+    /// Core sends no Reduce at this observation, for this reason (Core's
+    /// own refusal code). The position stays exposed until the next
+    /// observable trigger; the model must not price a Reduce here.
+    Refused(&'static str),
+    /// Reduce-only IOC limit at the opposite touch of the observed BBO
+    /// (`price_ticks`): it never rests (`touch_limit_fill`).
+    TouchLimit { side: usize, lots: u64, price_ticks: i64 },
+    /// Reduce-only market order, swept through the disposal depth law.
+    Market { side: usize, lots: u64 },
+}
+
+/// The disposal action with the whole position available: the model
+/// disposal reduces only once no own order or command can still execute
+/// (Core subtracts its same-side obligations the same way, and refuses with
+/// an opposite one). The touch is the observed economic BBO: the model
+/// state carries no other book, and Core's covered depth touch equals it
+/// whenever both are current. No BBO is an unusable book for Core too.
+pub fn disposal_action(
+    contract: &Contract, inventory_lots: i64, economic_bbo_atoms: Option<[i64; 2]>,
+) -> crate::Result<DisposalAction> {
+    if inventory_lots == 0 {
+        return Ok(DisposalAction::Settled);
+    }
+    let units = contract.units();
+    let available = inventory_lots.checked_abs()
+        .and_then(|lots| lots.checked_mul(units.lot))
+        .ok_or("disposal position overflow")?;
+    // Core's sides: positive buys. A long position sells.
+    let core_side: i8 = if inventory_lots > 0 { -1 } else { 1 };
+    let touch = || match economic_bbo_atoms {
+        None => ReduceTouch::UnusableBook,
+        Some([bid, ask]) => ReduceTouch::PriceAtoms(if core_side < 0 { bid } else { ask }),
+    };
+    let side = usize::from(core_side < 0);
+    Ok(match reduce_for_available(contract, core_side, available, touch) {
+        Err(reason) => DisposalAction::Refused(reason),
+        Ok((Action::Reduce { lots, limit, .. }, _)) => {
+            let lots = u64::try_from(lots).map_err(|_| "invalid disposal lots")?;
+            match limit {
+                Some(price_ticks) => DisposalAction::TouchLimit { side, lots, price_ticks },
+                None => DisposalAction::Market { side, lots },
+            }
+        }
+        Ok(_) => return Err("the disposal rule produced a non-Reduce action".into()),
+    })
+}
+
+/// What a touch-limit IOC Reduce does on reaching the venue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TouchFill {
+    /// Lots executed, all at the opposite best price.
+    pub filled_lots: u64,
+    /// Lots the venue expires at once (IOC never rests). They stay in the
+    /// position; the disposal acts on them again only after the next
+    /// observable trigger (this Reduce's own report, a fill report or a
+    /// market event), with the touch current then (`disposal_action`).
+    pub expired_lots: u64,
+    /// Σ over filled lots of the distance from the mid X to the execution
+    /// price, in ticks: the `cost_ticks` of `Change::Reduction`. The
+    /// official taker fee is added on top by the taker reduction economics
+    /// (`Pricing::taker_reduction`: −q·cost·tick − taker fee), never omitted.
+    pub cost_ticks: f64,
+}
+
+/// The reduction a touch-limit IOC makes at the effect state: `side` 1 sells
+/// into the bids, 0 buys from the asks, at `limit_ticks` or better.
+/// `touch_lots` are the external lots at the best [bid, ask].
+///
+/// - The opposite best no longer reaches the limit: nothing fills, all
+///   `lots` expire.
+/// - It sits at the limit: f = min(lots, touch lots) at that price.
+/// - It improved past the limit: the best level fills first; if the order
+///   is larger than it, the levels between the best and the limit (not
+///   carried by the model state) would also fill: Unknown, not a guess.
+pub fn touch_limit_fill(
+    side: usize, lots: u64, limit_ticks: i64, economic_bbo_atoms: Option<[i64; 2]>,
+    touch_lots: [Option<u64>; 2], tick_atoms: i64,
+) -> crate::Result<TouchFill> {
+    if side > 1 || lots == 0 || limit_ticks <= 0 || tick_atoms <= 0 {
+        return Err("invalid touch-limit reduction".into());
+    }
+    let [bid, ask] = economic_bbo_atoms.ok_or("Unknown: the touch-limit reduction lacks its economic BBO")?;
+    if bid <= 0 || ask <= bid {
+        return Err("invalid economic BBO for a touch-limit reduction".into());
+    }
+    let limit = limit_ticks.checked_mul(tick_atoms).ok_or("reduction limit overflow")?;
+    let (reaches, improved) = if side == 1 {
+        (bid >= limit, bid > limit)
+    } else {
+        (ask <= limit, ask < limit)
+    };
+    if !reaches {
+        return Ok(TouchFill { filled_lots: 0, expired_lots: lots, cost_ticks: 0.0 });
+    }
+    let available = touch_lots[1 - side]
+        .ok_or("Unknown: the touch-limit reduction lacks the opposite touch depth")?;
+    if improved && lots > available {
+        return Err("Unknown: an improved touch leaves depth up to the limit unresolved".into());
+    }
+    let filled = lots.min(available);
+    // Distance from X = (bid + ask)/2 to the execution price, per lot.
+    let half_spread_ticks = (ask - bid) as f64 / (2.0 * tick_atoms as f64);
+    Ok(TouchFill { filled_lots: filled, expired_lots: lots - filled, cost_ticks: filled as f64 * half_spread_ticks })
+}
+
 /// A settlement credited once, in its native identity and decision-clock support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct BookedFunding {
     pub settlement_ms: u64,
     pub time_support_ns: [u64; 2],
+}
+
+#[cfg(test)]
+mod disposal_rule_tests {
+    //! The model disposal acts exactly as Core: same rule, same sizes,
+    //! same refusals; a touch IOC fills only the touch and expires the rest;
+    //! its economics carry the official taker fee.
+    use super::*;
+    use crate::control::{
+        kernel::joint_fill::{EventPricing, tests::test_contract},
+        reward::{EconomicPrice, MakerFee},
+    };
+
+    #[test]
+    fn the_model_disposal_is_the_reduce_core_sends() {
+        let contract = test_contract();
+        let bbo = Some([100, 102]);
+        // Long 3 sells at the bid, short 2 buys at the ask: as Core does.
+        assert_eq!(disposal_action(&contract, 3, bbo).unwrap(),
+            DisposalAction::TouchLimit { side: 1, lots: 3, price_ticks: 100 });
+        assert_eq!(disposal_action(&contract, -2, bbo).unwrap(),
+            DisposalAction::TouchLimit { side: 0, lots: 2, price_ticks: 102 });
+        let (core, quantity) = reduce_for_available(&contract, -1, 3, || ReduceTouch::PriceAtoms(100)).unwrap();
+        assert_eq!((core, quantity), (Action::Reduce { side: -1, lots: 3, limit: Some(100) }, 3));
+        // Core caps one Reduce at the venue's maximum quantity (10): the
+        // rest waits for the next observable trigger, never one full sweep.
+        assert_eq!(disposal_action(&contract, 15, bbo).unwrap(),
+            DisposalAction::TouchLimit { side: 1, lots: 10, price_ticks: 100 });
+        assert_eq!(disposal_action(&contract, 0, None).unwrap(), DisposalAction::Settled);
+        // No BBO: Core cannot place the limit exit. With market capability
+        // but no market rules Core refuses; without market capability too.
+        assert_eq!(disposal_action(&contract, 3, None).unwrap(), DisposalAction::Refused("missing_market_order_rules"));
+        let mut limit_only = test_contract();
+        limit_only.capabilities.reduce_only_market = false;
+        assert_eq!(disposal_action(&limit_only, 3, None).unwrap(),
+            DisposalAction::Refused("no_usable_book_for_limit_exit"));
+        // Market-only capability with market rules: a market Reduce.
+        let mut market_only = test_contract();
+        market_only.capabilities.reduce_only_limit = false;
+        market_only.market_limits = Some(market_only.limits.clone());
+        assert_eq!(disposal_action(&market_only, 3, bbo).unwrap(), DisposalAction::Market { side: 1, lots: 3 });
+    }
+
+    /// Sell 3 at the bid 100 with 2 external lots there, ask 102: 2 fill
+    /// at 100 (1 tick below X = 101 each, cost 2 ticks), 1 expires. A bid
+    /// that fell below the limit fills nothing; one that improved fills the
+    /// touch only if the order fits in it, else Unknown.
+    #[test]
+    fn a_touch_ioc_fills_the_touch_and_expires_the_rest() {
+        let touch = [Some(2), Some(5)];
+        let fill = touch_limit_fill(1, 3, 100, Some([100, 102]), touch, 1).unwrap();
+        assert_eq!(fill, TouchFill { filled_lots: 2, expired_lots: 1, cost_ticks: 2.0 });
+        let fill = touch_limit_fill(0, 3, 102, Some([100, 102]), touch, 1).unwrap();
+        assert_eq!(fill, TouchFill { filled_lots: 3, expired_lots: 0, cost_ticks: 3.0 });
+        let fill = touch_limit_fill(1, 3, 100, Some([99, 101]), touch, 1).unwrap();
+        assert_eq!(fill, TouchFill { filled_lots: 0, expired_lots: 3, cost_ticks: 0.0 });
+        assert!(touch_limit_fill(1, 3, 100, Some([101, 103]), touch, 1).unwrap_err().to_string().starts_with("Unknown"));
+        let fill = touch_limit_fill(1, 2, 100, Some([101, 103]), touch, 1).unwrap();
+        assert_eq!(fill, TouchFill { filled_lots: 2, expired_lots: 0, cost_ticks: 2.0 });
+        assert!(touch_limit_fill(1, 3, 100, Some([100, 102]), [None, Some(5)], 1).unwrap_err().to_string().starts_with("Unknown"));
+        assert!(touch_limit_fill(1, 3, 100, None, touch, 1).is_err());
+    }
+
+    /// The filled touch lots priced by the production taker reduction:
+    /// 2 lots 1 tick under X = 101 (−0.02 USDC) and the official 10 bp
+    /// taker fee on 2.00 USDC of notional (0.002, rounded to the cent).
+    #[test]
+    fn the_touch_reduction_pays_the_taker_fee() {
+        let contract = test_contract();
+        let pricing = EventPricing {
+            contract: &contract,
+            maker_fee: MakerFee::new(&contract, 1_000_000).unwrap(),
+            taker_fee: Some(MakerFee::taker(&contract, 1_000_000).unwrap()),
+        };
+        let fill = touch_limit_fill(1, 3, 100, Some([100, 102]), [Some(2), Some(5)], 1).unwrap();
+        let x = Some(EconomicPrice::from_bbo_atoms(100, 102).unwrap());
+        let (profit, _) = pricing.taker_reduction(x, 1, fill.filled_lots, fill.cost_ticks).unwrap();
+        let fee = MakerFee::taker(&contract, 1_000_000).unwrap().official_execution(100, 2).unwrap();
+        assert!(fee.upper > 0.0);
+        assert!(profit.upper <= -0.02 - fee.lower + 1e-12, "{profit:?} {fee:?}");
+        assert!(profit.lower >= -0.02 - fee.upper - 0.01 - 1e-12, "{profit:?}");
+    }
 }
