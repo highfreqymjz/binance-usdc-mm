@@ -15,7 +15,7 @@ use super::interval::Interval;
 use crate::{
     RESIDUAL_DECIMALS, Result,
     contracts::Contract,
-    facts::{MARK_EXACT_SCALE, OfficialMark, settled_funding_rate},
+    facts::{MARK_EXACT_SCALE, OfficialMark},
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,12 +82,6 @@ impl AccountingMark {
         Self::from_exact_atoms(mark.exact_atoms()?)
     }
 
-    pub(crate) fn margin_atoms(self) -> Result<i64> {
-        let rounded = self.0 / MARK_ATOM_SCALE + i128::from(self.0 % MARK_ATOM_SCALE != 0);
-        i64::try_from(rounded)
-            .map_err(|_| "Official Mark margin price exceeds native precision".into())
-    }
-
     pub(crate) fn inventory_value(self, contract: &Contract, position_atoms: i64) -> Result<Interval> {
         position_value(contract, position_atoms, self.0, MARK_ATOM_SCALE)
     }
@@ -99,11 +93,6 @@ impl AccountingMark {
         self.inventory_value(contract, position_atoms)?.mul(rate)?.scale(-1.0)
     }
 
-    pub(crate) fn settled_funding_cash(
-        self, contract: &Contract, position_atoms: i64, rate_atoms: i128,
-    ) -> Result<Interval> {
-        self.funding_cash(contract, position_atoms, settled_funding_rate(rate_atoms)?)
-    }
 }
 
 /// The common X/M position basis at one cut. Flat inventory has zero basis
@@ -294,49 +283,6 @@ pub struct ValueVector {
     pub resources: ResourceVector,
 }
 impl ValueVector {
-    pub(super) fn conditional_mixture_with<'a, I>(branches: I, scratch: &mut MixtureScratch) -> Result<Self>
-    where
-        I: Iterator<Item = (Interval, &'a Self)> + Clone,
-    {
-        validate_mixture_mass_iter(branches.clone())?;
-        for (_, value) in branches.clone() {
-            value.validate()?;
-        }
-        Self::validated_conditional_mixture(branches, scratch)
-    }
-
-    /// The same mixture for callers that already validated the probability
-    /// mass of this exact branch law and every branch value.
-    pub(super) fn validated_conditional_mixture<'a, I>(branches: I, scratch: &mut MixtureScratch) -> Result<Self>
-    where
-        I: Iterator<Item = (Interval, &'a Self)> + Clone,
-    {
-        let mut supported = branches.clone().filter(|(p, _)| p.upper > 0.0);
-        let first = supported.next().ok_or("conditional mixture has no supported outcome")?;
-        let mut binary = None;
-        match (supported.next(), supported.next()) {
-            (None, _) => return Ok(first.1.clone()),
-            (Some((p, second)), None) => {
-                binary = Some((BinaryMixture::new(first.0, p)?, first.1, second));
-            }
-            _ => {}
-        }
-        let mut mix = |component: &dyn Fn(&Self) -> Interval| {
-            match binary {
-                Some((weights, left, right)) => weights.enclose(component(left), component(right)),
-                None => scratch.mix(branches.clone(), component),
-            }
-        };
-        Ok(Self {
-            profit: mix(&|value| value.profit)?,
-            running_risk: mix(&|value| value.running_risk)?,
-            resources: [
-                mix(&|value| value.resources[REQUESTS])?,
-                mix(&|value| value.resources[CAPITAL_SECONDS])?,
-            ],
-        })
-    }
-
     pub fn zero() -> Self {
         let zero = Interval::point(0.0);
         Self {
@@ -560,245 +506,6 @@ impl MakerFee {
     pub fn split_lot(&self, price_ticks: i64) -> Option<Interval> {
         self.execution(price_ticks.checked_mul(self.tick_atoms)?, 1)?
             .mul(Interval::from_integer(i128::from(self.lot_atoms))).ok()
-    }
-}
-
-#[derive(Default)]
-pub(super) struct MixtureScratch {
-    endpoints: Vec<(Interval, f64)>,
-    suffix_mass: Vec<f64>,
-}
-
-impl MixtureScratch {
-
-
-    fn mix<T, I>(&mut self, branches: I, component: impl Fn(T) -> Interval + Copy) -> Result<Interval>
-    where
-        I: Iterator<Item = (Interval, T)> + Clone,
-    {
-        mixture_component_iter(branches, component, &mut self.endpoints, &mut self.suffix_mass)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct BinaryMixture {
-    left_upper: f64,
-    right_upper: f64,
-}
-
-impl BinaryMixture {
-    fn new(left: Interval, right: Interval) -> Result<Self> {
-        let one = Interval::point(1.0);
-        Ok(Self {
-            left_upper: left.upper.min(one.sub(Interval::point(right.lower))?.upper),
-            right_upper: right.upper.min(one.sub(Interval::point(left.lower))?.upper),
-        })
-    }
-
-    fn enclose(self, left: Interval, right: Interval) -> Result<Interval> {
-        // The minimum puts the largest feasible mass on the cheaper
-        // endpoint. Negating the upper endpoints gives the maximum.
-        let minimum = |a: f64, b: f64| -> Result<f64> {
-            let (low, high, mass) = if a <= b {
-                (a, b, self.left_upper)
-            } else {
-                (b, a, self.right_upper)
-            };
-            let low = Interval::point(low);
-            let high = Interval::point(high);
-            Ok(high.sub(high.sub(low)?.scale(mass)?)?.lower.max(low.lower))
-        };
-        Interval::new(minimum(left.lower, right.lower)?, -minimum(-left.upper, -right.upper)?)
-    }
-}
-
-/// How far a sum of `count` branch probabilities, each a computed binary64
-/// point, can stand from one by rounding alone: one unit in the last place
-/// of one per term (each term carries at most half of it, its sum at most
-/// another half). The one rule for every check that a point law's branches
-/// sum to one (this module's mixtures, the terminal point disposal).
-pub fn branch_mass_tolerance(count: usize) -> f64 {
-    f64::EPSILON * count as f64
-}
-
-pub(super) fn validate_mixture_mass_iter<T, I>(branches: I) -> Result<()>
-where
-    I: Iterator<Item = (Interval, T)> + Clone,
-{
-    let mut lower_mass = Interval::point(0.0);
-    let mut upper_mass = Interval::point(0.0);
-    let mut count = 0usize;
-    for (probability, _) in branches.clone() {
-        count += 1;
-        probability.validate()?;
-        if probability.lower < 0.0 || probability.upper > 1.0 {
-            return Err("invalid conditional branch probability".into());
-        }
-        lower_mass = lower_mass.add(Interval::point(probability.lower))?;
-        upper_mass = upper_mass.add(Interval::point(probability.upper))?;
-    }
-    use std::cmp::Ordering::{Greater, Less};
-    // Exactly, then within the rounding of the terms themselves.
-    let tolerance = branch_mass_tolerance(count);
-    let above = lower_mass.lower > 1.0 || (lower_mass.upper > 1.0
-        && exact_mass_cmp_one(branches.clone().map(|(p, _)| p.lower)) == Greater);
-    let below = upper_mass.upper < 1.0 || (upper_mass.lower < 1.0
-        && exact_mass_cmp_one(branches.map(|(p, _)| p.upper)) == Less);
-    if (above && lower_mass.lower - 1.0 > tolerance) || (below && 1.0 - upper_mass.upper > tolerance) {
-        return Err("conditional branch probabilities cannot sum to one".into());
-    }
-    Ok(())
-}
-
-/// Compare a sum of validated binary64 probabilities to one exactly.
-fn exact_mass_cmp_one(probabilities: impl Iterator<Item = f64>) -> std::cmp::Ordering {
-    use std::cmp::Ordering::Greater;
-    // Units of 2^-1074 make every probability integral. One occupies bit
-    // 1074, and the first sum above one fits before the next 64-bit limb.
-    const ONE_TOP: u64 = 1 << (1074 - 16 * 64);
-    let mut mass = [0u64; 17];
-    for probability in probabilities.filter(|&p| p != 0.0) {
-        let bits = probability.to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as usize;
-        let fraction = bits & ((1 << 52) - 1);
-        let significand = if exponent == 0 { fraction } else { fraction | (1 << 52) };
-        let shift = exponent.saturating_sub(1);
-        let index = shift / 64;
-        let shifted = u128::from(significand) << (shift % 64);
-        let sum = u128::from(mass[index]) + shifted;
-        mass[index] = sum as u64;
-        let mut carry = (sum >> 64) as u64;
-        for limb in &mut mass[index + 1..] {
-            if carry == 0 {
-                break;
-            }
-            let (next, overflow) = limb.overflowing_add(carry);
-            *limb = next;
-            carry = u64::from(overflow);
-        }
-        if mass[16] > ONE_TOP {
-            return Greater;
-        }
-    }
-    mass[16].cmp(&ONE_TOP).then_with(|| mass[..16].iter().any(|&limb| limb != 0).cmp(&false))
-}
-
-fn mixture_component_iter<T, I>(
-    branches: I,
-    component: impl Fn(T) -> Interval + Copy,
-    endpoints: &mut Vec<(Interval, f64)>,
-    suffix_mass: &mut Vec<f64>,
-) -> Result<Interval>
-where
-    I: Iterator<Item = (Interval, T)> + Clone,
-{
-    let supported = || branches.clone().filter(|(probability, _)| probability.upper > 0.0);
-    let support = supported().map(|(_, value)| component(value)).reduce(Interval::hull)
-        .ok_or("conditional mixture has no supported outcome")?;
-    if support.lower == support.upper {
-        return Ok(support);
-    }
-    endpoints.clear();
-    endpoints.extend(supported().map(|(p, value)| (p, component(value).lower)));
-    suffix_mass.resize(endpoints.len(), 0.0);
-    let lower = minimum_mixture(endpoints, suffix_mass)?;
-    endpoints.clear();
-    endpoints.extend(supported().map(|(p, value)| (p, -component(value).upper)));
-    suffix_mass.resize(endpoints.len(), 0.0);
-    let upper = -minimum_mixture(endpoints, suffix_mass)?;
-    Interval::new(lower.max(support.lower), upper.min(support.upper))
-}
-
-/// For sorted endpoints, the minimum allocates as much mass as feasible
-/// to every prefix. Summation by parts expresses the expectation via those
-/// prefix masses, so each rounding error can be directed outwards.
-fn minimum_mixture(
-    endpoints: &mut [(Interval, f64)],
-    suffix_mass: &mut [f64],
-) -> Result<f64> {
-    endpoints.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-    minimum_mixture_sorted(endpoints, suffix_mass)
-}
-
-fn minimum_mixture_sorted(endpoints: &[(Interval, f64)], suffix_mass: &mut [f64]) -> Result<f64> {
-    // The same outward-rounded interval operations as Interval, including
-    // their exact zero and unit shortcuts, on endpoints that are already
-    // validated. A non-finite intermediate leaves a non-finite result.
-    let zero = RawInterval(0.0, 0.0);
-    let mut mandatory = zero;
-    for ((probability, _), suffix) in endpoints.iter().zip(suffix_mass.iter_mut()).rev() {
-        *suffix = mandatory.0;
-        mandatory = mandatory.add(RawInterval::point(probability.lower));
-    }
-    let mut capacity = zero;
-    let last = endpoints.last().ok_or("empty mixture")?.1;
-    let mut minimum = RawInterval::point(last);
-    for (index, adjacent) in endpoints.windows(2).enumerate() {
-        let [(probability, left), (_, right)] = adjacent else {
-            return Err("invalid mixture endpoint window".into());
-        };
-        capacity = capacity.add(RawInterval::point(probability.upper));
-        let available = RawInterval::point(1.0).sub(RawInterval::point(suffix_mass[index]));
-        let mass = capacity.1.min(available.1).clamp(0.0, 1.0);
-        if !capacity.1.is_finite() || !available.1.is_finite() {
-            return Err("invalid cell interval".into());
-        }
-        let gap = RawInterval::point(*right).sub(RawInterval::point(*left));
-        minimum = minimum.sub(gap.mul(RawInterval::point(mass)));
-    }
-    if !(minimum.0.is_finite() && minimum.1.is_finite() && mandatory.0.is_finite() && mandatory.1.is_finite()) {
-        return Err("invalid cell interval".into());
-    }
-    Ok(minimum.0)
-}
-
-/// Interval arithmetic without per-operation validation, for the mixture
-/// inner loop. Each operation matches the corresponding Interval method.
-#[derive(Clone, Copy, PartialEq)]
-struct RawInterval(f64, f64);
-
-impl RawInterval {
-    #[inline]
-    fn point(value: f64) -> Self {
-        Self(value, value)
-    }
-    #[inline]
-    fn is_zero(self) -> bool {
-        self.0 == 0.0 && self.1 == 0.0
-    }
-    #[inline]
-    fn add(self, other: Self) -> Self {
-        if self.is_zero() {
-            return other;
-        }
-        if other.is_zero() {
-            return self;
-        }
-        Self((self.0 + other.0).next_down(), (self.1 + other.1).next_up())
-    }
-    #[inline]
-    fn sub(self, other: Self) -> Self {
-        if self.0 == self.1 && self == other {
-            return Self(0.0, 0.0);
-        }
-        self.add(Self(-other.1, -other.0))
-    }
-    #[inline]
-    fn mul(self, other: Self) -> Self {
-        if self.is_zero() || other.is_zero() {
-            return Self(0.0, 0.0);
-        }
-        if self == Self(1.0, 1.0) {
-            return other;
-        }
-        if other == Self(1.0, 1.0) {
-            return self;
-        }
-        let products = [self.0 * other.0, self.0 * other.1, self.1 * other.0, self.1 * other.1];
-        Self(
-            products.iter().copied().fold(f64::INFINITY, f64::min).next_down(),
-            products.iter().copied().fold(f64::NEG_INFINITY, f64::max).next_up(),
-        )
     }
 }
 
