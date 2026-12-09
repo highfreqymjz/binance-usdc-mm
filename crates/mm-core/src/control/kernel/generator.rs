@@ -66,10 +66,13 @@ impl ModelState {
 }
 
 /// What the Trader can observe of a model state: the reference policy
-/// reads only this. A side whose command effect has happened but whose
-/// receipt has not arrived shows its order as unknown, with the command
-/// still in flight; fitted command phases are latent and not shown, so
-/// observation-equivalent latent states share one decision.
+/// reads only this. A side with a command in flight shows its order as
+/// unknown, whether or not the command's effect has happened: before the
+/// receipt the Trader cannot tell a Cancel or Amend that took effect from
+/// one that has not (the order gone or replaced vs still resting), nor a
+/// Post that took effect from one that has not. Fitted command phases and
+/// queue positions are latent and not shown, so observation-equivalent
+/// latent states share one decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Observable {
     pub condition: usize,
@@ -103,7 +106,7 @@ impl Observable {
                     _ => unreported.view,
                 });
             }
-            if core.awaiting_receipt[side].is_some() {
+            if core.pending[side].is_some() || core.awaiting_receipt[side].is_some() {
                 orders[side] = None;
             }
             // The true queue ahead is latent (§3 FIFO, §4.1): the Trader
@@ -1147,5 +1150,30 @@ pub(crate) mod tests {
         });
         assert!(effected.core.orders[0].is_some() && effected.core.awaiting_receipt[0].is_some());
         assert_eq!(Observable::of(&posted), Observable::of(&effected));
+        // A Cancel or an Amend in flight: before its receipt the order still
+        // resting and the order already removed or replaced look the same.
+        let resting = joint_fill::Order { key: OrderKey { id: 5, generation: 1 }, price_ticks: 99, ahead: 2, remaining: 3 };
+        for (kind, replacement, after) in [
+            (joint_fill::CommandKind::Cancel, None, None),
+            (
+                joint_fill::CommandKind::Amend { previous_generation: 1 },
+                Some(joint_fill::RequestedOrder { price_ticks: 98, lots: 3 }),
+                Some(joint_fill::Order { key: OrderKey { id: 5, generation: 2 }, price_ticks: 98, ahead: 7, remaining: 3 }),
+            ),
+        ] {
+            let mut sent = base();
+            sent.core.orders[0] = Some(resting);
+            sent.core.pending[0] = Some(joint_fill::PendingCommand {
+                id: 11, kind, key: OrderKey { id: 5, generation: if after.is_some() { 2 } else { 1 } }, replacement,
+            });
+            let mut taken = sent;
+            taken.phase = [1, 0];
+            taken.core.orders[0] = after;
+            taken.core.awaiting_receipt[0] = Some(joint_fill::AwaitingReceipt {
+                outcome: if after.is_some() { joint_fill::CommandOutcome::Installed } else { joint_fill::CommandOutcome::Removed },
+                outcome_support_ns: [0; 2],
+            });
+            assert_eq!(Observable::of(&sent), Observable::of(&taken));
+        }
     }
 }
