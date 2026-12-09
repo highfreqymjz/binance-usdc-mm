@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 102;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 103;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -138,6 +138,17 @@ pub struct LocalContinuation {
     /// covers the continuation's validity.
     #[serde(deserialize_with = "Option::deserialize")]
     pub released: Option<super::publication::ReleasedTable>,
+    /// The measured b_state of this release's solve (final design §7,
+    /// d_mem = ⌊B/b_state⌋): the bytes its solve admitted through its
+    /// resource budget (`ResourceLimitedWork::admitted_bytes`, an upper
+    /// bound of its peak reserved solver memory, ordinary and disposal
+    /// segments together) per published table state (its leaves). The
+    /// disposal segment's rows are solved but not published, so their
+    /// bytes count against the published states only: an overstatement of
+    /// b_state, never an understatement. None without a release (the exact
+    /// settled flat policy solves nothing).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub solve_bytes_per_state: Option<f64>,
 }
 
 impl LocalContinuation {
@@ -181,6 +192,11 @@ impl LocalContinuation {
     }
 
     pub(crate) fn validate_inputs(&self) -> Result<()> {
+        if self.solve_bytes_per_state.is_some_and(|bytes| !(bytes.is_finite() && bytes > 0.0))
+            || self.solve_bytes_per_state.is_some() != self.released.is_some()
+        {
+            return Err("invalid measured solve bytes per state".into());
+        }
         if let Some(table) = &self.released {
             table.validate()?;
             let earliest = table.pieces.last().map(|piece| piece.start_ns);

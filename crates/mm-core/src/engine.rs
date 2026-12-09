@@ -2775,6 +2775,13 @@ impl State {
             if valid_until_ns <= now_ns {
                 return Err("Unknown: the official fee schedule ends at the continuation's cut".into());
             }
+            // The measured b_state (§7): bytes the solve admitted per
+            // published state.
+            let states = released.leaves.len();
+            if states == 0 {
+                return Err("Unknown: the release publishes no state".into());
+            }
+            let solve_bytes_per_state = work.admitted_bytes() as f64 / states as f64;
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
                 "continuation-facts-v8", through, &cut_sha, &mark, &constraints,
                 &funding_scope, &boundary, now_ns, valid_until_ns,
@@ -2787,6 +2794,7 @@ impl State {
                 official_mark_risk: Some(mark), inventory_boundary: boundary,
                 funding_evidence: Some(funding_scope),
                 released: Some(released),
+                solve_bytes_per_state: Some(solve_bytes_per_state),
             };
             continuation.validate()?;
             self.check_official_mark_risk_units(&continuation)?;
@@ -2812,7 +2820,7 @@ impl State {
             maximum_remaining_seconds: remaining, maximum_gross_lots: 0, maximum_order_portfolio_lots: 0,
             approximation: ContinuationApproximation::ExactSettledFlat,
             official_mark_risk: None, funding_evidence: None, inventory_boundary: boundary,
-            released: None,
+            released: None, solve_bytes_per_state: None,
         };
         continuation.validate()?;
         self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
