@@ -352,6 +352,40 @@ pub struct Evaluated {
     /// Fill forecast from the same command branches used to compute value.
     #[serde(deserialize_with = "Option::deserialize")]
     pub command_fill_forecast: Option<FillMoments>,
+    /// The frozen fill forecasts of the orders the chosen plan leaves
+    /// working (`forecast::step_forecast`), under the production law and
+    /// the base law: what the decision's private-calibration labels are
+    /// measured against (final design §12). Only the chosen plan has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fill_forecasts: Vec<OrderFillForecast>,
+}
+
+/// One order's frozen fill forecast at a decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderFillForecast {
+    pub side: i8,
+    pub order_id: u64,
+    pub generation: u64,
+    pub price_ticks: i64,
+    pub lots: i64,
+    /// The mid (ticks) at the cut the label's price change is measured from.
+    pub reference_ticks: f64,
+    /// The label's endpoint (the decision's review time).
+    pub endpoint_ns: u64,
+    pub corrected: FillForecastMoments,
+    /// Removal odds 1 (no private queue calibration).
+    pub base: FillForecastMoments,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillForecastMoments {
+    pub probability: f64,
+    pub lots: f64,
+    pub lots_squared: f64,
+    /// E[F·(M_end − M_cut)], lots × ticks.
+    pub lot_mark_ticks: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -987,6 +1021,7 @@ pub(crate) fn optimize_live_quotes(
         score: Interval::point(0.0),
         elapsed_seconds,
         command_fill_forecast: None,
+        fill_forecasts: Vec::new(),
     });
     let mut decision = Decision {
         now_ns: inputs.now_ns,
@@ -1114,6 +1149,7 @@ pub(crate) fn optimize_live_quotes(
                 score: super::decide::advantage_interval(&valued)?,
                 elapsed_seconds,
                 command_fill_forecast: None,
+                fill_forecasts: Vec::new(),
             });
             if keep {
                 continue;
@@ -1124,6 +1160,31 @@ pub(crate) fn optimize_live_quotes(
             }
         }
         let positive = best.is_some();
+        // The chosen plan's orders, forecast for their labels.
+        let chosen = best.as_ref().map(|(position, ..)| *position)
+            .or_else(|| (!decision.evaluated.is_empty()).then_some(0));
+        if let Some(position) = chosen {
+            let plan = &decision.evaluated[position].candidate.plan;
+            let staged = super::pipeline::stage(
+                inputs, decision_law.condition, (!plan.commands.is_empty()).then_some(plan), &phases, &mut work,
+            );
+            match staged {
+                Ok(staged) => {
+                    let states: Vec<_> = staged.states.iter()
+                        .map(|(state, mass)| (super::kernel::generator::ModelState::normalized(state.core, state.phase, None), *mass))
+                        .collect();
+                    let corrected = law.as_law();
+                    let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
+                    let mut base = law.as_law();
+                    base.queue = base_queue.as_ref();
+                    let seconds = review_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
+                    decision.evaluated[position].fill_forecasts =
+                        order_fill_forecasts(&states, &corrected, &base, inputs.tick_atoms, seconds, review_ns, &mut work)?;
+                }
+                Err(reason) if reason.starts_with("Unknown") => {}
+                Err(reason) => return Err(reason),
+            }
+        }
         if let Some((position, valued, target)) = best {
             decision.choice = Choice::Candidate(position);
             decision.desired_state = Some(target);
@@ -1246,3 +1307,48 @@ fn zero_u64(value: &u64) -> bool {
 
 
 
+
+/// The forecasts of every order the staged plan leaves working on a side
+/// (a pending Post or Amend's requested order, else the resting order),
+/// under both laws. A forecast whose law is Unknown on a reached state is
+/// left out: its label is not opened.
+fn order_fill_forecasts(
+    states: &[(super::kernel::generator::ModelState, f64)],
+    corrected: &dyn super::kernel::generator::EventLaw, base: &dyn super::kernel::generator::EventLaw,
+    tick_atoms: i64, seconds: f64, endpoint_ns: u64, work: &mut dyn super::inventory::SolverWork,
+) -> Result<Vec<OrderFillForecast>> {
+    // The forecast's numerical resolution, in lots (and lots × ticks).
+    const RESOLUTION: f64 = 1e-9;
+    let Some((first, _)) = states.first() else { return Ok(Vec::new()) };
+    let Some([bid, ask]) = first.core.economic_bbo_atoms else { return Ok(Vec::new()) };
+    let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
+    let mut forecasts = Vec::new();
+    for side in 0..2 {
+        let requested = first.core.pending[side]
+            .and_then(|pending| pending.replacement.map(|order| (pending.key, order.price_ticks, order.lots)));
+        let Some((key, price_ticks, lots)) = requested.or_else(|| first.core.orders[side]
+            .map(|order| (order.key, order.price_ticks, order.remaining)))
+        else { continue };
+        if lots == 0 {
+            continue;
+        }
+        let moments = |law: &dyn super::kernel::generator::EventLaw, work: &mut dyn super::inventory::SolverWork| {
+            super::forecast::step_forecast(law, states, side, key, seconds, tick_atoms, RESOLUTION, work)
+                .map(|f| FillForecastMoments {
+                    probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
+                })
+        };
+        let (corrected, base) = match (moments(corrected, work), moments(base, work)) {
+            (Ok(corrected), Ok(base)) => (corrected, base),
+            (Err(reason), _) | (_, Err(reason)) if reason.starts_with("Unknown") => continue,
+            (Err(reason), _) | (_, Err(reason)) => return Err(reason),
+        };
+        forecasts.push(OrderFillForecast {
+            side: if side == 0 { 1 } else { -1 },
+            order_id: key.id, generation: key.generation, price_ticks,
+            lots: i64::try_from(lots).map_err(|_| "forecast lots overflow")?,
+            reference_ticks, endpoint_ns, corrected, base,
+        });
+    }
+    Ok(forecasts)
+}
