@@ -8,6 +8,7 @@
 //! protection, the authorization and venue legality before any send.
 pub mod condition;
 pub(crate) mod decide;
+pub(crate) mod forecast;
 pub mod execution;
 pub mod fill;
 pub mod interval;
