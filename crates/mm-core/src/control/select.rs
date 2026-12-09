@@ -32,6 +32,11 @@ pub struct ControlInputs<'a> {
     /// Every unresolved command that still owns an order, including waiting
     /// commands: its order keeps its obligation and is valued in flight.
     pub(crate) pending: Vec<PendingCommand>,
+    /// Every protective Reduce the Core holds unresolved at the cut: its
+    /// command unanswered, or its reduce-only order still working (not an
+    /// economic command: `pending` leaves it out). Its order's obligation
+    /// stays real until the venue ends it.
+    pub(crate) reductions: Vec<PendingReduce>,
     pub(crate) reachable_inventory_lots: [i64; 2],
     pub(crate) own_price_bounds: Vec<(i8, i64)>,
     /// The support [lower, upper] of the lots by which the inventory at the
@@ -107,7 +112,31 @@ pub(crate) struct PendingCommand {
     pub amend: Option<(i64, i64)>,
 }
 
-impl PendingCommand {
+/// One protective Reduce unresolved at the cut, as the Core holds it. Its
+/// venue order's id is the command id. Lots and ticks as the Core books
+/// them (`Action::Reduce`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct PendingReduce {
+    pub command_id: u64,
+    /// +1 buys (reduces a short), −1 sells (reduces a long).
+    pub side: i8,
+    /// The requested quantity, lots.
+    pub lots: i64,
+    /// The limit price in ticks; None: a market order.
+    pub limit_ticks: Option<i64>,
+    /// When the Core durably attempted and sent it; None: not yet.
+    pub attempted_ns: Option<u64>,
+    pub sent_ns: Option<u64>,
+    /// Lots the ledger has booked as filled on its order.
+    pub booked_filled_lots: i64,
+    /// Lots an unsettled terminal report says executed beyond the booked
+    /// ones; None: the Core holds no terminal report for the order (its
+    /// unreported execution is not known to the Core).
+    pub unbooked_filled_lots: Option<i64>,
+    /// The command's answer has arrived and its order still works at the
+    /// venue (a resting reduce-only order); false: the command itself is
+    /// unresolved (waiting, prepared, attempted or sent without answer).
+    pub resolved: bool,
 }
 
 impl ControlInputs<'_> {
@@ -1328,6 +1357,7 @@ mod tests {
             features: Vec::new(),
             orders,
             pending: Vec::new(),
+            reductions: Vec::new(),
             reachable_inventory_lots: [inventory_lots; 2],
             own_price_bounds: Vec::new(),
             unallocated: Ok([0, 0]),
