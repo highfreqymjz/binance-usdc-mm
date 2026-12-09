@@ -480,8 +480,10 @@ impl Memory {
         value
     }
 
-    #[cfg(test)]
-    fn channel_compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
+    /// Each channel's compensator ∫ λ⁰ ds from the memory's time to `end`
+    /// without events: μΔ + Σ_jk a_ejk h_jk (1 − e^{−β_k Δ})/β_k (the base
+    /// exposure B of the leaf calibration, `calibration::exposure_integral`).
+    pub fn compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
         let mut values = p.baseline(features)?;
         self.validate(p)?;
         if !end.is_finite() || end < self.time {
@@ -744,7 +746,7 @@ mod conditional_mark_tests {
         let memory = Memory::from_state(&law, 0.0, vec![vec![3.0, 4.0], vec![1.0, 2.0]]).unwrap();
         for end in [0.0, 1e-9, 0.4, 60.0] {
             let mut reference = memory.clone();
-            let expected = reference.channel_compensators(&law, &[1.0], end).unwrap();
+            let expected = reference.compensators(&law, &[1.0], end).unwrap();
             reference.advance(&law, end).unwrap();
 
             let mut combined = memory.clone();
