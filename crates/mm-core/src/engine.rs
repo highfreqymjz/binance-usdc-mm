@@ -2827,10 +2827,14 @@ impl State {
         let account = self.control_account_cut(now_ns)?;
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let tick = cut.tick_atoms;
+        // The venue's size rule: reference reactions in the release and
+        // live decisions admit the same legal sizes.
+        let venue_sizes = release::VenueSizes { contract, tick_atoms: tick };
         let domain = reference::Domain {
             quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
             maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
             depth: None,
+            sizes: &venue_sizes,
         };
         // The official Maker schedule with the private booked-fee residual
         // measured under it (final design §12); a residual measured under
