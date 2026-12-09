@@ -1110,7 +1110,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         state.core.inventory = 1;
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
         for working_bid in [false, true] {
             if working_bid {
                 state.core.orders[0] = Some(joint_fill::Order {
@@ -1135,7 +1135,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
         let mut work = usize::MAX;
         let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
         let visit = |known: &[RelativeCommand]| {
