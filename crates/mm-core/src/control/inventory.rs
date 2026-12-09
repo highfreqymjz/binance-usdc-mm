@@ -765,6 +765,7 @@ impl InventoryBoundary {
         let mut joint_state = super::kernel::joint_fill::State {
             market: 0,
             economic_bbo_atoms: cut.economic_bbo.map(|quote| [quote.bid, quote.ask]),
+            touch_lots: [None; 2],
             official_mark_exact_atoms: Some(cut.official_mark.exact_atoms()?),
             time: input.now_ns,
             orders: [None, None],

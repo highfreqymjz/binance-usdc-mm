@@ -227,9 +227,33 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         }
     }
 
+    // External displayed lots at each best level: the public level less
+    // the own resting quantity displayed there, whole lots rounded up as
+    // the touch depth law counts them (None without coverage).
+    let touch_lots = match cut.economic_bbo {
+        Some(quote) if cut.lot_atoms > 0 && cut.book.invalid.is_none() => {
+            [(1_i8, quote.bid), (-1_i8, quote.ask)].map(|(sign, price)| {
+                let coverage = cut.book.coverage.as_ref()?;
+                let level = if sign > 0 {
+                    (price >= coverage.bid_floor).then(|| cut.book.bids.get(&price).copied().unwrap_or(0))?
+                } else {
+                    (price <= coverage.ask_ceiling).then(|| cut.book.asks.get(&price).copied().unwrap_or(0))?
+                };
+                let own_lots: i64 = cut.orders.iter()
+                    .filter(|order| order.resting && order.side == sign && order.price_ticks.checked_mul(cut.tick_atoms) == Some(price))
+                    .map(|order| order.remaining_lots.max(0))
+                    .sum();
+                let external = i128::from(level) - i128::from(own_lots) * i128::from(cut.lot_atoms);
+                let lot = i128::from(cut.lot_atoms);
+                u64::try_from((external.max(0) + lot - 1) / lot).ok()
+            })
+        }
+        _ => [None; 2],
+    };
     let initial = joint_fill::State {
         market: 0,
         economic_bbo_atoms: cut.economic_bbo.map(|quote| [quote.bid, quote.ask]),
+        touch_lots,
         official_mark_exact_atoms: Some(cut.official_mark.exact_atoms()?),
         time: cut.now_ns,
         orders,
@@ -500,7 +524,21 @@ pub(crate) fn stage(
                         return Err("Unknown: an immediate reduction answer is priced only in the terminal segment".into());
                     }
                     (_, joint_fill::CommandKind::Cancel) | (1, _) => joint_fill::Effect::Cancel,
-                    _ => return Err("Unknown: the queue a new generation joins is not in the model state".into()),
+                    (0, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }) => {
+                        // The generation joins the visible queue at its price.
+                        let mut answered_state = state;
+                        let pending = answered_state.core.pending[side].ok_or("staged command is not in flight")?;
+                        for change in super::kernel::market_events::installation(&answered_state.core, side, pending, cut.tick_atoms)? {
+                            if let joint_fill::Change::EconomicBbo(bbo) = change {
+                                answered_state.core.economic_bbo_atoms = bbo;
+                            } else {
+                                answered_state.core.apply_change(send_ns, change)?;
+                            }
+                        }
+                        next.push((answered_state, mass * probability));
+                        continue;
+                    }
+                    _ => unreachable!(),
                 };
                 let mut answered_state = state;
                 answered_state.core.apply_change(send_ns, joint_fill::Change::Resolve { side, command: command.id, effect })?;

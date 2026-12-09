@@ -822,7 +822,59 @@ pub struct ExecutionLaw {
     /// §5.2 terminal disposal). None (Unknown) before the Learner tracked it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposal_depth: Option<DisposalDepthLaw>,
+    /// The external lots at a new best level (final design §3–§4). None
+    /// (Unknown) before the Learner observed any market move of the best.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_depth: Option<TouchDepthLaw>,
     pub evidence: ExecutionEvidence,
+}
+
+/// The public law of the external whole lots displayed at the best level
+/// right after a market move of the best (own-caused moves excluded), per
+/// side (0 bid, 1 ask) and direction (0 improved, 1 worsened): atoms
+/// (lots, probability) with their observation counts. Its additions and
+/// removals between moves are `QueueRemovalEvidence::added_lots /
+/// level_seconds` and `QueueRemovalLaw::per_lot_second`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TouchDepthLaw {
+    pub lot_atoms: i64,
+    pub after_shift: [[Vec<(u64, f64)>; 2]; 2],
+    pub observations: [[u64; 2]; 2],
+}
+
+impl TouchDepthLaw {
+    pub fn validate(&self) -> Result<()> {
+        if self.lot_atoms <= 0 {
+            return Err("invalid touch depth basis".into());
+        }
+        for (laws, counts) in self.after_shift.iter().zip(&self.observations) {
+            for (law, &count) in laws.iter().zip(counts) {
+                let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+                if (count == 0) != law.is_empty()
+                    || law.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                    || law.iter().any(|(_, probability)| !(probability.is_finite() && *probability > 0.0))
+                    || (!law.is_empty() && (total - 1.0).abs() > 1e-9)
+                {
+                    return Err("invalid touch depth law".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The new level's lots on `side` after a move of its best, conditioned
+    /// on at least `minimum` lots (an own order already at the new best
+    /// shows that many external lots ahead of it). Unknown without mass.
+    pub fn after(&self, side: usize, improved: bool, minimum: u64) -> Result<Vec<(u64, f64)>> {
+        let law = self.after_shift.get(side).ok_or("invalid touch depth side")?[usize::from(!improved)]
+            .iter().filter(|(lots, _)| *lots >= minimum).copied().collect::<Vec<_>>();
+        let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+        if !(total > 0.0) {
+            return Err("Unknown: no observed new best level of this kind".into());
+        }
+        Ok(law.into_iter().map(|(lots, probability)| (lots, probability / total)).collect())
+    }
 }
 
 /// The public law of the external displayed depth a reduce-only sweep takes

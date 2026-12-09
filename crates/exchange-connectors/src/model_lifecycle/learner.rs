@@ -3,6 +3,7 @@
 //! (`ControlSolver::solve`) builds the model and the local operating contract
 //! from an immutable snapshot and hands the release back to the lifecycle.
 mod exit_value;
+mod touch_depth;
 mod private_calibration;
 mod queue_entry;
 
@@ -1754,6 +1755,7 @@ impl ExecutionStatistics {
             confirmation_latency: Some(self.commands.law()?),
             // Attached by the host from the disposal depth statistics.
             disposal_depth: None,
+            touch_depth: None,
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
                 fills: self.fills,
@@ -4374,6 +4376,9 @@ pub(super) struct LearnerState {
     funding_forecast_calibration: FundingForecastCalibration,
     /// The public displayed-depth law of the terminal disposal (#407 K4/K6).
     exit_depth: exit_value::ExitDepthLaw,
+    /// The public law of the external lots at a new best level.
+    #[serde(default)]
+    touch_depth: touch_depth::TouchDepthStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4618,6 +4623,7 @@ impl LearnerState {
         self.inventory_exits.observe(before, after, event);
         self.funding_forecast_calibration.observe(sequence, &hash, before, after, event)?;
         self.exit_depth.observe(after);
+        self.touch_depth.observe(after);
         TerminalDisposalObservation::observe(
             &mut self.terminal_disposal, sequence, hash, previous, before, after, event, &execution.entry,
         );
@@ -5161,6 +5167,7 @@ impl ControlSolver {
                     current.execution.law(&current.statistics, through.clone(), fee_schedule)
                         .map(|mut law| {
                             law.disposal_depth = current.exit_depth.published();
+                            law.touch_depth = current.touch_depth.published();
                             law
                         })
                 }

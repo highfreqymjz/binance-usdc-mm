@@ -75,6 +75,8 @@ pub(crate) struct Observable {
     pub condition: usize,
     pub inventory: i64,
     pub economic_bbo_atoms: Option<[i64; 2]>,
+    /// The public external lots at each best level.
+    pub touch_lots: [Option<u64>; 2],
     pub official_mark_exact_atoms: Option<i128>,
     pub orders: [Option<joint_fill::Order>; 2],
     pub in_flight: [Option<joint_fill::PendingCommand>; 2],
@@ -99,6 +101,7 @@ impl Observable {
             condition: core.market,
             inventory: core.inventory,
             economic_bbo_atoms: core.economic_bbo_atoms,
+            touch_lots: core.touch_lots,
             official_mark_exact_atoms: core.official_mark_exact_atoms,
             orders,
             in_flight: core.pending,
@@ -198,8 +201,9 @@ impl ClassKey {
 
 /// Numeric features a leaf splits on: X in ticks, the Mark basis M − X in
 /// ticks, the command phases, and per side the order's distance behind
-/// the own-side touch, its remaining lots and the lots ahead.
-pub(crate) const FEATURES: usize = 11;
+/// the own-side touch, its remaining lots and the lots ahead, then the
+/// external lots displayed at each best level.
+pub(crate) const FEATURES: usize = 13;
 
 pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEATURES]> {
     if tick_atoms <= 0 {
@@ -227,6 +231,10 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
             out[5 + 3 * side] = order.remaining as f64;
             out[6 + 3 * side] = order.ahead as f64;
         }
+    }
+    // The external lots at each best level (−1 where untracked).
+    for side in 0..2 {
+        out[11 + side] = core.touch_lots[side].map_or(-1.0, |lots| lots as f64);
     }
     if out.iter().any(|value| !value.is_finite()) {
         return Err("generator feature overflow".into());
@@ -981,6 +989,7 @@ pub(crate) mod tests {
         let core = State {
             market: 0,
             economic_bbo_atoms: Some([100, 101]),
+            touch_lots: [None; 2],
             official_mark_exact_atoms: Some(mark.exact_atoms().unwrap()),
             time: 0,
             orders: [None; 2],

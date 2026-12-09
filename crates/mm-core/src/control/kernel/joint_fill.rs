@@ -33,6 +33,10 @@ pub(crate) struct State {
     /// Hawkes memory. Interning may share only identical conditional laws.
     pub market: usize,
     pub economic_bbo_atoms: Option<[i64; 2]>,
+    /// External displayed whole lots at the best bid and ask (own displayed
+    /// quantity excluded; final design §3–§4: the visible same-price queue
+    /// a new generation joins). None where the state does not track it.
+    pub touch_lots: [Option<u64>; 2],
     pub official_mark_exact_atoms: Option<i128>,
     /// Absolute nanoseconds. For economic cells this is the upper endpoint;
     /// the frontier carries the full support separately.
@@ -157,6 +161,12 @@ pub(crate) enum Change {
     FundingRateSupport {
         settlement_ms: u64, window_ns: [u64; 2], rate: Interval,
     },
+    /// The external displayed lots of one side's best level: set (a new
+    /// level after a touch change), added to, or removed from (lots that
+    /// left without a trade or were served at the touch, external part).
+    LevelSet { side: usize, lots: u64 },
+    LevelAdd { side: usize, lots: u64 },
+    LevelRemove { side: usize, lots: u64 },
     /// Identified removal ahead of the working order at this passive level.
     RemoveAhead {
         side: usize,
@@ -358,6 +368,17 @@ impl State {
         let side = match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. }
             | Change::FundingRateSupport { .. } => return Ok(None),
+            Change::LevelSet { side, lots } | Change::LevelAdd { side, lots } | Change::LevelRemove { side, lots } => {
+                let level = self.touch_lots.get_mut(side).ok_or("unknown side of a displayed level")?;
+                *level = Some(match change {
+                    Change::LevelSet { .. } => lots,
+                    Change::LevelAdd { .. } => level.ok_or("Unknown: the displayed level is not tracked")?
+                        .checked_add(lots).ok_or("displayed level overflow")?,
+                    _ => level.ok_or("Unknown: the displayed level is not tracked")?
+                        .checked_sub(lots).ok_or("displayed level removal exceeds the level")?,
+                });
+                return Ok(None);
+            }
             Change::Send { side, .. }
             | Change::Abandon { side, .. }
             | Change::RemoveAhead { side, .. }
@@ -388,7 +409,8 @@ impl State {
         }
         match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. }
-            | Change::FundingRateSupport { .. } => unreachable!(),
+            | Change::FundingRateSupport { .. } | Change::LevelSet { .. }
+            | Change::LevelAdd { .. } | Change::LevelRemove { .. } => unreachable!(),
             Change::Reduction { command, filled_lots, cost_ticks, .. } => {
                 let pending = self.pending[side]
                     .filter(|pending| pending.id == command && pending.kind == CommandKind::Reduce)
@@ -2428,6 +2450,7 @@ pub(super) mod tests {
         State {
             market: 0,
             economic_bbo_atoms: None,
+            touch_lots: [None; 2],
             official_mark_exact_atoms: None,
             time: 0,
             orders: [Some(Order {

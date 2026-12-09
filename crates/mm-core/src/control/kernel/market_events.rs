@@ -146,6 +146,8 @@ pub(crate) struct ProductionLaw<'a> {
     pub phases: [std::result::Result<PhaseLaw, String>; 3],
     /// The external depth a protective reduction sweeps (§5.2 disposal).
     pub disposal: Option<&'a crate::control::model::DisposalDepthLaw>,
+    /// The external lots at a new best level.
+    pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
 }
 
 pub(crate) struct OwnedProductionLaw<'a> {
@@ -159,6 +161,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub queue: Option<&'a crate::control::model::QueueRemovalLaw>,
     pub phases: [std::result::Result<PhaseLaw, String>; 3],
     pub disposal: Option<&'a crate::control::model::DisposalDepthLaw>,
+    pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
 }
 
 impl OwnedProductionLaw<'_> {
@@ -174,6 +177,7 @@ impl OwnedProductionLaw<'_> {
             queue: self.queue,
             phases: self.phases.clone(),
             disposal: self.disposal,
+            touch: self.touch,
         }
     }
 }
@@ -233,6 +237,7 @@ impl<'a> ProductionLaw<'a> {
             queue,
             phases,
             disposal: model.execution.disposal_depth.as_ref(),
+            touch: model.execution.touch_depth.as_ref(),
         }))
     }
 }
@@ -336,6 +341,25 @@ impl ProductionLaw<'_> {
                     if next[0] <= 0 || next[1] <= next[0] {
                         return Err("aligned trade mark crosses the book at this BBO".into());
                     }
+                    // A print at a kept best consumes its external lots: those
+                    // ahead of an own order there, then the own order, then
+                    // those behind. With no own order a kept best still shows
+                    // at least one external lot (declared: the lots beyond the
+                    // model's level are not a coordinate); a moved best takes
+                    // its new level in `complete`.
+                    if let Some(level) = state.core.touch_lots[resting]
+                        && print_ticks == bbo[resting] && next[resting] == bbo[resting]
+                    {
+                        let served = u64::try_from(mark.ordinary_lots.ok_or("Unknown: no ordinary lots of a print at the best")?)
+                            .map_err(|_| "negative service lots")?;
+                        let external = match state.core.orders[resting].filter(|order| order.price_ticks == print_ticks) {
+                            Some(order) => (served.min(order.ahead) + served.saturating_sub(order.ahead + order.remaining)).min(level),
+                            None => served.min(level.saturating_sub(1)),
+                        };
+                        if external > 0 {
+                            changes.push(Change::LevelRemove { side: resting, lots: external });
+                        }
+                    }
                     changes.push(Change::EconomicBbo(Some(next.map(|ticks| ticks * self.tick_atoms))));
                     marks.push(JointMark {
                         probability: probability.midpoint(),
@@ -391,7 +415,10 @@ impl ProductionLaw<'_> {
     /// reads the displayed level L, which the model state does not carry:
     /// Unknown. With ω = 1 the rate is κ for any L, exactly.
     fn queue_removals(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
-        let waiting: Vec<usize> = (0..2).filter(|&side| state.core.orders[side].is_some_and(|order| order.ahead > 0)).collect();
+        // A tracked best level carries its own removals (`levels`).
+        let waiting: Vec<usize> = (0..2).filter(|&side| {
+            state.core.touch_lots[side].is_none() && state.core.orders[side].is_some_and(|order| order.ahead > 0)
+        }).collect();
         if waiting.is_empty() {
             return Ok(());
         }
@@ -453,7 +480,16 @@ impl ProductionLaw<'_> {
                     (2, _) => Effect::Reject,
                     (_, CommandKind::Cancel) | (1, _) => Effect::Cancel,
                     (0, CommandKind::Post | CommandKind::Amend { .. }) => {
-                        return Err("Unknown: the queue a new generation joins is not in the model state".into());
+                        let mut phases = state.phase;
+                        phases[side] = 0;
+                        events.push(PredictedEvent { rate, marks: vec![JointMark {
+                            probability: 1.0,
+                            changes: installation(&state.core, side, command, self.tick_atoms)?,
+                            condition: state.core.market,
+                            phase: Some(phases),
+                            observed: true,
+                        }] });
+                        continue;
                     }
                     _ => unreachable!(),
                 };
@@ -476,6 +512,184 @@ impl ProductionLaw<'_> {
             }
             out.extend(events);
         }
+        Ok(())
+    }
+}
+
+/// The changes of a new generation's installation (an applied Post or
+/// Amend, final design §3: "新单真正生效时由条件可见同价队列…确定起始信念"):
+/// at the side's best price it joins behind every external lot displayed
+/// there (FIFO, the amended generation loses priority); strictly better
+/// than the best it becomes the best with nothing ahead (the public best
+/// moves to it, its external level is empty); behind the best the level it
+/// joins is not a coordinate of the model state: Unknown.
+pub(crate) fn installation(
+    core: &super::joint_fill::State, side: usize, command: super::joint_fill::PendingCommand, tick_atoms: i64,
+) -> Result<Vec<Change>> {
+    let requested = command.replacement.ok_or("installation lacks its requested order")?;
+    let bbo = core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an installation")?;
+    if tick_atoms <= 0 || bbo.iter().any(|atoms| atoms % tick_atoms != 0) {
+        return Err("BBO is not on the tick grid".into());
+    }
+    let best = bbo.map(|atoms| atoms / tick_atoms);
+    let price = requested.price_ticks;
+    let order = |ahead| super::joint_fill::Order { key: command.key, price_ticks: price, ahead, remaining: requested.lots };
+    let resolve = |ahead| Change::Resolve { side, command: command.id, effect: Effect::Replace(order(ahead)) };
+    let better = if side == 0 { price > best[0] } else { price < best[1] };
+    if price == best[side] {
+        let ahead = core.touch_lots[side].ok_or("Unknown: the displayed best level is not tracked")?;
+        Ok(vec![resolve(ahead)])
+    } else if better {
+        let crosses = if side == 0 { price >= best[1] } else { price <= best[0] };
+        if crosses {
+            return Err("a passive installation crosses the book".into());
+        }
+        let mut next = best;
+        next[side] = price;
+        Ok(vec![
+            Change::EconomicBbo(Some(next.map(|ticks| ticks * tick_atoms))),
+            Change::LevelSet { side, lots: 0 },
+            resolve(0),
+        ])
+    } else {
+        Err("Unknown: the displayed level behind the best is not in the model state".into())
+    }
+}
+
+impl ProductionLaw<'_> {
+    /// α (lots/s) and κ (1/s per lot) of one side's best level.
+    fn level_rates(&self, side: usize) -> Result<(f64, f64)> {
+        let law = self.queue.ok_or("Unknown: no displayed level law")?;
+        let seconds = law.evidence.level_seconds[side];
+        if !(seconds.is_finite() && seconds > 0.0) {
+            return Err("Unknown: the best level was never followed".into());
+        }
+        let addition = law.evidence.added_lots[side] / seconds;
+        let removal = law.per_lot_second[side];
+        if !(addition.is_finite() && addition >= 0.0 && removal.is_finite() && removal >= 0.0) {
+            return Err("displayed level rates are not rates".into());
+        }
+        Ok((addition, removal))
+    }
+
+    /// Lots added to and removed without a trade from each tracked best
+    /// level (§3 FIFO): additions join behind at α; the level loses κ per
+    /// displayed lot. With an own order at the best (a lots ahead, L
+    /// external), one lot ahead leaves at ωκL/(ωa + L − a) (`ahead_rate`)
+    /// and one behind at κL/(ωa + L − a): together κL. With no own order
+    /// there the level's last lot leaves only with a move of the best (the
+    /// shift law counts every move, depletions included), so the level
+    /// loses κ(L − 1).
+    fn levels(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+        for side in 0..2 {
+            let Some(level) = state.core.touch_lots[side] else { continue };
+            let (addition, removal) = self.level_rates(side)?;
+            let bbo = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
+            let mark = |changes: Vec<Change>| JointMark {
+                probability: 1.0, changes, condition: state.core.market, phase: None, observed: true,
+            };
+            if addition > 0.0 {
+                out.push(PredictedEvent { rate: addition, marks: vec![mark(vec![Change::LevelAdd { side, lots: 1 }])] });
+            }
+            let own = state.core.orders[side].filter(|order| order.price_ticks == bbo[side]);
+            if let Some(order) = own {
+                if order.ahead > level {
+                    return Err("the queue ahead exceeds the displayed level".into());
+                }
+                let law = self.queue.expect("level_rates read it");
+                let sign = if side == 0 { 1 } else { -1 };
+                let (ahead, total) = (order.ahead as f64, level as f64);
+                let ahead_lot = law.ahead_rate(sign, i64::try_from(order.ahead).map_err(|_| "queue ahead overflow")?,
+                    i64::try_from(level).map_err(|_| "displayed level overflow")?);
+                let denominator = law.ahead_odds * ahead + total - ahead;
+                let behind_lot = if denominator > 0.0 { removal * total / denominator } else { 0.0 };
+                if order.ahead > 0 {
+                    out.push(PredictedEvent { rate: ahead * ahead_lot, marks: vec![mark(vec![
+                        Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 },
+                        Change::LevelRemove { side, lots: 1 },
+                    ])] });
+                }
+                let behind = total - ahead;
+                if behind > 0.0 && behind_lot > 0.0 {
+                    out.push(PredictedEvent { rate: behind * behind_lot, marks: vec![mark(vec![Change::LevelRemove { side, lots: 1 }])] });
+                }
+            } else if level >= 2 && removal > 0.0 {
+                out.push(PredictedEvent { rate: removal * (level - 1) as f64, marks: vec![mark(vec![Change::LevelRemove { side, lots: 1 }])] });
+            }
+        }
+        Ok(())
+    }
+
+    /// Complete one mark's displayed levels (§3–§4): every tracked side
+    /// whose best price the mark moves takes its new level's lots from the
+    /// touch depth law (at least the lots ahead of an own order already at
+    /// the new best); a tracked side whose best the mark leaves with no
+    /// external lot and no own order (an own order that alone held it left
+    /// or was filled) moves away by the shift law's moves of that side
+    /// alone, with the new level from the worsened law. Probabilities
+    /// multiply; the mark keeps its rate.
+    fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8) -> Result<()> {
+        if state.core.touch_lots == [None; 2] {
+            out.push(mark);
+            return Ok(());
+        }
+        let mut next = state.core;
+        for &change in &mark.changes {
+            if let Change::EconomicBbo(bbo) = change {
+                next.economic_bbo_atoms = bbo;
+            } else if !matches!(change, Change::OfficialMark { .. }) {
+                next.apply_change([0; 2], change)?;
+            }
+        }
+        let before = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
+        let after = bbo_ticks(&ModelState { core: next, phase: state.phase }, self.tick_atoms, "a displayed level")?;
+        for side in 0..2 {
+            if state.core.touch_lots[side].is_none() {
+                continue;
+            }
+            let set = mark.changes.iter().any(|change| matches!(change, Change::LevelSet { side: s, .. } if *s == side));
+            if after[side] != before[side] && !set {
+                let law = self.touch.ok_or("Unknown: no touch depth law for a new best level")?;
+                let improved = if side == 0 { after[side] > before[side] } else { after[side] < before[side] };
+                let minimum = next.orders[side].filter(|order| order.price_ticks == after[side]).map_or(0, |order| order.ahead);
+                for (lots, probability) in law.after(side, improved, minimum)? {
+                    let mut expanded = mark.clone();
+                    expanded.probability *= probability;
+                    expanded.changes.push(Change::LevelSet { side, lots });
+                    self.complete(state, expanded, out, depth)?;
+                }
+                return Ok(());
+            }
+            let held = next.orders[side].is_some_and(|order| order.price_ticks == after[side]);
+            if after[side] == before[side] && next.touch_lots[side] == Some(0) && !held {
+                if depth > 0 {
+                    return Err("Unknown: a vacated best level vacates again".into());
+                }
+                let shift = self.shift.as_ref().map_err(|reason| unknown(reason))?;
+                let away: Vec<(i64, f64)> = shift.marks.iter().filter_map(|&([bid, ask], share)| {
+                    let (own, other) = if side == 0 { (bid, ask) } else { (ask, bid) };
+                    let moves_away = if side == 0 { own < 0 } else { own > 0 };
+                    (moves_away && other == 0).then_some((own, share))
+                }).collect();
+                let total: f64 = away.iter().map(|(_, share)| share).sum();
+                if !(total > 0.0) {
+                    return Err("Unknown: no observed move away of a vacated best level".into());
+                }
+                for (step, share) in away {
+                    let mut moved = after;
+                    moved[side] += step;
+                    if moved[0] <= 0 || moved[1] <= moved[0] {
+                        return Err("Unknown: a vacated level's move crosses the book".into());
+                    }
+                    let mut expanded = mark.clone();
+                    expanded.probability *= share / total;
+                    expanded.changes.push(Change::EconomicBbo(Some(moved.map(|ticks| ticks * self.tick_atoms))));
+                    self.complete(state, expanded, out, depth + 1)?;
+                }
+                return Ok(());
+            }
+        }
+        out.push(mark);
         Ok(())
     }
 }
@@ -503,7 +717,9 @@ impl EventLaw for ProductionLaw<'_> {
         let ConditionRow::Built { decay, .. } = row else {
             return Err("Unknown: no observed exposure in this public condition".into());
         };
+        let first = out.len();
         self.queue_removals(state, out)?;
+        self.levels(state, out)?;
         // The Mark is a coordinate of every state that carries one: it
         // evolves by its own law whether or not the state's capital reads
         // it now. A state whose capital reads the Mark needs one.
@@ -523,6 +739,16 @@ impl EventLaw for ProductionLaw<'_> {
             out.push(law.event(bbo, state.core.market)?);
         }
         self.commands(state, out)?;
+        // Every mark's displayed levels, completed in place.
+        let mut marks = Vec::new();
+        for event in &mut out[first..] {
+            marks.clear();
+            for mark in std::mem::take(&mut event.marks) {
+                self.complete(state, mark, &mut marks, 0)?;
+            }
+            event.marks = std::mem::take(&mut marks);
+            normalize(&mut event.marks)?;
+        }
         Ok(())
     }
 }
@@ -585,6 +811,7 @@ mod tests {
             shift: Ok(ShiftLaw { rate: 0.5, marks: vec![([1, 1], 0.5), ([-1, -1], 0.5)] }),
             phases: [Err("Unknown: test".into()), Err("Unknown: test".into()), Err("Unknown: test".into())],
             disposal: None,
+            touch: None,
         }
     }
 
@@ -709,6 +936,107 @@ mod tests {
         let mut production = law(&rows, &aligned);
         production.queue = Some(&removal);
         assert!(production.queue_removals(&state, &mut Vec::new()).unwrap_err().starts_with("Unknown"));
+    }
+
+    /// The visible best level (§3–§4): additions α join behind; with an
+    /// own order at the best (2 ahead of L = 5, ω = 2, κ = 0.25) one lot
+    /// ahead leaves at ωκL/(ωa + L − a) = 2.5/7 and one behind at 1.25/7,
+    /// together κL; with no own order the last lot leaves only with a move
+    /// (κ(L − 1)). A new generation joins behind the whole level at the
+    /// best, sets the best with nothing ahead inside the spread, and is
+    /// Unknown behind the best.
+    #[test]
+    fn displayed_levels_drive_the_queue_and_the_join() {
+        use crate::control::kernel::joint_fill::{CommandKind, Order, PendingCommand, RequestedOrder};
+        use crate::control::model::{CalibrationInformation, QueueRemovalEvidence, QueueRemovalLaw};
+        use crate::joint::control::OrderKey;
+        let information = CalibrationInformation {
+            prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0, forgetting_per_second: 0.0, labels: 0,
+        };
+        let evidence = QueueRemovalEvidence {
+            entry_cohorts: std::sync::Arc::from(Vec::new()), removed_lots: [0.0; 2], lot_seconds: [0.0; 2],
+            added_lots: [3.0, 0.0], level_seconds: [2.0, 1.0],
+            reached_generations: 0, unreached_generations: 0, informative_generations: 0,
+            odds_score: 0.0, odds_information: 0.0, information,
+        };
+        let removal = QueueRemovalLaw { per_lot_second: [0.25, 0.5], ahead_odds: 2.0, evidence };
+        let rows = rows();
+        let aligned = response(2.0, 0.0);
+        let mut production = law(&rows, &aligned);
+        production.queue = Some(&removal);
+        let mut state = flat();
+        state.core.touch_lots = [Some(5), Some(2)];
+        state.core.orders[0] = Some(Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 2, remaining: 1 });
+        let mut events = Vec::new();
+        production.levels(&state, &mut events).unwrap();
+        let rates: Vec<f64> = events.iter().map(|event| event.rate).collect();
+        assert_eq!(rates.len(), 4);
+        for (rate, exact) in rates.iter().zip([1.5, 5.0 / 7.0, 3.75 / 7.0, 0.5]) {
+            assert!((rate - exact).abs() < 1e-15, "{rates:?}");
+        }
+        assert!((rates[1] + rates[2] - 0.25 * 5.0).abs() < 1e-15);
+        assert!(matches!(events[1].marks[0].changes.as_slice(),
+            [Change::RemoveAhead { side: 0, lots: 1, .. }, Change::LevelRemove { side: 0, lots: 1 }]));
+
+        let post = |price_ticks| PendingCommand {
+            id: 7, kind: CommandKind::Post, key: OrderKey { id: 9, generation: 1 },
+            replacement: Some(RequestedOrder { price_ticks, lots: 2 }),
+        };
+        let mut open = flat();
+        open.core.economic_bbo_atoms = Some([100, 103]);
+        open.core.touch_lots = [Some(5), Some(2)];
+        let at_best = installation(&open.core, 0, post(100), 1).unwrap();
+        assert!(matches!(at_best.as_slice(), [Change::Resolve { effect: Effect::Replace(order), .. }] if order.ahead == 5));
+        let inside = installation(&open.core, 0, post(101), 1).unwrap();
+        assert!(matches!(inside.as_slice(), [
+            Change::EconomicBbo(Some([101, 103])), Change::LevelSet { side: 0, lots: 0 },
+            Change::Resolve { effect: Effect::Replace(order), .. },
+        ] if order.ahead == 0));
+        assert!(installation(&open.core, 0, post(99), 1).unwrap_err().starts_with("Unknown"));
+        assert!(installation(&open.core, 0, post(103), 1).is_err());
+    }
+
+    /// A moved best takes its new level from the touch depth law (each
+    /// moved side, probabilities multiplied); a best left with no external
+    /// lot and no own order moves away by the shift law's moves of that
+    /// side alone, then takes a worsened level.
+    #[test]
+    fn moved_and_vacated_best_levels_take_the_touch_depth_law() {
+        use crate::control::model::TouchDepthLaw;
+        let touch = TouchDepthLaw {
+            lot_atoms: 1,
+            after_shift: [[vec![(1, 0.5), (3, 0.5)], vec![(4, 1.0)]], [vec![(1, 1.0)], vec![(2, 1.0)]]],
+            observations: [[2, 1], [1, 1]],
+        };
+        let rows = rows();
+        let aligned = response(2.0, 0.0);
+        let mut production = law(&rows, &aligned);
+        production.touch = Some(&touch);
+        production.shift = Ok(ShiftLaw { rate: 1.0, marks: vec![([-2, 0], 0.25), ([-1, 0], 0.25), ([1, 1], 0.5)] });
+        let mut state = flat();
+        state.core.touch_lots = [Some(5), Some(2)];
+        let shift = JointMark {
+            probability: 0.5, changes: vec![Change::EconomicBbo(Some([101, 102]))], condition: 0, phase: None, observed: true,
+        };
+        let mut marks = Vec::new();
+        production.complete(&state, shift, &mut marks, 0).unwrap();
+        // Bid improved (1 or 3 lots), ask worsened (2 lots).
+        let sets: Vec<(f64, Vec<(usize, u64)>)> = marks.iter().map(|mark| (mark.probability, mark.changes.iter().filter_map(|change| match change {
+            Change::LevelSet { side, lots } => Some((*side, *lots)), _ => None,
+        }).collect())).collect();
+        assert_eq!(sets, vec![(0.25, vec![(0, 1), (1, 2)]), (0.25, vec![(0, 3), (1, 2)])]);
+
+        state.core.touch_lots = [Some(1), Some(2)];
+        let last = JointMark {
+            probability: 1.0, changes: vec![Change::LevelRemove { side: 0, lots: 1 }], condition: 0, phase: None, observed: true,
+        };
+        let mut marks = Vec::new();
+        production.complete(&state, last, &mut marks, 0).unwrap();
+        let moved: Vec<(f64, [i64; 2])> = marks.iter().map(|mark| (mark.probability, mark.changes.iter().rev().find_map(|change| match change {
+            Change::EconomicBbo(Some(bbo)) => Some(*bbo), _ => None,
+        }).unwrap())).collect();
+        assert_eq!(moved, vec![(0.5, [98, 101]), (0.5, [99, 101])]);
+        assert!(marks.iter().all(|mark| matches!(mark.changes.last(), Some(Change::LevelSet { side: 0, lots: 4 }))));
     }
 
     /// Rows from the production law: a flat state whose trade marks are

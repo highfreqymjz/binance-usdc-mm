@@ -2545,6 +2545,7 @@ mod private_projection_tests {
         joint_fill::State {
             market: 0,
             economic_bbo_atoms: Some([100, 102]),
+            touch_lots: [None; 2],
             official_mark_exact_atoms: None,
             time: 0,
             orders: [Some(joint_fill::Order {
@@ -2855,6 +2856,7 @@ mod end_to_end_tests {
             }),
             fee_residual: FeeResidualLaw::ZERO,
             disposal_depth: None,
+            touch_depth: None,
             confirmation_latency: Some(latency),
             evidence: ExecutionEvidence {
                 attempts: 0, fills: 0, partial_fills: 0, cancels: 0, rejections: 0,
