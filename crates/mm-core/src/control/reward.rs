@@ -708,4 +708,30 @@ mod tests {
         assert!(bad.score(&a).is_err());
         assert!(OperatingConstraints { running_risk: 0.0, resources: vec![0.0] }.validate().is_err());
     }
+
+    /// One venue millisecond with BBO jumps and fills of unidentified
+    /// relative order: inventory 4, sell 4 then buy 2 in the private
+    /// stream. The jump may fall before, between or after the fills, so
+    /// R ∈ v·[min q², max q²] = v·[0, 16] (no order assumed), the closing
+    /// position is 2, and with no fill the charge is exactly v·q².
+    #[test]
+    fn same_millisecond_fills_and_jumps_keep_every_supported_order() {
+        let variation = Interval::point(0.25);
+        let mut position = 4;
+        let risk = economic_batch_risk(variation, &mut position, [-4, 2]).unwrap();
+        assert_eq!(position, 2);
+        close(Interval::point(risk.lower), 0.0);
+        close(Interval::point(risk.upper), 4.0);
+        // Every single ordering lies inside: before the fills 16v, between 0,
+        // after 4v.
+        for exposure in [16.0, 0.0, 4.0] {
+            assert!(risk.lower <= 0.25 * exposure && 0.25 * exposure <= risk.upper);
+        }
+        let mut still = -3;
+        let exact = economic_batch_risk(variation, &mut still, []).unwrap();
+        assert_eq!(still, -3);
+        close(exact, 2.25);
+        assert!(exact.upper - exact.lower < 1e-12);
+        assert!(economic_batch_risk(Interval { lower: -1.0, upper: 1.0 }, &mut still, []).is_err());
+    }
 }
