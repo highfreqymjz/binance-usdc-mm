@@ -3280,4 +3280,59 @@ mod label_tests {
         fresh.decision(8, &record(None, Choice::Unknown("Unknown: test".into())), &before);
         assert_eq!(fresh.counts.unknown_decisions, 1);
     }
+
+    /// The cut's venue clock proof: wall = receive − 1 s, offset within
+    /// the 5 ms accounting uncertainty, valid to 100 s.
+    fn with_clock(mut state: State) -> State {
+        state.book.invalid = None;
+        state.authority_sources.insert("/fapi/v1/time".into(), mm_core::input::AuthorityObservation {
+            endpoint: "/fapi/v1/time".into(), evidence_hash: "clock".into(), contract_sha256: "contract".into(),
+            receive_ns: 500_000_000, request_started_ns: None, wall_time_ns: Some(1_500_000_000_000_000_000),
+            valid_until_ns: Some(100_000_000_000), clock_offset_ms: Some((-1, 1)),
+            accounting_time_policy: Some(mm_core::input::AccountingTimePolicy { uncertainty_ms: 5, admission_ms: 50, timeout_ms: 10 }),
+            rate_limits: Default::default(),
+        });
+        state.recovery = Some(mm_core::recovery::Report { snapshot_hash: "snapshot".into(), completed_ns: 400_000_000, issues: Vec::new() });
+        state.last_ticker = Some(mm_core::facts::Ticker { bid: 100, bid_quantity: 3, ask: 101, ask_quantity: 3, receive_ns: 900_000_000 });
+        state
+    }
+
+    /// A Keep label with no fill matures at the first public touch shift
+    /// once a clean reconciliation covers the venue fill history over its
+    /// step: it is scored in the zero-fill class against both frozen
+    /// forecasts, and nothing stays open.
+    #[test]
+    fn a_zero_fill_label_matures_at_a_touch_shift_under_covered_fill_history() {
+        let before = with_clock(state());
+        let mut labels = DecisionLabels::default();
+        labels.decision(8, &record(Some(bid(moments(0.6, 0.9, 1.5, -0.3))), Choice::Baseline), &before);
+        assert_eq!(labels.labels.len(), 1);
+        assert!(labels.labels[0].execution_clock.is_some());
+
+        let mut after = before.clone();
+        after.sequence = 9;
+        after.clock_ns = 2_000_000_000;
+        after.last_ticker = Some(mm_core::facts::Ticker { bid: 99, bid_quantity: 4, ask: 101, ask_quantity: 3, receive_ns: 2_000_000_000 });
+        let frame = mm_core::input::Frame {
+            run_id: "test".into(), identity: before.config.contract.identity.clone(), source: "public/ticker".into(),
+            epoch: 1, sequence: 1, receive_ns: 2_000_000_000, wall_time_ns: 0, exchange_time_ns: None,
+            evidence_hash: "frame".into(), facts: Vec::new(),
+        };
+        // The fill history the reconciliation covered, venue ms: the step
+        // runs from the cut (wall 1.5e18 + 0.5 s) to the shift (+ 1.5 s).
+        let entry = super::super::queue_entry::EntryFeedback::covering_fill_history(
+            400_000_000, "snapshot", [1_500_000_000_000, 1_500_000_010_000],
+        );
+        let frame = std::sync::Arc::new(frame);
+        // Without a reconciliation covering the step, the closed label waits.
+        let mut uncovered = labels.clone();
+        uncovered.observe(9, &before, &Event::EvidenceFrame(frame.clone()), &after, None, &Default::default()).unwrap();
+        assert_eq!(uncovered.labels.len(), 1);
+        assert!(uncovered.labels[0].closed.as_ref().is_some_and(|closed| matches!(closed.end, StepEnd::TouchShift)));
+        assert_eq!(uncovered.classes[0].labels, 0);
+        labels.observe(9, &before, &Event::EvidenceFrame(frame), &after, None, &entry).unwrap();
+        assert!(labels.labels.is_empty(), "the label is still open");
+        assert_eq!((labels.classes[0].labels, labels.classes[1].labels, labels.classes[2].labels), (1, 0, 0));
+        assert_eq!(labels.classes[0].priced, 1);
+    }
 }
