@@ -102,20 +102,28 @@ impl Valued {
     }
 }
 
-/// a* (§2): among the valued plans after the baseline (index 0), the
-/// first, in the enumeration's stable legal order, of the largest
-/// positive B; None: the baseline. Every plan's B is computed before the
-/// largest is taken: a plan whose error leaves its B nonpositive never
-/// blocks another plan's positive B.
-pub(crate) fn choose(valued: &[Valued]) -> Option<usize> {
+/// The selection rule of §2, shared by the live decision and the
+/// release's reference reactions: given each candidate's (A, ε) against
+/// the same baseline, in a stable legal order, the index of the first
+/// candidate of the largest positive B = A − ε; None: the baseline stands.
+/// Every B is computed before the largest is taken, so a candidate whose
+/// error leaves its B nonpositive never blocks another's positive B; ties
+/// go to the earlier candidate; a NaN B is never positive. Pure.
+pub(crate) fn choose_by_advantage(items: impl IntoIterator<Item = (f64, f64)>) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
-    for (index, plan) in valued.iter().enumerate().skip(1) {
-        let bound = plan.bound();
+    for (index, (advantage, error)) in items.into_iter().enumerate() {
+        let bound = advantage - error;
         if bound > 0.0 && best.is_none_or(|(_, top)| bound > top) {
             best = Some((index, bound));
         }
     }
     best.map(|(index, _)| index)
+}
+
+/// a* (§2) over the valued plans of a decision, the baseline at index 0
+/// (`choose_by_advantage` over the plans after it).
+pub(crate) fn choose(valued: &[Valued]) -> Option<usize> {
+    choose_by_advantage(valued.iter().skip(1).map(|plan| (plan.advantage, plan.error))).map(|index| index + 1)
 }
 
 /// What became of one side's passive prices in the enumeration.
@@ -929,6 +937,11 @@ mod tests {
         assert_eq!(choose(&plans), Some(1));
         let nan = [valued(baseline(), 0.0, 0.0), valued(joint(vec![bid(99)]), f64::NAN, 0.0)];
         assert_eq!(choose(&nan), None);
+        // The rule alone, with no candidates: the reference reactions'.
+        assert_eq!(choose_by_advantage([(0.0030, 0.0040), (0.0020, 0.0001)]), Some(1));
+        assert_eq!(choose_by_advantage([(0.0020, 0.0001), (0.0020, 0.0001)]), Some(0));
+        assert_eq!(choose_by_advantage([(0.0001, 0.0001), (f64::NAN, 0.0), (-0.001, 0.0)]), None);
+        assert_eq!(choose_by_advantage(std::iter::empty()), None);
     }
 
     /// §8 positive opportunity (X = 100, bid 99.99 / ask 100.01): with
