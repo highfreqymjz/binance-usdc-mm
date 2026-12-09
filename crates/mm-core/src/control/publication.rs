@@ -64,7 +64,7 @@ const EPS: f64 = f64::EPSILON;
 /// settlement may happen anywhere in it, which moves the value by at most
 /// P(an event in the window)·span(cash) ≤ Λ·width·2·max|cash|, carried in
 /// the enclosure.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FundingSettlement {
     pub at_ns: u64,
     pub window_ns: u64,
@@ -183,6 +183,12 @@ pub(crate) struct PublishedValue {
     pub improvements: usize,
     /// The ordinary terminal G at T (§6.2 refresh defect base).
     switched: Terminal,
+    /// The calendar and prices the release solved with: the Funding
+    /// settlements through T_g and the scored constraints. A refresh on any
+    /// other calendar is not bounded here (§6.2: calendar changes trigger
+    /// on their own).
+    funding: Vec<FundingSettlement>,
+    constraints: OperatingConstraints,
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -1307,16 +1313,31 @@ pub(crate) struct RefreshEvidence {
     pub value_change: f64,
 }
 
+/// One evaluated legal candidate as the refresh judges it: its B under the
+/// published release, the ℓ¹ distance ‖w_a − w_0‖₁ of its value weights
+/// from the baseline's, and a bound on the change of the rest of its
+/// action difference under the new model, |Δj_a − Δj_0| + |(Δw_a − Δw_0)·V|
+/// (immediate reward and post-decision projection; USDC), computed by the
+/// decision side (A3) from the new and old stage of the same plan (§6.2
+/// "实际 Δj,Δw 也进入 ΔA").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RefreshCandidate {
+    pub b: f64,
+    pub weight_distance: f64,
+    pub other_change: f64,
+}
+
 impl RefreshEvidence {
-    /// Whether the change can alter a decision: a candidate (its B and the
-    /// ℓ¹ distance ‖w_a − w_0‖₁ of its value weights from the baseline's)
-    /// whose action difference may move across zero, or two candidates
-    /// whose order may swap. A moves by at most ‖w_a − w_0‖₁·change/2.
-    pub(crate) fn may_change(&self, candidates: &[(f64, f64)]) -> bool {
-        let shift = |distance: f64| distance * self.value_change / 2.0 * (1.0 + 4.0 * EPS);
-        candidates.iter().any(|&(b, distance)| b.abs() <= shift(distance))
-            || candidates.iter().enumerate().any(|(i, &(b, distance))| {
-                candidates[i + 1..].iter().any(|&(other, other_distance)| (b - other).abs() <= shift(distance) + shift(other_distance))
+    /// Whether the change can alter a decision: a candidate whose action
+    /// difference may move across zero, or two whose order may swap. A
+    /// moves by at most ‖w_a − w_0‖₁·change/2 + other_change.
+    pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
+        let shift = |candidate: &RefreshCandidate| {
+            (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change) * (1.0 + 4.0 * EPS)
+        };
+        candidates.iter().any(|candidate| candidate.b.abs() <= shift(candidate))
+            || candidates.iter().enumerate().any(|(i, first)| {
+                candidates[i + 1..].iter().any(|second| (first.b - second.b).abs() <= shift(first) + shift(second))
             })
     }
 }
@@ -1338,6 +1359,16 @@ impl PublishedValue {
         &self, inputs: &ReleaseInputs<'_>, at_ns: u64, work: &mut dyn SolverWork,
     ) -> Result<Option<RefreshEvidence>> {
         if !(inputs.now_ns <= at_ns && at_ns < self.operating_end_ns) || inputs.operating_end_ns != self.operating_end_ns {
+            return Ok(None);
+        }
+        // A Funding jump of another rate, window or settlement set, or other
+        // constraint prices, changes the jump reward and successor law
+        // (δV(t⁻) = J δV(t⁺) + Δr + ΔJ V): not bounded by Δb + ΔL V; the
+        // calendar change triggers the recompute on its own.
+        let calendar: Vec<FundingSettlement> = inputs.funding.iter().copied()
+            .filter(|settlement| settlement.at_ns > at_ns && settlement.at_ns <= inputs.cutoff_ns).collect();
+        let published: Vec<FundingSettlement> = self.funding.iter().copied().filter(|settlement| settlement.at_ns > at_ns).collect();
+        if calendar != published || *inputs.economics.constraints != self.constraints {
             return Ok(None);
         }
         let representatives = frozen(&self.representatives);
@@ -1397,8 +1428,10 @@ impl PublishedValue {
                         r_low = r_low.min(residual);
                         r_high = r_high.max(residual);
                     }
+                    // Between nodes the true V_old leaves the linear read by
+                    // the piece's interpolation error (none in a node read).
                     let span = if r_low <= r_high { r_high - r_low } else { 0.0 }
-                        + 2.0 * rates * error + gamma(new_rows.column.len() + old_rows.column.len() + 4) * 2.0 * magnitude * n as f64;
+                        + 2.0 * rates * (error + piece.interpolation_error) + gamma(new_rows.column.len() + old_rows.column.len() + 4) * 2.0 * magnitude * n as f64;
                     if let Some((before, before_span)) = previous {
                         change += (seconds - before) * before_span.max(span);
                     }
@@ -1673,6 +1706,8 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         operating_end_ns: inputs.operating_end_ns,
         improvements,
         switched: evaluated.switched,
+        funding: inputs.funding.iter().copied().filter(|settlement| settlement.at_ns > inputs.now_ns && settlement.at_ns <= inputs.cutoff_ns).collect(),
+        constraints: inputs.economics.constraints.clone(),
     })
 }
 
@@ -1767,8 +1802,11 @@ mod tests {
     #[test]
     fn refresh_evidence_flags_only_decisions_it_can_change() {
         let evidence = RefreshEvidence { at_ns: 0, value_change: 0.002 };
-        assert!(evidence.may_change(&[(0.0005, 2.0)]));
-        assert!(!evidence.may_change(&[(0.01, 2.0), (0.003, 1.0)]));
-        assert!(evidence.may_change(&[(0.01, 2.0), (0.0085, 1.0)]));
+        let candidate = |b: f64, weight_distance: f64, other_change: f64| RefreshCandidate { b, weight_distance, other_change };
+        assert!(evidence.may_change(&[candidate(0.0005, 2.0, 0.0)]));
+        assert!(!evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.003, 1.0, 0.0)]));
+        assert!(evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.0085, 1.0, 0.0)]));
+        // A change of the immediate reward alone (Δj) can flip B.
+        assert!(evidence.may_change(&[candidate(0.01, 0.0, 0.011)]));
     }
 }
