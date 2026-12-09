@@ -2,7 +2,6 @@
 //! execution. Hard protection, authorization and venue
 //! legality are revalidated by the Core before anything is sent.
 use super::execution::OrderBelief;
-use super::fill::FillMoments;
 use super::interval::Interval;
 use super::kernel::{self};
 use super::market::Touch;
@@ -331,12 +330,9 @@ impl Omission {
     }
 }
 
-/// The frozen side of one decision's fill forecast (final design §12): the
-/// order the forecast is about, the same forecast under the base law (the
-/// public laws without the private calibration: removal odds 1 and no
-/// fill-conditional price residual; the command laws have no other base
-/// law and are the same in both), the expected price change carried by the
-/// filled lots under each, and the scalars the label is measured against.
+/// One valued plan of a decision: its advantage over the baseline and,
+/// for the chosen plan, the frozen fill forecasts its labels are measured
+/// against (final design §12).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evaluated {
@@ -349,9 +345,6 @@ pub struct Evaluated {
     /// (`Decision::outcome_support`).
     pub score: Interval,
     pub elapsed_seconds: Interval,
-    /// Fill forecast from the same command branches used to compute value.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub command_fill_forecast: Option<FillMoments>,
     /// The frozen fill forecasts of the orders the chosen plan leaves
     /// working (`forecast::step_forecast`), under the production law and
     /// the base law: what the decision's private-calibration labels are
@@ -1020,7 +1013,6 @@ pub(crate) fn optimize_live_quotes(
         },
         score: Interval::point(0.0),
         elapsed_seconds,
-        command_fill_forecast: None,
         fill_forecasts: Vec::new(),
     });
     let mut decision = Decision {
@@ -1148,7 +1140,6 @@ pub(crate) fn optimize_live_quotes(
                 candidate: valued.candidate.clone(),
                 score: super::decide::advantage_interval(&valued)?,
                 elapsed_seconds,
-                command_fill_forecast: None,
                 fill_forecasts: Vec::new(),
             });
             if keep {
