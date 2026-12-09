@@ -306,6 +306,60 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// The venue's client order id of Core order `order_id` (the id the
+    /// Core's send carries, `Binding::client_id`).
+    pub(crate) fn client_id(&self, order_id: u64) -> RigResult<String> {
+        Ok(self.session.binding.client_id(order_id)?)
+    }
+
+    /// One `ORDER_TRADE_UPDATE` of a Core order through the production
+    /// private path: `execution` ("NEW", "TRADE", "CANCELED", …) and
+    /// `status` ("NEW", "PARTIALLY_FILLED", "FILLED", …), total quantity
+    /// `quantity` and cumulative `filled` (decimal text in the venue's
+    /// units), and for a TRADE its execution: trade id, last quantity, last
+    /// price and, when the venue reported it, its fee (`None`: no `n`, the
+    /// fee comes later).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn order_update(
+        &mut self, ms: u64, order_id: u64, exchange_order_id: u64, side: &str, price: &str, quantity: &str,
+        filled: &str, execution: &str, status: &str, trade: Option<(u64, &str, &str, Option<&str>)>, receive_ns: u64,
+    ) -> RigResult<u64> {
+        let mut order = json!({
+            "s": SYMBOL, "c": self.client_id(order_id)?, "S": side, "o": "LIMIT", "f": "GTX",
+            "q": quantity, "p": price, "ap": "0", "sp": "0", "x": execution, "X": status,
+            "i": exchange_order_id, "l": "0", "z": filled, "L": "0", "T": ms, "t": 0,
+            "b": "0", "a": "0", "m": true, "R": false, "wt": "CONTRACT_PRICE", "ot": "LIMIT",
+            "ps": "BOTH", "cp": false, "rp": "0", "pP": false, "si": 0, "ss": 0, "V": "NONE", "pm": "NONE", "gtd": 0,
+        });
+        if let Some((trade_id, last_quantity, last_price, fee)) = trade {
+            order["t"] = json!(trade_id);
+            order["l"] = json!(last_quantity);
+            order["L"] = json!(last_price);
+            if let Some(fee) = fee {
+                order["n"] = json!(fee);
+                order["N"] = json!("USDC");
+            }
+        }
+        self.user_data(json!({ "e": "ORDER_TRADE_UPDATE", "E": ms, "T": ms, "o": order }), receive_ns)
+    }
+
+    /// One `TRADE_LITE` of a Core order's execution: the fill without its
+    /// fee (`Ledger::trade` books the position; the fee is added once by
+    /// the full `ORDER_TRADE_UPDATE` of the same trade id).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trade_lite(
+        &mut self, ms: u64, order_id: u64, exchange_order_id: u64, side: &str, last_quantity: &str,
+        last_price: &str, trade_id: u64, receive_ns: u64,
+    ) -> RigResult<u64> {
+        self.user_data(json!({
+            "e": "TRADE_LITE", "E": ms, "T": ms, "s": SYMBOL, "q": last_quantity, "p": "0", "m": true,
+            "c": self.client_id(order_id)?, "S": side, "L": last_price, "l": last_quantity,
+            "t": trade_id, "i": exchange_order_id,
+        }), receive_ns)
+    }
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         // Only the files this rig's journal wrote, then its own (now empty)
@@ -541,6 +595,143 @@ mod tests {
         let refused = state.decide(state.clock_ns, cut, |_| Err("the search ran before the window check".into()))
             .err().ok_or("a decision ignored its request windows")?;
         assert!(refused.to_string().starts_with("Unknown: request windows unavailable"), "{refused}");
+        Ok(())
+    }
+
+    /// A rig the test quoting model can quote in (#406): T ten minutes
+    /// after the cut and T_g five after it, before the next Funding
+    /// settlement; an operating authorization with no risk, request or
+    /// capital price; 100 USDC of account equity; the quoting model
+    /// (`Model::test_quoting`) installed; its Official Mark evidence with
+    /// the quoting price response (`PriceResponse::test_quoting`) and one
+    /// receipt pair over the market cut; and the release solved from it,
+    /// published by `State::control_snapshot` and installed. Returns the
+    /// rig, the model and the decision clock.
+    fn quoting_rig(name: &str) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
+        let mut mandate = mandate();
+        mandate.expires_ns = Some(600_000_000_000);
+        mandate.disposal_cutoff_ns = Some(900_000_000_000);
+        mandate.operating = Some(mm_core::risk::OperatingAuthorization {
+            risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
+            request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
+        });
+        let mut rig = Rig::with_mandate(name, mandate)?;
+        let now = rig.standard_market()?;
+        rig.cash(MARKET_MS + 50, "DEPOSIT", "100", "100", now + 1_000_000)?;
+        rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
+        let at = now + 4_000_000;
+        rig.account_health(at, 60_000_000_000, 101, 100, 100, None)?;
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
+        let state = rig.engine.state();
+        let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
+        let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
+        let units = *state.config.contract.units();
+        let model = std::sync::Arc::new(mm_core::control::model::Model::test_quoting(
+            contract_sha256, 1, expires_ns, through.clone(), units.tick, units.lot,
+        )?);
+        rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, None)?;
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
+        let state = rig.engine.state();
+        let mark = state.official_mark.as_ref().ok_or("no Official Mark")?;
+        let exact = mark.exact_atoms()?;
+        let mark_evidence = mm_core::control::mark_risk::OfficialMarkRiskEvidence {
+            through: through.clone(),
+            conditional_law_sha256: mm_core::joint::controller::fingerprint(&("rig quoting Mark law", &model.market.parameters_sha256))?,
+            future_domain_evidence_sha256: mm_core::joint::controller::fingerprint(&("rig quoting Mark domain", expires_ns))?,
+            market_parameters_sha256: model.market.parameters_sha256.clone(),
+            tick_atoms: units.tick,
+            valid_from_ns: state.clock_ns,
+            operating_end_ns: expires_ns,
+            receipt_pairs: vec![mm_core::control::mark_risk::MarkReceiptPair {
+                sequences: [1, through.sequence],
+                receive_ns: [mark.receive_ns, state.clock_ns],
+                exact_atoms: [exact, exact],
+                opening_coordinates: [1.0, 0.0, 0.0, 0.0, 0.0],
+                closing_bbo_atoms: Some([100, 102]),
+            }],
+            depth_transitions: Vec::new(),
+            price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(model.market.parameters_sha256.clone())?),
+            price_response_unavailable: None,
+        };
+        let funding = state.funding_horizon_from_facts(&model, &through, &[]);
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(Some(100.0))?;
+        let inputs = mm_core::control::snapshot::ContinuationInputs {
+            official_mark: Ok(mark_evidence),
+            funding,
+            constraints: Ok(constraints.clone()),
+            solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
+        };
+        let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
+            &model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()),
+        )?);
+        let snapshot = state.control_snapshot(&model, continuation, constraints, through)?;
+        let clock = state.clock_ns;
+        rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, clock)?;
+        Ok((rig, model, clock))
+    }
+
+    /// The decision at the rig's current cut, committed, and the Attempts of
+    /// the commands it prepares (`Engine::take_command`, the Core's durable
+    /// send boundary): (record, the Post commands' (command id, order id,
+    /// side text, price ticks, lots)).
+    #[allow(clippy::type_complexity)]
+    fn decide_and_attempt(rig: &mut Rig, now: u64) -> RigResult<(std::sync::Arc<mm_core::engine::DecisionRecord>, Vec<(u64, u64, &'static str, i64, i64)>)> {
+        let (state, cut) = rig.engine.shared_cut()?;
+        let record = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
+        rig.engine.commit_decision(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?, now)?;
+        let accounting = mm_core::request_budget::TimeRange {
+            lower_ms: MARKET_MS + 40 + (now - MARKET_READY_NS) / 1_000_000,
+            upper_ms: MARKET_MS + 44 + (now - MARKET_READY_NS) / 1_000_000,
+        };
+        let mut posts = Vec::new();
+        for command in &record.plan.commands {
+            rig.engine.take_command(command.id, now, accounting)?;
+            if let mm_core::joint::control::Action::Post { key, side, price, lots } = command.action {
+                posts.push((command.id, key.id, if side > 0 { "BUY" } else { "SELL" }, price, lots));
+            }
+        }
+        Ok((record, posts))
+    }
+
+    /// #406 positive opportunity, both sides: the quoting model at a 2-tick
+    /// spread chooses a two-sided Post with a positive certified B, and the
+    /// Core takes both commands to its durable send boundary.
+    #[test]
+    fn a_positive_two_sided_opportunity_is_decided_and_attempted() -> RigResult {
+        let (mut rig, _, now) = quoting_rig("two-sided")?;
+        let (record, posts) = decide_and_attempt(&mut rig, now)?;
+        let bound = record.decision.advantage.ok_or("no positive advantage was certified")?;
+        assert!(bound.lower_bound > 0.0, "{bound:?}");
+        assert_eq!(posts.len(), 2, "{:?}", record.plan.commands);
+        assert_ne!(posts[0].2, posts[1].2);
+        Ok(())
+    }
+
+    /// #406 partial fill, the fee later: a Post acknowledged by the venue
+    /// (`NEW`), then one lot executed reported first without its fee
+    /// (`TRADE_LITE`) and then with it (`ORDER_TRADE_UPDATE`, same trade
+    /// id): the position moves once and the fee is booked once.
+    #[test]
+    fn a_partial_fill_is_booked_once_and_its_fee_later() -> RigResult {
+        let (mut rig, _, now) = quoting_rig("partial")?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        let &(_, order_id, side, price, lots) = posts.first().ok_or("no Post was decided")?;
+        assert!(lots >= 1);
+        let ms = MARKET_MS + 60;
+        let (price, total) = (price.to_string(), lots.to_string());
+        rig.order_update(ms, order_id, 9_001, side, &price, &total, "0", "NEW", "NEW", None, now + 1_000_000)?;
+        rig.trade_lite(ms + 1, order_id, 9_001, side, "1", &price, 77, now + 2_000_000)?;
+        let position = rig.engine.state().ledger.position;
+        assert_eq!(position.abs(), 1);
+        assert!(rig.engine.state().ledger.missing_fees() > 0);
+        let status = if lots > 1 { "PARTIALLY_FILLED" } else { "FILLED" };
+        rig.order_update(ms + 2, order_id, 9_001, side, &price, &total, "1", "TRADE", status,
+            Some((77, "1", &price, Some("0"))), now + 3_000_000)?;
+        let state = rig.engine.state();
+        assert_eq!(state.ledger.position, position);
+        assert_eq!(state.ledger.missing_fees(), 0);
         Ok(())
     }
 }
