@@ -173,3 +173,199 @@ pub fn for_each_committed_fill(
     }
     Ok(())
 }
+
+/// One discounted sufficient statistic X of a parameter block and ∂X/∂η
+/// (final design §6.3): between observations X′ = ρX, ∂X′ = ρ(∂X − Δt X)
+/// with ρ = exp(−η Δt), then X′ += x (a new observation does not depend on
+/// η). Counts N, base exposures B, information matrices and score vectors
+/// of every block use it entry by entry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discounted {
+    pub value: f64,
+    pub d_value: f64,
+}
+
+impl Discounted {
+    pub fn discount(&mut self, rho: f64, seconds: f64) {
+        self.d_value = rho * (self.d_value - seconds * self.value);
+        self.value *= rho;
+    }
+
+    pub fn add(&mut self, observation: f64) {
+        self.value += observation;
+    }
+
+    /// The mean age of the retained weight, −(∂X/∂η)/X seconds: for
+    /// X = Σ ρ_i x_i with ρ_i = exp(−η a_i), −∂X/∂η = Σ a_i ρ_i x_i. None
+    /// without retained weight.
+    pub fn mean_age(&self) -> Option<f64> {
+        let age = -self.d_value / self.value;
+        (self.value > 0.0 && age.is_finite() && age > 0.0).then_some(age)
+    }
+}
+
+/// The forgetting rate η of one parameter block (final design §6.3): one η
+/// per block of common statistical meaning (public events, service/queue,
+/// commands, conditional returns), shared by every member statistic of the
+/// block, chosen by the members' frozen-forecast forward losses on matured
+/// labels. Public and private blocks use the same rule.
+///
+/// Each matured label of a member, scored at the estimate formed before it,
+/// supplies the gradient g = ∂ℓ/∂η of its forward loss ℓ (negative log
+/// score, or half the squared economic moment error) along the member's
+/// parameter path θ̂(η), its Gauss–Newton curvature J = (∂θ̂/∂η)ᵀ I_ℓ ∂θ̂/∂η,
+/// the mean age ā of the member's retained weight (`Discounted::mean_age`),
+/// and ℓ(Δη) on the first-order path θ̂ + Δη ∂θ̂/∂η. The rule is a
+/// low-dimensional Gauss–Newton step with an analytic gradient, a trust
+/// region and backtracking:
+/// * curvature H′ = ρH + J, discounted like the statistics so the step
+///   size does not decay as 1/t and η can follow a changing market;
+/// * Δη = −g/H, limited to |Δη| ≤ 1/ā: a change of η reweights retained
+///   weight of age a by exp(−Δη a), so the limit keeps the mean reweighting
+///   within a factor e, the range of the first-order expansion the step
+///   came from (no unbounded step when ∂θ̂/∂η is small);
+/// * projection on η ≥ 0;
+/// * backtracking: Δη is halved until the label's forward loss at the step
+///   is not above its loss at the current η; a step that never improves is
+///   rejected and η is kept.
+///
+/// The members' statistics are never recomputed as if the new η had held
+/// over their history; their η-derivatives continue at the current η (the
+/// standard recursive prediction-error approximation).
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgettingRate {
+    per_second: f64,
+    curvature: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    curvature_ns: Option<u64>,
+    /// Steps taken, and steps rejected by backtracking.
+    steps: u64,
+    rejected: u64,
+}
+
+impl ForgettingRate {
+    pub fn per_second(&self) -> f64 {
+        self.per_second
+    }
+
+    /// ρ over `seconds` at the current η.
+    pub fn rho(&self, seconds: f64) -> f64 {
+        (-self.per_second * seconds).exp()
+    }
+
+    /// One matured member label at `now_ns` (see the type documentation).
+    pub fn learn(&mut self, now_ns: u64, gradient: f64, information: f64, mean_age: Option<f64>, loss: impl Fn(f64) -> f64) {
+        if let Some(last) = self.curvature_ns
+            && now_ns > last
+        {
+            let rho = self.rho((now_ns - last) as f64 / 1e9);
+            if rho.is_finite() {
+                self.curvature *= rho;
+            }
+        }
+        self.curvature_ns = Some(self.curvature_ns.map_or(now_ns, |last| last.max(now_ns)));
+        if !(gradient.is_finite() && information.is_finite() && information >= 0.0) {
+            return;
+        }
+        self.curvature += information;
+        let Some(age) = mean_age.filter(|age| age.is_finite() && *age > 0.0) else { return };
+        if !(self.curvature > 0.0) {
+            return;
+        }
+        let radius = 1.0 / age;
+        let mut step = (-gradient / self.curvature).clamp(-radius, radius).max(-self.per_second);
+        if !step.is_finite() || step == 0.0 {
+            return;
+        }
+        let current = loss(0.0);
+        if !current.is_finite() {
+            return;
+        }
+        // Rounding of the loss itself: no step is preferred on noise.
+        let rounding = 8.0 * f64::EPSILON * current.abs().max(f64::MIN_POSITIVE);
+        loop {
+            let trial = loss(step);
+            if trial.is_finite() && trial <= current + rounding {
+                let moved = self.per_second + step;
+                if moved.is_finite() {
+                    self.per_second = moved.max(0.0);
+                    self.steps = self.steps.saturating_add(1);
+                }
+                return;
+            }
+            let half = step / 2.0;
+            if half == 0.0 || half == step || (self.per_second + half) == self.per_second {
+                self.rejected = self.rejected.saturating_add(1);
+                return;
+            }
+            step = half;
+        }
+    }
+}
+
+#[cfg(test)]
+mod forgetting_tests {
+    use super::*;
+
+    /// The review's example: a label whose forward error points at a huge
+    /// η from a direction of size 1e−10 is limited by the trust radius
+    /// 1/ā, not moved to ~6e9/s.
+    #[test]
+    fn a_tiny_direction_cannot_throw_eta_far() {
+        let mut rate = ForgettingRate::default();
+        // ∂φ̂/∂η = 2.67e−10, score 1.5, J·dφ² = 6.7e−20; retained age 1.5 ns.
+        let direction = 2.67e-10;
+        rate.learn(2, -1.5 * direction, 0.25 * direction * direction, Some(1.5e-9), |step| {
+            // Loss falls along the path (quadratic model of this label).
+            -1.5 * direction * step + 0.125 * direction * direction * step * step
+        });
+        assert!(rate.per_second() <= 1.0 / 1.5e-9 + 1.0, "{}", rate.per_second());
+        // With a retained age of an hour the radius is 1/3600 per second.
+        let mut slow = ForgettingRate::default();
+        slow.learn(2, -1.0, 1e-30, Some(3600.0), |step| -step);
+        assert!((slow.per_second() - 1.0 / 3600.0).abs() < 1e-18, "{}", slow.per_second());
+    }
+
+    /// A step whose actual forward loss rises is halved, then rejected.
+    #[test]
+    fn backtracking_rejects_a_step_that_does_not_improve() {
+        let mut rate = ForgettingRate::default();
+        rate.learn(1, -1.0, 1.0, Some(1.0), |step| step * step + if step > 0.0 { 1.0 } else { 0.0 });
+        assert_eq!(rate.per_second(), 0.0);
+        assert_eq!(rate.rejected, 1);
+        // A loss that falls until 0.3 and rises beyond: the step 1 is
+        // halved to 0.5, then to 0.25, accepted.
+        let mut rate = ForgettingRate::default();
+        rate.learn(1, -1.0, 1.0, Some(0.5), |step| (step - 0.3).abs());
+        assert_eq!(rate.per_second(), 0.5);
+        let mut rate = ForgettingRate::default();
+        rate.learn(1, -1.0, 1.0, Some(1.0), |step| if step > 0.3 { 10.0 } else { (step - 0.3).abs() });
+        assert_eq!(rate.per_second(), 0.25);
+    }
+
+    /// The curvature is discounted at η: after a long quiet span the next
+    /// label moves η as much as the first did.
+    #[test]
+    fn the_curvature_is_discounted() {
+        let mut rate = ForgettingRate::default();
+        rate.per_second = 1.0;
+        rate.curvature_ns = Some(0);
+        rate.curvature = 1e6;
+        rate.learn(100_000_000_000, -0.5, 1.0, Some(100.0), |step| -step);
+        assert!(rate.per_second() > 1.0 + 1e-3, "{}", rate.per_second());
+    }
+
+    #[test]
+    fn discounted_statistics_carry_their_eta_derivative() {
+        let mut x = Discounted::default();
+        x.add(1.0);
+        x.discount((-0.5f64 * 2.0).exp(), 2.0);
+        x.add(1.0);
+        // X(η) = e^{−2η} + 1 at η = 0.5: ∂X/∂η = −2e^{−1}.
+        assert!((x.value - ((-1.0f64).exp() + 1.0)).abs() < 1e-15);
+        assert!((x.d_value + 2.0 * (-1.0f64).exp()).abs() < 1e-15);
+        assert!((x.mean_age().unwrap() - 2.0 * (-1.0f64).exp() / x.value).abs() < 1e-15);
+    }
+}
