@@ -30,7 +30,7 @@ use crate::Result;
 
 mod reduction;
 
-pub(crate) use reduction::ReductionReport;
+pub(crate) use reduction::{ReductionOutcome, ReductionRefusal};
 
 const EPS: f64 = f64::EPSILON;
 
@@ -211,9 +211,9 @@ pub(crate) struct NodeValue {
 pub(crate) struct CenteredValues {
     pub available: Vec<bool>,
     pub nodes: Vec<NodeValue>,
-    /// The verified fast–slow reduction these values came from (§5.0),
-    /// None when F = ∅.
-    pub reduction: Option<ReductionReport>,
+    /// The verified fast–slow reduction these values came from (§5.0), or
+    /// why F = ∅.
+    pub reduction: ReductionOutcome,
 }
 
 /// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
@@ -520,7 +520,7 @@ impl Propagation {
                 }
                 NodeValue { seconds: compact.seconds, values, span_error: compact.span_error }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes, reduction: None })
+            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) })
         }).collect()
     }
 }
@@ -532,10 +532,13 @@ impl Propagation {
 /// uniformization runs on every available row.
 pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Result<CenteredValues> {
     let checked = check_segment(segment, None)?;
-    if let Some(reduced) = reduction::evaluate_reduced(segment, &checked, work)? {
-        return Ok(reduced);
-    }
-    evaluate_columns(segment, checked, None, work)?.pop().ok_or_else(|| "missing value column".into())
+    let refusal = match reduction::evaluate_reduced(segment, &checked, work)? {
+        Ok(reduced) => return Ok(reduced),
+        Err(refusal) => refusal,
+    };
+    let mut values = evaluate_columns(segment, checked, None, work)?.pop().ok_or("missing value column")?;
+    values.reduction = ReductionOutcome::Refused(refusal);
+    Ok(values)
 }
 
 /// Row-major economic moments on one frozen conditional chain. All columns
@@ -662,7 +665,7 @@ pub(super) fn propagate_compact(
                         + 8.0 * EPS * (sup(terminal) + seconds * sup(&reward)),
                 }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes, reduction: None })
+            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) })
         }).collect();
     }
     let uniform = minimal_safe_rate(departure)?;
@@ -1252,7 +1255,7 @@ pub(super) mod tests {
         let after = CenteredValues {
             available: vec![true, true],
             nodes: vec![NodeValue { seconds: 0.0, values: vec![0.0, 2.0], span_error: 0.25 }],
-            reduction: None,
+            reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable),
         };
         let reward = [Interval::point(1.0), Interval::new(-0.5, -0.3).unwrap()];
         let successors = [vec![(0, 0.5), (1, 0.5)], vec![(1, 1.0)]];
@@ -1279,7 +1282,7 @@ pub(super) mod tests {
         }
         let values = evaluate(&segment(&rows, &terminal, &nodes, 1e-6), &mut usize::MAX.clone()).unwrap();
         within(&values.nodes[1], &[1.0 - (-1.0_f64).exp(), 1.0], 1e-15);
-        assert!(values.reduction.is_none());
+        assert!(!values.reduction.is_used());
     }
 
     /// A fast transient phase (exit 10⁴/s) between two slow states: the
@@ -1370,11 +1373,11 @@ pub(super) mod tests {
         let start = usize::MAX / 2;
         let mut unlimited = start;
         let complete = evaluate(&seg, &mut unlimited).unwrap();
-        assert!(complete.reduction.is_some());
+        assert!(complete.reduction.is_used());
         let needed = start - unlimited;
         let mut work = needed - 1;
         let partial = evaluate(&seg, &mut work).unwrap();
-        assert!(partial.reduction.is_some(), "the reduced partial value was dropped");
+        assert!(partial.reduction.is_used(), "the reduced partial value was dropped");
         let truth = rk4(&rows, &terminal, 5.0, 2_000_000);
         within(&partial.nodes[1], &truth, 1e-9);
     }
