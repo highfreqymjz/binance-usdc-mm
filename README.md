@@ -1,9 +1,9 @@
-# Binance USDⓈ-M 线性永续做市系统
+# Binance USDⓈ-M 加密资产永续高频做市
 
-R4：单品种、每侧最多一张普通 Maker 单。唯一 Trader/Core 以同一加性净经济目标连续比较 Wait/Keep/Post/Cancel/Amend 与真实联合价量；Marked QR-Hawkes、条件成交后响应、FIFO、延迟与路径经济核提供预测。后台唯一约化 Markov Reward 参考（共同时间边界、仿射传播），前台唯一 One-step Rollout，真实成交后立即重评与最小在线校准。Watchdog 独立保护及围栏接管。R4 当前尚未完成验收。
+R4：单品种，每侧一张普通 Maker，单 Trader/Core + 独立 Watchdog。真实条件事件、FIFO、成交条件价格、命令竞争及资本 → 同一联合稀疏反应式后向价值表 → 前台查表联合价量 → 权威 Diff/复验/durable Attempt/Send → 真实反馈。无需 Lead-Lag、Special Funding 预测、固定 H 决策、事件树或稠密矩阵幂。当前为未完成实施及验收，设计不授权部署。
 
-- [最终生产设计（唯一数学、行为、配置及验收合同）](docs/FINAL_SYSTEM_DESIGN.md)
-- [当前实施状态](docs/IMPLEMENTATION_STATUS.md) · [总合同 #406](https://github.com/highfreqymjz/binance-usdc-mm/issues/406) · [协调 #485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485)
-- [Agent 执行](AGENTS.md) · [部署](deploy/README.md) · [运行与恢复](docs/OPERATIONS.md)
+- [最终数学与算法](docs/FINAL_SYSTEM_DESIGN.md) · [基础设施不变量](docs/SYSTEM_INVARIANTS.md) · [实施状态与验收](docs/IMPLEMENTATION_STATUS.md)
+- [Agent 执行](AGENTS.md) · [总合同 #406](https://github.com/highfreqymjz/binance-usdc-mm/issues/406) · [协调 #485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485)
+- [部署](deploy/README.md) · [运行和恢复](docs/OPERATIONS.md)
 
-历史数学合同不再作为任务，旧算法随正确接管退役。历史证据由 Git 追溯，实际授权和未决责任不得丢失。设计更新不授权部署。
+历史合同通过 Git 追溯，不是生产备选实现；真实账务、授权及未决责任保留。
