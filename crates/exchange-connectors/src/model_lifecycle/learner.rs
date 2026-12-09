@@ -191,10 +191,8 @@ impl ConditionExposureStatistics {
         if after.clock_ns <= before.clock_ns
             && let Some(channel) = channel
             && after.model.as_deref().is_some_and(|model| self.parameters_sha256.as_deref() == Some(model.market.parameters_sha256.as_str()))
-            && let Some(last) = self.points.back_mut()
-            && let Some(count) = last.events.get_mut(channel)
+            && self.count_same_instant(channel)
         {
-            *count = count.saturating_add(1);
             return;
         }
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
@@ -233,18 +231,41 @@ impl ConditionExposureStatistics {
             return;
         }
         let seconds = (after.clock_ns - before.clock_ns) as f64 / 1e9;
+        self.add_stay(
+            memory.h, features, seconds, model.market.parameters.channels.len(), channel,
+            after.calibration_index_budget_bytes() as usize,
+        );
+    }
+
+    /// One more event of `channel` at an instant the clock did not pass,
+    /// counted with the newest point. False when there is none to count
+    /// it with.
+    fn count_same_instant(&mut self, channel: usize) -> bool {
+        let Some(count) = self.points.back_mut().and_then(|last| last.events.get_mut(channel)) else { return false };
+        *count = count.saturating_add(1);
+        true
+    }
+
+    /// A stay of `seconds` at intensity memory `memory` and covariates
+    /// `features`, ended by one event of `channel` (a trade received at its
+    /// end) or by none: merged into the newest point when its memory and
+    /// covariates are the same, else retained as a new point within
+    /// `budget` bytes.
+    fn add_stay(
+        &mut self, memory: Vec<Vec<f64>>, features: Vec<f64>, seconds: f64, channels: usize,
+        channel: Option<usize>, budget: usize,
+    ) {
         if !(seconds.is_finite() && seconds > 0.0) {
             return;
         }
-        // The events that end this stay (a trade received at its end).
-        let mut events = vec![0u64; model.market.parameters.channels.len()];
+        let mut events = vec![0u64; channels];
         if let Some(channel) = channel
             && let Some(count) = events.get_mut(channel)
         {
             *count = 1;
         }
         if let Some(last) = self.points.back_mut()
-            && last.memory == memory.h && last.features == features
+            && last.memory == memory && last.features == features
             && last.events.len() == events.len()
         {
             last.seconds += seconds;
@@ -254,8 +275,8 @@ impl ConditionExposureStatistics {
             self.covered_seconds += seconds;
             return;
         }
-        let point = mm_core::control::model::ConditionExposurePoint { memory: memory.h, features, seconds, events };
-        self.retain(point, after.calibration_index_budget_bytes() as usize);
+        let point = mm_core::control::model::ConditionExposurePoint { memory, features, seconds, events };
+        self.retain(point, budget);
     }
 
     /// Keep `point` as the newest, dropping the oldest points while the
@@ -828,6 +849,31 @@ mod touch_evidence_tests {
         assert_eq!(published.covered_seconds, 9.0);
         statistics.retain(point(1.0, 9.0), bytes - 1);
         assert!(!statistics.complete);
+    }
+
+    /// A stay is ended by the trade received at its end: its channel
+    /// counts one on that stay's point; a stay at the same memory and
+    /// covariates merges seconds and counts; a trade at an instant the
+    /// clock did not pass counts with the newest point; a new memory is a
+    /// new point; a stay of no time records nothing.
+    #[test]
+    fn condition_exposure_attributes_each_event_to_the_stay_it_ends() {
+        let mut statistics = super::ConditionExposureStatistics {
+            parameters_sha256: Some("a".repeat(64)), complete: true, ..Default::default()
+        };
+        assert!(!statistics.count_same_instant(0), "no point to count with");
+        let budget = 1 << 20;
+        statistics.add_stay(vec![vec![0.5]], vec![1.0], 2.0, 2, Some(1), budget);
+        statistics.add_stay(vec![vec![0.5]], vec![1.0], 1.0, 2, None, budget);
+        assert_eq!(statistics.points.len(), 1);
+        assert_eq!((statistics.points[0].seconds, statistics.points[0].events.clone()), (3.0, vec![0, 1]));
+        assert!(statistics.count_same_instant(0));
+        assert_eq!(statistics.points[0].events, vec![1, 1]);
+        statistics.add_stay(vec![vec![0.9]], vec![1.0], 0.5, 2, Some(0), budget);
+        statistics.add_stay(vec![vec![0.9]], vec![1.0], 0.0, 2, Some(0), budget);
+        assert_eq!(statistics.points.len(), 2);
+        assert_eq!((statistics.points[1].seconds, statistics.points[1].events.clone()), (0.5, vec![1, 0]));
+        assert_eq!(statistics.covered_seconds, 3.5);
     }
 
     #[test]
