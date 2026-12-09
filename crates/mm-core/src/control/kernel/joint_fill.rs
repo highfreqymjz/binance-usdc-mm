@@ -5,7 +5,6 @@ use crate::contracts::Contract;
 use crate::joint::control::OrderKey;
 use crate::control::{
     interval::Interval,
-    terminal::BookedFunding,
     reward::{
         CAPITAL_SECONDS, EconomicPrice, MakerFee, ValueVector, capital_money_seconds, economic_execution,
         economic_margin_atoms, economic_opening_order_reserve_atoms, economic_quote_change,
@@ -59,11 +58,6 @@ pub(crate) struct State {
     /// Bid and ask fills since this propagation's initial cut.
     pub fills: [u64; 2],
     pub inventory: i64,
-    /// Latest Regular Funding settlement already included in path reward.
-    /// Forward valuation models Regular Funding only (final design §2,
-    /// crypto-perpetual scope); realized Special cash stays with the
-    /// terminal and reconciliation boundaries.
-    pub booked_funding: Option<BookedFunding>,
     /// Capital-neutral cash accrued since the propagation's opening cut.
     /// Keeping it on each branch preserves its dependence on the continuing
     /// portfolio. Its interval includes conditional fees and Funding.
@@ -808,7 +802,6 @@ pub(crate) mod tests {
             unreported: [None; 2],
             fills: [0; 2],
             inventory: 0,
-            booked_funding: None,
             trading_cash_change: TradingCashChange::default(),
         }
     }
