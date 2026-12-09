@@ -3845,12 +3845,24 @@ impl State {
         let intent = self.commands.get(&command_id).ok_or("unknown command")?;
         Ok(!matches!(intent.command.action, Action::Reduce { .. }))
     }
+    /// The frozen exposure endpoint of `decision`'s labels and fill
+    /// forecasts (final design §6.3), the one definition the Trader, the
+    /// forecast and the Learner's frozen labels share: the decision lapses
+    /// at its cut's next legal clock or calendar node (`Decision::review_ns`,
+    /// `State::decide`), and ordinary operation ends at the authorized T,
+    /// so exposure under it ends by the earlier of the two. What ends it
+    /// earlier is a real observed event after the cut (a relevant market,
+    /// Fill, ACK or terminal event that triggers a new decision); the
+    /// Learner applies that at maturity as censoring of this endpoint,
+    /// never by moving it.
+    pub fn label_endpoint_ns(&self, decision: &crate::control::select::Decision) -> u64 {
+        self.config.mandate.expires_ns.map_or(decision.review_ns, |end| decision.review_ns.min(end))
+    }
     /// Identifiable order exposures at the exact decision cut, even when
     /// the background moment solver cannot produce a forecast.
     pub fn decision_fill_exposures(&self, decision: &crate::control::select::Decision) -> Result<Vec<crate::control::select::OrderFillForecast>> {
         let inputs = self.control_inputs(decision.now_ns)?;
-        let endpoint_ns = self.config.mandate.expires_ns.map_or(decision.review_ns, |end| decision.review_ns.min(end));
-        crate::control::select::fill_exposures_of_decision(&inputs, decision, endpoint_ns)
+        crate::control::select::fill_exposures_of_decision(&inputs, decision, self.label_endpoint_ns(decision))
     }
 
     /// The fill forecasts of `decision`'s chosen plan (Keep when none was
