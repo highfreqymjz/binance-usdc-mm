@@ -124,7 +124,7 @@ impl Terminal {
             nodes: vec![NodeValue {
                 seconds: 0.0, values: self.values.clone(), span_error: self.span_error,
             }],
-            reduction: None,
+            reduction: super::value::ReductionOutcome::Refused(super::value::ReductionRefusal::NotApplicable),
         }
     }
 
@@ -276,6 +276,7 @@ impl PublishedValue {
                 interpolation_error: piece.interpolation_error,
                 enclosure: piece.enclosure,
                 reduction: piece.values.reduction.clone(),
+                solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
             }).collect(),
         };
         table.validate()?;
@@ -331,9 +332,11 @@ pub(crate) struct ReleasedPiece {
     pub interpolation_error: f64,
     pub enclosure: f64,
     /// The verified fast–slow reduction of the piece's solve (§5.0): its
-    /// fast/slow rows, nonzeros before/after, structural bound and work,
-    /// recorded with the release; None when F = ∅.
-    pub reduction: Option<super::value::ReductionReport>,
+    /// fast/slow rows, nonzeros before/after, structural bound and work
+    /// estimates, or why it was solved unreduced.
+    pub reduction: super::value::ReductionOutcome,
+    /// Sparse work the piece's solve actually took (work units charged).
+    pub solve_work: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -344,7 +347,53 @@ pub(crate) struct ReleasedNode {
     pub span_error: f64,
 }
 
+/// The reduction readings of one release (§5.0; #408 pre-deployment
+/// measurement), summed over its ordinary pieces: how many were solved
+/// reduced, their rows and nonzeros before/after, the largest structural
+/// bound (USDC), the work estimates of the reduced pieces, the sparse work
+/// every piece's solve actually took, and why the others were not reduced.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReductionSummary {
+    pub pieces: usize,
+    pub reduced_pieces: usize,
+    pub fast_rows: usize,
+    pub slow_rows: usize,
+    pub nonzeros_before: usize,
+    pub nonzeros_after: usize,
+    pub structural_error_max: f64,
+    pub unreduced_work_estimate: f64,
+    pub reduced_work_estimate: f64,
+    pub actual_solve_work: u64,
+    /// Unreduced pieces by refusal (`ReductionRefusal`, its variant name).
+    pub refusals: std::collections::BTreeMap<String, usize>,
+}
+
 impl ReleasedTable {
+    /// The release's reduction readings (`ReductionSummary`): for the run
+    /// log and status (A4).
+    pub fn reduction_summary(&self) -> ReductionSummary {
+        let mut out = ReductionSummary { pieces: self.pieces.len(), ..Default::default() };
+        for piece in &self.pieces {
+            out.actual_solve_work = out.actual_solve_work.saturating_add(piece.solve_work);
+            match &piece.reduction {
+                super::value::ReductionOutcome::Used(report) => {
+                    out.reduced_pieces += 1;
+                    out.fast_rows += report.fast_rows;
+                    out.slow_rows += report.slow_rows;
+                    out.nonzeros_before += report.nonzeros_before;
+                    out.nonzeros_after += report.nonzeros_after;
+                    out.structural_error_max = out.structural_error_max.max(report.structural_error);
+                    out.unreduced_work_estimate += report.unreduced_work;
+                    out.reduced_work_estimate += report.reduced_work;
+                }
+                super::value::ReductionOutcome::Refused(refusal) => {
+                    *out.refusals.entry(format!("{refusal:?}")).or_insert(0) += 1;
+                }
+            }
+        }
+        out
+    }
+
     /// The reference the next release of the same model starts from.
     pub(crate) fn reference_policy(&self) -> super::reference::ReferencePolicy {
         super::reference::ReferencePolicy {
@@ -393,9 +442,7 @@ impl ReleasedTable {
             return Err("invalid released row index".into());
         }
         for piece in &self.pieces {
-            if let Some(reduction) = &piece.reduction {
-                reduction.validate()?;
-            }
+            piece.reduction.validate()?;
             if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
                 || piece.nodes.first().map(|node| node.seconds) != Some(0.0)
                 || piece.nodes.windows(2).any(|pair| !(pair[0].seconds < pair[1].seconds))
