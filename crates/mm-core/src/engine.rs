@@ -88,31 +88,30 @@ pub struct Config {
 }
 /// With a contract price band (Binance `PERCENT_PRICE`), a post or amend is
 /// admitted, and sent, only while its price lies inside the band around the
-/// official mark, narrowed by `safety_margin_bp`, and that mark was received
-/// at most `maximum_mark_age_ms` before. Otherwise it is withheld like a
+/// official mark, exactly as the venue computes it (`PriceBand::quote_bounds`),
+/// and that mark was received at most `maximum_mark_age_ms` before. The
+/// venue checks the band at its own current Mark; a quote the Mark has moved
+/// past since is rejected by the venue, a real recorded outcome, not a loss.
+/// No margin is added: none has a venue rule or measured law behind it. Otherwise it is withheld like a
 /// quote that loses its official eligibility: it waits and lapses unsent, or, prepared,
 /// is withdrawn. Cancels and reduces are never gated; a contract without a
 /// band is not gated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PriceBandGate {
-    /// Narrows the band on the side it binds, in bp (10 = 0.1 %).
-    pub safety_margin_bp: u32,
     /// Oldest official mark the band is computed from.
     pub maximum_mark_age_ms: u64,
 }
 impl Default for PriceBandGate {
     fn default() -> Self {
         Self {
-            safety_margin_bp: 10,
             maximum_mark_age_ms: 3_000,
         }
     }
 }
 impl PriceBandGate {
     pub fn validate(&self) -> Result<()> {
-        if self.safety_margin_bp >= 10_000
-            || self.maximum_mark_age_ms == 0
+        if self.maximum_mark_age_ms == 0
             || self.maximum_mark_age_ms.checked_mul(1_000_000).is_none()
         {
             return Err("invalid price band gate".into());
@@ -167,6 +166,14 @@ pub(crate) struct AccountMargin {
     equity: i128,
     free_margin: i128,
     held_atoms: i64,
+}
+
+/// A committed record: its journal sequence and the bytes it appended to
+/// the WAL (frame and payload), for the release's WAL growth (A4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCommit {
+    pub sequence: u64,
+    pub wal_bytes: u64,
 }
 
 /// The compatible Model+Value release of one decision (`State::compatible_release`).
@@ -2757,13 +2764,20 @@ impl State {
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
             };
+            let (released, fee_schedule_until_ns) = self.release_from_facts(
+                model, &mark, &funding_scope, &constraints, &lattice, now_ns, end, &mut work,
+            )?;
+            // The release's rows are priced on the official fee schedule
+            // usable at this cut: it is not reused past that schedule's end
+            // (`RowEconomics::ordinary`; None: no expiry).
+            let valid_until_ns = fee_schedule_until_ns.map_or(valid_until_ns, |until| valid_until_ns.min(until));
+            if valid_until_ns <= now_ns {
+                return Err("Unknown: the official fee schedule ends at the continuation's cut".into());
+            }
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
                 "continuation-facts-v8", through, &cut_sha, &mark, &constraints,
                 &funding_scope, &boundary, now_ns, valid_until_ns,
             ))?;
-            let released = self.release_from_facts(
-                model, &mark, &funding_scope, &constraints, &lattice, now_ns, end, &mut work,
-            )?;
             let continuation = LocalContinuation {
                 evidence_sha256, market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
@@ -2819,8 +2833,8 @@ impl State {
         constraints: &crate::control::reward::OperatingConstraints,
         lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64,
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<crate::control::publication::ReleasedTable> {
-        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference, release, reward};
+    ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>)> {
+        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference, release};
         let contract = &self.config.contract;
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
             .ok_or("Unknown: the release lacks covered market memory")?;
@@ -2837,21 +2851,14 @@ impl State {
             sizes: &venue_sizes,
         };
         // The official Maker schedule with the private booked-fee residual
-        // measured under it (final design §12); a residual measured under
-        // another schedule is not applied (`with_fee_residual_law`).
-        let maker_fee = reward::MakerFee::new(contract, now_ns)?.with_fee_residual_law(&model.execution.fee_residual)?;
-        let economics = kernel::generator::RowEconomics {
-            pricing: kernel::joint_fill::EventPricing {
-                contract, maker_fee: maker_fee.clone(), taker_fee: None,
-            },
-            constraints, tick_atoms: tick, segment_ns: now_ns,
-        };
-        let disposal_economics = kernel::generator::RowEconomics {
-            pricing: kernel::joint_fill::EventPricing {
-                contract, maker_fee,
-                taker_fee: Some(reward::MakerFee::taker(contract, now_ns)?),
-            },
-            constraints, tick_atoms: tick, segment_ns: now_ns,
+        // measured under it (final design §12), and the disposal's taker
+        // schedule (`RowEconomics::ordinary` / `disposal`). The schedule's
+        // usable-until instant bounds the release's validity (A0 wiring).
+        let (economics, ordinary_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, constraints, tick, now_ns)?;
+        let (disposal_economics, disposal_until_ns) = kernel::generator::RowEconomics::disposal(contract, model, constraints, tick, now_ns)?;
+        let fee_schedule_until_ns = match (ordinary_until_ns, disposal_until_ns) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         let mut settlements: Vec<publication::FundingSettlement> = funding.settlements.iter().chain(&funding.disposal)
             .map(|settlement| publication::FundingSettlement {
@@ -2891,11 +2898,13 @@ impl State {
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
             let exposure = decide::exposure(&cut, &decision_law, &|_| Ok(()), work)?;
+            let comparisons = decide::comparisons(&cut, &decision_law, &|_| Ok(()), work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                 funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
                 domain, reference: self.previous_reference(model, tick, partition)?,
+                comparisons: &comparisons.points,
             };
             let published = if finest {
                 publication::refine(inputs, cut.money_per_lot_tick, work)?
@@ -2922,7 +2931,7 @@ impl State {
             work,
         )?;
         let (table, _, _) = solve(&partition, true, work)?;
-        Ok(table)
+        Ok((table, fee_schedule_until_ns))
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved
@@ -5031,7 +5040,7 @@ impl State {
         if now_ns.checked_sub(mark.receive_ns).is_none_or(|age| age > maximum_age_ns) {
             return Err("official mark too old for the price band: new quotes withheld".into());
         }
-        band.quote_bounds(mark.price_atoms, gate.safety_margin_bp)
+        band.quote_bounds(mark.price_atoms)
     }
 
     fn passive_quote_eligibility_from(
@@ -10813,27 +10822,33 @@ impl Engine {
         })
     }
     /// Install the control snapshot its publisher encoded.
-    pub fn install_control(&mut self, snapshot: &Encoded<ControlSnapshot>, now_ns: u64) -> Result<u64> {
-        self.apply_embedding(
+    pub fn install_control(&mut self, snapshot: &Encoded<ControlSnapshot>, now_ns: u64) -> Result<WalCommit> {
+        self.committing(|engine| engine.apply_embedding(
             Event::InstallControl { snapshot: Arc::clone(snapshot.value()), cuts_verified: false, now_ns },
             &[snapshot.json()],
-        )
+        ))
     }
     /// Switch to a model on the same memory basis, with its control
     /// snapshot if any, each encoded by its publisher.
     pub fn switch_model(
         &mut self, model: &Encoded<Model>, snapshot: Option<&Encoded<ControlSnapshot>>, now_ns: u64,
-    ) -> Result<u64> {
+    ) -> Result<WalCommit> {
         let event = Event::SwitchModel {
             model: Arc::clone(model.value()),
             snapshot: snapshot.map(|snapshot| Arc::clone(snapshot.value())),
             cuts_verified: false,
             now_ns,
         };
-        match snapshot {
-            Some(snapshot) => self.apply_embedding(event, &[model.json(), snapshot.json()]),
-            None => self.apply_embedding(event, &[model.json()]),
-        }
+        self.committing(|engine| match snapshot {
+            Some(snapshot) => engine.apply_embedding(event, &[model.json(), snapshot.json()]),
+            None => engine.apply_embedding(event, &[model.json()]),
+        })
+    }
+    /// One commit with the WAL bytes it appended (frame and payload).
+    fn committing(&mut self, commit: impl FnOnce(&mut Self) -> Result<u64>) -> Result<WalCommit> {
+        let before = self.journal.appended_bytes();
+        let sequence = commit(self)?;
+        Ok(WalCommit { sequence, wal_bytes: self.journal.appended_bytes().saturating_sub(before) })
     }
     /// Commit the decision record its evaluator encoded.
     pub fn commit_decision(&mut self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<u64> {

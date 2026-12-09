@@ -249,6 +249,13 @@ fn sup(values: &[f64]) -> f64 {
     values.iter().fold(0.0_f64, |most, v| most.max(v.abs()))
 }
 
+/// span over the available rows (0 when none).
+pub(crate) fn span_of(values: &[f64], available: &[bool]) -> f64 {
+    let (low, high) = values.iter().zip(available).filter(|(_, a)| **a)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (v, _)| (low.min(*v), high.max(*v)));
+    if low <= high { high - low } else { 0.0 }
+}
+
 /// The available sub-generator in compressed indices.
 pub(super) struct Available {
     index: Vec<usize>,
@@ -724,15 +731,23 @@ pub(super) fn minimal_safe_rate(departure: f64) -> Result<f64> {
 /// later term leaves an L1 occupancy error of at most
 /// M2(k+1)/(2Λ)·‖μ_{k+1} − μ_k‖₁ and a law error of at most
 /// M1(k+1)·‖μ_{k+1} − μ_k‖₁; dropping the rest leaves M1(k+1)/Λ·Σμ₀ and
-/// Pr(N > k)·Σμ₀. It stops at the first step where either error is below
-/// the rounding of the sums (ε·s·Σμ₀), and is incomplete when `limit` units
-/// of sparse work (its own cap, charged to `work` as well) end first.
+/// Pr(N > k)·Σμ₀. A tail is taken only when both its occupancy error is
+/// below ε·s·Σμ₀ and its law error below ε·Σμ₀ (the rounding of the
+/// sums). The work is charged to `work` (whose deadline and memory
+/// admission apply) and also counted against `limit`, the caller's cap:
+/// incomplete when either ends first, with the errors of the drop tail.
 #[derive(Clone, Debug)]
 pub(crate) struct Occupancy {
     pub occupancy: Vec<f64>,
     pub law: Vec<f64>,
     /// Whether the tails met the rounding level within `limit`.
     pub complete: bool,
+    /// L1 bounds of what is left out: occupancy (seconds × probability)
+    /// and law (probability), apart from any value error.
+    pub occupancy_error: f64,
+    pub law_error: f64,
+    /// Sparse work spent (counted against `limit`).
+    pub used: usize,
 }
 
 pub(crate) fn occupancy(
@@ -747,7 +762,10 @@ pub(crate) fn occupancy(
     let built = |i: usize| rows.status[i] == RowStatus::Built;
     let departure = (0..n).filter(|&i| built(i)).map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
     if departure == 0.0 || seconds == 0.0 || total == 0.0 {
-        return Ok(Occupancy { occupancy: initial.iter().map(|mass| mass * seconds).collect(), law: initial.to_vec(), complete: true });
+        return Ok(Occupancy {
+            occupancy: initial.iter().map(|mass| mass * seconds).collect(), law: initial.to_vec(), complete: true,
+            occupancy_error: 0.0, law_error: 0.0, used: 0,
+        });
     }
     let step = rows.column.len() + 2 * n;
     reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
@@ -768,13 +786,19 @@ pub(crate) fn occupancy(
             occupied[i] += tail.survival / uniform * current[i];
             law[i] += pmf * current[i];
         }
-        if (tail.survival + tail.survival_error) * total <= EPS * total {
-            return Ok(Occupancy { occupancy: occupied, law, complete: true });
+        let left = (tail.survival + tail.survival_error) * total;
+        if left <= EPS * total {
+            return Ok(Occupancy { occupancy: occupied, law, complete: true, occupancy_error: tail.m1_upper() / uniform * total, law_error: left, used });
         }
-        used = used.saturating_add(step);
-        if used > limit || work.charge(step).is_err() {
-            return Ok(Occupancy { occupancy: occupied, law, complete: false });
+        let stop = used.saturating_add(step) > limit || match work.charge(step) {
+            Ok(()) => false,
+            Err(reason) if solver_resource_exhausted(&reason) => true,
+            Err(reason) => return Err(reason),
+        };
+        if stop {
+            return Ok(Occupancy { occupancy: occupied, law, complete: false, occupancy_error: tail.m1_upper() / uniform * total, law_error: left, used });
         }
+        used += step;
         for value in next.iter_mut() {
             *value = 0.0;
         }
@@ -790,19 +814,23 @@ pub(crate) fn occupancy(
         }
         let change: f64 = next.iter().zip(&current).map(|(a, b)| (a - b).abs()).sum();
         let ahead = tails.clone().advance()?;
-        let drop = ahead.m1_upper() / uniform * total;
-        let hold = ahead.m2_upper() / (2.0 * uniform) * change;
-        if drop <= tolerance || hold <= tolerance {
-            let (scale, weight) = if hold < drop {
-                (ahead.m1 / uniform, tail.survival)
+        let law_tolerance = EPS * total;
+        let drop = (ahead.m1_upper() / uniform * total, (tail.survival + tail.survival_error) * total);
+        let hold = (ahead.m2_upper() / (2.0 * uniform) * change, ahead.m1_upper() * change);
+        let fits = |(occupancy, law): (f64, f64)| occupancy <= tolerance && law <= law_tolerance;
+        if fits(hold) || fits(drop) {
+            let (scale, weight, error) = if fits(hold) && hold.0 + hold.1 < drop.0 + drop.1 {
+                (ahead.m1 / uniform, tail.survival, hold)
+            } else if fits(drop) {
+                (0.0, 0.0, drop)
             } else {
-                (0.0, 0.0)
+                (ahead.m1 / uniform, tail.survival, hold)
             };
             for i in 0..n {
                 occupied[i] += scale * next[i];
                 law[i] += weight * next[i];
             }
-            return Ok(Occupancy { occupancy: occupied, law, complete: true });
+            return Ok(Occupancy { occupancy: occupied, law, complete: true, occupancy_error: error.0, law_error: error.1, used });
         }
         std::mem::swap(&mut current, &mut next);
         k += 1;

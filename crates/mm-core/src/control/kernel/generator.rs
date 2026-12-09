@@ -671,6 +671,49 @@ pub(crate) struct RowEconomics<'a> {
     pub segment_ns: u64,
 }
 
+impl<'a> RowEconomics<'a> {
+    /// The economics of ordinary rows at a segment starting `segment_ns`:
+    /// the official Maker schedule usable then, with the private booked-fee
+    /// residual measured under that same schedule (`MakerFee::
+    /// with_fee_residual_law`; a residual of another schedule is not
+    /// applied), no taker. Also returns the last instant (ns, exclusive) the
+    /// schedule is usable, None when it has no expiry: rows priced on it
+    /// must not be reused past it.
+    pub(crate) fn ordinary(
+        contract: &'a crate::contracts::Contract, model: &crate::control::model::Model,
+        constraints: &'a OperatingConstraints, tick_atoms: i64, segment_ns: u64,
+    ) -> Result<(Self, Option<u64>)> {
+        let maker_fee = crate::control::reward::MakerFee::new(contract, segment_ns)?
+            .with_fee_residual_law(&model.execution.fee_residual)?;
+        Ok((Self {
+            pricing: EventPricing { contract, maker_fee, taker_fee: None },
+            constraints, tick_atoms, segment_ns,
+        }, fee_schedule_until(contract, segment_ns)?))
+    }
+
+    /// The disposal segment's economics: the same Maker law as `ordinary`
+    /// and the official taker fee of the same schedule (the authorized
+    /// disposal's reductions take liquidity; no private Maker residual on
+    /// taker executions). Same usable-until instant.
+    pub(crate) fn disposal(
+        contract: &'a crate::contracts::Contract, model: &crate::control::model::Model,
+        constraints: &'a OperatingConstraints, tick_atoms: i64, segment_ns: u64,
+    ) -> Result<(Self, Option<u64>)> {
+        let (mut economics, until) = Self::ordinary(contract, model, constraints, tick_atoms, segment_ns)?;
+        economics.pricing.taker_fee = Some(crate::control::reward::MakerFee::taker(contract, segment_ns)?);
+        Ok((economics, until))
+    }
+}
+
+/// The instant (ns) the fee schedule usable at `at_ns` stops being usable,
+/// None when it does not expire.
+fn fee_schedule_until(contract: &crate::contracts::Contract, at_ns: u64) -> Result<Option<u64>> {
+    let fees = contract.fee_schedule.as_ref()
+        .filter(|fees| fees.usable_at(at_ns / 1_000_000))
+        .ok_or("no eligible official fee schedule")?;
+    fees.expires_ms.map(|ms| ms.checked_mul(1_000_000).ok_or_else(|| "fee schedule expiry overflow".into())).transpose()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowStatus {
     Built,
@@ -1047,17 +1090,6 @@ pub(crate) fn leaf_row(
     }
     row.departure = states.iter().map(|(state, _)| *state).zip(departure).collect();
     Ok(row)
-}
-
-/// Pointwise b and L on the published projection. No new classes or
-/// arrival weights are introduced by the residual diagnostic.
-pub(crate) fn residual_row(
-    representatives: &mut Representatives, index: usize, state: ModelState,
-    law: &dyn EventLaw, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
-    work: &mut dyn SolverWork,
-) -> Result<(f64, Vec<(usize, f64)>)> {
-    let row = leaf_row(representatives, index, &Integration::Stay(vec![(state, 1.0)]), law, policy, economics, None, work, Reach::Closed)?;
-    Ok((row.reward.midpoint(), row.entries.into_iter().map(|(target, (rate, _))| (target, rate)).collect()))
 }
 
 /// Replace the arrivals one parent sends into one reached leaf; true when
@@ -1817,5 +1849,28 @@ pub(crate) mod tests {
         let rows = build_rows(&mut representatives, &law, &EarlyCancel, &economics, None, &mut usize::MAX.clone()).unwrap();
         assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
         assert!(representatives.leaves.iter().all(|leaf| state_of(leaf).core.pending[0].is_some_and(|command| command.id == 9)));
+    }
+
+    /// The one constructor of row economics: the usable schedule's Maker
+    /// fee, no taker for ordinary rows, the taker fee for the disposal, and
+    /// the schedule's usable-until instant (None without expiry; its expiry
+    /// in ns otherwise). Outside the schedule's window there is no
+    /// economics at all.
+    #[test]
+    fn row_economics_come_from_the_usable_schedule() {
+        let mut contract = test_contract();
+        let model = crate::control::model::Model::test_minimal(
+            "ab".repeat(32), 0, u64::MAX, crate::control::model::Watermark { sequence: 1, chain_sha256: "cd".repeat(32) },
+        ).unwrap();
+        let constraints = constraints();
+        let (ordinary, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        assert!(ordinary.pricing.taker_fee.is_none() && until.is_none() && ordinary.segment_ns == 2_000_000);
+        let (disposal, _) = RowEconomics::disposal(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        assert!(disposal.pricing.taker_fee.is_some());
+        assert_eq!(disposal.pricing.maker_fee, ordinary.pricing.maker_fee);
+        contract.fee_schedule.as_mut().unwrap().expires_ms = Some(5);
+        let (_, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        assert_eq!(until, Some(5_000_000));
+        assert!(RowEconomics::ordinary(&contract, &model, &constraints, 1, 5_000_000).is_err());
     }
 }

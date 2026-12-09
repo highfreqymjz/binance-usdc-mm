@@ -127,10 +127,16 @@ pub struct Timings {
 /// installed control, so every renewal of a window is listed.
 fn control_install_values(
     install_ns: u64,
+    commit: &mm_core::engine::WalCommit,
     control: Option<&mm_core::engine::Encoded<mm_core::control::snapshot::ControlSnapshot>>,
     now_ns: u64,
 ) -> Vec<(&'static str, i128)> {
-    let mut values = vec![("install_ns", i128::from(install_ns))];
+    // The WAL record this installation appended: its sequence and bytes.
+    let mut values = vec![
+        ("install_ns", i128::from(install_ns)),
+        ("wal_sequence", i128::from(commit.sequence)),
+        ("wal_bytes", i128::from(commit.wal_bytes)),
+    ];
     if let Some(encoded) = control {
         let snapshot = encoded.value();
         values.push(("control_encoded_bytes", encoded.json().len() as i128));
@@ -164,6 +170,10 @@ pub struct Lifecycle {
     adapter_binding: String,
     learning: Option<host::Host>,
     observed_ns: u64,
+    /// The control solve totals last recorded in the run log (completed and
+    /// stopped units, their wall and CPU time): each newer pass is recorded
+    /// once, by the difference.
+    solves_recorded: Option<(u64, u64, u64, u64)>,
     /// The journal encoding of the control snapshot in force, kept from
     /// its installation or being made on a thread of its own
     /// (`installed_control_encoded`).
@@ -310,6 +320,7 @@ impl Lifecycle {
             adapter_binding: binding.adapter_fingerprint()?,
             learning,
             observed_ns: 0,
+            solves_recorded: None,
             control_encoding: None,
         })
     }
@@ -457,6 +468,30 @@ impl Lifecycle {
                 self.status.timings.host_tick_last_ns = tick_ns;
                 self.status.timings.host_tick_maximum_ns = self.status.timings.host_tick_maximum_ns.max(tick_ns);
                 self.status.learning = Some(learning.status().clone());
+                // One run log record per background control solve that
+                // ended since the last one (#408 measurement list, control
+                // renewal): its wall and CPU time. The totals are cumulative,
+                // so a pass seen a sample late is still counted once.
+                let solve = learning.status().background.kinds.control_solve;
+                let totals = (solve.units, solve.stopped_units, solve.wall_ns, solve.cpu_ns);
+                match self.solves_recorded {
+                    Some(seen) if (totals.0, totals.1) != (seen.0, seen.1) => {
+                        notes.push(Note {
+                            phase: self.status.phase,
+                            detail: "background control solve ended".into(),
+                            model_sha256: None,
+                            values: vec![
+                                ("solves_completed", i128::from(totals.0.saturating_sub(seen.0))),
+                                ("solves_stopped", i128::from(totals.1.saturating_sub(seen.1))),
+                                ("solve_wall_ns", i128::from(totals.2.saturating_sub(seen.2))),
+                                ("solve_cpu_ns", i128::from(totals.3.saturating_sub(seen.3))),
+                            ],
+                        });
+                        self.solves_recorded = Some(totals);
+                    }
+                    Some(_) => {}
+                    None => self.solves_recorded = Some(totals),
+                }
                 // Changes in what background work waits for and in what the
                 // fast path is served by, for the run log.
                 while let Some(detail) = learning.take_background_note() {
@@ -688,7 +723,7 @@ impl Lifecycle {
                         published_model, control.as_ref().map(|(encoded, _)| encoded), now_ns,
                     );
                     match switched {
-                        Ok(_) => {
+                        Ok(commit) => {
                             let switch_ns = elapsed_ns(switch_started);
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
@@ -708,7 +743,7 @@ impl Lifecycle {
                                 ),
                                 model_sha256: Some(model_sha256.clone()),
                                 values: control_install_values(
-                                    switch_ns, control.as_ref().map(|(encoded, _)| encoded), now_ns,
+                                    switch_ns, &commit, control.as_ref().map(|(encoded, _)| encoded), now_ns,
                                 ),
                             });
                         }
@@ -789,7 +824,7 @@ impl Lifecycle {
             // verified is tried again each turn: the attempt checks, and
             // copies nothing of the snapshot until it is accepted.
             match engine.install_control(encoded, now_ns) {
-                Ok(_) => {
+                Ok(commit) => {
                     let install_ns = elapsed_ns(install_started);
                     self.note_control_bytes(encoded);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
@@ -801,7 +836,7 @@ impl Lifecycle {
                         phase: self.phase(engine.state()),
                         detail: "control snapshot installed".into(),
                         model_sha256: Some(model_sha256.clone()),
-                        values: control_install_values(install_ns, Some(encoded), now_ns),
+                        values: control_install_values(install_ns, &commit, Some(encoded), now_ns),
                     });
                 }
                 Err(reason) => self.note_refusal(format!("control snapshot refused: {reason}"), notes),
