@@ -225,8 +225,8 @@ impl PublicServiceLearner {
             self.strength_information += information_u;
             if self.strength_information > 0.0 {
                 let radius = 1.0 / self.strength_information.sqrt();
-                if let Some(next) = crate::learning::trust_region_step(
-                    u, gradient_u, self.strength_information, radius, f64::NEG_INFINITY,
+                if let crate::learning::Step::Moved(next) = crate::learning::trust_region_step(
+                    u, gradient_u, self.strength_information, radius, (f64::NEG_INFINITY, f64::INFINITY),
                     |delta| loss_at((u + delta).exp(), 0.0),
                 ) {
                     self.log_strength = Some(next);
