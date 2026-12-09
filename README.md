@@ -1,6 +1,6 @@
 # Binance USDⓈ-M 加密资产永续高频做市
 
-R4：单品种，每侧一张普通 Maker，单 Trader/Core + 独立 Watchdog。真实条件事件、FIFO、成交条件价格、命令竞争及资本 → 条件流量联合稀疏生成元 → 中心化增量均匀化反应式价值表 → 前台查表 B=A−ε 与联合区域搜索 → 权威 Diff/复验/durable Attempt/Send → 真实反馈。无需 Lead-Lag、Special Funding 预测、固定 H 决策、事件树或稠密矩阵幂。当前为未完成实施及验收，设计不授权部署。
+R4：单品种，每侧一张普通 Maker，单 Trader/Core + 独立 Watchdog。真实条件事件、FIFO、成交条件价格、命令竞争及资本 → 条件流量联合稀疏生成元 → 中心化增量均匀化反应式价值表 → 前台查表 B=A−ε 与默认联合直接枚举 → 权威 Diff/复验/durable Attempt/Send → 真实反馈。无需 Lead-Lag、Special Funding 预测、固定 H 决策、事件树或稠密矩阵幂。当前 G1/G2 未验证；先进行真实公共条件收益/赛跑研究，再验证真实条件生成元、快慢约化及资源容量，后全面接管。设计不授权部署。
 
 - [最终数学与算法](docs/FINAL_SYSTEM_DESIGN.md) · [基础设施不变量](docs/SYSTEM_INVARIANTS.md) · [实施状态与验收](docs/IMPLEMENTATION_STATUS.md)
 - [Agent 执行](AGENTS.md) · [总合同 #406](https://github.com/highfreqymjz/binance-usdc-mm/issues/406) · [协调 #485](https://github.com/highfreqymjz/binance-usdc-mm/issues/485)
