@@ -400,7 +400,10 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
             && parse_hex(&anchor.chain_sha256).is_some()
             && (anchor.sequence != header.sequence || anchor.chain_sha256 == header.chain_hash)
     };
-    for cut in state.operating_opening.iter().chain(state.operating_ledger.closing.iter()) {
+    for cut in state.operating_opening.iter()
+        .chain(state.operating_ledger.closing.iter())
+        .chain(state.operating_ledger.disposal_settlement.iter())
+    {
         cut.validate(&state.config.contract).map_err(|reason| invalid(&reason))?;
     }
     let opening_anchor = state.operating_opening.as_ref()
@@ -422,6 +425,30 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
         }))
     {
         return Err(invalid("checkpoint operating close disagrees with its opening or WAL anchor"));
+    }
+    if let Some(settlement) = &projection.disposal_settlement {
+        let valid = projection.closing.as_ref().is_some_and(|closing| {
+            settlement.position == 0
+                && settlement.completed_ns >= closing.completed_ns
+                && settlement.wal_anchor.as_ref().zip(closing.wal_anchor.as_ref())
+                    .is_some_and(|(anchor, closing_anchor)| {
+                        valid_operating_anchor(anchor)
+                            && if closing.position == 0 {
+                                anchor.sequence == closing_anchor.sequence
+                                    && anchor.chain_sha256 == closing_anchor.chain_sha256
+                                    && settlement.completed_ns == closing.completed_ns
+                                    && settlement.reconciliation_sha256 == closing.reconciliation_sha256
+                                    && settlement.trading_cash_18 == closing.trading_cash_18
+                            } else {
+                                anchor.sequence > closing_anchor.sequence
+                            }
+                    })
+        });
+        if !valid {
+            return Err(invalid("checkpoint disposal settlement disagrees with its operating close or WAL anchor"));
+        }
+    } else if projection.closing.as_ref().is_some_and(|closing| closing.position == 0) {
+        return Err(invalid("checkpoint flat operating close lacks its disposal settlement"));
     }
     let in_operating_range = |sequence| {
         in_operating_range(sequence)

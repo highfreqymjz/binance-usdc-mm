@@ -80,6 +80,8 @@ pub struct OperatingLedger {
     pub bookings: imbl::OrdMap<u64, BookingBatch>,
     pub first_unprojected_sequence: Option<u64>,
     pub closing: Option<crate::engine::OperatingOpening>,
+    /// First fully reconciled flat cut after the authorized operating end.
+    pub disposal_settlement: Option<crate::engine::OperatingOpening>,
     pub capital_atom_ns: i128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_drawdown: Option<ObservedDrawdown>,

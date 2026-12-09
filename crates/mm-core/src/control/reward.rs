@@ -1,36 +1,298 @@
 //! The one reward of a random step (final design §8, K4):
 //!
 //!   r = D − μR − ν·c,
-//!   D = u q (M_H − M_t) + u Σ_j s_j f_j (M_H − p_j) − Fee + Funding,
-//!   R = Σ_j (u q_(j−))² (ΔM_j)²,
+//!   D = u q (X_H − X_t) + u Σ_j s_j f_j (X_H − p_j) − Fee + Funding,
+//!   R = Σ_j (u q_(j−))² (ΔX_j)²,
 //!
 //! with c the venue requests and the capital money·seconds the step really
-//! occupies. `ValueVector` carries (Maker notional, D, R, c) of one step;
+//! occupies. `ValueVector` carries (D, R, c) of one step;
 //! `OperatingConstraints::score` is the only place they are weighted.
 //!
 //! Order of events. A step is accumulated in the order its events happen:
-//! each `hold` charges the risk of the position carried before the next
-//! event, each `fill` changes the position for the holds that follow. A
-//! fill followed by a Mark move pays risk on the new position; the same
-//! move before the fill does not (design §17 path risk).
+//! each BBO price move charges risk on the inventory immediately before
+//! that move. A fill changes the inventory used by all later moves.
 use super::interval::Interval;
-use crate::Result;
+use crate::{
+    RESIDUAL_DECIMALS, Result,
+    contracts::Contract,
+    facts::{MARK_EXACT_SCALE, OfficialMark, settled_funding_rate},
+};
 use serde::{Deserialize, Serialize};
 
 /// Resource dimensions of `ValueVector::resources`, in order.
 ///
-/// `venue_requests`: order requests the valued policy sends to the venue
-/// (Post, Amend, Cancel and the disposal's reductions), one per request at
-/// the time it is sent. The authorization bounds the rate of these economic
-/// commands; the Learner measures the same count (`OperatingWindows`).
+/// `venue_requests`: one priced request per Post, Amend or Cancel sent.
+/// Protective reductions consume the separate hard safety budget. The
+/// Learner records those attempts alongside the priced request count.
 ///
-/// `capital_money_seconds`: position margin and working opening-order
-/// margin, integrated over the modeled inventory and order path.
+/// `capital_money_seconds`: position margin, working opening-order margin,
+/// and the remaining positive fee liability reserved for those orders,
+/// integrated over the modeled inventory and order path.
 pub const RESOURCE_DIMENSIONS: &[&str] = &["venue_requests", "capital_money_seconds"];
 pub const RESOURCE_COUNT: usize = 2;
 pub const REQUESTS: usize = 0;
 pub const CAPITAL_SECONDS: usize = 1;
 pub type ResourceVector = [Interval; RESOURCE_COUNT];
+
+/// Economic price X in twice native price atoms, so a half tick is exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EconomicPrice(i128);
+
+impl EconomicPrice {
+    pub fn from_bbo_atoms(bid: i64, ask: i64) -> Result<Self> {
+        if bid <= 0 || ask <= bid {
+            return Err("invalid BBO for the economic price".into());
+        }
+        Ok(Self(i128::from(bid) + i128::from(ask)))
+    }
+
+    fn from_execution_atoms(atoms: i64) -> Result<Self> {
+        if atoms <= 0 {
+            return Err("invalid execution price".into());
+        }
+        Ok(Self(2 * i128::from(atoms)))
+    }
+
+    /// Value the signed inventory in settlement currency at this exact BBO.
+    pub fn inventory_value(self, contract: &Contract, position_atoms: i64) -> Result<Interval> {
+        position_value(contract, position_atoms, self.0, 2)
+    }
+}
+
+const MARK_ATOM_SCALE: i128 = 10_i128.pow(MARK_EXACT_SCALE as u32);
+
+/// A positive Official Mark in exact venue price atoms at MARK_EXACT_SCALE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AccountingMark(i128);
+
+impl AccountingMark {
+    pub(crate) fn from_exact_atoms(atoms: i128) -> Result<Self> {
+        if atoms <= 0 {
+            return Err("invalid Official Mark".into());
+        }
+        Ok(Self(atoms))
+    }
+
+    pub(crate) fn from_observation(mark: &OfficialMark) -> Result<Self> {
+        Self::from_exact_atoms(mark.exact_atoms()?)
+    }
+
+    pub(crate) fn margin_atoms(self) -> Result<i64> {
+        let rounded = self.0 / MARK_ATOM_SCALE + i128::from(self.0 % MARK_ATOM_SCALE != 0);
+        i64::try_from(rounded)
+            .map_err(|_| "Official Mark margin price exceeds native precision".into())
+    }
+
+    pub(crate) fn inventory_value(self, contract: &Contract, position_atoms: i64) -> Result<Interval> {
+        position_value(contract, position_atoms, self.0, MARK_ATOM_SCALE)
+    }
+
+    /// Funding uses the signed position and the Official Mark at settlement.
+    pub(crate) fn funding_cash(
+        self, contract: &Contract, position_atoms: i64, rate: Interval,
+    ) -> Result<Interval> {
+        self.inventory_value(contract, position_atoms)?.mul(rate)?.scale(-1.0)
+    }
+
+    pub(crate) fn settled_funding_cash(
+        self, contract: &Contract, position_atoms: i64, rate_atoms: i128,
+    ) -> Result<Interval> {
+        self.funding_cash(contract, position_atoms, settled_funding_rate(rate_atoms)?)
+    }
+}
+
+/// The common X/M position basis at one cut. Flat inventory has zero basis
+/// even if neither price is available.
+pub(crate) fn inventory_basis(
+    contract: &Contract, position_atoms: i64, x: Option<EconomicPrice>, mark: Option<AccountingMark>,
+) -> Result<Interval> {
+    if position_atoms == 0 {
+        return Ok(Interval::point(0.0));
+    }
+    let x = x.ok_or("Unknown: inventory basis lacks the economic BBO")?;
+    let mark = mark.ok_or("Unknown: inventory basis lacks the Official Mark")?;
+    let difference = x.0.checked_mul(MARK_ATOM_SCALE / 2)
+        .and_then(|atoms| atoms.checked_sub(mark.0))
+        .ok_or("economic to Official Mark basis overflow")?;
+    position_value(contract, position_atoms, difference, MARK_ATOM_SCALE)
+}
+
+/// Exact integer factors, enclosed in settlement currency after conversion.
+fn position_value(
+    contract: &Contract, position_atoms: i64, price: i128, atoms_per_price: i128,
+) -> Result<Interval> {
+    if position_atoms == 0 || price == 0 {
+        return Ok(Interval::point(0.0));
+    }
+    let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
+        .ok_or("settlement money scale overflow")?;
+    let multiplier = contract.notional_multiplier()?;
+    let position = i128::from(position_atoms);
+    let value = price.checked_mul(position).and_then(|product| product.checked_mul(multiplier));
+    let numerator = match value {
+        Some(value) => Interval::from_integer(value),
+        None => Interval::from_integer(price)
+            .mul(Interval::from_integer(position))?
+            .mul(Interval::from_integer(multiplier))?,
+    };
+    let scale = atoms_per_price.checked_mul(money_scale).ok_or("settlement price scale overflow")?;
+    numerator.div_positive(Interval::from_integer(scale))
+}
+
+/// Cash and risk due to an identified BBO jump on the inventory immediately
+/// before the jump. Quantity includes the sign and is in venue atoms.
+pub fn economic_quote_change(
+    contract: &Contract, position_atoms: i64, from: Option<EconomicPrice>, to: Option<EconomicPrice>,
+) -> Result<(Interval, Interval)> {
+    if position_atoms == 0 {
+        let zero = Interval::point(0.0);
+        return Ok((zero, zero));
+    }
+    let from = from.ok_or("Unknown: exposed inventory lacks an opening economic BBO")?;
+    let to = to.ok_or("Unknown: exposed inventory lacks a closing economic BBO")?;
+    let cash = position_value(contract, position_atoms, to.0 - from.0, 2)?;
+    Ok((cash, cash.square()?))
+}
+
+/// Exact booked cash or fees expressed in settlement units.
+pub fn booked_money(amount: i128) -> Result<Interval> {
+    Interval::from_integer(amount)
+        .div_positive(Interval::from_integer(10_i128.pow(u32::from(RESIDUAL_DECIMALS))))
+}
+
+/// Capital-neutral wealth change with both inventory values measured in
+/// the same price coordinate.
+pub(crate) fn wealth_change(
+    opening_inventory: Interval, closing_inventory: Interval, net_trading_cash: Interval,
+) -> Result<Interval> {
+    closing_inventory.sub(opening_inventory)?.add(net_trading_cash)
+}
+
+/// Intersect two calculations of the same change in X-denominated wealth.
+pub(crate) fn reconcile_wealth_change(
+    direct_x: Interval, marked_change: Interval, opening_basis: Interval, closing_basis: Interval,
+) -> Result<Interval> {
+    let converted = marked_change.add(closing_basis.sub(opening_basis)?)?;
+    direct_x.clamp(converted.lower, converted.upper)
+        .map_err(|_| "economic and Official Mark wealth changes disagree".into())
+}
+
+/// Economic margin integrated over a lease or its conditional holding-time
+/// moment. Hard liability and available equity are handled by Core.
+pub fn capital_money_seconds(
+    contract: &Contract, margin_atoms: i128, seconds: Interval,
+) -> Result<Interval> {
+    seconds.validate()?;
+    if margin_atoms < 0 || seconds.lower < 0.0 {
+        return Err("negative economic margin or holding time".into());
+    }
+    let scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
+        .ok_or("capital money scale overflow")?;
+    Ok(Interval::from_integer(margin_atoms).div_positive(Interval::from_integer(scale))?
+        .mul(seconds)?.max(Interval::point(0.0)))
+}
+
+/// Occupied margin on a known venue state. Pending alternative generations
+/// and the hard maximum liability are valued separately by Core.
+pub(crate) fn economic_margin_atoms(
+    contract: &Contract, position_atoms: i64, margin_mark_atoms: i64,
+    working_orders: impl IntoIterator<Item = Result<(i8, i64, i64)>>,
+) -> Result<i128> {
+    let mut margin = contract.position_margin_at_mark(position_atoms, margin_mark_atoms)?;
+    for order in working_orders {
+        let (side, quantity_atoms, price_atoms) = order?;
+        let reserve = contract.opening_order_margin(position_atoms, side, quantity_atoms, price_atoms)?;
+        margin = margin.checked_add(reserve).ok_or("economic margin overflow")?;
+    }
+    Ok(margin)
+}
+
+/// Full resource reservation for an opening order generation at a known
+/// account state. Margin and the maximum fee liability are separate native
+/// account obligations, so both occupy capital while the order can still
+/// execute.
+pub(crate) fn economic_opening_order_reserve_atoms(
+    contract: &Contract,
+    position_atoms: i64,
+    side: i8,
+    quantity_atoms: i64,
+    price_atoms: i64,
+    at_ns: u64,
+) -> Result<i128> {
+    if quantity_atoms < 0 || !matches!(side, -1 | 1) {
+        return Err("invalid opening-order resource reservation".into());
+    }
+    if quantity_atoms == 0 {
+        return Ok(0);
+    }
+    let margin = contract.opening_order_margin(position_atoms, side, quantity_atoms, price_atoms)?;
+    let fee = economic_opening_order_fee_reserve_atoms(contract, quantity_atoms, price_atoms, at_ns)?;
+    margin
+        .checked_add(fee)
+        .ok_or_else(|| "opening-order margin and fee reserve overflow".into())
+}
+
+/// Conservative positive fee liability for the remaining quantity of one
+/// working Maker generation. A rebate is not available capital until booked.
+pub(crate) fn economic_opening_order_fee_reserve_atoms(
+    contract: &Contract,
+    quantity_atoms: i64,
+    price_atoms: i64,
+    at_ns: u64,
+) -> Result<i128> {
+    if quantity_atoms < 0 {
+        return Err("negative outstanding opening-order fee quantity".into());
+    }
+    if quantity_atoms == 0 {
+        return Ok(0);
+    }
+    contract.execution_fee_reserve(price_atoms, quantity_atoms, false, at_ns)
+}
+
+/// Upper bound for order margin plus fee liability across every reachable
+/// filled prefix of an opening generation. The margin bound follows the
+/// contract's actual tier schedule and fee exposure follows all remaining
+/// quantity atoms.
+pub(crate) fn economic_opening_order_reserve_upper_atoms(
+    contract: &Contract,
+    maximum_position_atoms: i64,
+    quantity_atoms: i64,
+    price_atoms: i64,
+    at_ns: u64,
+) -> Result<i128> {
+    if maximum_position_atoms < 0 || quantity_atoms < 0 {
+        return Err("negative reachable opening-order resource exposure".into());
+    }
+    if quantity_atoms == 0 {
+        return Ok(0);
+    }
+    let margin = contract.opening_order_margin_upper(
+        maximum_position_atoms,
+        quantity_atoms,
+        price_atoms,
+    )?;
+    let fee = economic_opening_order_fee_reserve_atoms(contract, quantity_atoms, price_atoms, at_ns)?;
+    margin.checked_add(fee)
+        .ok_or_else(|| "opening-order margin and fee upper bound overflow".into())
+}
+
+/// Self-financing reward of an execution at the contemporaneous BBO,
+/// with the signed execution quantity and its fee in settlement currency.
+pub(crate) fn economic_execution(
+    contract: &Contract, quantity_atoms: i64, x: Option<EconomicPrice>, execution_atoms: i64, fee: Interval,
+) -> Result<Interval> {
+    let x = x.ok_or("Unknown: execution lacks its economic BBO")?;
+    let execution = EconomicPrice::from_execution_atoms(execution_atoms)?;
+    position_value(contract, quantity_atoms, x.0 - execution.0, 2)?.sub(fee)
+}
+
+/// Net cash of one execution in the same native units as economic_execution.
+pub(crate) fn execution_cash(
+    contract: &Contract, quantity_atoms: i64, execution_atoms: i64, fee: Interval,
+) -> Result<Interval> {
+    let execution = EconomicPrice::from_execution_atoms(execution_atoms)?;
+    position_value(contract, quantity_atoms, -execution.0, 2)?.sub(fee)
+}
 
 /// Enclosures for economic profit (money), running risk (money²), and the resources
 /// of [`RESOURCE_DIMENSIONS`] in their own units.

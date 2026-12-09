@@ -1118,6 +1118,20 @@ pub struct ManagedRequests {
     pub command_costs: BTreeMap<String, Costs>,
 }
 impl ManagedRequests {
+    /// Admit and debit a command using the current venue capability costs.
+    pub(crate) fn begin_command_attempt(
+        &mut self, command_id: u64, kind: &str, time: TimeRange, purpose: Purpose,
+    ) -> Result<u64> {
+        let costs = self.command_costs.get(kind).ok_or("request costs absent")?.clone();
+        let id = format!("core/{command_id}");
+        self.budget.transact(|budget| {
+            let version = budget.version;
+            let serial = budget.reserve(&id, version, costs, time, purpose)?;
+            budget.begin_attempt(&id, version, serial, time)?;
+            Ok(serial)
+        })
+    }
+
     pub fn new(
         version: u64,
         limits: BTreeMap<String, Limit>,

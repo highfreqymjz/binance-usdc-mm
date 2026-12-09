@@ -17,7 +17,7 @@ use mm_core::{
             MarketMemoryInitialization, MemoryInitializationBound, MemoryResidualMethod,
             Model, Watermark,
         },
-        reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS},
+        reward::{CAPITAL_SECONDS, EconomicPrice, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS, booked_money},
         snapshot::ControlSnapshot,
     },
     joint::controller::fingerprint,
@@ -1559,6 +1559,7 @@ impl InventoryExitStatistics {
 
 /// Observed settlement of the obligations carried through the operating end.
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct TerminalDisposalObservation {
     operating_end_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1573,10 +1574,21 @@ struct TerminalDisposalObservation {
     opening_portfolio: Option<TerminalPortfolio>,
     opening_mark_receive_ns: Option<u64>,
     opening_wealth_18: Option<i128>,
+    opening_economic_wealth: Option<mm_core::engine::EconomicWealth>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cutoff: Option<TerminalCutoff>,
     cutoff_cash_flows: Option<TerminalCashFlows>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cutoff_income_window: Option<TerminalIncomeWindow>,
+    cutoff_income: Option<TerminalIncomeObservation>,
+    disposal_exposure: Option<WindowExposure>,
+    cutoff_risk_window: Option<TerminalRiskWindow>,
+    cutoff_risk: Option<TerminalRealizedRisk>,
+    closing_risk_window: Option<TerminalRiskWindow>,
+    closing_risk: Option<TerminalRealizedRisk>,
+    closing_capital_seconds: Option<Interval>,
+    closing_economic_requests: Option<u64>,
+    cutoff_capital_seconds: Option<Interval>,
+    cutoff_economic_requests: Option<u64>,
     cutoff_request_attempts: Option<u64>,
     /// Durable attempts from the operating end through closing reconciliation.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1586,6 +1598,297 @@ struct TerminalDisposalObservation {
     execution_settled_ns: Option<u64>,
     fees_reconciled_ns: Option<u64>,
     closing_trading_cash_18: Option<i128>,
+}
+
+/// Private executions matched by native time to a committed BBO path.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalRealizedRisk {
+    through: Watermark,
+    /// First BBO past the native cutoff support. An empty disposal window
+    /// has no path to confirm.
+    bbo_confirmed_native_ms: Option<u64>,
+    opening_position_atoms: i64,
+    closing_position_atoms: i64,
+    running_risk_x: Interval,
+    inventory_change_x: Interval,
+    gross_trade_cash_18: i128,
+    booked_execution_fees_18: i128,
+    /// Inventory wealth change and execution cash after fees. Funding and
+    /// other trading cash have their own attribution and evidence boundary.
+    inventory_and_executions_x: Interval,
+}
+
+/// Native-time evidence still needed to value a frozen disposal boundary.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalRiskWindow {
+    exposure: WindowExposure,
+    end_ms: [u64; 2],
+    bbo: [i64; 2],
+    confirmed_bbo_ms: Option<u64>,
+    /// The closing reconciliation establishes the final inventory exactly.
+    final_position_atoms: Option<i64>,
+}
+
+impl TerminalRiskWindow {
+    fn new(
+        exposure: WindowExposure, state: &State, at_ns: u64, final_position_atoms: Option<i64>,
+    ) -> Option<Self> {
+        let end_ms = private_calibration::ExecutionClock::at_cut(state, at_ns)?
+            .history_window_ms(at_ns, at_ns)?;
+        let bbo = state.economic_bbo_at(at_ns).ok()??;
+        Some(Self {
+            exposure, end_ms, bbo: [bbo.bid, bbo.ask], confirmed_bbo_ms: None, final_position_atoms,
+        })
+    }
+
+    fn advance(
+        &mut self, sequence: u64, hash: [u8; 32], before: &State, after: &State, event: &Event,
+        entry: &queue_entry::EntryFeedback,
+    ) -> Result<Option<TerminalRealizedRisk>> {
+        let [first_ambiguous, first_outside] = self.end_ms;
+        let contract = &after.config.contract;
+        let exposure = &mut self.exposure;
+        if self.confirmed_bbo_ms.is_none() {
+            let (native_ms, advanced) = WindowExposure::quote_progress(before, after)
+                .ok_or("terminal BBO continuity interrupted")?;
+            if advanced {
+                let next = after.economic_bbo_at(after.clock_ns)?
+                    .ok_or("terminal BBO advance lacks economic quote")?;
+                if native_ms >= first_outside {
+                    self.confirmed_bbo_ms = Some(native_ms);
+                } else {
+                    let [bid, ask] = self.bbo;
+                    let previous = EconomicPrice::from_bbo_atoms(bid, ask)?;
+                    let current = EconomicPrice::from_bbo_atoms(next.bid, next.ask)?;
+                    if previous != current {
+                        if native_ms >= first_ambiguous {
+                            return Err("terminal BBO jump straddles the closing boundary".into());
+                        }
+                        exposure.record_quote_jump(contract, native_ms, previous, current)?;
+                        self.bbo = [next.bid, next.ask];
+                    }
+                }
+            }
+        }
+        exposure.record_fills(before, after, event, Some(first_outside))?;
+        if !exposure.quote_history_complete {
+            return Err("terminal path lacks complete exposure evidence".into());
+        }
+        let [first_possible, first_inside] = exposure.opening_clock
+            .and_then(|clock| clock.history_window_ms(exposure.opening_ns, exposure.opening_ns))
+            .ok_or("terminal opening has no execution clock support")?;
+        let last_possible = first_outside.checked_sub(1).ok_or("invalid terminal closing clock support")?;
+        let Some(confirmed_bbo_ms) = self.confirmed_bbo_ms else { return Ok(None) };
+        if !entry.fills_cover(after, first_possible, last_possible) {
+            return Ok(None);
+        }
+        let Some((gross_trade_cash_18, booked_execution_fees_18)) = exposure.execution_cash(after)?
+        else { return Ok(None) };
+        let (running_risk_x, closing_position_atoms) = exposure.native_risk(first_inside, first_ambiguous)?
+            .ok_or("terminal path has ambiguous native event order or boundary membership")?;
+        if self.final_position_atoms.is_some_and(|position| position != closing_position_atoms) {
+            return Err("terminal native executions disagree with the reconciled closing position".into());
+        }
+        let [bid, ask] = self.bbo;
+        let closing_inventory_x = EconomicPrice::from_bbo_atoms(bid, ask)?
+            .inventory_value(contract, closing_position_atoms)?;
+        let inventory_change_x = closing_inventory_x
+            .sub(exposure.opening_inventory_x.ok_or("missing terminal opening BBO")?)?;
+        let net_cash_18 = gross_trade_cash_18.checked_sub(booked_execution_fees_18)
+            .ok_or("terminal net execution cash overflow")?;
+        let inventory_and_executions_x = inventory_change_x.add(booked_money(net_cash_18)?)?;
+        Ok(Some(TerminalRealizedRisk {
+            through: Watermark { sequence, chain_sha256: mm_core::journal::hex(&hash) },
+            bbo_confirmed_native_ms: Some(confirmed_bbo_ms),
+            opening_position_atoms: exposure.opening_position,
+            closing_position_atoms,
+            running_risk_x,
+            inventory_change_x,
+            gross_trade_cash_18,
+            booked_execution_fees_18,
+            inventory_and_executions_x,
+        }))
+    }
+}
+
+/// Exchange income report time has its own attribution. Funding settlement
+/// time requires separate evidence linking the income id to that settlement.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalIncomeObservation {
+    through: Watermark,
+    funding_income_x: Interval,
+    other_income_x: Interval,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalIncomeRow {
+    reported_ms: u64,
+    amount_18: i128,
+    funding: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalIncomeBatch {
+    receive_ns: u64,
+    evidence_sha256: String,
+    row_count: usize,
+    rows: BTreeMap<String, TerminalIncomeRow>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalIncomeWindow {
+    opening_ms: [u64; 2],
+    closing_ms: Option<[u64; 2]>,
+    batch: Option<TerminalIncomeBatch>,
+    covered: Vec<[u64; 2]>,
+    rows: BTreeMap<String, TerminalIncomeRow>,
+}
+
+impl TerminalIncomeWindow {
+    fn new(state: &State, opening_ns: u64) -> Option<Self> {
+        Some(Self {
+            opening_ms: private_calibration::ExecutionClock::at_cut(state, opening_ns)?
+                .history_window_ms(opening_ns, opening_ns)?,
+            closing_ms: None,
+            batch: None,
+            covered: Vec::new(),
+            rows: BTreeMap::new(),
+        })
+    }
+
+    fn close(&mut self, closing_ms: [u64; 2]) {
+        self.closing_ms = Some(closing_ms);
+        self.rows.retain(|_, row| row.reported_ms < closing_ms[1]);
+    }
+
+    fn stage_history(&mut self, state: &State, frame: &mm_core::input::Frame) -> Option<()> {
+        use mm_core::input::Fact;
+        if !frame.facts.iter().any(|fact| matches!(fact, Fact::Cash { capital: false, .. })) {
+            return Some(());
+        }
+        if self.batch.as_ref().is_none_or(|batch| {
+            batch.receive_ns != frame.receive_ns || batch.evidence_sha256 != frame.evidence_hash
+        }) {
+            self.batch = Some(TerminalIncomeBatch {
+                receive_ns: frame.receive_ns,
+                evidence_sha256: frame.evidence_hash.clone(),
+                row_count: 0,
+                rows: BTreeMap::new(),
+            });
+        }
+        let batch = self.batch.as_mut()?;
+        for fact in &frame.facts {
+            let Fact::Cash { id, delta, residual, capital: false, reported_income_ms } = fact else {
+                continue;
+            };
+            let reported_ms = (*reported_income_ms)?;
+            if state.ledger.recorded_cash(id) != Some((*delta, *residual, false)) {
+                return None;
+            }
+            batch.row_count = batch.row_count.checked_add(1)?;
+            if reported_ms < self.opening_ms[0]
+                || self.closing_ms.is_some_and(|[_, end]| reported_ms >= end)
+            {
+                continue;
+            }
+            let row = TerminalIncomeRow {
+                reported_ms,
+                amount_18: state.ledger.booked_trading_cash_18(id, state.config.contract.money_decimals).ok()??,
+                funding: mm_core::input::is_funding_cash_identity(id),
+            };
+            if batch.rows.insert(id.clone(), row).is_some_and(|previous| previous != row) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn confirm_history(
+        &mut self, state: &State, snapshot: &mm_core::recovery::Snapshot,
+    ) -> Option<()> {
+        let history = snapshot.cash_history.as_ref()?;
+        let report = state.recovery.as_ref()?;
+        if !snapshot.complete_cash || !report.issues.is_empty()
+            || report.completed_ns != snapshot.completed_ns
+            || fingerprint(snapshot).ok().as_deref() != Some(report.snapshot_hash.as_str())
+        {
+            return None;
+        }
+        let batch = self.batch.take().filter(|batch| {
+            batch.receive_ns == snapshot.completed_ns
+                && batch.evidence_sha256 == history.evidence_sha256
+        });
+        if batch.as_ref().map_or(0, |batch| batch.row_count) != history.trading_rows {
+            return None;
+        }
+        let [start, end] = history.bounds_ms;
+        if let Some(mut batch) = batch {
+            if batch.rows.iter().any(|(id, row)| {
+                !(start..end).contains(&row.reported_ms)
+                    || self.rows.get(id).is_some_and(|previous| previous != row)
+            }) {
+                self.covered.clear();
+                self.rows.clear();
+                return None;
+            }
+            if let Some([_, closing_end]) = self.closing_ms {
+                batch.rows.retain(|_, row| row.reported_ms < closing_end);
+            }
+            self.rows.append(&mut batch.rows);
+        }
+        let mut merged = [start.max(self.opening_ms[0]), end];
+        if let Some([_, closing_end]) = self.closing_ms {
+            merged[1] = merged[1].min(closing_end);
+        }
+        if merged[0] < merged[1] {
+            let first = self.covered.partition_point(|range| range[1] < merged[0]);
+            let count = self.covered[first..].partition_point(|range| range[0] <= merged[1]);
+            for range in &self.covered[first..first + count] {
+                merged = [merged[0].min(range[0]), merged[1].max(range[1])];
+            }
+            self.covered.splice(first..first + count, [merged]);
+        }
+        Some(())
+    }
+
+    fn value(&self, through: Watermark) -> Option<TerminalIncomeObservation> {
+        let [closing_first, closing_end] = self.closing_ms?;
+        let [opening_first, opening_end] = self.opening_ms;
+        if closing_end <= opening_first
+            || !self.covered.iter().any(|range| range[0] <= opening_first && closing_end <= range[1])
+        {
+            return None;
+        }
+        let mut funding = [0_i128; 2];
+        let mut other = [0_i128; 2];
+        for row in self.rows.values() {
+            if !(opening_first..closing_end).contains(&row.reported_ms) {
+                continue;
+            }
+            let total = if row.funding { &mut funding } else { &mut other };
+            if (opening_end..closing_first).contains(&row.reported_ms) {
+                total[0] = total[0].checked_add(row.amount_18)?;
+                total[1] = total[1].checked_add(row.amount_18)?;
+            } else {
+                total[0] = total[0].checked_add(row.amount_18.min(0))?;
+                total[1] = total[1].checked_add(row.amount_18.max(0))?;
+            }
+        }
+        let interval = |[lower, upper]: [i128; 2]| {
+            booked_money(lower).ok().zip(booked_money(upper).ok()).map(|(a, b)| a.hull(b))
+        };
+        Some(TerminalIncomeObservation {
+            through,
+            funding_income_x: interval(funding)?,
+            other_income_x: interval(other)?,
+        })
+    }
 }
 
 /// Exact booking attribution from the opening record through the disposal cutoff.
@@ -1641,11 +1944,10 @@ impl TerminalCashFlows {
                     total.checked_sub(amount)
                 });
             }
-            if prior.is_none_or(|trade| trade.fee.is_none()) && let Some(fee) = trade.fee {
-                fees = fees.and_then(|total| {
-                    let amount = fee.checked_mul(factor)?.checked_add(trade.fee_residual)?;
-                    total.checked_add(amount)
-                });
+            if prior.is_none_or(|trade| trade.fee.is_none()) && trade.fee.is_some() {
+                fees = fees.and_then(|total| total.checked_add(
+                    trade.booked_fee_18(contract.money_decimals).ok().flatten()?,
+                ));
             }
         }).ok()?;
         let net_fill = net_fill?;
@@ -1970,9 +2272,9 @@ impl TerminalReductions {
                 let notional = contract.notional(trade.price, atoms).ok()?.checked_mul(factor)?;
                 total.checked_sub(notional.checked_mul(i128::from(trade.side))?)
             });
-            fees = fees.and_then(|total| {
-                total.checked_add(trade.fee?.checked_mul(factor)?)?.checked_add(trade.fee_residual)
-            });
+            fees = fees.and_then(|total| total.checked_add(
+                trade.booked_fee_18(contract.money_decimals).ok().flatten()?,
+            ));
         }
         (quantity == expected_atoms).then_some((gross, fees))
     }
@@ -1984,6 +2286,7 @@ struct TerminalPortfolio {
     active_orders: BTreeMap<u64, mm_core::engine::ManagedOrder>,
     pending_commands: Vec<mm_core::engine::Intent>,
     unsettled_reports: BTreeMap<u64, mm_core::engine::TerminalReport>,
+    pending_fee_execution_ids: Vec<u64>,
 }
 
 impl TerminalPortfolio {
@@ -1993,6 +2296,7 @@ impl TerminalPortfolio {
             pending_commands: state.pending_commands().map(|(_, intent)| intent.clone()).collect(),
             unsettled_reports: state.unsettled_terminal_reports()
                 .map(|(id, report)| (id, report.clone())).collect(),
+            pending_fee_execution_ids: state.ledger.trades_awaiting_fee().map(|trade| trade.id).collect(),
         }
     }
 }
@@ -2014,6 +2318,7 @@ enum TerminalCutoff {
         mark_receive_ns: Option<u64>,
         marked_trading_wealth_18: Option<i128>,
         marked_change_from_opening_18: Option<i128>,
+        economic_wealth: Option<mm_core::engine::EconomicWealth>,
     },
 }
 
@@ -2035,10 +2340,19 @@ enum TerminalCutoffStatus<'a> {
         mark_receive_ns: Option<u64>,
         marked_trading_wealth_18: Option<i128>,
         marked_change_from_opening_18: Option<i128>,
-        cash_flows: Option<&'a TerminalCashFlows>,
+        booked_cash_flows: Option<&'a TerminalCashFlows>,
         marked_inventory_change_18: Option<i128>,
+        economic_wealth: Option<mm_core::engine::EconomicWealth>,
+        booked_economic_change_from_opening: Option<Interval>,
+        basis_change_from_opening: Option<Interval>,
         execution_settled: Option<bool>,
         request_attempts: Option<u64>,
+        economic_requests: Option<u64>,
+        committed_capital_seconds: Option<Interval>,
+        risk_observation: Option<&'a TerminalRealizedRisk>,
+        income_report_time_observation: Option<&'a TerminalIncomeObservation>,
+        economic_change_by_native_report_time: Option<Interval>,
+        risk_pending: bool,
         settled_cash_change_from_opening_18: Option<i128>,
     },
 }
@@ -2054,22 +2368,29 @@ struct TerminalDisposalStatus<'a> {
     opening_active_orders: Option<usize>,
     opening_pending_commands: Option<usize>,
     opening_unsettled_reports: Option<usize>,
+    opening_pending_fees: Option<usize>,
+    opening_economic_wealth: Option<mm_core::engine::EconomicWealth>,
     interrupted: bool,
     disposal_request_attempts: Option<u64>,
     reductions: Option<TerminalReductionStatus<'a>>,
     execution_settled_ns: Option<u64>,
     disposal_cutoff_ns: Option<u64>,
     cutoff: Option<TerminalCutoffStatus<'a>>,
-    closing_reconciliation: Option<TerminalClosingReconciliation>,
+    closing_reconciliation: Option<TerminalClosingReconciliation<'a>>,
     observed_cut: Option<TerminalDisposalCut>,
 }
 
 #[derive(Serialize)]
-struct TerminalClosingReconciliation {
+struct TerminalClosingReconciliation<'a> {
     through: Watermark,
     completed_ns: u64,
     reconciliation_sha256: String,
     trading_cash_18: i128,
+    economic_change_x: Option<Interval>,
+    economic_requests: Option<u64>,
+    committed_capital_seconds: Option<Interval>,
+    risk_observation: Option<&'a TerminalRealizedRisk>,
+    risk_pending: bool,
 }
 
 /// The actual residual portfolio at a committed evaluation cut. Marked wealth
@@ -2088,6 +2409,9 @@ struct TerminalDisposalCut {
     booked_trading_cash_18: Option<i128>,
     marked_trading_wealth_18: Option<i128>,
     marked_change_from_opening_18: Option<i128>,
+    economic_wealth: Option<mm_core::engine::EconomicWealth>,
+    economic_change_from_opening: Option<Interval>,
+    basis_change_from_opening: Option<Interval>,
     next_reduce_depth: Result<Option<mm_core::engine::TerminalDisposalDepth>>,
     session_settled: bool,
 }
@@ -2123,6 +2447,8 @@ impl TerminalDisposalObservation {
             opening_active_orders: portfolio.map(|p| p.active_orders.len()),
             opening_pending_commands: portfolio.map(|p| p.pending_commands.len()),
             opening_unsettled_reports: portfolio.map(|p| p.unsettled_reports.len()),
+            opening_pending_fees: portfolio.map(|p| p.pending_fee_execution_ids.len()),
+            opening_economic_wealth: self.qualified_opening_economic_wealth(),
             interrupted: self.interrupted,
             disposal_request_attempts: self.disposal_request_attempts,
             reductions: self.reductions.as_ref().map(TerminalReductions::status),
@@ -2134,7 +2460,7 @@ impl TerminalDisposalObservation {
                 Some(TerminalCutoff::Observed {
                     through, cut_ns, position_atoms, position_confirmed, missing_fees, portfolio,
                     booked_trading_cash_18, mark_receive_ns, marked_trading_wealth_18,
-                    marked_change_from_opening_18,
+                    marked_change_from_opening_18, economic_wealth,
                 }) => {
                     let cash_flows = self.cutoff_cash_flows.as_ref().filter(|flows| {
                         // A quiet interval can leave the last committed frame
@@ -2197,10 +2523,23 @@ impl TerminalDisposalObservation {
                         mark_receive_ns: *mark_receive_ns,
                         marked_trading_wealth_18: *marked_trading_wealth_18,
                         marked_change_from_opening_18: *marked_change_from_opening_18,
-                        cash_flows,
+                        booked_cash_flows: cash_flows,
                         marked_inventory_change_18,
+                        economic_wealth: *economic_wealth,
+                        booked_economic_change_from_opening: cash_flows.and_then(|_| self.economic_change(*economic_wealth)),
+                        basis_change_from_opening: self.basis_change(*economic_wealth),
                         execution_settled,
                         request_attempts: self.cutoff_request_attempts,
+                        economic_requests: self.cutoff_economic_requests,
+                        committed_capital_seconds: self.cutoff_capital_seconds,
+                        risk_observation: self.cutoff_risk.as_ref(),
+                        income_report_time_observation: self.cutoff_income.as_ref(),
+                        economic_change_by_native_report_time: self.cutoff_risk.as_ref()
+                            .zip(self.cutoff_income.as_ref()).and_then(|(risk, income)| {
+                                risk.inventory_and_executions_x.add(income.funding_income_x).ok()?
+                                    .add(income.other_income_x).ok()
+                            }),
+                        risk_pending: self.cutoff_risk_window.is_some(),
                         settled_cash_change_from_opening_18,
                     }
                 }
@@ -2224,6 +2563,11 @@ impl TerminalDisposalObservation {
                     completed_ns,
                     reconciliation_sha256: closing.reconciliation_sha256.clone(),
                     trading_cash_18: closing.trading_cash_18,
+                    economic_change_x: self.realized_change_x(state),
+                    economic_requests: self.closing_economic_requests,
+                    committed_capital_seconds: self.closing_capital_seconds,
+                    risk_observation: self.closing_risk.as_ref(),
+                    risk_pending: self.closing_risk_window.is_some(),
                 })
             }),
             observed_cut: cut.and_then(|(sequence, hash, state)| {
@@ -2242,6 +2586,7 @@ impl TerminalDisposalObservation {
                 let booked_cash = state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
                 let position_confirmed = Self::position_confirmed_at(state, state.clock_ns);
                 let wealth = Self::observed_wealth(state, position_confirmed, mark);
+                let economic_wealth = Self::observed_economic_wealth(state, state.clock_ns);
                 Some(TerminalDisposalCut {
                     through: Watermark { sequence: *sequence, chain_sha256: mm_core::journal::hex(hash) },
                     evaluated_ns: state.clock_ns,
@@ -2256,6 +2601,9 @@ impl TerminalDisposalObservation {
                     marked_trading_wealth_18: wealth,
                     marked_change_from_opening_18: wealth.zip(maximum_age_ns)
                         .and_then(|(wealth, maximum)| wealth.checked_sub(self.qualified_opening_wealth(maximum)?)),
+                    economic_wealth,
+                    economic_change_from_opening: self.economic_change(economic_wealth),
+                    basis_change_from_opening: self.basis_change(economic_wealth),
                     next_reduce_depth: maximum_age_ns
                         .ok_or_else(|| "terminal depth maximum market age overflow".to_owned())
                         .and_then(|maximum| state.terminal_disposal_depth(maximum)),
@@ -2265,11 +2613,9 @@ impl TerminalDisposalObservation {
         }
     }
 
-    /// Reconciled, capital-neutral cash change from the pre-end marked cut
-    /// through flat settlement, in 10^-18 settlement currency. The opening
-    /// observation must be recent, including its Mark when inventory is nonzero.
-    fn realized_change(&self, state: &State, maximum_age_ns: u64) -> Option<i128> {
-        let opening = self.qualified_opening_wealth(maximum_age_ns)?;
+    /// Settled disposal value relative to the economic opening wealth.
+    fn realized_change_x(&self, state: &State) -> Option<Interval> {
+        let opening = self.qualified_opening_economic_wealth()?;
         let settled = self.execution_settled_ns?;
         let reconciled = self.fees_reconciled_ns?;
         if settled < self.operating_end_ns || reconciled < settled {
@@ -2279,7 +2625,22 @@ impl TerminalDisposalObservation {
         if self.closing_trading_cash_18 != Some(closing_cash) {
             return None;
         }
-        closing_cash.checked_sub(opening)
+        opening.settled_change_x(closing_cash).ok()
+    }
+
+    fn qualified_opening_economic_wealth(&self) -> Option<mm_core::engine::EconomicWealth> {
+        if self.interrupted || self.opening_through.is_none() || self.opening_cut_ns > self.operating_end_ns {
+            return None;
+        }
+        self.opening_economic_wealth
+    }
+
+    fn economic_change(&self, closing: Option<mm_core::engine::EconomicWealth>) -> Option<Interval> {
+        closing?.change_x_from(self.qualified_opening_economic_wealth()?).ok()
+    }
+
+    fn basis_change(&self, closing: Option<mm_core::engine::EconomicWealth>) -> Option<Interval> {
+        closing?.basis?.sub(self.qualified_opening_economic_wealth()?.basis?).ok()
     }
 
     fn qualified_opening_wealth(&self, maximum_age_ns: u64) -> Option<i128> {
@@ -2289,7 +2650,7 @@ impl TerminalDisposalObservation {
             self.opening_mark_receive_ns?
         };
         if self.interrupted || self.opening_through.is_none()
-            || self.opening_cut_ns >= self.operating_end_ns
+            || self.opening_cut_ns > self.operating_end_ns
             || observation_ns > self.opening_cut_ns
             || self.operating_end_ns.checked_sub(observation_ns)? > maximum_age_ns
         {
@@ -2301,7 +2662,7 @@ impl TerminalDisposalObservation {
     fn committed_closing<'a>(
         &self, state: &'a State, completed_ns: u64,
     ) -> Option<&'a mm_core::engine::OperatingOpening> {
-        let closing = state.operating_ledger.closing.as_ref()?;
+        let closing = state.operating_ledger.disposal_settlement.as_ref()?;
         if !self.matches_authorization(state)
             || closing.completed_ns != completed_ns
             || closing.completed_ns < self.operating_end_ns
@@ -2316,6 +2677,7 @@ impl TerminalDisposalObservation {
         observation: &mut Option<Self>, sequence: u64, hash: [u8; 32],
         previous: Option<(u64, [u8; 32])>,
         before: &State, after: &State, event: &Event,
+        entry: &queue_entry::EntryFeedback,
     ) {
         let Some(end) = after.config.mandate.expires_ns else {
             return;
@@ -2324,7 +2686,7 @@ impl TerminalDisposalObservation {
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || matches!(event, Event::AuthorityUnavailable { reason, .. }
                 if reason == crate::daemon::CLOCK_JUMP);
-        if after.clock_ns < end {
+        if after.clock_ns <= end {
             if discontinuity && let Some(record) = observation.as_mut()
                 && record.operating_end_ns == end
             {
@@ -2335,17 +2697,17 @@ impl TerminalDisposalObservation {
                     reductions.interrupted = true;
                 }
                 if after.config.mandate.disposal_cutoff_ns.is_some() && record.cutoff.is_none() {
-                    record.cutoff = Some(TerminalCutoff::Censored);
-                    record.cutoff_cash_flows = None;
-                    record.cutoff_request_attempts = None;
+                    record.censor_cutoff();
                 }
+                record.interrupt_open_disposal_evidence();
             }
             return;
         }
         if observation.as_ref().is_none_or(|record| record.operating_end_ns != end) {
             let authorization_sha256 = fingerprint(&after.config.mandate).ok();
+            // Include all committed records at T in the opening state.
             // When resuming beyond T, the opening cut is left-censored.
-            let opening = (before.clock_ns < end
+            let opening = (before.clock_ns <= end
                 && before.config.mandate.expires_ns == Some(end)
                 && authorization_sha256.as_ref().is_some_and(|identity| {
                     Arc::ptr_eq(&before.config, &after.config)
@@ -2371,9 +2733,25 @@ impl TerminalDisposalObservation {
                 opening_wealth_18: opening.and_then(|state| Self::observed_wealth(
                     state, Self::position_confirmed_at(state, end), mark,
                 )),
+                opening_economic_wealth: opening.and_then(|state| Self::observed_economic_wealth(state, end)),
                 cutoff: None,
                 cutoff_cash_flows: opening.zip(after.config.mandate.disposal_cutoff_ns)
                     .and_then(|(state, _)| TerminalCashFlows::start(state)),
+                cutoff_income_window: opening.zip(after.config.mandate.disposal_cutoff_ns)
+                    .filter(|(_, cutoff)| *cutoff > end)
+                    .and_then(|(state, _)| TerminalIncomeWindow::new(state, end)),
+                cutoff_income: None,
+                disposal_exposure: opening.filter(|state| Self::position_confirmed_at(state, end))
+                    .and_then(|state| WindowExposure::start(state, end).ok().flatten()),
+                cutoff_risk_window: None,
+                cutoff_risk: None,
+                closing_risk_window: None,
+                closing_risk: None,
+                closing_capital_seconds: opening.map(|_| Interval::point(0.0)),
+                closing_economic_requests: opening.map(|_| 0),
+                cutoff_capital_seconds: opening.zip(after.config.mandate.disposal_cutoff_ns)
+                    .map(|_| Interval::point(0.0)),
+                cutoff_economic_requests: opening.zip(after.config.mandate.disposal_cutoff_ns).map(|_| 0),
                 cutoff_request_attempts: opening.zip(after.config.mandate.disposal_cutoff_ns).map(|_| 0),
                 disposal_request_attempts: opening.map(|_| 0),
                 reductions: opening.and_then(TerminalReductions::new),
@@ -2388,54 +2766,60 @@ impl TerminalDisposalObservation {
         };
         if !Arc::ptr_eq(&before.config, &after.config) && !record.matches_authorization(after) {
             record.interrupted = true;
+            record.cutoff_income_window = None;
+            record.cutoff_income = None;
             record.disposal_request_attempts = None;
             if let Some(reductions) = &mut record.reductions {
                 reductions.interrupted = true;
             }
             if record.cutoff.is_none() {
-                record.cutoff = Some(TerminalCutoff::Censored);
-                record.cutoff_cash_flows = None;
-                record.cutoff_request_attempts = None;
+                record.censor_cutoff();
             }
+            record.interrupt_open_disposal_evidence();
             return;
         }
         let chain_contiguous = previous.is_some_and(|(seq, _)| seq.checked_add(1) == Some(sequence));
+        let contiguous = !record.interrupted && !discontinuity && chain_contiguous;
+        if !contiguous {
+            record.interrupt_open_disposal_evidence();
+        }
         if let Some(reductions) = record.reductions.as_mut() {
-            let contiguous = !record.interrupted && !discontinuity && chain_contiguous;
             reductions.observe(sequence, &hash, before, after, event, previous.filter(|_| contiguous));
         }
-        if let Some(cutoff_ns) = after.config.mandate.disposal_cutoff_ns
-            && record.cutoff.is_none()
-        {
-            if discontinuity || !chain_contiguous || record.interrupted {
-                record.cutoff = Some(TerminalCutoff::Censored);
-                record.cutoff_cash_flows = None;
-                record.cutoff_request_attempts = None;
-            } else if after.clock_ns > cutoff_ns {
-                // Wait until the clock passes T_g so all frames at exactly T_g
-                // are included. The crossing frame belongs to later observation.
-                record.cutoff = Some(match previous {
-                    Some((previous_sequence, previous_hash))
-                        if previous_sequence.checked_add(1) == Some(sequence)
-                            && before.clock_ns <= cutoff_ns
-                            && before.config.mandate.expires_ns == Some(end)
-                            && before.config.mandate.disposal_cutoff_ns == Some(cutoff_ns) =>
-                    {
-                        record.capture_cutoff(previous_sequence, previous_hash, before, cutoff_ns)
-                    }
-                    _ => {
-                        record.cutoff_cash_flows = None;
-                        record.cutoff_request_attempts = None;
-                        TerminalCutoff::Censored
-                    }
-                });
-            } else {
-                record.cutoff_cash_flows = record.cutoff_cash_flows
-                    .and_then(|flows| flows.advance(before, after, event));
-                if matches!(event, Event::Attempt { .. }) {
-                    record.cutoff_request_attempts = record.cutoff_request_attempts
-                        .and_then(|count| count.checked_add(1));
+        if let Some(cutoff_ns) = after.config.mandate.disposal_cutoff_ns {
+            if record.cutoff.is_none() {
+                if !contiguous {
+                    record.censor_cutoff();
+                } else {
+                    record.observe_disposal_interval(sequence, previous, before, after, event, cutoff_ns);
                 }
+            }
+            if contiguous {
+                record.observe_cutoff_income(sequence, hash, after, event);
+            } else {
+                record.cutoff_income_window = None;
+            }
+        }
+        if contiguous {
+            for (window, value) in [
+                (&mut record.cutoff_risk_window, &mut record.cutoff_risk),
+                (&mut record.closing_risk_window, &mut record.closing_risk),
+            ] {
+                if let Some(open) = window {
+                    match open.advance(sequence, hash, before, after, event, entry) {
+                        Ok(None) => {}
+                        Ok(Some(risk)) => {
+                            *value = Some(risk);
+                            *window = None;
+                        }
+                        Err(_) => *window = None,
+                    }
+                }
+            }
+            if let Some(exposure) = &mut record.disposal_exposure
+                && (exposure.observe(before, after, event).is_err() || !exposure.quote_history_complete)
+            {
+                record.disposal_exposure = None;
             }
         }
         if record.fees_reconciled_ns.is_some() {
@@ -2444,9 +2828,19 @@ impl TerminalDisposalObservation {
         record.interrupted |= discontinuity || !chain_contiguous;
         if record.interrupted {
             record.disposal_request_attempts = None;
-        } else if matches!(event, Event::Attempt { .. }) {
-            record.disposal_request_attempts = record.disposal_request_attempts
-                .and_then(|count| count.checked_add(1));
+        } else {
+            record.closing_capital_seconds = record.closing_capital_seconds.and_then(|total| {
+                let start_ns = before.clock_ns.max(record.operating_end_ns);
+                let occupancy = committed_capital_seconds(before, start_ns, after.clock_ns).ok().flatten()?;
+                total.add(occupancy).ok()
+            });
+            if let Event::Attempt { command_id, .. } = event {
+                record.disposal_request_attempts = record.disposal_request_attempts
+                    .and_then(|count| count.checked_add(1));
+                record.closing_economic_requests = record.closing_economic_requests.and_then(|count| {
+                    count.checked_add(u64::from(before.is_economic_command(*command_id).ok()?))
+                });
+            }
         }
         if discontinuity || !after.session_settled() || !after.position_confirmed {
             // A late execution can reopen the portfolio after an earlier flat cut.
@@ -2463,6 +2857,144 @@ impl TerminalDisposalObservation {
         {
             record.closing_trading_cash_18 = Some(closing.trading_cash_18);
             record.fees_reconciled_ns = Some(snapshot.completed_ns);
+            let cutoff_pending = after.config.mandate.disposal_cutoff_ns.is_some() && record.cutoff.is_none();
+            let exposure = record.take_exposure_at_boundary(cutoff_pending);
+            record.closing_risk_window = exposure.and_then(|exposure| {
+                TerminalRiskWindow::new(exposure, after, snapshot.completed_ns, Some(after.ledger.position))
+            });
+        }
+    }
+
+    fn interrupt_open_disposal_evidence(&mut self) {
+        self.disposal_exposure = None;
+        self.cutoff_risk_window = None;
+        self.closing_risk_window = None;
+        if self.fees_reconciled_ns.is_none() {
+            self.closing_capital_seconds = None;
+            self.closing_economic_requests = None;
+        }
+    }
+
+    fn take_exposure_at_boundary(&mut self, keep_observing: bool) -> Option<WindowExposure> {
+        if keep_observing {
+            self.disposal_exposure.as_ref()?.snapshot_for_terminal()
+        } else {
+            self.disposal_exposure.take()
+        }
+    }
+
+    fn censor_cutoff(&mut self) {
+        self.cutoff = Some(TerminalCutoff::Censored);
+        self.cutoff_cash_flows = None;
+        self.cutoff_income_window = None;
+        self.cutoff_income = None;
+        self.cutoff_request_attempts = None;
+        self.cutoff_economic_requests = None;
+        self.cutoff_capital_seconds = None;
+        self.cutoff_risk_window = None;
+    }
+
+    fn observe_disposal_interval(
+        &mut self, sequence: u64, previous: Option<(u64, [u8; 32])>,
+        before: &State, after: &State, event: &Event, cutoff_ns: u64,
+    ) {
+        let end_ns = after.clock_ns.min(cutoff_ns);
+        let start_ns = before.clock_ns.max(self.operating_end_ns);
+        self.cutoff_capital_seconds = self.cutoff_capital_seconds.and_then(|total| {
+            let occupancy = committed_capital_seconds(before, start_ns, end_ns).ok().flatten()?;
+            total.add(occupancy).ok()
+        });
+        if after.clock_ns > cutoff_ns {
+            // The first record strictly after T_g closes the committed cut.
+            // Its private executions can still have occurred before T_g.
+            let Some((previous_sequence, previous_hash)) = previous.filter(|(seq, _)| {
+                seq.checked_add(1) == Some(sequence)
+                    && before.clock_ns <= cutoff_ns
+                    && before.config.mandate.expires_ns == Some(self.operating_end_ns)
+                    && before.config.mandate.disposal_cutoff_ns == Some(cutoff_ns)
+            }) else {
+                self.censor_cutoff();
+                return;
+            };
+            self.cutoff = Some(self.capture_cutoff(previous_sequence, previous_hash, before, cutoff_ns));
+            if cutoff_ns == self.operating_end_ns {
+                self.cutoff_risk_window = None;
+                if self.fees_reconciled_ns.is_some() {
+                    self.disposal_exposure = None;
+                }
+                if Self::position_confirmed_at(before, cutoff_ns) {
+                    self.cutoff_income = Some(TerminalIncomeObservation {
+                        through: Watermark {
+                            sequence: previous_sequence,
+                            chain_sha256: mm_core::journal::hex(&previous_hash),
+                        },
+                        funding_income_x: Interval::point(0.0),
+                        other_income_x: Interval::point(0.0),
+                    });
+                    self.cutoff_risk = Some(TerminalRealizedRisk {
+                        through: Watermark {
+                            sequence: previous_sequence,
+                            chain_sha256: mm_core::journal::hex(&previous_hash),
+                        },
+                        bbo_confirmed_native_ms: None,
+                        opening_position_atoms: before.ledger.position,
+                        closing_position_atoms: before.ledger.position,
+                        running_risk_x: Interval::point(0.0),
+                        inventory_change_x: Interval::point(0.0),
+                        gross_trade_cash_18: 0,
+                        booked_execution_fees_18: 0,
+                        inventory_and_executions_x: Interval::point(0.0),
+                    });
+                }
+                return;
+            }
+            let cutoff_support = private_calibration::ExecutionClock::at_cut(before, cutoff_ns)
+                .and_then(|clock| clock.history_window_ms(cutoff_ns, cutoff_ns));
+            if let Some(window) = &mut self.cutoff_income_window {
+                if let Some(closing_ms) = cutoff_support {
+                    window.close(closing_ms);
+                } else {
+                    self.cutoff_income_window = None;
+                }
+            }
+            let exposure = self.take_exposure_at_boundary(self.fees_reconciled_ns.is_none());
+            self.cutoff_risk_window = exposure.and_then(|exposure| {
+                TerminalRiskWindow::new(exposure, before, cutoff_ns, None)
+            });
+            return;
+        }
+
+        self.cutoff_cash_flows = self.cutoff_cash_flows.and_then(|flows| flows.advance(before, after, event));
+        if let Event::Attempt { command_id, .. } = event {
+            self.cutoff_request_attempts = self.cutoff_request_attempts.and_then(|count| count.checked_add(1));
+            self.cutoff_economic_requests = self.cutoff_economic_requests.and_then(|count| {
+                count.checked_add(u64::from(before.is_economic_command(*command_id).ok()?))
+            });
+        }
+    }
+
+    fn observe_cutoff_income(&mut self, sequence: u64, hash: [u8; 32], state: &State, event: &Event) {
+        let Some(window) = &mut self.cutoff_income_window else { return };
+        match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
+                if frame.source == "private/history" =>
+            {
+                if window.stage_history(state, frame).is_none() {
+                    self.cutoff_income_window = None;
+                    self.cutoff_income = None;
+                }
+            }
+            Event::Reconciliation(snapshot) => {
+                if window.confirm_history(state, snapshot).is_some() {
+                    self.cutoff_income = window.value(Watermark {
+                        sequence,
+                        chain_sha256: mm_core::journal::hex(&hash),
+                    });
+                } else if window.covered.is_empty() {
+                    self.cutoff_income = None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2489,7 +3021,15 @@ impl TerminalDisposalObservation {
             marked_trading_wealth_18: wealth,
             marked_change_from_opening_18: wealth.zip(maximum_age_ns)
                 .and_then(|(wealth, maximum)| wealth.checked_sub(self.qualified_opening_wealth(maximum)?)),
+            economic_wealth: Self::observed_economic_wealth(state, cutoff_ns),
         }
+    }
+
+    fn observed_economic_wealth(state: &State, at_ns: u64) -> Option<mm_core::engine::EconomicWealth> {
+        if !Self::position_confirmed_at(state, at_ns) {
+            return None;
+        }
+        state.economic_wealth_at(at_ns).ok().flatten()
     }
 
     fn position_confirmed_at(state: &State, ns: u64) -> bool {
@@ -2621,19 +3161,321 @@ impl ZeroTimeObservation {
     }
 }
 
+/// Integral of the margin of the committed position and working orders.
+fn committed_capital_seconds(state: &State, start_ns: u64, end_ns: u64) -> Result<Option<Interval>> {
+    if end_ns <= start_ns {
+        return Ok(Some(Interval::point(0.0)));
+    }
+    if state.position_confirmed && state.ledger.position == 0 && state.execution_settled() {
+        return Ok(Some(Interval::point(0.0)));
+    }
+    let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)
+        .ok_or("capital Mark age overflow")?;
+    let Some(mark) = state.official_mark.as_ref().filter(|mark| {
+        mark.receive_ns <= start_ns && end_ns - mark.receive_ns <= maximum_age_ns
+    }) else {
+        return Ok(None);
+    };
+    let Some(margin) = state.occupied_margin_at(mark.margin_atoms()?)? else {
+        return Ok(None);
+    };
+    let seconds = Interval::from_integer(i128::from(end_ns - start_ns))
+        .div_positive(Interval::point(1_000_000_000.0))?;
+    mm_core::control::reward::capital_money_seconds(&state.config.contract, margin, seconds).map(Some)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowExecution {
+    execution_ms: u64,
+    native_id: u64,
+    ledger_id: u64,
+    quantity: i64,
+}
+
+impl WindowExecution {
+    fn validate_trade(&self, trade: &mm_core::ledger::Trade) -> Result<()> {
+        if trade.id != self.ledger_id || trade.native_trade_id != Some(self.native_id)
+            || trade.execution_ms != Some(self.execution_ms)
+            || trade.quantity.checked_mul(trade.side) != Some(self.quantity)
+        {
+            return Err("terminal booked trade differs from its native path identity".into());
+        }
+        Ok(())
+    }
+
+}
+
+/// Committed quote changes and executions in one covered window. Quote
+/// variation is accumulated within each native millisecond in money² per
+/// squared quantity atom. Separate fill rows preserve the inventory prefixes.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowExposure {
+    opening_ns: u64,
+    opening_position: i64,
+    opening_inventory_x: Option<Interval>,
+    opening_clock: Option<private_calibration::ExecutionClock>,
+    quotes: Vec<(u64, Interval)>,
+    fills: Vec<WindowExecution>,
+    constant_risk: Option<Interval>,
+    quote_history_complete: bool,
+}
+
+impl WindowExposure {
+    fn snapshot_for_terminal(&self) -> Option<Self> {
+        let row_bytes = self.quotes.len().checked_mul(size_of::<(u64, Interval)>())?
+            .checked_add(self.fills.len().checked_mul(size_of::<WindowExecution>())?)?;
+        if row_bytes > super::resource_pressure::calibration_index_budget() as usize {
+            return None;
+        }
+        let mut quotes = Vec::new();
+        quotes.try_reserve_exact(self.quotes.len()).ok()?;
+        quotes.extend_from_slice(&self.quotes);
+        let mut fills = Vec::new();
+        fills.try_reserve_exact(self.fills.len()).ok()?;
+        fills.extend_from_slice(&self.fills);
+        Some(Self {
+            opening_ns: self.opening_ns,
+            opening_position: self.opening_position,
+            opening_inventory_x: self.opening_inventory_x,
+            opening_clock: self.opening_clock,
+            quotes,
+            fills,
+            constant_risk: self.constant_risk,
+            quote_history_complete: self.quote_history_complete,
+        })
+    }
+
+    fn start(state: &State, opening_ns: u64) -> Result<Option<Self>> {
+        if !state.position_confirmed {
+            return Ok(None);
+        }
+        let bbo = state.economic_bbo_at(opening_ns)?;
+        let quote_covered = bbo.is_some();
+        let opening_inventory_x = if state.ledger.position == 0 {
+            Some(Interval::point(0.0))
+        } else {
+            bbo.map(|quote| EconomicPrice::from_bbo_atoms(quote.bid, quote.ask)?
+                .inventory_value(&state.config.contract, state.ledger.position)).transpose()?
+        };
+        Ok(Some(Self {
+            opening_ns,
+            opening_position: state.ledger.position,
+            opening_inventory_x,
+            opening_clock: private_calibration::ExecutionClock::at_cut(state, opening_ns),
+            quotes: Vec::new(),
+            fills: Vec::new(),
+            constant_risk: (quote_covered || state.ledger.position == 0).then_some(Interval::point(0.0)),
+            quote_history_complete: quote_covered,
+        }))
+    }
+
+    fn observe(&mut self, before: &State, after: &State, event: &Event) -> Result<()> {
+        if !before.position_confirmed || !after.position_confirmed {
+            self.constant_risk = None;
+        }
+        self.record_fills(before, after, event, None)?;
+        let time = Self::quote_progress(before, after);
+        let endpoints = before.economic_bbo_at(after.clock_ns)?.zip(after.economic_bbo_at(after.clock_ns)?);
+        let Some(((from, to), (time, changed))) = endpoints.zip(time) else {
+            self.quote_history_complete = false;
+            if self.opening_position != 0 {
+                self.constant_risk = None;
+            }
+            return Ok(());
+        };
+        if !changed {
+            return Ok(());
+        }
+        let from = EconomicPrice::from_bbo_atoms(from.bid, from.ask)?;
+        let to = EconomicPrice::from_bbo_atoms(to.bid, to.ask)?;
+        self.record_quote_jump(&after.config.contract, time, from, to)
+    }
+
+    fn record_quote_jump(
+        &mut self, contract: &mm_core::contracts::Contract, time: u64, from: EconomicPrice, to: EconomicPrice,
+    ) -> Result<()> {
+        use mm_core::control::reward::economic_quote_change;
+        if from == to {
+            return Ok(());
+        }
+        if let Some(total) = self.constant_risk {
+            let (_, risk) = economic_quote_change(contract, self.opening_position, Some(from), Some(to))?;
+            self.constant_risk = Some(total.add(risk)?.max(Interval::point(0.0)));
+        }
+        if self.quote_history_complete {
+            let (_, variation) = economic_quote_change(contract, 1, Some(from), Some(to))?;
+            if let Some((last_ms, total)) = self.quotes.last_mut()
+                && *last_ms == time
+            {
+                *total = total.add(variation)?.max(Interval::point(0.0));
+            } else if Self::reserve_row(&mut self.quotes, self.fills.capacity() * size_of::<WindowExecution>()) {
+                self.quotes.push((time, variation));
+            } else {
+                self.quote_history_complete = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn quote_progress(before: &State, after: &State) -> Option<(u64, bool)> {
+        let source = mm_core::input::PublicStream::BookTicker.source();
+        let previous = before.public_sources.get(source)?;
+        let next = after.public_sources.get(source)?;
+        if previous.epoch != next.epoch || previous.identified_gap() || next.identified_gap() {
+            return None;
+        }
+        let (a, b) = previous.last.as_ref().zip(next.last.as_ref())?;
+        let (from_ms, to_ms) = a.transaction_ms.zip(b.transaction_ms)?;
+        (a.connection == b.connection && !a.historical && !b.historical && from_ms <= to_ms)
+            .then_some((to_ms, a.payload_sha256 != b.payload_sha256))
+    }
+
+    /// Retain first bookings through the frozen exchange-time support. For
+    /// later WAL records, executions definitely past the cutoff are ignored.
+    fn record_fills(&mut self, before: &State, after: &State, event: &Event, before_ms: Option<u64>) -> Result<()> {
+        let mut observed_delta = Some(0i64);
+        let mut observed_fills = 0usize;
+        mm_core::learning::for_each_committed_fill(before, event, after, |_, prior, trade, _| {
+            if prior.is_some() {
+                return;
+            }
+            self.constant_risk = None;
+            observed_fills += 1;
+            let quantity = trade.quantity.checked_mul(trade.side);
+            observed_delta = observed_delta.zip(quantity).and_then(|(total, quantity)| total.checked_add(quantity));
+            if !self.quote_history_complete {
+                return;
+            }
+            if trade.execution_ms.zip(before_ms).is_some_and(|(ms, end)| ms >= end) {
+                return;
+            }
+            if let (Some(ms), Some(id), Some(quantity)) = (trade.execution_ms, trade.native_trade_id, quantity)
+                && Self::reserve_row(&mut self.fills, self.quotes.capacity() * size_of::<(u64, Interval)>())
+            {
+                self.fills.push(WindowExecution {
+                    execution_ms: ms,
+                    native_id: id,
+                    ledger_id: trade.id,
+                    quantity,
+                });
+            } else {
+                self.quote_history_complete = false;
+            }
+        })?;
+        let position_delta = i128::from(after.ledger.position) - i128::from(before.ledger.position);
+        if observed_delta.map(i128::from) != Some(position_delta)
+            || after.ledger.trade_count().checked_sub(before.ledger.trade_count()) != Some(observed_fills)
+            || (&before.config.contract != &after.config.contract
+                && !before.config.contract.same_accounting_basis(&after.config.contract)?)
+        {
+            self.constant_risk = None;
+            self.quote_history_complete = false;
+        }
+        Ok(())
+    }
+
+    fn reserve_row<T>(rows: &mut Vec<T>, other_capacity_bytes: usize) -> bool {
+        if rows.len() < rows.capacity() {
+            return true;
+        }
+        let budget = super::resource_pressure::calibration_index_budget() as usize;
+        let available_rows = budget.saturating_sub(other_capacity_bytes) / size_of::<T>();
+        let target = rows.capacity().saturating_mul(2).max(rows.len() + 1).min(available_rows);
+        target > rows.len() && rows.try_reserve_exact(target - rows.len()).is_ok()
+    }
+
+    /// Settlement proves the set of portfolio executions is closed. Source
+    /// arrival order can differ from the native execution clock.
+    fn finish(mut self, state: &State) -> Result<Option<Interval>> {
+        if !state.position_confirmed || !state.execution_settled() {
+            return Ok(None);
+        }
+        if let Some(risk) = self.constant_risk {
+            return Ok(Some(risk));
+        }
+        let Some([_, first_inside]) = self.opening_clock
+            .and_then(|clock| clock.history_window_ms(self.opening_ns, self.opening_ns))
+        else {
+            return Ok(None);
+        };
+        let Some([first_ambiguous, _]) = private_calibration::ExecutionClock::at_cut(state, state.clock_ns)
+            .and_then(|clock| clock.history_window_ms(state.clock_ns, state.clock_ns))
+        else {
+            return Ok(None);
+        };
+        Ok(self.native_risk(first_inside, first_ambiguous)?
+            .and_then(|(risk, position)| (position == state.ledger.position).then_some(risk)))
+    }
+
+    /// Read the booked gross cash and fee for the same execution identities
+    /// used by the risk path, including fills first booked after the cutoff.
+    fn execution_cash(&self, state: &State) -> Result<Option<(i128, i128)>> {
+        let contract = &state.config.contract;
+        let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)
+            .ok_or("terminal execution cash precision exceeds ledger precision")?;
+        let factor = 10_i128.pow(u32::from(scale));
+        let mut gross = 0i128;
+        let mut fees = Some(0i128);
+        for fill in &self.fills {
+            let trade = state.ledger.lookup_trade(fill.ledger_id)?
+                .ok_or("terminal path execution is absent from the ledger")?;
+            fill.validate_trade(&trade)?;
+            let cost = contract.notional(trade.price, trade.quantity)?
+                .checked_mul(factor).and_then(|value| value.checked_mul(i128::from(trade.side)))
+                .ok_or("terminal execution cash overflow")?;
+            gross = gross.checked_sub(cost).ok_or("terminal gross execution cash overflow")?;
+            let booked_fee = trade.booked_fee_18(contract.money_decimals)?;
+            fees = fees.zip(booked_fee).map(|(total, fee)| {
+                total.checked_add(fee).ok_or("terminal execution fee total overflow")
+            }).transpose()?;
+        }
+        Ok(fees.map(|fees| (gross, fees)))
+    }
+
+    fn native_risk(&mut self, first_inside: u64, first_ambiguous: u64) -> Result<Option<(Interval, i64)>> {
+        use mm_core::control::mark_risk::economic_batch_risk;
+        if !self.quote_history_complete
+            || self.fills.iter().any(|fill| fill.execution_ms < first_inside || fill.execution_ms >= first_ambiguous)
+            || self.quotes.first().is_some_and(|&(ms, _)| ms < first_inside)
+            || self.quotes.last().is_some_and(|&(ms, _)| ms >= first_ambiguous)
+        {
+            return Ok(None);
+        }
+        self.fills.sort_unstable_by_key(|fill| (fill.execution_ms, fill.native_id));
+        if self.fills.windows(2).any(|pair| pair[0].native_id >= pair[1].native_id) {
+            return Ok(None);
+        }
+        let mut position = self.opening_position;
+        let mut risk = Interval::point(0.0);
+        let mut fills = self.fills.iter().peekable();
+        for &(ms, variation) in &self.quotes {
+            while let Some(fill) = fills.next_if(|fill| fill.execution_ms < ms) {
+                position = position.checked_add(fill.quantity).ok_or("window position overflow")?;
+            }
+            let same_ms = std::iter::from_fn(|| {
+                fills.next_if(|fill| fill.execution_ms == ms).map(|fill| fill.quantity)
+            });
+            risk = risk.add(economic_batch_risk(variation, &mut position, same_ms)?)?;
+        }
+        for fill in fills {
+            position = position.checked_add(fill.quantity).ok_or("window position overflow")?;
+        }
+        Ok(Some((risk.max(Interval::point(0.0)), position)))
+    }
+}
+
 /// Realized rates on frozen evidence windows (final design §14.1).
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct OperatingWindows {
     window_start_ns: Option<u64>,
-    start_wealth: Option<i128>,
+    start_economic_wealth: Option<mm_core::engine::EconomicWealth>,
     start_trades: usize,
     attempted_requests: u64,
     maker_notional_atoms: i128,
-    /// Missing or stale Official Mark evidence for margin in this window.
-    mark_uncovered: bool,
-    #[serde(default)]
-    capital_uncovered: bool,
-    capital_seconds: f64,
+    capital_seconds: Option<Interval>,
+    exposure: Option<WindowExposure>,
     last_clock_ns: Option<u64>,
     completed_count: u64,
     latest_completed: Option<CompletedWindow>,
@@ -2650,13 +3492,15 @@ const CONSTRAINTS: [&str; 3] = ["running_risk_rate", "request_rate", "capital_oc
 
 impl OperatingWindows {
     /// Records were not observed: the open window lacks their requests,
-    /// Mark changes and held margin, so it is dropped unfinished and the
+    /// BBO changes and held margin, so it is dropped unfinished and the
     /// next record opens a new one. Completed windows and the multipliers
     /// they moved stay.
     fn interrupt(&mut self) {
         self.window_start_ns = None;
-        self.start_wealth = None;
+        self.start_economic_wealth = None;
         self.last_clock_ns = None;
+        self.capital_seconds = None;
+        self.exposure = None;
     }
 }
 
@@ -2666,10 +3510,10 @@ struct CompletedWindow {
     end_ns: u64,
     fills: u64,
     maker_rate: f64,
-    profit_rate: f64,
-    risk_rate: Option<f64>,
+    profit_rate_x: Option<Interval>,
+    risk_rate_x: Option<Interval>,
     request_rate: f64,
-    capital_mean: f64,
+    capital_mean: Option<Interval>,
     /// The normalising signal scale √(v + ε) and the saturation of each
     /// multiplier after this window, in `CONSTRAINTS` order. A zero scale
     /// marks a multiplier this window did not update: its violation was not
@@ -2688,28 +3532,19 @@ impl OperatingWindows {
         money_scale: f64,
         constraints: &mut OperatingConstraints,
     ) -> Result<()> {
-        let Some(mark) = after.official_mark.as_ref() else {
-            return Ok(());
-        };
-        let decimals = after.config.contract.money_decimals;
-        let wealth = after.ledger.trading_wealth(mark.price_atoms, decimals)?;
         let now_ns = after.clock_ns;
-        // The Mark's age at this event, judged by the price-band gate.
-        let stale = after.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)
-            .zip(now_ns.checked_sub(mark.receive_ns))
-            .is_none_or(|(maximum, age)| age > maximum);
-        if let Some(last) = self.last_clock_ns
-            && now_ns > last
+        if now_ns < before.clock_ns || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || matches!(event, Event::AuthorityUnavailable { reason, .. } if reason == crate::daemon::CLOCK_JUMP)
         {
-            let dt = (now_ns - last) as f64 / 1e9;
-            // The capital the constraint prices (`RESOURCE_DIMENSIONS`): the
-            // margin of the position and the opening obligation of working
-            // orders. Unresolved venue state leaves the observation uncovered.
-            let held = before.official_mark.as_ref().map(|m| m.margin_atoms()).transpose()?;
-            match held.map(|price| before.occupied_margin_at(price)).transpose()?.flatten() {
-                Some(margin) => self.capital_seconds += margin as f64 / money_scale * dt,
-                None => self.capital_uncovered = true,
-            }
+            self.interrupt();
+        }
+        let economic_wealth = after.economic_wealth_at(now_ns)?;
+        if let Some((start_ns, total)) = self.last_clock_ns.zip(self.capital_seconds) {
+            self.capital_seconds = committed_capital_seconds(before, start_ns, now_ns)?
+                .map(|seconds| total.add(seconds)).transpose()?;
+        }
+        if let Some(exposure) = self.exposure.as_mut() {
+            exposure.observe(before, after, event)?;
         }
         self.last_clock_ns = Some(now_ns);
         // The requests the constraint prices: economic commands as they are
@@ -2719,43 +3554,25 @@ impl OperatingWindows {
         {
             self.attempted_requests = self.attempted_requests.saturating_add(1);
         }
-        let mut counted = std::collections::BTreeSet::new();
-        let mut count_maker = |id| -> Result<()> {
-            if !counted.insert(id)
-                || before.ledger.lookup_trade(id)?.is_some_and(|trade| trade.maker == Some(true))
-            {
-                return Ok(());
+        let mut maker_notional: Result<i128> = Ok(self.maker_notional_atoms);
+        mm_core::learning::for_each_committed_fill(before, event, after, |_, prior, trade, _| {
+            if trade.maker == Some(true) && prior.is_none_or(|prior| prior.maker != Some(true)) {
+                maker_notional = std::mem::replace(&mut maker_notional, Ok(0)).and_then(|total| {
+                    let notional = after.config.contract.notional(trade.price, trade.quantity)?;
+                    total.checked_add(notional).ok_or_else(|| "operating maker notional overflow".into())
+                });
             }
-            if let Some(trade) = after.ledger.lookup_trade(id)?
-                && trade.maker == Some(true)
-            {
-                let notional = after.config.contract.notional(trade.price, trade.quantity)?;
-                self.maker_notional_atoms = self.maker_notional_atoms.checked_add(notional)
-                    .ok_or("operating maker notional overflow")?;
-            }
-            Ok(())
-        };
-        match event {
-            Event::EvidenceApplied { frame, .. } => {
-                for fact in &frame.facts {
-                    if let mm_core::input::Fact::Fill { trade, .. } = fact {
-                        count_maker(trade.id)?;
-                    }
-                }
-            }
-            Event::Fill { trade, .. } => count_maker(trade.id)?,
-            _ => {}
-        }
-        self.mark_uncovered |= stale;
+        })?;
+        self.maker_notional_atoms = maker_notional?;
         let Some(start) = self.window_start_ns else {
             self.window_start_ns = Some(now_ns);
-            self.start_wealth = Some(wealth);
+            self.start_economic_wealth = economic_wealth;
             self.start_trades = after.ledger.trade_count();
             self.attempted_requests = 0;
             self.maker_notional_atoms = 0;
-            self.mark_uncovered = stale;
-            self.capital_uncovered = false;
-            self.capital_seconds = 0.0;
+            self.capital_seconds = Some(Interval::point(0.0));
+            self.exposure = after.execution_settled().then(|| WindowExposure::start(after, now_ns))
+                .transpose()?.flatten();
             return Ok(());
         };
         let window_ns = (authorization.evidence_window_seconds * 1e9) as u64;
@@ -2764,17 +3581,34 @@ impl OperatingWindows {
         }
         let seconds = (now_ns - start) as f64 / 1e9;
         let fills = after.ledger.trade_count().saturating_sub(self.start_trades) as u64;
-        let profit_rate = (wealth - self.start_wealth.unwrap_or(wealth)) as f64 / money_scale / seconds;
+        let duration = Interval::from_integer(i128::from(now_ns - start));
+        let profit_rate_x = self.start_economic_wealth.zip(economic_wealth)
+            .map(|(start, end)| {
+                end.change_x_from(start)?.mul(Interval::point(1_000_000_000.0))?.div_positive(duration)
+            }).transpose()?;
         let maker_rate = self.maker_notional_atoms as f64 / money_scale / seconds;
         let request_rate = self.attempted_requests as f64 / seconds;
-        let capital_mean = self.capital_seconds / seconds;
-        // The retired Official-Mark statistic does not observe X risk.
-        // Keep the authorized risk weight until X observations are available.
+        let rate = |total: Interval| total.mul(Interval::point(1_000_000_000.0))?.div_positive(duration);
+        let capital_mean = self.capital_seconds.map(rate).transpose()?;
+        let risk_rate_x = self.exposure.take().map(|exposure| exposure.finish(after))
+            .transpose()?.flatten()
+            .map(rate).transpose()?;
+        let signed_violation = |observed: Option<Interval>, limit: f64| -> Result<Option<f64>> {
+            let violation = observed.map(|rate| rate.sub(Interval::point(limit))).transpose()?;
+            Ok(violation.and_then(|violation| {
+                if violation.lower > 0.0 {
+                    Some(violation.lower)
+                } else if violation.upper < 0.0 {
+                    Some(violation.upper)
+                } else {
+                    None
+                }
+            }))
+        };
         let violations = [
-            None,
+            signed_violation(risk_rate_x, authorization.running_risk_rate_limit)?,
             Some(request_rate - authorization.request_rate_limit),
-            (!self.capital_uncovered && !self.mark_uncovered)
-                .then_some(capital_mean - authorization.capital_limit),
+            signed_violation(capital_mean, authorization.capital_limit)?,
         ];
         let steps = [
             authorization.risk_multiplier_step,
@@ -2824,8 +3658,8 @@ impl OperatingWindows {
             end_ns: now_ns,
             fills,
             maker_rate,
-            profit_rate,
-            risk_rate: None,
+            profit_rate_x,
+            risk_rate_x,
             request_rate,
             capital_mean,
             signal_scale,
@@ -2833,13 +3667,13 @@ impl OperatingWindows {
         });
         self.completed_count = self.completed_count.saturating_add(1);
         self.window_start_ns = Some(now_ns);
-        self.start_wealth = Some(wealth);
+        self.start_economic_wealth = economic_wealth;
         self.start_trades = after.ledger.trade_count();
         self.attempted_requests = 0;
         self.maker_notional_atoms = 0;
-        self.mark_uncovered = stale;
-        self.capital_uncovered = false;
-        self.capital_seconds = 0.0;
+        self.capital_seconds = Some(Interval::point(0.0));
+        self.exposure = after.execution_settled().then(|| WindowExposure::start(after, now_ns))
+                .transpose()?.flatten();
         Ok(())
     }
 }
@@ -2926,25 +3760,23 @@ fn local_mark_risk(
 
 /// Funding rate calibration: learns from the venue's forecast errors to
 /// produce a calibrated point law for each settlement with a committed forecast.
-/// Uses normal–normal shrinkage on signed errors grouped by (lead band, step).
-/// No assumption of regular cadence; predictions are made only for settlements
-/// with committed forecasts in the venue's stream.
+/// Uses signed errors from matching lead bands of completed regular
+/// settlements. Future targets must have a committed venue forecast.
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct FundingForecastCalibration {
     /// Private Funding updates, keyed by the exact exchange transaction time.
     /// Conflicting positions leave the label unresolved.
-    #[serde(default)]
     positions: BTreeMap<u64, Option<i64>>,
     /// Forecasts by target settlement (ms), by lead band.
     pending: BTreeMap<u64, BTreeMap<u32, CommittedFundingForecast>>,
     matched: u64,
     /// Targets dropped without any settlement pairing them.
     skipped_unlabelled: u64,
-    /// The most recent pair, any step and band.
+    /// The most recent matched settlement, at one recorded lead band.
     latest: Option<FundingForecastPair>,
-    /// Pairs by (target_ms, lead band), oldest first.
-    scored: BTreeMap<u64, BTreeMap<u32, VecDeque<FundingForecastPair>>>,
+    /// Matched pairs for each lead band, oldest first.
+    scored: BTreeMap<u32, VecDeque<FundingForecastPair>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2952,7 +3784,6 @@ struct FundingForecastCalibration {
 struct CommittedFundingForecast {
     through: Watermark,
     forecast: mm_core::facts::FundingForecast,
-    #[serde(default)]
     mark_price_18: Option<i128>,
 }
 
@@ -2963,12 +3794,11 @@ struct FundingForecastPair {
     actual_through: Watermark,
     actual: mm_core::facts::FundingSettlementObservation,
     actual_less_forecast_rate: Interval,
-    #[serde(default)]
     settlement_lots: Option<i64>,
 }
 
 /// The calibrated point law for one settlement, where it came from, and the
-/// pairs of its (target_ms, lead band) group that also give its support.
+/// pairs of its lead band that also give its support.
 struct FundingPoint<'a> {
     target_ms: u64,
     lead_band: u32,
@@ -2987,11 +3817,13 @@ impl FundingForecastCalibration {
     /// group over consecutive regular settlements ending at the latest one,
     /// newest first, with the pairs themselves.
     fn group_errors<'a>(
-        &'a self, target_ms: u64, band: u32, through: &Watermark, history: &mm_core::facts::FundingHistory,
+        &'a self, next_ms: u64, band: u32, through: &Watermark, history: &mm_core::facts::FundingHistory,
     ) -> (Vec<f64>, Vec<f64>, Vec<&'a FundingForecastPair>) {
         let (mut signed, mut absolute, mut evidence) = (Vec::new(), Vec::new(), Vec::new());
         let Some(last) = history.latest_regular else { return (signed, absolute, evidence) };
-        let Some(pairs) = self.scored.get(&target_ms).and_then(|bands| bands.get(&band)) else { return (signed, absolute, evidence) };
+        let Some(cadence) = history.following_regular_settlement_ms(next_ms).map(|following| following - next_ms)
+        else { return (signed, absolute, evidence) };
+        let Some(pairs) = self.scored.get(&band) else { return (signed, absolute, evidence) };
         let mut expected = last.settlement_ms;
         for pair in pairs.iter().rev()
             .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
@@ -3002,10 +3834,8 @@ impl FundingForecastCalibration {
             signed.push(pair.actual.rate() - pair.forecast.forecast.rate());
             absolute.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
             evidence.push(pair);
-            // Step back to the previous regular settlement using the actual
-            // history's cadence at that point. We don't assume a fixed cadence.
-            expected = history.previous_regular_settlement_ms(expected).unwrap_or(0);
-            if expected == 0 { break; }
+            let Some(previous) = expected.checked_sub(cadence) else { break };
+            expected = previous;
         }
         (signed, absolute, evidence)
     }
@@ -3025,16 +3855,13 @@ impl FundingForecastCalibration {
         };
         let mut moments = Vec::new();
         let mut own = (Vec::new(), Vec::new(), Vec::new());
-        // Iterate over all lead bands with scored pairs for this target_ms
-        if let Some(bands) = self.scored.get(&target_ms) {
-            for &band in bands.keys() {
-                let errors = self.group_errors(target_ms, band, through, history);
-                if errors.0.len() >= 2 {
-                    moments.push(mean(&errors.0).powi(2) - variance(&errors.0) / errors.0.len() as f64);
-                }
-                if band == lead_band {
-                    own = errors;
-                }
+        for &band in self.scored.keys() {
+            let errors = self.group_errors(target_ms, band, through, history);
+            if errors.0.len() >= 2 {
+                moments.push(mean(&errors.0).powi(2) - variance(&errors.0) / errors.0.len() as f64);
+            }
+            if band == lead_band {
+                own = errors;
             }
         }
         let between = (!moments.is_empty()).then(|| (moments.iter().sum::<f64>() / moments.len() as f64).max(0.0));
@@ -3052,50 +3879,23 @@ impl FundingForecastCalibration {
         })
     }
 
-    /// The predictions for every settlement with a committed forecast, up to
-    /// the authorized operating end, in settlement order.
+    /// Evidence for the current venue forecast. Core maps the exchange target
+    /// to its monotonic clock and decides whether it falls in the horizon.
     fn predictions(&self, state: &State, through: &Watermark) -> Vec<mm_core::facts::LocalFundingPrediction> {
-        let Some(forecast) = state.funding_forecast.as_ref() else { return Vec::new() };
-        let Some(history) = state.funding_history.as_ref() else { return Vec::new() };
-        if !history.complete { return Vec::new(); }
-
-        let mut predictions = Vec::new();
-        // Iterate over pending forecasts (keyed by target settlement ms)
-        for (&target_ms, bands) in &self.pending {
-            // Only predict up to the authorized end
-            if let Some(end) = state.config.mandate.expires_ns {
-                if target_ms * 1_000_000 > end { continue; }
-            }
-            // Use the lead band from the current forecast
-            let Some(lead_band) = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2) else { continue };
-            if !bands.contains_key(&lead_band) { continue; }
-            if let Some(point) = self.point(state, through, target_ms, lead_band)
-                .as_ref().and_then(|point| Self::prediction(state, forecast, history, through, point)) {
-                predictions.push(point);
-            }
-        }
-        // Sort by target_ms (already ordered by BTreeMap, but ensure)
-        predictions.sort_by_key(|p| p.target_ms);
-        predictions
-    }
-
-    /// The first settlement the horizon leaves unvalued, for an exit remainder
-    /// held through it: its point cash and the settlement after it (if known).
-    fn excluded_settlement(
-        state: &State,
-        scope: &mm_core::control::snapshot::HorizonFundingEvidence,
-        point: &FundingPoint<'_>,
-    ) -> Option<exit_value::ExcludedSettlement> {
-        Some(exit_value::ExcludedSettlement {
-            cash: Self::settlement_cash(state, point)?,
-            following_ns: Some(scope.first_excluded_earliest_ns),
-        })
+        let predict = || {
+            let forecast = state.funding_forecast.as_ref()?;
+            let history = state.funding_history.as_ref().filter(|history| history.complete)?;
+            let lead_band = forecast.lead_ms().filter(|&lead| lead > 0)?.ilog2();
+            let point = self.point(state, through, forecast.next_funding_ms, lead_band)?;
+            Self::prediction(state, forecast, history, through, &point)
+        };
+        predict().into_iter().collect()
     }
 
     /// One settlement's prediction: the point law and its support. The
-    /// support is the 95% split-conformal interval of the (target_ms, lead band)
-    /// group's absolute errors around the current forecast (exchangeable
-    /// errors at the same lead band and target settlement) once the
+    /// support is the 95% split-conformal interval of the lead band's
+    /// absolute errors around the current forecast (assuming exchangeability
+    /// within that band) once the
     /// group holds the samples its rank needs, otherwise the venue's rate
     /// floor and cap: the adjusted ones fundingInfo published for the
     /// symbol, or else the standard ones of the venue's rules
@@ -3172,8 +3972,7 @@ impl FundingForecastCalibration {
                     let lots = (quantity_atoms % lot == 0).then(|| quantity_atoms / lot);
                     let position = self.positions.entry(*transaction_ms).or_insert(lots);
                     if *position != lots { *position = None; }
-                    for pair in self.scored.values_mut().flat_map(|bands| bands.values_mut())
-                        .flat_map(|pairs| pairs.iter_mut().rev().take_while(|p| p.actual.settlement_ms >= *transaction_ms))
+                    for pair in self.scored.values_mut().flat_map(|pairs| pairs.iter_mut().rev().take_while(|p| p.actual.settlement_ms >= *transaction_ms))
                     {
                         if pair.actual.settlement_ms == *transaction_ms && pair.settlement_lots != *position {
                             pair.settlement_lots = *position;
@@ -3205,8 +4004,11 @@ impl FundingForecastCalibration {
         let Some(actual) = history.latest_regular.filter(|actual| {
             self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < actual.settlement_ms)
         }) else { return Ok(()) };
-        // Pair the actual settlement with committed forecasts for that settlement.
-        // We don't assume a regular cadence; we match by target_ms directly.
+        let Some(next_ms) = after.funding_forecast.as_ref().map(|forecast| forecast.next_funding_ms)
+        else { return Ok(()) };
+        let Some(cadence) = history.following_regular_settlement_ms(next_ms).map(|following| following - next_ms)
+        else { return Ok(()) };
+        // Pair the result only with earlier forecasts for this exact settlement.
         let actual_rate = actual.rate_interval()?;
         self.positions.retain(|ms, _| *ms >= history.since_ms);
         let mut paired = false;
@@ -3222,8 +4024,8 @@ impl FundingForecastCalibration {
                     forecast: forecast.clone(), actual_through: watermark(), actual,
                     settlement_lots: self.positions.get(&actual.settlement_ms).copied().flatten(),
                 };
-                groups_paired.insert((target_ms, band));
-                self.scored.entry(target_ms).or_default().entry(band).or_default().push_back(pair.clone());
+                groups_paired.insert(band);
+                self.scored.entry(band).or_default().push_back(pair.clone());
                 self.latest = Some(pair);
                 paired = true;
             }
@@ -3234,38 +4036,29 @@ impl FundingForecastCalibration {
             return Ok(());
         }
         self.matched = self.matched.saturating_add(1);
-        // Remove stale pending forecasts: older than what the horizon can use.
-        // We keep forecasts for settlements up to the authorized end.
-        if let Some(end) = after.config.mandate.expires_ns {
-            let end_ms = end / 1_000_000;
-            let stale: Vec<u64> = self.pending.range(..=target_ms.saturating_sub(1))
-                .filter(|(t, _)| **t < end_ms)
-                .map(|(t, _)| *t)
-                .collect();
-            for target in stale {
-                self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
-                self.pending.remove(&target);
-            }
+        // Older targets are outside the current forecast and this settlement
+        // is paired exactly once. All keys here are venue timestamps.
+        let stale = self.pending.range(..target_ms).map(|(&target, _)| target).collect::<Vec<_>>();
+        for target in stale {
+            self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
+            self.pending.remove(&target);
         }
+        self.pending.remove(&target_ms);
         // Retain only the pairs a prediction can still use (`group_errors`):
         // each group's consecutive regular settlements ending at this one,
         // inside the committed Funding history. A group without a pair at
         // this settlement can never start its run at the latest one again,
         // and a pair older than a gap in its run or than the history cannot
         // join it. The retained history is the venue history's own span.
-        self.scored.retain(|&target_ms, bands| {
-            // Only retain bands that were paired at this settlement
-            bands.retain(|&band, _| groups_paired.contains(&(target_ms, band)));
-            !bands.is_empty()
-        });
-        for pairs in self.scored.values_mut().flat_map(|bands| bands.values_mut()) {
+        self.scored.retain(|band, _| groups_paired.contains(band));
+        for pairs in self.scored.values_mut() {
             let mut expected = actual.settlement_ms;
             let mut keep = 0;
             for pair in pairs.iter().rev() {
                 if pair.actual.settlement_ms != expected || expected < history.since_ms { break; }
                 keep += 1;
-                expected = history.previous_regular_settlement_ms(expected).unwrap_or(0);
-                if expected == 0 { break; }
+                let Some(previous) = expected.checked_sub(cadence) else { break };
+                expected = previous;
             }
             let drop = pairs.len() - keep;
             pairs.drain(..drop);
@@ -3331,8 +4124,13 @@ impl LearnerState {
         let Some(record) = self.terminal_disposal.as_mut() else { return };
         if !record.matches_authorization(state) {
             record.interrupted = true;
+            record.cutoff_income_window = None;
+            record.cutoff_income = None;
             record.disposal_request_attempts = None;
-            record.cutoff.get_or_insert(TerminalCutoff::Censored);
+            if record.cutoff.is_none() {
+                record.censor_cutoff();
+            }
+            record.interrupt_open_disposal_evidence();
         }
         if let Some(reductions) = record.reductions.as_mut() {
             // A checkpoint that stopped at the cutoff cannot date any
@@ -3387,7 +4185,7 @@ impl LearnerState {
         self.inventory_exits.observe(state, state, &interruption);
         self.windows.interrupt();
         TerminalDisposalObservation::observe(
-            &mut self.terminal_disposal, cut.0, cut.1, Some(saved), state, state, &interruption,
+            &mut self.terminal_disposal, cut.0, cut.1, Some(saved), state, state, &interruption, &self.execution.entry,
         );
         self.previous = Some(cut);
         Ok(())
@@ -3546,7 +4344,9 @@ impl LearnerState {
         self.inventory_exits.observe(before, after, event);
         self.funding_forecast_calibration.observe(sequence, &hash, before, after, event)?;
         self.exit_depth.observe(after);
-        TerminalDisposalObservation::observe(&mut self.terminal_disposal, sequence, hash, previous, before, after, event);
+        TerminalDisposalObservation::observe(
+            &mut self.terminal_disposal, sequence, hash, previous, before, after, event, &execution.entry,
+        );
         if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
             self.latest_zero_time_observation = Some(observation);
         }
@@ -3558,6 +4358,7 @@ impl LearnerState {
                 resources: vec![0.0; RESOURCE_DIMENSIONS.len()],
             });
             if let Err(reason) = self.windows.observe(before, after, event, authorization, money_scale, m) {
+                self.windows.interrupt();
                 self.last_refusal = Some(reason);
             }
         }
@@ -3767,7 +4568,7 @@ struct Status<'a> {
     inventory_exits: &'a InventoryExitStatistics,
     latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
     terminal_disposal: Option<TerminalDisposalStatus<'a>>,
-    terminal_disposal_realized_change_18: Option<i128>,
+    terminal_disposal_realized_change_x: Option<Interval>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
     /// The own-order evidence the model in force holds and the statistics do
@@ -4207,63 +5008,15 @@ impl ControlSolver {
                 });
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                // The next settlement's point law, once for the horizon and
-                // for an exit remainder held through an unvalued settlement.
-                // Every regular settlement to the authorized end with its
-                // point law, once for the horizon and for an exit remainder
-                // held through the first unvalued settlement.
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
                 let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions);
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
-                // The point variance rate of the Official Mark: the local
-                // renewal estimate's own point (its interval encloses only
-                // the numerical evaluation); the other clocks bound it.
-                let mark_variance_point = official_mark.as_ref().ok().and_then(|evidence| match &evidence.variation.clock {
-                    mm_core::control::mark_risk::MarkClock::LocalRenewalEstimate { ticks_squared_per_second } =>
-                        Some(ticks_squared_per_second.midpoint().max(0.0)),
-                    _ => None,
-                });
-                // The first settlement the continuation does not value, as an
-                // exit remainder meets it: its point cash and the settlement
-                // after it (#407 K4/K6).
-                // The first settlement the horizon leaves unvalued is the
-                // regular one after its last valued settlement.
-                let excluded = funding.as_ref().ok().and_then(|scope| {
-                    // Find the first excluded settlement's target_ms
-                    let target_ms = scope.first_excluded_earliest_ns / 1_000_000;
-                    if target_ms == 0 { return None; }
-                    // Get the lead band from the current forecast
-                    let forecast = state.funding_forecast.as_ref()?;
-                    let lead_band = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2)?;
-                    let point = current.funding_forecast_calibration.point(state, &through, target_ms, lead_band)?;
-                    FundingForecastCalibration::excluded_settlement(state, scope, &point)
-                });
-                let solver = mm_core::control::snapshot::ContinuationSolverSettings::for_review()?;
-                let maximum_solver_work = solver.maximum_solver_work;
-                let terminal = funding.as_ref().map_err(Clone::clone).and_then(|scope| {
-                    // The disposal law's work, on the solve's own budget and
-                    // the deadline of the publication it serves: the
-                    // continuation applies until the next settlement or the
-                    // clock proof's end, whichever is first (the engine's
-                    // `valid_until_ns`), halved as for the reference solve.
-                    let (_, clock, (next_settlement_ns, _)) = state.current_inventory_funding(m, state.clock_ns)?;
-                    let applicable_until = scope.operating_end_ns.min(next_settlement_ns)
-                        .min(clock.valid_until_ns.unwrap_or(state.clock_ns));
-                    let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
-                        maximum_solver_work, super::resource_pressure::check_solver_memory, solve_started,
-                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, applicable_until),
-                    )?;
-                    exit_value::rows(
-                        state, m, &through, scope, mark_variance_point,
-                        &current.exit_depth, excluded.as_ref(), &mut work,
-                    )
-                });
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
-                    terminal: terminal.as_ref().map(|(scope, rows)| (scope.clone(), rows.as_slice())).map_err(Clone::clone),
+                    terminal: Err("authorized terminal policy lacks a joint X, execution, and residual liability law".into()),
                     funding,
-                    solver,
+                    solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                 };
                 let continuation = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
@@ -4438,13 +5191,9 @@ impl ControlSolver {
                 latest_zero_time_observation: current.latest_zero_time_observation.as_ref(),
                 terminal_disposal: current.terminal_disposal.as_ref()
                     .map(|observation| observation.status(current.position.as_ref())),
-                terminal_disposal_realized_change_18: current.terminal_disposal.as_ref()
-                    .and_then(|observation| {
-                        let (_, _, state) = current.position.as_ref()?;
-                        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms
-                            .checked_mul(1_000_000)?;
-                        observation.realized_change(state, maximum_age_ns)
-                    }),
+                terminal_disposal_realized_change_x: current.terminal_disposal.as_ref()
+                    .zip(current.position.as_ref())
+                    .and_then(|(observation, (_, _, state))| observation.realized_change_x(state)),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
                 execution_law_withheld: withheld.as_ref().map(|(_, missing)| missing.as_str()),

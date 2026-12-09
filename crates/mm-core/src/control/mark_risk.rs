@@ -1,8 +1,41 @@
-//! Official Mark variation used to value a stopped review.
+//! Official Mark evidence for margin, Funding, and Mark diagnostics.
+//!
+//! The operating exposure is integrated against BBO midpoint changes in
+//! `reward`. Mark variation supplies no proxy for that exposure.
 use super::interval::Interval;
 use super::model::{Watermark, is_sha256};
 use crate::Result;
 use serde::{Deserialize, Serialize};
+
+/// Value the full support of one venue millisecond when fill order is
+/// known within the private stream and the relative order of BBO jumps and
+/// fills is unidentified. The quote variation is per squared quantity atom.
+pub fn economic_batch_risk(
+    variation: Interval,
+    position: &mut i64,
+    fills: impl IntoIterator<Item = i64>,
+) -> Result<Interval> {
+    variation.validate()?;
+    if variation.lower < 0.0 {
+        return Err("negative economic quote variation".into());
+    }
+    let mut inventory = *position;
+    let mut minimum = inventory.unsigned_abs();
+    let mut maximum = minimum;
+    for fill in fills {
+        inventory = inventory.checked_add(fill).ok_or("batch position overflow")?;
+        minimum = minimum.min(inventory.unsigned_abs());
+        maximum = maximum.max(inventory.unsigned_abs());
+    }
+    // All jumps have nonnegative weights. Placing every jump at the same
+    // reachable fill prefix attains either extreme without changing order
+    // within the quote stream or within the fill stream.
+    let exposure = Interval::from_integer(i128::from(minimum))
+        .hull(Interval::from_integer(i128::from(maximum)));
+    let risk = variation.mul(exposure.square()?)?.max(Interval::point(0.0));
+    *position = inventory;
+    Ok(risk)
+}
 
 /// Covered-path variation bounds conditional on each supported review branch,
 /// including its stopping event and any private command result used to score it.

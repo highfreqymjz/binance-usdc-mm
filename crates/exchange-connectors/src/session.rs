@@ -136,10 +136,18 @@ pub(crate) struct LearningReceipt<'a> {
     pub causal_gap: Option<String>,
     pub record_sequence: u64,
 }
+/// A replayed cash row can carry native attribution without changing book cash.
+fn repeated_history_cash(before: &mm_core::engine::State, frame: &Frame) -> bool {
+    frame.source == "private/history" && !frame.facts.is_empty() && frame.facts.iter().all(|fact| {
+        matches!(fact, mm_core::input::Fact::Cash { id, delta, residual, capital, .. }
+            if before.ledger.recorded_cash(id) == Some((*delta, *residual, *capital)))
+    })
+}
+
 /// The batch carries no new model sample: a reconstruction of depth already
 /// seen, a historical observation, or nothing but source metadata.
 fn metadata_only(before: &mm_core::engine::State, frame: &Frame) -> Result<bool> {
-    Ok(before.public_reconstruction(frame)?
+    Ok(repeated_history_cash(before, frame) || before.public_reconstruction(frame)?
         || frame.facts.iter().any(|fact| {
             matches!(fact,
                 mm_core::input::Fact::PublicObservation(observation) if observation.historical)
@@ -276,7 +284,8 @@ fn unsupported_query(state: &mm_core::engine::State, frame: &Frame) -> bool {
     match frame.source.as_str() {
         "private/order-query" => !terminal_query_observation(state, &frame.facts),
         "private/history" => {
-            !history_fill_observation(&frame.facts)
+            !repeated_history_cash(state, frame)
+                && !history_fill_observation(&frame.facts)
                 && !terminal_query_observation(state, &frame.facts)
                 && !frame.is_funding_cash_batch()
         }
@@ -1663,6 +1672,9 @@ impl Session {
             ..
         } = private::stage_fills(&self.binding, engine.state(), fills)?;
         let carried_facts = !extra.is_empty();
+        let observes_terminal_cash = engine.state().config.mandate.expires_ns
+            .zip(engine.state().config.mandate.disposal_cutoff_ns)
+            .is_some_and(|(end, cutoff)| cutoff > end && now_ns > end);
         extra.retain(|fact| match fact {
             mm_core::input::Fact::Cash {
                 id,
@@ -1670,7 +1682,8 @@ impl Session {
                 residual,
                 capital,
                 ..
-            } => engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital)),
+            } => (observes_terminal_cash && !*capital)
+                || engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital)),
             _ => true,
         });
         if carried_facts && extra.is_empty() && fills.is_empty() {

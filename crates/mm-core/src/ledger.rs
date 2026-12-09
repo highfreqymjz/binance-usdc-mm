@@ -39,6 +39,18 @@ pub struct Trade {
     pub fee_residual: i128,
 }
 impl Trade {
+    /// Signed booked fee in the ledger's full settlement-currency precision.
+    pub fn booked_fee_18(&self, money_decimals: u8) -> Result<Option<i128>> {
+        let scale = crate::RESIDUAL_DECIMALS.checked_sub(money_decimals)
+            .ok_or("execution fee precision exceeds ledger precision")?;
+        let factor = 10_i128.pow(u32::from(scale));
+        self.fee.map(|fee| {
+            fee.checked_mul(factor)
+                .and_then(|atoms| atoms.checked_add(self.fee_residual))
+                .ok_or_else(|| "booked execution fee overflow".into())
+        }).transpose()
+    }
+
     fn complete(&self) -> bool {
         self.native_trade_id.is_some() && self.managed_order_id.is_some() && self.maker.is_some()
             && self.execution_ms.is_some() && self.fee.is_some()
@@ -532,6 +544,14 @@ impl Ledger {
     pub fn missing_fees(&self) -> usize {
         self.missing_fee_count
     }
+
+    /// Ledger executions with a fee still due. Only complete trades move to
+    /// the cold index, so this reads the full outstanding fee set.
+    pub fn trades_awaiting_fee(&self) -> impl Iterator<Item = &Trade> {
+        let expect_pending = self.missing_fee_count != 0;
+        self.trades.values().filter(move |trade| expect_pending && trade.fee.is_none())
+    }
+
     /// Authoritative identity used by downstream evidence; repeated private
     /// and REST reports must not create another fill or restart its clock.
     pub fn recorded_trade(&self, id: u64) -> Option<std::borrow::Cow<'_, Trade>> {
@@ -625,6 +645,15 @@ impl Ledger {
     /// failure before it can change cash, even after a diagnostic lookup fails.
     pub fn recorded_cash(&self, id: &str) -> Option<(i128, i128, bool)> {
         self.lookup_cash(id).ok().flatten()
+    }
+
+    /// Capital-neutral cash for one booked transaction in 10^-18 money units.
+    pub fn booked_trading_cash_18(&self, id: &str, money_decimals: u8) -> Result<Option<i128>> {
+        let Some((delta, residual, false)) = self.lookup_cash(id)? else { return Ok(None) };
+        let scale = crate::RESIDUAL_DECIMALS.checked_sub(money_decimals)
+            .ok_or("cash precision exceeds ledger precision")?;
+        delta.checked_mul(10_i128.pow(u32::from(scale))).and_then(|cash| cash.checked_add(residual))
+            .map(Some).ok_or_else(|| "booked trading cash overflow".into())
     }
     /// Accumulated rounding residual, in `10^-18` money units: the exact
     /// cash is `cash_product_atoms` (in money atoms) minus this. It is the

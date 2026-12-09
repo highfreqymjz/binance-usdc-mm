@@ -197,6 +197,8 @@ pub struct Coverage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_history_ms: Option<[u64; 2]>,
     pub cash_complete: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub cash_history: Option<mm_core::recovery::CashHistory>,
     pub orders_complete: bool,
     /// Independent account valuation in the contract money unit; not a copy of core cash.
     pub equivalent_cash: i128,
@@ -260,6 +262,7 @@ pub fn snapshot(
         complete_fills: coverage.fills_complete,
         fill_history_ms: coverage.fill_history_ms,
         complete_cash: coverage.cash_complete,
+        cash_history: coverage.cash_history,
         position: coverage.position,
         equivalent_cash: coverage.equivalent_cash,
         equivalent_cash_tolerance: coverage.equivalent_cash_tolerance,

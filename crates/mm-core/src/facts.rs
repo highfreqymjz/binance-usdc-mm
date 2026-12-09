@@ -102,8 +102,11 @@ pub struct FundingHistory {
 }
 
 impl FundingHistory {
+    /// Advance the regular calendar from its latest regular settlement.
+    /// Special settlements are retained separately and do not change this
+    /// cadence; an adjusted interval must still agree with the observed one.
     pub fn following_regular_settlement_ms(&self, next_ms: u64) -> Option<u64> {
-        if !self.complete || self.special.is_some() {
+        if !self.complete {
             return None;
         }
         let interval = next_ms.checked_sub(self.latest_regular?.settlement_ms)?;
@@ -111,22 +114,6 @@ impl FundingHistory {
             return None;
         }
         next_ms.checked_add(interval)
-    }
-
-    /// Find the previous regular settlement given a settlement_ms, using the
-    /// history's cadence. Returns None if the history is not complete, has
-    /// special settlements, or the given settlement is not in the regular sequence.
-    pub fn previous_regular_settlement_ms(&self, settlement_ms: u64) -> Option<u64> {
-        if !self.complete || self.special.is_some() {
-            return None;
-        }
-        let latest = self.latest_regular?;
-        let interval = settlement_ms.checked_sub(latest.settlement_ms)?;
-        if interval == 0 || self.adjusted_interval_ms.is_some_and(|adjusted| adjusted != interval) {
-            return None;
-        }
-        // The settlement is in the regular sequence; step back by one interval
-        latest.settlement_ms.checked_sub(interval)
     }
 }
 
@@ -157,6 +144,12 @@ pub fn standard_funding_rate_bounds(contract: &crate::contracts::Contract) -> Op
 /// Decimal places of `FundingSettlementObservation::rate_atoms`.
 pub const SETTLED_FUNDING_RATE_SCALE: u8 = 18;
 
+pub(crate) fn settled_funding_rate(rate_atoms: i128) -> Result<crate::control::interval::Interval> {
+    use crate::control::interval::Interval;
+    Interval::from_integer(rate_atoms)
+        .div_positive(Interval::from_integer(10_i128.pow(u32::from(SETTLED_FUNDING_RATE_SCALE))))
+}
+
 /// A public settled rate in 10^-18 units. This does not book private cash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,9 +163,7 @@ pub struct FundingSettlementObservation {
 impl FundingSettlementObservation {
     /// The settled rate: an enclosure of the exact decimal.
     pub fn rate_interval(&self) -> Result<crate::control::interval::Interval> {
-        use crate::control::interval::Interval;
-        Interval::from_integer(self.rate_atoms)
-            .div_positive(Interval::from_integer(10_i128.pow(u32::from(SETTLED_FUNDING_RATE_SCALE))))
+        settled_funding_rate(self.rate_atoms)
     }
 
     /// The settled rate rounded to binary64.

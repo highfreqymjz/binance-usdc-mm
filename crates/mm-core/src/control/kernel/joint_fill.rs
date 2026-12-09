@@ -2,19 +2,26 @@
 //! conditional law of the next marked event, including its holding time.
 use super::{PublicSuccessorSupport, Result, RowSource, SolverWork, reserve_solver_items};
 use crate::contracts::Contract;
+use crate::joint::control::OrderKey;
 use crate::control::{
     fill::FillMoments,
     interval::Interval,
-    reward::{CAPITAL_SECONDS, MixtureScratch, OperatingConstraints, REQUESTS, ValueVector},
+    terminal::{BookedFunding, TerminalFundingKind, book_funding},
+    reward::{
+        AccountingMark, CAPITAL_SECONDS, EconomicPrice, MakerFee, MixtureScratch,
+        OperatingConstraints, REQUESTS, ValueVector, capital_money_seconds, economic_execution,
+        economic_margin_atoms, economic_opening_order_reserve_atoms, economic_quote_change,
+        execution_cash, inventory_basis,
+        reconcile_wealth_change, wealth_change,
+    },
 };
-use crate::facts::{MARK_EXACT_SCALE, OfficialMark, SETTLED_FUNDING_RATE_SCALE};
 use crate::control::inventory::{solver_resource_exhausted, reserve_solver_buffers};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Order {
-    pub generation: u64,
+    pub key: OrderKey,
     pub price_ticks: i64,
     pub ahead: u64,
     pub remaining: u64,
@@ -25,6 +32,8 @@ pub(crate) struct State {
     /// Index of the full public conditioning state, including the book and
     /// Hawkes memory. Interning may share only identical conditional laws.
     pub market: usize,
+    pub economic_bbo_atoms: Option<[i64; 2]>,
+    pub official_mark_exact_atoms: Option<i128>,
     /// Absolute nanoseconds. For economic cells this is the upper endpoint;
     /// the frontier carries the full support separately.
     pub time: u64,
@@ -37,8 +46,31 @@ pub(crate) struct State {
     /// Bid and ask fills since this propagation's initial cut.
     pub fills: [u64; 2],
     pub inventory: i64,
-    /// The latest Funding settlement included in this path's reward.
-    pub last_funding_ns: Option<u64>,
+    /// Latest settlement already included in path reward by venue kind.
+    pub booked_funding: [Option<BookedFunding>; 2],
+    /// Capital-neutral cash accrued since the propagation's opening cut.
+    /// Keeping it on each branch preserves its dependence on the continuing
+    /// portfolio. Its interval includes conditional fees and Funding.
+    pub trading_cash_change: TradingCashChange,
+}
+
+/// A finite interval with canonical endpoint identities for frontier keys.
+/// The bit ordering is used only for deterministic identity comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TradingCashChange([u64; 2]);
+
+impl TradingCashChange {
+    pub(crate) fn interval(self) -> Interval {
+        Interval { lower: f64::from_bits(self.0[0]), upper: f64::from_bits(self.0[1]) }
+    }
+
+    fn add(self, change: Interval) -> Result<Self> {
+        let sum = self.interval().add(change)?;
+        let bits = [sum.lower, sum.upper].map(|value| {
+            if value == 0.0 { 0 } else { value.to_bits() }
+        });
+        Ok(Self(bits))
+    }
 }
 
 /// The command identity and the generation whose venue outcome is expected.
@@ -48,7 +80,7 @@ pub(crate) struct State {
 pub(crate) struct PendingCommand {
     pub id: u64,
     pub kind: CommandKind,
-    pub generation: u64,
+    pub key: OrderKey,
     /// Requested limit and remaining lots, net of fills of the old generation.
     pub replacement: Option<RequestedOrder>,
 }
@@ -91,7 +123,7 @@ pub(crate) struct AwaitingReceipt {
 #[derive(Clone, Copy)]
 pub(crate) struct Fill {
     pub side: usize,
-    pub generation: u64,
+    pub key: OrderKey,
     pub price_ticks: i64,
     pub execution_price_atoms: Option<i64>,
     pub lots: u64,
@@ -101,13 +133,19 @@ pub(crate) struct Fill {
 pub(crate) enum Change {
     /// Send one economic command and retain its intent until the receipt.
     Send { side: usize, command: PendingCommand },
+    /// Economic BBO successor. None retains the absence of identified X.
+    EconomicBbo(Option<[i64; 2]>),
     /// Native-precision Official Mark in identified event order.
     OfficialMark { exact_atoms: i128 },
     /// Settlement with its marked rate and price in venue precision.
-    FundingSettlement { settlement_ns: u64, rate_atoms: i128, mark_exact_atoms: i128 },
+    FundingSettlement {
+        settlement_ms: u64, kind: TerminalFundingKind, rate_atoms: i128, mark_exact_atoms: i128,
+    },
     /// Fixed-inventory, fixed-Mark cash booked by the closing frontier of
     /// the settlement's actual time support.
-    FundingRateSupport { window_ns: [u64; 2], rate: Interval, cash: Interval },
+    FundingRateSupport {
+        settlement_ms: u64, kind: TerminalFundingKind, window_ns: [u64; 2], rate: Interval,
+    },
     /// Identified removal ahead of the working order at this passive level.
     RemoveAhead {
         side: usize,
@@ -122,13 +160,13 @@ pub(crate) enum Change {
     },
     ServeGeneration {
         side: usize,
-        generation: u64,
+        key: OrderKey,
         lots: u64,
     },
     /// One identified Maker execution of an active order generation.
     Execution {
         side: usize,
-        generation: u64,
+        key: OrderKey,
         price_atoms: i64,
         lots: u64,
     },
@@ -159,10 +197,11 @@ impl PendingCommand {
     fn matches_working(self, order: Option<Order>) -> bool {
         match self.kind {
             CommandKind::Post => order.is_none(),
-            CommandKind::Cancel => order.is_some_and(|working| working.generation == self.generation),
+            CommandKind::Cancel => order.is_some_and(|working| working.key == self.key),
             CommandKind::Amend { previous_generation } => {
-                previous_generation < self.generation
-                    && order.is_some_and(|working| working.generation == previous_generation)
+                previous_generation < self.key.generation && order.is_some_and(|working| {
+                    working.key == OrderKey { id: self.key.id, generation: previous_generation }
+                })
             }
         }
     }
@@ -170,22 +209,22 @@ impl PendingCommand {
     fn matches_observation(self, order: Option<Order>, receipt: Option<AwaitingReceipt>) -> bool {
         let original = match self.kind {
             CommandKind::Post => None,
-            CommandKind::Cancel => Some(self.generation),
+            CommandKind::Cancel => Some(self.key),
             CommandKind::Amend { previous_generation } => {
-                if previous_generation >= self.generation {
+                if previous_generation >= self.key.generation {
                     return false;
                 }
-                Some(previous_generation)
+                Some(OrderKey { id: self.key.id, generation: previous_generation })
             }
         };
-        let generation = order.map(|order| order.generation);
+        let working = order.map(|order| order.key);
         match receipt.map(|receipt| receipt.outcome) {
-            Some(CommandOutcome::Removed) => original.is_some() && generation.is_none(),
+            Some(CommandOutcome::Removed) => original.is_some() && working.is_none(),
             Some(CommandOutcome::Installed) => {
                 self.kind != CommandKind::Cancel
-                    && generation.is_none_or(|generation| generation == self.generation)
+                    && working.is_none_or(|working| working == self.key)
             }
-            None | Some(CommandOutcome::Rejected) => generation.is_none() || generation == original,
+            None | Some(CommandOutcome::Rejected) => working.is_none() || working == original,
         }
     }
 
@@ -200,6 +239,15 @@ impl PendingCommand {
 }
 
 impl State {
+    #[cfg(test)]
+    pub(crate) fn apply_for_test(&mut self, change: Change) {
+        self.apply([self.time; 2], change).expect("valid joint test change");
+    }
+
+    fn economic_price(&self) -> Result<Option<EconomicPrice>> {
+        self.economic_bbo_atoms.map(|[bid, ask]| EconomicPrice::from_bbo_atoms(bid, ask)).transpose()
+    }
+
     pub(crate) fn settled(&self) -> bool {
         self.orders == [None; 2]
             && self.pending == [None; 2]
@@ -255,7 +303,7 @@ impl State {
 
     fn apply(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<Fill>> {
         let side = match change {
-            Change::OfficialMark { .. }
+            Change::EconomicBbo(_) | Change::OfficialMark { .. }
             | Change::FundingSettlement { .. } | Change::FundingRateSupport { .. } => return Ok(None),
             Change::Send { side, .. }
             | Change::RemoveAhead { side, .. }
@@ -278,13 +326,13 @@ impl State {
                 return Ok(None);
             }
         }
-        if let Change::ServeGeneration { generation, .. } = change
-            && order.is_none_or(|working| working.generation != generation)
+        if let Change::ServeGeneration { key, .. } = change
+            && order.is_none_or(|working| working.key != key)
         {
             return Err("joint service generation mismatch".into());
         }
         match change {
-            Change::OfficialMark { .. }
+            Change::EconomicBbo(_) | Change::OfficialMark { .. }
             | Change::FundingSettlement { .. } | Change::FundingRateSupport { .. } => unreachable!(),
             Change::Send { command, .. } => {
                 let deferred = self.deferred[side]
@@ -319,8 +367,8 @@ impl State {
                     }
                     return Ok(None);
                 };
-                let (fill, execution_price_atoms) = if let Change::Execution { generation, price_atoms, .. } = change {
-                    if working.generation != generation || price_atoms <= 0
+                let (fill, execution_price_atoms) = if let Change::Execution { key, price_atoms, .. } = change {
+                    if working.key != key || price_atoms <= 0
                         || lots == 0 || lots > working.remaining
                     {
                         return Err("joint execution contradicts the working order".into());
@@ -332,18 +380,20 @@ impl State {
                     working.ahead = working.ahead.saturating_sub(lots);
                     (filled, None)
                 };
-                let generation = working.generation;
+                let key = working.key;
                 let price_ticks = working.price_ticks;
                 working.remaining -= fill;
                 if self.awaiting_receipt[side].is_none()
                     && let Some(command) = &mut self.pending[side]
-                    && matches!(command.kind, CommandKind::Amend { previous_generation } if previous_generation == generation)
+                    && command.key.id == key.id
+                    && matches!(command.kind, CommandKind::Amend { previous_generation } if previous_generation == key.generation)
                     && let Some(requested) = &mut command.replacement
                 {
                     requested.lots = requested.lots.saturating_sub(fill);
                 }
                 if let Some(deferred) = &mut self.deferred[side]
-                    && matches!(deferred.command.kind, CommandKind::Amend { previous_generation } if previous_generation == generation)
+                    && deferred.command.key.id == key.id
+                    && matches!(deferred.command.kind, CommandKind::Amend { previous_generation } if previous_generation == key.generation)
                     && let Some(requested) = &mut deferred.command.replacement
                 {
                     requested.lots = requested.lots.saturating_sub(fill);
@@ -361,7 +411,7 @@ impl State {
                 }
                 return Ok((fill > 0).then_some(Fill {
                     side,
-                    generation,
+                    key,
                     price_ticks,
                     execution_price_atoms,
                     lots: fill,
@@ -383,13 +433,14 @@ impl State {
                     Effect::Reject => CommandOutcome::Rejected,
                     Effect::Cancel => {
                         let cancelled_generation = match pending.kind {
-                            CommandKind::Cancel => pending.generation,
+                            CommandKind::Cancel => pending.key.generation,
                             CommandKind::Amend { previous_generation } => previous_generation,
                             CommandKind::Post => {
                                 return Err("joint Post cannot cancel a working generation".into());
                             }
                         };
-                        if order.is_some_and(|working| working.generation != cancelled_generation) {
+                        let target = OrderKey { id: pending.key.id, generation: cancelled_generation };
+                        if order.is_some_and(|working| working.key != target) {
                             return Err("joint cancel effect does not match its generation".into());
                         }
                         *order = None;
@@ -400,14 +451,14 @@ impl State {
                             CommandKind::Post => order.is_none(),
                             CommandKind::Cancel => false,
                             CommandKind::Amend { previous_generation } => {
-                                previous_generation < next.generation
-                                    && order.is_some_and(|old| old.generation == previous_generation)
+                                previous_generation < next.key.generation && order.is_some_and(|old| {
+                                    old.key == OrderKey { id: pending.key.id, generation: previous_generation }
+                                })
                             }
                         };
                         if next.price_ticks <= 0
                             || next.remaining == 0
-                            || (next.generation == 0 && !matches!(pending.kind, CommandKind::Post))
-                            || next.generation != pending.generation
+                            || next.key != pending.key
                             || pending.replacement.is_some_and(|requested| {
                                 next.price_ticks != requested.price_ticks || next.remaining != requested.lots
                             })
@@ -453,8 +504,8 @@ pub(crate) struct Event {
     pub time: u64,
     pub market: usize,
     /// Operations in evidenced venue order, conditional on this single mark.
-    /// A Mark move with no identified order relative to same-time fills reads
-    /// the common pre-batch inventory and must precede those fills here.
+    /// If an X jump and a fill cannot be ordered, the producer must retain
+    /// the feasible orders as separate conditional branches.
     pub changes: Vec<Change>,
 }
 
@@ -542,6 +593,16 @@ impl ReviewBoundary {
     pub(super) fn deadline_ns(self) -> u64 {
         self.scheduled_ns
     }
+
+    pub(super) fn validate(self, opening_ns: u64, operating_end_ns: u64, horizon_seconds: f64) -> Result<()> {
+        if self.scheduled_ns > operating_end_ns
+            || self.scheduled_ns.checked_sub(opening_ns)
+                .is_none_or(|duration| duration == 0 || duration as f64 / 1e9 != horizon_seconds)
+        {
+            return Err("Unknown: economic review deadline differs from its kernel horizon".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -600,6 +661,17 @@ impl Stopping {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OpeningCondition {
+    time: u64,
+    market: usize,
+    inventory: i64,
+    economic_bbo_atoms: Option<[i64; 2]>,
+    official_mark_exact_atoms: Option<i128>,
+    booked_funding: [Option<BookedFunding>; 2],
+    trading_cash_change: TradingCashChange,
+}
+
 /// A single horizon retains residual order and command obligations. Scalar
 /// inventory reads are valid only when the other continuation coordinates
 /// coincide; callers needing those coordinates can read the states instead.
@@ -607,7 +679,7 @@ pub(crate) struct TerminalLaw {
     stopping: Stopping,
     /// Shared information cut for comparisons. Orders and pending commands
     /// may differ by action, while market, time, and inventory must match.
-    opening: Option<(u64, usize, i64)>,
+    opening: Option<OpeningCondition>,
     pub states: BTreeMap<State, f64>,
     /// Probability mass whose successors are unresolved because the solver's
     /// work/publication budget ended, the Core cut did not identify the
@@ -661,11 +733,55 @@ impl EconomicMasses {
     }
 }
 
+/// Quantity-nested fill tails of one stopping law (`TerminalLaw::economic_fill_tails`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FillTails {
+    /// tail[side][k − 1] = T_k = P(F_side ≥ k), k = 1..=Q_side.
+    pub tail: [Vec<Interval>; 2],
+    /// price[side][k − 1] = C_k = E[(X_stop − X_open) 1{F_side ≥ k}], native price atoms.
+    pub price: [Vec<Interval>; 2],
+    /// joint[i][j] = T_ij = P(F_b ≥ i, F_a ≥ j), i = 0..=Q_b, j = 0..=Q_a.
+    pub joint: Vec<Vec<Interval>>,
+}
+
+impl FillTails {
+    /// E[F], E[F²] and E[F ΔX] of one side at a nested quantity q ≤ Q.
+    pub(crate) fn moments(&self, side: usize, q: u64) -> Result<[Interval; 3]> {
+        let q = usize::try_from(q).map_err(|_| "joint fill tail quantity overflow")?;
+        if side >= 2 || q > self.tail[side].len() {
+            return Err("joint fill tail moment outside its propagated quantity".into());
+        }
+        let mut moments = [Interval::point(0.0); 3];
+        for k in 0..q {
+            let tail = self.tail[side][k];
+            moments[0] = moments[0].add(tail)?;
+            moments[1] = moments[1].add(tail.scale((2 * k + 1) as f64)?)?;
+            moments[2] = moments[2].add(self.price[side][k])?;
+        }
+        Ok(moments)
+    }
+
+    /// E[F_b F_a] at nested quantities.
+    pub(crate) fn cross_moment(&self, quantities: [u64; 2]) -> Result<Interval> {
+        let [b, a] = quantities.map(|q| usize::try_from(q).unwrap_or(usize::MAX));
+        if b >= self.joint.len() || self.joint.first().is_none_or(|row| a >= row.len()) {
+            return Err("joint cross moment outside its propagated quantities".into());
+        }
+        let mut total = Interval::point(0.0);
+        for row in &self.joint[1..=b] {
+            for value in &row[1..=a] {
+                total = total.add(*value)?;
+            }
+        }
+        Ok(total)
+    }
+}
+
 /// Conditional facts needed to price the same paths as the stopping law.
 pub(crate) struct PathEconomics<'a> {
     pub contract: &'a Contract,
+    pub maker_fee: MakerFee,
     pub requests_at_cut: u32,
-    pub official_mark: &'a dyn Fn(usize) -> Result<OfficialMark>,
     /// Conditional interval per unit unresolved probability for path
     /// economics after the current state through the stopping boundary. It
     /// must enclose every admissible Mark, fill, Funding, fee, risk,
@@ -721,12 +837,6 @@ impl UnresolvedPath {
             .map(|receipt| receipt.window_ns[1])
     }
 
-    pub(crate) fn has_unread_command_at_boundary(self, state: &State) -> bool {
-        (0..2).any(|side| {
-            state.pending[side].is_some() && self.receipt_by_deadline(side).is_none()
-        }) || self.retained_deferred(state).iter().any(Option::is_some)
-    }
-
     pub(crate) fn remaining_fill_capacity(self, state: &State, side: usize) -> Result<u64> {
         let active = if self.replacement_excluded(side) {
             state.orders[side].map_or(0, |order| order.remaining)
@@ -769,62 +879,128 @@ impl UnresolvedPath {
 }
 
 impl PathEconomics<'_> {
-    const MARK_SCALE: i128 = 10_i128.pow(MARK_EXACT_SCALE as u32);
-
-    fn money_units(&self) -> Result<Interval> {
-        Ok(Interval::from_integer(
-            10_i128.checked_pow(u32::from(self.contract.money_decimals))
-                .ok_or("joint settlement money scale overflow")?,
-        ))
-    }
-
-    fn notional(&self, price_atoms: i64, lots: u64) -> Result<Interval> {
-        Interval::from_integer(self.contract.notional(price_atoms, self.quantity_atoms(lots)?)?)
-            .div_positive(self.money_units()?)
-    }
-
-    fn quantity_atoms(&self, lots: u64) -> Result<i64> {
-        i64::try_from(i128::from(lots) * i128::from(self.contract.units().lot))
+    fn quantity_atoms(&self, lots: impl Into<i128>) -> Result<i64> {
+        i64::try_from(lots.into() * i128::from(self.contract.units().lot))
             .map_err(|_| "joint quantity atoms overflow".into())
     }
 
+    fn price_move(
+        &self, value: &mut ValueVector, inventory: i64,
+        from: Option<EconomicPrice>, to: Option<EconomicPrice>,
+    ) -> Result<()> {
+        let (profit, risk) = economic_quote_change(
+            self.contract, self.quantity_atoms(inventory)?, from, to,
+        )?;
+        value.profit = value.profit.add(profit)?;
+        value.running_risk = value.running_risk.add(risk)?;
+        Ok(())
+    }
+
+    fn maker_execution(&self, price: Option<EconomicPrice>, fill: Fill) -> Result<(Interval, Interval)> {
+        let quantity = self.quantity_atoms(fill.lots)?;
+        let limit = fill.price_ticks.checked_mul(self.contract.units().tick)
+            .ok_or("joint Maker limit price overflow")?;
+        let (execution_price, fee) = if let Some(atoms) = fill.execution_price_atoms {
+            if (fill.side == 0 && atoms > limit) || (fill.side == 1 && atoms < limit) {
+                return Err("joint Maker execution violates its generation's limit".into());
+            }
+            (atoms, self.maker_fee.execution(atoms, quantity))
+        } else {
+            // Service identifies the order's limit and filled amount, but
+            // not the partition of the amount into venue executions.
+            let fee = self.maker_fee.split_lot(fill.price_ticks)
+                .map(|fee| fee.mul(Interval::from_integer(i128::from(fill.lots))))
+                .transpose()?;
+            (limit, fee)
+        };
+        let fee = fee.ok_or("joint Maker execution fee is not representable")?;
+        let signed_quantity = if fill.side == 0 { quantity } else { -quantity };
+        Ok((
+            economic_execution(self.contract, signed_quantity, price, execution_price, fee)?,
+            execution_cash(self.contract, signed_quantity, execution_price, fee)?,
+        ))
+    }
+
+    fn reconcile_edge_profit(
+        &self, opening: &State, closing: &State, direct_x: Interval, net_cash: Interval,
+    ) -> Result<Interval> {
+        if opening.inventory == closing.inventory
+            && opening.economic_bbo_atoms == closing.economic_bbo_atoms
+            && opening.official_mark_exact_atoms == closing.official_mark_exact_atoms
+            && direct_x == Interval::point(0.0) && net_cash == Interval::point(0.0)
+        {
+            return Ok(direct_x);
+        }
+        let cut = |state: &State| -> Result<_> {
+            let position = self.quantity_atoms(state.inventory)?;
+            let mark = AccountingMark::from_exact_atoms(state.official_mark_exact_atoms
+                .ok_or("Unknown: joint path lacks Official Mark for wealth reconciliation")?)?;
+            Ok((
+                mark.inventory_value(self.contract, position)?,
+                inventory_basis(self.contract, position, state.economic_price()?, Some(mark))?,
+            ))
+        };
+        let (opening_marked, opening_basis) = cut(opening)?;
+        let (closing_marked, closing_basis) = cut(closing)?;
+        let marked = wealth_change(opening_marked, closing_marked, net_cash)?;
+        reconcile_wealth_change(direct_x, marked, opening_basis, closing_basis)
+    }
+
     fn hold(&self, state: &State, margin_mark: i64, seconds: Interval) -> Result<ValueVector> {
-        // The command has already committed local capacity while its venue
-        // outcome is unresolved. Use the same max(old, requested) exposure
-        // as the hard-responsibility path until the effect or rejection is
-        // observed, then value the resulting order state directly.
+        // On an identified path, actual working orders reserve economic
+        // capital. The effect transition changes that set even while its
+        // receipt is pending. Hard admission separately covers all reachable
+        // old and replacement generations.
         let capital = self.capital_atoms(state, margin_mark)?;
         let mut value = ValueVector::zero();
-        value.resources[CAPITAL_SECONDS] = Interval::from_integer(capital)
-            .div_positive(self.money_units()?)?.mul(seconds)?;
+        value.resources[CAPITAL_SECONDS] = capital_money_seconds(self.contract, capital, seconds)?;
         Ok(value)
     }
 
     fn capital_atoms(&self, state: &State, margin_mark: i64) -> Result<i128> {
-        let held = self.quantity_atoms(state.inventory.unsigned_abs())?;
-        let position = if state.inventory < 0 { -held } else { held };
-        let mut capital = self.contract.position_margin_at_mark(position, margin_mark)?;
-        for (side, order) in state.orders.iter().enumerate() {
-            let signed_side = if side == 0 { 1 } else { -1 };
-            let margin = |ticks: i64, lots: u64| -> Result<i128> {
-                let price = ticks.checked_mul(self.contract.units().tick)
+        let position = self.quantity_atoms(state.inventory)?;
+        let mut capital = economic_margin_atoms(
+            self.contract,
+            position,
+            margin_mark,
+            std::iter::empty::<Result<(i8, i64, i64)>>(),
+        )?;
+        for side_index in 0..2 {
+            let side = if side_index == 0 { 1 } else { -1 };
+            let reserve = |price_ticks: i64, lots: u64| -> Result<i128> {
+                let price = price_ticks.checked_mul(self.contract.units().tick)
                     .ok_or("joint order price overflow")?;
-                self.contract.opening_order_margin(
-                    position, signed_side, self.quantity_atoms(lots)?, price,
+                economic_opening_order_reserve_atoms(
+                    self.contract,
+                    position,
+                    side,
+                    self.quantity_atoms(lots)?,
+                    price,
+                    state.time,
                 )
             };
-            let working = order.map_or(Ok(0), |order| margin(order.price_ticks, order.remaining))?;
-            let pending = state.pending[side].filter(|_| {
-                state.awaiting_receipt[side].is_none()
-            });
-            let required = match pending {
-                Some(PendingCommand { kind: CommandKind::Post | CommandKind::Amend { .. }, replacement, .. }) => {
-                    let requested = replacement.ok_or("joint pending command lost its replacement intent")?;
-                    working.max(margin(requested.price_ticks, requested.lots)?)
-                }
-                _ => working,
+            let working = state.orders[side_index]
+                .map(|order| reserve(order.price_ticks, order.remaining))
+                .transpose()?.unwrap_or(0);
+            let pending = state.pending[side_index]
+                .filter(|_| state.awaiting_receipt[side_index].is_none())
+                .and_then(|command| command.replacement.map(|order| (command, order)))
+                .map(|(command, order)| reserve(order.price_ticks, order.lots)
+                    .map(|amount| (command, amount)))
+                .transpose()?;
+            let occupied = match pending {
+                Some((command, replacement)) if matches!(command.kind,
+                    CommandKind::Amend { previous_generation }
+                        if state.orders[side_index].is_some_and(|order| {
+                            order.key.id == command.key.id
+                                && order.key.generation == previous_generation
+                        })
+                ) => working.max(replacement),
+                Some((_, replacement)) => working.checked_add(replacement)
+                    .ok_or("joint in-flight order capital overflow")?,
+                None => working,
             };
-            capital = capital.checked_add(required).ok_or("joint capital overflow")?;
+            capital = capital.checked_add(occupied).ok_or("joint economic capital overflow")?;
         }
         Ok(capital)
     }
@@ -846,30 +1022,15 @@ impl PathEconomics<'_> {
         Ok(())
     }
 
-    fn mark_value(&self, change_atoms: i128, lots: u64) -> Result<Interval> {
-        Interval::from_integer(change_atoms)
-            .div_positive(Interval::from_integer(Self::MARK_SCALE))?
-            .mul(self.notional(1, lots)?)
-    }
-
     fn funding_cash(&self, inventory: i64, rate_atoms: i128, mark_exact_atoms: i128) -> Result<Interval> {
-        if mark_exact_atoms <= 0 {
-            return Err("invalid joint Funding settlement Mark".into());
-        }
-        let rate_scale = 10_i128.pow(u32::from(SETTLED_FUNDING_RATE_SCALE));
-        let rate = Interval::from_integer(rate_atoms)
-            .div_positive(Interval::from_integer(rate_scale))?;
-        self.funding_cash_support(inventory, rate, mark_exact_atoms)
+        AccountingMark::from_exact_atoms(mark_exact_atoms)?
+            .settled_funding_cash(self.contract, self.quantity_atoms(inventory)?, rate_atoms)
     }
 
     fn funding_cash_support(&self, inventory: i64, rate: Interval, mark_exact_atoms: i128) -> Result<Interval> {
-        rate.validate()?;
-        self.mark_value(mark_exact_atoms, inventory.unsigned_abs())?
-            .mul(rate)?
-            .scale(-(inventory.signum() as f64))
+        AccountingMark::from_exact_atoms(mark_exact_atoms)?
+            .funding_cash(self.contract, self.quantity_atoms(inventory)?, rate)
     }
-
-
 }
 
 impl TerminalLaw {
@@ -884,13 +1045,18 @@ impl TerminalLaw {
     pub(crate) fn reference_successors(
         &self,
         boundary_ns: u64,
-    ) -> Result<Vec<(State, Interval)>> {
+        work: &mut dyn SolverWork,
+    ) -> Result<BTreeMap<State, Interval>> {
+        if self.stopping.horizon() != boundary_ns {
+            return Err("Unknown: reference law has a different shared boundary".into());
+        }
         if self.unresolved_probability.upper > 0.0 {
             return Err("Unknown: reference row has unresolved successor probability".into());
         }
         let EconomicMasses::Materialized(masses) = &self.economic_masses else {
             return Err("Unknown: reference row uses a non-materialized economic partition".into());
         };
+        work.charge(masses.len())?;
         let mut successors = BTreeMap::<State, Interval>::new();
         for (&(state, reason, support_ns), &mass) in masses {
             if !matches!(reason, StopReason::Review | StopReason::OperatingEnd)
@@ -901,6 +1067,9 @@ impl TerminalLaw {
             }
             let mass = mass.probability()?;
             if mass.upper > 0.0 {
+                if !successors.contains_key(&state) {
+                    reserve_solver_items::<(State, Interval)>(work, 1)?;
+                }
                 let entry = successors.entry(state).or_insert(Interval::point(0.0));
                 *entry = entry.add(mass)?.probability()?;
             }
@@ -908,7 +1077,7 @@ impl TerminalLaw {
         if !Interval::sum(successors.values().copied())?.contains(1.0) {
             return Err("Unknown: reference successor support does not enclose unit mass".into());
         }
-        Ok(successors.into_iter().collect())
+        Ok(successors)
     }
 
     /// Retain a shared opening partition only while every cell has the
@@ -918,9 +1087,10 @@ impl TerminalLaw {
         &self,
         work: &mut dyn SolverWork,
     ) -> Result<Option<Self>> {
-        let Some((opening_ns, market, inventory)) = self.opening else {
+        let Some(opening) = self.opening else {
             return Ok(None);
         };
+        let opening_ns = opening.time;
         let EconomicMasses::Materialized(opening_masses) = &self.economic_masses else {
             return Ok(None);
         };
@@ -936,10 +1106,13 @@ impl TerminalLaw {
                 return Ok(None);
             };
             if incoming_ns != [opening_ns; 2] || public.resource_limited
-                || state.market != market || state.inventory != inventory
+                || state.market != opening.market || state.inventory != opening.inventory
+                || state.economic_bbo_atoms != opening.economic_bbo_atoms
+                || state.official_mark_exact_atoms != opening.official_mark_exact_atoms
                 || state.orders != [None; 2] || state.deferred != [None; 2]
                 || state.awaiting_receipt != [None; 2] || state.fills != [0; 2]
-                || state.last_funding_ns.is_some()
+                || state.booked_funding != opening.booked_funding
+                || state.trading_cash_change != opening.trading_cash_change
                 || state.pending == [None; 2]
                 || state.pending.iter().flatten().any(|command| {
                     command.kind != CommandKind::Post || command.replacement.is_none()
@@ -1064,7 +1237,7 @@ impl TerminalLaw {
             work.charge(1)?;
             return Ok(partition.elapsed_seconds);
         }
-        let (opening, _, _) = self.opening.ok_or("joint law has no common opening time")?;
+        let opening = self.opening.ok_or("joint law has no common opening time")?.time;
         let horizon = self.stopping.horizon().checked_sub(opening)
             .ok_or("joint stopping horizon precedes its opening time")?;
         let seconds = |ns| Interval::from_integer(i128::from(ns))
@@ -1125,6 +1298,143 @@ impl TerminalLaw {
             lots: lots.max(Interval::point(0.0)),
             lots_squared: lots_squared.max(Interval::point(0.0)),
         })
+    }
+
+    /// The quantity-nested economic sufficient statistics of final design
+    /// §7 on the same stopping masses as the valuation. For a fixed price
+    /// and common market, command and stop, the potential fill K of each
+    /// side does not depend on the quantity posted, and F_Q = min(Q, K), so
+    /// one law propagated at the largest candidate quantities serves every
+    /// smaller nested quantity:
+    ///   T_k = P(K ≥ k) = P(F ≥ k) for k ≤ Q,
+    ///   C_k = E[(X_stop − X_open) 1{K ≥ k}] (native price atoms),
+    ///   T_ij = P(F_b ≥ i, F_a ≥ j).
+    /// EF = Σ_k T_k, EF² = Σ_k (2k − 1) T_k, E[F ΔX] = Σ_k C_k and
+    /// E[F_b F_a] = Σ_{i,j≥1} T_ij follow from the prefixes. An identified
+    /// stop contributes its exact fills and X; an unresolved one its fill
+    /// support (observed through the remaining order and command capacity)
+    /// and the declared economic price support `x_support2` (twice atoms),
+    /// so no probability is dropped. A stop without an identified X uses
+    /// the same support.
+    pub(crate) fn economic_fill_tails(
+        &self,
+        quantities: [u64; 2],
+        x_support2: [i128; 2],
+        work: &mut dyn SolverWork,
+    ) -> Result<FillTails> {
+        if self.economics.is_none() || x_support2[0] > x_support2[1] {
+            return Err("joint fill tails require an economic stopping law and a price support".into());
+        }
+        let opening = self.opening.ok_or("joint fill tails need one common opening state")?;
+        let [bid, ask] = opening.economic_bbo_atoms
+            .ok_or("Unknown: joint fill tails lack the opening economic price")?;
+        let opening2 = i128::from(bid) + i128::from(ask);
+        let half = |twice: i128| Interval::from_integer(twice).scale(0.5);
+        let support_change = Interval::new(
+            half(x_support2[0] - opening2)?.lower,
+            half(x_support2[1] - opening2)?.upper,
+        )?;
+        let width = |q: u64| usize::try_from(q).map_err(|_| "joint fill tail quantity overflow");
+        let (bid_width, ask_width) = (width(quantities[0])?, width(quantities[1])?);
+        let cells = bid_width.saturating_add(1).saturating_mul(ask_width.saturating_add(1))
+            .saturating_add(bid_width).saturating_add(ask_width);
+        reserve_solver_items::<Interval>(work, cells.saturating_mul(2))?;
+        let zero = Interval::point(0.0);
+        let mut tails = FillTails {
+            tail: [vec![zero; bid_width], vec![zero; ask_width]],
+            price: [vec![zero; bid_width], vec![zero; ask_width]],
+            joint: vec![vec![zero; ask_width + 1]; bid_width + 1],
+        };
+        let mut add = |certain: bool, possible: bool, mass: Interval, target: &mut Interval| -> Result<()> {
+            if certain {
+                *target = target.add(mass)?;
+            } else if possible {
+                *target = target.add(Interval::new(0.0, mass.upper)?)?;
+            }
+            Ok(())
+        };
+        if let EconomicMasses::OpenPosts { partition, quantities: posted } = &self.economic_masses {
+            work.charge(cells)?;
+            if (0..2).any(|side| posted[side] < quantities[side]) {
+                return Err("joint fill tails exceed the shared open-post quantities".into());
+            }
+            // Every positive fill through Q stays possible on the eligible
+            // cells; their X is not tracked by the open-post partition.
+            let any = partition.fill_tail_support;
+            for side in 0..2 {
+                for k in 0..tails.tail[side].len() {
+                    let mass = if k == 0 { any[side] } else { Interval::new(0.0, any[side].upper)? };
+                    tails.tail[side][k] = mass;
+                    tails.price[side][k] = Interval::new(0.0, mass.upper)?.mul(support_change)?;
+                }
+            }
+            for (i, row) in tails.joint.iter_mut().enumerate() {
+                for (j, value) in row.iter_mut().enumerate() {
+                    *value = match (i, j) {
+                        (0, 0) => Interval::point(1.0),
+                        (_, 0) => tails.tail[0][i - 1],
+                        (0, _) => tails.tail[1][j - 1],
+                        _ => Interval::new(0.0, any[0].upper.min(any[1].upper))?,
+                    };
+                }
+            }
+            return Ok(tails);
+        }
+        work.charge(self.economic_masses.len().saturating_mul(cells.max(1)))?;
+        for ((state, reason, time), mass) in self.economic_masses.iter() {
+            let path = self.stopping.unresolved(reason, time);
+            let mut observed = state.fills;
+            let mut maximum = state.fills;
+            if let Some(path) = path {
+                for side in 0..2 {
+                    maximum[side] = maximum[side]
+                        .checked_add(path.remaining_fill_capacity(&state, side)?)
+                        .ok_or("joint fill tail support overflow")?;
+                }
+            }
+            for side in 0..2 {
+                observed[side] = observed[side].min(quantities[side]);
+                maximum[side] = maximum[side].min(quantities[side]);
+            }
+            let change = match (path, state.economic_bbo_atoms) {
+                (None, Some([bid, ask])) => half(i128::from(bid) + i128::from(ask) - opening2)?,
+                _ => support_change,
+            };
+            for side in 0..2 {
+                for k in 1..=tails.tail[side].len() as u64 {
+                    let certain = observed[side] >= k;
+                    let possible = maximum[side] >= k;
+                    add(certain, possible, mass, &mut tails.tail[side][k as usize - 1])?;
+                    let price = &mut tails.price[side][k as usize - 1];
+                    if certain {
+                        *price = price.add(mass.mul(change)?)?;
+                    } else if possible {
+                        *price = price.add(Interval::new(0.0, mass.upper)?.mul(change)?)?;
+                    }
+                }
+            }
+            for (i, row) in tails.joint.iter_mut().enumerate() {
+                for (j, value) in row.iter_mut().enumerate() {
+                    let (i, j) = (i as u64, j as u64);
+                    add(
+                        observed[0] >= i && observed[1] >= j,
+                        maximum[0] >= i && maximum[1] >= j,
+                        mass, value,
+                    )?;
+                }
+            }
+        }
+        for side in 0..2 {
+            for value in &mut tails.tail[side] {
+                *value = value.probability()?;
+            }
+        }
+        for row in &mut tails.joint {
+            for value in row {
+                *value = value.probability()?;
+            }
+        }
+        Ok(tails)
     }
 
     /// Compare laws from the same cut and frozen model, with shared market
@@ -1426,8 +1736,8 @@ fn propagate_until(
     let (mut count, mut initial_mass) = (0usize, 0.0);
     let mut initial_mass_enclosure = Interval::point(0.0);
     let mut initial_time = None;
-    let mut common_market = None;
-    let mut mixed_markets = false;
+    let mut opening = None;
+    let mut mixed_openings = false;
     let mut initial_inventory = None;
     let initial = initial.into_iter().collect::<Vec<_>>();
     for &(state, mass, enclosure) in &initial {
@@ -1476,7 +1786,21 @@ fn propagate_until(
             initial_mass_enclosure = initial_mass_enclosure.add(enclosure)?;
         }
         if enclosure.map_or(mass, |bound| bound.upper) > 0.0 {
-            mixed_markets |= *common_market.get_or_insert(state.market) != state.market;
+            if economics.is_some() {
+                AccountingMark::from_exact_atoms(state.official_mark_exact_atoms
+                    .ok_or("Unknown: joint opening lacks Official Mark")?)?;
+                state.economic_price()?;
+            }
+            let condition = OpeningCondition {
+                time: state.time,
+                market: state.market,
+                inventory: state.inventory,
+                economic_bbo_atoms: state.economic_bbo_atoms,
+                official_mark_exact_atoms: state.official_mark_exact_atoms,
+                booked_funding: state.booked_funding,
+                trading_cash_change: state.trading_cash_change,
+            };
+            mixed_openings |= *opening.get_or_insert(condition) != condition;
             let reason = stopping.at(&state, true);
             if state.time == horizon && reason != Some(StopReason::OperatingEnd) {
                 return Err("joint review or tail cutoff must follow the opening cut".into());
@@ -1491,6 +1815,7 @@ fn propagate_until(
     if economics.is_some() && !initial_mass_enclosure.contains(1.0) {
         return Err("joint economic initial masses do not enclose unit mass".into());
     }
+    let opening = if mixed_openings { None } else { opening };
     let mut terminal: BTreeMap<State, f64> = BTreeMap::new();
     let mut economic_masses = BTreeMap::new();
     let mut tail_branches = Vec::new();
@@ -1519,10 +1844,6 @@ fn propagate_until(
             if bound.upper == 0.0 {
                 continue;
             }
-            let mark = (model.official_mark)(state.market)?;
-            if !mark.valid() {
-                return Err("invalid joint opening Official Mark".into());
-            }
             let reason = stopping.at(&state, true).unwrap_or(StopReason::BudgetTail);
             if let Some(path) = stopping.unresolved(reason, [state.time; 2]) {
                 let value = economic_value.as_mut()
@@ -1544,12 +1865,7 @@ fn propagate_until(
         }
         return Ok(TerminalLaw {
             stopping,
-            opening: if mixed_markets {
-                None
-            } else {
-                initial_time.zip(common_market).zip(initial_inventory)
-                    .map(|((time, market), inventory)| (time, market, inventory))
-            },
+            opening,
             states: terminal,
             unresolved_probability,
             economics: economic_value,
@@ -1568,11 +1884,6 @@ fn propagate_until(
         let ((incoming_last, incoming_first, layer, state, reason), (mass, mass_bound)) =
             (key, path_mass);
         let time_support = [incoming_first, incoming_last];
-        let opening_mark = economics.map(|model| (model.official_mark)(state.market)).transpose()?;
-        if opening_mark.as_ref().is_some_and(|mark| !mark.valid()) {
-            return Err("invalid joint opening Official Mark".into());
-        }
-        let exact_mark = opening_mark.as_ref().map(OfficialMark::exact_atoms).transpose()?;
         if let Some(reason) = reason {
             if !terminal.contains_key(&state) {
                 if let Err(error) = reserve_solver_items::<(State, f64)>(work, 1) {
@@ -1783,15 +2094,17 @@ fn propagate_until(
                 // needs its probability as the complement of unread branches.
                 record_tail(public_parent, probability, ValueVector::zero())?;
             }
-            let mut mark = exact_mark;
             // The old inventory and working margin persist throughout the
             // cell. Integrate their lease against the raw holding-time
             // moment, rather than assigning its mean to the full weight.
-            if economics.is_some() && state.inventory != 0 {
-                return Err("Unknown: joint path lacks economic-price cash and risk".into());
+            if economics.is_some() && state.inventory != 0 && state.economic_bbo_atoms.is_none() {
+                return Err("Unknown: joint opening inventory has no economic BBO price".into());
             }
             let mut edge = economics.map(|_| ValueVector::zero());
-            let holding = economics.zip(opening_mark.as_ref()).map(|(model, mark)| {
+            let mut edge_cash = Interval::point(0.0);
+            let holding = economics.map(|model| {
+                let mark = AccountingMark::from_exact_atoms(state.official_mark_exact_atoms
+                    .ok_or("Unknown: joint path lacks Official Mark")?)?;
                 let earliest = Interval::from_integer(i128::from(first.saturating_sub(incoming_last)));
                 let latest = Interval::from_integer(i128::from(last - incoming_first));
                 let seconds = earliest.hull(latest)
@@ -1804,57 +2117,77 @@ fn propagate_until(
                 };
                 model.hold(&state, mark.margin_atoms()?, moment)
             }).transpose()?;
+            let mut quote_changed = false;
             for &change in &row.changes {
-                if let Change::FundingRateSupport { window_ns: [earliest_ns, latest_ns], rate, cash } = change {
-                    let (Some(model), Some(edge), Some(mark)) = (economics, &mut edge, mark) else {
-                        return Err("Funding rate support requires a conditional Official Mark".into());
-                    };
-                    if !timed_atom || latest_ns != row.time || earliest_ns > latest_ns
-                        || earliest_ns <= incoming_last
-                        || next.last_funding_ns.is_some_and(|booked| earliest_ns <= booked)
-                        || !state.settled() || row.changes.len() != 1
-                    {
-                        return Err("invalid or repeated joint Funding settlement window".into());
+                if let Change::EconomicBbo(bbo_atoms) = change {
+                    let previous_x = next.economic_price()?;
+                    next.economic_bbo_atoms = bbo_atoms;
+                    let next_x = next.economic_price()?;
+                    if let (Some(model), Some(edge)) = (economics, &mut edge) {
+                        model.price_move(edge, next.inventory, previous_x, next_x)?;
                     }
-                    edge.profit = edge.profit.add(
-                        model.funding_cash_support(next.inventory, rate, mark)?.hull(cash),
-                    )?;
-                    next.last_funding_ns = Some(latest_ns);
+                    quote_changed = true;
                     continue;
                 }
-                if let Change::FundingSettlement { settlement_ns, rate_atoms, mark_exact_atoms } = change {
+                if let Change::FundingRateSupport {
+                    settlement_ms, kind, window_ns: [earliest_ns, latest_ns], rate,
+                } = change {
+                    let (Some(model), Some(edge), Some(mark)) = (economics, &mut edge, next.official_mark_exact_atoms) else {
+                        return Err("Funding rate support requires a conditional Official Mark".into());
+                    };
+                    if !timed_atom || latest_ns != row.time || earliest_ns <= incoming_last
+                        || !state.settled() || row.changes.len() != 1
+                    {
+                        return Err("invalid joint Funding settlement window".into());
+                    }
+                    book_funding(&mut next.booked_funding, kind, BookedFunding {
+                        settlement_ms,
+                        time_support_ns: [earliest_ns, latest_ns],
+                    })?;
+                    let cash = model.funding_cash_support(next.inventory, rate, mark)?;
+                    edge.profit = edge.profit.add(cash)?;
+                    edge_cash = edge_cash.add(cash)?;
+                    continue;
+                }
+                if let Change::FundingSettlement { settlement_ms, kind, rate_atoms, mark_exact_atoms } = change {
                     let (Some(model), Some(edge)) = (economics, &mut edge) else {
                         return Err("marked Funding settlement requires joint economic accounting".into());
                     };
-                    if !timed_atom || settlement_ns != row.time || next.last_funding_ns.is_some_and(|booked| settlement_ns <= booked) {
-                        return Err("invalid or repeated joint Funding settlement".into());
+                    if !timed_atom {
+                        return Err("marked Funding settlement requires an identified clock atom".into());
                     }
+                    book_funding(&mut next.booked_funding, kind, BookedFunding {
+                        settlement_ms,
+                        time_support_ns: [row.time; 2],
+                    })?;
                     let cash = model.funding_cash(next.inventory, rate_atoms, mark_exact_atoms)?;
                     edge.profit = edge.profit.add(cash)?;
-                    next.last_funding_ns = Some(settlement_ns);
+                    edge_cash = edge_cash.add(cash)?;
                     continue;
                 }
                 if let Change::OfficialMark { exact_atoms } = change {
-                    if mark.is_none() || exact_atoms <= 0 {
-                        return Err("invalid joint Official Mark update".into());
-                    }
-                    mark = Some(exact_atoms);
+                    AccountingMark::from_exact_atoms(exact_atoms)?;
+                    next.official_mark_exact_atoms = Some(exact_atoms);
                     continue;
                 }
                 let fill = next.apply([first, last], change)?;
                 if matches!(change, Change::Send { .. }) && let Some(edge) = &mut edge {
                     edge.resources[REQUESTS] = edge.resources[REQUESTS].add(Interval::point(1.0))?;
                 }
-                if fill.is_some() && economics.is_some() {
-                    return Err("Unknown: joint fill lacks economic-price cash and risk".into());
+                if let (Some(fill), Some(model), Some(edge)) = (fill, economics, &mut edge) {
+                    let (profit, cash) = model.maker_execution(next.economic_price()?, fill)?;
+                    edge.profit = edge.profit.add(profit)?;
+                    edge_cash = edge_cash.add(cash)?;
                 }
             }
-            if let (Some(model), Some(total), Some(edge), Some(holding), Some(incoming)) =
+            if let (Some(model), Some(total), Some(mut edge), Some(holding), Some(incoming)) =
                 (economics, &mut economic_value, edge, holding, mass_bound)
             {
-                if mark != Some((model.official_mark)(next.market)?.exact_atoms()?) {
-                    return Err("joint Official Mark changes do not match the successor".into());
+                if next.market != state.market && !quote_changed {
+                    return Err("joint market successor lacks an explicit economic BBO mark".into());
                 }
+                edge.profit = model.reconcile_edge_profit(&state, &next, edge.profit, edge_cash)?;
+                next.trading_cash_change = state.trading_cash_change.add(edge_cash)?;
                 let bound = weight_bound.ok_or("joint economic path weight is missing")?;
                 *total = total.add(&holding.scale(incoming)?)?.add(&edge.scale(bound)?)?;
             }
@@ -1888,12 +2221,7 @@ fn propagate_until(
     }
     Ok(TerminalLaw {
         stopping,
-        opening: if mixed_markets {
-            None
-        } else {
-            initial_time.zip(common_market).zip(initial_inventory)
-                .map(|((time, market), inventory)| (time, market, inventory))
-        },
+        opening,
         states: terminal,
         unresolved_probability,
         economics: economic_value,
@@ -1908,9 +2236,11 @@ mod tests {
     fn start() -> State {
         State {
             market: 0,
+            economic_bbo_atoms: None,
+            official_mark_exact_atoms: None,
             time: 0,
             orders: [Some(Order {
-                generation: 1,
+                key: OrderKey { id: 1, generation: 1 },
                 price_ticks: 100,
                 ahead: 0,
                 remaining: 1,
@@ -1920,20 +2250,148 @@ mod tests {
             awaiting_receipt: [None; 2],
             fills: [0; 2],
             inventory: 0,
-            last_funding_ns: None,
+            booked_funding: [None; 2],
+            trading_cash_change: TradingCashChange::default(),
         }
+    }
+
+    fn test_contract() -> Contract {
+        use crate::contracts::{AccountPolicy, Capabilities, FeeSchedule, MarginMode, PositionMode};
+        use crate::joint::controller::Identity;
+        use crate::rules::{LimitRules, Units};
+
+        Contract {
+            identity: Identity {
+                venue: "venue".into(), account: "account".into(), instrument: "pair".into(),
+                settlement_currency: "USDC".into(), reference_market: None,
+                rules_version: 1, model_version: 1, mandate_version: 1,
+            },
+            limits: LimitRules {
+                symbol: "pair".into(), version: 1,
+                units: Units { price_decimals: 0, quantity_decimals: 0, tick: 1, lot: 1 },
+                min_price: 1, max_price: 0, min_quantity: 1, max_quantity: 10,
+                min_notional_product_atoms: 0,
+            },
+            market_limits: None,
+            multiplier_numerator: 1, multiplier_denominator: 1, money_decimals: 2,
+            capabilities: Capabilities {
+                post_only: true, cancel: true, amend_loses_priority: true,
+                reduce_only_limit: true, reduce_only_market: true,
+            },
+            account_policy: AccountPolicy {
+                leverage: 1, margin_mode: MarginMode::Isolated,
+                position_mode: PositionMode::OneWay, auto_add_margin: false,
+            },
+            maintenance: vec![crate::risk::Bracket {
+                floor: 0, cap: i128::MAX, rate_numerator: 0, rate_denominator: 1, cumulative: 0,
+            }],
+            exit_reserve_numerator: 0, exit_reserve_denominator: 1, price_band: None,
+            fee_schedule: Some(FeeSchedule {
+                venue: "venue".into(), instrument: "pair".into(), account: "account".into(),
+                source: "test".into(), version: 1, effective_ms: 1, expires_ms: None,
+                maker_fee_millibp: 10_000, taker_fee_millibp: 10_000,
+                fee_currency: "USDC".into(), eligible: true, rounding_scale: 2,
+            }),
+        }
+    }
+
+    #[test]
+    fn maker_execution_and_bbo_jumps_use_event_order_with_a_fixed_mark() {
+        let contract = test_contract();
+        let opening_time = 1_000_000;
+        let end_time = opening_time + 2;
+        let mark = crate::facts::OfficialMark::from_venue(100, 0, 0, opening_time).unwrap();
+        let economics = PathEconomics {
+            contract: &contract,
+            maker_fee: MakerFee::new(&contract, opening_time).unwrap(),
+            requests_at_cut: 0,
+            unresolved_tail: &|_, _| Err("unexpected unidentified path".into()),
+        };
+        let initial = State {
+            time: opening_time,
+            economic_bbo_atoms: Some([100, 101]),
+            official_mark_exact_atoms: Some(mark.exact_atoms().unwrap()),
+            orders: [start().orders[0], None],
+            ..start()
+        };
+        let execute = Change::Execution { side: 0, key: OrderKey { id: 1, generation: 1 }, price_atoms: 100, lots: 1 };
+        let price_step = Change::EconomicBbo(Some([101, 102]));
+        let value = |first_event, second_event| {
+            let mut work = usize::MAX;
+            let law = economic_review_from(
+                [(initial, ConditionalMass::from_estimate(1.0, Interval::point(1.0)).unwrap())],
+                end_time,
+                ReviewBoundary { scheduled_ns: end_time },
+                |state, _, _, _| {
+                    let changes = if state.time == opening_time {
+                        vec![first_event, second_event]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(vec![Event { mass: 1.0, time: state.time + 1, market: 0, changes }.into()])
+                },
+                &economics,
+                &mut work,
+            ).unwrap();
+            assert!(law.states.keys().all(|state| state.inventory == 1 && state.settled()));
+            law.economics().unwrap().clone()
+        };
+        let fill_then_jump = value(execute, price_step);
+        let jump_then_fill = value(price_step, execute);
+
+        // At the fixed Mark, the one unit filled at 100 pays only its 0.10 fee.
+        // The final X is 101.5, so the economic profit differs by Φ_H = 1.5.
+        assert!(fill_then_jump.profit.contains(1.4));
+        assert!(jump_then_fill.profit.contains(1.4));
+        assert!(fill_then_jump.running_risk.contains(1.0));
+        assert_eq!(jump_then_fill.running_risk, Interval::point(0.0));
+    }
+
+    #[test]
+    fn reference_successors_require_complete_mass_at_the_shared_boundary() {
+        let time = 50;
+        let state = State { time, ..start() };
+        let cell = (state, StopReason::Review, [time; 2]);
+        let mut law = TerminalLaw {
+            stopping: Stopping {
+                operating_end_ns: 100,
+                boundary: ReviewBoundary { scheduled_ns: time },
+            },
+            opening: None,
+            states: BTreeMap::new(),
+            unresolved_probability: Interval::point(0.0),
+            economics: Some(ValueVector::zero()),
+            economic_masses: EconomicMasses::Materialized(BTreeMap::from([
+                (cell, Interval::point(1.0)),
+            ])),
+        };
+        let mut work = 100;
+        assert_eq!(
+            law.reference_successors(time, &mut work).unwrap(),
+            BTreeMap::from([(state, Interval::point(1.0))]),
+        );
+        assert!(law.reference_successors(time - 1, &mut work).is_err());
+        law.economic_masses = EconomicMasses::Materialized(BTreeMap::from([
+            (cell, Interval::point(0.75)),
+        ]));
+        assert!(law.reference_successors(time, &mut work).is_err());
+        law.unresolved_probability = Interval::point(0.25);
+        assert_eq!(
+            law.reference_successors(time, &mut work).err().unwrap().to_string(),
+            "Unknown: reference row has unresolved successor probability",
+        );
     }
 
     #[test]
     fn partial_fill_before_command_effect_changes_the_same_time_value() {
         let old = Order {
-            generation: 1,
+            key: OrderKey { id: 1, generation: 1 },
             price_ticks: 100,
             ahead: 1,
             remaining: 3,
         };
         let replacement = Order {
-            generation: 2,
+            key: OrderKey { id: 1, generation: 2 },
             price_ticks: 101,
             ahead: 2,
             remaining: 2,
@@ -1946,12 +2404,12 @@ mod tests {
                 kind: if matches!(effect, Effect::Cancel) {
                     CommandKind::Cancel
                 } else {
-                    CommandKind::Amend { previous_generation: old.generation }
+                    CommandKind::Amend { previous_generation: old.key.generation }
                 },
-                generation: if matches!(effect, Effect::Cancel) {
-                    old.generation
+                key: if matches!(effect, Effect::Cancel) {
+                    old.key
                 } else {
-                    replacement.generation
+                    replacement.key
                 },
                 replacement: None,
             });
@@ -2007,10 +2465,10 @@ mod tests {
         state.pending[0] = Some(PendingCommand {
             id: 7,
             kind: CommandKind::Amend { previous_generation: 1 },
-            generation: 2,
+            key: OrderKey { id: 1, generation: 2 },
             replacement: None,
         });
-        let replacement = Order { generation: 2, price_ticks: 101, ahead: 1, remaining: 1 };
+        let replacement = Order { key: OrderKey { id: 1, generation: 2 }, price_ticks: 101, ahead: 1, remaining: 1 };
         state.apply([state.time; 2], Change::Apply {
             side: 0, command: 7, effect: Effect::Replace(replacement),
         }).unwrap();
@@ -2020,24 +2478,26 @@ mod tests {
         assert_eq!(state.orders[0], Some(replacement));
         let fill = state.apply([state.time; 2], Change::Serve { side: 0, price_ticks: 101, lots: 2 })
             .unwrap().unwrap();
-        assert_eq!((fill.generation, fill.price_ticks, fill.lots), (2, 101, 1));
+        assert_eq!((fill.key, fill.price_ticks, fill.lots), (replacement.key, 101, 1));
         assert!(state.awaiting_receipt[0].is_some());
     }
 
     #[test]
     fn amendment_requires_the_exact_original_generation() {
         let mut state = start();
-        state.orders = [Some(Order { generation: 1, price_ticks: 100, ahead: 0, remaining: 1 }), None];
+        let original = OrderKey { id: 1, generation: 1 };
+        let amended = OrderKey { id: 1, generation: 3 };
+        state.orders = [Some(Order { key: original, price_ticks: 100, ahead: 0, remaining: 1 }), None];
         state.pending[0] = Some(PendingCommand {
             id: 7,
             kind: CommandKind::Amend { previous_generation: 2 },
-            generation: 3,
+            key: amended,
             replacement: None,
         });
         let effect = Change::Resolve {
             side: 0,
             command: 7,
-            effect: Effect::Replace(Order { generation: 3, price_ticks: 102, ahead: 0, remaining: 1 }),
+            effect: Effect::Replace(Order { key: amended, price_ticks: 102, ahead: 0, remaining: 1 }),
         };
         let before = state;
         assert!(state.apply([state.time; 2], effect).is_err());
@@ -2048,7 +2508,7 @@ mod tests {
             .is_err());
 
         state.pending[0].as_mut().unwrap().kind = CommandKind::Amend { previous_generation: 1 };
-        state.apply([state.time; 2], Change::ServeGeneration { side: 0, generation: 1, lots: 1 }).unwrap();
+        state.apply([state.time; 2], Change::ServeGeneration { side: 0, key: original, lots: 1 }).unwrap();
         let filled = state;
         assert!(state.apply([state.time; 2], effect).is_err());
         assert_eq!(state, filled);
@@ -2061,8 +2521,9 @@ mod tests {
     fn applied_post_and_amend_can_resume_while_waiting_for_receipt() {
         for kind in [CommandKind::Post, CommandKind::Amend { previous_generation: 1 }] {
             let mut state = start();
-            state.orders = [Some(Order { generation: 2, price_ticks: 101, ahead: 0, remaining: 1 }), None];
-            state.pending[0] = Some(PendingCommand { id: 7, kind, generation: 2, replacement: None });
+            let key = OrderKey { id: 1, generation: 2 };
+            state.orders = [Some(Order { key, price_ticks: 101, ahead: 0, remaining: 1 }), None];
+            state.pending[0] = Some(PendingCommand { id: 7, kind, key, replacement: None });
             state.awaiting_receipt[0] = Some(AwaitingReceipt {
                 outcome: CommandOutcome::Installed,
                 outcome_support_ns: [state.time; 2],
@@ -2076,7 +2537,7 @@ mod tests {
                     time: 1,
                     market: 0,
                     changes: vec![
-                        Change::ServeGeneration { side: 0, generation: 2, lots: 1 },
+                        Change::ServeGeneration { side: 0, key, lots: 1 },
                         Change::Receipt { side: 0, command: 7 },
                     ],
                 }]),
@@ -2146,5 +2607,54 @@ mod tests {
             assert_eq!(expectation(|s| s.inventory.pow(2)), risk);
             assert_eq!(expectation(|s| -s.inventory.pow(2)), -risk);
         }
+    }
+
+    #[test]
+    fn nested_fill_tails_read_the_valued_stopping_cells() {
+        let contract = test_contract();
+        let opening_time = 1_000_000;
+        let end_time = opening_time + 2;
+        let mark = crate::facts::OfficialMark::from_venue(100, 0, 0, opening_time).unwrap();
+        let economics = PathEconomics {
+            contract: &contract,
+            maker_fee: MakerFee::new(&contract, opening_time).unwrap(),
+            requests_at_cut: 0,
+            unresolved_tail: &|_, _| Err("unexpected unidentified path".into()),
+        };
+        let mut order = start().orders[0].unwrap();
+        order.remaining = 2;
+        let initial = State {
+            time: opening_time,
+            economic_bbo_atoms: Some([100, 101]),
+            official_mark_exact_atoms: Some(mark.exact_atoms().unwrap()),
+            orders: [Some(order), None],
+            ..start()
+        };
+        let execute = Change::Execution { side: 0, key: OrderKey { id: 1, generation: 1 }, price_atoms: 100, lots: 1 };
+        let mut work = usize::MAX;
+        let law = economic_review_from(
+            [(initial, ConditionalMass::from_estimate(1.0, Interval::point(1.0)).unwrap())],
+            end_time,
+            ReviewBoundary { scheduled_ns: end_time },
+            |state, _, _, _| Ok(if state.time == opening_time {
+                vec![
+                    Event { mass: 0.5, time: state.time + 1, market: 0, changes: vec![execute, Change::EconomicBbo(Some([101, 102]))] }.into(),
+                    Event { mass: 0.5, time: state.time + 1, market: 0, changes: Vec::new() }.into(),
+                ]
+            } else {
+                vec![Event { mass: 1.0, time: state.time + 1, market: 0, changes: Vec::new() }.into()]
+            }),
+            &economics,
+            &mut work,
+        ).unwrap();
+        let tails = law.economic_fill_tails([2, 1], [150, 250], &mut work).unwrap();
+        assert!(tails.tail[0][0].contains(0.5) && tails.tail[0][1] == Interval::point(0.0));
+        // X moves from 100.5 to 101.5 on the filled branch only.
+        assert!(tails.price[0][0].contains(0.5));
+        assert!(tails.joint[0][0].contains(1.0) && tails.joint[1][0].contains(0.5));
+        assert_eq!(tails.joint[1][1], Interval::point(0.0));
+        let [ef, ef2, efx] = tails.moments(0, 2).unwrap();
+        assert!(ef.contains(0.5) && ef2.contains(0.5) && efx.contains(0.5));
+        assert_eq!(tails.cross_moment([2, 1]).unwrap(), Interval::point(0.0));
     }
 }

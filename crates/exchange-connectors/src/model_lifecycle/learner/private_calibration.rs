@@ -1326,7 +1326,7 @@ enum StepEnd {
 /// retained instead of converting exchange milliseconds to a point time.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExecutionClock {
+pub(super) struct ExecutionClock {
     anchor_ns: i128,
     #[serde(default)]
     receive_ns: Option<u64>,
@@ -1335,7 +1335,7 @@ struct ExecutionClock {
 }
 
 impl ExecutionClock {
-    fn at_cut(state: &State, decided_ns: u64) -> Option<Self> {
+    pub(super) fn at_cut(state: &State, decided_ns: u64) -> Option<Self> {
         let endpoint = "/fapi/v1/time";
         let proof = state.authority_sources.get(endpoint)?;
         if state.authority_faults.contains_key(endpoint)
@@ -1362,7 +1362,7 @@ impl ExecutionClock {
         })
     }
 
-    fn transaction_range_ns(self, transaction_ms: u64) -> Option<[u64; 2]> {
+    pub(super) fn transaction_range_ns(self, transaction_ms: u64) -> Option<[u64; 2]> {
         const NS_PER_MS: i128 = 1_000_000;
         let stamp = i128::from(transaction_ms).checked_mul(NS_PER_MS)?;
         let lower = self.anchor_ns.checked_add(stamp)?
@@ -1377,7 +1377,7 @@ impl ExecutionClock {
     /// Exchange history interval [first_ms, end_ms) whose clock support can
     /// intersect the local exposure. Reconciliation must cover this entire
     /// conservative interval before a non-print label can mature.
-    fn history_window_ms(self, start_ns: u64, end_ns: u64) -> Option<[u64; 2]> {
+    pub(super) fn history_window_ms(self, start_ns: u64, end_ns: u64) -> Option<[u64; 2]> {
         const NS_PER_MS: i128 = 1_000_000;
         if start_ns > end_ns || self.receive_ns.is_none_or(|receive| receive > start_ns)
             || end_ns >= self.valid_until_ns
