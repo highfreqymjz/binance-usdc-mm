@@ -39,7 +39,7 @@
 //! complete turnover that gains).
 
 use super::interval::Interval;
-use super::inventory::SolverWork;
+use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
     EventLaw, JointMark, JointRows, ModelState, Observable, Projection, ReactivePolicy, Representatives,
     RowEconomics, RowStatus, build_rows, mark_successor,
@@ -794,9 +794,16 @@ fn comparison_differences(
 /// Whether a refinement's rebuilt solve confirms it at the same comparison
 /// points (`kernel::refine` module doc): a split must move some action
 /// difference beyond both numerical errors (it resolves what the coarse
-/// leaf hid); a merge must move none beyond them (it is harmless).
+/// leaf hid); a merge must move none beyond them (it is harmless). Neither
+/// may lose a comparison that was read. The caller compares a merge with
+/// the values after the last accepted split (or the first solve), so a
+/// chain of merges cannot accumulate moves that each stay within errors.
 fn confirmed(split: bool, before: &[Option<(f64, f64)>], after: &[Option<(f64, f64)>]) -> bool {
-    if before.len() != after.len() {
+    if before.len() != after.len()
+        // A comparison read before and lost after is a change, whatever the
+        // refinement: never accepted on the others' movement.
+        || before.iter().zip(after).any(|(b, a)| b.is_some() && a.is_none())
+    {
         return false;
     }
     let moved = |b: &Option<(f64, f64)>, a: &Option<(f64, f64)>| match (b, a) {
@@ -806,7 +813,6 @@ fn confirmed(split: bool, before: &[Option<(f64, f64)>], after: &[Option<(f64, f
     if split {
         before.iter().zip(after).any(|(b, a)| moved(b, a) == Some(true))
     } else {
-        // A comparison a merge loses (no longer read) is a change.
         before.iter().zip(after).all(|(b, a)| b.is_none() || moved(b, a) == Some(false))
     }
 }
@@ -982,6 +988,8 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
         *mass /= total;
     }
     let mut cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0usize, usize::saturating_add);
+    // The cached occupancy of every band, the law and its jump buffer.
+    reserve_solver_items::<f64>(work, evaluated.bands.len().saturating_add(3).saturating_mul(n))?;
     let rows_points = points(&evaluated.representatives);
     // L1 error of the law carried into the next piece (probability).
     let mut carried = 0.0_f64;
@@ -1407,7 +1415,21 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                             ranges: &[(u64, u64, ReferencePolicy)], work: &mut dyn SolverWork| -> Result<bool> {
         let mut changed = false;
         let seconds = (inputs.operating_end_ns - inputs.now_ns) as f64 / 1e9;
-        while !inputs.comparisons.is_empty() {
+        if inputs.comparisons.is_empty() {
+            return Ok(false);
+        }
+        // Merges are judged against the values after the last accepted
+        // split (the first solve until one is): no drift by small steps.
+        let mut anchor = match comparison_differences(inputs, evaluated, work) {
+            Ok(anchor) => anchor,
+            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(false),
+            Err(reason) => return Err(reason),
+        };
+        // Rejected proposals may spend at most one complete solve, as
+        // measured (the pieces' solve work), before the refinement ends.
+        let rejected_cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0, usize::saturating_add);
+        let mut rejected_spent = 0usize;
+        loop {
             let report = {
                 let (node, available) = at_cut(evaluated)?;
                 let band = &evaluated.bands[0];
@@ -1435,6 +1457,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             };
             let mut accepted = false;
             for proposal in report.splits.iter().chain(&report.merges) {
+                if rejected_spent >= rejected_cap {
+                    return Ok(changed);
+                }
+                let remaining = work.remaining();
                 let mut refined = frozen(&evaluated.representatives);
                 let (applied, split) = match proposal.refinement {
                     super::kernel::refine::Refinement::Split { leaf, axis, boundary } => (refined.split(leaf, axis, boundary, tick), true),
@@ -1443,9 +1469,16 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 if applied.is_err() {
                     continue;
                 }
-                let (next_disposal, next) = match evaluate_bands(refined, ranges, None, work) {
+                // The disposal is reused while every switched point keeps
+                // its row (`evaluate_bands`): only the ordinary rows change.
+                let (next_disposal, next) = match evaluate_bands(refined, ranges, Some(&*disposal), work) {
                     Ok(next) => next,
-                    Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
+                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
+                    Err(reason) if reason.starts_with("Unknown") => {
+                        // This proposal's rows have an unknown; others may not.
+                        rejected_spent = rejected_spent.saturating_add(remaining.saturating_sub(work.remaining()));
+                        continue;
+                    }
                     Err(reason) => return Err(reason),
                 };
                 let after = match comparison_differences(inputs, &next, work) {
@@ -1453,13 +1486,18 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
                     Err(reason) => return Err(reason),
                 };
-                if confirmed(split, &before, &after) {
+                let reference = if split { &before } else { &anchor };
+                if confirmed(split, reference, &after) {
+                    if split {
+                        anchor = after;
+                    }
                     *disposal = next_disposal;
                     *evaluated = next;
                     changed = true;
                     accepted = true;
                     break;
                 }
+                rejected_spent = rejected_spent.saturating_add(remaining.saturating_sub(work.remaining()));
             }
             if !accepted {
                 break;
@@ -1722,8 +1760,11 @@ mod tests {
         assert!(!confirmed(true, &before, &still));
         assert!(confirmed(false, &before, &still));
         assert!(!confirmed(false, &before, &moved));
-        // A merge that leaves a comparison unread is not harmless.
+        // A merge that leaves a comparison unread is not harmless, and a
+        // split may not lose one either, whatever the others moved.
         let lost = [None, Some((-0.002, 0.001)), None];
         assert!(!confirmed(false, &before, &lost));
+        let lost_moved = [None, Some((0.004, 0.001)), None];
+        assert!(!confirmed(true, &before, &lost_moved));
     }
 }
