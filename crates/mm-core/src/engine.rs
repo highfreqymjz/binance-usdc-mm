@@ -3893,7 +3893,7 @@ impl State {
             crate::control::inventory::ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
         )?;
         crate::control::select::fill_forecasts_of_decision(
-            &inputs, model, control, &self.condition_cache, decision, &mut work,
+            &inputs, model, control, &self.condition_cache, decision, self.label_endpoint_ns(decision), &mut work,
         )
     }
 
