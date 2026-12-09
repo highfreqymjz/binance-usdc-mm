@@ -181,6 +181,8 @@ pub(crate) struct PublishedValue {
     pub operating_end_ns: u64,
     /// Accepted improvement rounds.
     pub improvements: usize,
+    /// The ordinary terminal G at T (§6.2 refresh defect base).
+    switched: Terminal,
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -639,6 +641,9 @@ struct Evaluated {
     pieces: Vec<PublishedPiece>,
     /// The proposal weights of every band (`all_occupancy`), on first use.
     weights: std::cell::OnceCell<Vec<Option<Vec<f64>>>>,
+    /// The value at T after the switch into the disposal (the ordinary
+    /// terminal G): the base of the §6.2 refresh defect.
+    switched: Terminal,
 }
 
 /// Rows of every band on one representation. Each band's build may reach
@@ -669,6 +674,7 @@ fn ordinary_values(
     tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
     let (mut terminal, _, _) = switch_terminal(inputs, &representatives, disposal, work)?;
+    let switched = terminal.clone();
     let total = (inputs.operating_end_ns - inputs.now_ns) as f64;
     let mut pieces = Vec::new();
     for band in bands.iter().rev() {
@@ -680,7 +686,7 @@ fn ordinary_values(
         pieces.extend(band_pieces);
         terminal = next;
     }
-    Ok(Evaluated { representatives, bands, pieces, weights: std::cell::OnceCell::new() })
+    Ok(Evaluated { representatives, bands, pieces, switched, weights: std::cell::OnceCell::new() })
 }
 
 /// Records the observation a reaction policy is asked about; reacts Keep.
@@ -1292,6 +1298,122 @@ fn gamma(terms: usize) -> f64 {
     k / (1.0 - k)
 }
 
+/// Evidence for a background refresh (§6.2): a bound on how far the value
+/// a decision reads at `at_ns` moves when the frozen model is replaced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RefreshEvidence {
+    pub at_ns: u64,
+    /// Span bound of V_new − V̂_old at `at_ns` over the published rows.
+    pub value_change: f64,
+}
+
+impl RefreshEvidence {
+    /// Whether the change can alter a decision: a candidate (its B and the
+    /// ℓ¹ distance ‖w_a − w_0‖₁ of its value weights from the baseline's)
+    /// whose action difference may move across zero, or two candidates
+    /// whose order may swap. A moves by at most ‖w_a − w_0‖₁·change/2.
+    pub(crate) fn may_change(&self, candidates: &[(f64, f64)]) -> bool {
+        let shift = |distance: f64| distance * self.value_change / 2.0 * (1.0 + 4.0 * EPS);
+        candidates.iter().any(|&(b, distance)| b.abs() <= shift(distance))
+            || candidates.iter().enumerate().any(|(i, &(b, distance))| {
+                candidates[i + 1..].iter().any(|&(other, other_distance)| (b - other).abs() <= shift(distance) + shift(other_distance))
+            })
+    }
+}
+
+impl PublishedValue {
+    /// The refresh defect of §6.2 on the same states, references and
+    /// calendar: the old values put into the new frozen equation,
+    /// R_new = Δb + ΔL V_old, on every ordinary band from T back to
+    /// `at_ns`, and the terminal change ΔG at T from the new disposal on
+    /// the same switched points. span(δV) ≤ span(ΔG) + ∫ span(R_new): e^{sL}
+    /// and the normalized calendar jumps are span non-expansive. R_new is
+    /// affine between nodes of the published (piecewise linear) values, so
+    /// the span at the endpoints bounds it, plus (dep_new + dep_old) times
+    /// the read error (the old numerical defect). The read error at
+    /// `at_ns` is added once. None: the new law reaches a state the old
+    /// rows do not have, or the change is not boundable on them — the
+    /// release must be recomputed (§6.2 "不可界定...明确失效/重算").
+    pub(crate) fn refresh_evidence(
+        &self, inputs: &ReleaseInputs<'_>, at_ns: u64, work: &mut dyn SolverWork,
+    ) -> Result<Option<RefreshEvidence>> {
+        if !(inputs.now_ns <= at_ns && at_ns < self.operating_end_ns) || inputs.operating_end_ns != self.operating_end_ns {
+            return Ok(None);
+        }
+        let representatives = frozen(&self.representatives);
+        let n = representatives.leaves.len();
+        let new_disposal = disposal(inputs, &representatives, inputs.budget / 4.0, work)?;
+        let (switched, _, _) = switch_terminal(inputs, &representatives, &new_disposal, work)?;
+        let old = &self.switched;
+        if switched.values.len() != n || (0..n).any(|i| old.available[i] && !switched.available[i]) {
+            return Ok(None);
+        }
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in (0..n).filter(|&i| old.available[i]) {
+            let gap = switched.values[i] - old.values[i];
+            low = low.min(gap);
+            high = high.max(gap);
+        }
+        let mut change = if low <= high { high - low } else { 0.0 }
+            + switched.span_error + old.span_error + switched.enclosure + old.enclosure;
+        let mut read_error = None;
+        for band in &self.bands {
+            if band.end_ns <= at_ns {
+                continue;
+            }
+            let mut scratch = representatives.clone();
+            let new_rows = build_rows(&mut scratch, inputs.law, &band.policy, inputs.economics, None, work)?;
+            if scratch.leaves.len() != n || new_rows.len() != n {
+                return Ok(None);
+            }
+            let (old_rows, new_rows) = (midpoint(&band.rows), midpoint(&new_rows));
+            for piece in self.pieces.iter().filter(|piece| piece.start_ns >= band.start_ns && piece.end_ns <= band.end_ns && piece.end_ns > at_ns) {
+                let available = &piece.values.available;
+                if (0..n).any(|i| available[i] && (new_rows.status[i] != RowStatus::Built
+                    || new_rows.column[new_rows.row_start[i]..new_rows.row_start[i + 1]].iter().any(|&j| !available[j])))
+                {
+                    return Ok(None);
+                }
+                let departure = |rows: &JointRows| (0..n).filter(|&i| available[i]).map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
+                let rates = departure(&new_rows) + departure(&old_rows);
+                // Remaining seconds inside the piece at `at_ns`.
+                let reach = (piece.end_ns - at_ns.max(piece.start_ns)) as f64 / 1e9;
+                let mut grid: Vec<f64> = piece.values.nodes.iter().map(|node| node.seconds).filter(|&s| s < reach).collect();
+                grid.push(reach);
+                work.charge(grid.len().saturating_mul(new_rows.column.len() + old_rows.column.len() + n))?;
+                let mut previous: Option<(f64, f64)> = None;
+                for &seconds in &grid {
+                    let (values, error) = read_piece(piece, seconds);
+                    let (mut r_low, mut r_high, mut magnitude) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+                    for i in (0..n).filter(|&i| available[i]) {
+                        let mut residual = new_rows.reward[i].midpoint() - old_rows.reward[i].midpoint();
+                        for (rows, sign) in [(&new_rows, 1.0), (&old_rows, -1.0)] {
+                            for entry in rows.row_start[i]..rows.row_start[i + 1] {
+                                let term = sign * rows.rate[entry] * (values[rows.column[entry]] - values[i]);
+                                residual += term;
+                                magnitude = magnitude.max(term.abs());
+                            }
+                        }
+                        r_low = r_low.min(residual);
+                        r_high = r_high.max(residual);
+                    }
+                    let span = if r_low <= r_high { r_high - r_low } else { 0.0 }
+                        + 2.0 * rates * error + gamma(new_rows.column.len() + old_rows.column.len() + 4) * 2.0 * magnitude * n as f64;
+                    if let Some((before, before_span)) = previous {
+                        change += (seconds - before) * before_span.max(span);
+                    }
+                    previous = Some((seconds, span));
+                    if piece.start_ns <= at_ns && seconds == reach {
+                        read_error = Some(error);
+                    }
+                }
+            }
+        }
+        let Some(read_error) = read_error else { return Ok(None) };
+        Ok(Some(RefreshEvidence { at_ns, value_change: (change + read_error) * (1.0 + 8.0 * EPS) }))
+    }
+}
+
 /// Build the release (module doc).
 /// The release at the finest span budget the resources reach (§5:
 /// "误差预算按实际动作差分辨率、算术精度和计算资源决定"). The first build
@@ -1550,6 +1672,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         pieces: evaluated.pieces,
         operating_end_ns: inputs.operating_end_ns,
         improvements,
+        switched: evaluated.switched,
     })
 }
 
@@ -1583,6 +1706,7 @@ mod tests {
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
             pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, solve_work: 0 }],
             weights: std::cell::OnceCell::new(),
+            switched: Terminal { values: terminal.clone(), available: vec![true; terminal.len()], span_error: 0.0, enclosure: 0.0 },
         }
     }
 
@@ -1636,5 +1760,15 @@ mod tests {
         let tied = [Integrated { q: 0.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }];
         assert_eq!(common_action(&tied, 0, 1, true), Some(1));
         assert_eq!(common_action(&tied, 0, 1, false), Some(1));
+    }
+
+    /// §6.2: a refresh matters only where the bounded value change can
+    /// move a candidate's B across zero or swap two candidates.
+    #[test]
+    fn refresh_evidence_flags_only_decisions_it_can_change() {
+        let evidence = RefreshEvidence { at_ns: 0, value_change: 0.002 };
+        assert!(evidence.may_change(&[(0.0005, 2.0)]));
+        assert!(!evidence.may_change(&[(0.01, 2.0), (0.003, 1.0)]));
+        assert!(evidence.may_change(&[(0.01, 2.0), (0.0085, 1.0)]));
     }
 }
