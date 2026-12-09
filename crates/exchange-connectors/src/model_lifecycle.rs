@@ -127,10 +127,16 @@ pub struct Timings {
 /// installed control, so every renewal of a window is listed.
 fn control_install_values(
     install_ns: u64,
+    commit: &mm_core::engine::WalCommit,
     control: Option<&mm_core::engine::Encoded<mm_core::control::snapshot::ControlSnapshot>>,
     now_ns: u64,
 ) -> Vec<(&'static str, i128)> {
-    let mut values = vec![("install_ns", i128::from(install_ns))];
+    // The WAL record this installation appended: its sequence and bytes.
+    let mut values = vec![
+        ("install_ns", i128::from(install_ns)),
+        ("wal_sequence", i128::from(commit.sequence)),
+        ("wal_bytes", i128::from(commit.wal_bytes)),
+    ];
     if let Some(encoded) = control {
         let snapshot = encoded.value();
         values.push(("control_encoded_bytes", encoded.json().len() as i128));
@@ -717,7 +723,7 @@ impl Lifecycle {
                         published_model, control.as_ref().map(|(encoded, _)| encoded), now_ns,
                     );
                     match switched {
-                        Ok(_) => {
+                        Ok(commit) => {
                             let switch_ns = elapsed_ns(switch_started);
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
@@ -737,7 +743,7 @@ impl Lifecycle {
                                 ),
                                 model_sha256: Some(model_sha256.clone()),
                                 values: control_install_values(
-                                    switch_ns, control.as_ref().map(|(encoded, _)| encoded), now_ns,
+                                    switch_ns, &commit, control.as_ref().map(|(encoded, _)| encoded), now_ns,
                                 ),
                             });
                         }
@@ -818,7 +824,7 @@ impl Lifecycle {
             // verified is tried again each turn: the attempt checks, and
             // copies nothing of the snapshot until it is accepted.
             match engine.install_control(encoded, now_ns) {
-                Ok(_) => {
+                Ok(commit) => {
                     let install_ns = elapsed_ns(install_started);
                     self.note_control_bytes(encoded);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
@@ -830,7 +836,7 @@ impl Lifecycle {
                         phase: self.phase(engine.state()),
                         detail: "control snapshot installed".into(),
                         model_sha256: Some(model_sha256.clone()),
-                        values: control_install_values(install_ns, Some(encoded), now_ns),
+                        values: control_install_values(install_ns, &commit, Some(encoded), now_ns),
                     });
                 }
                 Err(reason) => self.note_refusal(format!("control snapshot refused: {reason}"), notes),
