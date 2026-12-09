@@ -826,7 +826,47 @@ pub struct ExecutionLaw {
     /// (Unknown) before the Learner observed any market move of the best.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touch_depth: Option<TouchDepthLaw>,
+    /// The delay of an own fill's private report after the public print
+    /// that filled it. None (Unknown) before any own fill was paired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_delay: Option<ReportDelayLaw>,
     pub evidence: ExecutionEvidence,
+}
+
+/// The private report clock of own fills (final design §3, late reports),
+/// measured on the Core clock from the committed public print that holds
+/// the own trade to the committed private fill: the share of reports at or
+/// before their print (`immediate`) and, for the others, an exponential
+/// clock of the same mean delay (`delayed_seconds` over the delayed
+/// reports; the declared clock approximation, as for the Mark clock).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportDelayLaw {
+    pub reports: u64,
+    pub immediate: u64,
+    pub delayed_seconds: f64,
+}
+
+impl ReportDelayLaw {
+    pub fn validate(&self) -> Result<()> {
+        if self.reports == 0 || self.immediate > self.reports
+            || !(self.delayed_seconds.is_finite() && self.delayed_seconds >= 0.0)
+            || ((self.immediate < self.reports) != (self.delayed_seconds > 0.0))
+        {
+            return Err("invalid fill report delay law".into());
+        }
+        Ok(())
+    }
+
+    pub fn immediate_share(&self) -> f64 {
+        self.immediate as f64 / self.reports as f64
+    }
+
+    /// Reports per second of a delayed report; None when every report
+    /// came with its print.
+    pub fn rate(&self) -> Option<f64> {
+        (self.immediate < self.reports).then(|| (self.reports - self.immediate) as f64 / self.delayed_seconds)
+    }
 }
 
 /// The public law of the external whole lots displayed at the best level

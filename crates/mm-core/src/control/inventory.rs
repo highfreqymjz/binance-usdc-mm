@@ -773,6 +773,7 @@ impl InventoryBoundary {
             deferred: [None, None],
             awaiting_receipt: [None, None],
             sent_ns: [None, None],
+            unreported: [None; 2],
             fills: [0, 0],
             inventory: state.inventory_lots,
             booked_funding: None,

@@ -4,6 +4,7 @@
 //! from an immutable snapshot and hands the release back to the lifecycle.
 mod exit_value;
 mod touch_depth;
+mod report_delay;
 mod private_calibration;
 mod queue_entry;
 
@@ -1756,6 +1757,7 @@ impl ExecutionStatistics {
             // Attached by the host from the disposal depth statistics.
             disposal_depth: None,
             touch_depth: None,
+            report_delay: None,
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
                 fills: self.fills,
@@ -4379,6 +4381,9 @@ pub(super) struct LearnerState {
     /// The public law of the external lots at a new best level.
     #[serde(default)]
     touch_depth: touch_depth::TouchDepthStatistics,
+    /// The private report clock of own fills.
+    #[serde(default)]
+    report_delay: report_delay::ReportDelayStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4624,6 +4629,7 @@ impl LearnerState {
         self.funding_forecast_calibration.observe(sequence, &hash, before, after, event)?;
         self.exit_depth.observe(after);
         self.touch_depth.observe(after);
+        self.report_delay.observe(after, event);
         TerminalDisposalObservation::observe(
             &mut self.terminal_disposal, sequence, hash, previous, before, after, event, &execution.entry,
         );
@@ -5168,6 +5174,7 @@ impl ControlSolver {
                         .map(|mut law| {
                             law.disposal_depth = current.exit_depth.published();
                             law.touch_depth = current.touch_depth.published();
+                            law.report_delay = current.report_delay.published();
                             law
                         })
                 }

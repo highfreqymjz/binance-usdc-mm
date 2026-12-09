@@ -2555,6 +2555,7 @@ mod private_projection_tests {
             deferred: [None; 2],
             awaiting_receipt: [None; 2],
             sent_ns: [None; 2],
+            unreported: [None; 2],
             fills: [0; 2],
             inventory: 0,
             booked_funding: None,
@@ -2857,6 +2858,7 @@ mod end_to_end_tests {
             fee_residual: FeeResidualLaw::ZERO,
             disposal_depth: None,
             touch_depth: None,
+            report_delay: None,
             confirmation_latency: Some(latency),
             evidence: ExecutionEvidence {
                 attempts: 0, fills: 0, partial_fills: 0, cancels: 0, rejections: 0,

@@ -148,6 +148,8 @@ pub(crate) struct ProductionLaw<'a> {
     pub disposal: Option<&'a crate::control::model::DisposalDepthLaw>,
     /// The external lots at a new best level.
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
+    /// The private report clock of own fills.
+    pub report: Option<&'a crate::control::model::ReportDelayLaw>,
 }
 
 pub(crate) struct OwnedProductionLaw<'a> {
@@ -162,6 +164,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub phases: [std::result::Result<PhaseLaw, String>; 3],
     pub disposal: Option<&'a crate::control::model::DisposalDepthLaw>,
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
+    pub report: Option<&'a crate::control::model::ReportDelayLaw>,
 }
 
 impl OwnedProductionLaw<'_> {
@@ -178,6 +181,7 @@ impl OwnedProductionLaw<'_> {
             phases: self.phases.clone(),
             disposal: self.disposal,
             touch: self.touch,
+            report: self.report,
         }
     }
 }
@@ -238,6 +242,7 @@ impl<'a> ProductionLaw<'a> {
             phases,
             disposal: model.execution.disposal_depth.as_ref(),
             touch: model.execution.touch_depth.as_ref(),
+            report: model.execution.report_delay.as_ref(),
         }))
     }
 }
@@ -265,7 +270,10 @@ impl ProductionLaw<'_> {
             // depth at or better than a limit price.
             return Err("Unknown: the disposal depth law does not resolve a limited reduction by price".into());
         }
-        let lots = requested.lots;
+        // Reduce-only: the venue caps the order at the position (the
+        // actual one; the Trader may not yet have seen every fill).
+        let reducible = if side == 1 { state.core.inventory.max(0) } else { state.core.inventory.min(0).saturating_neg() };
+        let lots = requested.lots.min(reducible.unsigned_abs());
         // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
         let outcomes = law.sweep(1 - side, lots)?;
         let mut phases = state.phase;
@@ -557,6 +565,65 @@ pub(crate) fn installation(
 }
 
 impl ProductionLaw<'_> {
+    /// The private reports of unreported own fills, one clock per side.
+    fn reports(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+        for side in 0..2 {
+            if state.core.unreported[side].is_none() {
+                continue;
+            }
+            let law = self.report.ok_or("Unknown: no fill report clock")?;
+            let rate = law.rate().ok_or("an unreported fill under a law whose reports all come with the print")?;
+            out.push(PredictedEvent { rate, marks: vec![JointMark {
+                probability: 1.0, changes: vec![Change::Report { side }], condition: state.core.market, phase: None, observed: true,
+            }] });
+        }
+        Ok(())
+    }
+
+    /// A mark that fills an own order: its report comes with the print with
+    /// the law's immediate share (the report carries the cumulative executed
+    /// quantity, so it reports every unreported fill of the side), and is
+    /// delayed otherwise.
+    fn report_split(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>) -> Result<()> {
+        let mut next = state.core;
+        for &change in &mark.changes {
+            if let Change::EconomicBbo(bbo) = change {
+                next.economic_bbo_atoms = bbo;
+            } else if !matches!(change, Change::OfficialMark { .. }) {
+                next.apply_change([0; 2], change)?;
+            }
+        }
+        let filled: Vec<usize> = (0..2).filter(|&side| {
+            next.unreported[side].map(|unreported| unreported.lots) > state.core.unreported[side].map(|unreported| unreported.lots)
+        }).collect();
+        if filled.is_empty() {
+            out.push(mark);
+            return Ok(());
+        }
+        let law = self.report.ok_or("Unknown: no fill report clock")?;
+        let immediate = law.immediate_share();
+        let mut variants = vec![mark];
+        for side in filled {
+            let mut split = Vec::with_capacity(variants.len() * 2);
+            for variant in variants {
+                if immediate > 0.0 {
+                    let mut now = variant.clone();
+                    now.probability *= immediate;
+                    now.changes.push(Change::Report { side });
+                    split.push(now);
+                }
+                if immediate < 1.0 {
+                    let mut later = variant;
+                    later.probability *= 1.0 - immediate;
+                    split.push(later);
+                }
+            }
+            variants = split;
+        }
+        out.extend(variants);
+        Ok(())
+    }
+
     /// α (lots/s) and κ (1/s per lot) of one side's best level.
     fn level_rates(&self, side: usize) -> Result<(f64, f64)> {
         let law = self.queue.ok_or("Unknown: no displayed level law")?;
@@ -739,12 +806,18 @@ impl EventLaw for ProductionLaw<'_> {
             out.push(law.event(bbo, state.core.market)?);
         }
         self.commands(state, out)?;
-        // Every mark's displayed levels, completed in place.
+        self.reports(state, out)?;
+        // Every mark's displayed levels and fill reports, completed in place.
         let mut marks = Vec::new();
+        let mut completed = Vec::new();
         for event in &mut out[first..] {
             marks.clear();
             for mark in std::mem::take(&mut event.marks) {
-                self.complete(state, mark, &mut marks, 0)?;
+                completed.clear();
+                self.complete(state, mark, &mut completed, 0)?;
+                for mark in completed.drain(..) {
+                    self.report_split(state, mark, &mut marks)?;
+                }
             }
             event.marks = std::mem::take(&mut marks);
             normalize(&mut event.marks)?;
@@ -812,6 +885,7 @@ mod tests {
             phases: [Err("Unknown: test".into()), Err("Unknown: test".into()), Err("Unknown: test".into())],
             disposal: None,
             touch: None,
+            report: None,
         }
     }
 
@@ -1037,6 +1111,44 @@ mod tests {
         }).unwrap())).collect();
         assert_eq!(moved, vec![(0.5, [98, 101]), (0.5, [99, 101])]);
         assert!(marks.iter().all(|mark| matches!(mark.changes.last(), Some(Change::LevelSet { side: 0, lots: 4 }))));
+    }
+
+    /// A print that fills an own order is reported with it at the law's
+    /// immediate share and later otherwise; until the report the Trader
+    /// sees the order and the position as before the fill, and the report
+    /// clock runs at the law's delayed rate.
+    #[test]
+    fn own_fills_are_reported_on_the_private_clock() {
+        use crate::control::kernel::generator::Observable;
+        use crate::control::kernel::joint_fill::Order;
+        use crate::control::model::ReportDelayLaw;
+        use crate::joint::control::OrderKey;
+        let report = ReportDelayLaw { reports: 3, immediate: 1, delayed_seconds: 2.0 };
+        let rows = rows();
+        let aligned = response(2.0, 0.0);
+        let mut production = law(&rows, &aligned);
+        production.report = Some(&report);
+        let mut state = flat();
+        let order = Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 2 };
+        state.core.orders[0] = Some(order);
+        let print = JointMark {
+            probability: 1.0, changes: vec![Change::Serve { side: 0, price_ticks: 100, lots: 1 }], condition: 0, phase: None, observed: true,
+        };
+        let mut marks = Vec::new();
+        production.report_split(&state, print, &mut marks).unwrap();
+        assert_eq!(marks.len(), 2);
+        assert!((marks[0].probability - 1.0 / 3.0).abs() < 1e-15 && matches!(marks[0].changes.last(), Some(Change::Report { side: 0 })));
+        assert!((marks[1].probability - 2.0 / 3.0).abs() < 1e-15 && marks[1].changes.len() == 1);
+        let mut later = state;
+        later.core.apply_change([0; 2], marks[1].changes[0]).unwrap();
+        assert_eq!(later.core.inventory, 1);
+        let seen = Observable::of(&later);
+        assert_eq!((seen.inventory, seen.orders[0].map(|order| order.remaining)), (0, Some(2)));
+        let mut events = Vec::new();
+        production.reports(&later, &mut events).unwrap();
+        assert!(matches!(events.as_slice(), [event] if event.rate == 1.0 && matches!(event.marks[0].changes[0], Change::Report { side: 0 })));
+        production.report = None;
+        assert!(production.reports(&later, &mut Vec::new()).unwrap_err().starts_with("Unknown"));
     }
 
     /// Rows from the production law: a flat state whose trade marks are

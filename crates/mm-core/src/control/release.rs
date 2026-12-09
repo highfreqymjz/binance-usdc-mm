@@ -107,6 +107,7 @@ impl ReactivePolicy for DisposalPolicy {
 pub(crate) fn settled(class: &ClassKey) -> bool {
     class.inventory == 0 && class.duties.iter().all(|duty| {
         !duty.working && duty.in_flight.is_none() && duty.effect_known.is_none() && duty.waiting.is_none()
+            && !duty.unreported
     })
 }
 

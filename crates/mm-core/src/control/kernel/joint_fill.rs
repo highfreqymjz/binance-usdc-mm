@@ -51,6 +51,11 @@ pub(crate) struct State {
     /// (a released intent): its answer clock starts there. A command
     /// already in flight at the opening cut is anchored by the Core cut.
     pub sent_ns: [Option<[u64; 2]>; 2],
+    /// Own fills that have happened but whose private report has not
+    /// arrived (final design §3: "迟到回报按真实时间/代际条件更新"): the
+    /// Trader still sees the order as it last saw it. Economic effects
+    /// (inventory, cash) occur at the fill.
+    pub unreported: [Option<Unreported>; 2],
     /// Bid and ask fills since this propagation's initial cut.
     pub fills: [u64; 2],
     pub inventory: i64,
@@ -63,6 +68,14 @@ pub(crate) struct State {
     /// Keeping it on each branch preserves its dependence on the continuing
     /// portfolio. Its interval includes conditional fees and Funding.
     pub trading_cash_change: TradingCashChange,
+}
+
+/// The order as the Trader last saw it and the lots of that order (any of
+/// its generations) filled since, unreported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Unreported {
+    pub view: Order,
+    pub lots: u64,
 }
 
 /// A finite interval with canonical endpoint identities for frontier keys.
@@ -165,6 +178,8 @@ pub(crate) enum Change {
     /// level after a touch change), added to, or removed from (lots that
     /// left without a trade or were served at the touch, external part).
     LevelSet { side: usize, lots: u64 },
+    /// The private report of a side's unreported fills arrives.
+    Report { side: usize },
     LevelAdd { side: usize, lots: u64 },
     LevelRemove { side: usize, lots: u64 },
     /// Identified removal ahead of the working order at this passive level.
@@ -305,6 +320,7 @@ impl State {
 
     pub(crate) fn settled(&self) -> bool {
         self.orders == [None; 2]
+            && self.unreported == [None; 2]
             && self.pending == [None; 2]
             && self.deferred == [None; 2]
             && self.awaiting_receipt == [None; 2]
@@ -341,6 +357,17 @@ impl State {
         }
     }
 
+    /// An accepted answer to a command on the order carries the order's
+    /// cumulative executed quantity: the side's unreported fills of that
+    /// order are reported with it. A rejection carries none.
+    fn receipt_reports_fills(&mut self, side: usize, command: PendingCommand, outcome: CommandOutcome) {
+        if outcome != CommandOutcome::Rejected
+            && self.unreported[side].is_some_and(|unreported| unreported.view.key.id == command.key.id)
+        {
+            self.unreported[side] = None;
+        }
+    }
+
     fn resolve_dependencies(&mut self, predecessor: u64, confirmed: bool) {
         for side in 0..self.deferred.len() {
             let Some(deferred) = &mut self.deferred[side] else {
@@ -368,6 +395,13 @@ impl State {
         let side = match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. }
             | Change::FundingRateSupport { .. } => return Ok(None),
+            Change::Report { side } => {
+                let unreported = self.unreported.get_mut(side).ok_or("unknown side of a fill report")?;
+                if unreported.take().is_none() {
+                    return Err("a fill report with no unreported fill".into());
+                }
+                return Ok(None);
+            }
             Change::LevelSet { side, lots } | Change::LevelAdd { side, lots } | Change::LevelRemove { side, lots } => {
                 let level = self.touch_lots.get_mut(side).ok_or("unknown side of a displayed level")?;
                 *level = Some(match change {
@@ -409,7 +443,7 @@ impl State {
         }
         match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. }
-            | Change::FundingRateSupport { .. } | Change::LevelSet { .. }
+            | Change::FundingRateSupport { .. } | Change::LevelSet { .. } | Change::Report { .. }
             | Change::LevelAdd { .. } | Change::LevelRemove { .. } => unreachable!(),
             Change::Reduction { command, filled_lots, cost_ticks, .. } => {
                 let pending = self.pending[side]
@@ -441,7 +475,11 @@ impl State {
                     .filter(|deferred| deferred.command.id == command.id);
                 if self.pending[side].is_some()
                     || self.deferred[1 - side].is_some_and(|waiting| waiting.command.id == command.id)
-                    || !command.matches_working(*order)
+                    || !(command.matches_working(*order)
+                        // A command the Trader sends to an order it still
+                        // sees, whose fill is unreported.
+                        || (order.is_none() && command.kind != CommandKind::Post && command.kind != CommandKind::Reduce
+                            && command.matches_working(self.unreported[side].map(|unreported| unreported.view))))
                     || !command.has_valid_intent()
                     || command.replacement.is_some_and(|requested| requested.lots == 0)
                     || deferred.is_some_and(|deferred| {
@@ -491,6 +529,19 @@ impl State {
                 };
                 let key = working.key;
                 let price_ticks = working.price_ticks;
+                // An identified execution is the report itself; model
+                // service is reported later (`Change::Report`).
+                if fill > 0 && execution_price_atoms.is_none() {
+                    // The view stays the order the Trader last saw; fills of
+                    // a later generation of the same order add to the lots
+                    // its next report carries.
+                    let view = *working;
+                    let unreported = self.unreported[side].get_or_insert(Unreported { view, lots: 0 });
+                    if unreported.view.key.id != key.id {
+                        return Err("Unknown: fills of two orders unreported on one side".into());
+                    }
+                    unreported.lots = unreported.lots.checked_add(fill).ok_or("unreported fill overflow")?;
+                }
                 working.remaining -= fill;
                 if self.awaiting_receipt[side].is_none()
                     && let Some(command) = &mut self.pending[side]
@@ -582,6 +633,7 @@ impl State {
                 if matches!(change, Change::Resolve { .. }) {
                     self.pending[side] = None;
                     self.sent_ns[side] = None;
+                    self.receipt_reports_fills(side, pending, outcome);
                     self.resolve_dependencies(command, outcome != CommandOutcome::Rejected);
                 } else {
                     self.awaiting_receipt[side] = Some(AwaitingReceipt {
@@ -599,9 +651,10 @@ impl State {
                         "joint receipt precedes its outcome or belongs to another command".into(),
                     );
                 }
-                self.pending[side] = None;
+                let pending = self.pending[side].take().expect("checked above");
                 self.sent_ns[side] = None;
                 self.awaiting_receipt[side] = None;
+                self.receipt_reports_fills(side, pending, receipt.outcome);
                 self.resolve_dependencies(command, receipt.outcome != CommandOutcome::Rejected);
             }
         }
@@ -2463,6 +2516,7 @@ pub(super) mod tests {
             deferred: [None; 2],
             awaiting_receipt: [None; 2],
             sent_ns: [None; 2],
+            unreported: [None; 2],
             fills: [0; 2],
             inventory: 0,
             booked_funding: None,
@@ -2788,6 +2842,10 @@ pub(super) mod tests {
         assert!(state.apply([state.time; 2], effect).is_err());
         assert_eq!(state, filled);
         state.apply([state.time; 2], Change::Resolve { side: 0, command: 7, effect: Effect::Reject }).unwrap();
+        // A rejection carries no executed quantity: the fill stays
+        // unreported until its own report.
+        assert!(!state.settled() && state.unreported[0].is_some_and(|unreported| unreported.lots == 1));
+        state.apply([state.time; 2], Change::Report { side: 0 }).unwrap();
         assert!(state.settled());
         assert_eq!(state.inventory, 1);
     }

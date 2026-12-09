@@ -87,7 +87,20 @@ impl Observable {
     pub(crate) fn of(state: &ModelState) -> Self {
         let core = &state.core;
         let mut orders = core.orders;
+        let mut inventory = core.inventory;
         for side in 0..2 {
+            // Unreported fills: the Trader still sees the order as it last
+            // saw it, and the position before them.
+            if let Some(unreported) = core.unreported[side] {
+                let lots = i64::try_from(unreported.lots).unwrap_or(i64::MAX);
+                inventory = if side == 0 { inventory.saturating_sub(lots) } else { inventory.saturating_add(lots) };
+                orders[side] = Some(match orders[side] {
+                    Some(order) if order.key.id == unreported.view.key.id => joint_fill::Order {
+                        remaining: order.remaining.saturating_add(unreported.lots), ..order
+                    },
+                    _ => unreported.view,
+                });
+            }
             if core.awaiting_receipt[side].is_some() {
                 orders[side] = None;
             }
@@ -99,7 +112,7 @@ impl Observable {
         }
         Self {
             condition: core.market,
-            inventory: core.inventory,
+            inventory,
             economic_bbo_atoms: core.economic_bbo_atoms,
             touch_lots: core.touch_lots,
             official_mark_exact_atoms: core.official_mark_exact_atoms,
@@ -159,6 +172,8 @@ pub(crate) struct SideDuty {
     pub in_flight: Option<CommandShape>,
     pub effect_known: Option<joint_fill::CommandOutcome>,
     pub waiting: Option<CommandShape>,
+    /// Fills of the side whose report has not arrived.
+    pub unreported: bool,
 }
 
 /// A class of states that never mix: the order/command structure of both
@@ -189,6 +204,7 @@ impl ClassKey {
             in_flight: core.pending[side].map(|command| shape(command.kind)),
             effect_known: core.awaiting_receipt[side].map(|receipt| receipt.outcome),
             waiting: core.deferred[side].map(|waiting| shape(waiting.command.kind)),
+            unreported: core.unreported[side].is_some(),
         };
         Self {
             duties: [duty(0), duty(1)],
@@ -489,16 +505,6 @@ fn apply_mark(
             }
             Change::FundingRateSupport { .. } => {
                 return Err("Funding settlements are calendar jumps of the value equation, not event marks".into());
-            }
-            Change::Serve { .. } | Change::ServeGeneration { .. } => {
-                // Public service at the level: it consumes the queue ahead.
-                // A service that reaches the own order fills it before the
-                // private report arrives; the report clock of own fills is
-                // not modelled, so such a successor is Unknown rather than
-                // leaking the fill to the policy at service time.
-                if next.apply_change([0; 2], change)?.is_some() {
-                    return Err("Unknown: own fill report latency is not modelled".into());
-                }
             }
             Change::Reduction { side, filled_lots, cost_ticks, .. } => {
                 // Priced against X before the position moves.
@@ -997,6 +1003,7 @@ pub(crate) mod tests {
             deferred: [None; 2],
             awaiting_receipt: [None; 2],
             sent_ns: [None; 2],
+            unreported: [None; 2],
             fills: [0; 2],
             inventory: 0,
             booked_funding: None,

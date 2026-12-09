@@ -261,6 +261,7 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         deferred,
         awaiting_receipt,
         sent_ns: [None; 2],
+        unreported: [None; 2],
         fills: [0; 2],
         inventory: cut.inventory_lots,
         booked_funding: None,
