@@ -1083,39 +1083,42 @@ impl Integrated {
 /// integrate over the hidden states first, then maximize — max E[Q], never
 /// E[max Q] (a maximum per hidden state the Trader cannot see). Only plans
 /// valued at every hidden state (`count`) compete. Strict: the decision's
-/// own rule on the decision's own numbers — A and ε_num against the
-/// present plan from `decide::advantage`, B = A − ε, the largest positive
-/// B, ties to the first in the stable legal order (the same rule as
-/// `decide::choose`, whose argument is the cut's joint `Candidate`, not a
-/// relative reaction). Not strict: the largest Q, the present plan
-/// included, ties first. `plans` is in first-enumerated order.
+/// own numbers and rule — A and ε_num against the present plan from
+/// `decide::advantage`, chosen by `decide::choose_by_advantage` (the one
+/// implementation the live decision uses). Not strict: the largest Q, the
+/// present plan included, ties first. `plans` is in first-enumerated order.
 fn common_action(
     plans: &[Integrated], present: usize, count: usize, strict: bool, span_error: f64,
 ) -> Result<Option<usize>> {
     let Some(base) = plans.get(present).filter(|base| base.seen == count).and_then(|base| base.value(span_error)) else {
         return Ok(None);
     };
+    if strict {
+        // The decision's own rule (`decide::choose_by_advantage`, which
+        // `decide::choose` calls): (A, ε) against the present plan, in the
+        // stable legal order; the first largest B = A − ε > 0.
+        let mut indices = Vec::with_capacity(plans.len());
+        let mut items = Vec::with_capacity(plans.len());
+        for (i, plan) in plans.iter().enumerate() {
+            if i == present || plan.seen != count {
+                continue;
+            }
+            let Some(value) = plan.value(span_error) else { continue };
+            indices.push(i);
+            items.push(super::decide::advantage(&value, &base)?);
+        }
+        return Ok(super::decide::choose_by_advantage(items).map(|chosen| indices[chosen]));
+    }
+    // Not strict: the largest integrated Q, the present plan included,
+    // ties to the first.
     let mut best: Option<(usize, f64)> = None;
     for (i, plan) in plans.iter().enumerate() {
         if plan.seen != count {
             continue;
         }
         let Some(value) = plan.value(span_error) else { continue };
-        let score = if strict {
-            if i == present {
-                continue;
-            }
-            let (advantage, error) = super::decide::advantage(&value, &base)?;
-            let bound = advantage - error;
-            if !(bound > 0.0) {
-                continue;
-            }
-            bound
-        } else {
-            value.q
-        };
-        if best.is_none_or(|(_, top)| score > top) {
-            best = Some((i, score));
+        if best.is_none_or(|(_, top)| value.q > top) {
+            best = Some((i, value.q));
         }
     }
     Ok(best.map(|(i, _)| i))
