@@ -280,18 +280,25 @@ struct CutSizes<'a, 'b> {
 }
 
 impl SizeRule for CutSizes<'_, '_> {
+    /// The venue's rule (`release::VenueSizes`, the one the release's
+    /// reference reactions use) narrowed by the cut: the mandate's Post
+    /// capacity, and for an Amend the order's fills, which count in the
+    /// venue's total (least and most both less what it filled).
     fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)> {
-        let price_atoms = price_ticks.checked_mul(self.cut.tick_atoms).ok_or("candidate price overflow")?;
-        let least = u64::try_from(self.cut.contract.minimum_post_lots(price_atoms)?)
-            .map_err(|_| "negative venue minimum lots")?;
+        let venue = super::release::VenueSizes { contract: self.cut.contract, tick_atoms: self.cut.tick_atoms };
+        let (least, most) = venue.sizes(side, price_ticks, amend)?;
         let capacity = if side == 0 { self.cut.bid_lots } else { self.cut.ask_lots };
         let capacity = capacity.map_or(0, |lots| u64::try_from(lots.max(0)).unwrap_or(0));
         if amend {
             // The replacement may add the side's Post capacity to what the
             // order has left.
-            return Ok((least.saturating_sub(self.filled[side]).max(1), self.remaining[side].saturating_add(capacity)));
+            let filled = self.filled[side];
+            return Ok((
+                least.saturating_sub(filled).max(1),
+                self.remaining[side].saturating_add(capacity).min(most.saturating_sub(filled)),
+            ));
         }
-        Ok((least, capacity))
+        Ok((least, capacity.min(most)))
     }
 }
 
@@ -524,6 +531,63 @@ fn visit_staged(
     }
 }
 
+/// The comparison points of a residual refinement at the cut
+/// (`kernel::refine::propose`): per legal plan, its post-decision law S_a
+/// against the baseline's S_a0 (Keep/Wait), both from the same `StageCut`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Comparisons {
+    /// One per staged plan after the baseline, in the enumeration's order.
+    pub points: Vec<super::kernel::refine::Comparison>,
+    /// Plans not staged, with the reason: Unknown dependencies, and plans
+    /// the quota or `legal` refuse.
+    pub omitted: Vec<(Candidate, String)>,
+    /// The resource that ended the enumeration before every plan was
+    /// visited: the points before it stand.
+    pub search_ended: Option<String>,
+    pub coverage: Coverage,
+}
+
+/// Every legal plan at the cut paired with the baseline (`Comparisons`),
+/// by the same enumeration and staging as the decision (`visit_staged`).
+/// The baseline's Unknown is an error; a plan's Unknown omits only it; the
+/// resources end the enumeration with the points so far. Each point's two
+/// laws are admitted against `work` before they are retained.
+pub(crate) fn comparisons(
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
+) -> Result<Comparisons> {
+    let mut out = Comparisons::default();
+    let mut baseline: Option<Vec<(ModelState, f64)>> = None;
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, legal, work, &mut |plan, work| {
+        match plan {
+            StagedPlan::Omitted(candidate, reason) => {
+                let extra = candidate_heap_bytes(&candidate) + reason.capacity();
+                reserve_selection_entry(&mut out.omitted, extra, work)?;
+                out.omitted.push((candidate, reason));
+                Ok(false)
+            }
+            StagedPlan::Staged(candidate, staged) => {
+                let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a comparison stages one cut")?;
+                match &baseline {
+                    None if candidate.plan.commands.is_empty() => {
+                        baseline = Some(staged.states);
+                        Ok(true)
+                    }
+                    None => Err("the first candidate is not the baseline".into()),
+                    Some(base) => {
+                        let item = std::mem::size_of::<(ModelState, f64)>();
+                        reserve_selection_entry(&mut out.points, (staged.states.len() + base.len()) * item, work)?;
+                        out.points.push(super::kernel::refine::Comparison { action: staged.states, baseline: base.clone() });
+                        Ok(true)
+                    }
+                }
+            }
+        }
+    })?;
+    out.search_ended = ended;
+    out.coverage = coverage;
+    Ok(out)
+}
+
 /// The decision exposure a release serves: the post-submission states of
 /// every legal plan at the cut, each plan's law with weight one. An
 /// enumeration ended by the resources is the release's error.
@@ -729,15 +793,26 @@ pub(crate) fn refine_condition_partition(
     let (mut selection, mut leaves, mut cost) = coarse;
     loop {
         let mut best: Option<(f64, Selection, crate::control::condition::ConditionLeaves)> = None;
-        for (leaf, axis, threshold) in leaves.quantile_splits(parameters)? {
+        let candidates = match leaves.quantile_splits(parameters, work) {
+            Ok(candidates) => candidates,
+            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+            Err(reason) => return Err(reason),
+        };
+        for (leaf, axis, threshold) in candidates {
             let Some(left) = work.time_left() else { break };
             if left < cost.saturating_mul(3) {
                 break;
             }
+            // A candidate's cost is its re-segmentation and its solve.
+            let began = std::time::Instant::now();
             let mut split = leaves.clone();
-            split.split(parameters, leaf, axis, threshold)?;
-            let (solved, spent) = solve(&split.partition(), work);
-            cost = spent;
+            match split.split(parameters, leaf, axis, threshold, work) {
+                Ok(_) => {}
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                Err(reason) => return Err(reason),
+            }
+            let (solved, _) = solve(&split.partition(), work);
+            cost = began.elapsed();
             let Ok((refined, refined_leaves)) = solved else { continue };
             let gain = action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
             if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
@@ -1042,7 +1117,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         state.core.inventory = 1;
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
         for working_bid in [false, true] {
             if working_bid {
                 state.core.orders[0] = Some(joint_fill::Order {
@@ -1067,7 +1142,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
         let mut work = usize::MAX;
         let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
         let visit = |known: &[RelativeCommand]| {

@@ -2,14 +2,14 @@
 //! bounds, including the Learner-selected inventory reference policy.
 use super::interval::Interval;
 use super::inventory::InventoryBoundary;
-use super::mark_risk::{MarkVariation, OfficialMarkRiskEvidence};
+use super::mark_risk::OfficialMarkRiskEvidence;
 use super::model::{Model, Watermark, is_sha256};
 use super::reward::OperatingConstraints;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 99;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 101;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -149,10 +149,10 @@ impl LocalContinuation {
         };
         #[allow(clippy::type_complexity)]
         fn mark(continuation: &LocalContinuation)
-            -> Option<(i64, MarkVariation, &Option<crate::joint::response::PriceResponse>, &Option<String>)>
+            -> Option<(i64, &Option<crate::joint::response::PriceResponse>, &Option<String>)>
         {
             continuation.official_mark_risk.as_ref()
-                .map(|mark| (mark.tick_atoms, mark.variation, &mark.price_response, &mark.price_response_unavailable))
+                .map(|mark| (mark.tick_atoms, &mark.price_response, &mark.price_response_unavailable))
         }
         let boundary = &self.inventory_boundary;
         let next_boundary = &fresh.inventory_boundary;

@@ -2827,10 +2827,14 @@ impl State {
         let account = self.control_account_cut(now_ns)?;
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let tick = cut.tick_atoms;
+        // The venue's size rule: reference reactions in the release and
+        // live decisions admit the same legal sizes.
+        let venue_sizes = release::VenueSizes { contract, tick_atoms: tick };
         let domain = reference::Domain {
             quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
             maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
             depth: None,
+            sizes: &venue_sizes,
         };
         // The official Maker schedule with the private booked-fee residual
         // measured under it (final design §12); a residual measured under
@@ -4048,7 +4052,7 @@ impl State {
             None
         };
         let economic_observation = Some(economic_observation);
-        let reevaluate_ns = Self::next_window_reset_ns(&inputs, now_ns)
+        let reevaluate_ns = Self::next_window_reset_ns(&inputs, now_ns)?
             .map_or(review_ns, |reset| reset.min(review_ns));
         Ok(DecisionRecord {
             reevaluate_ns,
@@ -4084,19 +4088,27 @@ impl State {
         {
             oldest = oldest.min(ticker.receive_ns);
         }
-        oldest.saturating_add(model.support.maximum_market_age_ns)
+        // Core keeps a fact fresh while now − received ≤ age, so the cut
+        // applies through received + age inclusive: it lapses one
+        // nanosecond later.
+        oldest.saturating_add(model.support.maximum_market_age_ns).saturating_add(1)
     }
 
     /// The next reset of a request window in use (`WindowState::to_reset_ms`,
     /// an upper bound on the true reset). A reset only adds request
     /// capacity: it never invalidates a decision, but it may make a plan
     /// legal that was not, so a new decision is due then.
-    fn next_window_reset_ns(inputs: &crate::control::select::ControlInputs<'_>, now_ns: u64) -> Option<u64> {
-        inputs.request_windows.as_ref().ok().into_iter().flatten()
+    /// Request windows the cut cannot read leave the next legal change of
+    /// the command set unknown: the decision is Unknown, not one that
+    /// ignores the windows.
+    fn next_window_reset_ns(inputs: &crate::control::select::ControlInputs<'_>, now_ns: u64) -> Result<Option<u64>> {
+        let windows = inputs.request_windows.as_ref()
+            .map_err(|reason| format!("Unknown: request windows unavailable at the decision cut: {reason}"))?;
+        Ok(windows.iter()
             .filter(|window| window.state.to_reset_ms > 0
                 && (window.state.remaining < window.state.capacity || window.state.in_flight > 0))
             .map(|window| now_ns.saturating_add(window.state.to_reset_ms.saturating_mul(1_000_000)))
-            .min()
+            .min())
     }
 
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {

@@ -984,6 +984,7 @@ pub(crate) fn optimize_live_quotes(
         let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
         let condition = table.condition_partition.project(&rates)?;
         let lattice = &boundary.inventory_lattice;
+        let venue_sizes = super::release::VenueSizes { contract: inputs.contract, tick_atoms: inputs.tick_atoms };
         let decision_law = super::decide::DecisionLaw {
             phases: &phases,
             condition,
@@ -991,6 +992,7 @@ pub(crate) fn optimize_live_quotes(
                 quote_sides: [inputs.bid_lots.is_some(), inputs.ask_lots.is_some()],
                 maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
                 depth: super::reference::Domain::depth_at_cut(inputs, model.execution.queue_removal.as_ref()),
+                sizes: &venue_sizes,
             },
             constraints: &control.constraints,
         };
@@ -1404,7 +1406,7 @@ mod tests {
         let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None, sizes: &crate::control::reference::LotGrid },
             constraints: &constraints,
         };
         let table = release(cut, &law, &constraints, axis, threshold, value);
@@ -1534,5 +1536,39 @@ mod tests {
             }).max();
         assert_eq!(largest, Some(2));
         assert_eq!(selection.coverage.sides[1].sizes_beyond_room, 0);
+    }
+
+    /// The refinement's comparison points: every staged plan after the
+    /// baseline paired with the baseline's law, which is the same for all;
+    /// a budget that ends the enumeration keeps the points before it.
+    #[test]
+    fn comparisons_pair_each_plan_with_the_baseline() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let mut work = usize::MAX;
+        let all = decide::comparisons(&cut, &law, &|_| Ok(()), &mut work).unwrap();
+        assert!(all.search_ended.is_none() && all.omitted.is_empty());
+        assert_eq!(all.points.len() as u64, all.coverage.plans - 1);
+        let baseline = &all.points[0].baseline;
+        assert!(all.points.iter().all(|point| &point.baseline == baseline && point.action != *baseline));
+        for point in &all.points {
+            let mass: f64 = point.action.iter().map(|(_, mass)| mass).sum();
+            assert!((mass - 1.0).abs() < 1e-12);
+        }
+        // One unit short of the whole enumeration's work: it ends at the
+        // last plan, after the baseline.
+        let mut short = usize::MAX - work - 1;
+        let some = decide::comparisons(&cut, &law, &|_| Ok(()), &mut short).unwrap();
+        assert!(some.search_ended.is_some());
+        assert!(some.points.len() < all.points.len() && !some.points.is_empty());
+        assert!(some.points.iter().zip(&all.points).all(|(a, b)| a.action == b.action));
     }
 }
