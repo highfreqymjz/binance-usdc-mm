@@ -28,6 +28,8 @@ use super::inventory::{SolverWork, reserve_solver_items, solver_resource_exhaust
 use super::kernel::generator::{JointRows, RowStatus};
 use crate::Result;
 
+mod reduction;
+
 const EPS: f64 = f64::EPSILON;
 
 fn gamma_bound(terms: usize) -> f64 {
@@ -336,6 +338,17 @@ struct ColumnState {
 /// Every reward column shares the CSR traversal and each time node's
 /// Poisson tails. A second kernel, when needed, runs the identical
 /// recurrence with a different uniformization rate.
+/// What a propagation needs of its segment: the strip nodes, the span
+/// budget, the terminal's carried span error and the full row count the
+/// compact values expand to.
+#[derive(Clone, Copy)]
+pub(super) struct Strip<'a> {
+    pub nodes: &'a [f64],
+    pub budget: f64,
+    pub terminal_span_error: f64,
+    pub rows: usize,
+}
+
 struct Propagation {
     uniform: f64,
     stay: Vec<f64>,
@@ -346,7 +359,7 @@ struct Propagation {
 
 impl Propagation {
     fn new(
-        segment: &Segment<'_>, sub: &Available, uniform: f64,
+        segment: &Strip<'_>, sub: &Available, uniform: f64,
         increments: &[(Vec<f64>, f64, f64)], terminal: &[f64], terminal_error: f64,
     ) -> Result<Self> {
         let columns = increments.iter().map(|(increment, error, reward_half)| {
@@ -379,7 +392,7 @@ impl Propagation {
 
     /// Charge all active columns, node accumulations and sparse work before
     /// doing it. The return value identifies an observed alternating mode.
-    fn step(&mut self, sub: &Available, segment: &Segment<'_>, work: &mut dyn SolverWork) -> Result<bool> {
+    fn step(&mut self, sub: &Available, segment: &Strip<'_>, work: &mut dyn SolverWork) -> Result<bool> {
         let active = self.columns.iter().filter(|column| column.nodes.iter().any(|node| node.done.is_none())).count();
         let cost = sub.column.len().checked_add(sub.index.len())
             .and_then(|cost| cost.checked_add(sub.index.len().checked_mul(segment.nodes.len())?))
@@ -415,7 +428,13 @@ impl Propagation {
                 + 2.0 * (matvec_gamma * sup(&column.increment) + EPS * sup(&column.next));
             let increment_span = span(&column.increment);
             let change_span = difference_span(&column.next, &column.increment) * (1.0 + 2.0 * EPS);
-            alternating |= change_span > increment_span.max(span(&column.next));
+            // Alternation (the change exceeds both increments) or
+            // stagnation (no contraction of a nonzero increment in a
+            // step): the minimal kernel may need ~Λs steps, and the lazy
+            // kernel Λ = 2·max departure is compared (§5.1).
+            let next_span = span(&column.next);
+            alternating |= change_span > increment_span.max(next_span)
+                || (increment_span > 0.0 && next_span >= increment_span);
             for (node_index, state) in column.nodes.iter_mut().enumerate() {
                 if state.done.is_some() {
                     continue;
@@ -458,12 +477,12 @@ impl Propagation {
 
     /// If a resource deadline interrupts the solve, retain each column's
     /// certified partial sum and its actual remaining drop-tail error.
-    fn finish(mut self, sub: &Available, segment: &Segment<'_>) -> Result<Vec<CenteredValues>> {
+    fn finish(mut self, sub: &Available, segment: &Strip<'_>) -> Result<Vec<CenteredValues>> {
         let tails = if self.complete() { Vec::new() } else {
             self.tails.iter_mut().map(PoissonTails::advance).collect::<Result<Vec<_>>>()?
         };
         self.columns.into_iter().map(|column| {
-            let mut mask = vec![false; segment.rows.len()];
+            let mut mask = vec![false; segment.rows];
             for &row in &sub.index {
                 mask[row] = true;
             }
@@ -474,7 +493,7 @@ impl Propagation {
                     span_error: (tails[index].m1_upper() * (span(&column.increment) + column.increment_error)
                         + 2.0 * state.accumulation + state.carried + state.input) * (1.0 + 4.0 * EPS),
                 });
-                let mut values = vec![0.0; segment.rows.len()];
+                let mut values = vec![0.0; segment.rows];
                 for (index, &row) in sub.index.iter().enumerate() {
                     values[row] = compact.values[index];
                 }
@@ -485,8 +504,17 @@ impl Propagation {
     }
 }
 
+/// The value of one frozen segment (§5.0 + §5.1): the verified fast–slow
+/// reduction is tried first (`reduction::evaluate_reduced`); it is used
+/// only when it saves sparse work and its full original-equation error
+/// bound meets the budget. Otherwise F = ∅ and the same centered
+/// uniformization runs on every available row.
 pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Result<CenteredValues> {
-    evaluate_columns(segment, None, work)?.pop().ok_or_else(|| "missing value column".into())
+    let checked = check_segment(segment, None)?;
+    if let Some(reduced) = reduction::evaluate_reduced(segment, &checked, work)? {
+        return Ok(reduced);
+    }
+    evaluate_columns(segment, checked, None, work)?.pop().ok_or_else(|| "missing value column".into())
 }
 
 /// Row-major economic moments on one frozen conditional chain. All columns
@@ -494,12 +522,18 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
 pub(super) fn evaluate_moments(
     segment: &Segment<'_>, rewards: &[Vec<f64>], work: &mut dyn SolverWork,
 ) -> Result<Vec<CenteredValues>> {
-    evaluate_columns(segment, Some(rewards), work)
+    let checked = check_segment(segment, Some(rewards))?;
+    evaluate_columns(segment, checked, Some(rewards), work)
 }
 
-fn evaluate_columns(
-    segment: &Segment<'_>, rewards: Option<&[Vec<f64>]>, work: &mut dyn SolverWork,
-) -> Result<Vec<CenteredValues>> {
+/// A validated segment: its column count and the workspace item count
+/// reserved before any solver allocation.
+pub(super) struct Checked {
+    pub columns: usize,
+    pub items: usize,
+}
+
+fn check_segment(segment: &Segment<'_>, rewards: Option<&[Vec<f64>]>) -> Result<Checked> {
     let rows = segment.rows;
     rows.validate()?;
     let n = rows.len();
@@ -522,31 +556,54 @@ fn evaluate_columns(
     {
         return Err("invalid value reward columns".into());
     }
-    // Include closed-subsystem indices, reverse adjacency, compact work,
-    // expanded output and node metadata before any solver allocations.
+    // Closed-subsystem indices, reverse adjacency, compact work, expanded
+    // output and node metadata, counted before any solver allocation.
     let items = n.checked_mul(12).and_then(|size| size.checked_add(rows.column.len().checked_mul(4)?))
         .and_then(|size| size.checked_add(columns.checked_mul(n)?.checked_mul(8usize.checked_add(segment.nodes.len().checked_mul(2)?)?)?))
         .ok_or("value workspace size overflow")?;
-    reserve_solver_items::<f64>(work, items)?;
+    Ok(Checked { columns, items })
+}
+
+fn evaluate_columns(
+    segment: &Segment<'_>, checked: Checked, rewards: Option<&[Vec<f64>]>, work: &mut dyn SolverWork,
+) -> Result<Vec<CenteredValues>> {
+    let rows = segment.rows;
+    let n = rows.len();
+    reserve_solver_items::<f64>(work, checked.items)?;
     let sub = available(rows, segment.terminal_available)?;
-    let d = sub.index.len();
-    if d == 0 {
+    if sub.index.is_empty() {
         return Err("Unknown: no row of the segment has a value".into());
     }
     let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
-    let mut centered_terminal = terminal.clone();
-    center(&mut centered_terminal);
-    let terminal_center_error = 2.0 * EPS * sup(&centered_terminal);
-    let departure = sub.diagonal.iter().map(|value| -value).fold(0.0_f64, f64::max);
-    let row_gamma = gamma_bound(sub.longest_row + 3);
-    let mut increments = Vec::with_capacity(columns);
-    for column in 0..columns {
+    let columns = (0..checked.columns).map(|column| {
         let reward: Vec<f64> = sub.index.iter().map(|&i| {
             rewards.map_or_else(|| rows.reward[i].midpoint(), |rewards| rewards[i][column])
         }).collect();
         let half = if rewards.is_some() { 0.0 } else {
             sub.index.iter().map(|&i| rows.reward[i].width() / 2.0).fold(0.0_f64, f64::max) * (1.0 + 2.0 * EPS)
         };
+        (reward, half)
+    }).collect();
+    let strip = Strip { nodes: segment.nodes, budget: segment.budget, terminal_span_error: segment.terminal_span_error, rows: n };
+    propagate_compact(&sub, &strip, &terminal, columns, checked.items, work)
+}
+
+/// The centered uniformization on one compact closed CSR: per reward
+/// column (compact reward, reward enclosure half-width), the values at the
+/// strip nodes expanded to `strip.rows` through `sub.index`.
+pub(super) fn propagate_compact(
+    sub: &Available, strip: &Strip<'_>, terminal: &[f64], columns: Vec<(Vec<f64>, f64)>, items: usize,
+    work: &mut dyn SolverWork,
+) -> Result<Vec<CenteredValues>> {
+    let d = sub.index.len();
+    let n = strip.rows;
+    let mut centered_terminal = terminal.to_vec();
+    center(&mut centered_terminal);
+    let terminal_center_error = 2.0 * EPS * sup(&centered_terminal);
+    let departure = sub.diagonal.iter().map(|value| -value).fold(0.0_f64, f64::max);
+    let row_gamma = gamma_bound(sub.longest_row + 3);
+    let mut increments = Vec::with_capacity(columns.len());
+    for (reward, half) in columns {
         let mut increment = vec![0.0; d];
         let mut first_error = 0.0_f64;
         for i in 0..d {
@@ -569,61 +626,56 @@ fn evaluate_columns(
         }
     }
     if departure == 0.0 {
+        // L = 0: V = G + s b exactly (§5.1).
         return increments.into_iter().map(|(reward, _, half)| {
             let mut mask = vec![false; n];
             for &row in &sub.index { mask[row] = true; }
-            let nodes = segment.nodes.iter().map(|&seconds| {
+            let nodes = strip.nodes.iter().map(|&seconds| {
                 let mut compact: Vec<_> = terminal.iter().zip(&reward).map(|(g, b)| g + seconds * b).collect();
                 center(&mut compact);
                 let mut values = vec![0.0; n];
                 for (index, &row) in sub.index.iter().enumerate() { values[row] = compact[index]; }
                 NodeValue {
                     seconds, values,
-                    span_error: segment.terminal_span_error + 2.0 * seconds * half
-                        + 8.0 * EPS * (sup(&terminal) + seconds * sup(&reward)),
+                    span_error: strip.terminal_span_error + 2.0 * seconds * half
+                        + 8.0 * EPS * (sup(terminal) + seconds * sup(&reward)),
                 }
             }).collect();
             Ok(CenteredValues { available: mask, nodes })
         }).collect();
     }
-    let mut uniform = departure.next_up();
-    while uniform.is_finite() && 1.0 - departure / uniform <= 0.0 {
-        uniform = uniform.next_up();
-    }
-    if !uniform.is_finite() {
-        return Err("no finite uniformization rate with positive holding".into());
-    }
-    let mut primary = Propagation::new(segment, &sub, uniform, &increments, &centered_terminal, terminal_center_error)?;
+    let uniform = minimal_safe_rate(departure)?;
+    let mut primary = Propagation::new(strip, sub, uniform, &increments, &centered_terminal, terminal_center_error)?;
     let mut lazy: Option<Propagation> = None;
     let mut compared = false;
     loop {
-        let alternating = match primary.step(&sub, segment, work) {
+        let alternating = match primary.step(sub, strip, work) {
             Ok(alternating) => alternating,
             Err(reason) if solver_resource_exhausted(&reason) => break,
             Err(reason) => return Err(reason),
         };
         if let Some(candidate) = &mut lazy {
-            match candidate.step(&sub, segment, work) {
+            match candidate.step(sub, strip, work) {
                 Ok(_) => {}
                 Err(reason) if solver_resource_exhausted(&reason) => break,
                 Err(reason) => return Err(reason),
             }
             if candidate.complete() && (!primary.complete() || candidate.work < primary.work) {
-                return lazy.take().ok_or("missing lazy propagation")?.finish(&sub, segment);
+                return lazy.take().ok_or("missing lazy propagation")?.finish(sub, strip);
             }
         }
         if primary.complete() {
-            return primary.finish(&sub, segment);
+            return primary.finish(sub, strip);
         }
         if alternating && !compared {
             compared = true;
             let lazy_rate = 2.0 * departure;
-            if lazy_rate.is_finite() && (lazy_rate * segment.nodes[segment.nodes.len() - 1]).is_finite() {
+            if lazy_rate.is_finite() && (lazy_rate * strip.nodes[strip.nodes.len() - 1]).is_finite() {
                 // Race complete certified solves at equal sparse-work rounds.
                 // Actual steps include every column and time node. No short
                 // tail probe is used to predict the winning kernel.
                 match reserve_solver_items::<f64>(work, items) {
-                    Ok(()) => lazy = Some(Propagation::new(segment, &sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
+                    Ok(()) => lazy = Some(Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
                     Err(reason) if solver_resource_exhausted(&reason) => {}
                     Err(reason) => return Err(reason),
                 }
@@ -631,7 +683,20 @@ fn evaluate_columns(
         }
     }
     // A deadline preserves the completed/partial primary with its bound.
-    primary.finish(&sub, segment)
+    primary.finish(sub, strip)
+}
+
+/// The smallest representable Λ > max departure whose rounded holding
+/// probability 1 − departure/Λ is positive on every row (§5.1).
+pub(super) fn minimal_safe_rate(departure: f64) -> Result<f64> {
+    let mut uniform = departure.next_up();
+    while uniform.is_finite() && 1.0 - departure / uniform <= 0.0 {
+        uniform = uniform.next_up();
+    }
+    if !uniform.is_finite() {
+        return Err("no finite uniformization rate with positive holding".into());
+    }
+    Ok(uniform)
 }
 
 /// A calendar jump at a Funding settlement or another legal calendar
@@ -806,4 +871,325 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
     // L maps a sup error e to at most 2·departure·e.
     let error = 2.0 * (second_error + 2.0 * departure * (first_error + reward_half + EPS * sup(&masked(&first))));
     Ok(spacing * spacing * (span(&masked(&second)) + error) / 8.0 * (1.0 + 4.0 * EPS))
+}
+
+#[cfg(test)]
+mod tests {
+    //! §8 numerical acceptance of the one propagation: independent analytic
+    //! small chains or an independent RK4 integration of V' = b + LV.
+    use super::*;
+    use crate::control::interval::Interval;
+    use crate::control::reward::ValueVector;
+
+    pub(crate) fn chain(n: usize, edges: &[(usize, usize, f64)], reward: &[f64]) -> JointRows {
+        let mut rows = JointRows {
+            row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(), reward: Vec::new(),
+            components: Vec::new(), tilt: None, status: Vec::new(),
+        };
+        for i in 0..n {
+            let mut out: Vec<(usize, f64)> = edges.iter().filter(|edge| edge.0 == i).map(|edge| (edge.1, edge.2)).collect();
+            out.sort_by_key(|edge| edge.0);
+            let departure: f64 = out.iter().map(|edge| edge.1).sum();
+            for (j, rate) in out {
+                rows.column.push(j);
+                rows.rate.push(rate);
+            }
+            rows.row_start.push(rows.column.len());
+            rows.diagonal.push(-departure);
+            rows.reward.push(Interval::point(reward[i]));
+            rows.components.push(ValueVector::zero());
+            rows.status.push(RowStatus::Built);
+        }
+        rows.validate().unwrap();
+        rows
+    }
+
+    fn segment<'a>(rows: &'a JointRows, terminal: &'a [f64], nodes: &'a [f64], budget: f64) -> Segment<'a> {
+        Segment { rows, terminal, terminal_span_error: 0.0, terminal_available: None, nodes, budget }
+    }
+
+    /// Independent reference: classical RK4 on the uncentered equation.
+    fn rk4(rows: &JointRows, terminal: &[f64], seconds: f64, steps: usize) -> Vec<f64> {
+        let n = rows.len();
+        let drift = |v: &[f64]| -> Vec<f64> {
+            (0..n).map(|i| {
+                rows.reward[i].midpoint() + rows.diagonal[i] * v[i]
+                    + (rows.row_start[i]..rows.row_start[i + 1]).map(|e| rows.rate[e] * v[rows.column[e]]).sum::<f64>()
+            }).collect()
+        };
+        let h = seconds / steps as f64;
+        let mut v = terminal.to_vec();
+        for _ in 0..steps {
+            let k1 = drift(&v);
+            let k2 = drift(&v.iter().zip(&k1).map(|(x, k)| x + h / 2.0 * k).collect::<Vec<_>>());
+            let k3 = drift(&v.iter().zip(&k2).map(|(x, k)| x + h / 2.0 * k).collect::<Vec<_>>());
+            let k4 = drift(&v.iter().zip(&k3).map(|(x, k)| x + h * k).collect::<Vec<_>>());
+            for i in 0..n {
+                v[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+            }
+        }
+        v
+    }
+
+    /// Every pairwise difference of the published node lies within its
+    /// span error (plus `slack` for the reference's own error).
+    fn within(node: &NodeValue, truth: &[f64], slack: f64) {
+        for i in 0..truth.len() {
+            let published = node.values[i] - node.values[0];
+            let exact = truth[i] - truth[0];
+            assert!((published - exact).abs() <= node.span_error + slack,
+                "row {i} at s={}: {published} vs {exact} (error {})", node.seconds, node.span_error);
+        }
+    }
+
+    /// §8: L = [−λ, λ; 0, 0], g = (0, 1): V₀ − V₁ = −e^{−λs}, short and long.
+    #[test]
+    fn single_fill_matches_its_closed_form() {
+        for (lambda, seconds) in [(2.0, 0.05), (2.0, 25.0)] {
+            let rows = chain(2, &[(0, 1, lambda)], &[0.0, 0.0]);
+            let values = evaluate(&segment(&rows, &[0.0, 1.0], &[0.0, seconds / 2.0, seconds], 1e-9), &mut usize::MAX.clone()).unwrap();
+            for node in &values.nodes {
+                let truth = [1.0 - (-lambda * node.seconds).exp(), 1.0];
+                within(node, &truth, 1e-15);
+                assert!(node.span_error <= 1e-9);
+            }
+        }
+    }
+
+    /// L = 0: V = G + s b exactly.
+    #[test]
+    fn zero_rates_integrate_the_reward() {
+        let rows = chain(3, &[], &[1.0, -2.0, 0.5]);
+        let values = evaluate(&segment(&rows, &[0.0, 1.0, 3.0], &[0.0, 4.0], 1e-12), &mut usize::MAX.clone()).unwrap();
+        let node = &values.nodes[1];
+        within(node, &[4.0, 1.0 - 8.0, 3.0 + 2.0], 1e-12);
+    }
+
+    /// Symmetric pair with a reward on one side: d = V₀ − V₁ obeys
+    /// d' = 1 − 2a d, d(s) = 1/(2a) + (d₀ − 1/(2a)) e^{−2as}.
+    #[test]
+    fn constant_reward_matches_its_closed_form() {
+        let a = 3.0;
+        let rows = chain(2, &[(0, 1, a), (1, 0, a)], &[1.0, 0.0]);
+        let values = evaluate(&segment(&rows, &[0.5, 0.0], &[0.0, 0.1, 10.0], 1e-10), &mut usize::MAX.clone()).unwrap();
+        for node in &values.nodes {
+            let d = 1.0 / (2.0 * a) + (0.5 - 1.0 / (2.0 * a)) * (-2.0 * a * node.seconds).exp();
+            within(node, &[d, 0.0], 1e-14);
+        }
+    }
+
+    /// Periodic (a deterministic 3-cycle: under the minimal Λ, P is nearly a
+    /// rotation), asymmetric, and fast–slow mixed chains against RK4.
+    #[test]
+    fn periodic_asymmetric_and_mixed_chains_match_rk4() {
+        let cases: Vec<(JointRows, Vec<f64>, f64)> = vec![
+            (chain(3, &[(0, 1, 1.0), (1, 2, 1.0), (2, 0, 1.0)], &[1.0, 0.0, -1.0]), vec![0.0, 0.5, 0.0], 7.0),
+            (chain(3, &[(0, 1, 5.0), (1, 0, 0.2), (1, 2, 0.7), (2, 0, 3.0)], &[0.3, -0.1, 0.0]), vec![1.0, 0.0, -1.0], 4.0),
+            (chain(3, &[(0, 1, 1.0), (1, 2, 200.0), (2, 0, 1.0)], &[1.0, 0.0, 0.0]), vec![0.0, 0.0, 0.0], 3.0),
+        ];
+        for (rows, terminal, seconds) in cases {
+            let values = evaluate(&segment(&rows, &terminal, &[0.0, seconds / 3.0, seconds], 1e-8), &mut usize::MAX.clone()).unwrap();
+            for node in &values.nodes {
+                let truth = rk4(&rows, &terminal, node.seconds, 200_000);
+                within(node, &truth, 1e-9);
+                assert!(node.span_error <= 1e-8);
+            }
+        }
+    }
+
+    /// Two closed classes with different long-run gains (absorbing 1 earns
+    /// 1/s, absorbing 2 nothing): the span bound holds with no common gain.
+    #[test]
+    fn several_closed_classes_keep_their_own_gains() {
+        let rows = chain(3, &[(0, 1, 2.0), (0, 2, 1.0)], &[0.0, 1.0, 0.0]);
+        let terminal = [0.0, 0.0, 0.0];
+        let values = evaluate(&segment(&rows, &terminal, &[0.0, 1.0, 20.0], 1e-9), &mut usize::MAX.clone()).unwrap();
+        for node in &values.nodes {
+            let s = node.seconds;
+            // V₁ = s, V₂ = 0, V₀ = ∫₀ˢ 2e^{−3u}(s − u) du.
+            let v0 = 2.0 * (s / 3.0 - (1.0 - (-3.0 * s).exp()) / 9.0);
+            within(node, &[v0, s, 0.0], 1e-12);
+        }
+    }
+
+    /// Stable tails: against direct summation at a small mean, and without
+    /// underflow at a huge mean (E[(N − x)₊] ≈ √(x/2π)).
+    #[test]
+    fn poisson_tails_are_stable_at_small_and_huge_means() {
+        let x: f64 = 3.5;
+        let mut pmf = vec![(-x).exp()];
+        for k in 1..200 {
+            let last = pmf[k - 1];
+            pmf.push(last * x / k as f64);
+        }
+        let mut tails = PoissonTails::new(x).unwrap();
+        for m in 0..15usize {
+            let tail = tails.advance().unwrap();
+            let survival: f64 = pmf[m + 1..].iter().sum();
+            let m1: f64 = (m + 1..pmf.len()).map(|n| (n - m) as f64 * pmf[n]).sum();
+            let m2: f64 = (m + 1..pmf.len()).map(|n| ((n - m) * (n - m - 1)) as f64 * pmf[n]).sum();
+            assert!((tail.survival - survival).abs() <= tail.survival_error + 1e-15, "S({m})");
+            assert!((tail.m1 - m1).abs() <= tail.m1_error + 1e-14, "M1({m})");
+            assert!((tail.m2 - m2).abs() <= tail.m2_error + 1e-13, "M2({m})");
+        }
+        let first = PoissonTails::new(x).unwrap().advance().unwrap();
+        assert!((first.m1 - x).abs() < 1e-14 && (first.m2 - x * x).abs() < 1e-12);
+        let huge = 1e6;
+        let mut tails = PoissonTails::new(huge).unwrap();
+        let mut at_mean = None;
+        for m in 0..=1_000_000u64 {
+            let tail = tails.advance().unwrap();
+            if m == 1_000_000 {
+                at_mean = Some(tail);
+            }
+        }
+        let tail = at_mean.unwrap();
+        let expected = (huge / (2.0 * std::f64::consts::PI)).sqrt();
+        assert!(tail.m1.is_finite() && (tail.m1 / expected - 1.0).abs() < 0.01, "{}", tail.m1);
+        assert!(tail.survival > 0.4 && tail.survival < 0.6);
+        let (p, _) = poisson_pmf(1_000_000, huge);
+        assert!(p > 0.0 && p.is_finite());
+    }
+
+    /// A huge Poisson mean with an alternating minimal kernel (two states
+    /// swapping at 10⁶/s for 10 s: x = 10⁷): the lazy kernel Λ = 2·max
+    /// departure is compared and the solve completes in few steps.
+    #[test]
+    fn alternating_kernel_with_a_huge_mean_completes() {
+        let rate = 1e6;
+        let rows = chain(2, &[(0, 1, rate), (1, 0, rate)], &[1.0, 0.0]);
+        let mut work = 10_000usize;
+        let values = evaluate(&segment(&rows, &[0.0, 0.0], &[0.0, 10.0], 1e-9), &mut work).unwrap();
+        let node = &values.nodes[1];
+        // d = V₀ − V₁ → 1/(2·rate) (the transient e^{−2·10⁷} is gone).
+        within(node, &[1.0 / (2.0 * rate), 0.0], 1e-15);
+        assert!(node.span_error <= 1e-9);
+    }
+
+    /// The drop and hold tails, each with its own approximation: the
+    /// returned value is always within the bound of the approximation the
+    /// bound belongs to, at budgets where either tail stops first.
+    #[test]
+    fn both_tail_forms_return_their_own_approximation() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 0.5), (2, 0, 2.0), (0, 2, 0.3)], &[0.2, 1.0, -0.4]);
+        let terminal = [0.0, 1.0, 0.0];
+        for budget in [1e-2, 1e-4, 1e-7, 1e-11] {
+            let values = evaluate(&segment(&rows, &terminal, &[0.5, 30.0], budget), &mut usize::MAX.clone()).unwrap();
+            for node in &values.nodes {
+                assert!(node.span_error <= budget);
+                // RK4 at h = 10⁻³: truncation ~1e−12, rounding of 3·10⁴ steps below 1e−9.
+                within(node, &rk4(&rows, &terminal, node.seconds, 30_000), 1e-9);
+            }
+        }
+    }
+
+    /// The work budget ends before the tails meet the span budget: the
+    /// partial value carries its valid drop tail, and a positive action
+    /// difference larger than its error stays a positive B (§5.1).
+    #[test]
+    fn unfinished_budget_still_admits_a_positive_b() {
+        let rows = chain(3, &[(0, 1, 1.0), (0, 2, 1.0), (1, 0, 1.0), (1, 2, 1.0), (2, 0, 1.0), (2, 1, 1.0)], &[0.0, 10.0, 0.0]);
+        let mut work = 45usize;
+        let values = evaluate(&segment(&rows, &[0.0; 3], &[1.0], 1e-9), &mut work).unwrap();
+        let node = &values.nodes[0];
+        assert!(node.span_error > 1e-9, "the budget did not stop the solve");
+        // V₁ − V₂ obeys d' = 10 − 3d.
+        let truth_difference = 10.0 / 3.0 * (1.0 - (-3.0_f64).exp());
+        let read = node.values[1] - node.values[2];
+        let epsilon = action_difference_error(&[(1, 1.0)], &[(2, 1.0)], node.span_error, 0.0).unwrap();
+        assert!((read - truth_difference).abs() <= epsilon);
+        assert!(read - epsilon > 0.0, "B = {read} − {epsilon}");
+    }
+
+    /// Δs² span(L(LG + b))/8 bounds the linear interpolation of e^{−λs}.
+    #[test]
+    fn interpolation_bound_covers_the_strip() {
+        let lambda = 4.0;
+        let rows = chain(2, &[(0, 1, lambda)], &[0.0, 0.0]);
+        for spacing in [0.01, 0.3, 1.0] {
+            let bound = interpolation_span_error(&rows, &[0.0, 1.0], spacing, &[true, true]).unwrap();
+            let f = |s: f64| (-lambda * s).exp();
+            let worst = (0..=1000).map(|k| {
+                let s = spacing * k as f64 / 1000.0;
+                (f(s) - (f(0.0) + (f(spacing) - f(0.0)) * s / spacing)).abs()
+            }).fold(0.0, f64::max);
+            assert!(worst <= bound, "{worst} > {bound}");
+        }
+    }
+
+    /// A calendar jump is a normalized nonnegative law: it carries the span
+    /// error non-expansively and adds its reward once.
+    #[test]
+    fn calendar_jump_carries_the_error_once() {
+        let after = CenteredValues {
+            available: vec![true, true],
+            nodes: vec![NodeValue { seconds: 0.0, values: vec![0.0, 2.0], span_error: 0.25 }],
+        };
+        let reward = [Interval::point(1.0), Interval::new(-0.5, -0.3).unwrap()];
+        let successors = [vec![(0, 0.5), (1, 0.5)], vec![(1, 1.0)]];
+        let jumped = calendar_jump(&after, 0, &CalendarJump { reward: &reward, successors: &successors }).unwrap();
+        assert!((jumped.values[0] - 2.0).abs() < 1e-15 && (jumped.values[1] - 1.6).abs() < 1e-15);
+        assert!(jumped.span_error >= 0.25 + 0.2 && jumped.span_error < 0.25 + 0.2 + 1e-12);
+    }
+
+    /// §5.0/§8: a command takes effect at 1000/s with 1 ms left, G_F = 0,
+    /// G_S = 1. The truth is V_F = 1 − e^{−1}; the static recovery gives 1,
+    /// an error of e^{−1} = 0.367879. The reduction reports a bound at
+    /// least that large, so at a small budget it is refused and the
+    /// unreduced solve gives the truth.
+    #[test]
+    fn one_millisecond_boundary_layer_refuses_the_static_recovery() {
+        let rows = chain(2, &[(0, 1, 1000.0)], &[0.0, 0.0]);
+        let terminal = [0.0, 1.0];
+        let nodes = [0.0, 0.001];
+        let loose = segment(&rows, &terminal, &nodes, 10.0);
+        let checked = check_segment(&loose, None).unwrap();
+        let (values, report) = reduction::try_reduce(&loose, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
+        let node = &values.nodes[1];
+        let static_difference = node.values[0] - node.values[1];
+        assert!(static_difference.abs() < 1e-15, "the static recovery puts V_F at V_S");
+        let truth_difference = -(-1.0_f64).exp();
+        assert!(((static_difference - truth_difference).abs() - 0.367_879).abs() < 1e-6);
+        assert!(report.structural_error >= 0.367_879 && node.span_error >= 0.367_879);
+        let tight = segment(&rows, &terminal, &nodes, 1e-6);
+        let checked = check_segment(&tight, None).unwrap();
+        assert!(reduction::try_reduce(&tight, &checked, &mut usize::MAX.clone()).unwrap().is_none());
+        let values = evaluate(&tight, &mut usize::MAX.clone()).unwrap();
+        within(&values.nodes[1], &[1.0 - (-1.0_f64).exp(), 1.0], 1e-15);
+    }
+
+    /// A fast transient phase (exit 10⁴/s) between two slow states: the
+    /// reduction saves the work of Λ ≈ 10⁴, its full original-equation
+    /// bound meets the budget, and it agrees with the unreduced solve.
+    #[test]
+    fn fast_phase_reduction_is_used_when_verified() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let terminal = [0.0, 0.0, 0.0];
+        let nodes = [0.0, 2.5, 5.0];
+        let seg = segment(&rows, &terminal, &nodes, 1e-2);
+        let checked = check_segment(&seg, None).unwrap();
+        let (reduced, report) = reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
+        assert_eq!((report.fast_rows, report.slow_rows), (1, 2));
+        assert!(report.reduced_work < report.unreduced_work);
+        assert!(report.structural_error < 1e-2);
+        let checked = check_segment(&seg, None).unwrap();
+        let full = evaluate_columns(&seg, checked, None, &mut usize::MAX.clone()).unwrap().pop().unwrap();
+        for (a, b) in reduced.nodes.iter().zip(&full.nodes) {
+            assert!(a.span_error <= 1e-2);
+            for i in 0..3 {
+                let gap = (a.values[i] - a.values[0]) - (b.values[i] - b.values[0]);
+                assert!(gap.abs() <= a.span_error + b.span_error, "row {i}: {gap}");
+            }
+        }
+    }
+
+    /// A closed class inside the fast candidate set (two fast states that
+    /// only swap) makes A singular: they stay slow, nothing is eliminated.
+    #[test]
+    fn a_closed_fast_class_is_not_eliminated() {
+        let rows = chain(3, &[(0, 1, 1e4), (1, 0, 1e4), (2, 0, 1.0)], &[0.0, 1.0, 0.0]);
+        let seg = segment(&rows, &[0.0; 3], &[0.0, 1.0], 1e-3);
+        let checked = check_segment(&seg, None).unwrap();
+        assert!(reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().is_none());
+    }
 }
