@@ -202,8 +202,9 @@ pub(crate) enum Change {
     /// The answer of an in-flight protective reduction: `filled_lots`
     /// executed against the external book at `cost_ticks` from the mid
     /// summed over the filled lots (`DisposalDepthLaw::sweep`); the rest
-    /// expired. The command resolves; dependants whose predecessor it is
-    /// proceed.
+    /// expired. With nothing filled the command resolves and dependants
+    /// proceed; an execution stays in flight, unreported, until its
+    /// Receipt.
     Reduction {
         side: usize,
         command: u64,
@@ -446,10 +447,27 @@ impl State {
                     return Err("joint reduction would increase or reverse the position".into());
                 }
                 self.inventory = next.try_into().map_err(|_| "joint inventory overflow")?;
-                self.pending[side] = None;
-                self.sent_ns[side] = None;
-                // An IOC answer is final: dependants proceed after it.
-                self.resolve_dependencies(command, true);
+                if filled_lots == 0 {
+                    // Nothing executed: the IOC answer is final and
+                    // dependants proceed after it.
+                    self.pending[side] = None;
+                    self.sent_ns[side] = None;
+                    self.resolve_dependencies(command, true);
+                    return Ok(None);
+                }
+                // Executed: the position moved; the Reduce stays in flight
+                // until its report (Core's reduce_in_flight /
+                // terminal_execution_unreconciled), and the Trader sees the
+                // position before it (the execution is unreported).
+                let unreported = self.unreported[side].get_or_insert(Unreported {
+                    view: Order { key: pending.key, price_ticks: pending.replacement.map_or(0, |order| order.price_ticks), ahead: 0, remaining: 0 },
+                    lots: 0,
+                });
+                if unreported.view.key.id != pending.key.id {
+                    return Err("Unknown: a reduction executes while another order's fills are unreported".into());
+                }
+                unreported.lots = unreported.lots.checked_add(filled_lots).ok_or("unreported fill overflow")?;
+                self.awaiting_receipt[side] = Some(AwaitingReceipt { outcome: CommandOutcome::Removed, outcome_support_ns: [0; 2] });
                 return Ok(None);
             }
             Change::Send { command, .. } => {

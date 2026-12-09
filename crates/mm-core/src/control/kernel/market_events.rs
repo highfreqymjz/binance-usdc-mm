@@ -300,13 +300,9 @@ impl<'a> ProductionLaw<'a> {
 }
 
 impl ProductionLaw<'_> {
-    /// The answer of an in-flight protective reduction, its size first
-    /// capped at the actual position (reduce-only). Every accepting answer
-    /// (Post outcomes 0 and 1) executes it: a market reduction sweeps the
-    /// disposal depth law, f = min(lots, D), one mark per f with its
-    /// expected cost; a touch-limit IOC fills at the opposite best by the
-    /// one disposal rule (`terminal::touch_limit_fill`), one mark. The
-    /// rejecting answer is the ordinary Resolve.
+    /// The answer of an in-flight protective reduction (`reduction_marks`)
+    /// at the accepting answer rate (Post outcomes 0 and 1); the rejecting
+    /// answer is the ordinary Resolve.
     fn reduction(
         &self, state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
         current: &super::phases::Phase, events: &mut Vec<PredictedEvent>,
@@ -315,55 +311,126 @@ impl ProductionLaw<'_> {
         if rate == 0.0 {
             return Ok(());
         }
-        let requested = command.replacement.ok_or("joint reduction lacks its size")?;
-        // Reduce-only: the venue caps the order at the position (the
-        // actual one; the Trader may not yet have seen every fill). The
-        // touch rule takes no inventory, so the cap comes first on both
-        // paths.
-        let reducible = if side == 1 { state.core.inventory.max(0) } else { state.core.inventory.min(0).saturating_neg() };
-        let lots = requested.lots.min(reducible.unsigned_abs());
-        let mut phases = state.phase;
-        phases[side] = 0;
-        let mark = |probability: f64, changes: Vec<Change>| JointMark {
-            probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
-        };
-        let marks: Vec<JointMark> = if requested.price_ticks != 0 {
-            // A touch-limit IOC (the one disposal rule, `terminal::touch_limit_fill`):
-            // it fills at the opposite best up to its displayed lots and
-            // expires the rest; one outcome. The taker fee is charged once,
-            // by the row's taker reduction economics.
-            let mut changes = Vec::with_capacity(2);
-            if lots > 0 {
-                let fill = crate::control::terminal::touch_limit_fill(
-                    side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots, self.tick_atoms,
-                )?;
-                changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
-                // The filled lots leave the tracked opposite best. A level the
-                // IOC empties is not a coordinate the model state carries
-                // after a taker sweep (as for a market reduction): it is
-                // left to the next public event that re-reads the best.
-                if let Some(available) = state.core.touch_lots[1 - side]
-                    && fill.filled_lots > 0 && fill.filled_lots < available
-                {
-                    changes.push(Change::LevelRemove { side: 1 - side, lots: fill.filled_lots });
-                }
-            } else {
-                changes.push(Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: 0.0 });
-            }
-            vec![mark(1.0, changes)]
-        } else {
-            let law = self.disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
-            if law.tick_atoms != self.tick_atoms {
-                return Err("disposal depth law is in another tick basis".into());
-            }
-            // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
-            law.sweep(1 - side, lots)?.into_iter().map(|outcome| mark(outcome.probability, vec![Change::Reduction {
-                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
-            }])).collect()
-        };
+        let marks = reduction_marks(state, side, command, self.disposal, self.tick_atoms, self.report)?;
         events.push(PredictedEvent { rate, marks });
         Ok(())
     }
+}
+
+/// The execution of a protective reduction at its answer, its size first
+/// capped at the actual position (reduce-only; the Trader may not yet have
+/// seen every fill, and the touch rule takes no inventory, so the cap comes
+/// first on both paths):
+///
+/// * a market reduction sweeps the disposal depth law, f = min(lots, D),
+///   one mark per f with its expected cost;
+/// * a touch-limit IOC fills at the opposite best by the one disposal rule
+///   (`terminal::touch_limit_fill`), one mark, the rest expiring. The filled
+///   lots leave the tracked opposite best; a level the IOC empties is not a
+///   coordinate the model state carries after a taker sweep (as for a
+///   market reduction) and is left to the next public event that re-reads
+///   the best. Depth basis: the model's displayed lots are whole lots
+///   rounded up from the bookTicker quantity, Core's are the covered depth
+///   book in atoms, so the model may overstate a touch fill by less than
+///   one lot.
+///
+/// The taker fee is charged once, by the row's taker reduction economics
+/// (`EventPricing::taker_reduction`), never here. An executed reduction
+/// stays in flight until its report: the position moves at the execution,
+/// the Trader still sees the Reduce in flight and the position before it
+/// (Core's reduce_in_flight / terminal_execution_unreconciled), and the
+/// report comes with the answer with the report law's immediate share or
+/// later at its clock (`reduction_settlement`). A reduction that fills
+/// nothing ends at its answer.
+pub(crate) fn reduction_marks(
+    state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
+    disposal: Option<&crate::control::model::DisposalDepthLaw>, tick_atoms: i64,
+    report: Option<&crate::control::model::ReportDelayLaw>,
+) -> Result<Vec<JointMark>> {
+    if command.kind != CommandKind::Reduce {
+        return Err("reduction marks of a command that is not a reduction".into());
+    }
+    let requested = command.replacement.ok_or("joint reduction lacks its size")?;
+    let reducible = if side == 1 { state.core.inventory.max(0) } else { state.core.inventory.min(0).saturating_neg() };
+    let lots = requested.lots.min(reducible.unsigned_abs());
+    let mut phases = state.phase;
+    phases[side] = 0;
+    let mark = |probability: f64, changes: Vec<Change>| JointMark {
+        probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
+    };
+    let executed: Vec<JointMark> = if requested.price_ticks != 0 {
+        let mut changes = Vec::with_capacity(2);
+        if lots > 0 {
+            let fill = crate::control::terminal::touch_limit_fill(
+                side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots, tick_atoms,
+            )?;
+            changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
+            if let Some(available) = state.core.touch_lots[1 - side]
+                && fill.filled_lots > 0 && fill.filled_lots < available
+            {
+                changes.push(Change::LevelRemove { side: 1 - side, lots: fill.filled_lots });
+            }
+        } else {
+            changes.push(Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: 0.0 });
+        }
+        vec![mark(1.0, changes)]
+    } else {
+        let law = disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
+        if law.tick_atoms != tick_atoms {
+            return Err("disposal depth law is in another tick basis".into());
+        }
+        // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
+        law.sweep(1 - side, lots)?.into_iter().map(|outcome| mark(outcome.probability, vec![Change::Reduction {
+            side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
+        }])).collect()
+    };
+    let mut marks = Vec::with_capacity(executed.len() * 2);
+    for executed in executed {
+        let filled = executed.changes.iter().any(|change| matches!(change, Change::Reduction { filled_lots, .. } if *filled_lots > 0));
+        if !filled {
+            marks.push(executed);
+            continue;
+        }
+        let law = report.ok_or("Unknown: no fill report clock for an executed reduction")?;
+        let immediate = law.immediate_share();
+        if immediate > 0.0 {
+            let mut now = executed.clone();
+            now.probability *= immediate;
+            now.changes.push(Change::Receipt { side, command: command.id });
+            marks.push(now);
+        }
+        if immediate < 1.0 {
+            let mut later = executed;
+            later.probability *= 1.0 - immediate;
+            marks.push(later);
+        }
+    }
+    Ok(marks)
+}
+
+/// The report of an executed reduction still in flight, at the report
+/// law's delayed clock (`reduction_marks`): the Receipt ends the command and
+/// clears its unreported execution.
+pub(crate) fn reduction_settlement(
+    state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
+    report: Option<&crate::control::model::ReportDelayLaw>,
+) -> Result<Option<PredictedEvent>> {
+    if command.kind != CommandKind::Reduce || state.core.awaiting_receipt[side].is_none() {
+        return Ok(None);
+    }
+    let law = report.ok_or("Unknown: no fill report clock for an executed reduction")?;
+    let Some(rate) = law.rate() else {
+        return Err("an executed reduction awaits a report the law always gives at once".into());
+    };
+    let mut phases = state.phase;
+    phases[side] = 0;
+    Ok(Some(PredictedEvent { rate, marks: vec![JointMark {
+        probability: 1.0,
+        changes: vec![Change::Receipt { side, command: command.id }],
+        condition: state.core.market,
+        phase: Some(phases),
+        observed: true,
+    }] }))
 }
 
 fn unknown(reason: &str) -> String {
@@ -659,6 +726,10 @@ impl ProductionLaw<'_> {
     fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
         for side in 0..2 {
             let Some(command) = state.core.pending[side] else { continue };
+            if let Some(event) = reduction_settlement(state, side, command, self.report)? {
+                out.push(event);
+                continue;
+            }
             // A reduction is a new order (immediate-or-cancel) on the same
             // order endpoint as Post: its answer clock is the Post answer
             // law (declared: the venue answers both new-order kinds alike).
@@ -798,6 +869,12 @@ impl ProductionLaw<'_> {
             if state.core.unreported[side].is_none() {
                 continue;
             }
+            // An executed reduction is reported by its Receipt (`commands`).
+            if state.core.pending[side].is_some_and(|command| command.kind == CommandKind::Reduce)
+                && state.core.awaiting_receipt[side].is_some()
+            {
+                continue;
+            }
             let law = self.report.ok_or("Unknown: no fill report clock")?;
             let rate = law.rate().ok_or("an unreported fill under a law whose reports all come with the print")?;
             out.push(PredictedEvent { rate, marks: vec![JointMark {
@@ -812,6 +889,11 @@ impl ProductionLaw<'_> {
     /// quantity, so it reports every unreported fill of the side), and is
     /// delayed otherwise.
     fn report_split(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>) -> Result<()> {
+        // A reduction's execution is split by its own report (`reduction_marks`).
+        if mark.changes.iter().any(|change| matches!(change, Change::Reduction { .. })) {
+            out.push(mark);
+            return Ok(());
+        }
         let mut next = state.core;
         for &change in &mark.changes {
             if let Change::EconomicBbo(bbo) = change {
@@ -1203,5 +1285,123 @@ mod tests {
         assert_eq!(marks.len(), 3);
         assert_eq!(marks[0].probability, 0.375);
         normalize(&mut marks).unwrap();
+    }
+
+    use super::super::generator::tests::{Wait, base, constraints, economics};
+    use super::super::joint_fill::{PendingCommand, RequestedOrder, tests::test_contract};
+
+    /// A held long position of `inventory` lots, BBO 100/101 (tick 1 atom),
+    /// `bid_lots` external at the best bid, a touch-limit sell (side 1) of
+    /// `lots` at `limit` in flight.
+    fn selling(inventory: i64, bid_lots: u64, lots: u64, limit: i64) -> (ModelState, PendingCommand) {
+        let command = PendingCommand {
+            id: 7, kind: CommandKind::Reduce, key: crate::joint::control::OrderKey { id: 7, generation: 1 },
+            replacement: Some(RequestedOrder { price_ticks: limit, lots }),
+        };
+        let mut state = base();
+        state.core.inventory = inventory;
+        state.core.touch_lots = [Some(bid_lots), Some(4)];
+        state.core.pending[1] = Some(command);
+        (state, command)
+    }
+
+    /// A quarter of the reports come with the execution, the rest after a
+    /// mean of 2 s: delayed rate 1.5/s.
+    fn report() -> crate::control::model::ReportDelayLaw {
+        crate::control::model::ReportDelayLaw { reports: 4, immediate: 1, delayed_seconds: 2.0 }
+    }
+
+    fn reduction_of(mark: &JointMark) -> (u64, f64) {
+        mark.changes.iter().find_map(|change| match change {
+            Change::Reduction { filled_lots, cost_ticks, .. } => Some((*filled_lots, *cost_ticks)),
+            _ => None,
+        }).unwrap()
+    }
+
+    /// At the limit with enough opposite lots, the whole capped size fills
+    /// at the best bid (half a spread from X per lot) and the bid level
+    /// keeps the rest; the report splits ¼ now (Receipt) and ¾ later.
+    #[test]
+    fn a_touch_limit_reduction_at_the_limit_fills_from_the_touch() {
+        let (state, command) = selling(3, 5, 3, 100);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        assert_eq!(marks.len(), 2);
+        assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
+        for mark in &marks {
+            assert_eq!(reduction_of(mark), (3, 1.5));
+            assert!(mark.changes.contains(&Change::LevelRemove { side: 0, lots: 3 }));
+        }
+        let now = marks.iter().find(|mark| mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();
+        assert_eq!(now.probability, 0.25);
+    }
+
+    /// Too few lots at the touch: the IOC fills what is displayed (2 of 3)
+    /// and expires the rest; the emptied bid is left to the next public
+    /// event, not set to a level the state cannot know. The displayed lots
+    /// are whole lots rounded up, so this fill may overstate Core's by
+    /// less than one lot.
+    #[test]
+    fn a_short_touch_fills_partly_and_leaves_the_emptied_level() {
+        let (state, command) = selling(3, 2, 3, 100);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        for mark in &marks {
+            assert_eq!(reduction_of(mark).0, 2);
+            assert!(!mark.changes.iter().any(|change| matches!(change, Change::LevelRemove { .. })));
+        }
+        let (fill, _) = reduction_of(&marks[0]);
+        assert!(fill <= state.core.touch_lots[0].unwrap() && state.core.touch_lots[0].unwrap() - fill < 1);
+    }
+
+    /// A bid already below the sell limit: nothing fills, the IOC expires at
+    /// its answer (one mark, no report to wait for).
+    #[test]
+    fn a_touch_past_the_limit_fills_nothing() {
+        let (state, command) = selling(3, 5, 3, 101);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].probability, 1.0);
+        assert_eq!(reduction_of(&marks[0]), (0, 0.0));
+        let mut after = state.core;
+        for &change in &marks[0].changes {
+            after.apply_change([0; 2], change).unwrap();
+        }
+        assert!(after.pending[1].is_none() && after.awaiting_receipt[1].is_none());
+    }
+
+    /// Reduce-only: a request of 5 against a long of 2 is capped at 2
+    /// before the touch rule (which takes no inventory) sees it.
+    #[test]
+    fn the_reduction_is_capped_at_the_actual_position() {
+        let (state, command) = selling(2, 9, 5, 100);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        assert!(marks.iter().all(|mark| reduction_of(mark).0 == 2));
+    }
+
+    /// The taker fee is charged once: the row reward of the mark equals one
+    /// taker reduction priced at X, and the execution stays in flight —
+    /// position moved, the Trader still seeing the Reduce and the position
+    /// before it — until the report settles it at the delayed clock.
+    #[test]
+    fn an_executed_reduction_pays_one_taker_fee_and_waits_for_its_report() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let (state, command) = selling(3, 5, 3, 100);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        let later = marks.iter().find(|mark| !mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();
+        let (successor, reward) = super::super::generator::mark_successor(&state, later, &Wait, &economics).unwrap();
+        let x = crate::control::reward::EconomicPrice::from_bbo_atoms(100, 101).ok();
+        let (profit, _) = economics.pricing.taker_reduction(x, 1, 3, 1.5).unwrap();
+        assert!((reward.profit.midpoint() - profit.midpoint()).abs() <= 1e-12 * profit.midpoint().abs().max(1.0));
+        assert_eq!(successor.core.inventory, 0);
+        assert!(successor.core.pending[1].is_some() && successor.core.awaiting_receipt[1].is_some());
+        assert_eq!(super::super::generator::Observable::of(&successor).inventory, 3);
+        assert!(super::super::generator::Observable::of(&successor).in_flight[1].is_some());
+        let event = reduction_settlement(&successor, 1, command, Some(&report())).unwrap().unwrap();
+        assert_eq!(event.rate, 1.5);
+        let mut settled = successor.core;
+        for &change in &event.marks[0].changes {
+            settled.apply_change([0; 2], change).unwrap();
+        }
+        assert!(settled.pending[1].is_none() && settled.unreported[1].is_none() && settled.awaiting_receipt[1].is_none());
     }
 }
