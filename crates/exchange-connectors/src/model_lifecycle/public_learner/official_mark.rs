@@ -1009,9 +1009,22 @@ impl TradeImpacts {
         }
     }
 
-    /// Attribute the same-time BBO state only when no BBO update shares the
-    /// trade millisecond. A same-time update has no cross-stream order and
-    /// stays unresolved rather than becoming an instantaneous price mark.
+    /// Settle every millisecond both streams have passed as one node (final
+    /// design §2, §5: a print and the BBO changes of its millisecond are one
+    /// joint event; their order inside it is not assumed). The node's
+    /// change is the BBO before the millisecond to the BBO after it, the
+    /// same-millisecond quotes included.
+    ///
+    /// Aligned marks: the prints of one aggressor in one millisecond are one
+    /// sweep, matched from the touch outward. Each print is one event of its
+    /// channel: its price offset is from the resting best before it, which
+    /// for every print after the first is its own price (the print after a
+    /// level was taken is at the then best, so the best before a print is
+    /// that print's price); a print followed by another moves the resting
+    /// best to the next print's price and leaves the other side; the last
+    /// print carries the rest of the node's change on both sides. A node
+    /// with prints of both aggressors, or a print without its quantities or
+    /// class, has no identifiable owner of its change and records no mark.
     fn settle(&mut self) {
         while let Some(ms) = self.open.front().map(|trade| trade.ms).filter(|ms| {
             self.quote_ms.is_some_and(|quote| quote > *ms)
@@ -1021,12 +1034,61 @@ impl TradeImpacts {
             let node: Vec<OpenTrade> = self.open.drain(..count).collect();
             let before = self.quotes.iter().rev().find(|quote| quote.0 < ms).copied();
             let at = self.quotes.iter().rev().find(|quote| quote.0 <= ms).copied();
-            let same_ms_quote = self.quotes.iter().any(|quote| quote.0 == ms);
             let (Some(before), Some(at)) = (before, at) else {
                 continue;
             };
-            if same_ms_quote {
-                continue;
+            let side = node[0].side;
+            let alignable = node.iter().all(|trade| trade.side == side && trade.aligned_quantities
+                .is_some_and(|(_, ordinary, _)| trade.category.is_some() || ordinary.is_none()));
+            if alignable {
+                // Matching order: the bids from the highest (a seller, side
+                // 0), the asks from the lowest (a buyer, side 1).
+                let mut order: Vec<usize> = (0..node.len()).collect();
+                order.sort_by_key(|&index| {
+                    let price = node[index].aligned_quantities.expect("alignable").2;
+                    if side == 1 { price } else { price.saturating_neg() }
+                });
+                let single = node.len() == 1;
+                let mut resting_best = if side == 0 { before.1 } else { before.2 };
+                for (position, &index) in order.iter().enumerate() {
+                    let trade = node[index];
+                    let (total_lots, ordinary_lots, price) = trade.aligned_quantities.expect("alignable");
+                    let last = position + 1 == order.len();
+                    let next_best = if last {
+                        if side == 0 { at.1 } else { at.2 }
+                    } else {
+                        node[order[position + 1]].aligned_quantities.expect("alignable").2
+                    };
+                    let other_change = if last {
+                        if side == 0 { at.2.checked_sub(before.2) } else { at.1.checked_sub(before.1) }
+                    } else {
+                        Some(0)
+                    };
+                    let (Some(price_offset_ticks), Some(resting_change), Some(other_change)) =
+                        (price.checked_sub(resting_best), next_best.checked_sub(resting_best), other_change)
+                    else {
+                        break;
+                    };
+                    let (bid_change_ticks, ask_change_ticks) =
+                        if side == 0 { (resting_change, other_change) } else { (other_change, resting_change) };
+                    let weight = trade.joint_weight;
+                    if let Some(class) = self.joint_sum(trade)
+                        && class.sums[WEIGHT] > 0.0
+                    {
+                        class.observe_aligned(mm_core::joint::response::AlignedTradeMark {
+                            total_lots, ordinary_lots, event_offset_ms: Some(0),
+                            price_offset_ticks, bid_change_ticks, ask_change_ticks,
+                            touch_quantities: if single {
+                                before.3.zip(at.3).map(|(before, after)| {
+                                    mm_core::joint::response::TouchQuantities { before, after }
+                                })
+                            } else {
+                                None
+                            },
+                        }, weight);
+                    }
+                    resting_best = next_best;
+                }
             }
             if let [trade] = node.as_slice() {
                 let weight = trade.joint_weight;
@@ -1041,22 +1103,6 @@ impl TradeImpacts {
                     sum[TOUCHED] += weight;
                     if (at.1, at.2) != (before.1, before.2) {
                         sum[CHANGED] += weight;
-                    }
-                    if let Some((total_lots, ordinary_lots, price)) = trade.aligned_quantities
-                        && (trade.category.is_some() || ordinary_lots.is_none())
-                        && let (Some(price_offset_ticks), Some(bid_change_ticks), Some(ask_change_ticks)) = (
-                            price.checked_sub(if trade.side == 0 { before.1 } else { before.2 }),
-                            at.1.checked_sub(before.1),
-                            at.2.checked_sub(before.2),
-                        )
-                    {
-                        class.observe_aligned(mm_core::joint::response::AlignedTradeMark {
-                            total_lots, ordinary_lots, event_offset_ms: Some(0),
-                            price_offset_ticks, bid_change_ticks, ask_change_ticks,
-                            touch_quantities: before.3.zip(at.3).map(|(before, after)| {
-                                mm_core::joint::response::TouchQuantities { before, after }
-                            }),
-                        }, weight);
                     }
                 }
             }

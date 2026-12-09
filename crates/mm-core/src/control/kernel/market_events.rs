@@ -469,28 +469,48 @@ impl ProductionLaw<'_> {
         let bbo = bbo_ticks(state, self.tick_atoms, "a trade's marks")?;
         for transition in trades.iter().filter(|transition| transition.rate > 0.0) {
             let (lower, upper) = transition.quantity;
-            let upper = upper.ok_or("Unknown: unaligned trade share (unbounded total quantity)")?;
             let resting = match self.aggressor.get(transition.channel) {
                 Some(1) => 1,
                 Some(-1) => 0,
                 _ => return Err("trade channel has no aggressor side".into()),
             };
             let marks_law = &self.market.channels.get(transition.channel).ok_or("unknown trade channel")?.marks;
-            let range_mass = marks_law.quantity_interval_mass(transition.offset, lower, Some(upper))?;
-            work.charge(usize::try_from(upper - lower + 1).map_err(|_| "trade range overflow")?)?;
-            for lots in lower..=upper {
-                let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
-                // The shares are outward-rounded enclosures: an unresolved
-                // share within their rounding is the exact zero of a fully
-                // aligned quantity.
-                if shares.unresolved.upper > 64.0 * f64::EPSILON {
-                    return Err("Unknown: unaligned trade share".into());
+            // The quantities of the transition: its bounded range, or for an
+            // unbounded tail the totals its prints were observed to take
+            // with a same-event mark (a print larger than every observed one
+            // has no mark to take).
+            let quantities: Vec<i64> = match upper {
+                Some(upper) => {
+                    work.charge(usize::try_from(upper - lower + 1).map_err(|_| "trade range overflow")?)?;
+                    (lower..=upper).collect()
                 }
-                // Every point behind one transition shares its range and
-                // mark law: the quantity's share of the rate is exact.
-                let share = if lower == upper { 1.0 } else {
-                    marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))? / range_mass
-                };
+                None => self.response.aligned_totals(transition.channel, lower),
+            };
+            // Each quantity's same-event marks, and its mass under the
+            // channel's mark law. A print whose millisecond has no
+            // identifiable owner (prints of both aggressors, or one without
+            // its quantities) and a quantity with no aligned print take the
+            // joint mark law of the identified prints of the same channel
+            // and range (declared approximation: identification independent
+            // of the mark); the unidentified share is not a mark.
+            let mut resolved = Vec::with_capacity(quantities.len());
+            let mut resolved_mass = 0.0;
+            for lots in quantities {
+                let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
+                if shares.marks.is_empty() {
+                    continue;
+                }
+                let mass = marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))?;
+                if mass > 0.0 {
+                    resolved_mass += mass;
+                    resolved.push((lots, shares, mass));
+                }
+            }
+            if resolved.is_empty() || !(resolved_mass > 0.0) {
+                return Err("Unknown: no identified print of this trade range carries a mark".into());
+            }
+            for (_lots, shares, mass) in resolved {
+                let share = mass / resolved_mass;
                 let mut marks = Vec::with_capacity(shares.marks.len());
                 for (mark, probability) in &shares.marks {
                     if probability.width() > 64.0 * f64::EPSILON {
@@ -553,6 +573,13 @@ impl ProductionLaw<'_> {
                         phase: None,
                         observed: true,
                     });
+                }
+                let identified: f64 = marks.iter().map(|mark| mark.probability).sum();
+                if !(identified > 0.0) {
+                    return Err("Unknown: no identified print of this trade quantity carries a mark".into());
+                }
+                for mark in &mut marks {
+                    mark.probability /= identified;
                 }
                 normalize(&mut marks)?;
                 if let Some(order) = state.core.orders[resting]

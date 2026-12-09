@@ -821,6 +821,20 @@ impl PriceResponse {
         self.classes.get(channel)?.iter().find(|class| class.lower_lots == lower_lots)
     }
 
+    /// The distinct total quantities (lots) of the same-event aligned marks
+    /// of `channel` at or above `lower_lots`, ascending: the quantities a
+    /// print of an unbounded tail was observed to take with its mark.
+    pub(crate) fn aligned_totals(&self, channel: usize, lower_lots: i64) -> Vec<i64> {
+        let mut totals: Vec<i64> = self.joint_classes.get(channel).into_iter().flatten()
+            .flat_map(|class| class.aligned_marks.iter())
+            .filter(|(mark, _)| mark.event_offset_ms == Some(0) && mark.total_lots >= lower_lots)
+            .map(|(mark, _)| mark.total_lots)
+            .collect();
+        totals.sort_unstable();
+        totals.dedup();
+        totals
+    }
+
     /// Aligned observation shares conditional on one exact total quantity.
     /// The same denominator covers attributed, unattributed, and untracked
     /// observations. The residual receives the unassigned share. These
