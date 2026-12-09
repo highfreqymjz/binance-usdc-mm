@@ -12,8 +12,9 @@ A fresh instance starts with an empty Core WAL; the capital, loss anchor,
 leverage, margin, exit and operating authorization stay exactly as reviewed.
 An operating authorization of the retired multiplier controller is written in
 the current structure (absolute mu = its initial risk multiplier, both nu
-weights 0, no relative gamma); its capital and request rate limits are not
-carried, and the tool asks the maintainer to confirm the hard limits.
+weights 0, no relative gamma); its capital and request rate limits and its
+review_seconds (removed by #727) are not carried, and the tool asks the
+maintainer to confirm the hard limits.
 Only the deployment identity, the operating start and the operating and
 disposal deadlines (deploy/README.md "Execution 启动授权文件")
 are new; all three times are absolute nanoseconds given by the approver: this
@@ -57,9 +58,11 @@ RETIRED_OPERATING = ("minimum_profit_rate", "running_risk_rate_limit", "request_
                      "capital_limit", "risk_multiplier_step", "request_multiplier_step",
                      "capital_multiplier_step", "risk_multiplier_cap", "request_multiplier_cap",
                      "capital_multiplier_cap", "maximum_multiplier_step", "signal_noise_floor",
-                     "initial_risk_multiplier", "evidence_window_seconds")
+                     "initial_risk_multiplier", "evidence_window_seconds",
+                     # #727: the review horizon left the authorization (not a weight).
+                     "review_seconds")
 CURRENT_OPERATING = ("risk_preference", "request_price", "capital_seconds_price",
-                     "operating_stress", "review_seconds")
+                     "operating_stress")
 
 
 def finite_weight(value, name):
@@ -91,6 +94,10 @@ def operating_from(old, mandate, notes):
     if not isinstance(old, dict):
         raise Refused("source operating authorization is not an object")
     if "risk_preference" in old:
+        old = dict(old)
+        if "review_seconds" in old:
+            notes.append("review_seconds = %r not carried: #727 removed it from the operating "
+                         "authorization; it is not an authorized number" % old.pop("review_seconds"))
         unknown = sorted(set(old) - set(CURRENT_OPERATING))
         if unknown:
             raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
@@ -110,13 +117,10 @@ def operating_from(old, mandate, notes):
     if unknown:
         raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
     mu = finite_weight(old.get("initial_risk_multiplier"), "initial_risk_multiplier (mu)")
-    if type(old.get("review_seconds")) not in (int, float):
-        raise Refused("source operating authorization lacks review_seconds")
     operating = {
         "risk_preference": {"basis": "absolute", "mu": mu},
         "request_price": 0.0,
         "capital_seconds_price": 0.0,
-        "review_seconds": old["review_seconds"],
     }
     if old.get("operating_stress") is not None:
         operating["operating_stress"] = old["operating_stress"]

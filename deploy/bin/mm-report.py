@@ -122,7 +122,8 @@ def operating_quote_summary(events):
     with a structured cause, and the decisions' live status. Records only; a
     share with a zero denominator is None, not a pass."""
     totals = {"windows": 0, "authorized_ns": 0, "observable_authorized_ns": 0,
-              "positive_b_ns": 0, "positive_b_observable_ns": 0}
+              "positive_b_ns": 0, "positive_b_observable_ns": 0,
+              "valued_quote_ns": 0, "valued_quote_observable_ns": 0}
     sides = {side: dict.fromkeys(("resting_ns", "empty_ns") + R4_CLASSES, 0) for side in ("ask", "bid")}
     status = dict.fromkeys(LIVE_STATUS, 0)
     for event in events:
@@ -130,7 +131,8 @@ def operating_quote_summary(events):
         if event.get("reason") != "operating_window" or not isinstance(values, dict):
             continue
         totals["windows"] += 1
-        for name in ("authorized_ns", "observable_authorized_ns", "positive_b_ns", "positive_b_observable_ns"):
+        for name in ("authorized_ns", "observable_authorized_ns", "positive_b_ns", "positive_b_observable_ns",
+                     "valued_quote_ns", "valued_quote_observable_ns"):
             totals[name] += int(values.get(name, 0) or 0)
         for side, fields in sides.items():
             fields["resting_ns"] += int(values.get(side + "_resting_ns", 0) or 0)
@@ -146,9 +148,13 @@ def operating_quote_summary(events):
     # 6.3 coverage is time-weighted; the decision count follows market activity.
     totals["positive_b_share_of_authorized"] = (totals["positive_b_ns"] / authorized
                                                 if authorized > 0 else None)
+    totals["valued_quote_share_of_authorized"] = (totals["valued_quote_ns"] / authorized
+                                                  if authorized > 0 else None)
     observable = totals["observable_authorized_ns"]
     totals["positive_b_share_of_observable"] = (totals["positive_b_observable_ns"] / observable
                                                 if observable > 0 else None)
+    totals["valued_quote_share_of_observable"] = (totals["valued_quote_observable_ns"] / observable
+                                                  if observable > 0 else None)
     return {**totals, "sides": sides, "live_status": status}
 
 

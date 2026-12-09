@@ -247,7 +247,6 @@ fn bit(gap: Gap) -> u32 {
     1 << gap as usize
 }
 
-
 /// What held between two observations.
 #[derive(Clone, Copy, Default)]
 struct Held {
@@ -267,9 +266,14 @@ struct Held {
     halted_with_position: bool,
     reduce_order: bool,
     unknown_command: bool,
-    /// The last applied decision chose a positive B, until the next
-    /// decision note.
+    /// The gates are open and the last applied decision chose a positive
+    /// B, until the next decision note.
     positive_b: bool,
+    /// The gates are open and the last applied decision either chose a
+    /// positive B or valued the legal domain (it carries a live status) and
+    /// kept the incumbent orders: the resting orders are those an
+    /// estimated comparison left in place.
+    valued: bool,
 }
 
 #[derive(Clone, Default)]
@@ -318,11 +322,17 @@ struct Totals {
     authorized_ns: u64,
     /// Authorized time with the book feed and the private/account facts
     /// usable (§6.3 可观测时段分母), and the authorized and observable time in
-    /// which the last applied decision had chosen a positive B (§6.3 有正 B
-    /// 的可估覆盖, time-weighted: from that decision's note to the next).
+    /// which the last applied decision had chosen a positive B command (from
+    /// that note to the next; a Keep of resting orders is not counted here).
     observable_authorized_ns: u64,
     positive_b_ns: u64,
     positive_b_observable_ns: u64,
+    /// Authorized (and observable) time with an order of either side
+    /// resting under a valued decision (`Held::valued`): a positive B
+    /// command or an estimated Keep of the incumbent. With the above, the
+    /// §6.3 有正 B 的可估覆盖 in time: the quotes the model chose and keeps.
+    valued_quote_ns: u64,
+    valued_quote_observable_ns: u64,
     sides: [SideTotals; 2],
     /// Both sides resting; both sides with an order in any state; neither.
     both_resting_ns: u64,
@@ -452,6 +462,12 @@ impl Totals {
         if held.positive_b {
             self.positive_b_ns = self.positive_b_ns.saturating_add(dt);
         }
+        if held.valued && held.quotes.contains(&Quote::Resting) {
+            self.valued_quote_ns = self.valued_quote_ns.saturating_add(dt);
+            if !held.feed_gap && !held.account_gap {
+                self.valued_quote_observable_ns = self.valued_quote_observable_ns.saturating_add(dt);
+            }
+        }
         for side in [ASK, BID] {
             let totals = &mut self.sides[side];
             let quote = held.quotes[side];
@@ -494,6 +510,8 @@ impl Totals {
         put("observable_authorized_ns", i128::from(self.observable_authorized_ns));
         put("positive_b_ns", i128::from(self.positive_b_ns));
         put("positive_b_observable_ns", i128::from(self.positive_b_observable_ns));
+        put("valued_quote_ns", i128::from(self.valued_quote_ns));
+        put("valued_quote_observable_ns", i128::from(self.valued_quote_observable_ns));
         for side in [ASK, BID] {
             let totals = &self.sides[side];
             for (name, ns) in QUOTE_FIELDS[side].iter().zip(totals.quote_ns) {
@@ -792,8 +810,12 @@ pub struct OperatingMetrics {
     run_open_ns: u64,
     sides: [SideTrack; 2],
     command_in_flight: bool,
-    /// The last decision note was an applied record that chose a positive B.
+    /// The last decision note was an applied record that chose a positive
+    /// B, or one that valued the domain and kept the incumbent.
     positive_b: bool,
+    valued_decision: bool,
+    /// The gates were open at the last `read`.
+    gates_open: bool,
     /// What the last applied decision that sent nothing says of each side,
     /// until the orders, the commands, the position or the gates change.
     valuation: Option<Valuation>,
@@ -844,6 +866,8 @@ impl OperatingMetrics {
             sides: [SideTrack::default(); 2],
             command_in_flight: false,
             positive_b: false,
+            valued_decision: false,
+            gates_open: false,
             valuation: None,
             sequence: state.sequence,
             // Bookings before this process are not this run's.
@@ -1394,6 +1418,7 @@ impl OperatingMetrics {
             });
         }
         let open = gates == 0;
+        self.gates_open = open;
         self.decidable = open && !command_in_flight;
         if !open || self.valuation.is_some_and(|valuation| now_ns > valuation.review_ns) {
             self.valuation = None;
@@ -1432,7 +1457,9 @@ impl OperatingMetrics {
             halted_with_position: !state.halted.is_empty() && position_abs != 0,
             reduce_order,
             unknown_command,
-            positive_b: self.positive_b,
+            // Closed gates end both: no decision stands while they hold.
+            positive_b: open && self.positive_b,
+            valued: open && self.valued_decision,
         };
     }
 
@@ -1450,10 +1477,15 @@ impl OperatingMetrics {
         // A positive B stands until the next note says otherwise; a
         // superseded search leaves the applied one in force.
         if !note.superseded {
-            self.positive_b = note.record.as_ref().is_some_and(|record| {
-                record.decision.live_status.is_some_and(|status| status.positive_economic_advantage)
+            let status = note.record.as_ref().and_then(|record| {
+                record.decision.live_status.map(|status| (status, &record.decision.choice))
             });
-            self.held.positive_b = self.positive_b;
+            self.positive_b = status.is_some_and(|(status, _)| status.positive_economic_advantage);
+            self.valued_decision = status.is_some_and(|(status, choice)| {
+                status.positive_economic_advantage || matches!(choice, Choice::Baseline)
+            });
+            self.held.positive_b = self.gates_open && self.positive_b;
+            self.held.valued = self.gates_open && self.valued_decision;
         }
         if note.blocked {
             self.each(|totals| totals.decisions_blocked += 1);
@@ -1812,13 +1844,15 @@ mod tests {
     #[test]
     fn class_totals_sum_to_the_empty_time() {
         let mut totals = Totals::default();
-        let mut held = Held { authorized: true, positive_b: true, ..Held::default() };
+        let mut held = Held { authorized: true, positive_b: true, valued: true, ..Held::default() };
         held.causes[ASK] = bit(Gap::DecisionUnknown) | bit(Gap::EvaluatedNoAction);
         held.causes[BID] = 0;
         totals.accrue(&held, 7);
         held.causes[ASK] = bit(Gap::CommandInFlight);
         held.feed_gap = true;
         held.positive_b = false;
+        // A valued Keep of a resting bid: counted as a valued quote only.
+        held.quotes[BID] = Quote::Resting;
         totals.accrue(&held, 5);
         let mut out = Vec::new();
         totals.fields(&mut out);
@@ -1830,6 +1864,8 @@ mod tests {
         assert_eq!(field("positive_b_ns"), 7);
         assert_eq!(field("positive_b_observable_ns"), 7);
         assert_eq!(field("observable_authorized_ns"), 7);
+        assert_eq!(field("valued_quote_ns"), 5);
+        assert_eq!(field("valued_quote_observable_ns"), 0);
         let sum = |side: usize| R4_CLASS_FIELDS[side].iter().map(|name| field(name)).sum::<i128>();
         assert_eq!(sum(ASK), field("ask_empty_ns"));
         assert_eq!(sum(BID), field("bid_empty_ns"));
