@@ -889,6 +889,12 @@ struct SolveJob {
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
     official_mark: public_learner::official_mark::Learning,
+    /// The published public FIFO service law, read at the cut of the
+    /// Official Mark snapshot above. Without evidence it is the structural
+    /// prior (`strength: None`, no cells), never absent. Not a solve
+    /// dependency: a closed time block changes it a little, and whether that
+    /// is worth a refresh is the evidence-driven refresh rule's call.
+    public_service: mm_core::control::model::PublicServiceLaw,
     memory_continuity_interrupted: bool,
 }
 
@@ -946,9 +952,9 @@ fn work(
             }
             Job::Solve(generation, job) => {
                 let unit = background::Unit::begin(Kind::ControlSolve);
-                let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
+                let SolveJob { mut statistics, incumbent, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
-                    &config, &mut statistics, incumbent.as_ref(), &official_mark,
+                    &config, &mut statistics, incumbent.as_ref(), &official_mark, public_service,
                     memory_continuity_interrupted, &status_path,
                 );
                 let measured = unit.end();
@@ -1641,6 +1647,7 @@ impl Driver {
                         statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,
                         incumbent: self.learning.public.incumbent().cloned(),
                         official_mark,
+                        public_service: self.learning.public.public_service_law(),
                     };
                     self.learning.note_snapshot(started);
                     self.jobs.send(Job::Solve(self.generation, Box::new(job))).map_err(|_| "learning thread stopped")?;
