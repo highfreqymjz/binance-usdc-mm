@@ -1,5 +1,11 @@
-//! Common-time fill law on a sparse frontier. The market node names the
-//! conditional law of the next marked event, including its holding time.
+//! The private state transitions of one joint mark (final design §3 FIFO
+//! and commands, §4.3): orders with their queue ahead, commands in flight,
+//! waiting and awaiting their receipt, unreported fills and inventory,
+//! changed in the real order of a mark's changes; and the economic pricing
+//! of those changes (X moves of the held position, Maker executions at the
+//! venue fee, the authorized protective reduction, capital time). The
+//! generator (`generator`) applies them per integration point; no event
+//! tree or path is expanded here.
 use crate::Result;
 use crate::contracts::Contract;
 use crate::joint::control::OrderKey;
