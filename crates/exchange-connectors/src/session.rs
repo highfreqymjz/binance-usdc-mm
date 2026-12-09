@@ -614,13 +614,13 @@ impl Session {
                         due_ns: due_ns.min(finished.cut_ns),
                         blocked: false,
                     });
-                    worker.submit(engine.shared_state(), now_ns, ingress_receive_ns, self.service_clock)?;
+                    worker.submit(engine.shared_cut()?, now_ns, ingress_receive_ns, self.service_clock)?;
                     None
                 }
                 Some(finished) => Some(finished),
                 None => {
                     if !worker.busy {
-                        worker.submit(engine.shared_state(), now_ns, ingress_receive_ns, self.service_clock)?;
+                        worker.submit(engine.shared_cut()?, now_ns, ingress_receive_ns, self.service_clock)?;
                     }
                     None
                 }
@@ -749,7 +749,7 @@ impl Session {
             && let Some(worker) = self.decision_worker.0.borrow_mut().as_mut()
             && !worker.busy
         {
-            worker.submit(engine.shared_state(), now_ns, ingress_receive_ns, self.service_clock)?;
+            worker.submit(engine.shared_cut()?, now_ns, ingress_receive_ns, self.service_clock)?;
             if self.decision_due_ns.get().is_none() {
                 self.decision_due_ns.set(Some(now_ns));
             }
@@ -1959,6 +1959,8 @@ type Evaluated = mm_core::engine::Encoded<mm_core::engine::DecisionRecord>;
 
 struct DecisionJob {
     state: std::sync::Arc<mm_core::engine::State>,
+    /// The WAL record the state was formed after: the decision's Core epoch.
+    core_cut: mm_core::control::model::Watermark,
     cut_ns: u64,
     ingress_receive_ns: Option<u64>,
     cut_available_at: Option<std::time::Instant>,
@@ -1992,7 +1994,7 @@ impl DecisionWorker {
                 #[cfg(target_os = "linux")]
                 crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
-                while let Ok(DecisionJob { state, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
+                while let Ok(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
                     // A deferred record applies only within the model's market
                     // freshness of its cut; the search takes at most half of
                     // it, leaving the rest for the snapshot's queueing and the
@@ -2004,7 +2006,7 @@ impl DecisionWorker {
                     mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        with_solver_memory(|| state.decide(cut_ns, check_solver_memory))
+                        with_solver_memory(|| state.decide(cut_ns, core_cut, check_solver_memory))
                     })).unwrap_or_else(|_| Err("decision worker panicked".into()));
                     let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     // The journal JSON of the record is encoded here, not
@@ -2035,13 +2037,13 @@ impl DecisionWorker {
 
     fn submit(
         &mut self,
-        state: std::sync::Arc<mm_core::engine::State>,
+        (state, core_cut): (std::sync::Arc<mm_core::engine::State>, mm_core::control::model::Watermark),
         cut_ns: u64,
         ingress_receive_ns: Option<u64>,
         clock: Option<DecisionClock>,
     ) -> Result<()> {
         let cut_available_at = clock.and_then(|clock| clock.instant_at_ns(cut_ns));
-        self.jobs.send(DecisionJob { state, cut_ns, ingress_receive_ns, cut_available_at })
+        self.jobs.send(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at })
             .map_err(|_| "decision worker stopped")?;
         self.busy = true;
         Ok(())
