@@ -189,6 +189,7 @@ pub(crate) struct PublishedValue {
     /// on their own).
     funding: Vec<FundingSettlement>,
     constraints: OperatingConstraints,
+    contract: crate::contracts::Contract,
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -1313,13 +1314,17 @@ pub(crate) struct RefreshEvidence {
     pub value_change: f64,
 }
 
-/// One evaluated legal candidate as the refresh judges it: its B under the
-/// published release, the ℓ¹ distance ‖w_a − w_0‖₁ of its value weights
-/// from the baseline's, and a bound on the change of the rest of its
-/// action difference under the new model, |Δj_a − Δj_0| + |(Δw_a − Δw_0)·V|
-/// (immediate reward and post-decision projection; USDC), computed by the
-/// decision side (A3) from the new and old stage of the same plan (§6.2
-/// "实际 Δj,Δw 也进入 ΔA").
+/// One evaluated legal candidate as the refresh judges it. With the
+/// differences against the baseline (subscript a − 0), the new action
+/// difference minus the published one is
+///   ΔA = Δj + w'ᵀV' − wᵀV = Δj + w'ᵀ(V' − V) + (w' − w)ᵀV,
+/// so `weight_distance` is the NEW stage's ‖w'_a − w'_0‖₁ (it carries the
+/// value change: |w'ᵀΔV| ≤ ‖w'_a − w'_0‖₁·change/2, the difference of two
+/// laws summing to zero) and `other_change` bounds
+/// |Δj_a − Δj_0| + |((w'_a − w'_0) − (w_a − w_0))ᵀ V| on the published V
+/// (immediate reward and projection; USDC), both computed by the decision
+/// side (A3) from the new and old stage of the same plan (§6.2 "实际
+/// Δj,Δw 也进入 ΔA"). `b` is the published B.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RefreshCandidate {
     pub b: f64,
@@ -1330,7 +1335,7 @@ pub(crate) struct RefreshCandidate {
 impl RefreshEvidence {
     /// Whether the change can alter a decision: a candidate whose action
     /// difference may move across zero, or two whose order may swap. A
-    /// moves by at most ‖w_a − w_0‖₁·change/2 + other_change.
+    /// moves by at most ‖w'_a − w'_0‖₁·change/2 + other_change.
     pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
         let shift = |candidate: &RefreshCandidate| {
             (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change) * (1.0 + 4.0 * EPS)
@@ -1361,18 +1366,48 @@ impl PublishedValue {
         if !(inputs.now_ns <= at_ns && at_ns < self.operating_end_ns) || inputs.operating_end_ns != self.operating_end_ns {
             return Ok(None);
         }
-        // A Funding jump of another rate, window or settlement set, or other
-        // constraint prices, changes the jump reward and successor law
-        // (δV(t⁻) = J δV(t⁺) + Δr + ΔJ V): not bounded by Δb + ΔL V; the
-        // calendar change triggers the recompute on its own.
+        // Another settlement set or window, other constraint prices or
+        // another contract: not bounded here (the calendar or authorization
+        // change triggers the recompute on its own). A settlement of the same
+        // set at another forecast rate changes its jump reward:
+        // δV(t⁻) = J δV(t⁺) + Δr, the successor law J unchanged (checked),
+        // so it adds span(Δr) (J is span non-expansive).
         let calendar: Vec<FundingSettlement> = inputs.funding.iter().copied()
             .filter(|settlement| settlement.at_ns > at_ns && settlement.at_ns <= inputs.cutoff_ns).collect();
         let published: Vec<FundingSettlement> = self.funding.iter().copied().filter(|settlement| settlement.at_ns > at_ns).collect();
-        if calendar != published || *inputs.economics.constraints != self.constraints {
+        if calendar.len() != published.len()
+            || calendar.iter().zip(&published).any(|(new, old)| (new.at_ns, new.window_ns) != (old.at_ns, old.window_ns))
+            || *inputs.economics.constraints != self.constraints || *inputs.contract != self.contract
+        {
             return Ok(None);
         }
         let representatives = frozen(&self.representatives);
         let n = representatives.leaves.len();
+        let mut jump_change = 0.0_f64;
+        let rows_points = points(&representatives);
+        for (new, old) in calendar.iter().zip(&published) {
+            if new.point_rate == old.point_rate {
+                continue;
+            }
+            let jump = |rate: f64| funding_jump(&rows_points, inputs.contract, Interval::point(rate), inputs.economics.constraints);
+            let ((new_reward, new_successors), (old_reward, old_successors)) = (jump(new.point_rate)?, jump(old.point_rate)?);
+            if new_successors != old_successors {
+                return Ok(None);
+            }
+            let (mut low, mut high, mut magnitude) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+            for (a, b) in new_reward.iter().zip(&old_reward) {
+                if !(a.lower.is_finite() && a.upper.is_finite() && b.lower.is_finite() && b.upper.is_finite()) {
+                    continue;
+                }
+                let gap = a.midpoint() - b.midpoint();
+                low = low.min(gap);
+                high = high.max(gap);
+                magnitude = magnitude.max(a.midpoint().abs()).max(b.midpoint().abs());
+            }
+            if low <= high {
+                jump_change += (high - low) + 4.0 * EPS * magnitude;
+            }
+        }
         let new_disposal = disposal(inputs, &representatives, inputs.budget / 4.0, work)?;
         let (switched, _, _) = switch_terminal(inputs, &representatives, &new_disposal, work)?;
         let old = &self.switched;
@@ -1386,7 +1421,7 @@ impl PublishedValue {
             high = high.max(gap);
         }
         let mut change = if low <= high { high - low } else { 0.0 }
-            + switched.span_error + old.span_error + switched.enclosure + old.enclosure;
+            + switched.span_error + old.span_error + switched.enclosure + old.enclosure + jump_change;
         let mut read_error = None;
         for band in &self.bands {
             if band.end_ns <= at_ns {
@@ -1708,6 +1743,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         switched: evaluated.switched,
         funding: inputs.funding.iter().copied().filter(|settlement| settlement.at_ns > inputs.now_ns && settlement.at_ns <= inputs.cutoff_ns).collect(),
         constraints: inputs.economics.constraints.clone(),
+        contract: inputs.contract.clone(),
     })
 }
 
@@ -1808,5 +1844,11 @@ mod tests {
         assert!(evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.0085, 1.0, 0.0)]));
         // A change of the immediate reward alone (Δj) can flip B.
         assert!(evidence.may_change(&[candidate(0.01, 0.0, 0.011)]));
+        // Review counterexample: the new stage's ‖w'_a − w'_0‖₁ = 1.5 (not
+        // the published 0.5) carries the cross term: change 0.004 moves A by
+        // up to 0.003 + other 0.001 ≥ B = 0.0025.
+        let refresh = RefreshEvidence { at_ns: 0, value_change: 0.004 };
+        assert!(refresh.may_change(&[candidate(0.0025, 1.5, 0.001)]));
+        assert!(!refresh.may_change(&[candidate(0.0025, 0.5, 0.0)]));
     }
 }
