@@ -744,6 +744,44 @@ impl FeeResidualLaw {
     }
 }
 
+/// The private residual δ of the reference (mid) change carried by own
+/// filled lots, per side (own bids, own asks), in ticks per filled lot
+/// (final design §12): the shrunk block mean of matured decision labels'
+/// realized change minus the frozen base forecast E[F·ΔM]/E[F]. The event
+/// law applies it as a support-preserving exponential tilt of the marks of
+/// an event that fills an own order (`ProductionLaw::trades`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillPriceResidualLaw {
+    pub ticks: [f64; 2],
+    /// Independent blocks of overlapping labels behind each side.
+    pub blocks: [u64; 2],
+}
+
+impl FillPriceResidualLaw {
+    pub const ZERO: Self = Self { ticks: [0.0; 2], blocks: [0; 2] };
+
+    fn no_observations() -> Self {
+        Self::ZERO
+    }
+
+    fn is_zero(&self) -> bool {
+        *self == Self::ZERO
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for side in 0..2 {
+            if !self.ticks[side].is_finite() {
+                return Err("fill price residual is not finite".into());
+            }
+            if self.blocks[side] == 0 && self.ticks[side] != 0.0 {
+                return Err("fill price residual exists without matured label blocks".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl QueueRemovalLaw {
     /// The rate at which one lot ahead of an own order on `side` (+1 a
     /// bid, −1 an ask) leaves without a trade, 1/s, with `ahead` external
@@ -814,6 +852,8 @@ pub struct ExecutionLaw {
     pub queue_removal: Option<QueueRemovalLaw>,
     /// Private residual of the fill-conditional price change; zero without
     /// matured labels: the public conditional response alone (the base law).
+    #[serde(default = "FillPriceResidualLaw::no_observations", skip_serializing_if = "FillPriceResidualLaw::is_zero")]
+    pub price_residual: FillPriceResidualLaw,
     /// Matured private fee feedback, applied around the current official
     /// schedule by quote valuation.
     #[serde(default = "FeeResidualLaw::no_observations", skip_serializing_if = "FeeResidualLaw::is_zero")]
@@ -1345,6 +1385,7 @@ impl ExecutionLaw {
         self.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
             == other.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
             && self.fee_residual == other.fee_residual
+            && self.price_residual == other.price_residual
             && self.confirmation_latency == other.confirmation_latency
     }
 
@@ -1356,6 +1397,7 @@ impl ExecutionLaw {
             latency.validate()?;
         }
         self.fee_residual.validate()?;
+        self.price_residual.validate()?;
         if !self.evidence.exposure_seconds.is_finite()
             || self.evidence.exposure_seconds < 0.0
             || !self.evidence.touch_exposure_seconds.is_finite()

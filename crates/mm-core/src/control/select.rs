@@ -1177,6 +1177,7 @@ pub(crate) fn optimize_live_quotes(
                     let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
                     let mut base = law.as_law();
                     base.queue = base_queue.as_ref();
+                    base.price_residual = [0.0; 2];
                     let seconds = review_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
                     decision.evaluated[position].fill_forecasts =
                         order_fill_forecasts(&states, &corrected, &base, inputs.tick_atoms, seconds, review_ns, &mut work)?;

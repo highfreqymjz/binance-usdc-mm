@@ -151,6 +151,9 @@ pub(crate) struct ProductionLaw<'a> {
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
     /// The private report clock of own fills.
     pub report: Option<&'a crate::control::model::ReportDelayLaw>,
+    /// δ per side (own bids, own asks), ticks per filled lot: the private
+    /// residual tilt of an own fill's marks; zero is the base law.
+    pub price_residual: [f64; 2],
 }
 
 /// The condition chain of one frozen market law and its exposure evidence
@@ -208,6 +211,9 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub disposal: Option<&'a crate::control::model::DisposalDepthLaw>,
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
     pub report: Option<&'a crate::control::model::ReportDelayLaw>,
+    /// δ per side (own bids, own asks), ticks per filled lot: the private
+    /// residual tilt of an own fill's marks; zero is the base law.
+    pub price_residual: [f64; 2],
 }
 
 impl OwnedProductionLaw<'_> {
@@ -225,8 +231,120 @@ impl OwnedProductionLaw<'_> {
             disposal: self.disposal,
             touch: self.touch,
             report: self.report,
+            price_residual: self.price_residual,
         }
     }
+}
+
+/// The private residual δ on one event's marks (final design §12: a
+/// support-preserving exponential tilt of the same joint mark law). Marks
+/// are grouped by the lots f they fill of the own order on `side`; within
+/// each group p'_m ∝ p_m e^{θΔM_m}, ΔM the mark's mid change in ticks,
+/// rescaled to the group's own mass. Every group keeps its mass, so the
+/// fill probability and E[F] of the event are the queue law's; θ (one per
+/// event) makes the lot-weighted conditional mid change
+/// Σ_f f M_f E'_f[ΔM] / Σ_f f M_f move by δ. g(θ) is that mean: each E'_f
+/// is a tilted mean, nondecreasing in θ, so g is monotone and θ is found
+/// by bisection to the mean's rounding. A δ outside the open range of g on
+/// the support (every group's ΔM extremes) is not attainable without new
+/// support: Unknown. An event that does not fill the order is untouched.
+fn tilt_fill_marks(
+    marks: &mut [JointMark], side: usize, order: crate::control::kernel::joint_fill::Order, bbo: [i64; 2],
+    tick_atoms: i64, delta: f64,
+) -> Result<()> {
+    let mid = (bbo[0] + bbo[1]) as f64 / 2.0;
+    let mut points: Vec<(u64, f64, f64)> = Vec::with_capacity(marks.len());
+    for mark in marks.iter() {
+        let mut filled = 0u64;
+        let mut next = None;
+        for change in &mark.changes {
+            match *change {
+                Change::Serve { side: served, price_ticks, lots } if served == side && price_ticks == order.price_ticks => {
+                    filled = lots.saturating_sub(order.ahead).min(order.remaining);
+                }
+                Change::EconomicBbo(Some([bid, ask])) => next = Some((bid + ask) as f64 / (2.0 * tick_atoms as f64)),
+                _ => {}
+            }
+        }
+        let next = next.ok_or("a trade mark has no economic BBO")?;
+        points.push((filled, next - mid, mark.probability));
+    }
+    let weight: f64 = points.iter().map(|&(f, _, p)| f as f64 * p).sum();
+    if weight <= 0.0 {
+        return Ok(());
+    }
+    let groups: std::collections::BTreeSet<u64> = points.iter().map(|&(f, ..)| f).filter(|&f| f > 0).collect();
+    // The lot-weighted mean under θ, groups shifted by their largest |ΔM|
+    // so e^{θΔM} stays finite.
+    let mean = |theta: f64| -> f64 {
+        let mut total = 0.0;
+        for &group in &groups {
+            let members = points.iter().filter(|&&(f, ..)| f == group);
+            let scale = members.clone().map(|&(_, d, _)| theta * d).fold(f64::NEG_INFINITY, f64::max);
+            let (mut mass, mut tilted, mut moment) = (0.0, 0.0, 0.0);
+            for &(_, d, p) in members {
+                let w = p * (theta * d - scale).exp();
+                mass += p;
+                tilted += w;
+                moment += w * d;
+            }
+            total += group as f64 * mass * moment / tilted;
+        }
+        total / weight
+    };
+    let base = mean(0.0);
+    let target = base + delta;
+    let (mut low, mut high) = (0.0f64, 0.0f64);
+    let span = points.iter().map(|&(_, d, _)| d.abs()).fold(0.0, f64::max).max(0.5);
+    // The tilt saturates at the support's extremes: θ beyond 2^10 / span
+    // places all but e^{−1024} of each group's mass at its extreme.
+    let limit = 1024.0 / span;
+    let resolution = 64.0 * f64::EPSILON * (span + target.abs());
+    if delta > 0.0 {
+        high = 1.0 / span;
+        while mean(high) < target {
+            if high >= limit {
+                return Err("Unknown: the private fill price residual exceeds the support of the fill's marks".into());
+            }
+            low = high;
+            high = (2.0 * high).min(limit);
+        }
+    } else {
+        low = -1.0 / span;
+        while mean(low) > target {
+            if low <= -limit {
+                return Err("Unknown: the private fill price residual exceeds the support of the fill's marks".into());
+            }
+            high = low;
+            low = (2.0 * low).max(-limit);
+        }
+    }
+    // Bisection halves the bracket: f64 has fewer than 2^11 representable
+    // halvings between any two finite values.
+    for _ in 0..2100 {
+        if high - low <= f64::EPSILON * high.abs().max(low.abs()) {
+            break;
+        }
+        let theta = 0.5 * (low + high);
+        let value = mean(theta);
+        if (value - target).abs() <= resolution {
+            low = theta;
+            high = theta;
+            break;
+        }
+        if value < target { low = theta } else { high = theta }
+    }
+    let theta = 0.5 * (low + high);
+    for &group in &groups {
+        let indices: Vec<usize> = (0..marks.len()).filter(|&i| points[i].0 == group).collect();
+        let scale = indices.iter().map(|&i| theta * points[i].1).fold(f64::NEG_INFINITY, f64::max);
+        let mass: f64 = indices.iter().map(|&i| points[i].2).sum();
+        let tilted: f64 = indices.iter().map(|&i| points[i].2 * (theta * points[i].1 - scale).exp()).sum();
+        for &i in &indices {
+            marks[i].probability = mass * points[i].2 * (theta * points[i].1 - scale).exp() / tilted;
+        }
+    }
+    Ok(())
 }
 
 impl<'a> ProductionLaw<'a> {
@@ -291,6 +409,7 @@ impl<'a> ProductionLaw<'a> {
             disposal: model.execution.disposal_depth.as_ref(),
             touch: model.execution.touch_depth.as_ref(),
             report: model.execution.report_delay.as_ref(),
+            price_residual: model.execution.price_residual.ticks,
         })
     }
 }
@@ -426,6 +545,11 @@ impl ProductionLaw<'_> {
                     });
                 }
                 normalize(&mut marks)?;
+                if let Some(order) = state.core.orders[resting]
+                    && self.price_residual[resting] != 0.0
+                {
+                    tilt_fill_marks(&mut marks, resting, order, bbo, self.tick_atoms, self.price_residual[resting])?;
+                }
                 out.push(PredictedEvent { rate: transition.rate * share, marks });
             }
         }
@@ -902,6 +1026,44 @@ impl EventLaw for ProductionLaw<'_> {
 mod tests {
     use super::*;
     use crate::control::condition::TradeTransition;
+
+    /// δ on a print's marks: groups by own filled lots keep their mass,
+    /// the lot-weighted mid change moves by δ, an unattainable δ is Unknown.
+    #[test]
+    fn the_fill_price_tilt_keeps_fill_mass_and_moves_the_lot_mean_by_delta() {
+        use crate::control::kernel::joint_fill::Order;
+        let order = Order { key: crate::joint::control::OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 2 };
+        let mark = |serve: Option<u64>, bbo: [i64; 2], probability: f64| JointMark {
+            probability,
+            changes: serve.into_iter().map(|lots| Change::Serve { side: 0, price_ticks: 100, lots })
+                .chain([Change::EconomicBbo(Some(bbo))]).collect(),
+            condition: 0, phase: None, observed: true,
+        };
+        let base = vec![
+            mark(Some(1), [100, 101], 0.3), mark(Some(1), [99, 101], 0.2),
+            mark(Some(3), [99, 101], 0.1), mark(Some(3), [99, 100], 0.1), mark(None, [100, 102], 0.3),
+        ];
+        let (filled, moved) = ([1.0, 1.0, 2.0, 2.0, 0.0], [0.0, -0.5, -0.5, -1.0, 0.5]);
+        let lot_mean = |marks: &[JointMark]| {
+            let weight: f64 = marks.iter().zip(filled).map(|(m, f)| f * m.probability).sum();
+            marks.iter().zip(filled).zip(moved).map(|((m, f), d)| f * m.probability * d).sum::<f64>() / weight
+        };
+        let delta = -0.1;
+        let mut tilted = base.clone();
+        tilt_fill_marks(&mut tilted, 0, order, [100, 101], 1, delta).unwrap();
+        assert!((tilted[0].probability + tilted[1].probability - 0.5).abs() < 1e-14);
+        assert!((tilted[2].probability + tilted[3].probability - 0.2).abs() < 1e-14);
+        assert_eq!(tilted[4].probability, 0.3);
+        assert!((lot_mean(&tilted) - lot_mean(&base) - delta).abs() < 1e-12, "{} {}", lot_mean(&tilted), lot_mean(&base));
+        assert!(tilted[1].probability > 0.2 && tilted[3].probability > 0.1);
+        // The largest attainable mean is −2/9 (every group at its top); base −4/9.
+        let error = tilt_fill_marks(&mut base.clone(), 0, order, [100, 101], 1, 0.3).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
+        // A print that does not fill the order is untouched.
+        let mut unfilled = vec![mark(None, [100, 101], 0.4), mark(None, [99, 101], 0.6)];
+        tilt_fill_marks(&mut unfilled, 0, order, [100, 101], 1, delta).unwrap();
+        assert_eq!((unfilled[0].probability, unfilled[1].probability), (0.4, 0.6));
+    }
     use crate::control::kernel::generator::{Observable, ReactivePolicy, Representatives, RowStatus, build_rows};
     use crate::joint::response::{AlignedTradeMark, EventImpact, JointQuantityImpact, QuantityImpact};
 
@@ -958,6 +1120,7 @@ mod tests {
             disposal: None,
             touch: None,
             report: None,
+            price_residual: [0.0; 2],
         }
     }
 

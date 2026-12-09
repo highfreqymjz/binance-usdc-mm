@@ -2963,6 +2963,15 @@ impl DecisionLabels {
         self.fees.residual_law(schedule)
     }
 
+    /// δ per side as the event law applies it (zero without blocks: the
+    /// base law).
+    pub(super) fn price_residual_law(&self) -> mm_core::control::model::FillPriceResidualLaw {
+        mm_core::control::model::FillPriceResidualLaw {
+            ticks: [0, 1].map(|side| if self.price[side].blocks == 0 { 0.0 } else { self.price[side].ticks() }),
+            blocks: [0, 1].map(|side| self.price[side].blocks),
+        }
+    }
+
     pub(super) fn status(&self) -> DecisionLabelStatus<'_> {
         DecisionLabelStatus {
             immature: self.labels.len(),

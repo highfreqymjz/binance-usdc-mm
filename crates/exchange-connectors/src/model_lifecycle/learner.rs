@@ -1747,6 +1747,11 @@ impl ExecutionStatistics {
                 }),
                 law.fee_residual.observations,
             ),
+            (
+                "price residual blocks",
+                self.labels.price_residual_law().blocks.iter().sum(),
+                law.price_residual.blocks.iter().sum(),
+            ),
         ].into_iter().find(|(_, held, installed)| held < installed)
             .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
             .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
@@ -1791,6 +1796,7 @@ impl ExecutionStatistics {
         Ok(ExecutionLaw {
             queue_removal,
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
+            price_residual: self.labels.price_residual_law(),
             confirmation_latency: Some(self.commands.law()?),
             // Attached by the host from the disposal depth statistics.
             disposal_depth: None,
