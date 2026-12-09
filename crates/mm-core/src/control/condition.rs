@@ -98,6 +98,23 @@ impl ConditionLeaf {
 }
 
 impl ConditionLeaves {
+    /// Open the condition partition from real covered stay-time exposure.
+    /// An empty or resource-truncated publication provides no A1 rows.
+    pub(crate) fn from_evidence(
+        law: &Parameters,
+        evidence: &crate::control::model::ConditionalExposureEvidence,
+    ) -> Result<Self> {
+        if !evidence.complete || evidence.points.is_empty() || evidence.covered_seconds <= 0.0 {
+            return Err("Unknown: conditional Hawkes exposure is absent or resource-truncated".into());
+        }
+        let points = evidence.points.iter().map(|point| ConditionPoint {
+            memory: point.memory.clone(),
+            features: point.features.clone(),
+            weight: point.seconds,
+        }).collect();
+        Self::coarse(law.channels.len(), points)
+    }
+
     /// One coarse leaf covering every intensity.
     pub(crate) fn coarse(channels: usize, points: Vec<ConditionPoint>) -> Result<Self> {
         if points.iter().any(|point| !(point.weight.is_finite() && point.weight > 0.0)) {
@@ -287,6 +304,18 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
         rows.push(ConditionRow::Built { channel_rates, trades, decay: decay.into_iter().collect() });
     }
     Ok(rows)
+}
+
+/// Build the A6→A1 condition inputs from the model's parameter-bound
+/// stay-time evidence. Missing or truncated exposure remains unavailable.
+pub(crate) fn build_evidence_rows(
+    law: &Parameters,
+    evidence: &crate::control::model::ConditionalExposureEvidence,
+    work: &mut dyn SolverWork,
+) -> Result<(ConditionLeaves, Vec<ConditionRow>)> {
+    let leaves = ConditionLeaves::from_evidence(law, evidence)?;
+    let rows = condition_rows(&leaves, law, work)?;
+    Ok((leaves, rows))
 }
 
 #[cfg(test)]

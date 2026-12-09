@@ -107,6 +107,7 @@ pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
 #[serde(deny_unknown_fields)]
 struct MarketStatistics {
     last_ticker: Option<mm_core::facts::Ticker>,
+    condition_exposure: ConditionExposureStatistics,
     touch_shifts: [u64; 2],
     touch_shift_up: [u64; 2],
     touch_exposure_seconds: f64,
@@ -149,6 +150,102 @@ struct MarketStatistics {
     level_removal: LevelRemovalStatistics,
 }
 
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct ConditionExposureStatistics {
+    parameters_sha256: Option<String>,
+    points: Vec<mm_core::control::model::ConditionExposurePoint>,
+    covered_seconds: f64,
+    retained_bytes: usize,
+    /// Once an eligible covered interval could not be retained, this
+    /// parameter set no longer supports condition-flow row construction.
+    complete: bool,
+}
+
+impl ConditionExposureStatistics {
+    fn record(&mut self, before: &State, after: &State, event: &Event) {
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || after.clock_ns <= before.clock_ns
+            || before.book.invalid.is_some()
+            || after.book.invalid.is_some()
+            || before.public_sources.values().any(|source| source.identified_gap())
+            || after.public_sources.values().any(|source| source.identified_gap())
+        {
+            return;
+        }
+        let (Some(model), Some(next_model), Some(market), Some(next_market)) = (
+            before.model.as_deref(), after.model.as_deref(),
+            before.market.as_deref(), after.market.as_deref(),
+        ) else { return };
+        if market.degraded.is_some() || next_market.degraded.is_some()
+            || market.model_sha256 != next_market.model_sha256
+            || !before.model.as_ref().zip(after.model.as_ref())
+                .is_some_and(|(prior, current)| std::sync::Arc::ptr_eq(prior, current))
+            || model.market.parameters_sha256 != next_model.market.parameters_sha256
+        {
+            return;
+        }
+        let parameters_sha256 = &model.market.parameters_sha256;
+        if self.parameters_sha256.as_deref() != Some(parameters_sha256) {
+            *self = Self { parameters_sha256: Some(parameters_sha256.clone()), complete: true, ..Self::default() };
+        }
+        let mut memory = market.memory.clone();
+        let Ok(time) = model.market.model_time(before.clock_ns) else { return };
+        if time > memory.time && memory.advance(&model.market.parameters, time).is_err() {
+            self.complete = false;
+            return;
+        }
+        let features = market.features.clone();
+        if features.iter().any(|value| !value.is_finite()) {
+            return;
+        }
+        let seconds = (after.clock_ns - before.clock_ns) as f64 / 1e9;
+        if !(seconds.is_finite() && seconds > 0.0) {
+            return;
+        }
+        if let Some(last) = self.points.last_mut()
+            && last.memory == memory.h && last.features == features
+        {
+            last.seconds += seconds;
+            self.covered_seconds += seconds;
+            return;
+        }
+        let point_bytes = std::mem::size_of::<mm_core::control::model::ConditionExposurePoint>()
+            .saturating_add(memory.h.iter().map(|row| row.len()).sum::<usize>()
+                .saturating_add(features.len()).saturating_mul(std::mem::size_of::<f64>()));
+        if self.retained_bytes.saturating_add(point_bytes)
+            > after.calibration_index_budget_bytes() as usize
+        {
+            self.complete = false;
+            return;
+        }
+        self.points.push(mm_core::control::model::ConditionExposurePoint {
+            memory: memory.h,
+            features,
+            seconds,
+        });
+        self.retained_bytes = self.retained_bytes.saturating_add(point_bytes);
+        self.covered_seconds += seconds;
+    }
+
+    fn publication(
+        &self,
+        parameters_sha256: &str,
+        through: Watermark,
+    ) -> mm_core::control::model::ConditionalExposureEvidence {
+        if self.parameters_sha256.as_deref() != Some(parameters_sha256) {
+            return mm_core::control::model::ConditionalExposureEvidence::empty(parameters_sha256.into(), through);
+        }
+        mm_core::control::model::ConditionalExposureEvidence {
+            parameters_sha256: parameters_sha256.into(),
+            through,
+            covered_seconds: self.covered_seconds,
+            complete: self.complete,
+            points: self.points.clone(),
+        }
+    }
+}
+
 /// The best level of one side as the removal statistics follow it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,6 +262,11 @@ struct FollowedLevel {
     /// Own lots that left the level without a fill (a cancel or an
     /// amendment) and are not yet seen as a fall of it.
     own_left_lots: i64,
+    /// Own confirmed lots at the price when `level_lots` was read, and the
+    /// own lots filled there since: with them the net change of the
+    /// external lots over a depth window is identified.
+    own_at_depth: i64,
+    own_filled_lots: i64,
 }
 
 /// The latest fall counted as a removal on one side: a print of its window
@@ -206,6 +308,25 @@ struct LevelRemovalStatistics {
     counted: [Option<CountedFall>; 2],
     removed_lots: [f64; 2],
     lot_seconds: [f64; 2],
+    /// External lots added at the best level, net of removals inside the
+    /// same depth window (a lower estimate, like the removals), and the
+    /// seconds the best level was followed: the addition rate per second
+    /// of the visible level's evolution law.
+    added_lots: [f64; 2],
+    level_seconds: [f64; 2],
+}
+
+/// External additions less external removals at one level over a depth
+/// window. With total displayed lots L₀ → L₁, prints P (external and own
+/// ordinary lots), own lots O₀ → O₁ and own fills F in the window:
+/// L₁ − L₀ = (added − removed − P_ext) + (O₁ − O₀) and P = P_ext + F, so
+/// added − removed = (L₁ − L₀) + P − (O₁ − O₀) − F. Own cancellations are in
+/// O₁ − O₀ already.
+fn external_net_change(level: [i64; 2], printed: i64, own: [i64; 2], own_filled: i64) -> i64 {
+    (level[1] - level[0])
+        .saturating_add(printed)
+        .saturating_sub(own[1] - own[0])
+        .saturating_sub(own_filled)
 }
 
 impl LevelRemovalStatistics {
@@ -230,7 +351,10 @@ impl LevelRemovalStatistics {
         if !covered(before) || !covered(after) || after.clock_ns < before.clock_ns || units.lot <= 0 || units.tick <= 0
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
         {
-            *self = Self { removed_lots: self.removed_lots, lot_seconds: self.lot_seconds, ..Self::default() };
+            *self = Self {
+                removed_lots: self.removed_lots, lot_seconds: self.lot_seconds,
+                added_lots: self.added_lots, level_seconds: self.level_seconds, ..Self::default()
+            };
             return;
         }
         let facts: &[mm_core::input::Fact] = match event {
@@ -291,8 +415,9 @@ impl LevelRemovalStatistics {
                 self.forget(side);
             }
             if let Some(mut level) = self.followed[side].take() {
-                self.lot_seconds[side] += (level.level_lots - level.own_lots).max(0) as f64
-                    * after.clock_ns.saturating_sub(level.since_ns) as f64 / 1e9;
+                let followed_seconds = after.clock_ns.saturating_sub(level.since_ns) as f64 / 1e9;
+                self.lot_seconds[side] += (level.level_lots - level.own_lots).max(0) as f64 * followed_seconds;
+                self.level_seconds[side] += followed_seconds;
                 level.since_ns = after.clock_ns;
                 let own = own_at(level.price_atoms);
                 let own_filled: i64 = facts.iter().filter_map(|fact| match fact {
@@ -302,6 +427,7 @@ impl LevelRemovalStatistics {
                 }).sum();
                 // Own lots that left without a fill: out of the fall already
                 // counted, or of the next one.
+                level.own_filled_lots = level.own_filled_lots.saturating_add(own_filled);
                 let own_left = (level.own_lots - own - own_filled).max(0);
                 level.own_left_lots += own_left - self.take_back(side, level.price_atoms, own_left);
                 level.own_lots = own;
@@ -321,6 +447,16 @@ impl LevelRemovalStatistics {
                     });
                     let removed = (fall - printed - level.own_left_lots).max(0);
                     self.removed_lots[side] += removed as f64;
+                    // External additions − removals over the window: the
+                    // total change, plus the prints (external and own), less
+                    // the own lots' change and own fills. Only a positive net
+                    // is an observed addition.
+                    let external_net = external_net_change(
+                        [level.level_lots, now], printed, [level.own_at_depth, own], level.own_filled_lots,
+                    );
+                    self.added_lots[side] += external_net.max(0) as f64;
+                    level.own_at_depth = own;
+                    level.own_filled_lots = 0;
                     self.counted[side] = Some(CountedFall {
                         price_atoms: level.price_atoms, from_ms: level.depth_ms, to_ms: to, removed_lots: removed,
                     });
@@ -337,6 +473,7 @@ impl LevelRemovalStatistics {
                 self.followed[side] = best.zip(depth_ms).map(|(price_atoms, depth_ms)| FollowedLevel {
                     price_atoms, level_lots: level_at(price_atoms), own_lots: own_at(price_atoms),
                     since_ns: after.clock_ns, depth_ms, pending_prints: Vec::new(), own_left_lots: 0,
+                    own_at_depth: own_at(price_atoms), own_filled_lots: 0,
                 });
             }
         }
@@ -345,6 +482,7 @@ impl LevelRemovalStatistics {
 
 impl MarketStatistics {
     fn observe(&mut self, before: &State, after: &State, event: &Event) {
+        self.condition_exposure.record(before, after, event);
         let covered = |state: &State| {
             state.book.invalid.is_none()
                 && !state.public_sources.values().any(|source| source.identified_gap())
@@ -590,6 +728,20 @@ mod touch_evidence_tests {
     /// once, sorted, beside the per-side counts; a waiting change from a
     /// checkpoint without the change field is counted unresolved, and the
     /// lockstep deque stays aligned to the back of the waiting shifts.
+    /// The level's external net change: 10 → 14 displayed with 3 lots
+    /// printed, of which 1 own fill, own lots 2 → 4 (one new own order of 3
+    /// less the fill): external +4 − 2 + 3 − 1 = 4 added net.
+    #[test]
+    fn external_level_change_excludes_own_lots_and_fills() {
+        assert_eq!(super::external_net_change([10, 14], 3, [2, 4], 1), 4);
+        // Only own activity: an own order of 5 joins, nothing external.
+        assert_eq!(super::external_net_change([10, 15], 0, [0, 5], 0), 0);
+        // An own cancellation of 2 and an external print of 3: −5 total.
+        assert_eq!(super::external_net_change([10, 5], 3, [2, 0], 0), 0);
+        // External cancellations of 4: negative net, no addition observed.
+        assert_eq!(super::external_net_change([10, 6], 0, [0, 0], 0), -4);
+    }
+
     #[test]
     fn shift_frames_keep_their_joint_marks() {
         let mut statistics = super::MarketStatistics::default();
@@ -1533,6 +1685,8 @@ impl ExecutionStatistics {
                     entry_cohorts: self.entry.cohorts.clone().into(),
                     removed_lots: removal.removed_lots,
                     lot_seconds: removal.lot_seconds,
+                    added_lots: removal.added_lots,
+                    level_seconds: removal.level_seconds,
                     reached_generations: self.queue_removal.reached_generations,
                     unreached_generations: self.queue_removal.unreached_generations,
                     informative_generations: self.queue_removal.informative_generations,
@@ -4441,6 +4595,7 @@ impl LearnerState {
 fn market_law(
     candidate: &super::public_learner::MarketCandidate,
     imbalance_levels: usize,
+    conditional_exposure: mm_core::control::model::ConditionalExposureEvidence,
 ) -> MarketLaw {
     let qualification = candidate.prospective.as_ref().map(|p| MarketQualification {
         events: p.events,
@@ -4456,6 +4611,7 @@ fn market_law(
         instrument: candidate.instrument.clone(),
         parameters: candidate.parameters.clone(),
         parameters_sha256: candidate.parameters_sha256.clone(),
+        conditional_exposure,
         features: vec![
             MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels },
             MarketFeature::ReferenceImbalance,
@@ -4786,8 +4942,16 @@ impl ControlSolver {
             let sha = encoded.sha256();
             model = Some((encoded, sha));
         }
+        let exposure_through = current.position.as_ref().map(|(sequence, hash, _)| Watermark {
+            sequence: *sequence,
+            chain_sha256: mm_core::journal::hex(hash),
+        });
         let candidate = incumbent.filter(|candidate| {
-            if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels)) {
+            let Some(through) = exposure_through.clone() else { return false };
+            let exposure = current.statistics.condition_exposure.publication(
+                &candidate.parameters_sha256, through,
+            );
+            if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels, exposure)) {
                 return false;
             }
             let incumbent = model.as_ref().map(|(model, _)| &**model)
@@ -4855,7 +5019,11 @@ impl ControlSolver {
                     let (seq, hash, state) = current.position.as_ref()
                         .ok_or("market candidate lacks a verified Core cut")?;
                     let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                    let mut market = market_law(candidate, public.imbalance_levels);
+                    let exposure_through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                    let mut market = market_law(candidate, public.imbalance_levels,
+                        current.statistics.condition_exposure.publication(
+                            &candidate.parameters_sha256, exposure_through,
+                        ));
                     let residual_from_ns = if let Some(installed) = &state.model {
                         if market.shares_memory_basis(&installed.market) {
                             let formed_ns = state.model_since_ns

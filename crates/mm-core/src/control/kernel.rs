@@ -2790,7 +2790,7 @@ mod private_projection_tests {
             ahead_odds: odds,
             evidence: super::super::model::QueueRemovalEvidence {
                 entry_cohorts: std::sync::Arc::from(Vec::new()),
-                removed_lots: [0.0; 2], lot_seconds: [0.0; 2],
+                removed_lots: [0.0; 2], lot_seconds: [0.0; 2], added_lots: [0.0; 2], level_seconds: [0.0; 2],
                 reached_generations: 0, unreached_generations: 0, informative_generations: 0,
                 odds_score: 0.0, odds_information: 0.0, information,
             },
@@ -3074,6 +3074,9 @@ mod end_to_end_tests {
                 channels: vec![channel(EventKind::ConsumeBid), channel(EventKind::ConsumeAsk)],
             },
             parameters_sha256: hex('a'),
+            conditional_exposure: crate::control::model::ConditionalExposureEvidence::empty(
+                hex('a'), watermark(),
+            ),
             features: vec![MarketFeature::Intercept],
             trained_through: watermark(),
             qualification: None,
@@ -3101,7 +3104,7 @@ mod end_to_end_tests {
                 ahead_odds: 1.0,
                 evidence: QueueRemovalEvidence {
                     entry_cohorts: std::sync::Arc::from(Vec::new()),
-                    removed_lots: [0.0; 2], lot_seconds: [0.0; 2],
+                    removed_lots: [0.0; 2], lot_seconds: [0.0; 2], added_lots: [0.0; 2], level_seconds: [0.0; 2],
                     reached_generations: 0, unreached_generations: 0, informative_generations: 0,
                     odds_score: 0.0, odds_information: 0.0, information,
                 },

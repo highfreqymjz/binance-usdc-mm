@@ -146,6 +146,87 @@ pub(crate) struct ProductionLaw<'a> {
     pub phases: [std::result::Result<PhaseLaw, String>; 3],
 }
 
+pub(crate) struct OwnedProductionLaw<'a> {
+    pub condition: Vec<ConditionRow>,
+    pub response: &'a PriceResponse,
+    pub market: &'a crate::joint::hawkes::Parameters,
+    pub aggressor: Vec<i8>,
+    pub shift: std::result::Result<ShiftLaw, String>,
+    pub mark: std::result::Result<MarkUpdateLaw, String>,
+    pub tick_atoms: i64,
+    pub queue: Option<&'a crate::control::model::QueueRemovalLaw>,
+    pub phases: [std::result::Result<PhaseLaw, String>; 3],
+}
+
+impl OwnedProductionLaw<'_> {
+    pub(crate) fn as_law(&self) -> ProductionLaw<'_> {
+        ProductionLaw {
+            condition: &self.condition,
+            response: self.response,
+            market: self.market,
+            aggressor: &self.aggressor,
+            shift: self.shift.clone(),
+            mark: self.mark.clone(),
+            tick_atoms: self.tick_atoms,
+            queue: self.queue,
+            phases: self.phases.clone(),
+        }
+    }
+}
+
+impl<'a> ProductionLaw<'a> {
+    /// Construct the event law exclusively from a frozen market model and
+    /// its parameter-bound, complete stay-time evidence.
+    pub(crate) fn from_model(
+        model: &'a crate::control::model::Model,
+        mark: &'a crate::control::mark_risk::OfficialMarkRiskEvidence,
+        tick_atoms: i64,
+        work: &mut dyn SolverWork,
+    ) -> Result<(crate::control::condition::ConditionLeaves, OwnedProductionLaw<'a>)> {
+        if !model.built_through.covers(&model.market.conditional_exposure.through) {
+            return Err("Unknown: condition exposure is outside the frozen model cut".into());
+        }
+        let (leaves, condition) = crate::control::condition::build_evidence_rows(
+            &model.market.parameters, &model.market.conditional_exposure, work,
+        )?;
+        let response = mark.price_response.as_ref()
+            .filter(|_| mark.price_response_unavailable.is_none())
+            .ok_or("Unknown: no qualified conditional price response")?;
+        if response.market_parameters_sha256 != model.market.parameters_sha256 {
+            return Err("conditional price response belongs to another frozen market law".into());
+        }
+        let aggressor = model.market.parameters.channels.iter().map(|channel| {
+            match channel.kind {
+                crate::joint::hawkes::EventKind::ConsumeAsk => 1,
+                crate::joint::hawkes::EventKind::ConsumeBid => -1,
+            }
+        }).collect::<Vec<_>>();
+        let queue = model.execution.queue_removal.as_ref();
+        let phases = [
+            crate::control::model::CommandOperation::Post,
+            crate::control::model::CommandOperation::Cancel,
+            crate::control::model::CommandOperation::Amend,
+        ].map(|operation| {
+            model.execution.confirmation_latency.as_ref()
+                .ok_or_else(|| "Unknown: no command resolution law".to_string())
+                .and_then(|latency| PhaseLaw::of(latency, operation, None).map_err(|reason| unknown(&reason)))
+        });
+        let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
+        let mark = MarkUpdateLaw::of(&mark.receipt_pairs).map_err(|reason| unknown(&reason));
+        Ok((leaves, OwnedProductionLaw {
+            condition,
+            response,
+            market: &model.market.parameters,
+            aggressor,
+            shift,
+            mark,
+            tick_atoms,
+            queue,
+            phases,
+        }))
+    }
+}
+
 fn unknown(reason: &str) -> String {
     if reason.starts_with("Unknown") { reason.to_string() } else { format!("Unknown: {reason}") }
 }
@@ -544,7 +625,7 @@ mod tests {
             prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0, forgetting_per_second: 0.0, labels: 0,
         };
         let evidence = QueueRemovalEvidence {
-            entry_cohorts: std::sync::Arc::from(Vec::new()), removed_lots: [0.0; 2], lot_seconds: [0.0; 2],
+            entry_cohorts: std::sync::Arc::from(Vec::new()), removed_lots: [0.0; 2], lot_seconds: [0.0; 2], added_lots: [0.0; 2], level_seconds: [0.0; 2],
             reached_generations: 0, unreached_generations: 0, informative_generations: 0,
             odds_score: 0.0, odds_information: 0.0, information,
         };

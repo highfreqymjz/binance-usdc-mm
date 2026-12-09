@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 43;
+pub const MODEL_SCHEMA_VERSION: u32 = 44;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -175,12 +175,77 @@ pub struct MarketLaw {
     pub instrument: String,
     pub parameters: Parameters,
     pub parameters_sha256: String,
+    /// Conditional stay-time exposure observed under these exact parameters.
+    /// A1 builds rows only from these points and flux reached from them.
+    pub conditional_exposure: ConditionalExposureEvidence,
     pub features: Vec<MarketFeature>,
     pub trained_through: Watermark,
     pub qualification: Option<MarketQualification>,
     pub memory_initialization: Option<MarketMemoryInitialization>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_initialization_bound: Option<MemoryInitializationBound>,
+}
+
+/// One observed market condition and the covered seconds spent there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionExposurePoint {
+    /// Hawkes memory coordinates, channel × decay basis, in 1/s.
+    pub memory: Vec<Vec<f64>>,
+    /// Baseline covariates in `MarketLaw::features` order.
+    pub features: Vec<f64>,
+    pub seconds: f64,
+}
+
+/// Covered condition exposure for one frozen QR-Hawkes parameter set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalExposureEvidence {
+    pub parameters_sha256: String,
+    pub through: Watermark,
+    pub covered_seconds: f64,
+    /// False when the learner's resource budget truncated this exposure.
+    /// A1 must leave the affected conditional law unavailable.
+    pub complete: bool,
+    pub points: Vec<ConditionExposurePoint>,
+}
+
+impl ConditionalExposureEvidence {
+    pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
+        Self { parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Vec::new() }
+    }
+
+    fn validate(&self, law: &MarketLaw) -> Result<()> {
+        self.through.validate()?;
+        if self.parameters_sha256 != law.parameters_sha256
+            || !is_sha256(&self.parameters_sha256)
+            || !self.covered_seconds.is_finite()
+            || self.covered_seconds < 0.0
+        {
+            return Err("conditional exposure identity or watermark differs from its market law".into());
+        }
+        let mut total = 0.0;
+        for point in &self.points {
+            if point.memory.len() != law.parameters.channels.len()
+                || point.memory.iter().any(|channel| channel.len() != law.parameters.beta.len()
+                    || channel.iter().any(|value| !value.is_finite() || *value < 0.0))
+                || point.features.len() != law.features.len()
+                || point.features.iter().any(|value| !value.is_finite())
+                || !(point.seconds.is_finite() && point.seconds > 0.0)
+            {
+                return Err("invalid conditional market exposure point".into());
+            }
+            law.parameters.baseline(&point.features)?;
+            total += point.seconds;
+        }
+        if !total.is_finite()
+            || (total - self.covered_seconds).abs() > 64.0 * f64::EPSILON * total.max(1.0)
+            || (self.points.is_empty() != (self.covered_seconds == 0.0))
+        {
+            return Err("conditional exposure total differs from its retained points".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +335,7 @@ impl MarketLaw {
             return Err("invalid market law identity or covariates".into());
         }
         self.parameters.validate(0.0, 10_000)?;
+        self.conditional_exposure.validate(self)?;
         if let Some(initialization) = &self.memory_initialization {
             initialization.validate(
                 &self.parameters,
@@ -411,6 +477,10 @@ mod memory_tests {
                     .to_vec(),
             },
             parameters_sha256: parameters_sha256.clone(),
+            conditional_exposure: ConditionalExposureEvidence::empty(
+                parameters_sha256.clone(),
+                Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
+            ),
             features: vec![MarketFeature::Intercept],
             trained_through: Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
             qualification: None,
@@ -532,6 +602,13 @@ pub struct QueueRemovalEvidence {
     /// lot-seconds they were counted on.
     pub removed_lots: [f64; 2],
     pub lot_seconds: [f64; 2],
+    /// External lots added at the best bid and ask net of removals inside
+    /// one depth window (a lower estimate), and the seconds each best level
+    /// was followed: the addition rate of the visible level, lots/s.
+    #[serde(default)]
+    pub added_lots: [f64; 2],
+    #[serde(default)]
+    pub level_seconds: [f64; 2],
     /// Own resting generations whose label matured: those a fill reached
     /// and those that ended unreached (left-censored).
     pub reached_generations: u64,
@@ -673,10 +750,12 @@ impl QueueRemovalLaw {
         if self.per_lot_second.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
             || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
             || evidence.removed_lots.iter().chain(&evidence.lot_seconds)
+                .chain(&evidence.added_lots).chain(&evidence.level_seconds)
                 .chain([&evidence.odds_information])
                 .any(|value| !(value.is_finite() && *value >= 0.0))
             || !evidence.odds_score.is_finite()
             || evidence.lot_seconds.iter().any(|exposure| *exposure <= 0.0)
+            || evidence.level_seconds.iter().any(|exposure| *exposure <= 0.0)
         {
             return Err("invalid queue removal law".into());
         }
@@ -1224,6 +1303,7 @@ impl Model {
         self.support.validate()?;
         self.built_through.validate()?;
         if !self.built_through.covers(&self.market.trained_through)
+            || !self.built_through.covers(&self.market.conditional_exposure.through)
             || !self.built_through.covers(&self.execution.evidence.through)
             || self.market.qualification.as_ref().is_some_and(|proof| {
                 !self.built_through.covers(&proof.scored_through)
