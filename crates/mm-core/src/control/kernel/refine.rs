@@ -43,7 +43,8 @@
 //! take, in f64 words (each stored word is read about once per mat-vec).
 //! Two sibling leaves of one class are proposed for merging when no
 //! comparison tells them apart beyond its noise, now or over the stay:
-//! Σ_c (|(V_b − V_a) + h(m_b − m_a)||e_{c,a} W_b − e_{c,b} W_a|/W − noise_c)₊ = 0,
+//! Σ_c ((|V_b − V_a| + h|m_b − m_a|)|e_{c,a} W_b − e_{c,b} W_a|/W − noise_c)₊ = 0
+//! (the two gaps added in absolute value, so they cannot cancel),
 //! with at least one comparison placed (without comparison points nothing
 //! is merged). Including the drift gap keeps a merge from undoing a split
 //! whose children only diverge later. Ranked by the cost saved. A merge
@@ -537,7 +538,8 @@ pub(crate) fn propose(
                 let (wa, wb) = (first.total, second.total);
                 // The value gap now and the drift gap over the merged stay.
                 let stay = mean_stay(-(rows.diagonal[a] * wa + rows.diagonal[b] * wb) / (wa + wb), inputs.seconds);
-                let gap = (inputs.values[b] - inputs.values[a]) + stay * (second.mean - first.mean);
+                // Conservative: the value gap and the drift gap never cancel.
+                let gap = (inputs.values[b] - inputs.values[a]).abs() + stay * (second.mean - first.mean).abs();
                 let gap_error = inputs.value_span_error + stay * (first.error + second.error);
                 let mut harm = 0.0;
                 for c in 0..comparisons {
@@ -690,6 +692,57 @@ mod tests {
         representatives.merge(kept, absorbed).unwrap();
         assert_eq!(representatives.leaves.len(), 2);
         assert_eq!(representatives.leaves[0].exposure.len(), 2);
+    }
+
+    /// Siblings whose value gap and drift gap cancel are not merged: the
+    /// split children of the exits/stays leaf with V_b − V_a = +δ and
+    /// h(m_b − m_a) = −δ (the exiting child's drift 2·V_exit over the merged
+    /// stay h). The signed sum would be 0 and call the merge harmless; the
+    /// conservative |ΔV| + h|Δm| = 2δ moves the placed comparison (lever 1).
+    #[test]
+    fn opposite_value_and_drift_gaps_do_not_cancel_into_a_merge() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let law = Law(Box::new(|state: &ModelState| {
+            let bid = state.core.economic_bbo_atoms.unwrap()[0];
+            Ok(if state.core.market == 0 && bid == 100 {
+                vec![PredictedEvent { rate: 2.0, marks: vec![JointMarkOf::exit()] }]
+            } else {
+                Vec::new()
+            })
+        }));
+        let mut exits = base();
+        exits.core.economic_bbo_atoms = Some([100, 101]);
+        let mut stays = base();
+        stays.core.economic_bbo_atoms = Some([102, 103]);
+        let mut representatives = Representatives::default();
+        representatives.add_exposure(exits, 1.0, 1).unwrap();
+        representatives.add_exposure(stays, 1.0, 1).unwrap();
+        build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
+        representatives.split(0, 0, 102.5, 1).unwrap();
+        let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
+        // Leaves: 0 exits, 1 the condition it exits to, 2 stays.
+        let (seconds, delta) = (0.7_f64, 1.0_f64);
+        // Merged departure (2·1 + 0·1)/2 = 1: h = 1 − e^{−s}.
+        let stay = -(-seconds).exp_m1();
+        let exit_value = delta / (2.0 * stay);
+        let values = vec![0.0, exit_value, delta];
+        let comparison = Comparison { action: vec![(exits, 1.0)], baseline: vec![(stays, 1.0)] };
+        let report = propose(&mut representatives, &ResidualInputs {
+            law: &law, policy: &Wait, economics: &economics, rows: &rows, values: &values, available: &[true; 3],
+            value_span_error: 0.0, seconds, comparisons: std::slice::from_ref(&comparison), occupation_budget: 1e-12,
+        }, &mut usize::MAX.clone()).unwrap();
+        // The signed gap would cancel: δ + h(0 − 2·V_exit) = 0.
+        assert!((delta + stay * (0.0 - 2.0 * exit_value)).abs() < 1e-12);
+        assert!(!report.merges.iter().any(|proposal| proposal.refinement == Refinement::Merge { kept: 0, absorbed: 2 }));
+        // Positive control: with no value gap and no drift gap (the exit
+        // leads to a leaf of the same value) the same siblings merge.
+        let flat = vec![0.0, 0.0, 0.0];
+        let report = propose(&mut representatives, &ResidualInputs {
+            law: &law, policy: &Wait, economics: &economics, rows: &rows, values: &flat, available: &[true; 3],
+            value_span_error: 0.0, seconds, comparisons: std::slice::from_ref(&comparison), occupation_budget: 1e-12,
+        }, &mut usize::MAX.clone()).unwrap();
+        assert!(report.merges.iter().any(|proposal| proposal.refinement == Refinement::Merge { kept: 0, absorbed: 2 }));
     }
 
     struct JointMarkOf;
