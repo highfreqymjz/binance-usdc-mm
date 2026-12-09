@@ -171,8 +171,9 @@ pub(crate) struct AccountMargin {
 
 /// The compatible Model+Value release of one decision (`State::compatible_release`).
 struct CompatibleRelease<'a> {
-    model: &'a Model,
-    model_epoch: u64,
+    model: &'a Arc<Model>,
+    /// The WAL record that installed `model`.
+    model_install: &'a crate::control::model::Watermark,
     control: &'a ControlSnapshot,
 }
 
@@ -1349,6 +1350,13 @@ pub struct State {
     pub protective_cancel_ttl_ns: Option<u64>,
     /// Model epochs installed on this journal (`InstallModel`).
     pub model_epoch: u64,
+    /// The Core WAL record (journal sequence and chain hash) of the
+    /// `InstallModel` or `SwitchModel` that installed the current model:
+    /// the decision's Model epoch (`EpochTrace::model_install`). Bound by
+    /// the writer and by replay once that record joined the chain; it
+    /// stands for the installed model only while one is installed.
+    #[serde(deserialize_with = "required_option")]
+    pub model_install: Option<crate::control::model::Watermark>,
     pub safety: crate::safety::Safety,
     /// The venue sweep of the current stop (final design §13.2: freeze new
     /// risk, then cancel every ordinary and conditional order of the symbol
@@ -1977,6 +1985,7 @@ impl State {
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
             model_epoch: 0,
+            model_install: None,
             safety,
             venue_sweep: VenueSweep::default(),
             halted: BTreeSet::from(["reconciliation_required".into()]),
@@ -3886,7 +3895,9 @@ impl State {
         check_solver_resources: fn(usize) -> Result<()>,
     ) -> Result<DecisionRecord> {
         let started = std::time::Instant::now();
-        let model = self.model.as_ref().ok_or("no installed model")?;
+        // The one compatible Model+Value release, read once (§6.2).
+        let release = self.compatible_release(now_ns)?;
+        let model = release.model;
         self.check_model_contract(model)?;
         self.check_model_available()?;
         if !self.model_cuts_verified {
@@ -3901,9 +3912,9 @@ impl State {
             return Err("Unknown: installed control requires WAL cut verification".into());
         }
         let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
-        // The one compatible Model+Value release, read once (§6.2).
-        let release = self.compatible_release(now_ns)?;
-        let epochs = crate::control::snapshot::EpochTrace::of(core_cut.clone(), release.model_epoch, release.control)?;
+        let epochs = crate::control::snapshot::EpochTrace::of(
+            core_cut.clone(), release.model_install.clone(), model.sha256()?, release.control,
+        )?;
         let (mut decision, decision_working_cut) = {
             let needs_working_cut = matches!(
                 &release.control.continuation.approximation,
@@ -4056,13 +4067,22 @@ impl State {
     /// snapshot published for that model. Both are shared immutable values
     /// of this immutable state, so the hot path reads one compatible pair;
     /// a snapshot of another model is never paired with this one.
+    ///
+    /// The release must also have been solved under the Core's current
+    /// authorization: the trace's authorization is then the Core's, not
+    /// only the one the release was solved under.
     fn compatible_release(&self, now_ns: u64) -> Result<CompatibleRelease<'_>> {
-        let model = self.model.as_deref().ok_or("no installed model")?;
+        let model = self.model.as_ref().ok_or("no installed model")?;
+        let model_install = self.model_install.as_ref()
+            .ok_or("Unknown: the installed model has no bound installation record")?;
         let control = self.economic_control(now_ns)?;
         if control.active_model_sha256() != model.sha256()? {
             return Err("Unknown: the published value release belongs to another model".into());
         }
-        Ok(CompatibleRelease { model, model_epoch: self.model_epoch, control })
+        if control.authorization_sha256 != self.authorization_identity()? {
+            return Err("Unknown: the published value release was solved under another authorization".into());
+        }
+        Ok(CompatibleRelease { model, model_install, control })
     }
 
     fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
@@ -4620,7 +4640,12 @@ impl State {
         // The writer checked `epochs.core_cut` against its WAL before the
         // commit; the Model and Value epochs are this state's release.
         record.epochs.validate()?;
-        if !record.epochs.binds(self.model_epoch, control) {
+        let model_install = self.model_install.as_ref().ok_or("decision without a bound model installation")?;
+        if record.epochs.model_sha256 != record.decision.model_sha256
+            || record.epochs.value_sha256 != record.decision.basis_sha256
+            || !record.epochs.binds(model_install, &model.sha256()?, control)?
+            || control.authorization_sha256 != self.authorization_identity()?
+        {
             return Err("decision does not bind the current cut: epochs".into());
         }
         if self
@@ -4662,20 +4687,28 @@ impl State {
                     if certificate.risk_increasing != risk_increasing {
                         return Err("economic certificate misclassifies command risk".into());
                     }
-                    if record.plan.commands.len() > 2 || record.plan.commands.iter().any(|command| {
-                        matches!(command.action, Action::Reduce { .. })
-                    }) {
-                        return Err("economic quote plan has an unsupported command set".into());
-                    }
-                    let paired_posts = if let [first, second] = record.plan.commands.as_slice() {
-                        matches!((&first.action, &second.action),
-                            (Action::Post { side: first_side, .. }, Action::Post { side: second_side, .. })
-                                if first_side != second_side)
-                    } else {
-                        false
-                    };
-                    if record.plan.commands.len() == 2 && !paired_posts {
-                        return Err("multi-command economic plan must be a two-sided Post pair".into());
+                    // Any joint plan of the Core's legal domain: at most one
+                    // ordinary command per side (Post, Cancel or Amend, in any
+                    // combination with the other side's, or Keep there). A
+                    // reduction is protective, never an economic quote.
+                    let mut sides = [false; 2];
+                    for command in &record.plan.commands {
+                        let side = match &command.action {
+                            Action::Post { side, .. } => i64::from(*side),
+                            Action::Cancel { key } | Action::Amend { key, .. } => self.orders.get(&key.id)
+                                .ok_or("economic command targets an unknown order")?.order.side.into(),
+                            Action::Reduce { .. } => {
+                                return Err("economic quote plan has a protective reduction".into());
+                            }
+                        };
+                        let slot = match side {
+                            1 => 0,
+                            -1 => 1,
+                            _ => return Err("economic command has an invalid side".into()),
+                        };
+                        if std::mem::replace(&mut sides[slot], true) {
+                            return Err("economic quote plan has more than one command on a side".into());
+                        }
                     }
                     let protective = record.plan.commands.len() == 1
                         && matches!(record.plan.commands[0].action, Action::Cancel { .. })
@@ -5786,6 +5819,14 @@ impl State {
                     equity_residual_18,
                 });
             }
+        }
+    }
+    /// Bind the record that installed the current model (`model_install`).
+    fn bind_model_install(&mut self, event: &Event, sequence: u64, frame_hash: [u8; 32]) {
+        if matches!(event, Event::InstallModel { .. } | Event::SwitchModel { .. }) {
+            self.model_install = Some(crate::control::model::Watermark {
+                sequence, chain_sha256: crate::journal::hex(&frame_hash),
+            });
         }
     }
     fn bind_operating_boundary(&mut self, sequence: u64, frame_hash: [u8; 32]) {
@@ -9538,6 +9579,7 @@ impl Replay {
                     if matches!(event, Event::Reconciliation(_)) {
                         state.bind_operating_boundary(record.sequence, record.frame_hash);
                     }
+                    state.bind_model_install(event, record.sequence, record.frame_hash);
                     if projecting && let Some(before) = observed_before.or(owned_before.as_ref()) {
                         state.record_operating_bookings(record.sequence, before, event);
                     }
@@ -10511,6 +10553,7 @@ impl Engine {
         if matches!(&event, Event::Reconciliation(_)) {
             next.bind_operating_boundary(sequence, self.journal.head().1);
         }
+        next.bind_model_install(&event, sequence, self.journal.head().1);
         if self.state.operating_opening.is_some() && self.state.operating_ledger.closing.is_none() {
             next.record_operating_bookings(sequence, &self.state, &event);
         }
