@@ -326,13 +326,11 @@ impl ProductionLaw<'_> {
 ///   one mark per f with its expected cost;
 /// * a touch-limit IOC fills at the opposite best by the one disposal rule
 ///   (`terminal::touch_limit_fill`), one mark, the rest expiring. The filled
-///   lots leave the tracked opposite best; a level the IOC empties is not a
-///   coordinate the model state carries after a taker sweep (as for a
-///   market reduction) and is left to the next public event that re-reads
-///   the best. Depth basis: the model's displayed lots are whole lots
-///   rounded up from the bookTicker quantity, Core's are the covered depth
-///   book in atoms, so the model may overstate a touch fill by less than
-///   one lot.
+///   lots leave the tracked opposite best; a best it empties moves away by
+///   the completion of the levels. Depth basis: the model's displayed lots
+///   are whole lots rounded up from the bookTicker quantity, Core's are the
+///   covered depth book in atoms, so the model may overstate a touch fill
+///   by less than one lot.
 ///
 /// The taker fee is charged once, by the row's taker reduction economics
 /// (`EventPricing::taker_reduction`), never here. An executed reduction
@@ -340,8 +338,12 @@ impl ProductionLaw<'_> {
 /// the Trader still sees the Reduce in flight and the position before it
 /// (Core's reduce_in_flight / terminal_execution_unreconciled), and the
 /// report comes with the answer with the report law's immediate share or
-/// later at its clock (`reduction_settlement`). A reduction that fills
-/// nothing ends at its answer.
+/// later at its clock (`reduction_settlement`). The report law is measured
+/// on Maker fills; using it for a taker IOC's report is a declared
+/// transfer assumption until taker reports are measured apart. A
+/// reduction that fills nothing ends at its answer. An execution whose
+/// report has not come and that changes no public level is not observed
+/// by the Trader (no reaction).
 pub(crate) fn reduction_marks(
     state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
     disposal: Option<&crate::control::model::DisposalDepthLaw>, tick_atoms: i64,
@@ -365,9 +367,12 @@ pub(crate) fn reduction_marks(
                 side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots, tick_atoms,
             )?;
             changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
-            if let Some(available) = state.core.touch_lots[1 - side]
-                && fill.filled_lots > 0 && fill.filled_lots < available
-            {
+            // The filled lots leave the tracked opposite best. A level the
+            // IOC empties drops to zero external lots: the completion of the
+            // event's levels moves that best away by the shift law and sets
+            // the new level (`Levels::complete`), so no lots remain at a
+            // price that no longer holds any.
+            if state.core.touch_lots[1 - side].is_some() && fill.filled_lots > 0 {
                 changes.push(Change::LevelRemove { side: 1 - side, lots: fill.filled_lots });
             }
         } else {
@@ -402,6 +407,8 @@ pub(crate) fn reduction_marks(
         if immediate < 1.0 {
             let mut later = executed;
             later.probability *= 1.0 - immediate;
+            later.observed = later.changes.iter().any(|change| matches!(change,
+                Change::LevelRemove { .. } | Change::EconomicBbo(_)));
             marks.push(later);
         }
     }
@@ -1062,6 +1069,19 @@ impl ProductionLaw<'_> {
     /// alone, with the new level from the worsened law. Probabilities
     /// multiply; the mark keeps its rate.
     fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8) -> Result<()> {
+        Levels { touch: self.touch, shift: &self.shift, tick_atoms: self.tick_atoms }.complete(state, mark, out, depth)
+    }
+}
+
+/// The public laws that complete a mark's displayed levels.
+pub(crate) struct Levels<'a> {
+    pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
+    pub shift: &'a std::result::Result<ShiftLaw, String>,
+    pub tick_atoms: i64,
+}
+
+impl Levels<'_> {
+    pub(crate) fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8) -> Result<()> {
         if state.core.touch_lots == [None; 2] && state.core.own_level == [None; 2] {
             out.push(mark);
             return Ok(());
@@ -1305,8 +1325,8 @@ mod tests {
         (state, command)
     }
 
-    /// A quarter of the reports come with the execution, the rest after a
-    /// mean of 2 s: delayed rate 1.5/s.
+    /// A quarter of the reports come with the execution, the other three
+    /// after a mean of 2/3 s (2 s over 3 delayed reports): rate 1.5/s.
     fn report() -> crate::control::model::ReportDelayLaw {
         crate::control::model::ReportDelayLaw { reports: 4, immediate: 1, delayed_seconds: 2.0 }
     }
@@ -1336,20 +1356,59 @@ mod tests {
     }
 
     /// Too few lots at the touch: the IOC fills what is displayed (2 of 3)
-    /// and expires the rest; the emptied bid is left to the next public
-    /// event, not set to a level the state cannot know. The displayed lots
-    /// are whole lots rounded up, so this fill may overstate Core's by
-    /// less than one lot.
+    /// and expires the rest. The emptied bid drops to zero external lots
+    /// and the completion of the levels moves it away (here one tick down,
+    /// the only observed move away) and sets the new level (3 lots): no lots
+    /// remain at a price that holds none, and the completed law keeps its
+    /// mass. The displayed lots are whole lots rounded up, so the fill may
+    /// overstate Core's by less than one lot.
     #[test]
-    fn a_short_touch_fills_partly_and_leaves_the_emptied_level() {
+    fn a_short_touch_fills_partly_and_the_emptied_best_moves_away() {
         let (state, command) = selling(3, 2, 3, 100);
         let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
         for mark in &marks {
             assert_eq!(reduction_of(mark).0, 2);
-            assert!(!mark.changes.iter().any(|change| matches!(change, Change::LevelRemove { .. })));
+            assert!(mark.changes.contains(&Change::LevelRemove { side: 0, lots: 2 }));
+            assert!(mark.observed);
         }
-        let (fill, _) = reduction_of(&marks[0]);
+        let touch = crate::control::model::TouchDepthLaw {
+            lot_atoms: 1, after_shift: [[Vec::new(), vec![(3, 1.0)]], [Vec::new(), Vec::new()]], observations: [[0, 1], [0, 0]],
+        };
+        let shift = Ok(ShiftLaw { rate: 1.0, marks: vec![([-1, 0], 1.0)] });
+        let levels = Levels { touch: Some(&touch), shift: &shift, tick_atoms: 1 };
+        let mut completed = Vec::new();
+        for mark in marks {
+            levels.complete(&state, mark, &mut completed, 0).unwrap();
+        }
+        assert_eq!(completed.len(), 2);
+        assert!((completed.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
+        for mark in &completed {
+            assert!(mark.changes.contains(&Change::EconomicBbo(Some([99, 101]))));
+            assert!(mark.changes.contains(&Change::LevelSet { side: 0, lots: 3 }));
+        }
+        let (fill, _) = reduction_of(&completed[0]);
         assert!(fill <= state.core.touch_lots[0].unwrap() && state.core.touch_lots[0].unwrap() - fill < 1);
+    }
+
+    /// A market reduction sweeps the disposal depth law; its unreported
+    /// executions change no public level, so the Trader does not observe
+    /// them (no reaction) until the report; the reported ones are observed.
+    #[test]
+    fn an_unreported_market_execution_is_not_observed() {
+        let law = crate::control::model::DisposalDepthLaw {
+            tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
+            sides: [Some(crate::control::model::DisposalDepthSide {
+                probability: vec![0.2, 0.3, 0.5], covered: vec![0.0, 0.8, 1.5], partial: vec![0.0, 0.3, 1.5],
+            }), None],
+        };
+        let (state, command) = selling(2, 9, 2, 0);
+        let marks = reduction_marks(&state, 1, command, Some(&law), 1, Some(&report())).unwrap();
+        assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
+        for mark in &marks {
+            let reported = mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }));
+            let filled = reduction_of(mark).0 > 0;
+            assert_eq!(mark.observed, reported || !filled, "{mark:?}");
+        }
     }
 
     /// A bid already below the sell limit: nothing fills, the IOC expires at
