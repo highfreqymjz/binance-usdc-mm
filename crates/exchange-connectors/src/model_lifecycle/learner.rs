@@ -1232,6 +1232,10 @@ struct PendingQueueLabel {
 /// J = (s²/μ)(1 − Var(K | support)/μ) and
 /// h_obs = θ̂·J + s(E[K | support] − E[K](θ̂))/μ, which are s²/μ and s·y/μ
 /// when K is exact and nothing when the support excludes nothing.
+/// The removal odds' member key in the queue block; the service cohorts
+/// take the others (`service::member_key`).
+const QUEUE_ODDS_MEMBER: u64 = 0;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct QueueRemovalCalibration {
@@ -1422,7 +1426,7 @@ impl QueueRemovalCalibration {
         // ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score at θ̂.
         let held = self.log_odds();
         let score = slope * innovation / mean;
-        self.information.consume(now_ns, &mut self.forgetting, prior, score, fisher, observed, vector,
+        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, score, fisher, observed, vector,
             |theta| 0.5 * fisher * (theta - held - score / fisher).powi(2));
     }
 

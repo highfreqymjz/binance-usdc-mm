@@ -205,35 +205,69 @@ impl Discounted {
     }
 }
 
+/// One member statistic of a block, as last registered: the mean age of
+/// its retained weight (None when nothing is retained, e.g. the weights
+/// underflowed), when it was registered, and its retained information over
+/// what it needs to stay identifiable (its prior, or one label).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockMember {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub mean_age: Option<f64>,
+    pub at_ns: u64,
+    pub retained_ratio: f64,
+}
+
+impl BlockMember {
+    /// The member's age at `now_ns`: every retained weight ages by the
+    /// elapsed time, so its weighted mean does too. Without retained weight
+    /// the age of its last observation, so the block never loses the
+    /// member's time scale.
+    fn age(&self, now_ns: u64) -> f64 {
+        self.mean_age.unwrap_or(0.0) + now_ns.saturating_sub(self.at_ns) as f64 / 1e9
+    }
+}
+
 /// The forgetting rate η of one parameter block (final design §6.3): one η
-/// per block of common statistical meaning (public events, service/queue,
-/// commands, conditional returns), shared by every member statistic of the
+/// per block of common statistical meaning (service/queue, commands,
+/// conditional returns, fees), shared by every member statistic of the
 /// block, chosen by the members' frozen-forecast forward losses on matured
-/// labels. Public and private blocks use the same rule.
+/// labels. The rule is that of the public Hawkes block
+/// (`joint::online::Forgetting`): its migration onto this type is the
+/// owners' follow-up.
 ///
-/// Each matured label of a member, scored at the estimate formed before it,
-/// supplies the gradient g = ∂ℓ/∂η of its forward loss ℓ (negative log
-/// score, or half the squared economic moment error) along the member's
-/// parameter path θ̂(η), its Gauss–Newton curvature J = (∂θ̂/∂η)ᵀ I_ℓ ∂θ̂/∂η,
-/// the mean age ā of the member's retained weight (`Discounted::mean_age`),
-/// and ℓ(Δη) on the first-order path θ̂ + Δη ∂θ̂/∂η. The rule is a
-/// low-dimensional Gauss–Newton step with an analytic gradient, a trust
-/// region and backtracking:
-/// * curvature H′ = ρH + J, discounted like the statistics so the step
+/// Members register after each observation they take (`register`): the
+/// mean age of their retained weight and their retained information over
+/// what keeps them identifiable. Each matured label of a member, scored at
+/// the estimate formed before it, supplies the gradient g = ∂ℓ/∂η of its
+/// forward loss ℓ (negative log score, or half the squared economic moment
+/// error) along the member's parameter path θ̂(η), its Gauss–Newton
+/// curvature J = (∂θ̂/∂η)ᵀ I_ℓ ∂θ̂/∂η, and ℓ(Δη) on the first-order path
+/// θ̂ + Δη ∂θ̂/∂η. The step:
+/// * curvature H′ = ρH + J, discounted like the statistics, so the step
 ///   size does not decay as 1/t and η can follow a changing market;
-/// * Δη = −g/H, limited to |Δη| ≤ 1/ā: a change of η reweights retained
-///   weight of age a by exp(−Δη a), so the limit keeps the mean reweighting
-///   within a factor e, the range of the first-order expansion the step
-///   came from (no unbounded step when ∂θ̂/∂η is small);
+/// * Δη = −g/H within the trust radius 1/τ, τ the largest mean retained
+///   age among all members of the block (registered ones included, aged
+///   to now): one e-fold of the oldest retained weight per step, the
+///   region where the propagated sensitivities hold for every member that
+///   shares η;
+/// * η rises only while every member keeps more than it needs after the
+///   step: with r_m its retained ratio aged to now and a_m its age,
+///   r_m·exp(−Δη a_m) > 1, i.e. Δη < ln(r_m)/a_m (no rise when some
+///   r_m ≤ 1). Beyond that edge a member is prior dominated, its forward
+///   loss is flat in η and η could not be brought back by its gradient;
 /// * projection on η ≥ 0;
 /// * backtracking: Δη is halved until the label's forward loss at the step
 ///   is not above its loss at the current η; a step that never improves is
 ///   rejected and η is kept.
 ///
-/// The members' statistics are never recomputed as if the new η had held
-/// over their history; their η-derivatives continue at the current η (the
-/// standard recursive prediction-error approximation).
-#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+/// A member whose weights underflowed keeps its time scale through the age
+/// of its last observation, so the radius stays finite and η can fall again
+/// once members retain data. The members' statistics are never recomputed
+/// as if the new η had held over their history; their η-derivatives
+/// continue at the current η (the standard recursive prediction-error
+/// approximation).
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForgettingRate {
     per_second: f64,
@@ -243,6 +277,9 @@ pub struct ForgettingRate {
     /// Steps taken, and steps rejected by backtracking.
     steps: u64,
     rejected: u64,
+    /// Steps held at zero by the identifiability edge.
+    held: u64,
+    members: std::collections::BTreeMap<u64, BlockMember>,
 }
 
 impl ForgettingRate {
@@ -255,8 +292,46 @@ impl ForgettingRate {
         (-self.per_second * seconds).exp()
     }
 
+    /// Member `key` took an observation at `now_ns`: its retained weight
+    /// (for the mean age) and retained information over what keeps it
+    /// identifiable.
+    pub fn register(&mut self, key: u64, now_ns: u64, retained: Discounted, retained_ratio: f64) {
+        self.members.insert(key, BlockMember {
+            mean_age: retained.mean_age(),
+            at_ns: now_ns,
+            retained_ratio: if retained_ratio.is_finite() { retained_ratio.max(0.0) } else { 0.0 },
+        });
+    }
+
+    /// Forget a member that no longer exists (a pruned cohort).
+    pub fn retire(&mut self, key: u64) {
+        self.members.remove(&key);
+    }
+
+    pub fn members(&self) -> &std::collections::BTreeMap<u64, BlockMember> {
+        &self.members
+    }
+
+    /// The trust radius 1/τ and the largest rise the identifiability edge
+    /// allows at `now_ns` (None: no member retains any time scale yet).
+    fn limits(&self, now_ns: u64) -> Option<(f64, f64)> {
+        let mut oldest = 0.0_f64;
+        let mut rise = f64::INFINITY;
+        for member in self.members.values() {
+            let age = member.age(now_ns);
+            if !(age.is_finite() && age > 0.0) {
+                continue;
+            }
+            oldest = oldest.max(age);
+            let elapsed = now_ns.saturating_sub(member.at_ns) as f64 / 1e9;
+            let ratio = member.retained_ratio * self.rho(elapsed);
+            rise = rise.min(if ratio > 1.0 { ratio.ln() / age } else { 0.0 });
+        }
+        (oldest > 0.0).then(|| (1.0 / oldest, rise.max(0.0)))
+    }
+
     /// One matured member label at `now_ns` (see the type documentation).
-    pub fn learn(&mut self, now_ns: u64, gradient: f64, information: f64, mean_age: Option<f64>, loss: impl Fn(f64) -> f64) {
+    pub fn learn(&mut self, now_ns: u64, gradient: f64, information: f64, loss: impl Fn(f64) -> f64) {
         if let Some(last) = self.curvature_ns
             && now_ns > last
         {
@@ -270,12 +345,15 @@ impl ForgettingRate {
             return;
         }
         self.curvature += information;
-        let Some(age) = mean_age.filter(|age| age.is_finite() && *age > 0.0) else { return };
+        let Some((radius, rise)) = self.limits(now_ns) else { return };
         if !(self.curvature > 0.0) {
             return;
         }
-        let radius = 1.0 / age;
-        let mut step = (-gradient / self.curvature).clamp(-radius, radius).max(-self.per_second);
+        let proposed = -gradient / self.curvature;
+        let mut step = proposed.clamp(-radius, radius.min(rise)).max(-self.per_second);
+        if proposed > 0.0 && step <= 0.0 {
+            self.held = self.held.saturating_add(1);
+        }
         if !step.is_finite() || step == 0.0 {
             return;
         }
@@ -309,39 +387,103 @@ impl ForgettingRate {
 mod forgetting_tests {
     use super::*;
 
-    /// The review's example: a label whose forward error points at a huge
-    /// η from a direction of size 1e−10 is limited by the trust radius
-    /// 1/ā, not moved to ~6e9/s.
+    const US: u64 = 1_000;
+    const SECOND: u64 = 1_000_000_000;
+
+    fn retained(value: f64, age: f64) -> Discounted {
+        Discounted { value, d_value: -age * value }
+    }
+
+    /// The radius is the reciprocal of the oldest member's age, not of the
+    /// member that learns: a fast member cannot throw η past what a slow
+    /// member of the same block tolerates.
     #[test]
-    fn a_tiny_direction_cannot_throw_eta_far() {
+    fn the_radius_is_set_by_the_oldest_member() {
         let mut rate = ForgettingRate::default();
-        // ∂φ̂/∂η = 2.67e−10, score 1.5, J·dφ² = 6.7e−20; retained age 1.5 ns.
-        let direction = 2.67e-10;
-        rate.learn(2, -1.5 * direction, 0.25 * direction * direction, Some(1.5e-9), |step| {
-            // Loss falls along the path (quadratic model of this label).
-            -1.5 * direction * step + 0.125 * direction * direction * step * step
-        });
-        assert!(rate.per_second() <= 1.0 / 1.5e-9 + 1.0, "{}", rate.per_second());
-        // With a retained age of an hour the radius is 1/3600 per second.
-        let mut slow = ForgettingRate::default();
-        slow.learn(2, -1.0, 1e-30, Some(3600.0), |step| -step);
-        assert!((slow.per_second() - 1.0 / 3600.0).abs() < 1e-18, "{}", slow.per_second());
+        rate.register(0, 0, retained(10.0, 1e-4), 10.0);
+        rate.register(1, 0, retained(10.0, 600.0), 10.0);
+        rate.learn(0, -1.0, 1e-30, |step| -step);
+        assert!(rate.per_second() <= 1.0 / 600.0 + 1e-18, "{}", rate.per_second());
+        assert!(rate.per_second() > 0.0);
+    }
+
+    /// η rises only while every member keeps more than it needs after the
+    /// step: a member at its prior holds η, a member with r = e² allows at
+    /// most 2/a.
+    #[test]
+    fn the_rise_stops_at_the_identifiability_edge() {
+        let mut rate = ForgettingRate::default();
+        rate.register(0, 0, retained(10.0, 1.0), 10.0);
+        rate.register(1, 0, retained(1.0, 1.0), 1.0);
+        rate.learn(0, -1.0, 1e-30, |step| -step);
+        assert_eq!(rate.per_second(), 0.0);
+        assert_eq!(rate.held, 1);
+        let mut rate = ForgettingRate::default();
+        rate.register(0, 0, retained(10.0, 4.0), std::f64::consts::E.powi(2));
+        rate.learn(0, -1.0, 1e-30, |step| -step);
+        assert!((rate.per_second() - 0.25).abs() < 1e-15, "{}", rate.per_second());
+    }
+
+    /// A cluster of labels 10 µs apart can raise η, then a 1 s gap
+    /// underflows the retained weight. The block is not absorbed: the
+    /// member keeps the age of its last observation, η cannot rise
+    /// (nothing is retained), and the next cluster's forward errors bring
+    /// η back down within a few labels.
+    #[test]
+    fn a_cluster_then_a_long_gap_does_not_absorb_eta() {
+        let mut rate = ForgettingRate::default();
+        let mut x = Discounted::default();
+        let mut at = 0;
+        // A cluster whose forward errors favor forgetting.
+        for _ in 0..20 {
+            let seconds = 10.0 * US as f64 / 1e9;
+            x.discount(rate.rho(seconds), seconds);
+            rate.learn(at, -1.0, 1e-12, |step| -step);
+            x.add(1.0);
+            rate.register(0, at, x, x.value);
+            at += 10 * US;
+        }
+        let peak = rate.per_second();
+        assert!(peak > 0.0 && peak.is_finite());
+        // A second of silence: the weight underflows at that η.
+        at += SECOND;
+        let seconds = 1.0 + 10.0 * US as f64 / 1e9;
+        x.discount(rate.rho(seconds), seconds);
+        assert_eq!(x.value, 0.0);
+        rate.learn(at, -1.0, 1e-12, |step| -step);
+        assert_eq!(rate.per_second(), peak, "no rise without retained data");
+        x.add(1.0);
+        rate.register(0, at, x, x.value);
+        // The next cluster's errors favor memory: η falls back.
+        for k in 0..40 {
+            at += 10 * US;
+            let seconds = 10.0 * US as f64 / 1e9;
+            x.discount(rate.rho(seconds), seconds);
+            rate.learn(at, 1.0, 1e-12, |step| step);
+            x.add(1.0);
+            rate.register(0, at, x, x.value);
+            if rate.per_second() == 0.0 {
+                assert!(k < 40);
+                break;
+            }
+        }
+        assert!(rate.per_second() < peak / 10.0, "{} {}", rate.per_second(), peak);
     }
 
     /// A step whose actual forward loss rises is halved, then rejected.
     #[test]
     fn backtracking_rejects_a_step_that_does_not_improve() {
-        let mut rate = ForgettingRate::default();
-        rate.learn(1, -1.0, 1.0, Some(1.0), |step| step * step + if step > 0.0 { 1.0 } else { 0.0 });
+        let make = || {
+            let mut rate = ForgettingRate::default();
+            rate.register(0, 0, retained(1e9, 1.0), 1e9);
+            rate
+        };
+        let mut rate = make();
+        rate.learn(0, -1.0, 1.0, |step| step * step + if step > 0.0 { 1.0 } else { 0.0 });
         assert_eq!(rate.per_second(), 0.0);
         assert_eq!(rate.rejected, 1);
-        // A loss that falls until 0.3 and rises beyond: the step 1 is
-        // halved to 0.5, then to 0.25, accepted.
-        let mut rate = ForgettingRate::default();
-        rate.learn(1, -1.0, 1.0, Some(0.5), |step| (step - 0.3).abs());
-        assert_eq!(rate.per_second(), 0.5);
-        let mut rate = ForgettingRate::default();
-        rate.learn(1, -1.0, 1.0, Some(1.0), |step| if step > 0.3 { 10.0 } else { (step - 0.3).abs() });
+        let mut rate = make();
+        rate.learn(0, -1.0, 1.0, |step| if step > 0.3 { 10.0 } else { (step - 0.3).abs() });
         assert_eq!(rate.per_second(), 0.25);
     }
 
@@ -349,11 +491,9 @@ mod forgetting_tests {
     /// label moves η as much as the first did.
     #[test]
     fn the_curvature_is_discounted() {
-        let mut rate = ForgettingRate::default();
-        rate.per_second = 1.0;
-        rate.curvature_ns = Some(0);
-        rate.curvature = 1e6;
-        rate.learn(100_000_000_000, -0.5, 1.0, Some(100.0), |step| -step);
+        let mut rate = ForgettingRate { per_second: 1.0, curvature: 1e6, curvature_ns: Some(0), ..Default::default() };
+        rate.register(0, 100 * SECOND, retained(1e9, 100.0), 1e9);
+        rate.learn(100 * SECOND, -0.5, 1.0, |step| -step);
         assert!(rate.per_second() > 1.0 + 1e-3, "{}", rate.per_second());
     }
 
