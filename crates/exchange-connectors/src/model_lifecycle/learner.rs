@@ -100,7 +100,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v60", policy, binding))
+    fingerprint(&("control-learner-v61", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
