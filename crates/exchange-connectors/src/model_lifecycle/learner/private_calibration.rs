@@ -2006,7 +2006,7 @@ impl DecisionLabels {
 
     /// Consume one matured label, once: its forward errors, its fees and
     /// its price residual.
-    fn mature(&mut self, label: DecisionLabel, state: &State) {
+    fn mature(&mut self, label: DecisionLabel, state: &State, queue_forgetting: &mut Forgetting) {
         if label.front && label.action == LabelAction::Keep
             && !label.endpoint_interrupted
             && let Some(closed) = &label.closed
@@ -2016,7 +2016,7 @@ impl DecisionLabels {
             && let Ok(filled) = u64::try_from(label.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled,
+            self.service.observe(condition, filled, closed.observed_ns, queue_forgetting,
                 control.active_continuation().inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
@@ -2030,7 +2030,7 @@ impl DecisionLabels {
             && let Ok(filled) = u64::try_from(other.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled,
+            self.service.observe(condition, filled, closed.observed_ns, queue_forgetting,
                 control.active_continuation().inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
@@ -2134,7 +2134,7 @@ impl DecisionLabels {
     }
 
     pub(super) fn resume_after_gap(
-        &mut self, state: &State, entry: &super::queue_entry::EntryFeedback,
+        &mut self, state: &State, entry: &super::queue_entry::EntryFeedback, queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         self.settle_fees(state, &Event::Restart, state)?;
         self.interrupt(state, true)?;
@@ -2159,7 +2159,7 @@ impl DecisionLabels {
                 index += 1;
             }
         }
-        self.finish_closed(state, entry)?;
+        self.finish_closed(state, entry, queue_forgetting)?;
         self.finish_blocks(decision_floor_ns(state));
         Ok(())
     }
@@ -2233,6 +2233,7 @@ impl DecisionLabels {
         &mut self,
         state: &State,
         entry: &super::queue_entry::EntryFeedback,
+        queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         let mut index = 0;
         while index < self.labels.len() {
@@ -2295,7 +2296,7 @@ impl DecisionLabels {
             }
             self.settle_label_fees(index, state)?;
             let label = self.drop_label(index);
-            self.mature(label, state);
+            self.mature(label, state, queue_forgetting);
         }
         self.prune_pending();
         Ok(())
@@ -2641,6 +2642,7 @@ impl DecisionLabels {
         after: &State,
         decision_cut: Option<&State>,
         entry: &super::queue_entry::EntryFeedback,
+        queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         self.settle_fees(before, event, after)?;
         let units = *after.config.contract.units();
@@ -2687,7 +2689,7 @@ impl DecisionLabels {
                     index += 1;
                 }
             }
-            self.finish_closed(after, entry)?;
+            self.finish_closed(after, entry, queue_forgetting)?;
             self.finish_blocks(decision_floor_ns(after));
             return Ok(());
         }
@@ -2879,7 +2881,7 @@ impl DecisionLabels {
             }
             index += 1;
         }
-        self.finish_closed(after, entry)?;
+        self.finish_closed(after, entry, queue_forgetting)?;
         self.finish_blocks(decision_floor_ns(after));
         Ok(())
     }
@@ -3201,11 +3203,11 @@ mod price_label_tests {
     fn zero_and_filled_labels_mature_into_the_tilt_fit() {
         let state = State::new(crate::engine_rig::config().unwrap()).unwrap();
         let mut labels = DecisionLabels::default();
-        labels.mature(label(&state, 0, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state);
+        labels.mature(label(&state, 0, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 1);
-        labels.mature(label(&state, 100, 2, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state);
+        labels.mature(label(&state, 100, 2, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 2);
-        labels.mature(label(&state, 200, 1, 1.0, forecast(0.1, None)), &state);
+        labels.mature(label(&state, 200, 1, 1.0, forecast(0.1, None)), &state, &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 2);
         assert_eq!(labels.counts.price_unavailable, 1);
         // Disjoint windows: two blocks once no open label can join them.
