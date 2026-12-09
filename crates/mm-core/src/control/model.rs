@@ -1287,6 +1287,22 @@ pub struct ConfirmationLatencyLaw {
 }
 
 impl ConfirmationLatencyLaw {
+    /// The phase breakpoints of `operation` chosen by prospective evidence
+    /// and resource (`kernel::phases::PhaseLaw::select`): among
+    /// `candidates` (increasing retained times ending at the last; None is
+    /// every retained point), the one whose phase law gives the highest log
+    /// score to `samples` matured after this law was formed — (age in s of
+    /// the observed answer, outcome 0 applied / 1 terminated / 2 rejected)
+    /// or (age reached, None) for a command censored unanswered — within
+    /// `work`. Returns the chosen breakpoints and their score.
+    pub fn select_phase_breakpoints(
+        &self, operation: CommandOperation, candidates: &[Option<Vec<f64>>], samples: &[(f64, Option<usize>)],
+        work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<(Vec<f64>, f64)> {
+        let (law, score) = crate::control::kernel::phases::PhaseLaw::select(self, operation, candidates, samples, work)?;
+        Ok((law.breakpoints, score))
+    }
+
     /// sup |published − full-sample law| of Post, Cancel, Amend and the
     /// terminated amendments: `thinning` + `resolution`, at most one.
     pub fn discretization(&self) -> [f64; 4] {
