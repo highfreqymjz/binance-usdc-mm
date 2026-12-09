@@ -75,7 +75,7 @@ struct Cohort {
 
 impl Cohort {
     fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting) {
-        forgetting.project(now_ns);
+        forgetting.project(member_key(self.fitted.condition), now_ns);
         if now_ns > self.last_ns {
             let seconds = (now_ns - self.last_ns) as f64 / 1e9;
             let rho = forgetting.rho(seconds);
@@ -299,6 +299,13 @@ impl ServiceCalibration {
         }
     }
 
+    /// Σ w of a cohort's retained observations.
+    #[cfg(test)]
+    pub(super) fn retained_weight(&self, condition: ServiceCondition) -> f64 {
+        self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition)
+            .ok().map_or(0.0, |index| self.cohorts[index].retained().value)
+    }
+
     pub fn observations_for(&self, condition: ServiceCondition) -> u64 {
         self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition)
             .ok().map_or(0, |index| self.cohorts[index].fitted.observations)
@@ -330,7 +337,10 @@ impl ServiceCalibration {
             return;
         }
         let mut likelihood: Vec<(u64, u64, f64)> = Vec::new();
-        if likelihood.try_reserve(n as usize + 1).is_err() {
+        // ℓ changes only where an atom's interval starts or ends: at most two
+        // breakpoints per atom, so 2·atoms + 1 runs, never O(V).
+        let runs = ahead.atoms().len().checked_mul(2).and_then(|runs| runs.checked_add(1));
+        if runs.is_none_or(|runs| likelihood.try_reserve_exact(runs).is_err()) {
             self.resource_omissions = self.resource_omissions.saturating_add(1);
             return;
         }
@@ -366,6 +376,8 @@ impl ServiceCalibration {
             self.uninformative = self.uninformative.saturating_add(1);
             return;
         }
+        // Stored as built: the memory admitted below is its capacity.
+        likelihood.shrink_to_fit();
         let censored = filled == q;
         let key = self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition);
         // Discount and prune before admission: the work admitted is that of
@@ -392,10 +404,10 @@ impl ServiceCalibration {
         let bytes = self.cohorts.iter().try_fold(0usize, |total, cohort| {
             cohort.observations.iter().try_fold(total.checked_add(std::mem::size_of::<Cohort>())?, |total, row| {
                 total.checked_add(std::mem::size_of::<Observation>())?
-                    .checked_add(row.likelihood.len().checked_mul(std::mem::size_of::<(u64, u64, f64)>())?)
+                    .checked_add(row.likelihood.capacity().checked_mul(std::mem::size_of::<(u64, u64, f64)>())?)
             })
         }).and_then(|size| size.checked_add(std::mem::size_of::<Cohort>() + std::mem::size_of::<Observation>()))
-            .and_then(|size| size.checked_add(likelihood.len().checked_mul(std::mem::size_of::<(u64, u64, f64)>())?))
+            .and_then(|size| size.checked_add(likelihood.capacity().checked_mul(std::mem::size_of::<(u64, u64, f64)>())?))
             .and_then(|size| size.checked_mul(2));
         let admitted = pass.zip(forward).filter(|&(pass, forward)| pass > 0
             && forward.checked_add(pass).is_some_and(|total| total <= work_limit));
@@ -454,7 +466,7 @@ impl ServiceCalibration {
                 // the first-order logit path.
                 let direction = d_score / information;
                 let logit = (p / (1.0 - p)).ln();
-                forgetting.learn(now_ns, -score * direction, info * direction * direction, |step| {
+                forgetting.learn(member_key(condition), now_ns, -score * direction, info * direction * direction, |step| {
                     let moved = 1.0 / (1.0 + (-(logit + step * direction)).exp());
                     posterior(&binomial(n, moved), &likelihood).map_or(f64::INFINITY, |(total, ..)| -total.ln())
                 });
@@ -664,7 +676,7 @@ mod tests {
         let mut calibration = ServiceCalibration::default();
         let mut forgetting = Forgetting::default();
         forgetting.register(0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
-        forgetting.learn(0, -1.0, 1.0, |step| -step);
+        forgetting.learn(0, 0, -1.0, 1.0, |step| -step);
         assert_eq!(forgetting.per_second(), 1.0);
         let front = QueueBelief::point(0);
         calibration.observe(condition(10), 0, &front, 0, &mut forgetting, LIMITS.0, LIMITS.1);
