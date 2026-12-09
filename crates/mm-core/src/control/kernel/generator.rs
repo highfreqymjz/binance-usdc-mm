@@ -257,12 +257,22 @@ pub(crate) struct SideDuty {
     pub unreported: bool,
 }
 
+/// The responsibility of an in-flight protective reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReduceDuty {
+    pub side: usize,
+    pub executed: bool,
+}
+
 /// A class of states that never mix: the order/command structure of both
 /// sides, the public condition leaf, the signed inventory and the counted
 /// fills of a counting extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClassKey {
     pub duties: [SideDuty; 2],
+    /// The protective reduction in flight: its order side and whether it
+    /// has executed (awaiting its report).
+    pub reduce: Option<ReduceDuty>,
     pub condition: usize,
     pub inventory: i64,
     pub counted: [u64; 2],
@@ -289,6 +299,7 @@ impl ClassKey {
         };
         Self {
             duties: [duty(0), duty(1)],
+            reduce: core.reduce.map(|reduce| ReduceDuty { side: reduce.side, executed: reduce.executed.is_some() }),
             condition: core.market,
             inventory: core.inventory,
             counted: core.fills,
@@ -301,8 +312,9 @@ impl ClassKey {
 /// distance behind the own-side touch, its remaining lots and the lots
 /// ahead, the spread, the external lots displayed at each best level and at
 /// each own price behind it, per side the in-flight or waiting
-/// replacement's distance and lots, and the unreported lots.
-pub(crate) const FEATURES: usize = 20;
+/// replacement's distance and lots, the unreported lots, and the phase of
+/// an in-flight reduction's answer clock.
+pub(crate) const FEATURES: usize = 21;
 
 /// The feature axes (`features`).
 pub(crate) mod axis {
@@ -318,6 +330,7 @@ pub(crate) mod axis {
     pub(crate) const REPLACEMENT_BEHIND: [usize; 2] = [15, 17];
     pub(crate) const REPLACEMENT_LOTS: [usize; 2] = [16, 18];
     pub(crate) const UNREPORTED: usize = 19;
+    pub(crate) const REDUCE_PHASE: usize = 20;
 
     /// The axes that order orders economically: what decides an order's
     /// price, size or place in its queue (distance behind the touch,
@@ -372,6 +385,7 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
     }
     out[axis::SPREAD] = touch[1] - touch[0];
     out[axis::UNREPORTED] = core.unreported.iter().flatten().map(|report| report.lots as f64).sum();
+    out[axis::REDUCE_PHASE] = core.reduce.map_or(0.0, |reduce| f64::from(reduce.phase));
     if out.iter().any(|value| !value.is_finite()) {
         return Err("generator feature overflow".into());
     }
@@ -1351,6 +1365,7 @@ pub(crate) mod tests {
             ahead_bound: [None; 2],
             fills: [0; 2],
             inventory: 0,
+            reduce: None,
         };
         ModelState { core, phase: [0; 2] }
     }
