@@ -8,6 +8,7 @@ mod report_delay;
 mod private_calibration;
 mod service;
 mod queue_entry;
+mod price_tilt;
 
 use super::*;
 use crate::daemon::ConfigFile;
@@ -1245,6 +1246,8 @@ struct QueueRemovalCalibration {
     odds_score: f64,
     odds_information: f64,
     information: private_calibration::Information,
+    /// η of the queue block (the removal odds ω).
+    forgetting: private_calibration::Forgetting,
     /// Generations whose label was open at a restart, a clock
     /// discontinuity or a public coverage gap: no label.
     interrupted_generations: u64,
@@ -1415,7 +1418,7 @@ impl QueueRemovalCalibration {
         self.informative_generations = self.informative_generations.saturating_add(1);
         self.odds_score += vector;
         self.odds_information += observed;
-        self.information.consume(now_ns, prior, slope * innovation / mean, fisher, observed, vector);
+        self.information.consume(now_ns, &mut self.forgetting, prior, slope * innovation / mean, fisher, observed, vector);
     }
 
     fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
@@ -1430,7 +1433,7 @@ impl QueueRemovalCalibration {
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
             interrupted_generations: self.interrupted_generations,
-            information: self.information.published(self.prior()),
+            information: self.information.published(self.prior(), &self.forgetting),
             forward_labels: self.forward_labels,
             forward_log_likelihood_base: self.forward_log_likelihood_base,
             forward_log_likelihood_corrected: self.forward_log_likelihood_corrected,
@@ -2135,12 +2138,11 @@ impl ExecutionStatistics {
             refreshed.fee_residual = installed.fee_residual;
         }
 
+        // The tilt is one joint parameter of both sides: a history gap that
+        // lost blocks of either side keeps the installed fit whole.
         let price = self.labels.price_residual_law();
-        for side in 0..2 {
-            if price.blocks[side] < installed.price_residual.blocks[side] {
-                refreshed.price_residual.blocks[side] = installed.price_residual.blocks[side];
-                refreshed.price_residual.ticks[side] = installed.price_residual.ticks[side];
-            }
+        if (0..2).any(|side| price.blocks[side] < installed.price_residual.blocks[side]) {
+            refreshed.price_residual = installed.price_residual;
         }
 
         if let Some(old) = &installed.confirmation_latency
@@ -2175,7 +2177,7 @@ impl ExecutionStatistics {
                     informative_generations: self.queue_removal.informative_generations,
                     odds_score: self.queue_removal.odds_score,
                     odds_information: self.queue_removal.odds_information,
-                    information: self.queue_removal.information.published(self.queue_removal.prior()),
+                    information: self.queue_removal.information.published(self.queue_removal.prior(), &self.queue_removal.forgetting),
                 },
             }
         });
