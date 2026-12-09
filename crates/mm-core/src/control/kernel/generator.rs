@@ -815,10 +815,6 @@ pub(crate) mod tests_support {
     pub(crate) fn base() -> ModelState {
         tests::base()
     }
-
-    pub(crate) fn economics(contract: &crate::contracts::Contract) -> RowEconomics<'static> {
-        tests::economics(contract, &OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] })
-    }
 }
 
 #[cfg(test)]

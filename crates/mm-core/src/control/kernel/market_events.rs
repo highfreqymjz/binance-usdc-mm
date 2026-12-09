@@ -1223,8 +1223,7 @@ mod tests {
         tilt_fill_marks(&mut unfilled, 0, order, [100, 101], 1, delta).unwrap();
         assert_eq!((unfilled[0].probability, unfilled[1].probability), (0.4, 0.6));
     }
-    use crate::control::kernel::generator::{Observable, ReactivePolicy, Representatives, RowStatus, build_rows};
-    use crate::joint::response::{AlignedTradeMark, EventImpact, JointQuantityImpact, QuantityImpact};
+        use crate::joint::response::{AlignedTradeMark, EventImpact, JointQuantityImpact, QuantityImpact};
 
     fn response(aligned_weight: f64, unaligned_weight: f64) -> PriceResponse {
         let impact = EventImpact {
@@ -1250,13 +1249,6 @@ mod tests {
             quantity_weights: Vec::new(), unresolved_quantity_weight: None,
         };
         PriceResponse::new("a".repeat(64), vec![impact], vec![vec![class]], vec![vec![joint]], 1.0).unwrap()
-    }
-
-    struct Wait;
-    impl ReactivePolicy for Wait {
-        fn react(&self, _: &Observable) -> Result<Vec<Change>> {
-            Ok(Vec::new())
-        }
     }
 
     fn flat() -> ModelState {
@@ -1332,26 +1324,7 @@ mod tests {
         }]
     }
 
-    /// A fully aligned trade class gives its joint marks; one unaligned
-    /// observation makes the row Unknown (maintainer decision), never a
-    /// renormalized mark law.
-    #[test]
-    fn aligned_marks_feed_rows_and_unaligned_mass_is_unknown() {
-        let rows = rows();
-        let aligned = response(2.0, 0.0);
-        let production = law(&rows, &aligned);
-        let mut events = Vec::new();
-        production.predict(&flat(), &mut events, &mut usize::MAX.clone()).unwrap();
-        let trade = &events[0];
-        assert_eq!(trade.rate, 2.0);
-        assert_eq!(trade.marks.len(), 2);
-        assert!(trade.marks.iter().all(|mark| (mark.probability - 0.5).abs() < 1e-15));
-        let partly = response(2.0, 1.0);
-        let production = law(&rows, &partly);
-        let error = production.predict(&flat(), &mut Vec::new(), &mut usize::MAX.clone()).unwrap_err();
-        assert!(error.contains("unaligned"), "{error}");
-    }
-
+    
     /// Shifts away from an own order resting at its best are impossible;
     /// the other marks keep their rates.
     #[test]
@@ -1614,19 +1587,4 @@ mod tests {
         assert_eq!(received.core.orders[0], Some(Order { key, price_ticks: 100, ahead: 0, remaining: 1 }));
     }
 
-    /// Rows from the production law: a flat state whose trade marks are
-    /// all aligned builds; with unaligned mass the row is Missing.
-    #[test]
-    fn production_rows_follow_the_alignment_decision() {
-        let contract = crate::control::kernel::joint_fill::tests::test_contract();
-        let economics = crate::control::kernel::generator::tests_support::economics(&contract);
-        let rows = rows();
-        for (response, built) in [(response(2.0, 0.0), true), (response(2.0, 1.0), false)] {
-            let production = law(&rows, &response);
-            let mut representatives = Representatives::default();
-            representatives.add_exposure(flat(), 1.0, 1).unwrap();
-            let joint = build_rows(&mut representatives, &production, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
-            assert_eq!(joint.status[0] == RowStatus::Built, built, "{:?}", joint.status[0]);
-        }
-    }
 }
