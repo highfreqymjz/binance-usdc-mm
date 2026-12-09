@@ -351,6 +351,18 @@ pub struct Evaluated {
     /// measured against (final design §12). Only the chosen plan has them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fill_forecasts: Vec<OrderFillForecast>,
+    /// With two forecast orders: their joint fill in the same step under
+    /// the production law.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_fill_forecast: Option<JointFillForecast>,
+}
+
+/// P(F_b > 0, F_a > 0) and E[F_b F_a] (lots²) of a step's two orders.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointFillForecast {
+    pub probability: f64,
+    pub lots: f64,
 }
 
 /// One order's frozen fill forecast at a decision.
@@ -1014,6 +1026,7 @@ pub(crate) fn optimize_live_quotes(
         score: Interval::point(0.0),
         elapsed_seconds,
         fill_forecasts: Vec::new(),
+        joint_fill_forecast: None,
     });
     let mut decision = Decision {
         now_ns: inputs.now_ns,
@@ -1141,6 +1154,7 @@ pub(crate) fn optimize_live_quotes(
                 score: super::decide::advantage_interval(&valued)?,
                 elapsed_seconds,
                 fill_forecasts: Vec::new(),
+                joint_fill_forecast: None,
             });
             if keep {
                 continue;
@@ -1170,8 +1184,10 @@ pub(crate) fn optimize_live_quotes(
                     base.queue = base_queue.as_ref();
                     base.price_residual = [0.0; 2];
                     let seconds = review_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
-                    decision.evaluated[position].fill_forecasts =
+                    let (forecasts, joint) =
                         order_fill_forecasts(&states, &corrected, &base, inputs.tick_atoms, seconds, review_ns, &mut work)?;
+                    decision.evaluated[position].fill_forecasts = forecasts;
+                    decision.evaluated[position].joint_fill_forecast = joint;
                 }
                 Err(reason) if reason.starts_with("Unknown") => {}
                 Err(reason) => return Err(reason),
@@ -1302,45 +1318,55 @@ fn zero_u64(value: &u64) -> bool {
 
 /// The forecasts of every order the staged plan leaves working on a side
 /// (a pending Post or Amend's requested order, else the resting order),
-/// under both laws. A forecast whose law is Unknown on a reached state is
-/// left out: its label is not opened.
+/// jointly, under both laws, and for two orders their joint fill in the
+/// step under the production law. Unknown on a reached state leaves them
+/// all out: no label is opened.
 fn order_fill_forecasts(
     states: &[(super::kernel::generator::ModelState, f64)],
     corrected: &dyn super::kernel::generator::EventLaw, base: &dyn super::kernel::generator::EventLaw,
     tick_atoms: i64, seconds: f64, endpoint_ns: u64, work: &mut dyn super::inventory::SolverWork,
-) -> Result<Vec<OrderFillForecast>> {
+) -> Result<(Vec<OrderFillForecast>, Option<JointFillForecast>)> {
     // The forecast's numerical resolution, in lots (and lots × ticks).
     const RESOLUTION: f64 = 1e-9;
-    let Some((first, _)) = states.first() else { return Ok(Vec::new()) };
-    let Some([bid, ask]) = first.core.economic_bbo_atoms else { return Ok(Vec::new()) };
+    let Some((first, _)) = states.first() else { return Ok((Vec::new(), None)) };
+    let Some([bid, ask]) = first.core.economic_bbo_atoms else { return Ok((Vec::new(), None)) };
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
-    let mut forecasts = Vec::new();
+    let mut working = Vec::new();
     for side in 0..2 {
         let requested = first.core.pending[side]
             .and_then(|pending| pending.replacement.map(|order| (pending.key, order.price_ticks, order.lots)));
         let Some((key, price_ticks, lots)) = requested.or_else(|| first.core.orders[side]
             .map(|order| (order.key, order.price_ticks, order.remaining)))
         else { continue };
-        if lots == 0 {
-            continue;
+        if lots > 0 {
+            working.push((side, key, price_ticks, lots));
         }
-        let moments = |law: &dyn super::kernel::generator::EventLaw, work: &mut dyn super::inventory::SolverWork| {
-            super::forecast::step_forecast(law, states, side, key, seconds, tick_atoms, RESOLUTION, work)
-                .map(|f| FillForecastMoments {
-                    probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
-                })
-        };
-        let (corrected, base) = match (moments(corrected, work), moments(base, work)) {
-            (Ok(corrected), Ok(base)) => (corrected, base),
-            (Err(reason), _) | (_, Err(reason)) if reason.starts_with("Unknown") => continue,
-            (Err(reason), _) | (_, Err(reason)) => return Err(reason),
-        };
+    }
+    if working.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let orders: Vec<_> = working.iter().map(|&(side, key, ..)| (side, key)).collect();
+    let solve = |law: &dyn super::kernel::generator::EventLaw, work: &mut dyn super::inventory::SolverWork| {
+        super::forecast::step_forecast(law, states, &orders, seconds, tick_atoms, RESOLUTION, work)
+    };
+    let (corrected, base) = match (solve(corrected, work), solve(base, work)) {
+        (Ok(corrected), Ok(base)) => (corrected, base),
+        (Err(reason), _) | (_, Err(reason)) if reason.starts_with("Unknown") => return Ok((Vec::new(), None)),
+        (Err(reason), _) | (_, Err(reason)) => return Err(reason),
+    };
+    let moments = |f: &super::forecast::StepForecast| FillForecastMoments {
+        probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
+    };
+    let mut forecasts = Vec::with_capacity(working.len());
+    for (k, &(side, key, price_ticks, lots)) in working.iter().enumerate() {
         forecasts.push(OrderFillForecast {
             side: if side == 0 { 1 } else { -1 },
             order_id: key.id, generation: key.generation, price_ticks,
             lots: i64::try_from(lots).map_err(|_| "forecast lots overflow")?,
-            reference_ticks, endpoint_ns, corrected, base,
+            reference_ticks, endpoint_ns,
+            corrected: moments(&corrected.orders[k]), base: moments(&base.orders[k]),
         });
     }
-    Ok(forecasts)
+    let joint = corrected.joint.map(|(probability, lots)| JointFillForecast { probability, lots });
+    Ok((forecasts, joint))
 }

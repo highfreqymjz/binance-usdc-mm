@@ -2618,23 +2618,62 @@ impl DecisionLabels {
         };
         let execution_through = before.model.as_ref().map_or(0, |model| model.execution.evidence.through.sequence);
         let authorization = before.control.as_ref().map(|snapshot| snapshot.authorization_sha256.as_str());
-        for frozen in &evaluated.fill_forecasts {
+        let command_of = |order_id: u64| record.plan.commands.iter().find(|command| match &command.action {
+            Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id == order_id,
+            Action::Reduce { .. } => false,
+        });
+        // Two orders share one step: one two-sided label when the jointly
+        // frozen forecast exists and the other order is kept (a label
+        // follows only its main order's command), the commanded order main.
+        let forecasts = &evaluated.fill_forecasts;
+        let groups: Vec<(usize, Option<usize>)> = match (forecasts.len(), evaluated.joint_fill_forecast) {
+            (2, Some(_)) if command_of(forecasts[0].order_id).is_none() => vec![(1, Some(0))],
+            (2, Some(_)) if command_of(forecasts[1].order_id).is_none() => vec![(0, Some(1))],
+            _ => (0..forecasts.len()).map(|index| (index, None)).collect(),
+        };
+        for (main, other_index) in groups {
+            let frozen = &forecasts[main];
             let order_id = frozen.order_id;
-            if self.labels.iter().any(|label| label.order_id == order_id
-                || label.other.as_ref().is_some_and(|other| other.order_id == order_id))
+            let ids = [Some(order_id), other_index.map(|index| forecasts[index].order_id)];
+            if self.labels.iter().any(|label| ids.contains(&Some(label.order_id))
+                || label.other.as_ref().is_some_and(|other| ids.contains(&Some(other.order_id))))
             {
                 self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
                 continue;
             }
             let (corrected, base) = (Forecast::frozen(&frozen.corrected), Forecast::frozen(&frozen.base));
-            if !(corrected.realizable(frozen.lots) && base.realizable(frozen.lots)) {
+            let other_realizable = other_index.is_none_or(|index| {
+                let theirs = &forecasts[index];
+                Forecast::frozen(&theirs.corrected).realizable(theirs.lots) && Forecast::frozen(&theirs.base).realizable(theirs.lots)
+            });
+            if !(corrected.realizable(frozen.lots) && base.realizable(frozen.lots) && other_realizable) {
                 self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
                 continue;
             }
-            let command = record.plan.commands.iter().find(|command| match &command.action {
-                Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id == order_id,
-                Action::Reduce { .. } => false,
+            let other = other_index.zip(evaluated.joint_fill_forecast).map(|(index, joint)| {
+                let theirs = &forecasts[index];
+                // Fréchet: max(0, P_b + P_a − 1) ≤ P(both) ≤ min(P_b, P_a), and
+                // E[F_bF_a] is zero exactly when P(both) is; to the solver's
+                // 1e-9 resolution.
+                let slack = 64.0 * f64::EPSILON + 1e-9;
+                let (own, their_probability) = (corrected.probability, theirs.corrected.probability);
+                if joint.probability < (own + their_probability - 1.0).max(0.0) - slack
+                    || joint.probability > own.min(their_probability) + slack
+                    || (joint.probability <= slack) != (joint.lots <= slack)
+                {
+                    self.counts.two_sided_unrealizable = self.counts.two_sided_unrealizable.saturating_add(1);
+                }
+                OtherSide {
+                    order_id: theirs.order_id, max_lots: theirs.lots,
+                    generation: Some(theirs.generation), price_ticks: Some(theirs.price_ticks),
+                    probability: their_probability, joint_probability: joint.probability, joint_lots: joint.lots,
+                    base_lots: Some(theirs.base.lots), corrected_lots: Some(theirs.corrected.lots),
+                    lot_mark_ticks: Some(theirs.corrected.lot_mark_ticks),
+                    base_lot_mark_ticks: Some(theirs.base.lot_mark_ticks),
+                    filled_lots: 0, fills: Vec::new(),
+                }
             });
+            let command = command_of(order_id);
             let (action, generation, amend_generation) = match command.map(|command| &command.action) {
                 Some(Action::Post { .. }) => (LabelAction::Post, frozen.generation, None),
                 Some(Action::Cancel { key }) => (LabelAction::Cancel, key.generation, None),
@@ -2683,7 +2722,7 @@ impl DecisionLabels {
                 base,
                 reference_ticks: frozen.reference_ticks,
                 maker_fee,
-                other: None,
+                other,
                 front: before.execution.orders.values().any(|order| order.order_id == order_id
                     && order.generation == generation && order.resting
                     && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),

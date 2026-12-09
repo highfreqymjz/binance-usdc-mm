@@ -41,11 +41,20 @@ pub(crate) struct StepForecast {
     pub lot_mark_ticks: f64,
 }
 
+/// The forecasts of the orders of one step (at most one per side), and
+/// for two orders P(F_b > 0, F_a > 0) and E[F_b F_a] in the same step.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct JointStepForecast {
+    pub orders: Vec<StepForecast>,
+    pub joint: Option<(f64, f64)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
     Cemetery,
     Step(ModelState),
-    After(ModelState, u64),
+    /// After the step, with each order's fill in it.
+    After(ModelState, [u64; 2]),
 }
 
 fn mid_ticks(state: &State, tick_atoms: i64) -> Result<f64> {
@@ -53,13 +62,13 @@ fn mid_ticks(state: &State, tick_atoms: i64) -> Result<f64> {
     Ok((bid as f64 + ask as f64) / (2.0 * tick_atoms as f64))
 }
 
-/// One mark applied with the commitments held: the successor, the lots of
-/// the order (side, key) it fills, whether it ends the step.
-fn apply(from: &ModelState, changes: &[Change], condition: usize, phase: Option<[u8; 2]>, side: usize, key: OrderKey)
-    -> Result<(ModelState, u64, bool)>
+/// One mark applied with the commitments held: the successor, the lots it
+/// fills of each forecast order, whether it ends the step.
+fn apply(from: &ModelState, changes: &[Change], condition: usize, phase: Option<[u8; 2]>, orders: &[(usize, OrderKey)])
+    -> Result<(ModelState, [u64; 2], bool)>
 {
     let mut next = from.core;
-    let mut filled = 0u64;
+    let mut filled = [0u64; 2];
     let mut ends = false;
     for &change in changes {
         match change {
@@ -70,9 +79,9 @@ fn apply(from: &ModelState, changes: &[Change], condition: usize, phase: Option<
             Change::OfficialMark { exact_atoms } => next.official_mark_exact_atoms = Some(exact_atoms),
             change => {
                 if let Some(fill) = next.apply_change([0; 2], change)?
-                    && fill.side == side && fill.key == key
+                    && let Some(position) = orders.iter().position(|&(side, key)| fill.side == side && fill.key == key)
                 {
-                    filled = filled.checked_add(fill.lots).ok_or("forecast fill overflow")?;
+                    filled[position] = filled[position].checked_add(fill.lots).ok_or("forecast fill overflow")?;
                 }
             }
         }
@@ -81,15 +90,21 @@ fn apply(from: &ModelState, changes: &[Change], condition: usize, phase: Option<
     Ok((ModelState::normalized(next, phase.unwrap_or(from.phase), None), filled, ends))
 }
 
-/// The forecast of the order (side, key) from the staged law `staged`
-/// over `seconds` to the endpoint, to the numerical span `budget`.
+/// The forecast of the orders `orders` (side, key; one or two, distinct
+/// sides) from the staged law `staged` over `seconds` to the endpoint, to
+/// the numerical span `budget`.
 pub(crate) fn step_forecast(
-    law: &dyn EventLaw, staged: &[(ModelState, f64)], side: usize, key: OrderKey, seconds: f64,
+    law: &dyn EventLaw, staged: &[(ModelState, f64)], orders: &[(usize, OrderKey)], seconds: f64,
     tick_atoms: i64, budget: f64, work: &mut dyn SolverWork,
-) -> Result<StepForecast> {
-    if !(seconds.is_finite() && seconds >= 0.0) || staged.is_empty() || tick_atoms <= 0 {
+) -> Result<JointStepForecast> {
+    if !(seconds.is_finite() && seconds >= 0.0) || staged.is_empty() || tick_atoms <= 0
+        || orders.is_empty() || orders.len() > 2 || (orders.len() == 2 && orders[0].0 == orders[1].0)
+    {
         return Err("invalid fill forecast inputs".into());
     }
+    let count = orders.len();
+    // Rewards: per order P, F, F², F·ΔM; then for two orders 1{both}, F_bF_a.
+    let rewards_per_row = 4 * count + if count == 2 { 2 } else { 0 };
     let mut index: BTreeMap<Node, usize> = BTreeMap::new();
     let mut nodes = vec![Node::Cemetery];
     index.insert(Node::Cemetery, 0);
@@ -100,9 +115,8 @@ pub(crate) fn step_forecast(
     for &(state, mass) in staged {
         start.push((intern(Node::Step(state), &mut nodes, &mut index), mass));
     }
-    // Per row: successors with rates, and the four reward rates.
     let mut edges: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new()];
-    let mut rewards: Vec<[f64; 4]> = vec![[0.0; 4]];
+    let mut rewards: Vec<Vec<f64>> = vec![vec![0.0; rewards_per_row]];
     let mut events = Vec::new();
     let mut row = 1;
     while row < nodes.len() {
@@ -116,29 +130,37 @@ pub(crate) fn step_forecast(
         events.clear();
         law.predict(&state, &mut events, work)?;
         let mut out = BTreeMap::new();
-        let mut reward = [0.0; 4];
+        let mut reward = vec![0.0; rewards_per_row];
         for event in &events {
             for mark in &event.marks {
                 let rate = event.rate * mark.probability;
                 if rate <= 0.0 {
                     continue;
                 }
-                let (next, filled, ends) = apply(&state, &mark.changes, mark.condition, mark.phase, side, key)?;
+                let (next, filled, ends) = apply(&state, &mark.changes, mark.condition, mark.phase, orders)?;
                 let jump = mid_ticks(&next.core, tick_atoms)? - before_mid;
                 let target = match after {
                     Some(f) => {
-                        reward[3] += rate * f as f64 * jump;
+                        for k in 0..count {
+                            reward[4 * k + 3] += rate * f[k] as f64 * jump;
+                        }
                         Node::After(next, f)
                     }
                     None if ends => {
-                        let f = filled as f64;
-                        reward[0] += rate * f64::from(u8::from(filled > 0));
-                        reward[1] += rate * f;
-                        reward[2] += rate * f * f;
-                        reward[3] += rate * f * jump;
-                        if filled > 0 { Node::After(next, filled) } else { Node::Cemetery }
+                        for k in 0..count {
+                            let f = filled[k] as f64;
+                            reward[4 * k] += rate * f64::from(u8::from(filled[k] > 0));
+                            reward[4 * k + 1] += rate * f;
+                            reward[4 * k + 2] += rate * f * f;
+                            reward[4 * k + 3] += rate * f * jump;
+                        }
+                        if count == 2 {
+                            reward[8] += rate * f64::from(u8::from(filled[0] > 0 && filled[1] > 0));
+                            reward[9] += rate * filled[0] as f64 * filled[1] as f64;
+                        }
+                        if filled.iter().any(|&f| f > 0) { Node::After(next, filled) } else { Node::Cemetery }
                     }
-                    None if filled > 0 => {
+                    None if filled.iter().any(|&f| f > 0) => {
                         return Err("Unknown: an own fill without a print in the forecast step".into());
                     }
                     None => Node::Step(next),
@@ -153,7 +175,8 @@ pub(crate) fn step_forecast(
         rewards.push(reward);
         row += 1;
     }
-    let mut moments = [0.0; 4];
+    let total: f64 = start.iter().map(|(_, mass)| mass).sum();
+    let mut moments = vec![0.0; rewards_per_row];
     for (reward_index, moment) in moments.iter_mut().enumerate() {
         let mut rows = JointRows {
             row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(),
@@ -181,10 +204,15 @@ pub(crate) fn step_forecast(
         if values.available.iter().any(|available| !available) {
             return Err("Unknown: a fill forecast row has no value".into());
         }
-        let total: f64 = start.iter().map(|(_, mass)| mass).sum();
         *moment = start.iter().map(|&(row, mass)| mass / total * node.values[row]).sum();
     }
-    Ok(StepForecast { probability: moments[0], lots: moments[1], lots_squared: moments[2], lot_mark_ticks: moments[3] })
+    Ok(JointStepForecast {
+        orders: (0..count).map(|k| StepForecast {
+            probability: moments[4 * k], lots: moments[4 * k + 1],
+            lots_squared: moments[4 * k + 2], lot_mark_ticks: moments[4 * k + 3],
+        }).collect(),
+        joint: (count == 2).then(|| (moments[8], moments[9])),
+    })
 }
 
 #[cfg(test)]
@@ -225,7 +253,7 @@ mod tests {
         let mut state = crate::control::kernel::generator::tests_support::base();
         state.core.orders[0] = Some(Order { key, price_ticks: 100, ahead: 0, remaining: 2 });
         let (rate, seconds) = (2.0, 0.75);
-        let forecast = step_forecast(&Print { rate, unprinted_fill: false }, &[(state, 1.0)], 0, key, seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap();
+        let forecast = step_forecast(&Print { rate, unprinted_fill: false }, &[(state, 1.0)], &[(0, key)], seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap().orders[0];
         let p = 1.0 - (-rate * seconds).exp();
         for moment in [forecast.probability, forecast.lots, forecast.lots_squared] {
             assert!((moment - p).abs() < 1e-10, "{forecast:?} vs {p}");
@@ -233,10 +261,58 @@ mod tests {
         assert!((forecast.lot_mark_ticks + 0.5 * p).abs() < 1e-10, "{forecast:?}");
         // Another order's fills are not this label's.
         let other = OrderKey { id: 8, generation: 1 };
-        let none = step_forecast(&Print { rate, unprinted_fill: false }, &[(state, 1.0)], 0, other, seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap();
+        let none = step_forecast(&Print { rate, unprinted_fill: false }, &[(state, 1.0)], &[(0, other)], seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap().orders[0];
         assert!(none.probability.abs() < 1e-12 && none.lot_mark_ticks.abs() < 1e-12);
         // A fill without a print is outside the label's step: Unknown.
-        let error = step_forecast(&Print { rate, unprinted_fill: true }, &[(state, 1.0)], 0, key, seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap_err();
+        let error = step_forecast(&Print { rate, unprinted_fill: true }, &[(state, 1.0)], &[(0, key)], seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap_err();
         assert!(error.starts_with("Unknown"), "{error}");
+    }
+
+    /// Bid prints at λ_b fill the bid and move it down a tick; ask prints
+    /// at λ_a fill the ask and move it up; the first print ends the step.
+    /// P_b = λ_b/λ (1 − e^{−λs}), E[F_bΔM] = −½P_b, E[F_aΔM] = +½P_a, and
+    /// both cannot fill in one step: P(both) = E[F_bF_a] = 0.
+    struct TwoSided {
+        bid: f64,
+        ask: f64,
+    }
+
+    impl EventLaw for TwoSided {
+        fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
+            if state.core.economic_bbo_atoms != Some([100, 101]) {
+                return Ok(());
+            }
+            for (side, rate, price_ticks, bbo) in [(0, self.bid, 100, [99, 101]), (1, self.ask, 101, [100, 102])] {
+                out.push(PredictedEvent {
+                    rate,
+                    marks: vec![JointMark {
+                        probability: 1.0,
+                        changes: vec![Change::Serve { side, price_ticks, lots: 1 }, Change::Report { side }, Change::EconomicBbo(Some(bbo))],
+                        condition: 0, phase: None, observed: true,
+                    }],
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_two_sided_step_forecast_matches_the_closed_form() {
+        let (bid_key, ask_key) = (OrderKey { id: 1, generation: 1 }, OrderKey { id: 2, generation: 1 });
+        let mut state = crate::control::kernel::generator::tests_support::base();
+        state.core.orders[0] = Some(Order { key: bid_key, price_ticks: 100, ahead: 0, remaining: 1 });
+        state.core.orders[1] = Some(Order { key: ask_key, price_ticks: 101, ahead: 0, remaining: 1 });
+        let (bid, ask, seconds) = (1.5, 0.5, 0.8);
+        let forecast = step_forecast(&TwoSided { bid, ask }, &[(state, 1.0)], &[(0, bid_key), (1, ask_key)], seconds, 1, 1e-12, &mut usize::MAX.clone()).unwrap();
+        let ended = 1.0 - (-(bid + ask) * seconds).exp();
+        let (p_bid, p_ask) = (bid / (bid + ask) * ended, ask / (bid + ask) * ended);
+        let [b, a] = [forecast.orders[0], forecast.orders[1]];
+        for (moment, expected) in [(b.probability, p_bid), (b.lots, p_bid), (b.lot_mark_ticks, -0.5 * p_bid),
+            (a.probability, p_ask), (a.lots_squared, p_ask), (a.lot_mark_ticks, 0.5 * p_ask)]
+        {
+            assert!((moment - expected).abs() < 1e-10, "{forecast:?}");
+        }
+        let (joint_probability, joint_lots) = forecast.joint.unwrap();
+        assert!(joint_probability.abs() < 1e-12 && joint_lots.abs() < 1e-12);
     }
 }
