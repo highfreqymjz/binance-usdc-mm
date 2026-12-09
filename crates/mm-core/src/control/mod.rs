@@ -13,6 +13,7 @@ pub mod interval;
 pub mod inventory;
 pub mod kernel;
 pub mod mark_risk;
+pub(crate) mod pipeline;
 pub mod market;
 pub mod model;
 pub mod reward;
