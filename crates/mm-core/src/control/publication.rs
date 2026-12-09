@@ -200,9 +200,9 @@ pub(crate) struct PublishedValue {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalWeights {
-    pub(crate) bands: usize,
-    pub(crate) fallback_bands: usize,
-    pub(crate) occupancy_error: f64,
+    pub bands: usize,
+    pub fallback_bands: usize,
+    pub occupancy_error: f64,
 }
 
 impl ProposalWeights {
@@ -345,6 +345,12 @@ pub(crate) struct ReleasedNode {
 }
 
 impl ReleasedTable {
+    /// How the release's reference proposals were weighed (§5.3): for the
+    /// run log and status (A4). None when they were never computed.
+    pub fn proposal_weights(&self) -> Option<&ProposalWeights> {
+        self.proposal_weights.as_ref()
+    }
+
     /// The reference the next release of the same model starts from.
     pub(crate) fn reference_policy(&self) -> super::reference::ReferencePolicy {
         super::reference::ReferencePolicy {
