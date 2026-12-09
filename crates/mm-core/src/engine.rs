@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 188;
+pub const STATE_VERSION: u32 = 189;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -1353,8 +1353,8 @@ pub struct State {
     /// The Core WAL record (journal sequence and chain hash) of the
     /// `InstallModel` or `SwitchModel` that installed the current model:
     /// the decision's Model epoch (`EpochTrace::model_install`). Bound by
-    /// the writer and by replay once that record joined the chain; it
-    /// stands for the installed model only while one is installed.
+    /// the writer and by replay once that record joined the chain; cleared
+    /// with the model.
     #[serde(deserialize_with = "required_option")]
     pub model_install: Option<crate::control::model::Watermark>,
     pub safety: crate::safety::Safety,
@@ -6837,6 +6837,7 @@ impl State {
                 self.health = None;
                 self.safety.health = None;
                 self.model = None;
+                self.model_install = None;
                 self.model_cuts_verified = false;
                 self.market = None;
                 self.control = None;
@@ -7557,6 +7558,7 @@ impl State {
                     _ => None,
                 };
                 self.model = None;
+                self.model_install = None;
                 self.model_cuts_verified = false;
                 self.market = None;
                 self.control = None;
@@ -7886,6 +7888,7 @@ impl State {
                 }
                 self.healthy(self.clock_ns)?;
                 self.model = None;
+                self.model_install = None;
                 self.replacement_market = None;
                 self.model_cuts_verified = false;
                 self.market = None;
