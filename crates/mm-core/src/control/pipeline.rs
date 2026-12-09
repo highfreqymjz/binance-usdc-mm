@@ -41,11 +41,12 @@ pub(crate) enum PlanIntent {
     Wait { side: usize, command: joint_fill::DeferredCommand },
 }
 
-pub(crate) type QueueOrder<'a> = Option<(&'a super::execution::OrderBelief, Option<i64>)>;
+pub(crate) type QueueOrder<'a> = Option<&'a super::execution::OrderBelief>;
 
-/// The Core's commitments at the cut as one model state (every queue at
-/// its deepest belief atom; `stage` replaces them by the belief), with the
-/// working orders whose FIFO belief it reads.
+/// The Core's commitments at the cut as one model state, with the working
+/// orders whose FIFO belief `StageCut` reads. The state carries no queue
+/// coordinate (`Order::ahead` 0): `StageCut::stage` writes the Trader's
+/// weighted FIFO belief into every staged state.
 pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fill::State, [QueueOrder<'a>; 2])> {
     let mut orders = [None; 2];
     let mut queue_orders = [None; 2];
@@ -79,12 +80,9 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
             ahead: 0,
             remaining: order.remaining_lots as u64,
         });
-        let price_atoms = order.price_ticks.checked_mul(cut.tick_atoms)
+        order.price_ticks.checked_mul(cut.tick_atoms)
             .ok_or("joint working order price exceeds native precision")?;
-        let fallback = super::execution::covered_depth_lots(
-            cut.book, order.side, price_atoms, cut.lot_atoms,
-        );
-        queue_orders[side] = Some((order, fallback));
+        queue_orders[side] = Some(order);
     }
 
     let mut pending = [None; 2];
@@ -575,7 +573,7 @@ impl StageCut {
         // of `stage` moves, counted in the probability error.
         let mut queue_l1 = [0.0_f64; 2];
         let mut queue = |side: usize| -> Result<Option<Vec<(u64, f64)>>> {
-            let Some((order, _)) = queue_orders[side] else { return Ok(None) };
+            let Some(order) = queue_orders[side] else { return Ok(None) };
             let belief = order.queue_ahead.as_ref()
                 .ok_or("Unknown: a working order has no FIFO belief at the cut")?;
             let atoms = belief.atoms();

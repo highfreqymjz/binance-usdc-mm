@@ -3928,6 +3928,9 @@ impl State {
             return Err("Unknown: installed control requires WAL cut verification".into());
         }
         let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        // Unreadable request windows make the decision Unknown before any
+        // search is paid for.
+        let window_reset_ns = Self::next_window_reset_ns(&inputs, now_ns)?;
         let epochs = crate::control::snapshot::EpochTrace::of(
             core_cut.clone(), release.model_install.clone(), model.sha256()?, release.control,
         )?;
@@ -4010,7 +4013,7 @@ impl State {
             None
         };
         let economic_observation = Some(economic_observation);
-        let reevaluate_ns = Self::next_window_reset_ns(&inputs, now_ns)?
+        let reevaluate_ns = window_reset_ns
             .map_or(review_ns, |reset| reset.min(review_ns));
         Ok(DecisionRecord {
             reevaluate_ns,
