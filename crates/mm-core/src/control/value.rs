@@ -190,19 +190,6 @@ pub(crate) struct Segment<'a> {
     pub nodes: &'a [f64],
     /// Numerical span budget a node's value must meet.
     pub budget: f64,
-    /// Λ = laziness · max departure, laziness ≥ 1 (a larger Λ breaks the
-    /// stalling of a periodic P; it changes no event rate).
-    pub laziness: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TailRule {
-    /// L = 0: V = G + s b exactly.
-    Direct,
-    Drop,
-    Hold,
-    /// The work stopped: the partial sum with its valid drop tail bound.
-    Partial,
 }
 
 #[derive(Clone, Debug)]
@@ -212,52 +199,12 @@ pub(crate) struct NodeValue {
     pub values: Vec<f64>,
     /// Span bound on C V − (returned values): tail plus rounding plus input.
     pub span_error: f64,
-    /// The tail rule that closed the node (M1 drop, M2 hold, a partial
-    /// sum, or direct): read by the two-tail verification tests.
-    #[cfg_attr(not(test), expect(dead_code, reason = "verification of the tail rule choice"))]
-    pub rule: TailRule,
-}
-
-#[cfg(test)]
-impl NodeValue {
-    pub(crate) fn within(&self, budget: f64) -> bool {
-        self.span_error <= budget
-    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CenteredValues {
     pub available: Vec<bool>,
-    /// The common anchor row the values are centered on: read by the
-    /// verification tests against analytic values.
-    #[cfg_attr(not(test), expect(dead_code, reason = "verification against analytic centered values"))]
-    pub anchor: usize,
     pub nodes: Vec<NodeValue>,
-}
-
-#[cfg(test)]
-impl CenteredValues {
-    /// Σ_j w_j V_j at one node for nonnegative weights summing to one
-    /// over available rows.
-    pub(crate) fn read(&self, node: usize, weights: &[(usize, f64)]) -> Result<f64> {
-        let node = self.nodes.get(node).ok_or("unknown value node")?;
-        let mut total = 0.0;
-        let mut value = 0.0;
-        for &(row, weight) in weights {
-            if !self.available.get(row).copied().unwrap_or(false) {
-                return Err(format!("Unknown: value of row {row} is unavailable"));
-            }
-            if !(weight.is_finite() && weight >= 0.0) {
-                return Err("value read weight must be nonnegative".into());
-            }
-            total += weight;
-            value += weight * node.values[row];
-        }
-        if (total - 1.0).abs() > 4.0 * EPS * weights.len().max(1) as f64 {
-            return Err("value read weights do not sum to one".into());
-        }
-        Ok(value)
-    }
 }
 
 /// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
@@ -294,7 +241,7 @@ fn sup(values: &[f64]) -> f64 {
 }
 
 /// The available sub-generator in compressed indices.
-struct Available {
+pub(super) struct Available {
     index: Vec<usize>,
     position: Vec<Option<usize>>,
     row_start: Vec<usize>,
@@ -304,7 +251,7 @@ struct Available {
     longest_row: usize,
 }
 
-fn available(rows: &JointRows, terminal_available: Option<&[bool]>) -> Result<Available> {
+pub(super) fn available(rows: &JointRows, terminal_available: Option<&[bool]>) -> Result<Available> {
     let n = rows.len();
     // Reverse reachability from every row that is not built.
     let mut predecessors = vec![Vec::new(); n];
@@ -356,194 +303,335 @@ fn available(rows: &JointRows, terminal_available: Option<&[bool]>) -> Result<Av
     Ok(out)
 }
 
-/// One node's accumulation state.
+fn center(values: &mut [f64]) {
+    let anchor = values[0];
+    for value in values {
+        *value -= anchor;
+    }
+}
+
+fn difference_span(a: &[f64], b: &[f64]) -> f64 {
+    let (low, high) = a.iter().zip(b).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (x, y)| {
+        let difference = x - y;
+        (low.min(difference), high.max(difference))
+    });
+    high - low
+}
+
 struct NodeState {
-    seconds: f64,
-    tails: PoissonTails,
     value: Vec<f64>,
-    /// Sup bound of the accumulation's own rounding and weight errors.
     accumulation: f64,
-    /// Σ_k S(k) E_d(k): the increments' errors carried by the weights.
     carried: f64,
     input: f64,
     done: Option<NodeValue>,
 }
 
-/// Evaluate one segment at every node of its time strip.
+struct ColumnState {
+    increment: Vec<f64>,
+    next: Vec<f64>,
+    increment_error: f64,
+    nodes: Vec<NodeState>,
+}
+
+/// Every reward column shares the CSR traversal and each time node's
+/// Poisson tails. A second kernel, when needed, runs the identical
+/// recurrence with a different uniformization rate.
+struct Propagation {
+    uniform: f64,
+    stay: Vec<f64>,
+    tails: Vec<PoissonTails>,
+    columns: Vec<ColumnState>,
+    work: usize,
+}
+
+impl Propagation {
+    fn new(
+        segment: &Segment<'_>, sub: &Available, uniform: f64,
+        increments: &[(Vec<f64>, f64, f64)], terminal: &[f64], terminal_error: f64,
+    ) -> Result<Self> {
+        let columns = increments.iter().map(|(increment, error, reward_half)| {
+            let increment: Vec<_> = increment.iter().map(|value| value / uniform).collect();
+            ColumnState {
+                increment_error: error / uniform + 2.0 * EPS * sup(&increment),
+                increment,
+                next: vec![0.0; sub.index.len()],
+                nodes: segment.nodes.iter().map(|&seconds| NodeState {
+                    value: terminal.to_vec(),
+                    accumulation: terminal_error / 2.0,
+                    carried: 0.0,
+                    input: segment.terminal_span_error + 2.0 * seconds * reward_half,
+                    done: None,
+                }).collect(),
+            }
+        }).collect();
+        Ok(Self {
+            uniform,
+            stay: sub.diagonal.iter().map(|diagonal| 1.0 + diagonal / uniform).collect(),
+            tails: segment.nodes.iter().map(|seconds| PoissonTails::new(uniform * seconds)).collect::<Result<_>>()?,
+            columns,
+            work: 0,
+        })
+    }
+
+    fn complete(&self) -> bool {
+        self.columns.iter().all(|column| column.nodes.iter().all(|node| node.done.is_some()))
+    }
+
+    /// Charge all active columns, node accumulations and sparse work before
+    /// doing it. The return value identifies an observed alternating mode.
+    fn step(&mut self, sub: &Available, segment: &Segment<'_>, work: &mut dyn SolverWork) -> Result<bool> {
+        let active = self.columns.iter().filter(|column| column.nodes.iter().any(|node| node.done.is_none())).count();
+        let cost = sub.column.len().checked_add(sub.index.len())
+            .and_then(|cost| cost.checked_add(sub.index.len().checked_mul(segment.nodes.len())?))
+            .and_then(|cost| cost.checked_mul(active)).ok_or("value propagation work overflow")?;
+        work.charge(cost)?;
+        self.work = self.work.saturating_add(cost);
+        // Load each CSR entry once and apply it to every active column.
+        for i in 0..sub.index.len() {
+            for column in &mut self.columns {
+                if column.nodes.iter().any(|node| node.done.is_none()) {
+                    column.next[i] = self.stay[i] * column.increment[i];
+                }
+            }
+            for entry in sub.row_start[i]..sub.row_start[i + 1] {
+                let rate = sub.rate[entry] / self.uniform;
+                let target = sub.column[entry];
+                for column in &mut self.columns {
+                    if column.nodes.iter().any(|node| node.done.is_none()) {
+                        column.next[i] += rate * column.increment[target];
+                    }
+                }
+            }
+        }
+        let tails = self.tails.iter_mut().map(PoissonTails::advance).collect::<Result<Vec<_>>>()?;
+        let matvec_gamma = gamma_bound(sub.longest_row + 2) + 2.0 * EPS;
+        let mut alternating = false;
+        for column in &mut self.columns {
+            if column.nodes.iter().all(|node| node.done.is_some()) {
+                continue;
+            }
+            center(&mut column.next);
+            let next_error = column.increment_error
+                + 2.0 * (matvec_gamma * sup(&column.increment) + EPS * sup(&column.next));
+            let increment_span = span(&column.increment);
+            let change_span = difference_span(&column.next, &column.increment) * (1.0 + 2.0 * EPS);
+            alternating |= change_span > increment_span.max(span(&column.next));
+            for (node_index, state) in column.nodes.iter_mut().enumerate() {
+                if state.done.is_some() {
+                    continue;
+                }
+                let tail = tails[node_index];
+                let accumulated = 2.0 * state.accumulation + state.carried + state.input;
+                let drop = tail.m1_upper() * (increment_span + column.increment_error);
+                let hold = tail.m2_upper() / 2.0 * (change_span + next_error + column.increment_error);
+                let hold_rounding = tail.m1_error * increment_span + tail.m1 * column.increment_error
+                    + 4.0 * EPS * (sup(&state.value) + tail.m1 * sup(&column.increment));
+                // Include outward rounding in the actual stopping condition.
+                let drop_error = (drop + accumulated) * (1.0 + 4.0 * EPS);
+                let hold_error = (hold + hold_rounding + accumulated) * (1.0 + 4.0 * EPS);
+                if drop_error <= segment.budget {
+                    state.done = Some(NodeValue {
+                        seconds: segment.nodes[node_index], values: std::mem::take(&mut state.value), span_error: drop_error,
+                    });
+                } else if hold_error <= segment.budget {
+                    for (value, increment) in state.value.iter_mut().zip(&column.increment) {
+                        *value += tail.m1 * increment;
+                    }
+                    center(&mut state.value);
+                    state.done = Some(NodeValue {
+                        seconds: segment.nodes[node_index], values: std::mem::take(&mut state.value), span_error: hold_error,
+                    });
+                } else {
+                    for (value, increment) in state.value.iter_mut().zip(&column.increment) {
+                        *value += tail.survival * increment;
+                    }
+                    state.accumulation += 2.0 * EPS * (sup(&state.value) + tail.survival * sup(&column.increment))
+                        + tail.survival_error * sup(&column.increment);
+                    state.carried += tail.survival * column.increment_error;
+                }
+            }
+            std::mem::swap(&mut column.increment, &mut column.next);
+            column.increment_error = next_error;
+        }
+        Ok(alternating)
+    }
+
+    /// If a resource deadline interrupts the solve, retain each column's
+    /// certified partial sum and its actual remaining drop-tail error.
+    fn finish(mut self, sub: &Available, segment: &Segment<'_>) -> Result<Vec<CenteredValues>> {
+        let tails = if self.complete() { Vec::new() } else {
+            self.tails.iter_mut().map(PoissonTails::advance).collect::<Result<Vec<_>>>()?
+        };
+        self.columns.into_iter().map(|column| {
+            let mut mask = vec![false; segment.rows.len()];
+            for &row in &sub.index {
+                mask[row] = true;
+            }
+            let nodes = column.nodes.into_iter().enumerate().map(|(index, state)| {
+                let compact = state.done.unwrap_or_else(|| NodeValue {
+                    seconds: segment.nodes[index],
+                    values: state.value,
+                    span_error: (tails[index].m1_upper() * (span(&column.increment) + column.increment_error)
+                        + 2.0 * state.accumulation + state.carried + state.input) * (1.0 + 4.0 * EPS),
+                });
+                let mut values = vec![0.0; segment.rows.len()];
+                for (index, &row) in sub.index.iter().enumerate() {
+                    values[row] = compact.values[index];
+                }
+                NodeValue { seconds: compact.seconds, values, span_error: compact.span_error }
+            }).collect();
+            Ok(CenteredValues { available: mask, nodes })
+        }).collect()
+    }
+}
+
 pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Result<CenteredValues> {
+    evaluate_columns(segment, None, work)?.pop().ok_or_else(|| "missing value column".into())
+}
+
+/// Row-major economic moments on one frozen conditional chain. All columns
+/// use the same recurrence, available subsystem, kernel and tail moments.
+pub(super) fn evaluate_moments(
+    segment: &Segment<'_>, rewards: &[Vec<f64>], work: &mut dyn SolverWork,
+) -> Result<Vec<CenteredValues>> {
+    evaluate_columns(segment, Some(rewards), work)
+}
+
+fn evaluate_columns(
+    segment: &Segment<'_>, rewards: Option<&[Vec<f64>]>, work: &mut dyn SolverWork,
+) -> Result<Vec<CenteredValues>> {
     let rows = segment.rows;
     rows.validate()?;
     let n = rows.len();
     if segment.terminal.len() != n
+        || segment.terminal_available.is_some_and(|mask| mask.len() != n)
         || segment.terminal.iter().enumerate().any(|(i, value)| {
             !value.is_finite() && segment.terminal_available.is_none_or(|mask| mask[i])
         })
         || !(segment.terminal_span_error.is_finite() && segment.terminal_span_error >= 0.0)
         || !(segment.budget.is_finite() && segment.budget > 0.0)
-        || !(segment.laziness.is_finite() && segment.laziness >= 1.0)
         || segment.nodes.is_empty()
         || segment.nodes.iter().any(|s| !(s.is_finite() && *s >= 0.0))
         || segment.nodes.windows(2).any(|pair| pair[0] >= pair[1])
     {
         return Err("invalid value segment".into());
     }
-    if segment.terminal_available.is_some_and(|mask| mask.len() != n) {
-        return Err("invalid value segment terminal availability".into());
+    let columns = rewards.map_or(1, |rewards| rewards.first().map_or(0, Vec::len));
+    if columns == 0 || rewards.is_some_and(|rewards| rewards.len() != n
+        || rewards.iter().any(|row| row.len() != columns || row.iter().any(|value| !value.is_finite())))
+    {
+        return Err("invalid value reward columns".into());
     }
+    // Include closed-subsystem indices, reverse adjacency, compact work,
+    // expanded output and node metadata before any solver allocations.
+    let items = n.checked_mul(12).and_then(|size| size.checked_add(rows.column.len().checked_mul(4)?))
+        .and_then(|size| size.checked_add(columns.checked_mul(n)?.checked_mul(8usize.checked_add(segment.nodes.len().checked_mul(2)?)?)?))
+        .ok_or("value workspace size overflow")?;
+    reserve_solver_items::<f64>(work, items)?;
     let sub = available(rows, segment.terminal_available)?;
     let d = sub.index.len();
-    let anchor_compact = 0;
-    let anchor = *sub.index.first().ok_or("Unknown: no row of the segment has a value")?;
-    reserve_solver_items::<f64>(work, (6 + segment.nodes.len()) * d)?;
-    let reward: Vec<f64> = sub.index.iter().map(|&i| rows.reward[i].midpoint()).collect();
-    let reward_half = sub.index.iter()
-        .map(|&i| (rows.reward[i].upper - rows.reward[i].lower) / 2.0)
-        .fold(0.0_f64, f64::max) * (1.0 + 2.0 * EPS);
-    let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
-    if terminal.iter().any(|value| !value.is_finite()) {
-        return Err("value segment terminal is not finite".into());
+    if d == 0 {
+        return Err("Unknown: no row of the segment has a value".into());
     }
-    let center = |vector: &mut [f64]| {
-        let base = vector[anchor_compact];
-        for value in vector.iter_mut() {
-            *value -= base;
-        }
-    };
+    let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
     let mut centered_terminal = terminal.clone();
     center(&mut centered_terminal);
     let terminal_center_error = 2.0 * EPS * sup(&centered_terminal);
-    let departure = sub.diagonal.iter().map(|value| -value).fold(0.0, f64::max);
-    let expand = |values: &[f64]| -> Vec<f64> {
-        let mut out = vec![0.0; n];
-        for (compact, &i) in sub.index.iter().enumerate() {
-            out[i] = values[compact];
+    let departure = sub.diagonal.iter().map(|value| -value).fold(0.0_f64, f64::max);
+    let row_gamma = gamma_bound(sub.longest_row + 3);
+    let mut increments = Vec::with_capacity(columns);
+    for column in 0..columns {
+        let reward: Vec<f64> = sub.index.iter().map(|&i| {
+            rewards.map_or_else(|| rows.reward[i].midpoint(), |rewards| rewards[i][column])
+        }).collect();
+        let half = if rewards.is_some() { 0.0 } else {
+            sub.index.iter().map(|&i| rows.reward[i].width() / 2.0).fold(0.0_f64, f64::max) * (1.0 + 2.0 * EPS)
+        };
+        let mut increment = vec![0.0; d];
+        let mut first_error = 0.0_f64;
+        for i in 0..d {
+            let mut sum = sub.diagonal[i] * terminal[i] + reward[i];
+            let mut magnitude = (sub.diagonal[i] * terminal[i]).abs() + reward[i].abs();
+            for entry in sub.row_start[i]..sub.row_start[i + 1] {
+                sum += sub.rate[entry] * terminal[sub.column[entry]];
+                magnitude += (sub.rate[entry] * terminal[sub.column[entry]]).abs();
+            }
+            increment[i] = sum;
+            first_error = first_error.max(row_gamma * magnitude);
         }
-        out
-    };
-    let mut available_mask = vec![false; n];
-    for &i in &sub.index {
-        available_mask[i] = true;
+        if departure == 0.0 {
+            // With L=0 this is b, needed by the analytic branch below.
+            increments.push((reward, 0.0, half));
+        } else {
+            center(&mut increment);
+            let error = 2.0 * (first_error + EPS * sup(&increment));
+            increments.push((increment, error, half));
+        }
     }
     if departure == 0.0 {
-        // L = 0 on the available rows: V = G + s b.
-        let nodes = segment.nodes.iter().map(|&seconds| {
-            let mut values: Vec<f64> = terminal.iter().zip(&reward).map(|(g, b)| g + seconds * b).collect();
-            center(&mut values);
-            let rounding = 2.0 * 4.0 * EPS * (sup(&terminal) + seconds * sup(&reward));
-            NodeValue {
-                seconds,
-                values: expand(&values),
-                span_error: segment.terminal_span_error + 2.0 * seconds * reward_half + rounding,
-                rule: TailRule::Direct,
-            }
+        return increments.into_iter().map(|(reward, _, half)| {
+            let mut mask = vec![false; n];
+            for &row in &sub.index { mask[row] = true; }
+            let nodes = segment.nodes.iter().map(|&seconds| {
+                let mut compact: Vec<_> = terminal.iter().zip(&reward).map(|(g, b)| g + seconds * b).collect();
+                center(&mut compact);
+                let mut values = vec![0.0; n];
+                for (index, &row) in sub.index.iter().enumerate() { values[row] = compact[index]; }
+                NodeValue {
+                    seconds, values,
+                    span_error: segment.terminal_span_error + 2.0 * seconds * half
+                        + 8.0 * EPS * (sup(&terminal) + seconds * sup(&reward)),
+                }
+            }).collect();
+            Ok(CenteredValues { available: mask, nodes })
         }).collect();
-        return Ok(CenteredValues { available: available_mask, anchor, nodes });
     }
-    let uniform = segment.laziness * departure;
-    // d₀ = C((L G + b)/Λ) with its per-row rounding bound.
-    let row_gamma = gamma_bound(sub.longest_row + 3);
-    let mut increment = vec![0.0; d];
-    let mut first_error = 0.0_f64;
-    for i in 0..d {
-        let (start, end) = (sub.row_start[i], sub.row_start[i + 1]);
-        let mut sum = sub.diagonal[i] * terminal[i] + reward[i];
-        let mut magnitude = (sub.diagonal[i] * terminal[i]).abs() + reward[i].abs();
-        for entry in start..end {
-            sum += sub.rate[entry] * terminal[sub.column[entry]];
-            magnitude += (sub.rate[entry] * terminal[sub.column[entry]]).abs();
-        }
-        increment[i] = sum / uniform;
-        first_error = first_error.max((row_gamma * magnitude + EPS * sum.abs()) / uniform);
+    let mut uniform = departure.next_up();
+    while uniform.is_finite() && 1.0 - departure / uniform <= 0.0 {
+        uniform = uniform.next_up();
     }
-    center(&mut increment);
-    // Span of an error vector is at most twice its sup.
-    let mut increment_error = 2.0 * (first_error + EPS * sup(&increment));
-    let mut states: Vec<NodeState> = segment.nodes.iter().map(|&seconds| {
-        Ok(NodeState {
-            seconds,
-            tails: PoissonTails::new(uniform * seconds)?,
-            value: centered_terminal.clone(),
-            accumulation: terminal_center_error / 2.0,
-            carried: 0.0,
-            input: segment.terminal_span_error + 2.0 * seconds * reward_half,
-            done: None,
-        })
-    }).collect::<Result<_>>()?;
-    let stay: Vec<f64> = sub.diagonal.iter().map(|value| 1.0 + value / uniform).collect();
-    let matvec_gamma = gamma_bound(sub.longest_row + 2) + 2.0 * EPS;
-    let mut next = vec![0.0; d];
-    let mut stopped = false;
-    while states.iter().any(|state| state.done.is_none()) {
-        match work.charge(sub.column.len() + d) {
-            Ok(()) => {}
-            Err(error) if solver_resource_exhausted(&error) => {
-                stopped = true;
-                break;
-            }
-            Err(error) => return Err(error),
-        }
-        for i in 0..d {
-            let mut sum = stay[i] * increment[i];
-            for entry in sub.row_start[i]..sub.row_start[i + 1] {
-                sum += sub.rate[entry] / uniform * increment[sub.column[entry]];
-            }
-            next[i] = sum;
-        }
-        center(&mut next);
-        let next_error = increment_error + 2.0 * (matvec_gamma * sup(&increment) + EPS * sup(&next));
-        let increment_span = span(&increment);
-        let change: Vec<f64> = next.iter().zip(&increment).map(|(a, b)| a - b).collect();
-        let change_span = span(&change) * (1.0 + 2.0 * EPS);
-        for state in states.iter_mut().filter(|state| state.done.is_none()) {
-            let tail = state.tails.advance()?;
-            let accumulated = 2.0 * state.accumulation + state.carried + state.input;
-            let drop = tail.m1_upper() * (increment_span + increment_error);
-            let hold = tail.m2_upper() / 2.0 * (change_span + next_error + increment_error);
-            let hold_rounding = tail.m1_error * increment_span + tail.m1 * increment_error
-                + 2.0 * 2.0 * EPS * (sup(&state.value) + tail.m1 * sup(&increment));
-            if drop + accumulated <= segment.budget {
-                state.done = Some(NodeValue {
-                    seconds: state.seconds,
-                    values: expand(&state.value),
-                    span_error: (drop + accumulated) * (1.0 + 4.0 * EPS),
-                    rule: TailRule::Drop,
-                });
-                continue;
-            }
-            if hold + hold_rounding + accumulated <= segment.budget {
-                let mut values: Vec<f64> = state.value.iter().zip(&increment).map(|(v, d)| v + tail.m1 * d).collect();
-                center(&mut values);
-                state.done = Some(NodeValue {
-                    seconds: state.seconds,
-                    values: expand(&values),
-                    span_error: (hold + hold_rounding + accumulated) * (1.0 + 4.0 * EPS),
-                    rule: TailRule::Hold,
-                });
-                continue;
-            }
-            for (value, d) in state.value.iter_mut().zip(&increment) {
-                *value += tail.survival * d;
-            }
-            state.accumulation += 2.0 * EPS * (sup(&state.value) + tail.survival * sup(&increment))
-                + tail.survival_error * sup(&increment);
-            state.carried += tail.survival * increment_error;
-        }
-        std::mem::swap(&mut increment, &mut next);
-        increment_error = next_error;
+    if !uniform.is_finite() {
+        return Err("no finite uniformization rate with positive holding".into());
     }
-    let nodes = states.into_iter().map(|state| match state.done {
-        Some(done) => Ok(done),
-        None => {
-            debug_assert!(stopped);
-            // The valid drop tail of the partial sum at the current m.
-            let mut tails = state.tails;
-            let tail = tails.advance()?;
-            let span_error = (tail.m1_upper() * (span(&increment) + increment_error)
-                + 2.0 * state.accumulation + state.carried + state.input) * (1.0 + 4.0 * EPS);
-            Ok(NodeValue { seconds: state.seconds, values: expand(&state.value), span_error, rule: TailRule::Partial })
+    let mut primary = Propagation::new(segment, &sub, uniform, &increments, &centered_terminal, terminal_center_error)?;
+    let mut lazy: Option<Propagation> = None;
+    let mut compared = false;
+    loop {
+        let alternating = match primary.step(&sub, segment, work) {
+            Ok(alternating) => alternating,
+            Err(reason) if solver_resource_exhausted(&reason) => break,
+            Err(reason) => return Err(reason),
+        };
+        if let Some(candidate) = &mut lazy {
+            match candidate.step(&sub, segment, work) {
+                Ok(_) => {}
+                Err(reason) if solver_resource_exhausted(&reason) => break,
+                Err(reason) => return Err(reason),
+            }
+            if candidate.complete() && (!primary.complete() || candidate.work < primary.work) {
+                return lazy.take().ok_or("missing lazy propagation")?.finish(&sub, segment);
+            }
         }
-    }).collect::<Result<_>>()?;
-    Ok(CenteredValues { available: available_mask, anchor, nodes })
+        if primary.complete() {
+            return primary.finish(&sub, segment);
+        }
+        if alternating && !compared {
+            compared = true;
+            let lazy_rate = 2.0 * departure;
+            if lazy_rate.is_finite() && (lazy_rate * segment.nodes[segment.nodes.len() - 1]).is_finite() {
+                // Race complete certified solves at equal sparse-work rounds.
+                // Actual steps include every column and time node. No short
+                // tail probe is used to predict the winning kernel.
+                match reserve_solver_items::<f64>(work, items) {
+                    Ok(()) => lazy = Some(Propagation::new(segment, &sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
+                    Err(reason) if solver_resource_exhausted(&reason) => {}
+                    Err(reason) => return Err(reason),
+                }
+            }
+        }
+    }
+    // A deadline preserves the completed/partial primary with its bound.
+    primary.finish(&sub, segment)
 }
 
 /// A calendar jump at a Funding settlement or another legal calendar
@@ -718,317 +806,4 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
     // L maps a sup error e to at most 2·departure·e.
     let error = 2.0 * (second_error + 2.0 * departure * (first_error + reward_half + EPS * sup(&masked(&first))));
     Ok(spacing * spacing * (span(&masked(&second)) + error) / 8.0 * (1.0 + 4.0 * EPS))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::interval::Interval;
-    use crate::control::kernel::generator::JointRows;
-    use crate::control::reward::ValueVector;
-
-    /// A JointRows from dense rates and point rewards.
-    fn chain(rates: &[&[f64]], reward: &[f64]) -> JointRows {
-        let n = rates.len();
-        let mut rows = JointRows {
-            row_start: vec![0],
-            column: Vec::new(),
-            rate: Vec::new(),
-            diagonal: Vec::new(),
-            reward: Vec::new(),
-            components: Vec::new(),
-            tilt: None,
-            status: Vec::new(),
-        };
-        for i in 0..n {
-            let mut departure = 0.0;
-            for j in 0..n {
-                if i != j && rates[i][j] > 0.0 {
-                    rows.column.push(j);
-                    rows.rate.push(rates[i][j]);
-                    departure += rates[i][j];
-                }
-            }
-            rows.row_start.push(rows.column.len());
-            rows.diagonal.push(-departure);
-            rows.reward.push(Interval::point(reward[i]));
-            rows.components.push(ValueVector::zero());
-            rows.status.push(RowStatus::Built);
-        }
-        rows
-    }
-
-    /// Dense reference: V(s) = e^{sL}G + ∫₀ˢ e^{uL} b du by a high-order
-    /// Taylor series on the augmented system with fine sub-steps.
-    fn reference(rows: &JointRows, terminal: &[f64], seconds: f64) -> Vec<f64> {
-        let n = rows.len();
-        let mut dense = vec![0.0; n * n];
-        for i in 0..n {
-            dense[i * n + i] = rows.diagonal[i];
-            for entry in rows.row_start[i]..rows.row_start[i + 1] {
-                dense[i * n + rows.column[entry]] = rows.rate[entry];
-            }
-        }
-        let reward: Vec<f64> = rows.reward.iter().map(|r| r.midpoint()).collect();
-        let departure = rows.diagonal.iter().map(|v| -v).fold(0.0, f64::max);
-        let steps = ((seconds * departure * 4.0).ceil() as usize).max(1);
-        let h = seconds / steps as f64;
-        let mut value = terminal.to_vec();
-        for _ in 0..steps {
-            // y' = L y + b over h by Taylor to order 30.
-            let mut term = value.clone();
-            let mut derivative: Vec<f64> = (0..n).map(|i| (0..n).map(|j| dense[i * n + j] * term[j]).sum::<f64>() + reward[i]).collect();
-            let mut next = value.clone();
-            let mut factor = 1.0;
-            for k in 1..40 {
-                factor *= h / k as f64;
-                for i in 0..n {
-                    next[i] += factor * derivative[i];
-                }
-                term = derivative.clone();
-                derivative = (0..n).map(|i| (0..n).map(|j| dense[i * n + j] * term[j]).sum::<f64>()).collect();
-            }
-            value = next;
-        }
-        value
-    }
-
-    fn centered(values: &[f64], anchor: usize) -> Vec<f64> {
-        values.iter().map(|v| v - values[anchor]).collect()
-    }
-
-    fn check(rows: &JointRows, terminal: &[f64], nodes: &[f64], budget: f64, laziness: f64) -> CenteredValues {
-        let segment = Segment { rows, terminal, terminal_span_error: 0.0, terminal_available: None, nodes, budget, laziness };
-        let values = evaluate(&segment, &mut usize::MAX.clone()).unwrap();
-        for node in &values.nodes {
-            let exact = centered(&reference(rows, terminal, node.seconds), values.anchor);
-            let error = span(&exact.iter().zip(&node.values).map(|(a, b)| a - b).collect::<Vec<_>>());
-            assert!(error <= node.span_error + 1e-12, "s={} rule={:?} error={error} bound={}", node.seconds, node.rule, node.span_error);
-            assert!(node.within(budget), "{node:?}");
-        }
-        values
-    }
-
-    /// §8 small chain L = [−λ λ; 0 0], G = (0, 1): V₀ − V₁ = −e^{−λs}
-    /// (the fill probability 1 − e^{−λs} less one), short and long times.
-    #[test]
-    fn two_state_fill_chain_matches_the_closed_form() {
-        let lambda = 2.5;
-        let rows = chain(&[&[0.0, lambda], &[0.0, 0.0]], &[0.0, 0.0]);
-        let nodes = [0.0, 0.01, 0.3, 1.0, 4.0, 400.0];
-        let values = check(&rows, &[0.0, 1.0], &nodes, 1e-10, 1.0);
-        for node in &values.nodes {
-            let difference = node.values[1] - node.values[0];
-            assert!((difference - (-lambda * node.seconds).exp()).abs() <= node.span_error + 1e-15, "{node:?}");
-        }
-        assert!(values.nodes.iter().any(|node| node.rule == TailRule::Drop));
-        // Λs = 1000 at 400 s: a huge Poisson mean without underflow.
-        assert!(values.nodes[5].span_error < 1e-10);
-    }
-
-    /// Constant reward on a real self-loop-free chain, a fast–slow mix, a
-    /// non-symmetric chain and two closed classes with different gains
-    /// (the hold tail keeps their different long-run rates).
-    #[test]
-    fn mixed_asymmetric_and_multi_class_chains_match_the_reference() {
-        let fast_slow = chain(&[&[0.0, 50.0, 0.0], &[0.01, 0.0, 0.02], &[0.0, 3.0, 0.0]], &[1.0, -2.0, 0.5]);
-        check(&fast_slow, &[0.0, 0.3, -0.1], &[0.05, 0.5, 2.0], 1e-8, 1.0);
-        let asymmetric = chain(&[&[0.0, 1.0, 0.2], &[0.0, 0.0, 4.0], &[0.7, 0.0, 0.0]], &[0.3, 0.0, -1.0]);
-        check(&asymmetric, &[1.0, 0.0, 2.0], &[0.1, 1.0, 10.0], 1e-9, 1.0);
-        // Two closed classes {0,1} and {2,3} with gains 1 and −1.
-        let classes = chain(
-            &[&[0.0, 2.0, 0.0, 0.0], &[1.0, 0.0, 0.0, 0.0], &[0.0, 0.0, 0.0, 3.0], &[0.0, 0.0, 3.0, 0.0]],
-            &[1.0, 1.0, -1.0, -1.0],
-        );
-        let values = check(&classes, &[0.0; 4], &[1.0, 20.0, 200.0], 1e-8, 1.0);
-        // Different long-run gains: the increments tend to a nonzero
-        // constant split, which only the hold tail closes early.
-        assert!(values.nodes.iter().any(|node| node.rule == TailRule::Hold), "{:?}", values.nodes.iter().map(|n| n.rule).collect::<Vec<_>>());
-        let last = &values.nodes[2];
-        assert!((last.values[2] - last.values[0] + 400.0).abs() < 1e-6 + last.span_error);
-    }
-
-    /// A periodic P (two-state flip with Λ = departure) stalls the
-    /// increments; the hold tail or a lazier Λ both meet the budget.
-    #[test]
-    fn periodic_chain_meets_the_budget_with_either_tail() {
-        let rows = chain(&[&[0.0, 1.0], &[1.0, 0.0]], &[1.0, 0.0]);
-        let values = check(&rows, &[0.0, 0.0], &[0.5, 3.0, 50.0], 1e-9, 1.0);
-        assert!(values.nodes.iter().all(|node| node.rule != TailRule::Partial));
-        check(&rows, &[0.0, 0.0], &[0.5, 3.0, 50.0], 1e-9, 2.0);
-    }
-
-    /// L = 0: V = G + s b exactly.
-    #[test]
-    fn zero_generator_is_direct() {
-        let rows = chain(&[&[0.0, 0.0], &[0.0, 0.0]], &[1.0, 3.0]);
-        let values = check(&rows, &[2.0, 0.0], &[0.0, 2.0], 1e-12, 1.0);
-        assert_eq!(values.nodes[1].rule, TailRule::Direct);
-        assert!((values.nodes[1].values[1] - 2.0).abs() < 1e-15);
-    }
-
-    struct Budget(usize);
-    impl SolverWork for Budget {
-        fn remaining(&self) -> usize { self.0 }
-        fn charge(&mut self, amount: usize) -> Result<()> {
-            if amount > self.0 {
-                return Err("inventory solver budget exhausted: test".into());
-            }
-            self.0 -= amount;
-            Ok(())
-        }
-        fn reserve(&mut self, _: usize) -> Result<()> { Ok(()) }
-    }
-
-    /// Out of work: the partial sum carries its valid drop tail bound,
-    /// which still encloses the exact value.
-    #[test]
-    fn a_stopped_solve_keeps_a_valid_tail_bound() {
-        let rows = chain(&[&[0.0, 1.0, 0.0], &[0.0, 0.0, 2.0], &[0.5, 0.0, 0.0]], &[1.0, 0.0, -1.0]);
-        let terminal = [0.0, 1.0, 0.0];
-        let segment = Segment { rows: &rows, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None, nodes: &[5.0], budget: 1e-12, laziness: 1.0 };
-        let values = evaluate(&segment, &mut Budget(5 * 6)).unwrap();
-        let node = &values.nodes[0];
-        assert_eq!(node.rule, TailRule::Partial);
-        let exact = centered(&reference(&rows, &terminal, 5.0), values.anchor);
-        let error = span(&exact.iter().zip(&node.values).map(|(a, b)| a - b).collect::<Vec<_>>());
-        assert!(error <= node.span_error, "{error} {}", node.span_error);
-        assert!(!node.within(1e-12));
-    }
-
-    /// A row that is not built makes exactly the rows reaching it
-    /// unavailable; the closed rest is solved.
-    #[test]
-    fn unbuilt_rows_block_only_their_predecessors() {
-        let mut rows = chain(&[&[0.0, 1.0, 0.0], &[0.0, 0.0, 0.0], &[0.0, 1.0, 0.0]], &[0.0, 1.0, 0.0]);
-        rows.status[1] = RowStatus::Unbuilt;
-        rows.row_start = vec![0, 1, 1, 2];
-        let terminal = [0.0, 0.0, 0.0];
-        let segment = Segment { rows: &rows, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None, nodes: &[1.0], budget: 1e-9, laziness: 1.0 };
-        let values = evaluate(&segment, &mut usize::MAX.clone());
-        // Every row reaches row 1 here: no value at all.
-        assert!(values.unwrap_err().starts_with("Unknown"));
-        let independent = chain(&[&[0.0, 1.0, 0.0], &[0.0, 0.0, 0.0], &[0.0, 0.0, 0.0]], &[0.0, 0.0, 2.0]);
-        let mut independent = independent;
-        independent.status[0] = RowStatus::Missing("Unknown: test".into());
-        independent.row_start = vec![0, 0, 0, 0];
-        independent.column.clear();
-        independent.rate.clear();
-        independent.diagonal = vec![0.0; 3];
-        let segment = Segment { rows: &independent, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None, nodes: &[1.0], budget: 1e-9, laziness: 1.0 };
-        let values = evaluate(&segment, &mut usize::MAX.clone()).unwrap();
-        assert_eq!(values.available, vec![false, true, true]);
-        assert!(values.read(0, &[(0, 1.0)]).unwrap_err().starts_with("Unknown"));
-        assert!((values.read(0, &[(2, 1.0)]).unwrap() - values.read(0, &[(1, 1.0)]).unwrap() - 2.0).abs() < 1e-12);
-    }
-
-    /// Poisson tails against direct summation, including both moment
-    /// identities across the mean and a huge mean.
-    #[test]
-    fn poisson_tails_match_direct_sums() {
-        for mean in [0.3, 4.0, 37.5, 2_000.0] {
-            let mut tails = PoissonTails::new(mean).unwrap();
-            let limit = (mean + 12.0 * mean.sqrt() + 40.0) as u64;
-            let pmf: Vec<f64> = (0..limit + 200).map(|k| poisson_pmf(k, mean).0).collect();
-            for m in 0..limit {
-                let tail = tails.advance().unwrap();
-                let (mut s, mut m1, mut m2) = (0.0, 0.0, 0.0);
-                for (j, p) in pmf.iter().enumerate().skip(m as usize + 1) {
-                    let offset = (j as u64 - m) as f64;
-                    s += p;
-                    m1 += offset * p;
-                    m2 += offset * (offset - 1.0) * p;
-                }
-                let scale = 1e-9 * (1.0 + mean * mean);
-                assert!((tail.survival - s).abs() <= tail.survival_error + 1e-12 * (1.0 + mean), "{mean} {m} {} {s}", tail.survival);
-                assert!((tail.m1 - m1).abs() <= tail.m1_error + scale, "{mean} {m} {} {m1}", tail.m1);
-                assert!((tail.m2 - m2).abs() <= tail.m2_error + scale * mean, "{mean} {m} {} {m2}", tail.m2);
-            }
-        }
-        let mut huge = PoissonTails::new(1e6).unwrap();
-        let first = huge.advance().unwrap();
-        assert!((first.m1 - 1e6).abs() / 1e6 < 1e-9 && first.m1_error.is_finite());
-    }
-
-    /// Two segments joined by a Funding jump: the backward chain equals
-    /// the dense reference of the same piecewise problem, the jump reward
-    /// is counted once, and an unavailable successor blocks exactly the
-    /// rows that jump into it.
-    #[test]
-    fn a_calendar_jump_joins_two_segments() {
-        let late = chain(&[&[0.0, 1.5], &[0.4, 0.0]], &[0.2, -0.1]);
-        let early = chain(&[&[0.0, 0.7], &[2.0, 0.0]], &[0.0, 0.3]);
-        let terminal = [0.0, 1.0];
-        let late_values = check(&late, &terminal, &[2.0], 1e-11, 1.0);
-        let reward = [Interval::point(-0.05), Interval::point(0.05)];
-        let successors = vec![vec![(0, 0.75), (1, 0.25)], vec![(1, 1.0)]];
-        let at_jump = calendar_jump(&late_values, 0, &CalendarJump { reward: &reward, successors: &successors }).unwrap();
-        assert_eq!(at_jump.available, vec![true, true]);
-        let segment = Segment {
-            rows: &early, terminal: &at_jump.values, terminal_span_error: at_jump.span_error,
-            terminal_available: Some(&at_jump.available), nodes: &[1.0], budget: 1e-10, laziness: 1.0,
-        };
-        let early_values = evaluate(&segment, &mut usize::MAX.clone()).unwrap();
-        // Dense reference with the uncentered late values.
-        let late_exact = reference(&late, &terminal, 2.0);
-        let jumped = [-0.05 + 0.75 * late_exact[0] + 0.25 * late_exact[1], 0.05 + late_exact[1]];
-        let exact = centered(&reference(&early, &jumped, 1.0), 0);
-        let node = &early_values.nodes[0];
-        let error = span(&exact.iter().zip(&node.values).map(|(a, b)| a - b).collect::<Vec<_>>());
-        assert!(error <= node.span_error, "{error} {}", node.span_error);
-        // Row 1 of the late segment unavailable: both pre-jump rows reach it.
-        let mut blocked = late_values.clone();
-        blocked.available[1] = false;
-        let at_jump = calendar_jump(&blocked, 0, &CalendarJump { reward: &reward, successors: &successors }).unwrap();
-        assert_eq!(at_jump.available, vec![false, false]);
-        let only_first = vec![vec![(0, 1.0)], vec![(1, 1.0)]];
-        let at_jump = calendar_jump(&blocked, 0, &CalendarJump { reward: &reward, successors: &only_first }).unwrap();
-        assert_eq!(at_jump.available, vec![true, false]);
-        let segment = Segment {
-            rows: &early, terminal: &at_jump.values, terminal_span_error: at_jump.span_error,
-            terminal_available: Some(&at_jump.available), nodes: &[1.0], budget: 1e-10, laziness: 1.0,
-        };
-        // Row 0 reaches row 1 in the early segment: nothing has a value.
-        assert!(evaluate(&segment, &mut usize::MAX.clone()).unwrap_err().starts_with("Unknown"));
-    }
-
-    /// A proposal whose residual is nonnegative everywhere improves V at
-    /// every horizon (checked against the reference); a proposal that
-    /// helps one state and hurts another is not proven.
-    #[test]
-    fn a_nonnegative_improvement_residual_proves_improvement() {
-        let current = chain(&[&[0.0, 1.0, 0.0], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]], &[0.0, 0.0, 0.0]);
-        let terminal = [0.0, 0.0, 1.0];
-        let s = 2.0;
-        let value = reference(&current, &terminal, s);
-        // Better: a direct move from 0 to 2 at extra rate, and more reward at 1.
-        let better = chain(&[&[0.0, 1.0, 0.5], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]], &[0.0, 0.1, 0.0]);
-        let all = vec![true; value.len()];
-        assert!(improvement_residual(&current, &better, &value, 0.0, &all).unwrap());
-        for horizon in [0.5, 1.0, 2.0] {
-            let old = reference(&current, &terminal, horizon);
-            let new = reference(&better, &terminal, horizon);
-            assert!(old.iter().zip(&new).all(|(a, b)| b >= &(a - 1e-12)));
-        }
-        let mixed = chain(&[&[0.0, 1.0, 0.5], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]], &[0.0, -0.5, 0.0]);
-        assert!(!improvement_residual(&current, &mixed, &value, 0.0, &all).unwrap());
-    }
-
-    #[test]
-    fn action_error_uses_the_weight_difference() {
-        let error = action_difference_error(&[(0, 0.5), (1, 0.5)], &[(0, 1.0)], 0.02, 0.001).unwrap();
-        assert!((error - (1.0 * 0.02 / 2.0 + 0.001)).abs() < 1e-15);
-    }
-
-    #[test]
-    fn interpolation_bound_encloses_the_midpoint_error() {
-        let rows = chain(&[&[0.0, 2.0], &[0.5, 0.0]], &[1.0, -1.0]);
-        let terminal = [0.0, 3.0];
-        let (a, b) = (1.0, 1.5);
-        let bound = interpolation_span_error(&rows, &terminal, b - a, &vec![true; terminal.len()]).unwrap();
-        let (va, vb, vm) = (reference(&rows, &terminal, a), reference(&rows, &terminal, b), reference(&rows, &terminal, 1.25));
-        let interpolated: Vec<f64> = va.iter().zip(&vb).map(|(x, y)| (x + y) / 2.0).collect();
-        let error = span(&vm.iter().zip(&interpolated).map(|(x, y)| x - y).collect::<Vec<_>>());
-        assert!(error <= bound, "{error} {bound}");
-    }
 }

@@ -373,9 +373,18 @@ pub struct OrderFillForecast {
     pub reference_ticks: f64,
     /// The label's endpoint (the decision's review time).
     pub endpoint_ns: u64,
-    pub corrected: FillForecastMoments,
+    pub corrected: Option<FillForecastMoments>,
     /// Removal odds 1 (no private queue calibration).
-    pub base: FillForecastMoments,
+    pub base: Option<FillForecastMoments>,
+}
+
+/// Background predictions and the individual failures that prevented them.
+#[derive(Debug, Clone)]
+pub struct FillForecastOutcome {
+    pub orders: Vec<OrderFillForecast>,
+    pub joint: Option<JointFillForecast>,
+    pub corrected_error: Option<String>,
+    pub base_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -980,10 +989,57 @@ thread_local! {
 /// plan was chosen), for its labels (final design §6.3): the plan staged
 /// at the decision's cut, and each order present after it forecast to its
 /// first print or touch shift under the production law and the base law
-/// (ω = 1, δ = 0), the two-sided joint when both sides have one. Computed
+/// (ω = 1), the two-sided joint when both sides have one. Computed
 /// off the decision path, by the Learner's thread on the same Core state
 /// the decision read; a forecast that cannot be formed leaves the label
-/// unopened and never touches the decision.
+/// missing and never touches the decision.
+type FillTargets = [Option<(crate::joint::control::OrderKey, i64, u64)>; 2];
+
+fn decision_fill_targets(inputs: &ControlInputs<'_>, decision: &Decision) -> Result<(Option<[i64; 2]>, FillTargets)> {
+    let plan = match decision.choice {
+        Choice::Candidate(index) => &decision.evaluated.get(index).ok_or("decision choice outside its plans")?.candidate.plan,
+        _ => &decision.evaluated.get(decision.baseline).ok_or("decision baseline outside its plans")?.candidate.plan,
+    };
+    let (core, _) = super::pipeline::core_cut_state(inputs)?;
+    let mut targets = core.orders.map(|order| order.map(|order| (order.key, order.price_ticks, order.remaining)));
+    for (side, pending) in core.pending.iter().enumerate() {
+        if let Some(pending) = pending
+            && let Some(replacement) = pending.replacement
+            && !matches!(pending.kind, super::kernel::joint_fill::CommandKind::Reduce)
+        {
+            targets[side] = Some((pending.key, replacement.price_ticks, replacement.lots));
+        }
+    }
+    if !plan.commands.is_empty() {
+        for intent in super::pipeline::plan_intents(inputs, plan)? {
+            let (side, command) = match intent {
+                super::pipeline::PlanIntent::Send { side, command } => (side, command),
+                super::pipeline::PlanIntent::Wait { side, command } => (side, command.command),
+            };
+            if let Some(replacement) = command.replacement
+                && !matches!(command.kind, super::kernel::joint_fill::CommandKind::Reduce)
+            {
+                targets[side] = Some((command.key, replacement.price_ticks, replacement.lots));
+            }
+        }
+    }
+    Ok((core.economic_bbo_atoms, targets))
+
+}
+
+/// Freeze identifiable exposure independently of the diagnostic solver.
+pub(crate) fn fill_exposures_of_decision(inputs: &ControlInputs<'_>, decision: &Decision, endpoint_ns: u64) -> Result<Vec<OrderFillForecast>> {
+    let (bbo, targets) = decision_fill_targets(inputs, decision)?;
+    let Some([bid, ask]) = bbo else { return Ok(Vec::new()) };
+    let reference_ticks = (bid as f64 + ask as f64) / (2.0 * inputs.tick_atoms as f64);
+    targets.into_iter().enumerate().filter_map(|(side, target)| target.filter(|(_, _, lots)| *lots > 0)
+        .map(|(key, price_ticks, lots)| Ok(OrderFillForecast {
+            side: if side == 0 { 1 } else { -1 }, order_id: key.id, generation: key.generation, price_ticks,
+            lots: i64::try_from(lots).map_err(|_| "fill exposure quantity overflow")?,
+            reference_ticks, endpoint_ns, corrected: None, base: None,
+        }))).collect()
+}
+
 pub(crate) fn fill_forecasts_of_decision(
     inputs: &ControlInputs<'_>,
     model: &Model,
@@ -991,7 +1047,7 @@ pub(crate) fn fill_forecasts_of_decision(
     condition_cache: &super::kernel::market_events::ConditionCache,
     decision: &Decision,
     work: &mut dyn super::inventory::SolverWork,
-) -> Result<(Vec<OrderFillForecast>, Option<JointFillForecast>)> {
+) -> Result<FillForecastOutcome> {
     let continuation = control.active_continuation();
     let table = continuation.released.as_ref().ok_or("Unknown: the decision read no released value table")?;
     let mark = continuation.official_mark_risk.as_ref()
@@ -1001,10 +1057,12 @@ pub(crate) fn fill_forecasts_of_decision(
     )?;
     let phases = super::pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
     let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;
-    let plan = match decision.choice {
-        Choice::Candidate(index) => &decision.evaluated.get(index).ok_or("decision choice outside its plans")?.candidate.plan,
-        _ => &decision.evaluated.get(decision.baseline).ok_or("decision baseline outside its plans")?.candidate.plan,
+    let (bbo, targets) = decision_fill_targets(inputs, decision)?;
+    let Some(bbo) = bbo else {
+        return Ok(FillForecastOutcome { orders: Vec::new(), joint: None, corrected_error: None, base_error: None });
     };
+    let chosen = match decision.choice { Choice::Candidate(index) => index, _ => decision.baseline };
+    let plan = &decision.evaluated.get(chosen).ok_or("decision choice outside its plans")?.candidate.plan;
     let staged = super::pipeline::stage(inputs, condition, (!plan.commands.is_empty()).then_some(plan), &phases, work)?;
     let states: Vec<_> = staged.states.iter()
         .map(|(state, mass)| (super::kernel::generator::ModelState::normalized(state.core, state.phase, None), *mass))
@@ -1013,9 +1071,9 @@ pub(crate) fn fill_forecasts_of_decision(
     let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
     let mut base = law.as_law();
     base.queue = base_queue.as_ref();
-    base.price_residual = [0.0; 2];
-    let seconds = decision.review_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
-    order_fill_forecasts(&states, &corrected, &base, inputs.tick_atoms, seconds, decision.review_ns, work)
+    let endpoint_ns = decision.review_ns.min(model.expires_ns);
+    let seconds = endpoint_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
+    order_fill_forecasts(&states, targets, bbo, &corrected, &base, inputs.tick_atoms, seconds, endpoint_ns, work)
 }
 
 /// Optimize one executable command against Wait or Keep using one live review.
@@ -1023,7 +1081,6 @@ pub(crate) fn optimize_live_quotes(
     inputs: &ControlInputs<'_>,
     model: &Model,
     control: &super::snapshot::ControlSnapshot,
-    condition_cache: &super::kernel::market_events::ConditionCache,
     latest_review_ns: u64,
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
@@ -1120,13 +1177,9 @@ pub(crate) fn optimize_live_quotes(
         };
         // Every legal joint plan at the cut, valued on the one release
         // (`decide::decide`: Q = j + wᵀV, B = A − ε_num, largest positive B).
-        let mark = continuation.official_mark_risk.as_ref()
-            .ok_or("Unknown: the release lacks its Official Mark risk evidence")?;
-        let law = super::kernel::market_events::ProductionLaw::from_model(
-            model, mark, inputs.tick_atoms, &table.condition_partition, Some(condition_cache), &mut work,
-        )?;
-        let phases = super::pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
-        let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;
+        let phases = super::pipeline::CommandPhases { laws: table.command_phases.each_ref() };
+        let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
+        let condition = table.condition_partition.project(&rates)?;
         let lattice = &boundary.inventory_lattice;
         let decision_law = super::decide::DecisionLaw {
             phases: &phases,
@@ -1134,7 +1187,7 @@ pub(crate) fn optimize_live_quotes(
             domain: super::reference::Domain {
                 quote_sides: [inputs.bid_lots.is_some(), inputs.ask_lots.is_some()],
                 maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
-                behind_ticks: super::reference::Domain::behind_at_cut(inputs, law.queue),
+                depth: super::reference::Domain::depth_at_cut(inputs, model.execution.queue_removal.as_ref()),
             },
             constraints: &control.constraints,
         };
@@ -1196,12 +1249,17 @@ pub(crate) fn optimize_live_quotes(
             if keep {
                 continue;
             }
-            numerical_unresolved |= valued.advantage > 0.0 && valued.bound() <= 0.0;
+            numerical_unresolved |= valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
             if valued.bound() > 0.0 && best.as_ref().is_none_or(|(_, incumbent, _)| valued.bound() > incumbent.bound()) {
                 best = Some((position, valued, target));
             }
         }
         let positive = best.is_some();
+        let ranking_unproven = best.as_ref().is_some_and(|(position, winner, _)| {
+            !decision.omissions.is_empty() || decision.evaluated.iter().enumerate().any(|(index, candidate)| {
+                index != 0 && index != *position && candidate.score.upper >= winner.bound()
+            })
+        });
         if let Some((position, valued, target)) = best {
             decision.choice = Choice::Candidate(position);
             decision.desired_state = Some(target);
@@ -1213,8 +1271,7 @@ pub(crate) fn optimize_live_quotes(
         }
         decision.live_status = Some(LiveStatus {
             positive_economic_advantage: positive,
-            // B is the rule: the largest positive B over every valued plan.
-            ranking_unproven: false,
+            ranking_unproven,
             search_incomplete: !decision.omissions.is_empty(),
             model_unidentified,
             numerical_unresolved,
@@ -1328,40 +1385,35 @@ fn zero_u64(value: &u64) -> bool {
 /// The forecasts of every order the staged plan leaves working on a side
 /// (a pending Post or Amend's requested order, else the resting order),
 /// jointly, under both laws, and for two orders their joint fill in the
-/// step under the production law. Unknown on a reached state leaves them
-/// all out: no label is opened.
+/// step under the production law. Each unavailable prediction is omitted
+/// while the order exposure and any successful prediction remain available.
 fn order_fill_forecasts(
     states: &[(super::kernel::generator::ModelState, f64)],
+    targets: [Option<(crate::joint::control::OrderKey, i64, u64)>; 2],
+    [bid, ask]: [i64; 2],
     corrected: &dyn super::kernel::generator::EventLaw, base: &dyn super::kernel::generator::EventLaw,
     tick_atoms: i64, seconds: f64, endpoint_ns: u64, work: &mut dyn super::inventory::SolverWork,
-) -> Result<(Vec<OrderFillForecast>, Option<JointFillForecast>)> {
+) -> Result<FillForecastOutcome> {
     // The forecast's numerical resolution, in lots (and lots × ticks).
     const RESOLUTION: f64 = 1e-9;
-    let Some((first, _)) = states.first() else { return Ok((Vec::new(), None)) };
-    let Some([bid, ask]) = first.core.economic_bbo_atoms else { return Ok((Vec::new(), None)) };
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
-    let mut working = Vec::new();
-    for side in 0..2 {
-        let requested = first.core.pending[side]
-            .and_then(|pending| pending.replacement.map(|order| (pending.key, order.price_ticks, order.lots)));
-        let Some((key, price_ticks, lots)) = requested.or_else(|| first.core.orders[side]
-            .map(|order| (order.key, order.price_ticks, order.remaining)))
-        else { continue };
-        if lots > 0 {
-            working.push((side, key, price_ticks, lots));
-        }
-    }
+    let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
+        order.filter(|&(_, _, lots)| lots > 0).map(|(key, price, lots)| (side, key, price, lots))
+    }).collect();
     if working.is_empty() {
-        return Ok((Vec::new(), None));
+        return Ok(FillForecastOutcome { orders: Vec::new(), joint: None, corrected_error: None, base_error: None });
     }
     let orders: Vec<_> = working.iter().map(|&(side, key, ..)| (side, key)).collect();
     let solve = |law: &dyn super::kernel::generator::EventLaw, work: &mut dyn super::inventory::SolverWork| {
         super::forecast::step_forecast(law, states, &orders, seconds, tick_atoms, RESOLUTION, work)
     };
-    let (corrected, base) = match (solve(corrected, work), solve(base, work)) {
-        (Ok(corrected), Ok(base)) => (corrected, base),
-        (Err(reason), _) | (_, Err(reason)) if reason.starts_with("Unknown") => return Ok((Vec::new(), None)),
-        (Err(reason), _) | (_, Err(reason)) => return Err(reason),
+    let (corrected, corrected_error) = match solve(corrected, work) {
+        Ok(forecast) => (Some(forecast), None),
+        Err(error) => (None, Some(error)),
+    };
+    let (base, base_error) = match solve(base, work) {
+        Ok(forecast) => (Some(forecast), None),
+        Err(error) => (None, Some(error)),
     };
     let moments = |f: &super::forecast::StepForecast| FillForecastMoments {
         probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
@@ -1373,9 +1425,11 @@ fn order_fill_forecasts(
             order_id: key.id, generation: key.generation, price_ticks,
             lots: i64::try_from(lots).map_err(|_| "forecast lots overflow")?,
             reference_ticks, endpoint_ns,
-            corrected: moments(&corrected.orders[k]), base: moments(&base.orders[k]),
+            corrected: corrected.as_ref().map(|forecast| moments(&forecast.orders[k])),
+            base: base.as_ref().map(|forecast| moments(&forecast.orders[k])),
         });
     }
-    let joint = corrected.joint.map(|(probability, lots)| JointFillForecast { probability, lots });
-    Ok((forecasts, joint))
+    let joint = corrected.and_then(|forecast| forecast.joint)
+        .map(|(probability, lots)| JointFillForecast { probability, lots });
+    Ok(FillForecastOutcome { orders: forecasts, joint, corrected_error, base_error })
 }

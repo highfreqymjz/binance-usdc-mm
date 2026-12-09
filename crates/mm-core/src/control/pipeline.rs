@@ -467,101 +467,131 @@ pub(crate) fn stage(
     phases: &CommandPhases<'_>,
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<Staged> {
-    let (mut base, queue_orders) = core_cut_state(cut)?;
-    base.market = condition;
-    // Phase posteriors of the commands in flight at the cut.
-    let ages = in_flight_ages(cut, &base)?;
-    let mut phase_laws: [Vec<(u8, f64)>; 2] = [vec![(0, 1.0)], vec![(0, 1.0)]];
-    let mut error = 0.0;
-    for side in 0..2 {
-        let (Some(age), Some(command)) = (ages[side], base.pending[side]) else { continue };
-        let law = phases.of(command.kind)?;
-        let posterior = law.unanswered_posterior(age, work)?;
-        error += posterior.error;
-        phase_laws[side] = posterior.phases.iter().enumerate()
-            .filter(|(_, mass)| **mass > 0.0)
-            .map(|(phase, mass)| Ok((u8::try_from(phase).map_err(|_| "command phase overflow")?, *mass)))
-            .collect::<Result<_>>()?;
-    }
-    // The plan: waiting intents, then model Send events, each request once.
-    let mut immediate = ValueVector::zero();
-    let mut sends = Vec::new();
-    if let Some(plan) = plan {
-        for intent in plan_intents(cut, plan)? {
-            match intent {
-                PlanIntent::Wait { side, command } => {
-                    if base.deferred[side].is_some() {
-                        return Err("joint candidate exceeds the waiting command support on its side".into());
-                    }
-                    base.deferred[side] = Some(command);
-                }
-                PlanIntent::Send { side, command } => sends.push((side, command)),
+    StageCut::new(cut, condition, phases, work)?.stage(cut, plan, phases, work)
+}
+
+/// Inputs shared by all plans at the same committed cut. A plan changes
+/// command intent, never the cut's FIFO and unanswered-phase posteriors.
+pub(crate) struct StageCut {
+    base: joint_fill::State,
+    queues: [Vec<(u64, f64)>; 2],
+    phase_laws: [Vec<(u8, f64)>; 2],
+    error: f64,
+}
+
+impl StageCut {
+    pub(crate) fn new(
+        cut: &ControlInputs<'_>, condition: usize, phases: &CommandPhases<'_>,
+        work: &mut dyn super::inventory::SolverWork,
+    ) -> Result<Self> {
+        let (mut base, queue_orders) = core_cut_state(cut)?;
+        base.market = condition;
+        // Phase posteriors of the commands in flight at the cut.
+        let ages = in_flight_ages(cut, &base)?;
+        let mut phase_laws: [Vec<(u8, f64)>; 2] = [vec![(0, 1.0)], vec![(0, 1.0)]];
+        let mut error = 0.0;
+        for side in 0..2 {
+            let (Some(age), Some(command)) = (ages[side], base.pending[side]) else { continue };
+            let law = phases.of(command.kind)?;
+            let posterior = law.unanswered_posterior(age, work)?;
+            error += posterior.error;
+            phase_laws[side] = posterior.phases.iter().enumerate()
+                .filter(|(_, mass)| **mass > 0.0)
+                .map(|(phase, mass)| Ok((u8::try_from(phase).map_err(|_| "command phase overflow")?, *mass)))
+                .collect::<Result<_>>()?;
+        }
+        // FIFO beliefs, normalized point masses.
+        let belief = |side: usize| -> Result<Vec<(u64, f64)>> {
+            let Some((order, _)) = queue_orders[side] else { return Ok(vec![(0, 1.0)]) };
+            let belief = order.queue_ahead.as_ref()
+                .ok_or("Unknown: a working order has no FIFO belief at the cut")?;
+            let atoms = belief.atoms();
+            let total: f64 = atoms.iter().map(|(_, mass)| mass).sum();
+            if !(total.is_finite() && (total - 1.0).abs() <= 64.0 * f64::EPSILON * atoms.len().max(1) as f64) {
+                return Err("Core FIFO belief is not normalized".into());
             }
-        }
+            atoms.iter().map(|&(ahead, mass)| {
+                Ok((u64::try_from(ahead).map_err(|_| "negative Core FIFO belief")?, mass))
+            }).collect()
+        };
+        let queues = [belief(0)?, belief(1)?];
+        Ok(Self { base, queues, phase_laws, error })
     }
-    let send_ns = [cut.now_ns; 2];
-    for &(side, command) in &sends {
-        if base.apply_change(send_ns, joint_fill::Change::Send { side, command })?.is_some() {
-            return Err("a model Send produced a fill".into());
-        }
-        immediate.resources[super::reward::REQUESTS] =
-            immediate.resources[super::reward::REQUESTS].add(Interval::point(1.0))?;
-    }
-    // A plan's order behind the best starts behind the displayed level at
-    // its price in the cut's book.
-    track_own_levels(cut, &mut base)?;
-    // A command sent now starts its answer law at age 0: its age-0 atom is
-    // answered on sending.
-    let mut sent_now: [Option<joint_fill::PendingCommand>; 2] = [None; 2];
-    for &(side, command) in &sends {
-        sent_now[side] = Some(command);
-    }
-    // FIFO beliefs, normalized point masses.
-    let belief = |side: usize| -> Result<Vec<(u64, f64)>> {
-        let Some((order, _)) = queue_orders[side] else { return Ok(vec![(0, 1.0)]) };
-        let belief = order.queue_ahead.as_ref()
-            .ok_or("Unknown: a working order has no FIFO belief at the cut")?;
-        let atoms = belief.atoms();
-        let total: f64 = atoms.iter().map(|(_, mass)| mass).sum();
-        if !(total.is_finite() && (total - 1.0).abs() <= 64.0 * f64::EPSILON * atoms.len().max(1) as f64) {
-            return Err("Core FIFO belief is not normalized".into());
-        }
-        atoms.iter().map(|&(ahead, mass)| {
-            Ok((u64::try_from(ahead).map_err(|_| "negative Core FIFO belief")?, mass))
-        }).collect()
-    };
-    let queues = [belief(0)?, belief(1)?];
-    let count = queues[0].len() * queues[1].len() * phase_laws[0].len() * phase_laws[1].len();
-    work.charge(count)?;
-    let mut states = Vec::with_capacity(count);
-    for &(bid_ahead, bid_mass) in &queues[0] {
-        for &(ask_ahead, ask_mass) in &queues[1] {
-            for &(bid_phase, bid_phase_mass) in &phase_laws[0] {
-                for &(ask_phase, ask_phase_mass) in &phase_laws[1] {
-                    let mut core = base;
-                    if let Some(order) = &mut core.orders[0] {
-                        order.ahead = bid_ahead;
+
+    pub(crate) fn stage(
+        &self, cut: &ControlInputs<'_>, plan: Option<&crate::joint::control::Plan>,
+        phases: &CommandPhases<'_>, work: &mut dyn super::inventory::SolverWork,
+    ) -> Result<Staged> {
+        let mut base = self.base;
+        // The plan: waiting intents, then model Send events, each request once.
+        let mut immediate = ValueVector::zero();
+        let mut sends = Vec::new();
+        if let Some(plan) = plan {
+            for intent in plan_intents(cut, plan)? {
+                match intent {
+                    PlanIntent::Wait { side, command } => {
+                        if base.deferred[side].is_some() {
+                            return Err("joint candidate exceeds the waiting command support on its side".into());
+                        }
+                        base.deferred[side] = Some(command);
                     }
-                    if let Some(order) = &mut core.orders[1] {
-                        order.ahead = ask_ahead;
-                    }
-                    let mass = bid_mass * ask_mass * bid_phase_mass * ask_phase_mass;
-                    if mass > 0.0 {
-                        states.push((ModelState { core, phase: [bid_phase, ask_phase] }, mass));
-                    }
+                    PlanIntent::Send { side, command } => sends.push((side, command)),
                 }
             }
         }
+        let send_ns = [cut.now_ns; 2];
+        for &(side, command) in &sends {
+            if base.apply_change(send_ns, joint_fill::Change::Send { side, command })?.is_some() {
+                return Err("a model Send produced a fill".into());
+            }
+            immediate.resources[super::reward::REQUESTS] =
+                immediate.resources[super::reward::REQUESTS].add(Interval::point(1.0))?;
+        }
+        // A plan's order behind the best starts behind the displayed level at
+        // its price in the cut's book.
+        track_own_levels(cut, &mut base)?;
+        // A command sent now starts its answer law at age 0: its age-0 atom is
+        // answered on sending.
+        let mut sent_now: [Option<joint_fill::PendingCommand>; 2] = [None; 2];
+        for &(side, command) in &sends {
+            sent_now[side] = Some(command);
+        }
+        let queues = &self.queues;
+        let phase_laws = &self.phase_laws;
+        let count = [queues[0].len(), queues[1].len(), phase_laws[0].len(), phase_laws[1].len()]
+            .into_iter().try_fold(1usize, usize::checked_mul).ok_or("staged state count overflow")?;
+        work.charge(count)?;
+        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, count)?;
+        let mut states = Vec::with_capacity(count);
+        for &(bid_ahead, bid_mass) in &queues[0] {
+            for &(ask_ahead, ask_mass) in &queues[1] {
+                for &(bid_phase, bid_phase_mass) in &phase_laws[0] {
+                    for &(ask_phase, ask_phase_mass) in &phase_laws[1] {
+                        let mut core = base;
+                        if let Some(order) = &mut core.orders[0] {
+                            order.ahead = bid_ahead;
+                        }
+                        if let Some(order) = &mut core.orders[1] {
+                            order.ahead = ask_ahead;
+                        }
+                        let mass = bid_mass * ask_mass * bid_phase_mass * ask_phase_mass;
+                        if mass > 0.0 {
+                            states.push((ModelState { core, phase: [bid_phase, ask_phase] }, mass));
+                        }
+                    }
+                }
+            }
+        }
+        let mut states = immediate_answers(states, sent_now, phases, cut.tick_atoms, send_ns, work)?;
+        let total: f64 = states.iter().map(|(_, mass)| mass).sum();
+        if !(total > 0.0) {
+            return Err("staged state law has no mass".into());
+        }
+        for (_, mass) in &mut states {
+            *mass /= total;
+        }
+        Ok(Staged { states, immediate, error: self.error })
     }
-    let mut states = immediate_answers(states, sent_now, phases, cut.tick_atoms, send_ns)?;
-    let total: f64 = states.iter().map(|(_, mass)| mass).sum();
-    if !(total > 0.0) {
-        return Err("staged state law has no mass".into());
-    }
-    for (_, mass) in &mut states {
-        *mass /= total;
-    }
-    Ok(Staged { states, immediate, error })
 }
 
 /// The age-0 answer atoms of the commands sent now (§2 stage): a command
@@ -571,6 +601,7 @@ pub(crate) fn stage(
 pub(crate) fn immediate_answers(
     mut states: Vec<(ModelState, f64)>, sent_now: [Option<joint_fill::PendingCommand>; 2],
     phases: &CommandPhases<'_>, tick_atoms: i64, send_ns: [u64; 2],
+    work: &mut dyn super::inventory::SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     for side in 0..2 {
         let Some(command) = sent_now[side] else { continue };
@@ -579,9 +610,15 @@ pub(crate) fn immediate_answers(
         if answered == 0.0 {
             continue;
         }
-        let mut next = Vec::with_capacity(states.len() * 4);
+        let branches = usize::from(answered < 1.0) + law.immediate.iter().filter(|&&mass| mass > 0.0).count();
+        let count = states.len().checked_mul(branches).ok_or("immediate answer state count overflow")?;
+        work.charge(count)?;
+        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, count)?;
+        let mut next = Vec::with_capacity(count);
         for (state, mass) in states {
-            next.push((state, mass * (1.0 - answered)));
+            if answered < 1.0 {
+                next.push((state, mass * (1.0 - answered)));
+            }
             for (outcome, &probability) in law.immediate.iter().enumerate() {
                 if probability == 0.0 {
                     continue;

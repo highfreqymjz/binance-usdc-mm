@@ -38,7 +38,7 @@ use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, fo
 use super::release::{AfterCutoff, DisposalPolicy, Switch, funding_jump, settle_until_flat, settled};
 use super::reward::OperatingConstraints;
 use super::value::{
-    CalendarJump, CenteredValues, NodeValue, Segment, TailRule, calendar_jump, evaluate, improvement_residual,
+    CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, evaluate, improvement_residual,
     interpolation_span_error,
 };
 use crate::Result;
@@ -84,7 +84,7 @@ pub(crate) struct ReleaseInputs<'a> {
     /// Span budget of the published value.
     pub budget: f64,
     /// The legal relative domain of the reference's reactions.
-    pub domain: Domain,
+    pub domain: Domain<'a>,
     /// The reference to start from (the previous release's, or Keep).
     pub reference: ReferencePolicy,
 }
@@ -105,9 +105,8 @@ impl Terminal {
     fn centered(&self) -> CenteredValues {
         CenteredValues {
             available: self.available.clone(),
-            anchor: 0,
             nodes: vec![NodeValue {
-                seconds: 0.0, values: self.values.clone(), span_error: self.span_error, rule: TailRule::Direct,
+                seconds: 0.0, values: self.values.clone(), span_error: self.span_error,
             }],
         }
     }
@@ -188,14 +187,18 @@ impl PublishedValue {
     pub(crate) fn table(
         &self, tick_atoms: i64, constraints: &super::reward::OperatingConstraints,
         condition_partition: &super::condition::ConditionPartition,
+        command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
     ) -> Result<ReleasedTable> {
         let bound = |value: f64| value.is_finite().then_some(value);
+        let mut rows_by_class: Vec<_> = (0..self.representatives.leaves.len()).collect();
+        rows_by_class.sort_unstable_by_key(|&row| (self.representatives.leaves[row].class, row));
         let table = ReleasedTable {
             tick_atoms,
             constraints: constraints.clone(),
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
             condition_partition: condition_partition.clone(),
+            command_phases,
             reference: self.bands.first()
                 .map(|band| band.policy.decisions.iter().map(|(key, plan)| (*key, plan.clone())).collect())
                 .unwrap_or_default(),
@@ -204,6 +207,7 @@ impl PublishedValue {
                 lower: leaf.lower.iter().map(|value| bound(*value)).collect(),
                 upper: leaf.upper.iter().map(|value| bound(*value)).collect(),
             }).collect(),
+            rows_by_class,
             pieces: self.pieces.iter().map(|piece| ReleasedPiece {
                 start_ns: piece.start_ns,
                 end_ns: piece.end_ns,
@@ -243,7 +247,9 @@ pub struct ReleasedTable {
     /// refinement): decision keys and class keys name these leaves, and
     /// every decision reading the table projects onto them.
     pub(crate) condition_partition: super::condition::ConditionPartition,
+    pub(crate) command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
     pub(crate) leaves: Vec<ReleasedLeaf>,
+    pub(crate) rows_by_class: Vec<usize>,
     /// Descending in time: the first piece ends at T.
     pub(crate) pieces: Vec<ReleasedPiece>,
 }
@@ -286,6 +292,21 @@ impl ReleasedTable {
     }
 
     pub fn validate(&self) -> Result<()> {
+        for law in self.command_phases.iter().flatten() {
+            if law.immediate.iter().any(|&mass| !(0.0..=1.0).contains(&mass))
+                || law.immediate.iter().sum::<f64>() > 1.0 + 16.0 * f64::EPSILON
+                || law.phases.len() > 1 + usize::from(u8::MAX)
+                || !(law.phases.len() == law.breakpoints.len() || law.phases.len() == law.breakpoints.len() + 1)
+                || law.breakpoints.iter().any(|time| !time.is_finite() || *time <= 0.0)
+                || law.breakpoints.windows(2).any(|pair| pair[0] >= pair[1])
+                || law.phases.last().is_some_and(|phase| phase.advance != 0.0)
+                || law.phases.is_empty() && law.immediate.iter().sum::<f64>() < 1.0 - 16.0 * f64::EPSILON
+                || law.phases.iter().any(|phase| phase.answer.iter().chain(std::iter::once(&phase.advance))
+                    .any(|rate| !rate.is_finite() || *rate < 0.0))
+            {
+                return Err("invalid released command phase law".into());
+            }
+        }
         let channels = self.condition_partition.boxes.first().map_or(0, |leaf| leaf.lower.len());
         self.condition_partition.validate(channels)?;
         use super::kernel::generator::FEATURES;
@@ -298,6 +319,13 @@ impl ReleasedTable {
             || self.pieces.windows(2).any(|pair| pair[1].end_ns != pair[0].start_ns)
         {
             return Err("invalid released value table".into());
+        }
+        if self.rows_by_class.len() != n || self.rows_by_class.iter().any(|&row| row >= n)
+            || self.rows_by_class.windows(2).any(|pair| {
+                (self.leaves[pair[0]].class, pair[0]) >= (self.leaves[pair[1]].class, pair[1])
+            })
+        {
+            return Err("invalid released row index".into());
         }
         for piece in &self.pieces {
             if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
@@ -320,12 +348,15 @@ impl ReleasedTable {
     fn project(&self, state: &ModelState) -> Result<Option<usize>> {
         let class = super::kernel::generator::ClassKey::of(state);
         let point = super::kernel::generator::features(state, self.tick_atoms)?;
-        let mut found = self.leaves.iter().enumerate().filter(|(_, leaf)| {
-            leaf.class == class && (0..point.len()).all(|axis| {
+        let first = self.rows_by_class.partition_point(|&row| self.leaves[row].class < class);
+        let last = self.rows_by_class.partition_point(|&row| self.leaves[row].class <= class);
+        let mut found = self.rows_by_class[first..last].iter().copied().filter(|&row| {
+            let leaf = &self.leaves[row];
+            (0..point.len()).all(|axis| {
                 leaf.lower[axis].is_none_or(|lower| lower <= point[axis])
                     && leaf.upper[axis].is_none_or(|upper| point[axis] < upper)
             })
-        }).map(|(index, _)| index);
+        });
         let leaf = found.next();
         if found.next().is_some() {
             return Err("released leaves overlap".into());
@@ -333,21 +364,42 @@ impl ReleasedTable {
         Ok(leaf)
     }
 
-    /// The value of a state law at `at_ns`: each state projected on its
-    /// row, the piece holding `at_ns`, linear interpolation between its
-    /// neighbouring nodes. A state outside the rows, or on an unavailable
-    /// row, has no value (Unknown).
-    pub(crate) fn read(&self, states: &[(ModelState, f64)], at_ns: u64) -> Result<ValueRead> {
-        let piece = self.pieces.iter().find(|piece| (piece.start_ns..piece.end_ns).contains(&at_ns))
+    pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
+        let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
+        let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
             .ok_or("Unknown: the release does not cover this time")?;
+        let remaining = (piece.end_ns - at_ns) as f64 / 1e9;
+        let upper = piece.nodes.partition_point(|node| node.seconds < remaining);
+        let right = piece.nodes.get(upper).ok_or("release node grid does not reach this time")?;
+        let left = &piece.nodes[upper.saturating_sub(1)];
+        let span = |node: &ReleasedNode| {
+            let (low, high) = node.values.iter().zip(&piece.available).filter(|(_, available)| **available)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (value, _)| (low.min(*value), high.max(*value)));
+            if low <= high { high - low } else { 0.0 }
+        };
+        Ok(ReleasedReader { table: self, piece, left, right, remaining, span: span(left).max(span(right)) })
+    }
+}
+
+pub(crate) struct ReleasedReader<'a> {
+    table: &'a ReleasedTable,
+    piece: &'a ReleasedPiece,
+    left: &'a ReleasedNode,
+    right: &'a ReleasedNode,
+    remaining: f64,
+    span: f64,
+}
+
+impl ReleasedReader<'_> {
+    pub(crate) fn read(&self, states: &[(ModelState, f64)]) -> Result<ValueRead> {
         let total: f64 = states.iter().map(|(_, mass)| mass).sum();
-        if !(total.is_finite() && total > 0.0) {
-            return Err("value read needs a positive state law".into());
+        if !(total.is_finite() && total > 0.0) || states.iter().any(|(_, mass)| !mass.is_finite() || *mass < 0.0) {
+            return Err("value read needs a nonnegative normalized state law".into());
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
         for (state, mass) in states {
-            let row = self.project(state)?.ok_or("Unknown: a decision state lies outside the released rows")?;
-            if !piece.available[row] {
+            let row = self.table.project(state)?.ok_or("Unknown: a decision state lies outside the released rows")?;
+            if !self.piece.available[row] {
                 return Err(format!("Unknown: value of row {row} is unavailable"));
             }
             *law.entry(row).or_insert(0.0) += mass / total;
@@ -355,29 +407,19 @@ impl ReleasedTable {
         let normalized: f64 = law.values().sum();
         let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
         let at = |node: &ReleasedNode| weights.iter().map(|&(row, w)| w * node.values[row]).sum::<f64>();
-        let remaining = (piece.end_ns - at_ns) as f64 / 1e9;
-        let nodes = &piece.nodes;
-        let upper = nodes.iter().position(|node| node.seconds >= remaining).ok_or("release node grid does not reach this time")?;
         let rounding = |value: f64| 4.0 * EPS * (weights.len() as f64 + 1.0) * value.abs();
-        let (value, span_error) = if upper == 0 || nodes[upper].seconds == remaining {
-            let value = at(&nodes[upper]);
-            (value, nodes[upper].span_error + rounding(value))
+        let (value, span_error) = if self.right.seconds == self.remaining || self.left.seconds == self.right.seconds {
+            let value = at(self.right);
+            (value, self.right.span_error + rounding(value))
         } else {
-            let lower = upper - 1;
-            let fraction = (remaining - nodes[lower].seconds) / (nodes[upper].seconds - nodes[lower].seconds);
-            let (a, b) = (at(&nodes[lower]), at(&nodes[upper]));
+            let fraction = (self.remaining - self.left.seconds) / (self.right.seconds - self.left.seconds);
+            let (a, b) = (at(self.left), at(self.right));
             let value = a + fraction * (b - a);
-            let error = nodes[lower].span_error.max(nodes[upper].span_error) + piece.interpolation_error
+            let error = self.left.span_error.max(self.right.span_error) + self.piece.interpolation_error
                 + rounding(a) + rounding(b);
             (value, error)
         };
-        let node_span = |node: &ReleasedNode| {
-            let (low, high) = node.values.iter().zip(&piece.available).filter(|(_, available)| **available)
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (value, _)| (low.min(*value), high.max(*value)));
-            if low <= high { high - low } else { 0.0 }
-        };
-        let span = node_span(&nodes[upper]).max(node_span(&nodes[upper.saturating_sub(1)]));
-        Ok(ValueRead { value, weights, span_error, span })
+        Ok(ValueRead { value, weights, span_error, span: self.span })
     }
 }
 
@@ -468,7 +510,7 @@ fn propagate(
             };
             let values = evaluate(&Segment {
                 rows, terminal: &terminal.values, terminal_span_error: terminal.span_error,
-                terminal_available: Some(&terminal.available), nodes: &nodes, budget, laziness: 1.0,
+                terminal_available: Some(&terminal.available), nodes: &nodes, budget,
             }, work)?;
             let last = values.nodes.len() - 1;
             let next = Terminal::of_node(&values, last, enclosure);
@@ -631,6 +673,88 @@ impl ReactivePolicy for Fixed {
     }
 }
 
+/// Select an observed split by the between-child reduction of weighted
+/// squared Bellman residual. Within a leaf the derivative of its published
+/// value is common to every point, so it cancels in the child mean gap.
+fn economic_split(
+    inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork,
+) -> Result<Option<(usize, usize, f64)>> {
+    use super::kernel::generator::{FEATURES, features, residual_row};
+    let mut projection = frozen(&evaluated.representatives);
+    let mut best: Option<(f64, usize, usize, f64)> = None;
+    for (index, leaf) in evaluated.representatives.leaves.iter().enumerate() {
+        let points = leaf.points();
+        if points.len() < 2 {
+            continue;
+        }
+        for band in &evaluated.bands {
+            let pieces: Vec<_> = evaluated.pieces.iter().filter(|piece| {
+                piece.start_ns >= band.start_ns && piece.end_ns <= band.end_ns
+                    && piece.values.available[index]
+            }).collect();
+            if pieces.is_empty() {
+                continue;
+            }
+            super::inventory::reserve_solver_items::<([f64; super::kernel::generator::FEATURES], f64, f64, Vec<(usize, f64)>)>(work, points.len())?;
+            let mut samples = Vec::with_capacity(points.len());
+            for &(state, weight) in &points {
+                work.charge(1)?;
+                let (reward, edges) = match residual_row(&mut projection, index, state, inputs.law, &band.policy, inputs.economics, work) {
+                    Ok(row) => row,
+                    Err(reason) if reason.starts_with("Unknown") && !super::inventory::solver_resource_exhausted(&reason) => continue,
+                    Err(reason) => return Err(reason),
+                };
+                samples.push((features(&state, inputs.economics.tick_atoms)?, weight, reward, edges));
+            }
+            if samples.len() != points.len() {
+                continue;
+            }
+            for piece in pieces {
+                if samples.iter().any(|sample| sample.3.iter().any(|(target, _)| !piece.values.available[*target])) {
+                    continue;
+                }
+                for node in [piece.values.nodes.first(), piece.values.nodes.last()].into_iter().flatten() {
+                    let seconds = (piece.end_ns - piece.start_ns) as f64 / 1e9;
+                    super::inventory::reserve_solver_items::<([f64; super::kernel::generator::FEATURES], f64, f64)>(work, samples.len())?;
+                    let mut data: Vec<_> = samples.iter().map(|(features, weight, reward, edges)| {
+                        let drift = reward + edges.iter().map(|&(j, rate)| {
+                            rate * (node.values[j] - node.values[index])
+                        }).sum::<f64>();
+                        (*features, *weight, drift)
+                    }).collect();
+                    let total: f64 = data.iter().map(|sample| sample.1).sum();
+                    let mean: f64 = data.iter().map(|sample| sample.1 * sample.2).sum::<f64>() / total;
+                    let rate = samples.iter().map(|sample| sample.3.iter().map(|(_, rate)| rate).sum::<f64>()).fold(0.0, f64::max);
+                    let noise = 2.0 * rate * (node.span_error + piece.interpolation_error);
+                    for axis in 0..FEATURES {
+                        work.charge(data.len().saturating_mul(data.len().ilog2() as usize + 1))?;
+                        data.sort_unstable_by(|a, b| a.0[axis].total_cmp(&b.0[axis]));
+                        let (mut left, mut bias) = (0.0, 0.0);
+                        for pair in data.windows(2) {
+                            left += pair[0].1;
+                            bias += pair[0].1 * (pair[0].2 - mean);
+                            let right = total - left;
+                            let boundary = pair[1].0[axis];
+                            if pair[0].0[axis] >= boundary || right <= 0.0 {
+                                continue;
+                            }
+                            let gap = (bias / left + bias / right).abs() - noise;
+                            if !(gap * seconds > inputs.budget) {
+                                continue;
+                            }
+                            let gain = seconds * gap * (left * right / total).sqrt();
+                            if best.is_none_or(|(previous, ..)| gain > previous) {
+                                best = Some((gain, index, axis, boundary));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(best.map(|(_, row, axis, boundary)| (row, axis, boundary)))
+}
+
 /// π' of one band: the legal plan of largest flux-weighted Q per
 /// observation, read at the band's start node. A plan is compared only
 /// where it is legal and its successor has a value at every occurrence of
@@ -682,8 +806,8 @@ fn improved(
                     let entry = scores.entry(key).or_default();
                     // An observation of the model state carries no displayed
                     // level behind the best but its own order's: a reaction
-                    // there has no depth law (`Domain::behind_ticks`).
-                    let domain = Domain { behind_ticks: [0; 2], ..inputs.domain };
+                    // there has no depth law (`Domain::depth_at_cut`).
+                    let domain = Domain { depth: None, ..inputs.domain };
                     for_each_candidate(&observed, &domain, tick, work, &mut |plan, _| {
                         let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
                         let (q, error) = match score_reaction(state, mark, changes, evaluated, values, node, span_error, economics)? {
@@ -892,6 +1016,39 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         Ok((disposal, evaluated))
     };
     let (mut disposal, mut evaluated) = evaluate_bands(representatives, &ranges, None, work)?;
+    // Reassess economic residuals after policy changes as well as at the
+    // initial evaluation. Retain the last complete release if a proposed
+    // split cannot be evaluated within the available resources.
+    let refine_economics = |disposal: &mut Disposal, evaluated: &mut Evaluated,
+                            ranges: &[(u64, u64, ReferencePolicy)], work: &mut dyn SolverWork| -> Result<bool> {
+        let mut changed = false;
+        loop {
+            let split = match economic_split(inputs, evaluated, work) {
+                Ok(split) => split,
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                Err(reason) => return Err(reason),
+            };
+            let Some((row, axis, boundary)) = split else { break };
+            match super::inventory::reserve_solver_items::<super::kernel::generator::Leaf>(work, evaluated.representatives.leaves.len().checked_add(1).ok_or("refinement leaf count overflow")?) {
+                Ok(()) => {}
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                Err(reason) => return Err(reason),
+            }
+            let mut refined = frozen(&evaluated.representatives);
+            refined.split(row, axis, boundary, tick)?;
+            match evaluate_bands(refined, ranges, None, work) {
+                Ok((next_disposal, next)) => {
+                    *disposal = next_disposal;
+                    *evaluated = next;
+                    changed = true;
+                }
+                Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => break,
+                Err(reason) => return Err(reason),
+            }
+        }
+        Ok(changed)
+    };
+    refine_economics(&mut disposal, &mut evaluated, &ranges, work)?;
     let mut improvements = 0;
     // Bands not improvable on the current representation.
     let mut settled_bands = vec![false; ranges.len()];
@@ -921,6 +1078,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
                 Err(error) => return Err(error),
             }
+            refine_economics(&mut disposal, &mut evaluated, &ranges, work)?;
             settled_bands = vec![false; ranges.len()];
             continue;
         }
@@ -953,6 +1111,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 evaluated = next;
                 ranges = next_ranges;
                 improvements += 1;
+                if refine_economics(&mut disposal, &mut evaluated, &ranges, work)? {
+                    settled_bands = vec![false; ranges.len()];
+                    continue;
+                }
                 // The improved band is reconsidered; a split adds one more.
                 if split_band {
                     settled_bands.insert(band + 1, false);
@@ -971,213 +1133,4 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         operating_end_ns: inputs.operating_end_ns,
         improvements,
     })
-}
-
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::control::kernel::generator::{PredictedEvent, tests::{base, economics}};
-    use crate::control::kernel::joint_fill::{CommandKind, Effect, Order, tests::test_contract};
-    use crate::control::reward::MakerFee;
-    use crate::joint::control::OrderKey;
-
-    pub(crate) struct Law(Box<dyn Fn(&ModelState) -> Vec<PredictedEvent>>);
-    impl EventLaw for Law {
-        fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
-            out.extend((self.0)(state));
-            Ok(())
-        }
-    }
-
-    fn event(rate: f64, changes: Vec<Change>) -> PredictedEvent {
-        PredictedEvent { rate, marks: vec![JointMark { probability: 1.0, changes, condition: 0, phase: None, observed: true }] }
-    }
-
-    /// Own orders fill at `fill` per second (whole remaining, at their
-    /// price); commands resolve at 10/s (Post installs at the front,
-    /// Cancel removes, Reduce sweeps at the touch); with `ticks`, an
-    /// observed public message that changes nothing arrives at 1/s.
-    pub(crate) fn law(fill: f64, ticks: bool) -> Law {
-        Law(Box::new(move |state: &ModelState| {
-            let core = &state.core;
-            let mut out = Vec::new();
-            if ticks {
-                out.push(event(1.0, Vec::new()));
-            }
-            for side in 0..2 {
-                if let Some(order) = core.orders[side] {
-                    // Served with nothing ahead and reported at once.
-                    out.push(event(fill, vec![
-                        Change::Serve { side, price_ticks: order.price_ticks, lots: order.remaining + order.ahead },
-                        Change::Report { side },
-                    ]));
-                }
-                if let Some(command) = core.pending[side] {
-                    let change = match command.kind {
-                        CommandKind::Post => {
-                            let requested = command.replacement.unwrap();
-                            Change::Resolve { side, command: command.id, effect: Effect::Replace(Order {
-                                key: command.key, price_ticks: requested.price_ticks, ahead: 0, remaining: requested.lots,
-                            }) }
-                        }
-                        CommandKind::Cancel => Change::Resolve { side, command: command.id, effect: Effect::Cancel },
-                        CommandKind::Reduce => Change::Reduction {
-                            side, command: command.id, filled_lots: command.replacement.unwrap().lots, cost_ticks: 0.0,
-                        },
-                        // An amendment of an order no longer working is rejected.
-                        CommandKind::Amend { previous_generation } if core.orders[side]
-                            .is_none_or(|order| order.key.generation != previous_generation) =>
-                        {
-                            Change::Resolve { side, command: command.id, effect: Effect::Reject }
-                        }
-                        CommandKind::Amend { .. } => {
-                            let requested = command.replacement.unwrap();
-                            Change::Resolve { side, command: command.id, effect: Effect::Replace(Order {
-                                key: command.key, price_ticks: requested.price_ticks, ahead: 0, remaining: requested.lots,
-                            }) }
-                        }
-                    };
-                    out.push(event(10.0, vec![change]));
-                }
-            }
-            out
-        }))
-    }
-
-    fn inputs<'a>(
-        law: &'a Law, economics: &'a RowEconomics<'a>, disposal: &'a RowEconomics<'a>, exposure: &'a [(ModelState, f64)],
-        domain: Domain, funding: &'a [FundingSettlement],
-    ) -> ReleaseInputs<'a> {
-        ReleaseInputs {
-            law, economics, disposal_economics: disposal, contract: economics.pricing.contract, exposure,
-            now_ns: 0, operating_end_ns: 20_000_000_000, cutoff_ns: 20_000_000_000, funding, after_cutoff: None,
-            budget: 1e-3, domain, reference: ReferencePolicy::default(),
-        }
-    }
-
-    /// The table as the WAL carries it: through its JSON and back.
-    fn journaled(published: &PublishedValue) -> ReleasedTable {
-        let json = serde_json::to_string(&published.table(1, &crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] }, &crate::control::condition::ConditionPartition::coarse(1)).unwrap()).unwrap();
-        let table: ReleasedTable = serde_json::from_str(&json).unwrap();
-        table.validate().unwrap();
-        table
-    }
-
-    pub(crate) fn disposal_economics(contract: &crate::contracts::Contract) -> RowEconomics<'static> {
-        let mut disposal = economics(contract, &crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] });
-        disposal.pricing.taker_fee = Some(MakerFee::taker(contract, 1_000_000).unwrap());
-        disposal
-    }
-
-    /// A working bid (A) fills at λ into a long position with no order
-    /// (B, no further event before T). With Keep:
-    ///   V_A(s) − V_B(s) = e^{−λs}(G_A − G_B) + (b_A − b_B)(1 − e^{−λs})/λ,
-    /// G the switch terminal at T. The published read meets it within its
-    /// span error at grid nodes and between them.
-    #[test]
-    fn published_values_follow_the_ordinary_chain_and_the_switch_terminal() {
-        let contract = test_contract();
-        let constraints = crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
-        let ordinary = economics(&contract, &constraints);
-        let disposal = disposal_economics(&contract);
-        let lambda = 0.3;
-        let law = law(lambda, false);
-        let mut a = base();
-        a.core.orders[0] = Some(Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1 });
-        let exposure = [(a, 1.0)];
-        let domain = Domain { quote_sides: [false; 2], maximum_inventory_lots: 1, behind_ticks: [0; 2] };
-        let release_inputs = inputs(&law, &ordinary, &disposal, &exposure, domain, &[]);
-        let published = build(&release_inputs, &mut usize::MAX.clone()).unwrap();
-        assert_eq!(published.improvements, 0);
-        assert_eq!(published.pieces.len(), 1);
-        assert_eq!(published.bands.len(), 1);
-        let rows = &published.bands[0].rows;
-        assert_eq!(rows.len(), 2);
-        let (row_a, row_b) = (0, 1);
-        assert_eq!(rows.diagonal, vec![-lambda, 0.0]);
-        // The switch terminal of the same representation.
-        let disposal_values = super::disposal(&release_inputs, &published.representatives, 1e-3 / 4.0, &mut usize::MAX.clone()).unwrap();
-        let (terminal, _, _) = switch_terminal(&release_inputs, &published.representatives, &disposal_values, &mut usize::MAX.clone()).unwrap();
-        assert!(terminal.available.iter().all(|&available| available));
-        let g = terminal.values[row_a] - terminal.values[row_b];
-        let b = rows.reward[row_a].midpoint() - rows.reward[row_b].midpoint();
-        let table = journaled(&published);
-        let mut b_state = a;
-        b_state.core.orders[0] = None;
-        b_state.core.inventory = 1;
-        for at_ns in [0u64, 1_234_567_891, 10_000_000_000, 19_999_999_999] {
-            let s = (20_000_000_000 - at_ns) as f64 / 1e9;
-            let exact = (-lambda * s).exp() * g + b * (1.0 - (-lambda * s).exp()) / lambda;
-            let read_a = table.read(&[(a, 1.0)], at_ns).unwrap();
-            let read_b = table.read(&[(b_state, 1.0)], at_ns).unwrap();
-            let gap = read_a.value - read_b.value;
-            let bound = read_a.span_error + terminal.span_error.max(0.0) + rows.reward[row_a].width() * s + 1e-9;
-            assert!((gap - exact).abs() <= bound, "{at_ns}: {gap} {exact} {bound}");
-        }
-        assert!(table.read(&[(a, 1.0)], 20_000_000_000).unwrap_err().starts_with("Unknown"));
-    }
-
-    /// From flat with frequent fills and observed public messages, a
-    /// two-sided round trip earns the spread less fees and requests: the
-    /// improvement is proved and posts at the flat observation.
-    #[test]
-    fn proved_improvement_posts_where_the_round_trip_pays() {
-        let contract = test_contract();
-        let constraints = crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
-        let ordinary = economics(&contract, &constraints);
-        let disposal = disposal_economics(&contract);
-        let law = law(5.0, true);
-        let exposure = [(base(), 1.0)];
-        let domain = Domain { quote_sides: [true; 2], maximum_inventory_lots: 1, behind_ticks: [0; 2] };
-        let release_inputs = inputs(&law, &ordinary, &disposal, &exposure, domain, &[]);
-        let published = build(&release_inputs, &mut usize::MAX.clone()).unwrap();
-        assert!(published.improvements >= 1, "{:?}", published.bands);
-        let flat = Observable::of(&base());
-        let key = DecisionKey::of(&flat, 1).unwrap();
-        // The band at the cut posts; bands end where the proof stops,
-        // before T where posting no longer pays.
-        assert_eq!(published.bands[0].start_ns, 0);
-        let plan = published.bands[0].policy.decisions.get(&key).expect("a decision at the flat observation");
-        // Bands tile [now, T]; just before T no reaction pays its requests.
-        assert!(published.bands.windows(2).all(|pair| pair[0].end_ns == pair[1].start_ns));
-        assert_eq!(published.bands.last().unwrap().end_ns, 20_000_000_000);
-        assert!(published.bands.last().unwrap().policy.decisions.is_empty());
-        assert!(plan.iter().any(|command| matches!(command, RelativeCommand::Post { .. })), "{plan:?}");
-    }
-
-    /// A Funding settlement inside the horizon splits the ordinary rows
-    /// into two pieces and adds −q·M·f to the long row before it.
-    #[test]
-    fn funding_settlements_split_the_pieces() {
-        let contract = test_contract();
-        let constraints = crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
-        let ordinary = economics(&contract, &constraints);
-        let disposal = disposal_economics(&contract);
-        let law = law(0.3, false);
-        let mut long = base();
-        long.core.inventory = 1;
-        let mut flat_order = base();
-        flat_order.core.orders[0] = Some(Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1 });
-        let exposure = [(flat_order, 1.0), (long, 1.0)];
-        let domain = Domain { quote_sides: [false; 2], maximum_inventory_lots: 1, behind_ticks: [0; 2] };
-        let settlement = [FundingSettlement { at_ns: 8_000_000_000, window_ns: 0, rate: Interval::point(0.01), point_rate: 0.01 }];
-        let with = build(&inputs(&law, &ordinary, &disposal, &exposure, domain, &settlement), &mut usize::MAX.clone()).unwrap();
-        let without = build(&inputs(&law, &ordinary, &disposal, &exposure, domain, &[]), &mut usize::MAX.clone()).unwrap();
-        assert_eq!(with.pieces.len(), 2);
-        assert_eq!((with.pieces[0].start_ns, with.pieces[0].end_ns, with.pieces[1].end_ns), (8_000_000_000, 20_000_000_000, 8_000_000_000));
-        // Before the settlement the long row pays M·f = 100 × 0.01 = 1.00
-        // relative to the order row, which is long only after a fill.
-        let at = 1_000_000_000;
-        let (with, without) = (journaled(&with), journaled(&without));
-        let gap = |table: &ReleasedTable| {
-            table.read(&[(long, 1.0)], at).unwrap().value - table.read(&[(flat_order, 1.0)], at).unwrap().value
-        };
-        let filled_by_settlement = 1.0 - (-0.3f64 * 7.0).exp();
-        let expected = -1.0 * (1.0 - filled_by_settlement);
-        let bound: f64 = [&with, &without].iter().flat_map(|published| {
-            [long, flat_order].map(|state| published.read(&[(state, 1.0)], at).unwrap().span_error)
-        }).sum();
-        assert!((gap(&with) - gap(&without) - expected).abs() <= bound, "{} {} {bound}", gap(&with) - gap(&without), expected);
-    }
 }

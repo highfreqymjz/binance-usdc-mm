@@ -53,6 +53,7 @@ use super::*;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExitDepthLaw {
+    revision: u64,
     /// (tick atoms, lot atoms) of the sums.
     basis: Option<(i64, i64)>,
     /// K, the lots tracked: the cells are d = 0..=K, the last one D ≥ K.
@@ -326,6 +327,8 @@ impl ExitDepthLaw {
         self.rate
     }
 
+    pub(super) fn revision(&self) -> u64 { self.revision }
+
     /// Track at least `lots`: the largest |q| of the funded continuation
     /// a solve needed. K never shrinks (a smaller domain reads the cells it
     /// needs); growing past it keeps everything learned (`grow`).
@@ -364,7 +367,8 @@ impl ExitDepthLaw {
         let Some(tracked) = self.needed else { return };
         let basis = (units.tick, units.lot);
         if self.basis != Some(basis) {
-            *self = Self { basis: Some(basis), tracked, needed: Some(tracked), scale_ns: now, ..Self::default() };
+            let revision = self.revision.saturating_add(1);
+            *self = Self { basis: Some(basis), tracked, needed: Some(tracked), scale_ns: now, revision, ..Self::default() };
             for side in &mut self.sides {
                 for cells in [&mut side.seconds, &mut side.age, &mut side.covered_exact, &mut side.covered_spread,
                     &mut side.covered_last, &mut side.partial]
@@ -374,6 +378,7 @@ impl ExitDepthLaw {
             }
         } else if tracked > self.tracked {
             self.grow(tracked);
+            self.revision = self.revision.saturating_add(1);
         }
         let tracked = self.tracked;
         if self.rate * self.offset(now) > MAXIMUM_SCALE_EXPONENT {
@@ -385,6 +390,9 @@ impl ExitDepthLaw {
                 // The sojourn credited at its midpoint u.
                 let middle = self.offset(standing.since_ns) + 0.5 * dt;
                 let weight = dt * (self.rate * middle).exp();
+                if standing.profiles.iter().any(Option::is_some) {
+                    self.revision = self.revision.saturating_add(1);
+                }
                 for (side, profile) in self.sides.iter_mut().zip(&standing.profiles) {
                     if let Some(prefix) = profile {
                         side.credit(prefix, standing.tracked, weight, -middle * weight);
@@ -485,6 +493,7 @@ impl ExitDepthLaw {
         if rate != self.rate && rate.is_finite() {
             self.fold(now);
             self.rate = rate;
+            self.revision = self.revision.saturating_add(1);
         }
     }
 

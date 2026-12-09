@@ -223,7 +223,7 @@ impl ClassKey {
 /// ticks, the command phases, and per side the order's distance behind
 /// the own-side touch, its remaining lots and the lots ahead, then the
 /// external lots displayed at each best level.
-pub(crate) const FEATURES: usize = 15;
+pub(crate) const FEATURES: usize = 20;
 
 pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEATURES]> {
     if tick_atoms <= 0 {
@@ -259,6 +259,20 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
     // The external lots at each own price behind the best (−1 untracked).
     for side in 0..2 {
         out[13 + side] = core.own_level[side].map_or(-1.0, |level| level.lots as f64);
+    }
+    out[10] = touch[1] - touch[0];
+    out[19] = core.unreported.iter().flatten().map(|report| report.lots as f64).sum();
+    for side in 0..2 {
+        let replacement = core.pending[side].and_then(|command| command.replacement)
+            .or_else(|| core.deferred[side].and_then(|waiting| waiting.command.replacement));
+        if let Some(order) = replacement {
+            out[15 + 2 * side] = if side == 0 {
+                touch[0] - order.price_ticks as f64
+            } else {
+                order.price_ticks as f64 - touch[1]
+            };
+            out[16 + 2 * side] = order.lots as f64;
+        }
     }
     if out.iter().any(|value| !value.is_finite()) {
         return Err("generator feature overflow".into());
@@ -372,6 +386,36 @@ impl Representatives {
             None => points.push((state, weight)),
         }
         Ok(leaf)
+    }
+
+    pub(crate) fn split(&mut self, index: usize, axis: usize, boundary: f64, tick: i64) -> Result<()> {
+        let leaf = &self.leaves[index];
+        if !(leaf.lower[axis] < boundary && boundary < leaf.upper[axis]) {
+            return Err("economic refinement boundary outside its leaf".into());
+        }
+        let mut right = Leaf::whole(leaf.class);
+        right.lower = leaf.lower;
+        right.upper = leaf.upper;
+        right.lower[axis] = boundary;
+        let mut left_points = Vec::new();
+        for point in leaf.points() {
+            if features(&point.0, tick)?[axis] < boundary {
+                left_points.push(point);
+            } else {
+                right.exposure.push(point);
+            }
+        }
+        if left_points.is_empty() || right.exposure.is_empty() {
+            return Err("economic refinement would create an empty leaf".into());
+        }
+        let leaf = &mut self.leaves[index];
+        leaf.upper[axis] = boundary;
+        leaf.exposure = left_points;
+        leaf.arrivals.clear();
+        let right_index = self.leaves.len();
+        self.by_class.get_mut(&right.class).ok_or("missing refinement class")?.push(right_index);
+        self.leaves.push(right);
+        Ok(())
     }
 
 }
@@ -575,6 +619,7 @@ fn leaf_row(
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
     work: &mut dyn SolverWork,
+    expand: bool,
 ) -> Result<LeafRow> {
     let total: f64 = points.iter().map(|(_, weight)| weight).sum();
     if !(total.is_finite() && total > 0.0) {
@@ -617,10 +662,11 @@ fn leaf_row(
                 row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
                 let target = match representatives.project(&successor.state, economics.tick_atoms)? {
                     Projection::Leaf(target) => target,
-                    Projection::NewClass => {
+                    Projection::NewClass if expand => {
                         reserve_solver_items::<Leaf>(work, 1)?;
                         representatives.add_class(&successor.state)?
                     }
+                    Projection::NewClass => return Err("Unknown: residual point reaches an unpublished class".into()),
                 };
                 if target == index {
                     row.self_increment += flux * successor.x_increment;
@@ -629,13 +675,24 @@ fn leaf_row(
                     entry.0 += flux;
                     entry.1 += flux * successor.x_increment;
                 }
-                if representatives.leaves[target].exposure.is_empty() {
+                if expand && representatives.leaves[target].exposure.is_empty() {
                     *row.outflow.entry(target).or_default().entry(successor.state).or_insert(0.0) += flux;
                 }
             }
         }
     }
     Ok(row)
+}
+
+/// Pointwise b and L on the published projection. No new classes or
+/// arrival weights are introduced by the residual diagnostic.
+pub(crate) fn residual_row(
+    representatives: &mut Representatives, index: usize, state: ModelState,
+    law: &dyn EventLaw, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
+    work: &mut dyn SolverWork,
+) -> Result<(f64, Vec<(usize, f64)>)> {
+    let row = leaf_row(representatives, index, &[(state, 1.0)], law, policy, economics, None, work, false)?;
+    Ok((row.reward.midpoint(), row.entries.into_iter().map(|(target, (rate, _))| (target, rate)).collect()))
 }
 
 /// Replace the arrivals one parent sends into one reached leaf; true when
@@ -692,7 +749,7 @@ pub(crate) fn build_rows(
             built[index] = None;
             continue;
         }
-        let row = match leaf_row(representatives, index, &points, law, policy, economics, counting, work) {
+        let row = match leaf_row(representatives, index, &points, law, policy, economics, counting, work, true) {
             Ok(row) => Ok(row),
             Err(error) if crate::control::inventory::solver_resource_exhausted(&error) => {
                 exhausted = true;

@@ -824,15 +824,24 @@ impl PriceResponse {
     /// The distinct total quantities (lots) of the same-event aligned marks
     /// of `channel` at or above `lower_lots`, ascending: the quantities a
     /// print of an unbounded tail was observed to take with its mark.
-    pub(crate) fn aligned_totals(&self, channel: usize, lower_lots: i64) -> Vec<i64> {
-        let mut totals: Vec<i64> = self.joint_classes.get(channel).into_iter().flatten()
-            .flat_map(|class| class.aligned_marks.iter())
+    pub(crate) fn aligned_totals(
+        &self, channel: usize, lower_lots: i64,
+        work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<Vec<i64>> {
+        let classes = self.joint_classes.get(channel).map_or(&[][..], Vec::as_slice);
+        let count = classes.iter().try_fold(0usize, |total, class| total.checked_add(class.aligned_marks.len()))
+            .ok_or("aligned trade support size overflow")?;
+        work.charge(count)?;
+        crate::control::inventory::reserve_solver_items::<i64>(work, count)?;
+        let mut totals = Vec::new();
+        totals.try_reserve_exact(count).map_err(|_| "solver resource exhausted: aligned trade support")?;
+        totals.extend(classes.iter().flat_map(|class| class.aligned_marks.iter())
             .filter(|(mark, _)| mark.event_offset_ms == Some(0) && mark.total_lots >= lower_lots)
-            .map(|(mark, _)| mark.total_lots)
-            .collect();
+            .map(|(mark, _)| mark.total_lots));
+        work.charge(totals.len().saturating_mul(totals.len().max(1).ilog2() as usize + 1))?;
         totals.sort_unstable();
         totals.dedup();
-        totals
+        Ok(totals)
     }
 
     /// Aligned observation shares conditional on one exact total quantity.

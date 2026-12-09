@@ -5,9 +5,12 @@ use super::interval::Interval;
 use crate::Result;
 use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
+mod service;
+pub use service::{ConditionalServiceLaw, ServiceCondition, ServiceRow, truncated_service_mean};
+pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 46;
+pub const MODEL_SCHEMA_VERSION: u32 = 48;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -772,8 +775,8 @@ impl FeeResidualLaw {
 /// filled lots, per side (own bids, own asks), in ticks per filled lot
 /// (final design §12): the shrunk block mean of matured decision labels'
 /// realized change minus the frozen base forecast E[F·ΔM]/E[F]. The event
-/// law applies it as a support-preserving exponential tilt of the marks of
-/// an event that fills an own order (`ProductionLaw::trades`).
+/// value is diagnostic until a parameter is fitted against the full frozen
+/// exposure response under the joint event law.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillPriceResidualLaw {
@@ -901,6 +904,7 @@ pub enum CommandOperation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionLaw {
+    pub service: ConditionalServiceLaw,
     /// How the queue ahead of an own order leaves without a trade. None
     /// (Unknown) until the public depth has covered exposure.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1386,14 +1390,18 @@ impl ExecutionLaw {
     /// shares are in `ConfirmationLatencyLaw::basis`), fill-price residual,
     /// and booked-fee correction.
     pub fn same_command_parameters(&self, other: &Self) -> bool {
-        self.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
-            == other.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
+        self.queue_removal == other.queue_removal
+            && self.service == other.service
+            && self.disposal_depth == other.disposal_depth
+            && self.touch_depth == other.touch_depth
+            && self.report_delay == other.report_delay
             && self.fee_residual == other.fee_residual
             && self.price_residual == other.price_residual
             && self.confirmation_latency == other.confirmation_latency
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.service.validate()?;
         if let Some(removal) = &self.queue_removal {
             removal.validate()?;
         }

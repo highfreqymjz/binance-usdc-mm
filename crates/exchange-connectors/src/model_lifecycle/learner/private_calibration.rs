@@ -1071,16 +1071,12 @@ struct CommandDelayLawStatus {
 #[serde(deny_unknown_fields)]
 struct ResidualBlock {
     /// Bounds on the shared public path.
-    #[serde(default)]
     from_ns: u64,
     through_ns: u64,
     lots: f64,
     residual_lots: f64,
-    #[serde(default)]
     forward_lots: f64,
-    #[serde(default)]
     forward_base: f64,
-    #[serde(default)]
     forward_corrected: f64,
 }
 
@@ -1103,9 +1099,7 @@ struct ResidualBlock {
 #[serde(deny_unknown_fields)]
 struct PriceResidual {
     information: Information,
-    // The old checkpoint stored only one open block.
     open: Option<ResidualBlock>,
-    #[serde(default)]
     pending: VecDeque<ResidualBlock>,
     labels: u64,
     blocks: u64,
@@ -1203,7 +1197,8 @@ impl Forecast {
     fn realizable(&self, lots: i64) -> bool {
         let q = lots as f64;
         let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + 1e-9 * (1.0 + q * q);
-        (-slack..=1.0 + slack).contains(&self.probability)
+        self.lot_mark_ticks.is_finite()
+            && (-slack..=1.0 + slack).contains(&self.probability)
             && self.lots + slack >= self.probability
             && self.lots <= q * self.probability + slack
             && self.lots * self.lots <= self.lots_squared + slack
@@ -1235,7 +1230,6 @@ enum StepEnd {
 #[serde(deny_unknown_fields)]
 pub(super) struct ExecutionClock {
     anchor_ns: i128,
-    #[serde(default)]
     receive_ns: Option<u64>,
     uncertainty_ms: u64,
     valid_until_ns: u64,
@@ -1324,15 +1318,22 @@ struct PrintRange {
 }
 
 impl StepEnd {
-    fn contains_trade(&self, fill: UnplacedFill) -> bool {
-        let Some(native_trade_id) = fill.native_trade_id else { return false };
+    fn match_trade(&self, fill: UnplacedFill) -> FillTimeMatch {
+        let Some(native_trade_id) = fill.native_trade_id else { return FillTimeMatch::Uncertain };
         match self {
-            Self::Print(ranges) => ranges.iter().any(|range| {
-                (range.first..=range.last).contains(&native_trade_id)
-                    && range.price == fill.price
-                    && -i64::from(range.aggressor) == fill.side
-            }),
-            Self::TouchShift | Self::Horizon => false,
+            Self::Print(ranges) => {
+                let mut interior = false;
+                for range in ranges.iter().filter(|range| {
+                    range.price == fill.price && -i64::from(range.aggressor) == fill.side
+                }) {
+                    if native_trade_id == range.first || native_trade_id == range.last {
+                        return FillTimeMatch::Inside;
+                    }
+                    interior |= range.first < native_trade_id && native_trade_id < range.last;
+                }
+                if interior { FillTimeMatch::Uncertain } else { FillTimeMatch::Outside }
+            }
+            Self::TouchShift | Self::Horizon => FillTimeMatch::Outside,
         }
     }
 }
@@ -1356,11 +1357,14 @@ struct Closed {
     /// orders that contributed to its fill forecast.
     fills_final: bool,
     /// A WAL gap may have hidden executions or competing command effects.
-    #[serde(default)]
     needs_history: bool,
     /// Ordinary lots printed at the order's price against it in the ending
     /// frame; None when a print there carried no ordinary quantity.
     served_lots: Option<i64>,
+    service_condition: Option<mm_core::control::model::ServiceCondition>,
+    other_service_condition: Option<mm_core::control::model::ServiceCondition>,
+    /// The ending frame contained exactly one public print.
+    single_service_print: bool,
     /// The order was confirmed resting when the step ended.
     resting: bool,
 }
@@ -1378,7 +1382,6 @@ struct DecisionLabel {
     /// The frozen cut and the versions in force at it (`LabelVersion`, by
     /// the decision sequence that first froze them).
     decision_sequence: u64,
-    #[serde(default)]
     core_cut_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     core_cut_clock_ns: Option<u64>,
@@ -1402,15 +1405,13 @@ struct DecisionLabel {
     #[serde(deserialize_with = "Option::deserialize")]
     endpoint_reference_ticks: Option<f64>,
     /// An interruption before the endpoint prevents a new price observation.
-    #[serde(default)]
     endpoint_interrupted: bool,
     /// Clock proof captured with the decision. Missing proof means a late
     /// non-print fill cannot be assigned by timestamp and the label is
     /// censored once complete history proves the gap.
-    #[serde(default)]
     execution_clock: Option<ExecutionClock>,
-    corrected: Forecast,
-    base: Forecast,
+    corrected: Option<Forecast>,
+    base: Option<Forecast>,
     reference_ticks: f64,
     maker_fee: mm_core::control::reward::MakerFee,
     /// The other side's order resting through the same step, when both
@@ -1433,30 +1434,22 @@ struct DecisionLabel {
 #[serde(deny_unknown_fields)]
 struct OtherSide {
     order_id: u64,
-    #[serde(default = "other_side_max_lots_default")]
     max_lots: i64,
     #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
     price_ticks: Option<i64>,
+    /// Whether this kept generation was known to be at the queue front at the cut.
+    front: bool,
     probability: f64,
     joint_probability: f64,
     joint_lots: f64,
-    #[serde(default)]
     base_lots: Option<f64>,
-    #[serde(default)]
     corrected_lots: Option<f64>,
-    #[serde(default)]
     lot_mark_ticks: Option<f64>,
-    #[serde(default)]
     base_lot_mark_ticks: Option<f64>,
     filled_lots: i64,
-    #[serde(default)]
     fills: Vec<u64>,
-}
-
-fn other_side_max_lots_default() -> i64 {
-    i64::MAX
 }
 
 /// The versions a decision was made under, kept once for the immature
@@ -1477,20 +1470,17 @@ struct LabelVersion {
 #[serde(deny_unknown_fields)]
 struct UnplacedFill {
     sequence: u64,
-    #[serde(default)]
     state_sequence: u64,
     /// History returned an existing booking whose first WAL record was lost.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     recovered_booking: bool,
     order_id: u64,
-    #[serde(default, deserialize_with = "Option::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
-    #[serde(default, deserialize_with = "Option::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     native_trade_id: Option<u64>,
     trade_id: u64,
-    #[serde(default)]
     execution_ms: Option<u64>,
-    #[serde(default)]
     received_ns: Option<u64>,
     price: i64,
     side: i64,
@@ -1576,13 +1566,7 @@ impl DecisionLabel {
         if let Some(closed) = self.closed.as_ref()
             && matches!(closed.end, StepEnd::Print(_))
         {
-            return if closed.end.contains_trade(fill) {
-                FillTimeMatch::Inside
-            } else if fill.native_trade_id.is_none() {
-                FillTimeMatch::Uncertain
-            } else {
-                FillTimeMatch::Outside
-            };
+            return closed.end.match_trade(fill);
         }
         let (Some(closed), Some(clock), Some(execution_ms)) =
             (self.closed.as_ref(), self.execution_clock, fill.execution_ms)
@@ -1766,10 +1750,19 @@ pub(super) struct LabelCounts {
     /// open: the same exposure, not a further independent label.
     overlapping_decisions: u64,
     /// Decisions without a label: the ranking was Unknown, the chosen
-    /// action was not sent, or no point forecast was frozen.
+    /// action was not sent, or a point forecast was unavailable.
     unknown_decisions: u64,
     unsent_decisions: u64,
     without_point_forecast: u64,
+    /// Most recent failures, retained independently for each background law.
+    corrected_forecast_failures: u64,
+    last_corrected_forecast_error: Option<String>,
+    base_forecast_failures: u64,
+    last_base_forecast_error: Option<String>,
+    forecast_setup_failures: u64,
+    last_forecast_setup_error: Option<String>,
+    exposure_setup_failures: u64,
+    last_exposure_setup_error: Option<String>,
     /// A frozen forecast outside the realizable domain of F.
     unrealizable_forecasts: u64,
     /// Two-sided steps: frozen joints outside the Fréchet bounds
@@ -1826,7 +1819,6 @@ pub(super) struct LabelCounts {
 #[serde(deny_unknown_fields)]
 struct FeeScores {
     /// Schedule-specific sufficient statistics.
-    #[serde(default)]
     schedule_scores: Vec<FeeScheduleScore>,
     /// Ledger trade id and original schedule while the commission is pending.
     awaiting: BTreeMap<u64, mm_core::control::reward::MakerFee>,
@@ -1839,7 +1831,6 @@ struct FeeScheduleScore {
     observations: u64,
     /// Notional-weighted fee residual rate with forgetting estimated from
     /// its own one-step-ahead errors.
-    #[serde(default)]
     rate_information: Information,
 }
 
@@ -1860,6 +1851,7 @@ pub(super) struct DecisionLabels {
     fees: FeeScores,
     /// Own bids, own asks.
     price: [PriceResidual; 2],
+    service: super::service::ServiceCalibration,
 }
 
 /// A booked trade's exact ledger fee in money, enclosed
@@ -1880,6 +1872,13 @@ fn booked_fee(
 }
 
 impl DecisionLabels {
+    pub(super) fn service_revision(&self) -> u64 { self.service.revision }
+    pub(super) fn service_observations(&self) -> u64 { self.service.observations() }
+    pub(super) fn service_observations_for(&self, condition: mm_core::control::model::ServiceCondition) -> u64 {
+        self.service.observations_for(condition)
+    }
+    pub(super) fn service_law(&self) -> mm_core::control::model::ConditionalServiceLaw { self.service.law() }
+
     fn drop_label(&mut self, index: usize) -> DecisionLabel {
         self.labels.remove(index)
     }
@@ -2067,7 +2066,34 @@ impl DecisionLabels {
 
     /// Consume one matured label, once: its forward errors, its fees and
     /// its price residual.
-    fn mature(&mut self, label: DecisionLabel) {
+    fn mature(&mut self, label: DecisionLabel, state: &State) {
+        if label.front && label.action == LabelAction::Keep
+            && !label.endpoint_interrupted
+            && let Some(closed) = &label.closed
+            && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
+            && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
+            && let Some(condition) = closed.service_condition
+            && let Ok(filled) = u64::try_from(label.filled_lots)
+            && let Some(control) = state.control.as_ref()
+        {
+            self.service.observe(condition, filled,
+                control.active_continuation().inventory_boundary.maximum_solver_work,
+                state.calibration_index_budget_bytes() as usize);
+        }
+        if !label.endpoint_interrupted
+            && let Some(closed) = &label.closed
+            && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
+            && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
+            && let Some(condition) = closed.other_service_condition
+            && let Some(other) = &label.other
+            && other.front
+            && let Ok(filled) = u64::try_from(other.filled_lots)
+            && let Some(control) = state.control.as_ref()
+        {
+            self.service.observe(condition, filled,
+                control.active_continuation().inventory_boundary.maximum_solver_work,
+                state.calibration_index_budget_bytes() as usize);
+        }
         let filled = label.filled_lots.min(label.lots).max(0);
         let class = if filled == 0 { 0 } else if filled < label.lots { 1 } else { 2 };
         let change = label.endpoint_reference_ticks.map(|reference| reference - label.reference_ticks);
@@ -2075,8 +2101,12 @@ impl DecisionLabels {
         let scores = &mut self.classes[class];
         scores.labels = scores.labels.saturating_add(1);
         scores.priced = scores.priced.saturating_add(u64::from(lot_mark.is_some()));
-        scores.base.score(&label.base, filled as f64, lot_mark);
-        scores.corrected.score(&label.corrected, filled as f64, lot_mark);
+        if let Some(base) = &label.base {
+            scores.base.score(base, filled as f64, lot_mark);
+        }
+        if let Some(corrected) = &label.corrected {
+            scores.corrected.score(corrected, filled as f64, lot_mark);
+        }
         if let Some(closed) = &label.closed {
             self.counts.ended_before_resting = self.counts.ended_before_resting
                 .saturating_add(u64::from(label.action == LabelAction::Post && !closed.resting));
@@ -2111,11 +2141,11 @@ impl DecisionLabels {
             self.counts.two_sided_realized_joint_lots += joint;
         }
         if filled > 0 {
-            match change.filter(|_| label.base.lots > 0.0) {
-                Some(change) => self.price[usize::from(label.side < 0)].label(
+            match change.zip(label.base.filter(|base| base.lots > 0.0)) {
+                Some((change, base)) => self.price[usize::from(label.side < 0)].label(
                     label.decided_ns, label.endpoint_ns, filled as f64,
-                    change - label.base.lot_mark_ticks / label.base.lots,
-                    (label.corrected.lots > 0.0).then(|| change - label.corrected.lot_mark_ticks / label.corrected.lots),
+                    change - base.lot_mark_ticks / base.lots,
+                    label.corrected.filter(|corrected| corrected.lots > 0.0).map(|corrected| change - corrected.lot_mark_ticks / corrected.lots),
                 ),
                 None => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
             }
@@ -2326,7 +2356,7 @@ impl DecisionLabels {
             }
             self.settle_label_fees(index, state)?;
             let label = self.drop_label(index);
-            self.mature(label);
+            self.mature(label, state);
         }
         self.prune_pending();
         Ok(())
@@ -2490,13 +2520,32 @@ impl DecisionLabels {
         if decision.evaluated.get(chosen).is_none() {
             return;
         }
-        let (forecasts, joint_fill_forecast) = match crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
+        let (mut forecasts, mut joint_fill_forecast) = match crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
             before.decision_fill_forecasts(decision, crate::model_lifecycle::resource_pressure::check_solver_memory)
         }) {
-            Ok(formed) => formed,
-            Err(_) => {
-                self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
-                return;
+            Ok(formed) => {
+                if let Some(error) = formed.corrected_error {
+                    self.counts.corrected_forecast_failures = self.counts.corrected_forecast_failures.saturating_add(1);
+                    self.counts.last_corrected_forecast_error = Some(error);
+                }
+                if let Some(error) = formed.base_error {
+                    self.counts.base_forecast_failures = self.counts.base_forecast_failures.saturating_add(1);
+                    self.counts.last_base_forecast_error = Some(error);
+                }
+                (formed.orders, formed.joint)
+            }
+            Err(error) => {
+                self.counts.forecast_setup_failures = self.counts.forecast_setup_failures.saturating_add(1);
+                self.counts.last_forecast_setup_error = Some(error);
+                match before.decision_fill_exposures(decision) {
+                    Ok(exposures) => (exposures, None),
+                    Err(error) => {
+                        self.counts.exposure_setup_failures = self.counts.exposure_setup_failures.saturating_add(1);
+                        self.counts.last_exposure_setup_error = Some(error);
+                        self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+                        return;
+                    }
+                }
             }
         };
         if forecasts.is_empty() {
@@ -2504,6 +2553,36 @@ impl DecisionLabels {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
             return;
+        }
+        for forecast in &mut forecasts {
+            for prediction in [&mut forecast.base, &mut forecast.corrected] {
+                if prediction.as_ref().is_some_and(|moments| !Forecast::frozen(moments).realizable(forecast.lots)) {
+                    *prediction = None;
+                    self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
+                }
+            }
+        }
+        if let Some(joint) = joint_fill_forecast {
+            let valid = if forecasts.len() == 2 {
+                forecasts[0].corrected.zip(forecasts[1].corrected).is_some_and(|(first, second)| {
+                    let slack = 64.0 * f64::EPSILON + 1e-9;
+                    let maximum_lots = forecasts[0].lots as f64 * forecasts[1].lots as f64;
+                    joint.probability.is_finite() && joint.lots.is_finite()
+                        && joint.probability >= (first.probability + second.probability - 1.0).max(0.0) - slack
+                        && joint.probability <= first.probability.min(second.probability) + slack
+                        && joint.lots + slack * (1.0 + maximum_lots) >= joint.probability
+                        && joint.lots <= maximum_lots * joint.probability + slack * (1.0 + maximum_lots)
+                })
+            } else {
+                false
+            };
+            if !valid {
+                self.counts.two_sided_unrealizable = self.counts.two_sided_unrealizable.saturating_add(1);
+                joint_fill_forecast = None;
+            }
+        }
+        if forecasts.iter().any(|forecast| forecast.base.is_none() || forecast.corrected.is_none()) {
+            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
         }
         // The preceding state supplies resting generations only for its own cut.
         if record.sequence != before.sequence {
@@ -2539,37 +2618,22 @@ impl DecisionLabels {
                 self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
                 continue;
             }
-            let (corrected, base) = (Forecast::frozen(&frozen.corrected), Forecast::frozen(&frozen.base));
-            let other_realizable = other_index.is_none_or(|index| {
+            let (corrected, base) = (frozen.corrected.as_ref().map(Forecast::frozen), frozen.base.as_ref().map(Forecast::frozen));
+            let other = other_index.zip(joint_fill_forecast).and_then(|(index, joint)| {
                 let theirs = &forecasts[index];
-                Forecast::frozen(&theirs.corrected).realizable(theirs.lots) && Forecast::frozen(&theirs.base).realizable(theirs.lots)
-            });
-            if !(corrected.realizable(frozen.lots) && base.realizable(frozen.lots) && other_realizable) {
-                self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
-                continue;
-            }
-            let other = other_index.zip(joint_fill_forecast).map(|(index, joint)| {
-                let theirs = &forecasts[index];
-                // Fréchet: max(0, P_b + P_a − 1) ≤ P(both) ≤ min(P_b, P_a), and
-                // E[F_bF_a] is zero exactly when P(both) is; to the solver's
-                // 1e-9 resolution.
-                let slack = 64.0 * f64::EPSILON + 1e-9;
-                let (own, their_probability) = (corrected.probability, theirs.corrected.probability);
-                if joint.probability < (own + their_probability - 1.0).max(0.0) - slack
-                    || joint.probability > own.min(their_probability) + slack
-                    || (joint.probability <= slack) != (joint.lots <= slack)
-                {
-                    self.counts.two_sided_unrealizable = self.counts.two_sided_unrealizable.saturating_add(1);
-                }
-                OtherSide {
+                let their_probability = theirs.corrected?.probability;
+                Some(OtherSide {
                     order_id: theirs.order_id, max_lots: theirs.lots,
                     generation: Some(theirs.generation), price_ticks: Some(theirs.price_ticks),
+                    front: before.execution.orders.values().any(|order| order.order_id == theirs.order_id
+                        && order.generation == theirs.generation && order.resting
+                        && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),
                     probability: their_probability, joint_probability: joint.probability, joint_lots: joint.lots,
-                    base_lots: Some(theirs.base.lots), corrected_lots: Some(theirs.corrected.lots),
-                    lot_mark_ticks: Some(theirs.corrected.lot_mark_ticks),
-                    base_lot_mark_ticks: Some(theirs.base.lot_mark_ticks),
+                    base_lots: theirs.base.map(|forecast| forecast.lots), corrected_lots: theirs.corrected.map(|forecast| forecast.lots),
+                    lot_mark_ticks: theirs.corrected.map(|forecast| forecast.lot_mark_ticks),
+                    base_lot_mark_ticks: theirs.base.map(|forecast| forecast.lot_mark_ticks),
                     filled_lots: 0, fills: Vec::new(),
-                }
+                })
             });
             let command = command_of(order_id);
             let (action, generation, amend_generation) = match command.map(|command| &command.action) {
@@ -2700,20 +2764,27 @@ impl DecisionLabels {
         // by price and aggressor.
         let mut print_ranges = Vec::new();
         let (mut printed, mut identified) = (false, true);
+        let mut print_count = 0usize;
         let mut served: Vec<(i64, i8, Option<i64>)> = Vec::new();
         for fact in frame.map_or(&[][..], |frame| &frame.facts) {
             match fact {
                 Fact::PublicTrade(trade) => {
                     printed = true;
+                    print_count = print_count.saturating_add(1);
                     match trade.trade_ids {
                         Some((first, last)) if first <= last => {
                             print_ranges.push(PrintRange { first, last, price: trade.price, aggressor: trade.side });
                         }
                         _ => identified = false,
                     }
-                    let lots = trade.normal_quantity.map(|quantity| quantity / units.lot);
+                    // A partial lot or an overflowing aggregate is not an
+                    // exact observation of ordinary service. Retain the
+                    // unknown quantity instead of rounding it into a sample.
+                    let lots = trade.normal_quantity.and_then(|quantity| {
+                        (quantity >= 0 && quantity % units.lot == 0).then_some(quantity / units.lot)
+                    });
                     match served.iter_mut().find(|entry| entry.0 == trade.price && entry.1 == trade.side) {
-                        Some(entry) => entry.2 = entry.2.zip(lots).map(|(held, lots)| held + lots),
+                        Some(entry) => entry.2 = entry.2.zip(lots).and_then(|(held, lots)| held.checked_add(lots)),
                         None => served.push((trade.price, trade.side, lots)),
                     }
                 }
@@ -2808,6 +2879,31 @@ impl DecisionLabels {
                     let price_atoms = self.labels[index].price_ticks.saturating_mul(units.tick);
                     let print = matches!(&end, StepEnd::Print(_));
                     let side = self.labels[index].side;
+                    let service_condition = |side: i8, price_ticks: i64, lots: i64, front: bool| {
+                        // The production service condition belongs to one
+                        // public print, not to a sum of prints in a frame.
+                        if !print || print_count != 1 || served.len() != 1 || !front { return None; }
+                        let previous = before.last_ticker.as_ref()?;
+                        let [bid, ask] = [previous.bid, previous.ask];
+                        if bid <= 0 || ask <= bid || [bid, ask].iter().any(|price| price % units.tick != 0) {
+                            return None;
+                        }
+                        let price_atoms = price_ticks.checked_mul(units.tick)?;
+                        let ordinary = served.iter().find(|entry| entry.0 == price_atoms && entry.1 == -side)?.2?;
+                        let side = usize::from(side < 0);
+                        Some(mm_core::control::model::ServiceCondition {
+                            side,
+                            distance_ticks: if side == 0 { bid / units.tick - price_ticks } else { price_ticks - ask / units.tick },
+                            order_lots: u64::try_from(lots).ok()?,
+                            ordinary_lots: u64::try_from(ordinary).ok()?,
+                        })
+                    };
+                    let label = &self.labels[index];
+                    let main_condition = service_condition(side, label.price_ticks, label.lots,
+                        label.front && label.action == LabelAction::Keep);
+                    let other_condition = label.other.as_ref().and_then(|other| {
+                        service_condition(-side, other.price_ticks?, other.max_lots, other.front)
+                    });
                     self.labels[index].closed = Some(Closed {
                         end,
                         observed_ns,
@@ -2819,6 +2915,9 @@ impl DecisionLabels {
                         needs_history: false,
                         served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -side)
                             .map_or(Some(0), |entry| entry.2),
+                        service_condition: main_condition,
+                        other_service_condition: other_condition,
+                        single_service_print: print && print_count == 1,
                         resting: resting(&self.labels[index]),
                     });
                 }

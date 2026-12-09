@@ -6,6 +6,7 @@ mod exit_value;
 mod touch_depth;
 mod report_delay;
 mod private_calibration;
+mod service;
 mod queue_entry;
 
 use super::*;
@@ -99,7 +100,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v58", policy, binding))
+    fingerprint(&("control-learner-v59", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -123,16 +124,12 @@ struct MarketStatistics {
     pending_shifts: VecDeque<(u64, [Option<bool>; 2])>,
     /// The signed best bid and ask changes (price atoms, 0 for an unchanged
     /// side) of each waiting change, in lockstep with `pending_shifts`.
-    /// Empty for changes recorded by a checkpoint before this field: those
-    /// are counted with an unresolved mark.
-    #[serde(default)]
+    /// Same-length signed price changes for every pending touch shift.
     pending_shift_changes: VecDeque<[i64; 2]>,
     /// The joint law of a touch shift's marks: per observed (bid change,
     /// ask change) in price atoms, the frames that shifted by it, sorted.
-    #[serde(default)]
     touch_shift_marks: Vec<([i64; 2], u64)>,
     /// Shift frames whose changes were not retained.
-    #[serde(default)]
     touch_shift_unresolved: u64,
     /// Exchange milliseconds of the trades not yet behind the quote stream;
     /// every committed quote passes those before it.
@@ -151,7 +148,6 @@ struct MarketStatistics {
     /// Identifiable removals of displayed lots at the best levels.
     level_removal: LevelRemovalStatistics,
     /// The evolution of the displayed levels behind the best, by distance.
-    #[serde(default)]
     depth_levels: DepthLevelStatistics,
 }
 
@@ -622,6 +618,7 @@ struct DepthWindow {
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DepthLevelStatistics {
+    revision: u64,
     read: [Option<DepthRead>; 2],
     /// Prices the best reached, printed at, or whose own lots changed,
     /// since the read, sorted.
@@ -651,6 +648,7 @@ impl DepthLevelStatistics {
             evidence.added_lots[side] = (evidence.added_lots[side] - window.added).max(0.0);
             evidence.lot_seconds[side] = (evidence.lot_seconds[side] - window.lot_seconds).max(0.0);
             evidence.level_seconds[side] = (evidence.level_seconds[side] - window.seconds).max(0.0);
+            self.revision = self.revision.saturating_add(1);
         }
     }
 
@@ -769,6 +767,7 @@ impl DepthLevelStatistics {
                 evidence.added_lots[side] += window.added;
                 evidence.lot_seconds[side] += window.lot_seconds;
                 evidence.level_seconds[side] += window.seconds;
+                self.revision = self.revision.saturating_add(1);
                 self.counted[side].push(window);
             }
             self.excluded[side].clear();
@@ -1136,20 +1135,7 @@ mod touch_evidence_tests {
         assert_eq!(statistics.touch_shift_marks, vec![([-10, 10], 1), ([10, 0], 2)]);
         assert_eq!(statistics.touch_shifts, [3, 1]);
         assert_eq!(statistics.touch_shift_up, [2, 0]);
-        // An old checkpoint: one waiting shift without its change.
-        statistics.pending_shifts.push_back((5, [None, Some(true)]));
-        statistics.pending_shifts.push_back((6, [Some(true), None]));
-        statistics.pending_shift_changes.push_back([10, 0]);
-        statistics.pending_shifts.pop_front();
-        let first = statistics.pop_shift_changes();
-        assert_eq!(first, None);
-        statistics.count_shift([None, Some(true)], first);
-        statistics.pending_shifts.pop_front();
-        let second = statistics.pop_shift_changes();
-        assert_eq!(second, Some([10, 0]));
-        statistics.count_shift([Some(true), None], second);
-        assert_eq!(statistics.touch_shift_unresolved, 1);
-        assert_eq!(statistics.touch_shift_marks, vec![([-10, 10], 1), ([10, 0], 3)]);
+        assert_eq!(statistics.touch_shift_marks, vec![([-10, 10], 1), ([10, 0], 2)]);
     }
 
     #[test]
@@ -1270,7 +1256,6 @@ struct QueueRemovalCalibration {
     forward_log_likelihood_base: f64,
     forward_log_likelihood_corrected: f64,
     forward_outside_support: u64,
-    #[serde(default)]
     memory_paused_generations: u64,
 }
 
@@ -1691,7 +1676,14 @@ pub(super) struct ExecutionInputs {
     queue_removal: (u64, u64, u64, u64, u64),
     /// The command law's samples (`CommandCalibration::inputs`).
     commands: [u64; 5],
+    service_revision: u64,
+    disposal_depth_revision: u64,
+    touch_depth_revision: u64,
+    report_delay_revision: u64,
+    depth_levels_revision: u64,
+    best_level_evidence: [[u64; 2]; 4],
     /// Matured blocks of the fill price residual, per side.
+    price_residual_blocks: [u64; 2],
     /// Booked fees consumed by the fee residual (including late commissions).
     fee_residual_observations: u64,
     /// The official schedule currently active for a new frozen fee law.
@@ -2018,6 +2010,13 @@ impl ExecutionStatistics {
                 self.queue_removal.odds_score.to_bits(), self.queue_removal.odds_information.to_bits(),
             ),
             commands: self.commands.inputs(),
+            service_revision: self.labels.service_revision(),
+            disposal_depth_revision: 0,
+            touch_depth_revision: 0,
+            report_delay_revision: 0,
+            depth_levels_revision: 0,
+            best_level_evidence: [[0; 2]; 4],
+            price_residual_blocks: self.labels.price_residual_law().blocks,
             fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
             fee_schedule,
         }
@@ -2031,31 +2030,125 @@ impl ExecutionStatistics {
     /// operation the law has times for, plus booked-fee observations.
     /// The outcome counts are not compared:
     /// they come from the Core's retained commands.
-    fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
-        let labels = |reached: u64, unreached: u64| reached.saturating_add(unreached);
-        let installed = law.queue_removal.as_ref()
-            .map_or(0, |removal| labels(removal.evidence.reached_generations, removal.evidence.unreached_generations));
-        [
-            ("queue generations", labels(self.queue_removal.reached_generations, self.queue_removal.unreached_generations), installed),
-            (
-                "booked-fee observations",
-                law.fee_residual.schedule.map_or(law.fee_residual.observations, |schedule| {
-                    self.labels.fee_residual_observations_for(Some(schedule))
-                }),
-                law.fee_residual.observations,
-            ),
-            (
-                "price residual blocks",
-                self.labels.price_residual_law().blocks.iter().sum(),
-                law.price_residual.blocks.iter().sum(),
-            ),
-        ].into_iter().find(|(_, held, installed)| held < installed)
-            .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
-            .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
-                law.confirmation_latency.as_ref().is_some_and(|latency| {
-                    self.commands.own_samples(*operation) < latency.basis[*operation].own_samples
-                })
-            }).map(|(_, name)| format!("fewer matured {name} commands than the law in force")))
+    fn missing_from(&self, law: &ExecutionLaw, compare_service: bool) -> Option<String> {
+        if compare_service && law.service.rows.iter().any(|installed| {
+            self.labels.service_observations_for(installed.condition) < installed.observations
+        }) {
+            return Some("service condition holds fewer observations than the law in force".into());
+        }
+        if let Some(installed) = &law.queue_removal {
+            let current = self.queue_removal.reached_generations
+                .saturating_add(self.queue_removal.unreached_generations);
+            let held = installed.evidence.reached_generations
+                .saturating_add(installed.evidence.unreached_generations);
+            if current < held
+                || self.queue_removal.informative_generations < installed.evidence.informative_generations
+                || self.queue_removal.information.labels < installed.evidence.information.labels
+            {
+                return Some("queue-removal calibration holds fewer matured generations than the law in force".into());
+            }
+        }
+        if law.fee_residual.observations > 0
+            && self.labels.fee_residual_observations_for(law.fee_residual.schedule)
+                < law.fee_residual.observations
+        {
+            return Some("booked-fee calibration holds fewer observations than the law in force".into());
+        }
+        let price = self.labels.price_residual_law();
+        if (0..2).any(|side| price.blocks[side] < law.price_residual.blocks[side]) {
+            return Some("price-residual calibration holds fewer side-specific blocks than the law in force".into());
+        }
+        law.confirmation_latency.as_ref().and_then(|latency| {
+            ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
+                self.commands.own_samples(*operation) < latency.basis[*operation].own_samples
+            }).map(|(_, name)| format!("fewer matured {name} commands than the law in force"))
+        })
+    }
+
+    /// Retain only those fitted components whose cumulative evidence this
+    /// checkpoint cannot reproduce. Current public exposure and every
+    /// independently complete private component still advance in this law.
+    fn retain_incomplete_components(
+        &self,
+        refreshed: &mut ExecutionLaw,
+        installed: &ExecutionLaw,
+        compare_service: bool,
+    ) {
+        let count = |law: &ExecutionLaw| law.queue_removal.as_ref().map_or(0, |removal| {
+            removal.evidence.reached_generations.saturating_add(removal.evidence.unreached_generations)
+        });
+        if compare_service {
+            let mut rows: BTreeMap<_, _> = installed.service.rows.iter()
+                .cloned().map(|row| (row.condition, row)).collect();
+            for row in &refreshed.service.rows {
+                let replace = rows.get(&row.condition)
+                    .is_none_or(|prior| row.observations > prior.observations);
+                if replace {
+                    rows.insert(row.condition, row.clone());
+                }
+            }
+            refreshed.service.rows = rows.into_values().collect();
+        }
+
+        let old_removal = installed.queue_removal.as_ref();
+        let incomplete_queue = count(refreshed) < count(installed)
+            || refreshed.queue_removal.as_ref().zip(installed.queue_removal.as_ref()).is_some_and(|(fresh, prior)| {
+                fresh.evidence.informative_generations < prior.evidence.informative_generations
+                    || fresh.evidence.information.labels < prior.evidence.information.labels
+            });
+        if let Some(old) = old_removal {
+            if refreshed.queue_removal.is_none() {
+                refreshed.queue_removal = Some(old.clone());
+            } else if incomplete_queue {
+                if let Some(new) = refreshed.queue_removal.as_mut() {
+                    new.ahead_odds = old.ahead_odds;
+                    let key = |cohort: &mm_core::control::model::EntryCohort| {
+                        (cohort.side, cohort.depth, cohort.offset_from_touch, cohort.amend)
+                    };
+                    let mut cohorts: BTreeMap<_, _> = old.evidence.entry_cohorts.iter()
+                        .cloned().map(|cohort| (key(&cohort), cohort)).collect();
+                    for cohort in new.evidence.entry_cohorts.iter().cloned() {
+                        let cohort_key = key(&cohort);
+                        let replace = cohorts.get(&cohort_key).is_none_or(|prior| {
+                            cohort.observed >= prior.observed && cohort.accepted >= prior.accepted
+                                && (cohort.observed > prior.observed || cohort.accepted > prior.accepted)
+                        });
+                        if replace {
+                            cohorts.insert(cohort_key, cohort);
+                        }
+                    }
+                    new.evidence.entry_cohorts = cohorts.into_values().collect::<Vec<_>>().into();
+                    new.evidence.reached_generations = old.evidence.reached_generations;
+                    new.evidence.unreached_generations = old.evidence.unreached_generations;
+                    new.evidence.informative_generations = old.evidence.informative_generations;
+                    new.evidence.odds_score = old.evidence.odds_score;
+                    new.evidence.odds_information = old.evidence.odds_information;
+                    new.evidence.information = old.evidence.information;
+                }
+            }
+        }
+
+        if installed.fee_residual.observations > 0
+            && refreshed.fee_residual.schedule == installed.fee_residual.schedule
+            && self.labels.fee_residual_observations_for(installed.fee_residual.schedule)
+                < installed.fee_residual.observations
+        {
+            refreshed.fee_residual = installed.fee_residual;
+        }
+
+        let price = self.labels.price_residual_law();
+        for side in 0..2 {
+            if price.blocks[side] < installed.price_residual.blocks[side] {
+                refreshed.price_residual.blocks[side] = installed.price_residual.blocks[side];
+                refreshed.price_residual.ticks[side] = installed.price_residual.ticks[side];
+            }
+        }
+
+        if let Some(old) = &installed.confirmation_latency
+            && (0..3).any(|operation| self.commands.own_samples(operation) < old.basis[operation].own_samples)
+        {
+            refreshed.confirmation_latency = Some(old.clone());
+        }
     }
 
     fn law(
@@ -2092,6 +2185,7 @@ impl ExecutionStatistics {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
+            service: self.labels.service_law(),
             queue_removal,
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
             price_residual: self.labels.price_residual_law(),
@@ -4754,10 +4848,8 @@ pub(super) struct LearnerState {
     /// The public displayed-depth law of the terminal disposal (#407 K4/K6).
     exit_depth: exit_value::ExitDepthLaw,
     /// The public law of the external lots at a new best level.
-    #[serde(default)]
     touch_depth: touch_depth::TouchDepthStatistics,
     /// The private report clock of own fills.
-    #[serde(default)]
     report_delay: report_delay::ReportDelayStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
@@ -4865,7 +4957,8 @@ impl LearnerState {
         if self.began_without_history.is_some() || installed.execution.evidence.through.sequence > saved {
             return Ok(());
         }
-        match self.execution.missing_from(&installed.execution) {
+        match self.execution.missing_from(&installed.execution,
+            installed.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION) {
             Some(missing) => Err(format!(
                 "learning checkpoint holds less own-order evidence than the installed model ({missing})"
             )),
@@ -4897,7 +4990,15 @@ impl LearnerState {
         let fee_schedule = mm_core::control::reward::MakerFee::new(
             &state.config.contract, state.clock_ns,
         ).ok().map(|fee| fee.schedule_identity());
-        self.execution.law_inputs(fee_schedule)
+        let mut inputs = self.execution.law_inputs(fee_schedule);
+        inputs.disposal_depth_revision = self.exit_depth.revision();
+        inputs.touch_depth_revision = self.touch_depth.revision();
+        inputs.report_delay_revision = self.report_delay.revision();
+        inputs.depth_levels_revision = self.statistics.depth_levels.revision;
+        let removal = &self.statistics.level_removal;
+        inputs.best_level_evidence = [removal.removed_lots, removal.lot_seconds,
+            removal.added_lots, removal.level_seconds].map(|values| values.map(f64::to_bits));
+        inputs
     }
 
     /// The touch counts so far: what the touch laws in force are tested on.
@@ -5248,7 +5349,8 @@ struct Status<'a> {
 /// of retiring it).
 fn installed_law_in_force<'a>(state: &'a State, market: &MarketLaw) -> Option<&'a ExecutionLaw> {
     state.model.as_deref()
-        .filter(|installed| state.model_cuts_verified() && market.shares_memory_basis(&installed.market))
+        .filter(|installed| installed.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
+            && state.model_cuts_verified() && market.shares_memory_basis(&installed.market))
         .map(|installed| &installed.execution)
 }
 
@@ -5516,7 +5618,7 @@ impl ControlSolver {
         // statistics lack of it.
         let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
             let installed = installed_law_in_force(state, market)?;
-            Some((installed.clone(), current.execution.missing_from(installed)?))
+            Some((installed.clone(), current.execution.missing_from(installed, true)?))
         });
         if let Some(market) = market
             && let Some(expires_ns) = expires_ns
@@ -5524,35 +5626,35 @@ impl ControlSolver {
             && (revised_market.is_some() || execution_evaluated_cut != Some((*seq, *hash)))
         {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-            // K0: a result from incomplete statistics does not replace the
-            // law in force. The law in force is that of the model the Core
-            // holds installed with its publication cuts verified, and it is
-            // kept only in a model that replaces that one in place (the same
-            // market memory basis: a switch): there the Core still
-            // authenticates the kept evidence cut from the installed model.
-            // A model that retires the installed one, or one formed with
-            // none installed, takes the law of the present statistics at
-            // this cut: once the old model is retired its evidence cut is
-            // no longer authenticated, and a gap in evidence is reported as
-            // it is (§16.1), not carried under an old cut.
-            // (The outcome counts were reconciled above with every command
-            // the Core state retains; this guards what that state cannot
-            // give back: answer times, exposure and queue generations.)
-            let execution = match &withheld {
-                Some((installed, _)) => Ok(installed.clone()),
-                None => {
-                    let fee_schedule = mm_core::control::reward::MakerFee::new(
-                        &state.config.contract,
-                        state.clock_ns,
-                    ).ok().map(|fee| fee.schedule_identity());
-                    current.execution.law(&current.statistics, through.clone(), fee_schedule)
-                        .map(|mut law| {
-                            law.disposal_depth = current.exit_depth.published();
-                            law.touch_depth = current.touch_depth.published();
-                            law.report_delay = current.report_delay.published();
-                            law
-                        })
+            let fee_schedule = mm_core::control::reward::MakerFee::new(
+                &state.config.contract,
+                state.clock_ns,
+            ).ok().map(|fee| fee.schedule_identity());
+            let refreshed = current.execution.law(&current.statistics, through.clone(), fee_schedule)
+                .map(|mut law| {
+                    law.disposal_depth = current.exit_depth.published();
+                    law.touch_depth = current.touch_depth.published();
+                    law.report_delay = current.report_delay.published();
+                    law
+                });
+            let execution = match (withheld.as_ref(), refreshed) {
+                (Some((installed, _)), Ok(mut law)) => {
+                    current.execution.retain_incomplete_components(
+                        &mut law,
+                        installed,
+                        previous_model.is_some_and(|previous| {
+                            previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
+                        }),
+                    );
+                    Ok(law)
                 }
+                (Some((installed, reason)), Err(error)) => {
+                    current.last_refusal = Some(format!(
+                        "execution law refresh: {error}; retained installed components because {reason}"
+                    ));
+                    Ok(installed.clone())
+                }
+                (None, refreshed) => refreshed,
             };
             match execution {
                 Ok(execution) => {
