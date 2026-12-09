@@ -5377,6 +5377,7 @@ impl ControlSolver {
         current: &mut LearnerState,
         incumbent: Option<&super::public_learner::MarketCandidate>,
         official_mark: &super::public_learner::official_mark::Learning,
+        public_service: mm_core::control::model::PublicServiceLaw,
         memory_continuity_interrupted: bool,
         status_path: &Path,
     ) -> Result<Option<Arc<Publication>>> {
@@ -5603,6 +5604,10 @@ impl ControlSolver {
                     law.disposal_depth = current.exit_depth.published();
                     law.touch_depth = current.touch_depth.published();
                     law.report_delay = current.report_delay.published();
+                    // The public FIFO service layer the private rows are
+                    // the exceptions to (`ConditionalServiceLaw::public`),
+                    // read with the Official Mark snapshot of this job.
+                    law.service.public = Some(public_service.clone());
                     law
                 });
             let execution = match (withheld.as_ref(), refreshed) {
