@@ -62,28 +62,38 @@ struct Statistics {
     information: [Discounted; 3],
     vector: [Discounted; 2],
     count: Discounted,
+    /// Discounted labels of each side: the member stays identifiable while
+    /// both sides retain more than one label.
+    side_count: [Discounted; 2],
     meat: [f64; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_ns: Option<u64>,
 }
 
 impl Statistics {
-    fn discount(&mut self, now_ns: u64, forgetting: &ForgettingRate) {
+    /// Discount to `now_ns`; returns ρ (one when no time passed).
+    fn discount(&mut self, now_ns: u64, forgetting: &ForgettingRate) -> f64 {
+        let mut applied = 1.0;
         if let Some(last) = self.last_ns
             && now_ns > last
         {
             let seconds = (now_ns - last) as f64 / 1e9;
             let rho = forgetting.rho(seconds);
             if rho.is_finite() {
-                for x in self.information.iter_mut().chain(self.vector.iter_mut()).chain([&mut self.count]) {
+                for x in self.information.iter_mut().chain(self.vector.iter_mut())
+                    .chain([&mut self.count]).chain(self.side_count.iter_mut())
+                {
                     x.discount(rho, seconds);
                 }
+                // S = Σ w_k w_l K u_k u_lᵀ carries two weights: ρ².
                 for x in &mut self.meat {
-                    *x *= rho;
+                    *x *= rho * rho;
                 }
+                applied = rho;
             }
         }
         self.last_ns = Some(self.last_ns.map_or(now_ns, |last| last.max(now_ns)));
+        applied
     }
 
     fn values<const N: usize>(x: &[Discounted; N]) -> [f64; N] {
@@ -110,6 +120,23 @@ impl Statistics {
         let direction = apply(self.inverse()?, moved);
         direction.iter().all(|value| value.is_finite()).then_some(direction)
     }
+}
+
+/// The price tilt is the only member of its block.
+const PRICE_MEMBER: u64 = 0;
+
+/// The correlation of two labels' price paths when path increments are
+/// independent: Cov(ΔM_k, ΔM_l) ∝ |w_k ∩ w_l|, so
+/// K_kl = |w_k ∩ w_l| / √(|w_k||w_l|), the Gram matrix of normalized window
+/// indicators (positive semi-definite, one on the diagonal). A window of
+/// zero length is a point: K = 1 with an identical point, else 0.
+fn overlap_kernel((from_k, through_k): (u64, u64), (from_l, through_l): (u64, u64)) -> f64 {
+    let (length_k, length_l) = (through_k - from_k, through_l - from_l);
+    if length_k == 0 || length_l == 0 {
+        return f64::from(u8::from((from_k, through_k) == (from_l, through_l)));
+    }
+    let shared = through_k.min(through_l).saturating_sub(from_k.max(from_l));
+    shared as f64 / ((length_k as f64) * (length_l as f64)).sqrt()
 }
 
 fn inverse([a, b, c]: [f64; 3]) -> Option<[f64; 3]> {
@@ -204,7 +231,11 @@ impl PriceTilt {
         if side > 1 || !pseudo.is_finite() || response.iter().any(|value| !value.is_finite()) || through_ns < from_ns {
             return false;
         }
-        self.statistics.discount(through_ns, &self.forgetting);
+        let rho = self.statistics.discount(through_ns, &self.forgetting);
+        // Each retained score carries its label's weight w_l.
+        for held in &mut self.recent {
+            held.score = held.score.map(|value| value * rho);
+        }
         let [dx, dy] = response;
         let raw = self.statistics.raw();
         // Forward errors at the fits formed before this label; η moves by
@@ -218,22 +249,22 @@ impl PriceTilt {
             self.squared_error_published += published_error * published_error;
             if let Some(d_theta) = self.statistics.d_raw(theta) {
                 let direction = dx * d_theta[0] + dy * d_theta[1];
-                let age = self.statistics.count.mean_age();
-                self.forgetting.learn(through_ns, -error * direction, direction * direction, age, |step| {
+                self.forgetting.learn(through_ns, -error * direction, direction * direction, |step| {
                     let moved = pseudo - (dx * (theta[0] + step * d_theta[0]) + dy * (theta[1] + step * d_theta[1]));
                     0.5 * moved * moved
                 });
             }
         }
-        // The overlap-kernel meat: u uᵀ plus the cross terms with every
-        // retained label whose window overlaps this one.
+        // The overlap-kernel meat: u uᵀ plus K_kl(u_k u_lᵀ + u_l u_kᵀ) with
+        // every retained label, K_kl = |w_k ∩ w_l| / √(|w_k||w_l|).
         let score = [dx * error, dy * error];
         let mut meat = [score[0] * score[0], score[0] * score[1], score[1] * score[1]];
         for held in &self.recent {
-            if held.from_ns <= through_ns && from_ns <= held.through_ns {
-                meat[0] += 2.0 * score[0] * held.score[0];
-                meat[1] += score[0] * held.score[1] + held.score[0] * score[1];
-                meat[2] += 2.0 * score[1] * held.score[1];
+            let kernel = overlap_kernel((from_ns, through_ns), (held.from_ns, held.through_ns));
+            if kernel > 0.0 {
+                meat[0] += 2.0 * kernel * score[0] * held.score[0];
+                meat[1] += kernel * (score[0] * held.score[1] + held.score[0] * score[1]);
+                meat[2] += 2.0 * kernel * score[1] * held.score[1];
             }
         }
         let statistics = &mut self.statistics;
@@ -243,6 +274,7 @@ impl PriceTilt {
         statistics.vector[0].add(dx * pseudo);
         statistics.vector[1].add(dy * pseudo);
         statistics.count.add(1.0);
+        statistics.side_count[side].add(1.0);
         for i in 0..3 {
             statistics.meat[i] += meat[i];
         }
@@ -250,6 +282,8 @@ impl PriceTilt {
         self.recent.insert(position, Recent { from_ns, through_ns, score });
         self.labels = self.labels.saturating_add(1);
         self.labels_per_side[side] = self.labels_per_side[side].saturating_add(1);
+        let identifiable = self.statistics.side_count[0].value.min(self.statistics.side_count[1].value);
+        self.forgetting.register(PRICE_MEMBER, through_ns, self.statistics.count, identifiable);
         self.response_abs[0] += dx.abs();
         self.response_abs[1] += dy.abs();
         if let Some(base) = base.filter(|base| base.is_finite()) {
@@ -299,8 +333,9 @@ impl PriceTilt {
         let Some((values, vectors)) = symmetric_eigen(covariance) else {
             return fit;
         };
-        // The truncated kernel need not be positive definite: then no
-        // variance is identified and the public law is kept.
+        // K is positive semi-definite, but recursive residuals and
+        // rounding can leave V singular: then no variance is identified and
+        // the public law is kept.
         if values.iter().any(|value| !(value.is_finite() && *value > 0.0)) {
             return fit;
         }
@@ -326,7 +361,7 @@ impl PriceTilt {
             longest_retained_window_ns: self.recent.iter().map(|held| held.through_ns - held.from_ns).max().unwrap_or(0),
             effective_labels: self.statistics.count.value,
             response_abs: self.response_abs,
-            forgetting: self.forgetting,
+            forgetting: self.forgetting.clone(),
             squared_error_base: self.squared_error_base,
             squared_error_corrected: self.squared_error_corrected,
             squared_error_raw: self.squared_error_raw,
