@@ -1562,30 +1562,8 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 mod tests {
     use super::*;
     use crate::control::kernel::generator::{ClassKey, FEATURES, Leaf};
-    use crate::control::reward::ValueVector;
-
-    fn chain(n: usize, edges: &[(usize, usize, f64)], reward: &[f64]) -> JointRows {
-        let mut rows = JointRows {
-            row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(), reward: Vec::new(),
-            components: Vec::new(), tilt: None, status: Vec::new(),
-        };
-        for i in 0..n {
-            let mut out: Vec<(usize, f64)> = edges.iter().filter(|edge| edge.0 == i).map(|edge| (edge.1, edge.2)).collect();
-            out.sort_by_key(|edge| edge.0);
-            let departure: f64 = out.iter().map(|edge| edge.1).sum();
-            for (j, rate) in out {
-                rows.column.push(j);
-                rows.rate.push(rate);
-            }
-            rows.row_start.push(rows.column.len());
-            rows.diagonal.push(-departure);
-            rows.reward.push(Interval::point(reward[i]));
-            rows.components.push(ValueVector::zero());
-            rows.status.push(RowStatus::Built);
-        }
-        rows.validate().unwrap();
-        rows
-    }
+    // The one JointRows test constructor (value::tests::chain).
+    use crate::control::value::tests::chain;
 
     /// One band [0, 10 s) on two rows (0 flat, 1 holding inventory) with
     /// G = 0 at its end, published on a 1 s node grid.
