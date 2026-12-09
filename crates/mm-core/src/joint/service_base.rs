@@ -45,8 +45,9 @@
 //! of u, the range the local quadratic of the score supports.
 //!
 //! Forgetting: S, N and the block counts are `learning::Discounted` with
-//! the block's own η (`learning::ForgettingRate`), learned from the same
-//! forward losses through ∂p/∂η = (∂S (s + N) − (s + S) ∂N)/(s + N)².
+//! the block's own η (`learning::ForgettingRate`, one member: the retained
+//! ordinary lots, retained ratio N/s), learned from the same forward losses
+//! through ∂p/∂η = (∂S (s + N) − (s + S) ∂N)/(s + N)².
 use crate::Result;
 use crate::control::model::{PublicServiceCell, PublicServiceLaw};
 use crate::learning::{Discounted, ForgettingRate};
@@ -219,13 +220,8 @@ impl PublicServiceLearner {
                     -block_score(((s + big_s) / (s + big_n)).min(1.0), s_b, n_b)
                 }).sum()
             };
-            let age = self.cells.iter().map(|cell| cell.ordinary).fold(Discounted::default(), |mut total, x| {
-                total.value += x.value;
-                total.d_value += x.d_value;
-                total
-            }).mean_age();
             let s = u.exp();
-            self.forgetting.learn(now_ns, gradient_eta, information_eta, age, |delta| loss_at(s, delta));
+            self.forgetting.learn(now_ns, gradient_eta, information_eta, |delta| loss_at(s, delta));
             self.strength_information += information_u;
             if self.strength_information > 0.0 {
                 let radius = 1.0 / self.strength_information.sqrt();
@@ -247,6 +243,17 @@ impl PublicServiceLearner {
             if self.log_strength.is_none() && cell.served.value < cell.ordinary.value {
                 self.log_strength = Some(cell.ordinary.value.ln());
             }
+        }
+        // The block's one member for η: its retained ordinary lots and
+        // their ratio to the prior strength s (what the shrinkage needs to
+        // stay informed by data rather than by the prior).
+        if let Some(u) = self.log_strength {
+            let retained = self.cells.iter().fold(Discounted::default(), |mut total, cell| {
+                total.value += cell.ordinary.value;
+                total.d_value += cell.ordinary.d_value;
+                total
+            });
+            self.forgetting.register(0, now_ns, retained, retained.value / u.exp());
         }
         Ok(())
     }
