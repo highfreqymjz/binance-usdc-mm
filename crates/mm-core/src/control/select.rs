@@ -1021,7 +1021,7 @@ pub(crate) fn optimize_live_quotes(
             cut.inventory_lots = inputs.inventory_lots.checked_add(delta).ok_or("unbooked inventory overflow")?;
             Ok(cut)
         }).collect::<Result<Vec<_>>>()?;
-        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, &legal, &mut work)?;
+        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, &legal, true, &mut work)?;
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage, selection.search_ended.is_some(),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1110,8 +1110,10 @@ pub struct LiveScanCoverage {
     pub plans_domain: u64,
     /// Plans the enumeration reached: valued, or omitted with a reason.
     pub plans_visited: u64,
-    /// Plans the quote gate, request quota or reachable lattice refused.
+    /// Plans the quote gate, request quota, mandate or reachable lattice
+    /// refused; of them, those the request windows refused now.
     pub plans_refused: u64,
+    pub plans_quota_refused: u64,
     /// Plans valued after the baseline, one- and two-sided.
     pub quantities_valued: u64,
     /// Passive prices of both sides whose every legal size was valued.
@@ -1138,6 +1140,7 @@ impl LiveScanCoverage {
             plans_domain: coverage.plans,
             plans_visited: coverage.visited,
             plans_refused: coverage.refused,
+            plans_quota_refused: coverage.quota_refused,
             quantities_valued: coverage.valued.saturating_sub(1),
             prices_valued: coverage.sides[0].valued.saturating_add(coverage.sides[1].valued),
             prices_uncovered: coverage.sides[0].uncovered.saturating_add(coverage.sides[1].uncovered),
@@ -1425,7 +1428,7 @@ mod tests {
         };
         let table = release(cut, &law, &laws, &constraints, axis, threshold, value);
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, &law, &table, &|_| Ok(()), &mut work).unwrap();
+        let selection = decide::decide(cut, &law, &table, &|_| Ok(()), true, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         if let Some(index) = selection.choice {
@@ -1666,6 +1669,7 @@ mod tests {
         });
         assert!(selection.valued.iter().all(|plan| !two_posts(&plan.candidate)));
         assert!(selection.omitted.iter().any(|(candidate, _)| two_posts(candidate)));
+        assert!(selection.coverage.quota_refused > 0 && selection.coverage.quota_refused <= selection.coverage.refused);
         // The quota leaves the bid alone, the best one-sided plan.
         assert_eq!(legs(&selection).len(), 1);
         assert!(matches!(legs(&selection)[0], JointLeg::Post { side: 1, .. }));
@@ -1683,9 +1687,15 @@ mod tests {
         assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
         // Unreadable windows: the live decision is Unknown.
         cut.request_windows = Err("no server-counter baseline".into());
-        let table = release(&cut, &law, &constraints, 4, f64::MAX, &|_, _| 0.0);
+        let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
-        let unknown = decide::decide(&cut, &law, &table, &|_| Ok(()), &mut work).unwrap_err();
+        let unknown = decide::decide(&cut, &law, &table, &|_| Ok(()), true, &mut work).unwrap_err();
         assert!(unknown.starts_with("Unknown: request windows unavailable"), "{unknown}");
+        // The release's own-cut decision sends nothing: unreadable windows
+        // neither fail it nor bound it.
+        let mut work = usize::MAX;
+        let release_cut = decide::decide(&cut, &law, &table, &|_| Ok(()), false, &mut work).unwrap();
+        assert_eq!(release_cut.coverage.quota_refused, 0);
+        assert!(release_cut.valued.iter().any(|plan| plan.candidate.plan.commands.len() == 2));
     }
 }

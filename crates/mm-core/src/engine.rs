@@ -2903,7 +2903,9 @@ impl State {
                 publication::build(&inputs, work)?
             };
             let table = published.table(tick, constraints, partition, law.phases.clone())?;
-            let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), work)?;
+            // The release's own-cut decision sends nothing: not bounded by
+            // the cut's momentary request quota (A3 #759).
+            let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), false, work)?;
             Ok((table, selection, law.chain.0.clone()))
         };
         // §4 step 3, residual refinement (`decide::refine_condition_partition`),
