@@ -120,6 +120,9 @@ pub(crate) enum ReductionRefusal {
     BoundOverBudget,
     /// The resources ended the attempt.
     Resources,
+    /// A row or value the attempt read was Unknown (a numerically
+    /// unresolved or unsupported input), apart from the resources.
+    Unknown,
 }
 
 /// The reduction outcome of one solve.
@@ -427,7 +430,8 @@ pub(super) fn evaluate_reduced(
             Ok(Ok(values))
         }
         Ok(None) => Ok(Err(refusal)),
-        Err(reason) if solver_resource_exhausted(&reason) || reason.starts_with("Unknown") => Ok(Err(ReductionRefusal::Resources)),
+        Err(reason) if solver_resource_exhausted(&reason) => Ok(Err(ReductionRefusal::Resources)),
+        Err(reason) if reason.starts_with("Unknown") => Ok(Err(ReductionRefusal::Unknown)),
         Err(reason) => Err(reason),
     }
 }

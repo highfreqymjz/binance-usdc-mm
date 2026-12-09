@@ -363,6 +363,8 @@ pub struct ReductionSummary {
     pub structural_error_max: f64,
     pub unreduced_work_estimate: f64,
     pub reduced_work_estimate: f64,
+    /// Work units charged to the release's `SolverWork` by the pieces'
+    /// solves (sparse mat-vec entries and rows; not seconds).
     pub actual_solve_work: u64,
     /// Unreduced pieces by refusal (`ReductionRefusal`, its variant name).
     pub refusals: std::collections::BTreeMap<String, usize>,
@@ -1514,10 +1516,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             .collect();
         // The disposal is kept while every switched point has its row:
         // its values are then those the proved bands were compared on.
-        let reusable = disposal_in.filter(|disposal| {
-            Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, &mut usize::MAX.clone())
-                .and_then(|switch| switch.successors(&disposal.representatives, tick)).is_ok()
-        });
+        // The check is charged to the release's work like any other step.
+        let reusable = match disposal_in {
+            Some(disposal) => match Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)
+                .and_then(|switch| switch.successors(&disposal.representatives, tick))
+            {
+                Ok(_) => Some(disposal),
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Err(reason),
+                Err(_) => None,
+            },
+            None => None,
+        };
         let disposal = match reusable {
             Some(disposal) => disposal.clone(),
             None => disposal(inputs, &representatives, disposal_budget, work)?,
