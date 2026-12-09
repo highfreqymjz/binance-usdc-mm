@@ -109,7 +109,7 @@ pub struct RiskMandate {
 /// approved BBO exposure proxy (USDC²), c_req the priced venue requests and
 /// c_cap the capital money·seconds (USDC·s). Every weight is an owner
 /// authorization: none is learned, stepped or capped by the system, and no
-/// profit floor, rate limit or review horizon is part of the objective.
+/// profit floor or rate limit is part of the objective.
 /// Hard limits (margin, request windows, loss budget, the stress loss
 /// limit below, protection) bound the legal domain separately and are
 /// never priced a second time here.
@@ -128,6 +128,11 @@ pub struct OperatingAuthorization {
     /// limit, not an objective weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating_stress: Option<OperatingStress>,
+    /// Review horizon of one decision step (s). Not an objective weight:
+    /// Core reads it for the decision certificate and send deadline. It
+    /// stays, value unchanged, until A0 replaces those readers with the R4
+    /// next-observable-event / lawful-clock deadline (#485).
+    pub review_seconds: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +163,7 @@ impl OperatingAuthorization {
         if [weight, self.request_price, self.capital_seconds_price]
             .iter()
             .any(|x| !x.is_finite() || *x < 0.0)
+            || !(self.review_seconds.is_finite() && self.review_seconds > 0.0)
             || self.operating_stress.is_some_and(|stress| {
                 !(1..10_000).contains(&stress.price_move_bps)
                     || stress.maximum_incremental_loss_product_atoms <= 0
@@ -435,7 +441,7 @@ mod tests {
 
     fn authorization(risk_preference: RiskPreference) -> OperatingAuthorization {
         OperatingAuthorization {
-            risk_preference, request_price: 0.0001, capital_seconds_price: 2e-9,
+            risk_preference, request_price: 0.0001, capital_seconds_price: 2e-9, review_seconds: 5.0,
             operating_stress: Some(OperatingStress {
                 price_move_bps: 500, maximum_incremental_loss_product_atoms: 5_000_000,
             }),
@@ -477,6 +483,7 @@ mod tests {
                 operating_stress: Some(OperatingStress { price_move_bps: 0, maximum_incremental_loss_product_atoms: 1 }),
                 ..authorization(RiskPreference::Absolute { mu: 0.0 })
             },
+            OperatingAuthorization { review_seconds: 0.0, ..authorization(RiskPreference::Absolute { mu: 0.0 }) },
         ] {
             assert!(bad.validate().is_err());
             assert!(bad.constraints(Some(50.0)).is_err());
@@ -484,18 +491,26 @@ mod tests {
     }
 
     /// The retired dual controller (multiplier steps, caps, profit floor,
-    /// rate limits, review horizon) is not an accepted encoding.
+    /// rate limits, evidence window) is not an accepted encoding: each
+    /// retired field added to an otherwise valid authorization is refused.
     #[test]
     fn the_retired_multiplier_controller_is_rejected() {
-        let current = r#"{"risk_preference":{"basis":"absolute","mu":0.5},"request_price":0.0,"capital_seconds_price":0.0}"#;
-        assert!(serde_json::from_str::<OperatingAuthorization>(current).is_ok());
+        let current = r#""risk_preference":{"basis":"absolute","mu":0.5},"request_price":0.0,"capital_seconds_price":0.0,"review_seconds":5.0"#;
+        let parse = |extra: &str| serde_json::from_str::<OperatingAuthorization>(&format!("{{{current}{extra}}}"));
+        assert_eq!(parse("").unwrap().risk_preference, RiskPreference::Absolute { mu: 0.5 });
         // The Core stress loss limit stays an accepted hard limit.
-        let stressed = r#"{"risk_preference":{"basis":"absolute","mu":0.5},"request_price":0.0,"capital_seconds_price":0.0,"operating_stress":{"price_move_bps":500,"maximum_incremental_loss_product_atoms":5000000}}"#;
-        assert!(serde_json::from_str::<OperatingAuthorization>(stressed).unwrap().operating_stress.is_some());
-        let retired = r#"{"risk_preference":{"basis":"absolute","mu":0.5},"request_price":0.0,"capital_seconds_price":0.0,"risk_multiplier_step":0.1}"#;
-        assert!(serde_json::from_str::<OperatingAuthorization>(retired).is_err());
-        let retired = r#"{"minimum_profit_rate":0.0,"running_risk_rate_limit":1.0,"request_rate_limit":1.0,"capital_limit":50.0,"review_seconds":5.0}"#;
-        assert!(serde_json::from_str::<OperatingAuthorization>(retired).is_err());
+        let stressed = parse(r#","operating_stress":{"price_move_bps":500,"maximum_incremental_loss_product_atoms":5000000}"#).unwrap();
+        assert!(stressed.operating_stress.is_some());
+        for retired in [
+            r#","minimum_profit_rate":0.0"#, r#","running_risk_rate_limit":1.0"#, r#","request_rate_limit":1.0"#,
+            r#","capital_limit":50.0"#, r#","risk_multiplier_step":0.1"#, r#","request_multiplier_step":0.1"#,
+            r#","capital_multiplier_step":0.1"#, r#","risk_multiplier_cap":1.0"#, r#","request_multiplier_cap":1.0"#,
+            r#","capital_multiplier_cap":1.0"#, r#","maximum_multiplier_step":0.1"#, r#","signal_noise_floor":0.1"#,
+            r#","initial_risk_multiplier":0.5"#, r#","evidence_window_seconds":60.0"#,
+        ] {
+            let refused = parse(retired).unwrap_err().to_string();
+            assert!(refused.contains("unknown field"), "{retired}: {refused}");
+        }
     }
 
     fn mandate(capital_authorization: CapitalAuthorization) -> RiskMandate {

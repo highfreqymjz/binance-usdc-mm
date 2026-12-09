@@ -4193,6 +4193,31 @@ struct OperatingWindows {
     last_clock_ns: Option<u64>,
     completed_count: u64,
     latest_completed: Option<CompletedWindow>,
+    /// The release and calendar the open window began under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boundary: Option<WindowBoundary>,
+}
+
+/// What ends a diagnostic window: a real model install, a renewed value
+/// release (its evidence cut), or a booked ordinary Funding settlement —
+/// whichever comes first, with or without an installed control.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct WindowBoundary {
+    model_epoch: u64,
+    value_through_sequence: Option<u64>,
+    latest_regular_funding_ms: Option<u64>,
+}
+
+impl WindowBoundary {
+    fn of(state: &State) -> Self {
+        Self {
+            model_epoch: state.model_epoch,
+            value_through_sequence: state.control.as_ref().map(|control| control.evidence_through.sequence),
+            latest_regular_funding_ms: state.funding_history.as_ref()
+                .and_then(|history| history.latest_regular)
+                .map(|settlement| settlement.settlement_ms),
+        }
+    }
 }
 
 impl OperatingWindows {
@@ -4205,6 +4230,7 @@ impl OperatingWindows {
         self.last_clock_ns = None;
         self.capital_seconds = None;
         self.exposure = None;
+        self.boundary = None;
     }
 }
 
@@ -4269,12 +4295,15 @@ impl OperatingWindows {
             self.capital_seconds = Some(Interval::point(0.0));
             self.exposure = after.execution_settled().then(|| WindowExposure::start(after, now_ns))
                 .transpose()?.flatten();
+            self.boundary = Some(WindowBoundary::of(after));
             return Ok(());
         };
-        // Diagnostic window: the span one installed control publication
-        // (one frozen μ, ν) applied. It closes when another is installed.
-        let published = |state: &State| state.control.as_ref().map(|control| control.published_at_ns);
-        if published(before) == published(after) {
+        // Diagnostic window: it ends at the next real release, model or
+        // ordinary Funding boundary (`WindowBoundary`), or as soon as its
+        // exposure record is no longer admitted inside the calibration
+        // budget, so its memory never outgrows that budget.
+        let exhausted = self.exposure.as_ref().is_some_and(|exposure| !exposure.quote_history_complete);
+        if self.boundary == Some(WindowBoundary::of(after)) && !exhausted {
             return Ok(());
         }
         let seconds = (now_ns - start) as f64 / 1e9;
@@ -4310,6 +4339,7 @@ impl OperatingWindows {
         self.capital_seconds = Some(Interval::point(0.0));
         self.exposure = after.execution_settled().then(|| WindowExposure::start(after, now_ns))
                 .transpose()?.flatten();
+        self.boundary = Some(WindowBoundary::of(after));
         Ok(())
     }
 }
@@ -4778,6 +4808,9 @@ pub(super) struct LearnerState {
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_zero_time_observation: Option<ZeroTimeObservation>,
     constraints: Option<OperatingConstraints>,
+    /// The authorization `constraints` was derived from.
+    #[serde(skip)]
+    constraints_of: Option<mm_core::risk::OperatingAuthorization>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
 }
@@ -5037,14 +5070,18 @@ impl LearnerState {
         self.previous = Some((sequence, hash));
         self.statistics.observe(before, after, event);
         if let Some(authorization) = authorization {
-            // The owner's approved weights, never moved here. A relative
-            // preference has no W* wired yet, so it stays Unknown.
-            match authorization.constraints(None) {
-                Ok(constraints) => self.constraints = Some(constraints),
-                Err(reason) => {
-                    self.constraints = None;
-                    self.last_refusal = Some(reason);
-                }
+            // The owner's approved weights, never moved here: derived once
+            // per loaded authorization. A relative preference has no W*
+            // wired yet, so it stays Unknown.
+            if self.constraints_of.as_ref() != Some(authorization) {
+                self.constraints_of = Some(*authorization);
+                self.constraints = match authorization.constraints(None) {
+                    Ok(constraints) => Some(constraints),
+                    Err(reason) => {
+                        self.last_refusal = Some(reason);
+                        None
+                    }
+                };
             }
             if let Err(reason) = self.windows.observe(before, after, event, money_scale) {
                 self.windows.interrupt();
