@@ -87,7 +87,7 @@ pub struct Report {
     pub unresolved_evidence: Vec<&'static str>,
     /// The service identity of the run that wrote the closing cut.
     pub service_identity: Option<mm_core::engine::ServiceIdentity>,
-    /// Every command created in the period, one row each (IMPLEMENTATION_STATUS 第一阶段：生产资格
+    /// Every command created in the period, one row each (IMPLEMENTATION_STATUS 第二阶段：授权内真实经营研究
     /// 「实际普通经营」): decision → Prepared → durable Attempt → send →
     /// receipt → fills → exit or residual obligation → fees and cash.
     pub commands: Vec<CommandRow>,

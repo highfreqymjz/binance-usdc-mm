@@ -1069,7 +1069,7 @@ impl Recovery {
                     return Ok(());
                 }
                 // Then the conditional orders, which `openOrders` does not
-                // list (OPERATIONS.md 交易限制恢复): any open one blocks new risk.
+                // list (SYSTEM_INVARIANTS §2.2 账户事实、命令合同与资源): any open one blocks new risk.
                 if !self.algo_orders_read {
                     match io.query(engine, binding, Query::OpenAlgoOrders, None) {
                         Ok(response) => {
@@ -1644,7 +1644,7 @@ impl Refresh {
                     (Query::OpenOrders, None),
                     (Query::Mark, None),
                     // Conditional orders live in the Algo Service: `openOrders`
-                    // does not list them (OPERATIONS.md 交易限制恢复).
+                    // does not list them (SYSTEM_INVARIANTS §2.2 账户事实、命令合同与资源).
                     (Query::OpenAlgoOrders, None),
                     // Flat positions do not prove isolated mode or disabled
                     // auto-add margin: re-read these facts on every grant.
