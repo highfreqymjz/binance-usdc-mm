@@ -4088,7 +4088,7 @@ impl State {
     /// book and Official Mark; `current_inventory_funding`: the Funding
     /// forecast; the reference ticker where the model reads it). A later
     /// fact that does not renew them (a Fill, say) does not extend it.
-    fn market_applicable_until_ns(&self, model: &Model) -> u64 {
+    pub fn market_applicable_until_ns(&self, model: &Model) -> u64 {
         let mut oldest = self.book.receive_ns;
         if let Some(mark) = &self.official_mark {
             oldest = oldest.min(mark.receive_ns);
