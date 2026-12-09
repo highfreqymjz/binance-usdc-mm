@@ -1,120 +1,136 @@
 //! The private conditional price response (final design §3 price, §5.4,
-//! §6.3; #409 A6): the window-level fit of the support-preserving tilt θ
-//! of the joint trade-mark law (`mm_core::control::forecast::tilt_fill_marks`)
-//! against matured private labels and their frozen exposure response.
+//! §6.3; #409 A6): the window-level fit of the tilt θ of the joint
+//! trade-mark law (`mm_core::control::forecast::tilt_fill_marks`, within
+//! each own-fill group, so the fill law is not moved) against matured
+//! private labels and their frozen exposure response.
 //!
 //! Label k (one order of one actual decision, its step from the cut to the
 //! first print or touch shift, ΔM to the frozen common endpoint): realized
-//! y_k = F_k·ΔM_k, zero for a matured zero fill (a real zero, not a
-//! missing label; interrupted or immature labels never reach here). Its
-//! frozen forecast under the law in force, tilted at θ⁰_k, is
-//! m_k = E_{θ⁰}[F·ΔM] with the exact window response d_k = ∂m_k/∂θ at θ⁰
-//! (`StepForecast::lot_mark_sensitivity`, the signed block system of §5.4
-//! propagated over the whole window, not a per-event jump target). To first
-//! order m_k(θ) = m_k + d_kᵀ(θ − θ⁰_k), so the pseudo-observation
+//! y_k = F_k·ΔM_k, zero for a matured zero fill (a real zero; interrupted or
+//! immature labels never reach here). Its frozen forecast under the law
+//! the forecast actually applied, tilted at θ⁰_k (recorded with the
+//! forecast, never read back from the published model), is
+//! m_k = E_{θ⁰}[F·ΔM] with the window response d_k = ∂m_k/∂θ at θ⁰. To
+//! first order m_k(θ) = m_k + d_kᵀ(θ − θ⁰_k), so the pseudo-observation
 //! z_k = y_k − m_k + d_kᵀθ⁰_k satisfies z_k ≈ d_kᵀθ + ε_k whichever θ⁰ each
-//! label was frozen under.
+//! label was frozen under (the linearization error is part of ε).
 //!
+//! Estimate: per-label least squares θ̂ = I⁻¹h, I = Σρ d dᵀ, h = Σρ d z
+//! with ρ = exp(−η Δt) and ∂η of each (`mm_core::learning::Discounted`).
 //! Dependence: labels whose windows [cut, endpoint] overlap share one
-//! public price path and are not replications. A maximal chain of
-//! overlapping labels (either side) is one block b with Z_b = Σ z_k,
-//! D_b = Σ d_k and one independent error of common variance σ². The
-//! block statistics are discounted, ρ = exp(−η Δt):
-//! I = Σρ D Dᵀ, h = Σρ D Z, q = Σρ Z², n = Σρ, with ∂η of each by the same
-//! recursion (∂I′ = ρ(∂I − Δt I)); η is the price block's own
-//! (`Forgetting`), moved by each new block's forward error before it is
-//! taken: e = Z_b − D_bᵀθ̂, ∂e/∂η = −D_bᵀ I⁻¹(∂h − ∂I θ̂).
+//! public price path. The covariance of θ̂ is the overlap-kernel sandwich
+//! V = I⁻¹ S I⁻¹ with S = Σ_{k,l: windows overlap} u_k u_lᵀ, u_k = d_k e_k
+//! (Hansen–Hodrick truncated kernel, the overlap given by the actual
+//! windows), so dependence and exposure enter V through the labels
+//! themselves, with no chained blocks that a continuous quote could keep
+//! open. e_k is the recursive residual z_k − d_kᵀθ̂ at the fit formed
+//! before label k (0 before any fit), the streaming form; S is discounted
+//! like I.
 //!
-//! Hierarchical shrinkage (final design §3): θ̂ = I⁻¹h is the residual
-//! mean with covariance V = σ² I⁻¹, σ² = (q − hᵀθ̂)/(n − 2). With
-//! θ ~ N(0, τ² 𝟙) around the public law (θ = 0) and V = U diag(v) Uᵀ,
-//! a = Uᵀθ̂, the published tilt is U diag(τ²/(τ² + v_i)) a — per
-//! eigen-direction δ̂ = τ²/(τ² + v)·r̄ — with τ² maximizing the marginal
-//! likelihood −½Σ[ln(τ² + v_i) + a_i²/(τ² + v_i)]. It is identified only
-//! when I is positive definite (both sides carry window response) and the
-//! blocks leave degrees of freedom for σ² (n > 2); otherwise the public law
-//! is kept (θ = 0) and the fit says so: no number of own fills is a gate,
-//! and nothing is extrapolated.
-use super::private_calibration::Forgetting;
+//! Hierarchical shrinkage (final design §3): θ ~ N(0, τ² 𝟙) around the
+//! public law, V = U diag(v) Uᵀ, a = Uᵀθ̂: the published tilt is
+//! U diag(τ²/(τ² + v_i)) a — per eigen-direction δ̂ = τ²/(τ² + v)·r̄ — with
+//! τ² maximizing the marginal likelihood −½Σ[ln(τ² + v_i) + a_i²/(τ² + v_i)].
+//! Identified only when both sides carry labels, I and V are positive
+//! definite; otherwise the public law (θ = 0). τ² = 0 is reported apart: an
+//! identified fit that shrinks to the public law.
+//!
+//! The statistic f·ΔM is the own fill of an event times the mid change of
+//! that same event: θ expresses the adverse selection carried by the
+//! filling event's own mark (a print that fills and moves the level); the
+//! drift after the fill is the public law's. `response_abs` reports Σ|d|
+//! per side so a response too small to identify θ is visible.
+use mm_core::learning::{Discounted, ForgettingRate};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-/// One block of overlapping label windows.
-#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+/// A matured label still able to overlap a later one: its window and
+/// u = d·e for the sandwich.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct TiltBlock {
+struct Recent {
     from_ns: u64,
     through_ns: u64,
-    labels: u64,
-    /// Labels per side (own bid, own ask) in the block.
-    sides: [u64; 2],
-    /// Σ z_k, lots × ticks.
-    pseudo: f64,
-    /// Σ d_k, lots² × ticks².
-    response: [f64; 2],
-    /// Σ (y − m) under the base (public, θ = 0) and the installed law.
-    base_error: f64,
-    corrected_error: f64,
+    score: [f64; 2],
 }
 
-/// Discounted block statistics and their η-derivatives.
+/// Discounted statistics: I (I₀₀, I₀₁, I₁₁), h, the label count, and the
+/// sandwich's S.
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Statistics {
-    /// I₀₀, I₀₁, I₁₁.
-    information: [f64; 3],
-    vector: [f64; 2],
-    squares: f64,
-    count: f64,
-    d_information: [f64; 3],
-    d_vector: [f64; 2],
-    d_squares: f64,
-    d_count: f64,
+    information: [Discounted; 3],
+    vector: [Discounted; 2],
+    count: Discounted,
+    meat: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_ns: Option<u64>,
 }
 
 impl Statistics {
-    fn discount(&mut self, now_ns: u64, eta: f64) {
+    fn discount(&mut self, now_ns: u64, forgetting: &ForgettingRate) {
         if let Some(last) = self.last_ns
             && now_ns > last
         {
             let seconds = (now_ns - last) as f64 / 1e9;
-            let rho = (-eta * seconds).exp();
+            let rho = forgetting.rho(seconds);
             if rho.is_finite() {
-                for i in 0..3 {
-                    self.d_information[i] = rho * (self.d_information[i] - seconds * self.information[i]);
-                    self.information[i] *= rho;
+                for x in self.information.iter_mut().chain(self.vector.iter_mut()).chain([&mut self.count]) {
+                    x.discount(rho, seconds);
                 }
-                for i in 0..2 {
-                    self.d_vector[i] = rho * (self.d_vector[i] - seconds * self.vector[i]);
-                    self.vector[i] *= rho;
+                for x in &mut self.meat {
+                    *x *= rho;
                 }
-                self.d_squares = rho * (self.d_squares - seconds * self.squares);
-                self.squares *= rho;
-                self.d_count = rho * (self.d_count - seconds * self.count);
-                self.count *= rho;
             }
         }
         self.last_ns = Some(self.last_ns.map_or(now_ns, |last| last.max(now_ns)));
     }
 
+    fn values<const N: usize>(x: &[Discounted; N]) -> [f64; N] {
+        x.map(|x| x.value)
+    }
+
     /// I⁻¹ when I is positive definite.
     fn inverse(&self) -> Option<[f64; 3]> {
-        let [a, b, c] = self.information;
-        let determinant = a * c - b * b;
-        (a > 0.0 && c > 0.0 && determinant > 0.0 && determinant.is_finite())
-            .then(|| [c / determinant, -b / determinant, a / determinant])
+        inverse(Self::values(&self.information))
     }
 
     fn raw(&self) -> Option<[f64; 2]> {
-        let inverse = self.inverse()?;
-        let theta = apply(inverse, self.vector);
+        let theta = apply(self.inverse()?, Self::values(&self.vector));
         theta.iter().all(|value| value.is_finite()).then_some(theta)
     }
+
+    /// ∂θ̂/∂η = I⁻¹(∂h − ∂I θ̂).
+    fn d_raw(&self, theta: [f64; 2]) -> Option<[f64; 2]> {
+        let d = self.information.map(|x| x.d_value);
+        let moved = [
+            self.vector[0].d_value - (d[0] * theta[0] + d[1] * theta[1]),
+            self.vector[1].d_value - (d[1] * theta[0] + d[2] * theta[1]),
+        ];
+        let direction = apply(self.inverse()?, moved);
+        direction.iter().all(|value| value.is_finite()).then_some(direction)
+    }
+}
+
+fn inverse([a, b, c]: [f64; 3]) -> Option<[f64; 3]> {
+    let determinant = a * c - b * b;
+    (a > 0.0 && c > 0.0 && determinant > 0.0 && determinant.is_finite())
+        .then(|| [c / determinant, -b / determinant, a / determinant])
 }
 
 fn apply([a, b, c]: [f64; 3], [x, y]: [f64; 2]) -> [f64; 2] {
     [a * x + b * y, b * x + c * y]
+}
+
+/// A B A for symmetric 2×2 A, B in (00, 01, 11) form.
+fn sandwich(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let m = |x: [f64; 3]| [[x[0], x[1]], [x[1], x[2]]];
+    let (a, b) = (m(a), m(b));
+    let mut ab = [[0.0; 2]; 2];
+    let mut out = [[0.0; 2]; 2];
+    for i in 0..2 { for j in 0..2 { for k in 0..2 { ab[i][j] += a[i][k] * b[k][j]; } } }
+    for i in 0..2 { for j in 0..2 { for k in 0..2 { out[i][j] += ab[i][k] * a[k][j]; } } }
+    [out[0][0], 0.5 * (out[0][1] + out[1][0]), out[1][1]]
 }
 
 /// The fit as published with the execution law and the Learner status.
@@ -126,19 +142,14 @@ pub(super) struct TiltFit {
     pub identified: bool,
     /// θ̂ = I⁻¹h before shrinkage.
     pub raw: Option<[f64; 2]>,
-    /// σ² of a block's pseudo-observation, (lots × ticks)².
-    pub block_variance: Option<f64>,
-    /// τ² by marginal likelihood.
-    pub between_variance: Option<f64>,
-    /// Eigenvalues v of V = σ² I⁻¹.
+    /// Eigenvalues v of the sandwich covariance V.
     pub residual_variance: Option<[f64; 2]>,
+    /// τ² by marginal likelihood; zero shrinks to the public law.
+    pub between_variance: Option<f64>,
 }
 
 impl TiltFit {
-    const PUBLIC: Self = Self {
-        tilt: [0.0; 2], identified: false, raw: None, block_variance: None,
-        between_variance: None, residual_variance: None,
-    };
+    const PUBLIC: Self = Self { tilt: [0.0; 2], identified: false, raw: None, residual_variance: None, between_variance: None };
 }
 
 /// Fill-conditional markout of one side's matured labels, paired with
@@ -163,42 +174,88 @@ pub(super) struct Markout {
 #[serde(deny_unknown_fields)]
 pub(super) struct PriceTilt {
     statistics: Statistics,
-    forgetting: Forgetting,
-    pending: VecDeque<TiltBlock>,
+    forgetting: ForgettingRate,
+    recent: VecDeque<Recent>,
     labels: u64,
-    blocks: u64,
-    blocks_per_side: [u64; 2],
-    /// Σ over closed blocks of (Σ y − m)² under the base and the installed
-    /// law: the forward comparison on the same matured blocks.
+    labels_per_side: [u64; 2],
+    /// Σ|d_s| over the labels, per side.
+    response_abs: [f64; 2],
+    /// Σ (y − m)² under the base and the installed law on the same labels,
+    /// and Σ e² of each label's forward error at the raw and at the
+    /// published fit formed before it.
     squared_error_base: f64,
     squared_error_corrected: f64,
-    /// Σ e² of each block's forward error at the fit formed before it.
-    squared_error_fit: f64,
+    squared_error_raw: f64,
+    squared_error_published: f64,
     markout: [Markout; 2],
 }
 
 impl PriceTilt {
     /// One matured label of side `side` (0 own bid, 1 own ask): window
-    /// [from, through], realized y, frozen corrected forecast m with its
-    /// response d at the frozen tilt θ⁰, and the base forecast m_base.
+    /// [from, through], filled lots, realized y, frozen corrected forecast
+    /// m with its response d at the tilt θ⁰ the forecast applied, and the
+    /// base forecast m_base.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn label(
         &mut self, side: usize, from_ns: u64, through_ns: u64, filled_lots: u64, realized: f64, corrected: f64,
-        response: [f64; 2], frozen_tilt: [f64; 2], base: Option<f64>,
+        response: [f64; 2], applied_tilt: [f64; 2], base: Option<f64>,
     ) -> bool {
-        let pseudo = realized - corrected + response[0] * frozen_tilt[0] + response[1] * frozen_tilt[1];
+        let pseudo = realized - corrected + response[0] * applied_tilt[0] + response[1] * applied_tilt[1];
         if side > 1 || !pseudo.is_finite() || response.iter().any(|value| !value.is_finite()) || through_ns < from_ns {
             return false;
         }
-        let mut sides = [0; 2];
-        sides[side] = 1;
-        let base_error = base.map_or(0.0, |base| realized - base);
-        self.insert(TiltBlock {
-            from_ns, through_ns, labels: 1, sides, pseudo, response,
-            base_error: if base_error.is_finite() { base_error } else { 0.0 },
-            corrected_error: realized - corrected,
-        });
+        self.statistics.discount(through_ns, &self.forgetting);
+        let [dx, dy] = response;
+        let raw = self.statistics.raw();
+        // Forward errors at the fits formed before this label; η moves by
+        // the raw fit's error along its η path (the published fit's error
+        // is reported beside it).
+        let error = pseudo - raw.map_or(0.0, |theta| dx * theta[0] + dy * theta[1]);
+        if let Some(theta) = raw {
+            self.squared_error_raw += error * error;
+            let published = self.fit().tilt;
+            let published_error = pseudo - (dx * published[0] + dy * published[1]);
+            self.squared_error_published += published_error * published_error;
+            if let Some(d_theta) = self.statistics.d_raw(theta) {
+                let direction = dx * d_theta[0] + dy * d_theta[1];
+                let age = self.statistics.count.mean_age();
+                self.forgetting.learn(through_ns, -error * direction, direction * direction, age, |step| {
+                    let moved = pseudo - (dx * (theta[0] + step * d_theta[0]) + dy * (theta[1] + step * d_theta[1]));
+                    0.5 * moved * moved
+                });
+            }
+        }
+        // The overlap-kernel meat: u uᵀ plus the cross terms with every
+        // retained label whose window overlaps this one.
+        let score = [dx * error, dy * error];
+        let mut meat = [score[0] * score[0], score[0] * score[1], score[1] * score[1]];
+        for held in &self.recent {
+            if held.from_ns <= through_ns && from_ns <= held.through_ns {
+                meat[0] += 2.0 * score[0] * held.score[0];
+                meat[1] += score[0] * held.score[1] + held.score[0] * score[1];
+                meat[2] += 2.0 * score[1] * held.score[1];
+            }
+        }
+        let statistics = &mut self.statistics;
+        statistics.information[0].add(dx * dx);
+        statistics.information[1].add(dx * dy);
+        statistics.information[2].add(dy * dy);
+        statistics.vector[0].add(dx * pseudo);
+        statistics.vector[1].add(dy * pseudo);
+        statistics.count.add(1.0);
+        for i in 0..3 {
+            statistics.meat[i] += meat[i];
+        }
+        let position = self.recent.partition_point(|held| held.through_ns <= through_ns);
+        self.recent.insert(position, Recent { from_ns, through_ns, score });
         self.labels = self.labels.saturating_add(1);
+        self.labels_per_side[side] = self.labels_per_side[side].saturating_add(1);
+        self.response_abs[0] += dx.abs();
+        self.response_abs[1] += dy.abs();
+        if let Some(base) = base.filter(|base| base.is_finite()) {
+            self.squared_error_base += (realized - base) * (realized - base);
+        }
+        self.squared_error_corrected += (realized - corrected) * (realized - corrected);
         let markout = &mut self.markout[side];
         markout.labels = markout.labels.saturating_add(1);
         markout.filled_labels = markout.filled_labels.saturating_add(u64::from(filled_lots > 0));
@@ -213,113 +270,41 @@ impl PriceTilt {
         true
     }
 
-
-    fn insert(&mut self, mut block: TiltBlock) {
-        let first = self.pending.partition_point(|held| held.through_ns < block.from_ns);
-        let mut end = first;
-        while let Some(held) = self.pending.get(end).filter(|held| held.from_ns <= block.through_ns) {
-            block.from_ns = block.from_ns.min(held.from_ns);
-            block.through_ns = block.through_ns.max(held.through_ns);
-            block.labels += held.labels;
-            for side in 0..2 {
-                block.sides[side] += held.sides[side];
-                block.response[side] += held.response[side];
-            }
-            block.pseudo += held.pseudo;
-            block.base_error += held.base_error;
-            block.corrected_error += held.corrected_error;
-            end += 1;
-        }
-        self.pending.drain(first..end);
-        self.pending.insert(first, block);
-    }
-
-    /// Close the blocks no immature label can still join: those ending
+    /// Drop the retained windows no later label can overlap: those ending
     /// before `earliest`, the first window start an open label can have.
-    pub(super) fn close_before(&mut self, earliest: u64) {
-        while self.pending.front().is_some_and(|block| block.through_ns < earliest) {
-            let block = self.pending.pop_front().expect("ready tilt block");
-            self.close(block);
-        }
+    pub(super) fn retire_before(&mut self, earliest: u64) {
+        self.recent.retain(|held| held.through_ns >= earliest);
     }
 
-    fn close(&mut self, block: TiltBlock) {
-        self.statistics.discount(block.through_ns, self.forgetting.per_second());
-        let [dx, dy] = block.response;
-        // The block's forward error at the fit formed before it, and its
-        // direction in η.
-        if let (Some(theta), Some(inverse)) = (self.statistics.raw(), self.statistics.inverse()) {
-            let error = block.pseudo - (dx * theta[0] + dy * theta[1]);
-            let d_info = self.statistics.d_information;
-            let moved = [
-                self.statistics.d_vector[0] - (d_info[0] * theta[0] + d_info[1] * theta[1]),
-                self.statistics.d_vector[1] - (d_info[1] * theta[0] + d_info[2] * theta[1]),
-            ];
-            let d_theta = apply(inverse, moved);
-            let direction = dx * d_theta[0] + dy * d_theta[1];
-            if error.is_finite() && direction.is_finite() {
-                self.forgetting.learn(error * direction, direction * direction);
-                self.squared_error_fit += error * error;
-            }
-        }
-        let statistics = &mut self.statistics;
-        statistics.information[0] += dx * dx;
-        statistics.information[1] += dx * dy;
-        statistics.information[2] += dy * dy;
-        statistics.vector[0] += dx * block.pseudo;
-        statistics.vector[1] += dy * block.pseudo;
-        statistics.squares += block.pseudo * block.pseudo;
-        statistics.count += 1.0;
-        self.blocks = self.blocks.saturating_add(1);
-        for side in 0..2 {
-            self.blocks_per_side[side] = self.blocks_per_side[side].saturating_add(u64::from(block.sides[side] > 0));
-        }
-        self.squared_error_base += block.base_error * block.base_error;
-        self.squared_error_corrected += block.corrected_error * block.corrected_error;
-    }
-
-    pub(super) fn blocks_per_side(&self) -> [u64; 2] {
-        self.blocks_per_side
+    pub(super) fn labels_per_side(&self) -> [u64; 2] {
+        self.labels_per_side
     }
 
     #[cfg(test)]
-    pub(super) fn open_blocks(&self) -> usize {
-        self.pending.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn forgetting(&self) -> &Forgetting {
+    pub(super) fn forgetting(&self) -> &ForgettingRate {
         &self.forgetting
     }
 
-    /// The hierarchical fit of the closed blocks (module documentation).
+    /// The hierarchical fit (module documentation).
     pub(super) fn fit(&self) -> TiltFit {
-        let statistics = &self.statistics;
-        // Both sides must carry labels: a positive definite I from one
-        // side's cross responses alone would extrapolate the other side.
-        if self.blocks_per_side.contains(&0) {
+        if self.labels_per_side.contains(&0) {
             return TiltFit::PUBLIC;
         }
+        let statistics = &self.statistics;
         let (Some(raw), Some(inverse)) = (statistics.raw(), statistics.inverse()) else {
             return TiltFit::PUBLIC;
         };
-        let freedom = statistics.count - 2.0;
-        let residual = statistics.squares - (statistics.vector[0] * raw[0] + statistics.vector[1] * raw[1]);
         let mut fit = TiltFit { raw: Some(raw), ..TiltFit::PUBLIC };
-        if !(freedom > 0.0 && residual.is_finite() && residual > 0.0) {
-            return fit;
-        }
-        let sigma2 = residual / freedom;
-        fit.block_variance = Some(sigma2);
-        let covariance = inverse.map(|value| sigma2 * value);
+        let covariance = sandwich(inverse, statistics.meat);
         let Some((values, vectors)) = symmetric_eigen(covariance) else {
             return fit;
         };
+        // The truncated kernel need not be positive definite: then no
+        // variance is identified and the public law is kept.
         if values.iter().any(|value| !(value.is_finite() && *value > 0.0)) {
             return fit;
         }
         fit.residual_variance = Some(values);
-        // a = Uᵀθ̂ with the columns of `vectors` the eigenvectors.
         let a = [0, 1].map(|i| vectors[i][0] * raw[0] + vectors[i][1] * raw[1]);
         let tau2 = between_variance(a, values);
         fit.between_variance = Some(tau2);
@@ -336,14 +321,16 @@ impl PriceTilt {
         PriceTiltStatus {
             fit: self.fit(),
             labels: self.labels,
-            blocks: self.blocks,
-            blocks_per_side: self.blocks_per_side,
-            open_blocks: self.pending.len(),
-            effective_blocks: self.statistics.count,
-            forgetting_per_second: self.forgetting.per_second(),
+            labels_per_side: self.labels_per_side,
+            retained_windows: self.recent.len(),
+            longest_retained_window_ns: self.recent.iter().map(|held| held.through_ns - held.from_ns).max().unwrap_or(0),
+            effective_labels: self.statistics.count.value,
+            response_abs: self.response_abs,
+            forgetting: self.forgetting,
             squared_error_base: self.squared_error_base,
             squared_error_corrected: self.squared_error_corrected,
-            squared_error_fit: self.squared_error_fit,
+            squared_error_raw: self.squared_error_raw,
+            squared_error_published: self.squared_error_published,
             markout: self.markout,
         }
     }
@@ -353,14 +340,16 @@ impl PriceTilt {
 pub(super) struct PriceTiltStatus {
     fit: TiltFit,
     labels: u64,
-    blocks: u64,
-    blocks_per_side: [u64; 2],
-    open_blocks: usize,
-    effective_blocks: f64,
-    forgetting_per_second: f64,
+    labels_per_side: [u64; 2],
+    retained_windows: usize,
+    longest_retained_window_ns: u64,
+    effective_labels: f64,
+    response_abs: [f64; 2],
+    forgetting: ForgettingRate,
     squared_error_base: f64,
     squared_error_corrected: f64,
-    squared_error_fit: f64,
+    squared_error_raw: f64,
+    squared_error_published: f64,
     markout: [Markout; 2],
 }
 
@@ -416,8 +405,7 @@ pub(super) fn between_variance(a: [f64; 2], v: [f64; 2]) -> f64 {
     let mut best = (likelihood(0.0), 0.0);
     for pair in points.windows(2) {
         let (mut low, mut high) = (pair[0], pair[1]);
-        let (n_low, n_high) = (numerator(low), numerator(high));
-        if !(n_low > 0.0 && n_high < 0.0) {
+        if !(numerator(low) > 0.0 && numerator(high) < 0.0) {
             continue;
         }
         loop {
@@ -440,12 +428,7 @@ pub(super) fn between_variance(a: [f64; 2], v: [f64; 2]) -> f64 {
 mod tests {
     use super::*;
 
-    fn block(from: u64, through: u64, response: [f64; 2], pseudo: f64) -> TiltBlock {
-        let side = usize::from(response[1].abs() > response[0].abs());
-        let mut sides = [0; 2];
-        sides[side] = 1;
-        TiltBlock { from_ns: from, through_ns: through, labels: 1, sides, pseudo, response, base_error: 0.0, corrected_error: 0.0 }
-    }
+    const SECOND: u64 = 1_000_000_000;
 
     /// One-dimensional check: with v the variance of the residual mean and
     /// a² > v the maximum is τ² = a² − v, otherwise 0 (δ̂ = τ²/(τ²+v)·r̄).
@@ -454,31 +437,15 @@ mod tests {
         let t = between_variance([2.0, 2.0], [1.0, 1.0]);
         assert!((t - 3.0).abs() < 1e-9, "{t}");
         assert_eq!(between_variance([0.1, -0.1], [1.0, 1.0]), 0.0);
-        // Unequal groups: the root of N(t) is a stationary point of ℓ and
-        // beats t = 0.
         let (a, v) = ([3.0, 0.5], [1.0, 0.25]);
         let t = between_variance(a, v);
         let l = |t: f64| -0.5 * (0..2).map(|i| (t + v[i]).ln() + a[i] * a[i] / (t + v[i])).sum::<f64>();
         assert!(t > 0.0 && l(t) >= l(0.0) && l(t) >= l(t * 1.01) && l(t) >= l(t * 0.99), "{t}");
     }
 
-    /// Overlapping windows form one block; disjoint ones stay apart.
-    #[test]
-    fn overlapping_label_windows_are_one_block() {
-        let mut tilt = PriceTilt::default();
-        assert!(tilt.label(0, 0, 10, 1, 1.0, 0.0, [1.0, 0.0], [0.0; 2], Some(0.0)));
-        assert!(tilt.label(1, 5, 20, 0, 0.0, 0.5, [0.0, 1.0], [0.0; 2], None));
-        assert!(tilt.label(0, 30, 40, 0, 0.0, 0.0, [1.0, 0.0], [0.0; 2], None));
-        assert_eq!(tilt.open_blocks(), 2);
-        tilt.close_before(25);
-        assert_eq!((tilt.blocks, tilt.blocks_per_side), (1, [1, 1]));
-        tilt.close_before(u64::MAX);
-        assert_eq!((tilt.blocks, tilt.blocks_per_side), (2, [2, 1]));
-    }
-
-    /// Labels frozen under a non-zero tilt enter through z = y − m + dᵀθ⁰:
-    /// noiseless labels generated at θ* = (0.3, −0.2) from different θ⁰
-    /// recover θ* in the raw fit.
+    /// Labels frozen under a non-zero applied tilt enter through
+    /// z = y − m + dᵀθ⁰: noiseless labels generated at θ* = (0.3, −0.2)
+    /// from different θ⁰ recover θ*.
     #[test]
     fn labels_frozen_under_different_tilts_recover_the_same_parameter() {
         let truth = [0.3, -0.2];
@@ -487,28 +454,71 @@ mod tests {
         for (k, response) in responses.iter().enumerate() {
             let frozen = [0.1 * k as f64, -0.05 * k as f64];
             let corrected = 0.4 * k as f64;
-            // y = m + dᵀ(θ* − θ⁰) to first order.
             let realized = corrected + response[0] * (truth[0] - frozen[0]) + response[1] * (truth[1] - frozen[1]);
             let at = 100 * k as u64;
             assert!(tilt.label(k % 2, at, at + 10, 1, realized, corrected, *response, frozen, None));
         }
-        tilt.close_before(u64::MAX);
         let raw = tilt.fit().raw.unwrap();
         assert!((raw[0] - truth[0]).abs() < 1e-9 && (raw[1] - truth[1]).abs() < 1e-9, "{raw:?}");
     }
 
-    /// The published tilt is the public law until identified, and shrinks
-    /// each eigen-direction by τ²/(τ²+v).
+    /// Continuous two-sided quoting: every label overlaps the next, the
+    /// windows never leave a gap, and the fit still updates at every label
+    /// (no chain that waits to close).
+    #[test]
+    fn a_continuous_chain_of_overlapping_labels_keeps_updating() {
+        let mut tilt = PriceTilt::default();
+        let mut fitted = 0;
+        for k in 0..60u64 {
+            let side = (k % 2) as usize;
+            let response = if side == 0 { [1.0, 0.2] } else { [0.1, 1.0] };
+            let noise = if k % 3 == 0 { 0.4 } else { -0.2 };
+            let realized = response[0] * 0.5 - response[1] * 0.5 + noise;
+            tilt.label(side, 3 * k * SECOND, (3 * k + 5) * SECOND, 1, realized, 0.0, response, [0.0; 2], None);
+            tilt.retire_before(3 * (k + 1) * SECOND);
+            fitted += usize::from(tilt.fit().raw.is_some());
+        }
+        assert!(fitted >= 58, "{fitted}");
+        // Only the windows a later label can still overlap are retained.
+        assert!(tilt.recent.len() <= 2, "{}", tilt.recent.len());
+        assert!(tilt.fit().residual_variance.is_some(), "{:?}", tilt.fit());
+    }
+
+    /// Positively correlated errors of overlapping labels widen V against
+    /// the same labels in disjoint windows: the sandwich sees the shared
+    /// path, so the published tilt shrinks more.
+    #[test]
+    fn overlap_widens_the_sandwich() {
+        let run = |overlap: bool| {
+            let mut tilt = PriceTilt::default();
+            for k in 0..40u64 {
+                let side = (k % 2) as usize;
+                let response = if side == 0 { [1.0, 0.0] } else { [0.0, 1.0] };
+                // Pairs (2j, 2j+1) share one error.
+                let shared = if (k / 2) % 2 == 0 { 1.0 } else { -0.6 };
+                let realized = response[0] * 0.8 + response[1] * 0.8 + shared;
+                let start = if overlap { 10 * (k / 2) } else { 10 * k };
+                tilt.label(side, start * SECOND, (start + 5) * SECOND, 1, realized, 0.0, response, [0.0; 2], None);
+            }
+            tilt.fit()
+        };
+        let (joint, apart) = (run(true), run(false));
+        let (vj, va) = (joint.residual_variance.unwrap(), apart.residual_variance.unwrap());
+        assert!(vj[0] + vj[1] > va[0] + va[1], "{vj:?} {va:?}");
+    }
+
+    /// The published tilt is the public law until both sides carry labels.
     #[test]
     fn the_tilt_is_public_until_identified_then_shrunk() {
         let mut tilt = PriceTilt::default();
-        tilt.close(block(0, 1, [1.0, 0.0], 1.0));
+        for k in 0..5u64 {
+            tilt.label(0, k * 10 * SECOND, (k * 10 + 1) * SECOND, 1, 1.0 + 0.1 * k as f64, 0.0, [1.0, 0.3], [0.0; 2], None);
+        }
         assert_eq!(tilt.fit().tilt, [0.0; 2]);
         assert!(!tilt.fit().identified);
-        let pseudo = [1.0, 0.8, 1.2, 0.9, 1.1, -0.5, -0.4, -0.6];
-        for (k, z) in pseudo.iter().enumerate() {
-            let response = if k < 5 { [1.0, 0.0] } else { [0.0, 1.0] };
-            tilt.close(block(10 * k as u64 + 10, 10 * k as u64 + 11, response, *z));
+        for (k, z) in [-0.5, -0.4, -0.6, -0.45].iter().enumerate() {
+            let at = (100 + 10 * k as u64) * SECOND;
+            tilt.label(1, at, at + SECOND, 1, *z, 0.0, [0.0, 1.0], [0.0; 2], None);
         }
         let fit = tilt.fit();
         assert!(fit.identified, "{fit:?}");
@@ -526,11 +536,11 @@ mod tests {
         let mut shifting = PriceTilt::default();
         for k in 0..40u64 {
             let response = if k % 2 == 0 { [1.0, 0.2] } else { [0.3, 1.0] };
-            let at = k * 1_000_000_000;
+            let at = k * SECOND;
             let truth = if k < 20 { [0.5, -0.5] } else { [-0.5, 0.5] };
             let z = |t: [f64; 2]| response[0] * t[0] + response[1] * t[1];
-            stable.close(block(at, at + 1, response, z([0.5, -0.5])));
-            shifting.close(block(at, at + 1, response, z(truth)));
+            stable.label((k % 2) as usize, at, at, 1, z([0.5, -0.5]), 0.0, response, [0.0; 2], None);
+            shifting.label((k % 2) as usize, at, at, 1, z(truth), 0.0, response, [0.0; 2], None);
         }
         assert_eq!(stable.forgetting().per_second(), 0.0);
         assert!(shifting.forgetting().per_second() > 0.0);
