@@ -87,6 +87,10 @@ pub(crate) struct Observable {
     pub orders: [Option<joint_fill::Order>; 2],
     pub in_flight: [Option<joint_fill::PendingCommand>; 2],
     pub waiting: [Option<joint_fill::DeferredCommand>; 2],
+    /// The policy memory of each side's shown order: the observable upper
+    /// bound on the lots ahead of it (`joint_fill::State::ahead_bound`);
+    /// None without a shown order or a bound for it.
+    pub ahead_bound: [Option<u64>; 2],
 }
 
 impl Observable {
@@ -116,6 +120,10 @@ impl Observable {
                 order.ahead = 0;
             }
         }
+        let ahead_bound = std::array::from_fn(|side| {
+            let order = orders[side]?;
+            core.ahead_bound[side].filter(|(key, _)| *key == order.key).map(|(_, lots)| lots)
+        });
         Self {
             condition: core.market,
             inventory,
@@ -126,6 +134,59 @@ impl Observable {
             orders,
             in_flight: core.pending,
             waiting: core.deferred,
+            ahead_bound,
+        }
+    }
+
+    /// The deterministic transition of the policy memory at an event the
+    /// Trader observes (maintainer decision of 2026-12-09: the minimal
+    /// observable memory of a belief that moves future action values). Per
+    /// side, with the order the Trader sees working there:
+    /// - the external lots it can compute at the order's price, displayed
+    ///   less its own believed remainder (the external lots less its own
+    ///   unreported fills there), at the best (`touch_lots`) or at the
+    ///   tracked level behind it (`own_level`);
+    /// - the bound becomes the running minimum of those lots since the
+    ///   Trader first saw this order generation working (later arrivals
+    ///   join behind it, so the lots ahead only fall and every displayed
+    ///   external quantity at the price bounds them); a level it cannot see
+    ///   leaves the bound as it was;
+    /// - while a command on the order is in flight the Trader cannot tell
+    ///   whether the order still works, so the bound is kept unchanged; a
+    ///   side with no order it sees, or another generation, has no bound
+    ///   of the old one.
+    /// It reads no latent coordinate: queue positions, command phases,
+    /// hidden effects and unreported fills enter only through what the
+    /// Trader sees, so observation-equivalent latent states keep equal
+    /// memories.
+    pub(crate) fn observe(core: &mut State, tick_atoms: i64) {
+        let view = Self::of(&ModelState { core: *core, phase: [0; 2] });
+        for side in 0..2 {
+            let Some(order) = view.orders[side] else {
+                let in_flight_on_bound = core.pending[side].zip(core.ahead_bound[side])
+                    .is_some_and(|(command, (key, _))| command.key.id == key.id);
+                if !in_flight_on_bound {
+                    core.ahead_bound[side] = None;
+                }
+                continue;
+            };
+            let at_best = core.economic_bbo_atoms
+                .zip(order.price_ticks.checked_mul(tick_atoms))
+                .is_some_and(|(bbo, price)| bbo[side] == price);
+            let displayed = core.own_level[side]
+                .filter(|level| level.price_ticks == order.price_ticks).map(|level| level.lots)
+                .or_else(|| core.touch_lots[side].filter(|_| at_best));
+            let unreported = core.unreported[side]
+                .filter(|unreported| unreported.view.key.id == order.key.id)
+                .map_or(0, |unreported| unreported.lots);
+            let seen = displayed.map(|lots| lots.saturating_sub(unreported));
+            let previous = core.ahead_bound[side].filter(|(key, _)| *key == order.key).map(|(_, lots)| lots);
+            core.ahead_bound[side] = match (previous, seen) {
+                (Some(bound), Some(lots)) => Some((order.key, bound.min(lots))),
+                (Some(bound), None) => Some((order.key, bound)),
+                (None, Some(lots)) => Some((order.key, lots)),
+                (None, None) => None,
+            };
         }
     }
 }
@@ -556,6 +617,7 @@ fn apply_mark(
     let phase = mark.phase.unwrap_or(from.phase);
     next.market = mark.condition;
     if mark.observed {
+        Observable::observe(&mut next, economics.tick_atoms);
         let view = Observable::of(&ModelState::normalized(next, phase, None));
         for change in policy.react(&view)? {
             if !matches!(change, Change::Send { .. } | Change::Abandon { .. }) {
@@ -890,6 +952,7 @@ pub(crate) mod tests {
             awaiting_receipt: [None; 2],
             sent_ns: [None; 2],
             unreported: [None; 2],
+            ahead_bound: [None; 2],
             fills: [0; 2],
             inventory: 0,
             booked_funding: None,
@@ -1177,5 +1240,52 @@ pub(crate) mod tests {
             });
             assert_eq!(Observable::of(&sent), Observable::of(&taken));
         }
+    }
+
+    /// The policy memory is the running minimum of the external lots the
+    /// Trader sees at its order's price: it falls with what is displayed,
+    /// never rises, ignores the latent queue position, keeps its value
+    /// while a command on the order is in flight, and restarts for another
+    /// generation. Two latent states with the same observations (different
+    /// true lots ahead) keep the same memory and the same view.
+    #[test]
+    fn policy_memory_moves_only_with_observations() {
+        let order = joint_fill::Order { key: OrderKey { id: 7, generation: 1 }, price_ticks: 100, ahead: 3, remaining: 2 };
+        let mut state = base();
+        state.core.orders[0] = Some(order);
+        state.core.touch_lots = [Some(9), None];
+        let mut other = state;
+        other.core.orders[0] = Some(joint_fill::Order { ahead: 8, ..order });
+        for core in [&mut state.core, &mut other.core] {
+            Observable::observe(core, 1);
+        }
+        assert_eq!(state.core.ahead_bound[0], Some((order.key, 9)));
+        assert_eq!(Observable::of(&state), Observable::of(&other));
+        // Displayed lots fall to 5, then rise to 12: the bound is 5.
+        state.core.touch_lots[0] = Some(5);
+        Observable::observe(&mut state.core, 1);
+        state.core.touch_lots[0] = Some(12);
+        Observable::observe(&mut state.core, 1);
+        assert_eq!(Observable::of(&state).ahead_bound[0], Some(5));
+        // Own unreported fills of 2 at the level: the Trader computes 12 − 2.
+        state.core.touch_lots[0] = Some(4);
+        state.core.unreported[0] = Some(joint_fill::Unreported { view: order, lots: 2 });
+        Observable::observe(&mut state.core, 1);
+        assert_eq!(state.core.ahead_bound[0], Some((order.key, 2)));
+        state.core.unreported[0] = None;
+        // A cancel in flight: the order is hidden, the bound is kept.
+        state.core.pending[0] = Some(joint_fill::PendingCommand {
+            id: 3, kind: joint_fill::CommandKind::Cancel, key: order.key, replacement: None,
+        });
+        state.core.touch_lots[0] = Some(1);
+        Observable::observe(&mut state.core, 1);
+        assert_eq!(state.core.ahead_bound[0], Some((order.key, 2)));
+        assert_eq!(Observable::of(&state).ahead_bound[0], None);
+        // Another generation seen working: its own bound from what is shown.
+        state.core.pending[0] = None;
+        state.core.orders[0] = Some(joint_fill::Order { key: OrderKey { id: 7, generation: 2 }, ..order });
+        state.core.touch_lots[0] = Some(6);
+        Observable::observe(&mut state.core, 1);
+        assert_eq!(state.core.ahead_bound[0], Some((OrderKey { id: 7, generation: 2 }, 6)));
     }
 }

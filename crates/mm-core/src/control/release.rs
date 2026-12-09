@@ -528,7 +528,7 @@ mod tests {
         let order = Order { key: OrderKey { id: 4, generation: 2 }, price_ticks: 100, ahead: 0, remaining: 1 };
         let observed = |inventory, orders| Observable {
             condition: 0, inventory, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2], own_level: [None; 2], official_mark_exact_atoms: None,
-            orders, in_flight: [None; 2], waiting: [None; 2],
+            orders, in_flight: [None; 2], waiting: [None; 2], ahead_bound: [None; 2],
         };
         let changes = DisposalPolicy.react(&observed(2, [Some(order), None])).unwrap();
         assert!(matches!(changes.as_slice(), [Change::Send { side: 0, command }]

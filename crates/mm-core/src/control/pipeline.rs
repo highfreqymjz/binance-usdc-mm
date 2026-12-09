@@ -264,6 +264,13 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         awaiting_receipt,
         sent_ns: [None; 2],
         unreported: [None; 2],
+        // The Core's observable bound on the lots ahead of each working
+        // order: the policy memory at the cut (`Observable::observe`).
+        ahead_bound: std::array::from_fn(|side| {
+            let order = orders[side]?;
+            let (belief, _) = queue_orders[side]?;
+            belief.same_level_ahead_lots.map(|lots| (order.key, u64::try_from(lots.max(0)).unwrap_or(0)))
+        }),
         fills: [0; 2],
         inventory: cut.inventory_lots,
         booked_funding: None,
