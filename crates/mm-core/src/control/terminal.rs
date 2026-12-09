@@ -694,6 +694,7 @@ impl TerminalExitRow {
                             }
                         };
                         if *execution_id == 0 || *signed_lots == 0
+                            || ledger.lookup_trade(*execution_id)?.is_some()
                             || execution_fees.insert(*execution_id, pending_fee).is_some()
                         {
                             return Err("invalid or repeated terminal execution".into());
@@ -1319,6 +1320,14 @@ impl TerminalExitEvidence {
     pub(crate) fn validate(&self, lattice: &std::ops::RangeInclusive<i64>, operating_end_ns: u64) -> Result<()> {
         self.scope.validate()?;
         self.opening_mark_money_per_lot.validate()?;
+        for (opening_identity, value) in &self.state_values {
+            if !is_sha256(opening_identity) {
+                return Err("Unknown: terminal value has an invalid opening-state identity".into());
+            }
+            if let Some(value) = value {
+                value.validate()?;
+            }
+        }
         if self.scope.operating_end_ns != operating_end_ns
             || self.opening_mark_money_per_lot.lower <= 0.0
             || self.covered_until_ns < self.scope.disposal_cutoff_ns

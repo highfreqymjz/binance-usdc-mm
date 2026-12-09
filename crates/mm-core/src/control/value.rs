@@ -64,7 +64,7 @@ fn ln_gamma(z: f64) -> (f64, f64) {
 
 /// Poisson(x) probability of k, x > 0, and an upper bound on its relative
 /// error.
-fn poisson_pmf(k: u64, x: f64) -> (f64, f64) {
+pub(crate) fn poisson_pmf(k: u64, x: f64) -> (f64, f64) {
     let (ln_factorial, factorial_error) = ln_gamma(k as f64 + 1.0);
     let k_ln_x = k as f64 * x.ln();
     let exponent = k_ln_x - x - ln_factorial;

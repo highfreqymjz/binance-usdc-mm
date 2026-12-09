@@ -421,8 +421,8 @@ pub(crate) fn stage(
         if base.apply_change(send_ns, joint_fill::Change::Send { side, command })?.is_some() {
             return Err("a model Send produced a fill".into());
         }
-        immediate.resources[super::kernel::generator::REQUESTS] =
-            immediate.resources[super::kernel::generator::REQUESTS].add(Interval::point(1.0))?;
+        immediate.resources[super::reward::REQUESTS] =
+            immediate.resources[super::reward::REQUESTS].add(Interval::point(1.0))?;
     }
     // A command sent now starts its answer law at age 0: its age-0 atom is
     // answered on sending.

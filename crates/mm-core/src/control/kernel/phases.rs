@@ -31,6 +31,17 @@ pub(crate) struct Phase {
     pub advance: f64,
 }
 
+/// The hidden phase posterior of an unanswered command.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Posterior {
+    pub phases: Vec<f64>,
+    /// P(unanswered by the age), the age-0 atom included.
+    pub survival: f64,
+    /// Total-variation bound of the normalized posterior's truncation and
+    /// rounding.
+    pub error: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PhaseLaw {
     /// Answer probability by outcome on sending (an atom at age 0).
@@ -144,6 +155,66 @@ impl PhaseLaw {
         Ok(Self { immediate, phases, breakpoints: kept_breakpoints })
     }
 
+    /// §3 filtering of a command still unanswered at `age` seconds after
+    /// its send: p ← p exp(aD₀)/(p exp(aD₀)1) from entry into the first
+    /// phase (the age-0 atom is excluded by the conditioning), D₀ the
+    /// sub-generator of no answer (−total rate on the diagonal, ageing on
+    /// the superdiagonal). Computed by uniformization, P = I + D₀/Λ with Λ
+    /// the largest total rate, v = Σ_n Pois(n; Λa) e₁Pⁿ; the Poisson mass
+    /// past the last term bounds the omitted part (every e₁Pⁿ has mass at
+    /// most one). A zero unanswered probability is a law that does not
+    /// support the fact.
+    pub(crate) fn unanswered_posterior(&self, age: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Posterior> {
+        if !(age.is_finite() && age >= 0.0) || self.phases.is_empty() {
+            return Err("invalid command age or empty phase law".into());
+        }
+        let totals: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum::<f64>() + phase.advance).collect();
+        let rate = totals.iter().fold(0.0_f64, |most, total| most.max(*total));
+        let k = self.phases.len();
+        let not_immediate = 1.0 - self.immediate.iter().sum::<f64>();
+        let mut current = vec![0.0; k];
+        current[0] = 1.0;
+        if age == 0.0 || rate == 0.0 {
+            return Ok(Posterior { phases: current, survival: not_immediate, error: 0.0 });
+        }
+        let mean = rate * age;
+        let mut tails = crate::control::value::PoissonTails::new(mean)?;
+        let mut accumulated = vec![0.0; k];
+        let mut n: u64 = 0;
+        loop {
+            work.charge(k)?;
+            let (weight, _) = crate::control::value::poisson_pmf(n, mean);
+            let tail = tails.advance()?;
+            for (target, value) in accumulated.iter_mut().zip(&current) {
+                *target += weight * value;
+            }
+            let mass: f64 = accumulated.iter().sum();
+            let omitted = tail.survival + tail.survival_error;
+            if (n as f64) >= mean && (omitted <= f64::EPSILON * mass || omitted < f64::MIN_POSITIVE) {
+                if !(mass > 0.0) {
+                    return Err("command answer law does not support an unanswered command at this age".into());
+                }
+                let rounding = 8.0 * f64::EPSILON * (n as f64 + 1.0);
+                let posterior: Vec<f64> = accumulated.iter().map(|value| value / mass).collect();
+                return Ok(Posterior {
+                    phases: posterior,
+                    survival: mass * not_immediate,
+                    error: (2.0 * omitted / mass + rounding).min(2.0),
+                });
+            }
+            // current ← current P.
+            let mut next = vec![0.0; k];
+            for phase in 0..k {
+                next[phase] += current[phase] * (1.0 - totals[phase] / rate);
+                if phase + 1 < k {
+                    next[phase + 1] += current[phase] * self.phases[phase].advance / rate;
+                }
+            }
+            current = next;
+            n = n.checked_add(1).ok_or("uniformization step overflow")?;
+        }
+    }
+
     /// P(answered within phase k | entered) and the mean stay, from the
     /// rates: the two quantities the construction preserves.
     pub(crate) fn phase_moments(&self, phase: usize) -> Option<(f64, f64)> {
@@ -227,6 +298,27 @@ mod tests {
         assert!((stay_coarse - (s0 + (1.0 - q0) * s1)).abs() < 1e-15);
         // Fully resolved at the last point: no tail bound needed, no ageing out.
         assert_eq!(coarse.phases.last().unwrap().advance, 0.0);
+    }
+
+    /// Two phases with total rates 2 and 1 and ageing 1 out of the first:
+    /// e₁exp(aD₀) = (e^{−2a}, e^{−a} − e^{−2a}) exactly.
+    #[test]
+    fn unanswered_posterior_matches_the_matrix_exponential() {
+        let phases = PhaseLaw {
+            immediate: [0.1, 0.0, 0.0],
+            phases: vec![Phase { answer: [1.0, 0.0, 0.0], advance: 1.0 }, Phase { answer: [0.75, 0.0, 0.25], advance: 0.0 }],
+            breakpoints: vec![0.5],
+        };
+        for age in [0.0, 0.3, 1.7, 40.0] {
+            let posterior = phases.unanswered_posterior(age, &mut usize::MAX.clone()).unwrap();
+            let exact = [(-2.0 * age).exp(), (-age).exp() - (-2.0 * age).exp()];
+            let mass = exact[0] + exact[1];
+            assert!((posterior.survival - 0.9 * mass).abs() <= 1e-12 * mass.max(1e-300), "{age}");
+            for phase in 0..2 {
+                assert!((posterior.phases[phase] - exact[phase] / mass).abs() < 1e-12, "{age} {phase}");
+            }
+            assert!(posterior.error < 1e-12);
+        }
     }
 
     #[test]

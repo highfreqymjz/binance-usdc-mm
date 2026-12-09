@@ -195,12 +195,17 @@ impl<'a> ProductionLaw<'a> {
         if response.market_parameters_sha256 != model.market.parameters_sha256 {
             return Err("conditional price response belongs to another frozen market law".into());
         }
+        // Only trade channels have a joint mark in the model state. A book,
+        // reference or Mark channel changes coordinates the state does not
+        // carry (the visible depth), and a book removal would count the
+        // queue-ahead removal law a second time: Unknown, not a mapping.
         let aggressor = model.market.parameters.channels.iter().map(|channel| {
             match channel.kind {
-                crate::joint::hawkes::EventKind::ConsumeAsk => 1,
-                crate::joint::hawkes::EventKind::ConsumeBid => -1,
+                crate::joint::hawkes::EventKind::ConsumeAsk => Ok(1),
+                crate::joint::hawkes::EventKind::ConsumeBid => Ok(-1),
+                kind => Err(format!("Unknown: Hawkes channel {kind:?} has no joint mark in the model state")),
             }
-        }).collect::<Vec<_>>();
+        }).collect::<Result<Vec<_>>>()?;
         let queue = model.execution.queue_removal.as_ref();
         let phases = [
             crate::control::model::CommandOperation::Post,
