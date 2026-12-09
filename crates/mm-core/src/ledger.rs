@@ -706,4 +706,89 @@ mod tests {
         assert_eq!(booked.new_cash_ids(&completed).count(), 0);
         Ok(())
     }
+
+    fn fill(id: u64, side: i64, quantity: i64, price: i64, fee: Option<i128>) -> Trade {
+        Trade {
+            symbol: "TEST".into(), id, native_trade_id: Some(id), managed_order_id: Some(1),
+            managed_order_generation: None, side, quantity, price, maker: Some(true),
+            execution_ms: Some(id), fee, fee_residual: 0,
+        }
+    }
+
+    /// Funding cash is booked once per native income identity, whatever
+    /// the replay; a historical Special settlement keeps its own identity
+    /// and amount and is trading cash, never merged into the Regular row.
+    /// The same identity with another amount is a conflict, not a rebook.
+    #[test]
+    fn funding_cash_is_booked_once_per_native_identity() -> Result<()> {
+        let mut ledger = Ledger::new("TEST".into(), 1_000);
+        ledger.cash_event("venue:income:FUNDING_FEE:71".into(), -3, 0)?;
+        ledger.cash_event("venue:income:FUNDING_FEE:71".into(), -3, 0)?;
+        ledger.cash_event("venue:income:SPECIAL_FUNDING_FEE:72".into(), -5, 0)?;
+        ledger.cash_event("venue:income:SPECIAL_FUNDING_FEE:72".into(), -5, 0)?;
+        assert_eq!(ledger.cash_product_atoms, 992);
+        assert_eq!(ledger.cash_event_count(), 2);
+        assert!(ledger.cash_event("venue:income:FUNDING_FEE:71".into(), -4, 0).is_err());
+        assert_eq!(ledger.trading_cash(0)?, 992);
+        Ok(())
+    }
+
+    /// A fill whose fee arrives late books its cash and position at once;
+    /// the late fee books once and completes the fill, and the missing-fee
+    /// count that blocks contingent valuation returns to zero.
+    #[test]
+    fn a_late_fee_is_booked_once_and_completes_the_fill() -> Result<()> {
+        let mut ledger = Ledger::new("TEST".into(), 1_000);
+        assert_eq!(ledger.trade(fill(5, 1, 2, 30, None))?, 2);
+        assert_eq!((ledger.position, ledger.cash_product_atoms, ledger.missing_fees()), (2, 940, 1));
+        assert_eq!(ledger.trade(fill(5, 1, 2, 30, Some(1)))?, 0);
+        assert_eq!(ledger.trade(fill(5, 1, 2, 30, Some(1)))?, 0);
+        assert_eq!((ledger.position, ledger.cash_product_atoms, ledger.missing_fees()), (2, 939, 0));
+        assert!(ledger.trade(fill(5, 1, 2, 30, Some(2))).is_err());
+        // A partial fill of another execution is its own identity.
+        assert_eq!(ledger.trade(fill(6, -1, 1, 31, Some(1)))?, -1);
+        assert_eq!((ledger.position, ledger.cash_product_atoms), (1, 969));
+        Ok(())
+    }
+
+    /// Capital flows move the cash but not the trading wealth the loss
+    /// budget is measured on: a deposit does not reset consumed loss, a
+    /// withdrawal is not a loss.
+    #[test]
+    fn capital_flows_do_not_reset_the_consumed_loss() -> Result<()> {
+        let mut ledger = Ledger::new("TEST".into(), 1_000);
+        ledger.trade(fill(1, 1, 1, 100, Some(0)))?;
+        ledger.trade(fill(2, -1, 1, 90, Some(0)))?;
+        let before = ledger.trading_wealth(90, 0)?;
+        ledger.cash_flow("deposit".into(), 500, 0, true)?;
+        assert_eq!(ledger.trading_wealth(90, 0)?, before);
+        assert_eq!(ledger.risk_wealth(90, 0)?, before + 500);
+        ledger.cash_flow("withdrawal".into(), -200, 0, true)?;
+        assert_eq!(ledger.trading_wealth(90, 0)?, before);
+        assert_eq!(before, 990);
+        Ok(())
+    }
+
+    /// Recovery: the serialized ledger restores the same position, cash,
+    /// fee completion and capital classification, so replay after restart
+    /// neither rebooks nor forgets cash.
+    #[test]
+    fn recovery_restores_the_same_booked_economics() -> Result<()> {
+        let mut ledger = Ledger::new("TEST".into(), 1_000);
+        ledger.trade(fill(5, 1, 2, 30, None))?;
+        ledger.cash_event("venue:income:FUNDING_FEE:9".into(), -2, 7)?;
+        ledger.cash_flow("deposit".into(), 50, 0, true)?;
+        let restored: Ledger = serde_json::from_str(&serde_json::to_string(&ledger).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            (restored.position, restored.cash_product_atoms, restored.missing_fees(), restored.fee_residual()),
+            (ledger.position, ledger.cash_product_atoms, ledger.missing_fees(), ledger.fee_residual()),
+        );
+        assert_eq!(restored.trading_wealth(30, 0)?, ledger.trading_wealth(30, 0)?);
+        let mut replayed = restored.clone();
+        replayed.trade(fill(5, 1, 2, 30, None))?;
+        replayed.cash_event("venue:income:FUNDING_FEE:9".into(), -2, 7)?;
+        assert_eq!(replayed.cash_product_atoms, ledger.cash_product_atoms);
+        Ok(())
+    }
 }

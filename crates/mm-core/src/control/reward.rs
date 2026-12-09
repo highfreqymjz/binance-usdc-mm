@@ -15,7 +15,7 @@ use super::interval::Interval;
 use crate::{
     RESIDUAL_DECIMALS, Result,
     contracts::Contract,
-    facts::{MARK_EXACT_SCALE, OfficialMark, settled_funding_rate},
+    facts::{MARK_EXACT_SCALE, OfficialMark},
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,12 +82,6 @@ impl AccountingMark {
         Self::from_exact_atoms(mark.exact_atoms()?)
     }
 
-    pub(crate) fn margin_atoms(self) -> Result<i64> {
-        let rounded = self.0 / MARK_ATOM_SCALE + i128::from(self.0 % MARK_ATOM_SCALE != 0);
-        i64::try_from(rounded)
-            .map_err(|_| "Official Mark margin price exceeds native precision".into())
-    }
-
     pub(crate) fn inventory_value(self, contract: &Contract, position_atoms: i64) -> Result<Interval> {
         position_value(contract, position_atoms, self.0, MARK_ATOM_SCALE)
     }
@@ -99,11 +93,6 @@ impl AccountingMark {
         self.inventory_value(contract, position_atoms)?.mul(rate)?.scale(-1.0)
     }
 
-    pub(crate) fn settled_funding_cash(
-        self, contract: &Contract, position_atoms: i64, rate_atoms: i128,
-    ) -> Result<Interval> {
-        self.funding_cash(contract, position_atoms, settled_funding_rate(rate_atoms)?)
-    }
 }
 
 /// The common X/M position basis at one cut. Flat inventory has zero basis
@@ -294,49 +283,6 @@ pub struct ValueVector {
     pub resources: ResourceVector,
 }
 impl ValueVector {
-    pub(super) fn conditional_mixture_with<'a, I>(branches: I, scratch: &mut MixtureScratch) -> Result<Self>
-    where
-        I: Iterator<Item = (Interval, &'a Self)> + Clone,
-    {
-        validate_mixture_mass_iter(branches.clone())?;
-        for (_, value) in branches.clone() {
-            value.validate()?;
-        }
-        Self::validated_conditional_mixture(branches, scratch)
-    }
-
-    /// The same mixture for callers that already validated the probability
-    /// mass of this exact branch law and every branch value.
-    pub(super) fn validated_conditional_mixture<'a, I>(branches: I, scratch: &mut MixtureScratch) -> Result<Self>
-    where
-        I: Iterator<Item = (Interval, &'a Self)> + Clone,
-    {
-        let mut supported = branches.clone().filter(|(p, _)| p.upper > 0.0);
-        let first = supported.next().ok_or("conditional mixture has no supported outcome")?;
-        let mut binary = None;
-        match (supported.next(), supported.next()) {
-            (None, _) => return Ok(first.1.clone()),
-            (Some((p, second)), None) => {
-                binary = Some((BinaryMixture::new(first.0, p)?, first.1, second));
-            }
-            _ => {}
-        }
-        let mut mix = |component: &dyn Fn(&Self) -> Interval| {
-            match binary {
-                Some((weights, left, right)) => weights.enclose(component(left), component(right)),
-                None => scratch.mix(branches.clone(), component),
-            }
-        };
-        Ok(Self {
-            profit: mix(&|value| value.profit)?,
-            running_risk: mix(&|value| value.running_risk)?,
-            resources: [
-                mix(&|value| value.resources[REQUESTS])?,
-                mix(&|value| value.resources[CAPITAL_SECONDS])?,
-            ],
-        })
-    }
-
     pub fn zero() -> Self {
         let zero = Interval::point(0.0);
         Self {
@@ -563,245 +509,6 @@ impl MakerFee {
     }
 }
 
-#[derive(Default)]
-pub(super) struct MixtureScratch {
-    endpoints: Vec<(Interval, f64)>,
-    suffix_mass: Vec<f64>,
-}
-
-impl MixtureScratch {
-
-
-    fn mix<T, I>(&mut self, branches: I, component: impl Fn(T) -> Interval + Copy) -> Result<Interval>
-    where
-        I: Iterator<Item = (Interval, T)> + Clone,
-    {
-        mixture_component_iter(branches, component, &mut self.endpoints, &mut self.suffix_mass)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct BinaryMixture {
-    left_upper: f64,
-    right_upper: f64,
-}
-
-impl BinaryMixture {
-    fn new(left: Interval, right: Interval) -> Result<Self> {
-        let one = Interval::point(1.0);
-        Ok(Self {
-            left_upper: left.upper.min(one.sub(Interval::point(right.lower))?.upper),
-            right_upper: right.upper.min(one.sub(Interval::point(left.lower))?.upper),
-        })
-    }
-
-    fn enclose(self, left: Interval, right: Interval) -> Result<Interval> {
-        // The minimum puts the largest feasible mass on the cheaper
-        // endpoint. Negating the upper endpoints gives the maximum.
-        let minimum = |a: f64, b: f64| -> Result<f64> {
-            let (low, high, mass) = if a <= b {
-                (a, b, self.left_upper)
-            } else {
-                (b, a, self.right_upper)
-            };
-            let low = Interval::point(low);
-            let high = Interval::point(high);
-            Ok(high.sub(high.sub(low)?.scale(mass)?)?.lower.max(low.lower))
-        };
-        Interval::new(minimum(left.lower, right.lower)?, -minimum(-left.upper, -right.upper)?)
-    }
-}
-
-/// How far a sum of `count` branch probabilities, each a computed binary64
-/// point, can stand from one by rounding alone: one unit in the last place
-/// of one per term (each term carries at most half of it, its sum at most
-/// another half). The one rule for every check that a point law's branches
-/// sum to one (this module's mixtures, the terminal point disposal).
-pub fn branch_mass_tolerance(count: usize) -> f64 {
-    f64::EPSILON * count as f64
-}
-
-pub(super) fn validate_mixture_mass_iter<T, I>(branches: I) -> Result<()>
-where
-    I: Iterator<Item = (Interval, T)> + Clone,
-{
-    let mut lower_mass = Interval::point(0.0);
-    let mut upper_mass = Interval::point(0.0);
-    let mut count = 0usize;
-    for (probability, _) in branches.clone() {
-        count += 1;
-        probability.validate()?;
-        if probability.lower < 0.0 || probability.upper > 1.0 {
-            return Err("invalid conditional branch probability".into());
-        }
-        lower_mass = lower_mass.add(Interval::point(probability.lower))?;
-        upper_mass = upper_mass.add(Interval::point(probability.upper))?;
-    }
-    use std::cmp::Ordering::{Greater, Less};
-    // Exactly, then within the rounding of the terms themselves.
-    let tolerance = branch_mass_tolerance(count);
-    let above = lower_mass.lower > 1.0 || (lower_mass.upper > 1.0
-        && exact_mass_cmp_one(branches.clone().map(|(p, _)| p.lower)) == Greater);
-    let below = upper_mass.upper < 1.0 || (upper_mass.lower < 1.0
-        && exact_mass_cmp_one(branches.map(|(p, _)| p.upper)) == Less);
-    if (above && lower_mass.lower - 1.0 > tolerance) || (below && 1.0 - upper_mass.upper > tolerance) {
-        return Err("conditional branch probabilities cannot sum to one".into());
-    }
-    Ok(())
-}
-
-/// Compare a sum of validated binary64 probabilities to one exactly.
-fn exact_mass_cmp_one(probabilities: impl Iterator<Item = f64>) -> std::cmp::Ordering {
-    use std::cmp::Ordering::Greater;
-    // Units of 2^-1074 make every probability integral. One occupies bit
-    // 1074, and the first sum above one fits before the next 64-bit limb.
-    const ONE_TOP: u64 = 1 << (1074 - 16 * 64);
-    let mut mass = [0u64; 17];
-    for probability in probabilities.filter(|&p| p != 0.0) {
-        let bits = probability.to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as usize;
-        let fraction = bits & ((1 << 52) - 1);
-        let significand = if exponent == 0 { fraction } else { fraction | (1 << 52) };
-        let shift = exponent.saturating_sub(1);
-        let index = shift / 64;
-        let shifted = u128::from(significand) << (shift % 64);
-        let sum = u128::from(mass[index]) + shifted;
-        mass[index] = sum as u64;
-        let mut carry = (sum >> 64) as u64;
-        for limb in &mut mass[index + 1..] {
-            if carry == 0 {
-                break;
-            }
-            let (next, overflow) = limb.overflowing_add(carry);
-            *limb = next;
-            carry = u64::from(overflow);
-        }
-        if mass[16] > ONE_TOP {
-            return Greater;
-        }
-    }
-    mass[16].cmp(&ONE_TOP).then_with(|| mass[..16].iter().any(|&limb| limb != 0).cmp(&false))
-}
-
-fn mixture_component_iter<T, I>(
-    branches: I,
-    component: impl Fn(T) -> Interval + Copy,
-    endpoints: &mut Vec<(Interval, f64)>,
-    suffix_mass: &mut Vec<f64>,
-) -> Result<Interval>
-where
-    I: Iterator<Item = (Interval, T)> + Clone,
-{
-    let supported = || branches.clone().filter(|(probability, _)| probability.upper > 0.0);
-    let support = supported().map(|(_, value)| component(value)).reduce(Interval::hull)
-        .ok_or("conditional mixture has no supported outcome")?;
-    if support.lower == support.upper {
-        return Ok(support);
-    }
-    endpoints.clear();
-    endpoints.extend(supported().map(|(p, value)| (p, component(value).lower)));
-    suffix_mass.resize(endpoints.len(), 0.0);
-    let lower = minimum_mixture(endpoints, suffix_mass)?;
-    endpoints.clear();
-    endpoints.extend(supported().map(|(p, value)| (p, -component(value).upper)));
-    suffix_mass.resize(endpoints.len(), 0.0);
-    let upper = -minimum_mixture(endpoints, suffix_mass)?;
-    Interval::new(lower.max(support.lower), upper.min(support.upper))
-}
-
-/// For sorted endpoints, the minimum allocates as much mass as feasible
-/// to every prefix. Summation by parts expresses the expectation via those
-/// prefix masses, so each rounding error can be directed outwards.
-fn minimum_mixture(
-    endpoints: &mut [(Interval, f64)],
-    suffix_mass: &mut [f64],
-) -> Result<f64> {
-    endpoints.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-    minimum_mixture_sorted(endpoints, suffix_mass)
-}
-
-fn minimum_mixture_sorted(endpoints: &[(Interval, f64)], suffix_mass: &mut [f64]) -> Result<f64> {
-    // The same outward-rounded interval operations as Interval, including
-    // their exact zero and unit shortcuts, on endpoints that are already
-    // validated. A non-finite intermediate leaves a non-finite result.
-    let zero = RawInterval(0.0, 0.0);
-    let mut mandatory = zero;
-    for ((probability, _), suffix) in endpoints.iter().zip(suffix_mass.iter_mut()).rev() {
-        *suffix = mandatory.0;
-        mandatory = mandatory.add(RawInterval::point(probability.lower));
-    }
-    let mut capacity = zero;
-    let last = endpoints.last().ok_or("empty mixture")?.1;
-    let mut minimum = RawInterval::point(last);
-    for (index, adjacent) in endpoints.windows(2).enumerate() {
-        let [(probability, left), (_, right)] = adjacent else {
-            return Err("invalid mixture endpoint window".into());
-        };
-        capacity = capacity.add(RawInterval::point(probability.upper));
-        let available = RawInterval::point(1.0).sub(RawInterval::point(suffix_mass[index]));
-        let mass = capacity.1.min(available.1).clamp(0.0, 1.0);
-        if !capacity.1.is_finite() || !available.1.is_finite() {
-            return Err("invalid cell interval".into());
-        }
-        let gap = RawInterval::point(*right).sub(RawInterval::point(*left));
-        minimum = minimum.sub(gap.mul(RawInterval::point(mass)));
-    }
-    if !(minimum.0.is_finite() && minimum.1.is_finite() && mandatory.0.is_finite() && mandatory.1.is_finite()) {
-        return Err("invalid cell interval".into());
-    }
-    Ok(minimum.0)
-}
-
-/// Interval arithmetic without per-operation validation, for the mixture
-/// inner loop. Each operation matches the corresponding Interval method.
-#[derive(Clone, Copy, PartialEq)]
-struct RawInterval(f64, f64);
-
-impl RawInterval {
-    #[inline]
-    fn point(value: f64) -> Self {
-        Self(value, value)
-    }
-    #[inline]
-    fn is_zero(self) -> bool {
-        self.0 == 0.0 && self.1 == 0.0
-    }
-    #[inline]
-    fn add(self, other: Self) -> Self {
-        if self.is_zero() {
-            return other;
-        }
-        if other.is_zero() {
-            return self;
-        }
-        Self((self.0 + other.0).next_down(), (self.1 + other.1).next_up())
-    }
-    #[inline]
-    fn sub(self, other: Self) -> Self {
-        if self.0 == self.1 && self == other {
-            return Self(0.0, 0.0);
-        }
-        self.add(Self(-other.1, -other.0))
-    }
-    #[inline]
-    fn mul(self, other: Self) -> Self {
-        if self.is_zero() || other.is_zero() {
-            return Self(0.0, 0.0);
-        }
-        if self == Self(1.0, 1.0) {
-            return other;
-        }
-        if other == Self(1.0, 1.0) {
-            return self;
-        }
-        let products = [self.0 * other.0, self.0 * other.1, self.1 * other.0, self.1 * other.1];
-        Self(
-            products.iter().copied().fold(f64::INFINITY, f64::min).next_down(),
-            products.iter().copied().fold(f64::NEG_INFINITY, f64::max).next_up(),
-        )
-    }
-}
-
 /// Risk and resource shadow prices used by the operating constraint contract.
 /// Net profit has unit weight. The request weight prices the authorized
 /// operating constraint, while actual venue windows determine eligibility.
@@ -834,5 +541,141 @@ impl OperatingConstraints {
             score = score.sub(component.scale(weight)?)?;
         }
         Ok(score)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Counterexamples of #410: the X/M potential, partitioned fees, risk on
+    //! either inventory sign with a still Mark, and the one weighted reward.
+    //! Test contract: tick = lot = 1 atom, money at 2 decimals, so a value of
+    //! price atoms × quantity atoms is 1/100 USDC.
+    use super::*;
+    use crate::control::kernel::joint_fill::tests::test_contract;
+
+    fn x(bid: i64, ask: i64) -> EconomicPrice {
+        EconomicPrice::from_bbo_atoms(bid, ask).unwrap()
+    }
+
+    fn mark(atoms: i64) -> AccountingMark {
+        AccountingMark::from_exact_atoms(i128::from(atoms) * MARK_ATOM_SCALE).unwrap()
+    }
+
+    fn close(value: Interval, expected: f64) {
+        let slack = 1e-12 * expected.abs().max(1.0);
+        assert!(value.lower - slack <= expected && expected <= value.upper + slack, "{value:?} vs {expected}");
+    }
+
+    /// q_t = 3, X 10000 → 10005, M 10003 → 10002, buy 2 at 9999 with its
+    /// official fee F. D_X = 0.27 − F, D_M = 0.03 − F, Φ_t = −0.09,
+    /// Φ_H = 0.15: D_X = D_M + Φ_H − Φ_t, and a direct X change that
+    /// disagrees with the Mark-converted one is refused.
+    #[test]
+    fn x_wealth_is_mark_wealth_plus_the_basis_potential() {
+        let contract = test_contract();
+        let fee = MakerFee::new(&contract, 1_000_000).unwrap().official_execution(9999, 2).unwrap();
+        let cash = execution_cash(&contract, 2, 9999, fee).unwrap();
+        let (x_t, x_h) = (x(9999, 10001), x(10004, 10006));
+        let (m_t, m_h) = (mark(10003), mark(10002));
+        let d_x = wealth_change(
+            x_t.inventory_value(&contract, 3).unwrap(), x_h.inventory_value(&contract, 5).unwrap(), cash,
+        ).unwrap();
+        let d_m = wealth_change(
+            m_t.inventory_value(&contract, 3).unwrap(), m_h.inventory_value(&contract, 5).unwrap(), cash,
+        ).unwrap();
+        let phi_t = inventory_basis(&contract, 3, Some(x_t), Some(m_t)).unwrap();
+        let phi_h = inventory_basis(&contract, 5, Some(x_h), Some(m_h)).unwrap();
+        close(phi_t, -0.09);
+        close(phi_h, 0.15);
+        close(d_x.add(fee).unwrap(), 0.27);
+        close(d_m.add(fee).unwrap(), 0.03);
+        let reconciled = reconcile_wealth_change(d_x, d_m, phi_t, phi_h).unwrap();
+        close(reconciled.add(fee).unwrap(), 0.27);
+        // The same identity read as V_X = V_M − Φ at either end.
+        close(d_x.sub(d_m).unwrap(), 0.24);
+        close(phi_h.sub(phi_t).unwrap(), 0.24);
+        // A wrong direct change (X held at its opening value) disagrees.
+        let stale = wealth_change(
+            x_t.inventory_value(&contract, 3).unwrap(), x_t.inventory_value(&contract, 5).unwrap(), cash,
+        ).unwrap();
+        assert!(reconcile_wealth_change(stale, d_m, phi_t, phi_h).is_err());
+    }
+
+    /// X is never filled from M: an exposed inventory without the economic
+    /// BBO has no basis and no X reward; flat inventory has zero basis.
+    #[test]
+    fn missing_x_is_unknown_not_the_mark() {
+        let contract = test_contract();
+        assert!(inventory_basis(&contract, 3, None, Some(mark(10003))).unwrap_err().to_string().starts_with("Unknown"));
+        assert!(economic_quote_change(&contract, 3, None, Some(x(9999, 10001))).is_err());
+        assert!(economic_execution(&contract, 2, None, 9999, Interval::point(0.0)).is_err());
+        assert_eq!(inventory_basis(&contract, 0, None, None).unwrap(), Interval::point(0.0));
+    }
+
+    /// Fees come from the account's frozen official schedule: no schedule,
+    /// no fee law (never an assumed 0 or 2 bp). A fill split into
+    /// executions rounds each execution: the per-lot envelope encloses the
+    /// fee of every partition, while one identified execution rounds once.
+    #[test]
+    fn fees_follow_the_account_schedule_and_each_execution_rounds() {
+        let mut contract = test_contract();
+        let law = MakerFee::new(&contract, 1_000_000).unwrap();
+        // 10 bp on 199.98 USDC = 0.19998, rounded to the cent outward.
+        let whole = law.official_execution(9999, 2).unwrap();
+        close(whole, 0.19998);
+        assert!(whole.lower >= 0.19 - 1e-12 && whole.upper <= 0.20 + 1e-12);
+        // Two executions of one lot: 0.09999 each, each rounded.
+        let one = law.official_execution(9999, 1).unwrap();
+        let split = one.scale(2.0).unwrap();
+        let envelope = law.split_lot(9999).unwrap().scale(2.0).unwrap();
+        for partition in [whole, split] {
+            assert!(envelope.lower <= partition.lower && partition.upper <= envelope.upper);
+        }
+        assert!(split.upper > whole.upper || split.lower < whole.lower);
+        // The taker law of the same schedule is a different rate.
+        contract.fee_schedule.as_mut().unwrap().taker_fee_millibp = 50_000;
+        close(MakerFee::taker(&contract, 1_000_000).unwrap().official_execution(9999, 2).unwrap(), 0.9999);
+        // Without an eligible schedule no fee law exists.
+        contract.fee_schedule = None;
+        assert!(MakerFee::new(&contract, 1_000_000).is_err());
+    }
+
+    /// R_X charges the inventory just before each BBO jump, whatever its
+    /// sign, and does not read the Mark: a still Mark does not remove it.
+    /// Two jumps with a fill between them use the inventory current at each.
+    #[test]
+    fn running_risk_is_charged_on_both_inventory_signs_with_a_still_mark() {
+        let contract = test_contract();
+        let (a, b) = (x(9999, 10001), x(10001, 10003));
+        let (long_cash, long_risk) = economic_quote_change(&contract, 4, Some(a), Some(b)).unwrap();
+        let (short_cash, short_risk) = economic_quote_change(&contract, -4, Some(a), Some(b)).unwrap();
+        close(long_cash, 0.08);
+        close(short_cash, -0.08);
+        close(long_risk, 0.0064);
+        close(short_risk, 0.0064);
+        assert_eq!(economic_quote_change(&contract, 0, None, None).unwrap(), (Interval::point(0.0), Interval::point(0.0)));
+        // Jump on q = 4, sell 4 (flat), jump back: only the first jump is risk.
+        let (_, after_fill) = economic_quote_change(&contract, 0, Some(b), Some(a)).unwrap();
+        close(long_risk.add(after_fill).unwrap(), 0.0064);
+    }
+
+    /// r = D − μR − νᵀc is the one weighting, linear in the step so that
+    /// b = b_D − μ b_R − νᵀ b_c and the sum of two steps scores as the sum.
+    #[test]
+    fn the_net_reward_is_one_linear_weighting() {
+        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.001, 2e-6] };
+        let step = |profit: f64, risk: f64, requests: f64, capital: f64| ValueVector {
+            profit: Interval::point(profit),
+            running_risk: Interval::point(risk),
+            resources: [Interval::point(requests), Interval::point(capital)],
+        };
+        let a = step(0.27, 0.0064, 1.0, 1000.0);
+        let b = step(-0.05, 0.01, 2.0, 0.0);
+        close(constraints.score(&a).unwrap(), 0.27 - 0.0032 - 0.001 - 0.002);
+        let sum = constraints.score(&a.add(&b).unwrap()).unwrap();
+        close(sum, constraints.score(&a).unwrap().lower + constraints.score(&b).unwrap().lower);
+        let bad = OperatingConstraints { running_risk: -1.0, resources: vec![0.0, 0.0] };
+        assert!(bad.score(&a).is_err());
+        assert!(OperatingConstraints { running_risk: 0.0, resources: vec![0.0] }.validate().is_err());
     }
 }
