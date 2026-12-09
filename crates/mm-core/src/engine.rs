@@ -3297,7 +3297,6 @@ impl State {
         }
         Ok(())
     }
-    /// The control snapshot binds the installed model and the authorization.
     /// The one constructor of a Value release (final design §6.2): the
     /// immutable `ControlSnapshot` that publishes `continuation`, solved by
     /// `local_continuation_from_facts` for `model` at this state's committed
@@ -3319,7 +3318,17 @@ impl State {
         if continuation.operating_end_ns != model.expires_ns {
             return Err("Unknown: the continuation values another authorized end than its model".into());
         }
-        let published_at_ns = continuation.valid_from_ns;
+        // A value release is published at the cut it was solved at
+        // (`ControlSnapshot::validate`). The exact settled flat policy has
+        // no release and its continuation may be reused from an earlier
+        // cut while it still applies: it is published now, inside that
+        // continuation's validity, never at the earlier cut (a publication
+        // must follow any withdrawal).
+        let published_at_ns = if continuation.released.is_some() {
+            continuation.valid_from_ns
+        } else {
+            self.clock_ns.max(continuation.valid_from_ns)
+        };
         let valid_until_ns = continuation.valid_until_ns.min(model.expires_ns);
         let snapshot = ControlSnapshot {
             sha256_cache: Default::default(),
@@ -3340,6 +3349,7 @@ impl State {
         Ok(snapshot)
     }
 
+    /// The control snapshot binds the installed model and the authorization.
     pub(crate) fn check_control_contract(&self, snapshot: &ControlSnapshot) -> Result<()> {
         let model = self.model.as_ref().ok_or("control snapshot without an installed model")?;
         self.check_control_binding(model, snapshot)
