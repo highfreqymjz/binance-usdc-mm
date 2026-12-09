@@ -519,6 +519,9 @@ enum DeferredScore {
 #[serde(deny_unknown_fields)]
 pub(super) struct PublicState {
     official_mark: official_mark::Learning,
+    /// The public layer of the own-service allocation, learned from the
+    /// identified touch services the Official-Mark learner forms.
+    public_service: mm_core::joint::service_base::PublicServiceLearner,
     /// The latest observed record. No Core state is held here: a held
     /// `Arc` would make the writer's next in-place state update copy it.
     #[serde(skip)]
@@ -795,6 +798,19 @@ impl PublicState {
         });
         if coverage_open {
             self.official_mark.observe_trades(batch, forgetting_rate);
+        } else {
+            self.public_service.interrupt();
+        }
+        // Every batch hands its identified services over, in node order.
+        let lot = state.config.contract.units().lot;
+        for service in self.official_mark.drain_identified_services() {
+            let observation = mm_core::joint::service_base::ServiceObservation::from_touch(
+                service.receive_ns, service.resting_side, service.price_ticks, service.ordinary_lots,
+                service.touch_before_atoms, service.touch_after_atoms, lot,
+            )?;
+            if let Some(observation) = observation {
+                self.public_service.observe(observation)?;
+            }
         }
         if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
             let mark_coordinates = if coverage_open {
@@ -895,6 +911,11 @@ impl PublicState {
 
     pub(super) fn incumbent(&self) -> Option<&MarketCandidate> {
         self.incumbent.as_ref().map(|incumbent| &incumbent.candidate)
+    }
+
+    /// The published public layer of the own-service allocation.
+    pub(super) fn public_service_law(&self) -> mm_core::control::model::PublicServiceLaw {
+        self.public_service.law()
     }
 
     pub(super) fn official_mark(&self) -> &official_mark::Learning {

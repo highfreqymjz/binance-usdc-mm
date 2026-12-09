@@ -433,13 +433,7 @@ impl ProductionLaw<'_> {
                                 order_lots: order.remaining,
                                 ordinary_lots: ordinary,
                             };
-                            // The parent law: published public evidence of the
-                            // condition (its touch quantities are in atoms of
-                            // the lot the depth laws were learned in), else the
-                            // structural prior.
-                            let lot_atoms = self.touch.map(|law| law.lot_atoms).or(self.disposal.map(|law| law.lot_atoms));
-                            let public = lot_atoms.and_then(|lot| self.response.base_service(self.market, condition, lot));
-                            let p = self.service.allocation_probability(condition, public.as_ref());
+                            let p = self.service.allocation_probability(condition);
                             let count = if p == 0.0 || p == 1.0 {
                                 1
                             } else {

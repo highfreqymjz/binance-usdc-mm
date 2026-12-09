@@ -195,7 +195,7 @@ impl TryFrom<StoredServiceCalibration> for ServiceCalibration {
 
 impl ServiceCalibration {
     pub fn law(&self) -> ConditionalServiceLaw {
-        ConditionalServiceLaw { rows: self.cohorts.iter().map(|cohort| cohort.fitted.clone()).collect() }
+        ConditionalServiceLaw { rows: self.cohorts.iter().map(|cohort| cohort.fitted.clone()).collect(), public: None }
     }
 
     pub fn observations_for(&self, condition: ServiceCondition) -> u64 {
