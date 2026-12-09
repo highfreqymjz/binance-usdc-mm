@@ -1267,17 +1267,6 @@ impl ConfirmationLatencyLaw {
         }
     }
 
-    /// The point CDF of `points` at `seconds` by binary search: the value
-    /// at the latest retained time at or before it, zero before the first.
-    /// None when `seconds` is not a time.
-    fn point_cdf(points: &[ConfirmationLatencyPoint], seconds: f64) -> Option<f64> {
-        if !(seconds.is_finite() && seconds >= 0.0) {
-            return None;
-        }
-        let before = points.partition_point(|point| point.seconds <= seconds);
-        Some(before.checked_sub(1).map_or(0.0, |index| points[index].point))
-    }
-
     fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
         self.operations.iter().chain(&self.answered).chain(&self.direct_answered).chain(self.amend_terminated.as_ref())
             .chain(self.cancel_gone.as_ref())
@@ -1287,17 +1276,6 @@ impl ConfirmationLatencyLaw {
     /// What the point law of `operation` rests on.
     pub fn basis(&self, operation: CommandOperation) -> &CommandLawBasis {
         &self.basis[Self::index(operation)]
-    }
-
-    /// Point P(the command is settled, whatever its outcome, within
-    /// `seconds` of the cut) (`answered`, #409 M4): published from the base
-    /// law before the operation's first answer. None without a base law.
-    pub fn answered_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
-        let points = &self.answered[Self::index(operation)];
-        if points.is_empty() {
-            return None;
-        }
-        Self::point_cdf(points, seconds)
     }
 
     /// The largest number of retained points of one law: the work of a
