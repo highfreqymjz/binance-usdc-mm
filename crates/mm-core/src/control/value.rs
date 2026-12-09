@@ -714,18 +714,28 @@ pub(super) fn minimal_safe_rate(departure: f64) -> Result<f64> {
 /// The forward law of one frozen segment (the dual of the value
 /// propagation, same uniformization): from a nonnegative law μ₀ over the
 /// rows, the expected occupancy O = ∫₀ˢ μ₀e^{tL}dt = Σ_k Pr(N > k)/Λ · μ₀P^k
-/// (seconds per row) and the law at the end μ(s) = Σ_k Pr(N = k) μ₀P^k.
-/// A row that is not built keeps its mass (no transition is known from
-/// it). Stops when the Poisson mass left is below the rounding of the sums
-/// or the work ends; the mass not yet distributed is left out (the weights
-/// of reference proposals only, never a value or an error certificate).
+/// (seconds per row) and the law at the end μ(s) = Σ_k Pr(N = k) μ₀P^k. A
+/// row that is not built keeps its mass (no transition is known from it).
+///
+/// Tails as in §5.1, on the law: with μ_k = μ₀P^k, ‖μ_{k+1} − μ_k‖₁ is
+/// non-increasing (P is an L1 contraction), so holding μ_{k+1} for every
+/// later term leaves an L1 occupancy error of at most
+/// M2(k+1)/(2Λ)·‖μ_{k+1} − μ_k‖₁ and a law error of at most
+/// M1(k+1)·‖μ_{k+1} − μ_k‖₁; dropping the rest leaves M1(k+1)/Λ·Σμ₀ and
+/// Pr(N > k)·Σμ₀. It stops at the first step where either error is below
+/// the rounding of the sums (ε·s·Σμ₀), and is incomplete when `limit` units
+/// of sparse work (its own cap, charged to `work` as well) end first.
 #[derive(Clone, Debug)]
 pub(crate) struct Occupancy {
     pub occupancy: Vec<f64>,
     pub law: Vec<f64>,
+    /// Whether the tails met the rounding level within `limit`.
+    pub complete: bool,
 }
 
-pub(crate) fn occupancy(rows: &JointRows, initial: &[f64], seconds: f64, work: &mut dyn SolverWork) -> Result<Occupancy> {
+pub(crate) fn occupancy(
+    rows: &JointRows, initial: &[f64], seconds: f64, limit: usize, work: &mut dyn SolverWork,
+) -> Result<Occupancy> {
     rows.validate()?;
     let n = rows.len();
     let total: f64 = initial.iter().sum();
@@ -735,16 +745,19 @@ pub(crate) fn occupancy(rows: &JointRows, initial: &[f64], seconds: f64, work: &
     let built = |i: usize| rows.status[i] == RowStatus::Built;
     let departure = (0..n).filter(|&i| built(i)).map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
     if departure == 0.0 || seconds == 0.0 || total == 0.0 {
-        return Ok(Occupancy { occupancy: initial.iter().map(|mass| mass * seconds).collect(), law: initial.to_vec() });
+        return Ok(Occupancy { occupancy: initial.iter().map(|mass| mass * seconds).collect(), law: initial.to_vec(), complete: true });
     }
+    let step = rows.column.len() + 2 * n;
     reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
     let uniform = minimal_safe_rate(departure)?;
     let x = uniform * seconds;
+    let tolerance = EPS * seconds * total;
     let mut tails = PoissonTails::new(x)?;
     let mut current = initial.to_vec();
     let mut next = vec![0.0; n];
     let mut occupied = vec![0.0; n];
     let mut law = vec![0.0; n];
+    let mut used = 0usize;
     let mut k = 0u64;
     loop {
         let tail = tails.advance()?;
@@ -753,9 +766,12 @@ pub(crate) fn occupancy(rows: &JointRows, initial: &[f64], seconds: f64, work: &
             occupied[i] += tail.survival / uniform * current[i];
             law[i] += pmf * current[i];
         }
-        // Pr(N > k) = 0 tail left: everything after is below rounding.
-        if tail.survival + tail.survival_error <= EPS || work.charge(rows.column.len() + n).is_err() {
-            return Ok(Occupancy { occupancy: occupied, law });
+        if (tail.survival + tail.survival_error) * total <= EPS * total {
+            return Ok(Occupancy { occupancy: occupied, law, complete: true });
+        }
+        used = used.saturating_add(step);
+        if used > limit || work.charge(step).is_err() {
+            return Ok(Occupancy { occupancy: occupied, law, complete: false });
         }
         for value in next.iter_mut() {
             *value = 0.0;
@@ -769,6 +785,22 @@ pub(crate) fn occupancy(rows: &JointRows, initial: &[f64], seconds: f64, work: &
             for entry in rows.row_start[i]..rows.row_start[i + 1] {
                 next[rows.column[entry]] += rows.rate[entry] / uniform * current[i];
             }
+        }
+        let change: f64 = next.iter().zip(&current).map(|(a, b)| (a - b).abs()).sum();
+        let ahead = tails.clone().advance()?;
+        let drop = ahead.m1_upper() / uniform * total;
+        let hold = ahead.m2_upper() / (2.0 * uniform) * change;
+        if drop <= tolerance || hold <= tolerance {
+            let (scale, weight) = if hold < drop {
+                (ahead.m1 / uniform, tail.survival)
+            } else {
+                (0.0, 0.0)
+            };
+            for i in 0..n {
+                occupied[i] += scale * next[i];
+                law[i] += weight * next[i];
+            }
+            return Ok(Occupancy { occupancy: occupied, law, complete: true });
         }
         std::mem::swap(&mut current, &mut next);
         k += 1;
@@ -1338,10 +1370,31 @@ pub(super) mod tests {
     fn forward_occupancy_matches_its_closed_form() {
         let (lambda, seconds) = (3.0, 2.0);
         let rows = chain(2, &[(0, 1, lambda)], &[0.0, 0.0]);
-        let forward = occupancy(&rows, &[1.0, 0.0], seconds, &mut usize::MAX.clone()).unwrap();
+        let forward = occupancy(&rows, &[1.0, 0.0], seconds, usize::MAX, &mut usize::MAX.clone()).unwrap();
+        assert!(forward.complete);
         let stay = (1.0 - (-lambda * seconds).exp()) / lambda;
         assert!((forward.occupancy[0] - stay).abs() < 1e-12 && (forward.occupancy[1] - (seconds - stay)).abs() < 1e-12);
         assert!((forward.law[0] - (-lambda * seconds).exp()).abs() < 1e-12);
+    }
+
+    /// The forward law's work cap: a 2-cycle swapping at 10⁴/s alternates
+    /// under the minimal Λ (‖μ_{k+1} − μ_k‖₁ does not shrink), so with a cap
+    /// far below Λs steps it reports incomplete within the cap instead of
+    /// spending the whole budget. A mixing chain completes by its hold tail
+    /// long before Λs steps, its occupancies summing to s.
+    #[test]
+    fn forward_occupancy_stops_at_its_cap() {
+        let rows = chain(2, &[(0, 1, 1e4), (1, 0, 1e4)], &[0.0, 0.0]);
+        let mut work = usize::MAX;
+        let forward = occupancy(&rows, &[1.0, 0.0], 10.0, 1000, &mut work).unwrap();
+        assert!(!forward.complete);
+        assert!(usize::MAX - work <= 1000);
+        // A mixing chain (three states, unequal rates) completes by its hold tail.
+        let rows = chain(3, &[(0, 1, 2.0), (1, 2, 3.0), (2, 0, 5.0), (0, 2, 1.0)], &[0.0; 3]);
+        let forward = occupancy(&rows, &[1.0, 0.0, 0.0], 1e4, usize::MAX, &mut usize::MAX.clone()).unwrap();
+        assert!(forward.complete);
+        let total: f64 = forward.occupancy.iter().sum();
+        assert!((total - 1e4).abs() <= 1e-6 * 1e4);
     }
 
     /// A closed class inside the fast candidate set (two fast states that

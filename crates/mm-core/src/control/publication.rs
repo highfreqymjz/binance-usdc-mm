@@ -165,6 +165,8 @@ pub(crate) struct PublishedPiece {
     pub interpolation_error: f64,
     /// Span bound of the reward enclosures' effect anywhere in the piece.
     pub enclosure: f64,
+    /// Sparse work its value solve took (the cap of its forward dual).
+    pub solve_work: usize,
 }
 
 /// The published release: the ordinary representation, its rows and
@@ -182,9 +184,10 @@ pub(crate) struct PublishedValue {
     /// §4.2 step 3 sampled aggregation diagnostic (not a strict bound):
     /// ∫ span over every integration point of R(z) = b(z) + Σ rate·(V_j −
     /// V_i) − (b_i + (L V)_i), the point's own residual against its row's,
-    /// over the ordinary horizon. Infinite when the resources stopped the
-    /// last residual pass.
-    pub aggregation_residual: f64,
+    /// over the ordinary horizon. None when the resources stopped the last
+    /// residual pass (unknown, never a non-finite number: the table goes
+    /// through the JSON WAL).
+    pub aggregation_residual: Option<f64>,
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -264,7 +267,7 @@ pub struct ReleasedTable {
     pub(crate) improvements: usize,
     /// The sampled aggregation diagnostic of the release
     /// (`PublishedValue::aggregation_residual`), apart from ε_num.
-    pub(crate) aggregation_residual: f64,
+    pub(crate) aggregation_residual: Option<f64>,
     /// The proved reference policy in force from the release's start (its
     /// first band): where the next release of the same model starts
     /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
@@ -342,8 +345,8 @@ impl ReleasedTable {
         use super::kernel::generator::FEATURES;
         let n = self.leaves.len();
         self.constraints.validate()?;
-        if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty() || self.aggregation_residual.is_nan()
-            || self.aggregation_residual < 0.0
+        if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
+            || self.aggregation_residual.is_some_and(|residual| !(residual.is_finite() && residual >= 0.0))
             || self.leaves.iter().any(|leaf| leaf.lower.len() != FEATURES || leaf.upper.len() != FEATURES
                 || leaf.lower.iter().chain(&leaf.upper).flatten().any(|bound| !bound.is_finite()))
             || self.pieces.first().map(|piece| piece.end_ns) != Some(self.operating_end_ns)
@@ -542,6 +545,7 @@ fn propagate(
                     nodes
                 }
             };
+            let remaining = work.remaining();
             let values = evaluate(&Segment {
                 rows, terminal: &terminal.values, terminal_span_error: terminal.span_error,
                 terminal_available: Some(&terminal.available), nodes: &nodes, budget,
@@ -554,7 +558,8 @@ fn propagate(
                 let spacing = values.nodes.windows(2).map(|pair| pair[1].seconds - pair[0].seconds).fold(0.0, f64::max);
                 let error = interpolation_span_error(rows, &finite, spacing, &values.available)?;
                 debug_assert!(error <= interpolation * (1.0 + 1e-9) || spacing == seconds);
-                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure });
+                let solve_work = remaining.saturating_sub(work.remaining());
+                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, solve_work });
             }
             terminal = next;
         }
@@ -644,6 +649,8 @@ struct Evaluated {
     representatives: Representatives,
     bands: Vec<Band>,
     pieces: Vec<PublishedPiece>,
+    /// The proposal weights of every band (`all_occupancy`), on first use.
+    weights: std::cell::OnceCell<Vec<Option<Vec<f64>>>>,
 }
 
 /// Rows of every band on one representation. Each band's build may reach
@@ -685,7 +692,7 @@ fn ordinary_values(
         pieces.extend(band_pieces);
         terminal = next;
     }
-    Ok(Evaluated { representatives, bands, pieces })
+    Ok(Evaluated { representatives, bands, pieces, weights: std::cell::OnceCell::new() })
 }
 
 /// Records the observation a reaction policy is asked about; reacts Keep.
@@ -855,7 +862,7 @@ impl Stage {
 /// states of one observation are integrated before the plan is chosen
 /// (`common_action`).
 fn improved(
-    inputs: &ReleaseInputs<'_>, band: usize, evaluated: &Evaluated, occupancy: &[f64], stage: Stage, strict: bool,
+    inputs: &ReleaseInputs<'_>, band: usize, evaluated: &Evaluated, occupancy: Option<&[f64]>, stage: Stage, strict: bool,
     work: &mut dyn SolverWork,
 ) -> Result<(ReferencePolicy, Vec<(ModelState, f64)>)> {
     let mut outside = Vec::new();
@@ -889,7 +896,7 @@ fn improved(
                     if flux == 0.0 {
                         continue;
                     }
-                    let reached = occupancy[row] * flux;
+                    let reached = occupancy.map_or(0.0, |occupancy| occupancy[row] * flux);
                     let recorder = Recorder(RefCell::new(None));
                     mark_successor(state, mark, &recorder, economics)?;
                     let Some(observed) = recorder.0.into_inner() else { continue };
@@ -955,16 +962,21 @@ fn improved(
     Ok((next, outside))
 }
 
-/// Expected occupancy (seconds) of every row during `band` under the
-/// bands' references, forward from the cut's decision exposure: each
-/// earlier band and Funding settlement moves the law (`value::occupancy`,
-/// the dual of the value propagation, and the settlement's normalized
-/// successor law), then the band's own occupancy is accumulated. The
-/// weights of `improved`; a mass not distributed within the work stays
-/// out (proposals only — acceptance is proved separately).
-fn band_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, band: usize, work: &mut dyn SolverWork) -> Result<Vec<f64>> {
+/// Expected occupancy (seconds) of every row during each band under the
+/// bands' references, forward from the cut's decision exposure, in one
+/// pass: each band (`value::occupancy`, the dual of the value
+/// propagation, with its hold/drop tails) and each Funding settlement (its
+/// normalized successor law) moves the law. The weights of `improved`,
+/// computed once per evaluation. Their work is capped by the sparse work
+/// the same pieces' value solves actually took (`PublishedPiece::
+/// solve_work`): the dual of a solve is not given more than the solve. A
+/// band whose forward law does not complete within it, and every later
+/// band, has None: its proposals use the conditional point law instead
+/// (weights rank proposals only; acceptance is proved separately).
+fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork) -> Result<Vec<Option<Vec<f64>>>> {
     let tick = inputs.economics.tick_atoms;
     let n = evaluated.representatives.leaves.len();
+    let mut out = vec![None; evaluated.bands.len()];
     let mut law = vec![0.0; n];
     for (state, weight) in inputs.exposure {
         if let Projection::Leaf(row) = evaluated.representatives.project(state, tick)? {
@@ -973,14 +985,15 @@ fn band_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, band: usize
     }
     let total: f64 = law.iter().sum();
     if !(total > 0.0) {
-        return Ok(vec![0.0; n]);
+        return Ok(out);
     }
     for mass in &mut law {
         *mass /= total;
     }
+    let mut cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0usize, usize::saturating_add);
     let rows_points = points(&evaluated.representatives);
-    let mut occupied = vec![0.0; n];
-    for (index, range) in evaluated.bands.iter().enumerate().take(band + 1) {
+    for (index, range) in evaluated.bands.iter().enumerate() {
+        let mut occupied = vec![0.0; n];
         let mut at = range.start_ns;
         let mut stops: Vec<(u64, Option<FundingSettlement>)> = inputs.funding.iter()
             .filter(|settlement| settlement.at_ns > range.start_ns && settlement.at_ns <= range.end_ns)
@@ -988,11 +1001,16 @@ fn band_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, band: usize
         stops.push((range.end_ns, None));
         for (until, settlement) in stops {
             if until > at {
-                let forward = super::value::occupancy(&range.rows, &law, (until - at) as f64 / 1e9, work)?;
-                if index == band {
-                    for (sum, add) in occupied.iter_mut().zip(&forward.occupancy) {
-                        *sum += add;
-                    }
+                let mut before = cap;
+                let forward = super::value::occupancy(&range.rows, &law, (until - at) as f64 / 1e9, cap, &mut before)?;
+                if !forward.complete {
+                    return Ok(out);
+                }
+                let used = cap - before;
+                work.charge(used)?;
+                cap = before;
+                for (sum, add) in occupied.iter_mut().zip(&forward.occupancy) {
+                    *sum += add;
                 }
                 law = forward.law;
                 at = until;
@@ -1011,8 +1029,18 @@ fn band_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, band: usize
                 law = moved;
             }
         }
+        out[index] = Some(occupied);
     }
-    Ok(occupied)
+    Ok(out)
+}
+
+/// The cached weights of one evaluation (computed on first use).
+fn weights<'a>(inputs: &ReleaseInputs<'_>, evaluated: &'a Evaluated, band: usize, work: &mut dyn SolverWork) -> Result<Option<&'a [f64]>> {
+    if evaluated.weights.get().is_none() {
+        let computed = all_occupancy(inputs, evaluated, work)?;
+        let _ = evaluated.weights.set(computed);
+    }
+    Ok(evaluated.weights.get().and_then(|all| all.get(band)).and_then(|band| band.as_deref()))
 }
 
 /// One plan's score at one observation, integrated over every hidden
@@ -1205,12 +1233,14 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
     {
         return Ok(false);
     }
-    let Some(anchor) = available.iter().position(|&a| a) else { return Ok(false) };
-    for rows in [&old_rows, &new_rows] {
-        if rows.column[rows.row_start[anchor]..rows.row_start[anchor + 1]].iter().any(|&j| !available[j]) {
-            return Ok(false);
-        }
-    }
+    // The anchor: an available row closed in both row sets with the least
+    // departure, so the read errors widen c's interval the least.
+    let closed = |rows: &JointRows, i: usize| rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().all(|&j| available[j]);
+    let Some(anchor) = (0..n).filter(|&i| available[i] && closed(&old_rows, i) && closed(&new_rows, i))
+        .min_by(|&a, &b| (old_rows.diagonal[b] + new_rows.diagonal[b]).total_cmp(&(old_rows.diagonal[a] + new_rows.diagonal[a])))
+    else {
+        return Ok(false);
+    };
     let departure = |rows: &JointRows| -rows.diagonal[anchor];
     let (old_departure, new_departure) = (departure(&old_rows), departure(&new_rows));
     let flow = |rows: &JointRows, values: &[f64]| -> (f64, f64) {
@@ -1255,7 +1285,14 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
             if let Some((before, before_g, before_error)) = previous {
                 let width = seconds - before;
                 let integral = width * (before_g + g) / 2.0;
-                let slack = width * before_error.max(g_error) + 4.0 * EPS * (integral.abs() + c_low.abs().max(c_high.abs()));
+                // Between the grid points the true values leave the linear
+                // reads by at most each piece's interpolation error I (a
+                // read at a node carries none of it): |g − ĝ| gains
+                // dep'_a(I' + I) + (dep'_a + dep_a)·I.
+                let interpolation = new_departure * (new.interpolation_error + old.interpolation_error)
+                    + (new_departure + old_departure) * old.interpolation_error;
+                let slack = width * (before_error.max(g_error) + interpolation)
+                    + 4.0 * EPS * (integral.abs() + c_low.abs().max(c_high.abs()));
                 c_low += integral - slack;
                 c_high += integral + slack;
             }
@@ -1364,18 +1401,18 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // Reassess economic residuals after policy changes as well as at the
     // initial evaluation. Retain the last complete release if a proposed
     // split cannot be evaluated within the available resources.
-    let aggregation = std::cell::Cell::new(f64::INFINITY);
+    let aggregation = std::cell::Cell::new(None);
     let refine_economics = |disposal: &mut Disposal, evaluated: &mut Evaluated,
                             ranges: &[(u64, u64, ReferencePolicy)], work: &mut dyn SolverWork| -> Result<bool> {
         let mut changed = false;
         loop {
             let split = match economic_split(inputs, evaluated, work) {
                 Ok((split, residual)) => {
-                    aggregation.set(residual);
+                    aggregation.set(residual.is_finite().then_some(residual));
                     split
                 }
                 Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
-                    aggregation.set(f64::INFINITY);
+                    aggregation.set(None);
                     break;
                 }
                 Err(reason) => return Err(reason),
@@ -1423,8 +1460,8 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             let Some(band) = paired.iter().position(|tried| !tried) else { break };
             paired[band] = true;
             let attempt = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
-                let occupancy = band_occupancy(inputs, &evaluated, band, work)?;
-                let (exits, outside) = improved(inputs, band, &evaluated, &occupancy, Stage::Inventory, false, work)?;
+                let occupancy = weights(inputs, &evaluated, band, work)?;
+                let (exits, outside) = improved(inputs, band, &evaluated, occupancy, Stage::Inventory, false, work)?;
                 if !outside.is_empty() || exits == ranges[band].2 {
                     return Ok(None);
                 }
@@ -1434,8 +1471,8 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 if with_exits.representatives.leaves.len() != evaluated.representatives.leaves.len() {
                     return Ok(None);
                 }
-                let occupancy = band_occupancy(inputs, &with_exits, band, work)?;
-                let (pair, outside) = improved(inputs, band, &with_exits, &occupancy, Stage::Entry, true, work)?;
+                let occupancy = weights(inputs, &with_exits, band, work)?;
+                let (pair, outside) = improved(inputs, band, &with_exits, occupancy, Stage::Entry, true, work)?;
                 if !outside.is_empty() || pair == exit_ranges[band].2 {
                     return Ok(None);
                 }
@@ -1461,8 +1498,8 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             }
             continue;
         };
-        let (proposal, outside) = match band_occupancy(inputs, &evaluated, band, work)
-            .and_then(|occupancy| improved(inputs, band, &evaluated, &occupancy, stage, true, work))
+        let (proposal, outside) = match weights(inputs, &evaluated, band, work)
+            .and_then(|occupancy| improved(inputs, band, &evaluated, occupancy, stage, true, work))
         {
             Ok(proposal) => proposal,
             Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
@@ -1586,7 +1623,8 @@ mod tests {
         Evaluated {
             representatives,
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
-            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0 }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, solve_work: 0 }],
+            weights: std::cell::OnceCell::new(),
         }
     }
 
