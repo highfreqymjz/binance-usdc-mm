@@ -1,4 +1,17 @@
-//! Censored likelihood for the model's conditional service allocation.
+//! Censored likelihood for the model's conditional service allocation
+//! (final design §6.3: F = Q is right-censored potential service, F < Q a
+//! complete exposure with mass P(K = F)).
+//!
+//! Each matured front-of-queue step adds the interval [F, F] (or [Q, V]
+//! when F = Q) of S ~ Binomial(V, p_c). Its weight is discounted by
+//! ρ = exp(−η Δt) with η of the queue block (`Forgetting`, shared with the
+//! removal odds ω: service and queue removal are one block of statistical
+//! meaning), and ∂w/∂η = ρ(∂w − Δt w) is carried with it. The fitted
+//! logit φ maximizes Σ w_i ln P(S ∈ I_i); before a new interval is taken,
+//! its score s = E[S | I] − Vp and information Var(S) − Var(S | I) at φ̂,
+//! with ∂φ̂/∂η = Σ ∂w_i s_i(φ̂) / Σ w_i (Var S − Var(S | I_i)) by the
+//! implicit function of the score equation, move the block's η.
+use super::private_calibration::Forgetting;
 use mm_core::control::model::{ConditionalServiceLaw, ServiceCondition, ServiceRow, truncated_service_mean};
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +20,11 @@ use serde::{Deserialize, Serialize};
 struct IntervalCount {
     lower: u64,
     upper: u64,
+    /// Observations of this interval (evidence, undiscounted).
     count: u64,
+    /// Their discounted likelihood weight and its η-derivative.
+    weight: f64,
+    d_weight: f64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -15,9 +32,53 @@ struct IntervalCount {
 struct Cohort {
     fitted: ServiceRow,
     intervals: Vec<IntervalCount>,
+    /// Core clock of the weights.
+    last_ns: u64,
 }
 
-const SERVICE_SAMPLE_VERSION: u32 = 1;
+impl Cohort {
+    fn discount(&mut self, now_ns: u64, forgetting: &Forgetting) {
+        if now_ns > self.last_ns {
+            let seconds = (now_ns - self.last_ns) as f64 / 1e9;
+            let rho = (-forgetting.per_second() * seconds).exp();
+            if rho.is_finite() {
+                for row in &mut self.intervals {
+                    row.d_weight = rho * (row.d_weight - seconds * row.weight);
+                    row.weight *= rho;
+                }
+            }
+            self.last_ns = now_ns;
+        }
+    }
+}
+
+/// Mean and variance of Binomial(n, p) conditional on lower ≤ S ≤ upper,
+/// by the recurrence of `truncated_service_mean` from the modal term.
+fn truncated_moments(n: u64, p: f64, lower: u64, upper: u64) -> (f64, f64) {
+    if lower == upper || p <= 0.0 || p >= 1.0 {
+        return (truncated_service_mean(n, p, lower, upper), 0.0);
+    }
+    let mode = (((n as f64 + 1.0) * p).floor() as u64).clamp(lower, upper);
+    let (mut mass, mut first, mut second) = (1.0, mode as f64, (mode as f64).powi(2));
+    let mut weight = 1.0;
+    for k in mode..upper {
+        weight *= (n - k) as f64 * p / ((k + 1) as f64 * (1.0 - p));
+        mass += weight;
+        first += weight * (k + 1) as f64;
+        second += weight * ((k + 1) as f64).powi(2);
+    }
+    weight = 1.0;
+    for k in (lower + 1..=mode).rev() {
+        weight *= k as f64 * (1.0 - p) / ((n - k + 1) as f64 * p);
+        mass += weight;
+        first += weight * (k - 1) as f64;
+        second += weight * ((k - 1) as f64).powi(2);
+    }
+    let mean = first / mass;
+    (mean, (second / mass - mean * mean).max(0.0))
+}
+
+const SERVICE_SAMPLE_VERSION: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "StoredServiceCalibration")]
@@ -75,6 +136,8 @@ impl TryFrom<StoredServiceCalibration> for ServiceCalibration {
                 if interval.lower > interval.upper
                     || interval.upper > condition.ordinary_lots
                     || interval.count == 0
+                    || !(interval.weight.is_finite() && interval.weight >= 0.0 && interval.weight <= interval.count as f64)
+                    || !interval.d_weight.is_finite()
                     || !seen_intervals.insert((interval.lower, interval.upper))
                 {
                     return Err("invalid conditional service interval");
@@ -113,7 +176,10 @@ impl ServiceCalibration {
             .ok().map_or(0, |index| self.cohorts[index].fitted.observations)
     }
 
-    pub fn observe(&mut self, condition: ServiceCondition, filled: u64, work_limit: usize, byte_limit: usize) {
+    pub fn observe(
+        &mut self, condition: ServiceCondition, filled: u64, now_ns: u64, forgetting: &mut Forgetting,
+        work_limit: usize, byte_limit: usize,
+    ) {
         let n = condition.ordinary_lots;
         if n == 0 || n > (1u64 << 53) || condition.order_lots == 0 || filled > n || filled > condition.order_lots {
             self.inconsistent = self.inconsistent.saturating_add(1);
@@ -158,14 +224,36 @@ impl ServiceCalibration {
                 self.cohorts.insert(index, Cohort {
                     fitted: ServiceRow { condition, allocation_probability: 0.0, observations: 0, censored: 0 },
                     intervals: new_intervals,
+                    last_ns: now_ns,
                 });
                 index
             }
         };
         let cohort = &mut self.cohorts[index];
+        cohort.discount(now_ns, forgetting);
+        // The new interval's forward score at the fit formed before it.
+        let p = cohort.fitted.allocation_probability;
+        if !cohort.intervals.is_empty() && p > 0.0 && p < 1.0 {
+            let variance = n as f64 * p * (1.0 - p);
+            let (mut d_score, mut information) = (0.0, 0.0);
+            for row in &cohort.intervals {
+                let (mean, conditional) = truncated_moments(n, p, row.lower, row.upper);
+                d_score += row.d_weight * (mean - n as f64 * p);
+                information += row.weight * (variance - conditional);
+            }
+            let (mean, conditional) = truncated_moments(n, p, filled, upper);
+            if information > 0.0 {
+                let direction = d_score / information;
+                forgetting.learn((mean - n as f64 * p) * direction, (variance - conditional) * direction * direction);
+            }
+        }
         match duplicate {
-            Some(index) => cohort.intervals[index].count = cohort.intervals[index].count.saturating_add(1),
-            None => cohort.intervals.push(IntervalCount { lower: filled, upper, count: 1 }),
+            Some(index) => {
+                let row = &mut cohort.intervals[index];
+                row.count = row.count.saturating_add(1);
+                row.weight += 1.0;
+            }
+            None => cohort.intervals.push(IntervalCount { lower: filled, upper, count: 1, weight: 1.0, d_weight: 0.0 }),
         }
         cohort.fitted.observations = cohort.fitted.observations.saturating_add(1);
         cohort.fitted.censored = cohort.fitted.censored.saturating_add(u64::from(upper > filled));
@@ -176,7 +264,7 @@ impl ServiceCalibration {
         for _ in 0..64 {
             let p = low + (high - low) / 2.0;
             if p == low || p == high { break; }
-            let score: f64 = cohort.intervals.iter().map(|row| row.count as f64
+            let score: f64 = cohort.intervals.iter().map(|row| row.weight
                 * (truncated_service_mean(n, p, row.lower, row.upper) - n as f64 * p)).sum();
             if score > 0.0 { low = p; } else { high = p; }
         }
@@ -184,5 +272,68 @@ impl ServiceCalibration {
             else if cohort.intervals.iter().all(|row| row.upper == n) { 1.0 }
             else { low + (high - low) / 2.0 };
         self.revision = self.revision.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: (usize, usize) = (usize::MAX, usize::MAX);
+
+    fn condition(order_lots: u64) -> ServiceCondition {
+        ServiceCondition { side: 0, distance_ticks: 0, order_lots, ordinary_lots: 4 }
+    }
+
+    fn fitted(calibration: &ServiceCalibration, order_lots: u64) -> f64 {
+        calibration.law().probability(condition(order_lots)).unwrap()
+    }
+
+    /// Complete exposures (F < Q) are exact: the MLE is ΣF/(V·N).
+    #[test]
+    fn exact_service_is_the_binomial_mean() {
+        let mut calibration = ServiceCalibration::default();
+        let mut forgetting = Forgetting::default();
+        for (at, filled) in [1u64, 2, 0, 1].into_iter().enumerate() {
+            calibration.observe(condition(10), filled, at as u64, &mut forgetting, LIMITS.0, LIMITS.1);
+        }
+        let p = fitted(&calibration, 10);
+        assert!((p - 4.0 / 16.0).abs() < 1e-12, "{p}");
+        // Only zeros: the boundary, no mass invented.
+        let mut zeros = ServiceCalibration::default();
+        zeros.observe(condition(10), 0, 0, &mut forgetting, LIMITS.0, LIMITS.1);
+        assert_eq!(fitted(&zeros, 10), 0.0);
+    }
+
+    /// F = Q is right-censored potential service S ∈ [Q, V]: it pulls the
+    /// estimate above the plug-in F/V that would treat it as exact.
+    #[test]
+    fn a_full_fill_is_right_censored() {
+        let mut calibration = ServiceCalibration::default();
+        let mut forgetting = Forgetting::default();
+        // Q = 1: fills of 0 and 1 (= Q, censored).
+        for (at, filled) in [0u64, 1, 1, 0].into_iter().enumerate() {
+            calibration.observe(condition(1), filled, at as u64, &mut forgetting, LIMITS.0, LIMITS.1);
+        }
+        let p = fitted(&calibration, 1);
+        // Plug-in treating F as exact: 2/16. Censored MLE: P(S ≥ 1) = 1/2,
+        // so 1 − (1 − p)⁴ = 1/2.
+        let censored = 1.0 - 0.5f64.powf(0.25);
+        assert!((p - censored).abs() < 1e-9 && p > 2.0 / 16.0, "{p}");
+        assert_eq!(calibration.law().rows[0].censored, 2);
+    }
+
+    /// The weights decay at the block's η: older intervals weigh less.
+    #[test]
+    fn weights_follow_the_block_forgetting() {
+        let mut calibration = ServiceCalibration::default();
+        let mut forgetting = Forgetting::default();
+        forgetting.learn(1.0, 1.0);
+        assert_eq!(forgetting.per_second(), 1.0);
+        calibration.observe(condition(10), 0, 0, &mut forgetting, LIMITS.0, LIMITS.1);
+        calibration.observe(condition(10), 4, 1_000_000_000, &mut forgetting, LIMITS.0, LIMITS.1);
+        // w(0) = e^{-η}, w(4) = 1: p̂ = 4/(4(1 + e^{-η})) at η ≥ 1 moved by the forward error.
+        let p = fitted(&calibration, 10);
+        assert!(p > 0.5, "{p}");
     }
 }
