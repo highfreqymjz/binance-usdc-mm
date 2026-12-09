@@ -71,6 +71,9 @@ struct Cohort {
     /// The cohort's fit no longer fits the admitted work or memory: it
     /// stops updating, and the status says so.
     frozen: bool,
+    /// √(2Δ/I) in p at EM's stop, before its Newton step.
+    #[serde(deserialize_with = "Option::deserialize")]
+    resolution: Option<f64>,
 }
 
 impl Cohort {
@@ -118,63 +121,66 @@ impl Cohort {
     }
 }
 
-/// Binomial(n, p) masses over 0..=n, normalized from the mode (every
-/// relative weight at most one before normalization).
-fn binomial(n: u64, p: f64) -> Vec<f64> {
+/// ln Binomial(n, p) over 0..=n: log ratios of consecutive masses from
+/// the mode, normalized by their log-sum-exp, so no mass underflows (an
+/// observation far from p keeps its finite log likelihood). −∞ only off
+/// the support at p ∈ {0, 1}.
+fn log_binomial(n: u64, p: f64) -> Vec<f64> {
     let size = n as usize + 1;
-    if p <= 0.0 {
-        let mut out = vec![0.0; size];
-        out[0] = 1.0;
+    if p <= 0.0 || p >= 1.0 {
+        let mut out = vec![f64::NEG_INFINITY; size];
+        out[if p <= 0.0 { 0 } else { size - 1 }] = 0.0;
         return out;
     }
-    if p >= 1.0 {
-        let mut out = vec![0.0; size];
-        out[size - 1] = 1.0;
-        return out;
-    }
-    let mut weights = vec![0.0; size];
+    let mut logs = vec![0.0; size];
     let mode = (((n as f64 + 1.0) * p).floor() as u64).min(n);
-    weights[mode as usize] = 1.0;
+    let (ln_p, ln_q) = (p.ln(), (1.0 - p).ln());
     for k in mode..n {
-        weights[k as usize + 1] = weights[k as usize] * (n - k) as f64 * p / ((k + 1) as f64 * (1.0 - p));
+        logs[k as usize + 1] = logs[k as usize] + ((n - k) as f64 / (k + 1) as f64).ln() + ln_p - ln_q;
     }
     for k in (1..=mode).rev() {
-        weights[k as usize - 1] = weights[k as usize] * k as f64 * (1.0 - p) / ((n - k + 1) as f64 * p);
+        logs[k as usize - 1] = logs[k as usize] + (k as f64 / (n - k + 1) as f64).ln() + ln_q - ln_p;
     }
-    let total: f64 = weights.iter().sum();
-    weights.into_iter().map(|weight| weight / total).collect()
+    // The mode's term is 1 and every other at most 1: the sum is in [1, n+1].
+    let normalizer = logs.iter().map(|value| value.exp()).sum::<f64>().ln();
+    logs.into_iter().map(|value| value - normalizer).collect()
 }
 
-/// L = Σ Bin(s)ℓ(s), and the posterior mean and variance of S.
-fn posterior(masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64, f64)> {
+/// ln L = ln Σ Bin(s)ℓ(s), and the posterior mean and variance of S, by
+/// log-sum-exp. None only when no s of ℓ has mass at p (a boundary p).
+fn posterior(log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64, f64)> {
+    let largest = likelihood.iter().flat_map(|&(lower, upper, l)| {
+        (lower..=upper).map(move |s| (s, l))
+    }).map(|(s, l)| log_masses[s as usize] + l.ln()).fold(f64::NEG_INFINITY, f64::max);
+    if !largest.is_finite() {
+        return None;
+    }
     let (mut total, mut first, mut second) = (0.0, 0.0, 0.0);
     for &(lower, upper, l) in likelihood {
+        let ln_l = l.ln();
         for s in lower..=upper {
-            let weight = masses[s as usize] * l;
+            let weight = (log_masses[s as usize] + ln_l - largest).exp();
             total += weight;
             first += weight * s as f64;
             second += weight * (s as f64) * (s as f64);
         }
     }
-    if !(total > 0.0 && total.is_finite()) {
-        return None;
-    }
     let mean = first / total;
-    Some((total, mean, (second / total - mean * mean).max(0.0)))
+    Some((largest + total.ln(), mean, (second / total - mean * mean).max(0.0)))
 }
 
 /// Score E[S | obs] − np and observed information Var S − Var(S | obs) of
 /// one observation in logit p.
-fn score_information(n: u64, p: f64, masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64)> {
-    let (_, mean, variance) = posterior(masses, likelihood)?;
+fn score_information(n: u64, p: f64, log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64)> {
+    let (_, mean, variance) = posterior(log_masses, likelihood)?;
     Some((mean - n as f64 * p, n as f64 * p * (1.0 - p) - variance))
 }
 
 /// Σ w ln L at p; −∞ where some observation has no mass.
 fn log_likelihood(n: u64, p: f64, observations: &[Observation]) -> f64 {
-    let masses = binomial(n, p);
-    observations.iter().map(|row| match posterior(&masses, &row.likelihood) {
-        Some((total, ..)) => row.weight * total.ln(),
+    let log_masses = log_binomial(n, p);
+    observations.iter().map(|row| match posterior(&log_masses, &row.likelihood) {
+        Some((ln_total, ..)) => row.weight * ln_total,
         None => f64::NEG_INFINITY,
     }).sum()
 }
@@ -194,6 +200,9 @@ pub(super) struct ServiceCalibration {
     unconverged: u64,
     /// Observations whose likelihood is constant in p: no row, no count.
     uninformative: u64,
+    /// Fits whose admitted work allowed a single EM pass (no convergence
+    /// can be seen, nothing published).
+    single_pass: u64,
 }
 
 #[derive(Deserialize)]
@@ -206,12 +215,13 @@ struct StoredServiceCalibration {
     inconsistent: u64,
     unconverged: u64,
     uninformative: u64,
+    single_pass: u64,
 }
 
 impl Default for ServiceCalibration {
     fn default() -> Self {
         Self { sample_version: SERVICE_SAMPLE_VERSION, cohorts: Vec::new(), revision: 0,
-            resource_omissions: 0, inconsistent: 0, unconverged: 0, uninformative: 0 }
+            resource_omissions: 0, inconsistent: 0, unconverged: 0, uninformative: 0, single_pass: 0 }
     }
 }
 
@@ -269,6 +279,7 @@ impl TryFrom<StoredServiceCalibration> for ServiceCalibration {
             inconsistent: stored.inconsistent,
             unconverged: stored.unconverged,
             uninformative: stored.uninformative,
+            single_pass: stored.single_pass,
         })
     }
 }
@@ -296,6 +307,9 @@ impl ServiceCalibration {
             inconsistent: self.inconsistent,
             unconverged: self.unconverged,
             uninformative: self.uninformative,
+            single_pass: self.single_pass,
+            largest_resolution: self.cohorts.iter().filter(|cohort| cohort.identified)
+                .filter_map(|cohort| cohort.resolution).fold(0.0, f64::max),
         }
     }
 
@@ -441,6 +455,7 @@ impl ServiceCalibration {
                     pruned: 0,
                     pruned_censored: 0,
                     frozen: false,
+                    resolution: None,
                 });
                 index
             }
@@ -451,7 +466,7 @@ impl ServiceCalibration {
         // The new observation's forward score at the fit formed before it.
         let p = cohort.fitted.allocation_probability;
         if cohort.identified && p > 0.0 && p < 1.0 {
-            let masses = binomial(n, p);
+            let masses = log_binomial(n, p);
             let (mut d_score, mut information) = (0.0, 0.0);
             for row in &cohort.observations {
                 if let Some((score, info)) = score_information(n, p, &masses, &row.likelihood) {
@@ -468,7 +483,7 @@ impl ServiceCalibration {
                 let logit = (p / (1.0 - p)).ln();
                 forgetting.learn(member_key(condition), now_ns, -score * direction, info * direction * direction, |step| {
                     let moved = 1.0 / (1.0 + (-(logit + step * direction)).exp());
-                    posterior(&binomial(n, moved), &likelihood).map_or(f64::INFINITY, |(total, ..)| -total.ln())
+                    posterior(&log_binomial(n, moved), &likelihood).map_or(f64::INFINITY, |(ln_total, ..)| -ln_total)
                 });
             }
         }
@@ -482,10 +497,17 @@ impl ServiceCalibration {
         }
         cohort.fitted.observations = cohort.fitted.observations.saturating_add(1);
         cohort.fitted.censored = cohort.fitted.censored.saturating_add(u64::from(censored));
-        let (fitted, converged) = fit(n, cohort, ((work_limit - forward) / pass).max(1));
-        cohort.fitted.allocation_probability = fitted;
-        cohort.identified = converged && identified(n, fitted, &cohort.observations);
-        if !converged {
+        // EM needs two passes over the same observations to see that it
+        // has converged; a budget of one pass is reported, never published.
+        let passes = (work_limit - forward) / pass;
+        if passes < 2 {
+            self.single_pass = self.single_pass.saturating_add(1);
+        }
+        let fitted = fit(n, cohort, passes.max(1));
+        cohort.fitted.allocation_probability = fitted.probability;
+        cohort.resolution = fitted.resolution;
+        cohort.identified = fitted.converged && identified(n, fitted.probability, &cohort.observations);
+        if !fitted.converged {
             self.unconverged = self.unconverged.saturating_add(1);
         }
         // The cohort is a member of the queue block: identifiable while it
@@ -504,7 +526,7 @@ fn identified(n: u64, p: f64, observations: &[Observation]) -> bool {
     if !(p > 0.0 && p < 1.0) {
         return false;
     }
-    let masses = binomial(n, p);
+    let masses = log_binomial(n, p);
     let information: f64 = observations.iter()
         .filter_map(|row| score_information(n, p, &masses, &row.likelihood).map(|(_, info)| row.weight * info))
         .sum();
@@ -526,6 +548,9 @@ pub(super) struct ServiceStatus {
     inconsistent: u64,
     unconverged: u64,
     uninformative: u64,
+    single_pass: u64,
+    /// The largest EM stop resolution among published rows, in p.
+    largest_resolution: f64,
 }
 
 /// The member key of a service cohort in the queue block: FNV-1a over the
@@ -541,43 +566,74 @@ pub(super) fn member_key(condition: ServiceCondition) -> u64 {
 }
 
 /// The weighted mixture MLE of p by EM from the previous fit (or ½), for at
-/// most `iterations`: E-step E_i[S] ∝ Bin·ℓ_i, M-step p′ = Σw E_i[S] /
-/// (V Σw) over the observations with mass at p (an observation whose mass
-/// underflowed carries no E-step and leaves the denominator too). EM never
-/// lowers the likelihood; converged when an iteration raises Σ w ln L by no
-/// more than its rounding.
-fn fit(n: u64, cohort: &Cohort, iterations: usize) -> (f64, bool) {
+/// most `iterations` passes: E-step E_i[S] ∝ Bin·ℓ_i in the log domain
+/// (every observation takes part, however far from p), M-step
+/// p′ = Σw E_i[S] / (V Σw). EM never lowers Σ w ln L: it has converged once
+/// an iteration over the same observations raises it by no more than its
+/// rounding (0 ≤ Δ ≤ 8ε Σ|w ln L_i|). The stop is then refined by one
+/// Newton step in logit p on the score and the observed information of
+/// that last pass (Louis), kept only if it does not lower the likelihood:
+/// EM's stop leaves p within √(2Δ/I) of the maximum, the Newton step
+/// brings it to the representation's resolution, and √(2Δ/I) is reported
+/// as the fit's resolution in p.
+fn fit(n: u64, cohort: &Cohort, iterations: usize) -> Fitted {
     let previous = cohort.fitted.allocation_probability;
     let mut p = if previous > 0.0 && previous < 1.0 { previous } else { 0.5 };
-    let mut last: Option<f64> = None;
+    let mut last: Option<(f64, usize)> = None;
     for _ in 0..iterations {
-        let masses = binomial(n, p);
+        let log_masses = log_binomial(n, p);
         let (mut expected, mut weight, mut log_likelihood, mut magnitude) = (0.0, 0.0, 0.0, 0.0);
+        let (mut score, mut information, mut counted) = (0.0, 0.0, 0usize);
         for row in &cohort.observations {
-            if let Some((total, mean, _)) = posterior(&masses, &row.likelihood) {
+            if let Some((ln_total, mean, variance)) = posterior(&log_masses, &row.likelihood) {
                 expected += row.weight * mean;
                 weight += row.weight;
-                let term = row.weight * total.ln();
+                let term = row.weight * ln_total;
                 log_likelihood += term;
                 magnitude += term.abs();
+                score += row.weight * (mean - n as f64 * p);
+                information += row.weight * (n as f64 * p * (1.0 - p) - variance);
+                counted += 1;
             }
         }
-        if !(weight > 0.0) {
-            return (p, false);
+        if !(weight > 0.0 && log_likelihood.is_finite()) {
+            return Fitted { probability: p, converged: false, resolution: None };
         }
-        if let Some(last) = last
-            && log_likelihood - last <= 8.0 * f64::EPSILON * magnitude.max(f64::MIN_POSITIVE)
-        {
-            return (p, true);
+        if let Some((held, held_count)) = last {
+            let gain = log_likelihood - held;
+            if held_count == counted && gain >= 0.0 && gain <= 8.0 * f64::EPSILON * magnitude.max(f64::MIN_POSITIVE) {
+                let resolution = (information > 0.0).then(|| p * (1.0 - p) * (2.0 * gain / information).sqrt());
+                let mut probability = p;
+                if information > 0.0 {
+                    let logit = (p / (1.0 - p)).ln() + score / information;
+                    let refined = 1.0 / (1.0 + (-logit).exp());
+                    if refined > 0.0 && refined < 1.0 && log_likelihood_of(n, refined, cohort) >= log_likelihood {
+                        probability = refined;
+                    }
+                }
+                return Fitted { probability, converged: true, resolution };
+            }
         }
-        last = Some(log_likelihood);
+        last = Some((log_likelihood, counted));
         let next = (expected / (n as f64 * weight)).clamp(0.0, 1.0);
         if !next.is_finite() {
-            return (p, false);
+            return Fitted { probability: p, converged: false, resolution: None };
         }
         p = next;
     }
-    (p, false)
+    Fitted { probability: p, converged: false, resolution: None }
+}
+
+fn log_likelihood_of(n: u64, p: f64, cohort: &Cohort) -> f64 {
+    log_likelihood(n, p, &cohort.observations)
+}
+
+/// One fit: p, whether EM converged within its passes, and the resolution
+/// in p its stop left before the Newton step.
+struct Fitted {
+    probability: f64,
+    converged: bool,
+    resolution: Option<f64>,
 }
 
 #[cfg(test)]
@@ -639,10 +695,10 @@ mod tests {
         }
         let p = fitted(&calibration, 1);
         // Censored MLE: P(S ≥ 1) = 1/2, so 1 − (1 − p)⁴ = 1/2. EM stops on
-        // the likelihood's rounding, so p is resolved to O(√ε) of the
-        // likelihood's curvature.
+        // the likelihood's rounding (p within O(√ε)); the Newton step on the
+        // last pass's score and information brings it to O(ε).
         let censored = 1.0 - 0.5f64.powf(0.25);
-        assert!((p - censored).abs() < 1e-6 && p > 2.0 / 16.0, "{p}");
+        assert!((p - censored).abs() < 1e-12 && p > 2.0 / 16.0, "{p}");
         assert_eq!(calibration.law().rows[0].censored, 2);
     }
 
