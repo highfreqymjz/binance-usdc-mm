@@ -82,8 +82,8 @@ impl Information {
         self.labels
     }
 
-    fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting) {
-        forgetting.project(now_ns);
+    fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64) {
+        forgetting.project(key, now_ns);
         if let Some(last) = self.last_ns
             && now_ns > last
         {
@@ -120,13 +120,13 @@ impl Information {
         &mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64, prior: (f64, f64), score: f64, fisher: f64,
         information: f64, vector: f64, loss: impl Fn(f64) -> f64,
     ) {
-        self.discount(now_ns, forgetting);
+        self.discount(now_ns, forgetting, key);
         let total = prior.0 + self.information;
         if total > 0.0 && score.is_finite() && fisher.is_finite() && fisher > 0.0 {
             let estimate = (prior.1 + self.vector) / total;
             let sensitivity = (self.d_vector - estimate * self.d_information) / total;
             if sensitivity.is_finite() {
-                forgetting.learn(now_ns, -score * sensitivity, fisher * sensitivity * sensitivity,
+                forgetting.learn(key, now_ns, -score * sensitivity, fisher * sensitivity * sensitivity,
                     |step| loss(estimate + step * sensitivity));
             }
         }
@@ -211,8 +211,8 @@ pub(super) struct OutcomeSharesStatus {
 }
 
 impl OutcomeShares {
-    fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting) {
-        forgetting.project(now_ns);
+    fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64) {
+        forgetting.project(key, now_ns);
         if let Some(last) = self.last_ns
             && now_ns > last
         {
@@ -239,7 +239,7 @@ impl OutcomeShares {
     /// One answer at `now_ns`: applied (None) or outcome `Some(k)`.
     /// One answer at `now_ns` of member `key` of the outcome block.
     pub(super) fn consume(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64, outcome: Option<usize>) {
-        self.discount(now_ns, forgetting);
+        self.discount(now_ns, forgetting, key);
         if self.answers > 0.0 {
             let shares = [
                 1.0 - (self.outcomes[0] + self.outcomes[1]) / self.answers,
@@ -253,7 +253,7 @@ impl OutcomeShares {
             let fisher: f64 = (0..3).filter(|k| shares[*k] > 0.0).map(|k| sensitivity[k] * sensitivity[k] / shares[k]).sum();
             if shares[observed] > 0.0 && fisher.is_finite() && fisher > 0.0 {
                 let (share, slope) = (shares[observed], sensitivity[observed]);
-                forgetting.learn(now_ns, -slope / share, fisher, |step| {
+                forgetting.learn(key, now_ns, -slope / share, fisher, |step| {
                     let moved = share + step * slope;
                     if moved > 0.0 { -moved.ln() } else { f64::INFINITY }
                 });
@@ -412,7 +412,7 @@ struct OwnClock {
 impl OwnClock {
     fn insert(&mut self, at_ns: u64, forgetting: &mut Forgetting, key: u64, resolved: Option<f64>, direct: bool) {
         let elapsed = at_ns.saturating_sub(self.latest_ns) as f64 / 1e9;
-        forgetting.project(at_ns);
+        forgetting.project(key, at_ns);
         let rho = if self.count == 0 { 1.0 } else { forgetting.rho(elapsed) };
         self.resolved.discount(rho);
         if self.count > 0 {
@@ -3018,7 +3018,8 @@ impl FeeScores {
         let existing = self.schedule_scores.iter().position(|score| score.schedule == identity);
         let mut rate_information = existing
             .map_or_else(Information::default, |index| self.schedule_scores[index].rate_information);
-        rate_information.discount(observed_ns, &mut self.forgetting);
+        let member = existing.unwrap_or(self.schedule_scores.len()) as u64;
+        rate_information.discount(observed_ns, &mut self.forgetting, member);
         let previous_rate = rate_information.estimate(FEE_RESIDUAL_PRIOR).unwrap_or(0.0);
         let prediction_score = notional_weight * (observed_rate - previous_rate);
         let vector = notional_weight * observed_rate;
@@ -3030,7 +3031,6 @@ impl FeeScores {
         }
         // Notional-weighted squared error: the quasi-likelihood of a fee
         // rate of unit dispersion per unit notional.
-        let member = existing.unwrap_or(self.schedule_scores.len()) as u64;
         rate_information.consume(
             observed_ns, &mut self.forgetting, member, FEE_RESIDUAL_PRIOR, prediction_score, notional_weight,
             notional_weight, vector, |rate| 0.5 * notional_weight * (observed_rate - rate) * (observed_rate - rate),
@@ -3178,7 +3178,7 @@ mod clock_sketch_tests {
         // η = 1/s: one step of a member aged 1 s with ample retained data.
         let mut forgetting = Forgetting::default();
         forgetting.register(9, 0, mm_core::learning::Discounted { value: 1e9, d_value: -1e9 }, 1e9);
-        forgetting.learn(0, -1.0, 1e-30, |step| -step);
+        forgetting.learn(9, 0, -1.0, 1e-30, |step| -step);
         assert_eq!(forgetting.per_second(), 1.0);
         let mut own = OwnClock::default();
         own.insert(0, &mut forgetting, 3, Some(0.1), true);
@@ -3292,6 +3292,36 @@ mod forgetting_member_tests {
         assert!(forgetting.per_second().is_finite());
         service.observe(condition, 1, 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
         assert!(forgetting.per_second() <= 3.0_f64.ln() / 1e-3 + 1e-6, "{}", forgetting.per_second());
-        assert!(service.law().probability(condition).is_some_and(|p| p > 0.0 && p < 1.0));
+        // The three cluster labels kept at least one observation's weight
+        // across the gap, plus the new one.
+        assert!(service.retained_weight(condition) >= 2.0 - 1e-9, "{}", service.retained_weight(condition));
+    }
+
+    /// A member that stops answering does not hold the block: share B
+    /// answers 5 times and never again; share A answers once a second
+    /// while its rejection rate switches between 0.1 and 0.9 every 300
+    /// answers. B's ceiling ln(5)/t would drive η towards "never forget"
+    /// if it applied in B's absence; it applies only when B discounts.
+    #[test]
+    fn a_member_that_stops_answering_does_not_hold_the_block() {
+        let mut a = Information::default();
+        let mut b = Information::default();
+        let mut forgetting = Forgetting::default();
+        let mut at = 0;
+        for k in 0..5 {
+            bernoulli(&mut b, &mut forgetting, 1, at, k % 2 == 0);
+            at += SECOND;
+        }
+        let answers = 1200u64;
+        for k in 0..answers {
+            let high = (k / 300) % 2 == 1;
+            // Rate 0.1 or 0.9 as a fixed pattern of ten.
+            let outcome = if high { k % 10 != 0 } else { k % 10 == 0 };
+            bernoulli(&mut a, &mut forgetting, 0, at, outcome);
+            at += SECOND;
+        }
+        let stale_ceiling = 5.0_f64.ln() / (answers as f64);
+        assert!(forgetting.per_second() > stale_ceiling, "{} ≤ {stale_ceiling}", forgetting.per_second());
+        assert_eq!(b.labels(), 5);
     }
 }

@@ -38,7 +38,7 @@ struct Cohort {
 
 impl Cohort {
     fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting) {
-        forgetting.project(now_ns);
+        forgetting.project(member_key(self.fitted.condition), now_ns);
         if now_ns > self.last_ns {
             let seconds = (now_ns - self.last_ns) as f64 / 1e9;
             let rho = (-forgetting.per_second() * seconds).exp();
@@ -211,6 +211,13 @@ impl ServiceCalibration {
         ConditionalServiceLaw { rows: self.cohorts.iter().map(|cohort| cohort.fitted.clone()).collect() }
     }
 
+    /// Σ w of a cohort's retained intervals.
+    #[cfg(test)]
+    pub(super) fn retained_weight(&self, condition: ServiceCondition) -> f64 {
+        self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition)
+            .ok().map_or(0.0, |index| self.cohorts[index].intervals.iter().map(|row| row.weight).sum())
+    }
+
     pub fn observations_for(&self, condition: ServiceCondition) -> u64 {
         self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition)
             .ok().map_or(0, |index| self.cohorts[index].fitted.observations)
@@ -287,7 +294,7 @@ impl ServiceCalibration {
                 // first-order logit path.
                 let direction = d_score / information;
                 let logit = (p / (1.0 - p)).ln();
-                forgetting.learn(now_ns, -(mean - n as f64 * p) * direction,
+                forgetting.learn(member_key(condition), now_ns, -(mean - n as f64 * p) * direction,
                     (variance - conditional) * direction * direction, |step| {
                         let moved = 1.0 / (1.0 + (-(logit + step * direction)).exp());
                         -truncated(n, moved, filled, upper).0
@@ -382,7 +389,7 @@ mod tests {
         let mut calibration = ServiceCalibration::default();
         let mut forgetting = Forgetting::default();
         forgetting.register(0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
-        forgetting.learn(0, -1.0, 1.0, |step| -step);
+        forgetting.learn(0, 0, -1.0, 1.0, |step| -step);
         assert_eq!(forgetting.per_second(), 1.0);
         calibration.observe(condition(10), 0, 0, &mut forgetting, LIMITS.0, LIMITS.1);
         calibration.observe(condition(10), 4, 1_000_000_000, &mut forgetting, LIMITS.0, LIMITS.1);

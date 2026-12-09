@@ -73,7 +73,7 @@ struct Statistics {
 impl Statistics {
     /// Discount to `now_ns`; returns ρ (one when no time passed).
     fn discount(&mut self, now_ns: u64, forgetting: &mut ForgettingRate) -> f64 {
-        forgetting.project(now_ns);
+        forgetting.project(PRICE_MEMBER, now_ns);
         let mut applied = 1.0;
         if let Some(last) = self.last_ns
             && now_ns > last
@@ -250,7 +250,7 @@ impl PriceTilt {
             self.squared_error_published += published_error * published_error;
             if let Some(d_theta) = self.statistics.d_raw(theta) {
                 let direction = dx * d_theta[0] + dy * d_theta[1];
-                self.forgetting.learn(through_ns, -error * direction, direction * direction, |step| {
+                self.forgetting.learn(PRICE_MEMBER, through_ns, -error * direction, direction * direction, |step| {
                     let moved = pseudo - (dx * (theta[0] + step * d_theta[0]) + dy * (theta[1] + step * d_theta[1]));
                     0.5 * moved * moved
                 });
