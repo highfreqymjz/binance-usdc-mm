@@ -2799,19 +2799,10 @@ impl State {
         let account = self.control_account_cut(now_ns)?;
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let tick = cut.tick_atoms;
-        let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, &self.condition_cache, work)?;
-        let events = law.as_law();
-        let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
-        let leaves = &law.chain.0;
-        let condition = pipeline::cut_condition(&cut, leaves, &model.market.parameters)?;
         let domain = reference::Domain {
             quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
             maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
         };
-        let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
-        // Coverage only: a plan the quote gate would refuse at the decision
-        // adds rows, never a value a decision reads for itself.
-        let exposure = decide::exposure(&cut, &decision_law, &|_| Ok(()), work)?;
         let economics = kernel::generator::RowEconomics {
             pricing: kernel::joint_fill::EventPricing {
                 contract, maker_fee: reward::MakerFee::new(contract, now_ns)?, taker_fee: None,
@@ -2844,26 +2835,91 @@ impl State {
             seconds: funding.after_disposal_earliest_ns.saturating_sub(funding.disposal_cutoff_ns) as f64 / 1e9,
             largest_value: largest_value.lower.abs().max(largest_value.upper.abs()),
         };
-        let inputs = publication::ReleaseInputs {
-            law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-            exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
-            funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-            domain, reference: self.previous_reference(model, tick)?,
+        let parameters = &model.market.parameters;
+        // One release of the model on a condition partition: the law, the
+        // decision exposure and the reference on those leaves, the value
+        // (one build at the action resolution, or refined to the finest
+        // span the resources reach), and the decision at the cut on it.
+        let solve = |partition: &crate::control::condition::ConditionPartition, finest: bool,
+                     work: &mut dyn crate::control::inventory::SolverWork|
+            -> Result<(publication::ReleasedTable, decide::Selection, crate::control::condition::ConditionLeaves)>
+        {
+            let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
+            let events = law.as_law();
+            let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
+            let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
+            let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
+            // Coverage only: a plan the quote gate would refuse at the
+            // decision adds rows, never a value a decision reads for itself.
+            let exposure = decide::exposure(&cut, &decision_law, &|_| Ok(()), work)?;
+            let inputs = publication::ReleaseInputs {
+                law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
+                exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
+                funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
+                domain, reference: self.previous_reference(model, tick, partition)?,
+            };
+            let published = if finest {
+                publication::refine(inputs, cut.money_per_lot_tick, work)?
+            } else {
+                publication::build(&inputs, work)?
+            };
+            let table = published.table(tick, constraints, partition)?;
+            let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), work)?;
+            Ok((table, selection, law.chain.0.clone()))
         };
-        let published = publication::refine(inputs, cut.money_per_lot_tick, work)?;
-        published.table(tick, constraints)
+        // §4 step 3, residual refinement of the condition leaves: each
+        // observed-quantile split of a leaf is solved with the same
+        // comparison point (the decision at this cut) and the split whose
+        // action differences move most beyond both numerical errors, per
+        // unit of compute, is kept; a split that moves none is worthless
+        // and its siblings are never formed. Candidates run while the time
+        // left covers one more and the final refinement.
+        let mut partition = crate::control::condition::ConditionPartition::coarse(parameters.channels.len());
+        let started = std::time::Instant::now();
+        let (_, mut selection, mut leaves) = solve(&partition, false, work)?;
+        let mut cost = started.elapsed();
+        loop {
+            let mut best: Option<(f64, crate::control::condition::ConditionPartition, decide::Selection,
+                crate::control::condition::ConditionLeaves)> = None;
+            for (leaf, axis, threshold) in leaves.quantile_splits(parameters)? {
+                let Some(left) = work.time_left() else { break };
+                if left < cost.saturating_mul(3) {
+                    break;
+                }
+                let mut split = leaves.clone();
+                split.split(parameters, leaf, axis, threshold)?;
+                let candidate = split.partition();
+                let began = std::time::Instant::now();
+                let solved = solve(&candidate, false, work);
+                cost = began.elapsed();
+                // A candidate whose law or value is Unknown informs nothing.
+                let Ok((_, refined, refined_leaves)) = solved else { continue };
+                let gain = decide::action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
+                if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
+                    best = Some((gain, candidate, refined, refined_leaves));
+                }
+            }
+            let Some((_, accepted, refined, refined_leaves)) = best else { break };
+            partition = accepted;
+            selection = refined;
+            leaves = refined_leaves;
+        }
+        let (table, _, _) = solve(&partition, true, work)?;
+        Ok(table)
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved
     /// policy of the installed release when it values the same model at
-    /// the same tick (its decision keys name this model's condition
-    /// leaves), otherwise Keep.
-    fn previous_reference(&self, model: &Model, tick_atoms: i64) -> Result<crate::control::reference::ReferencePolicy> {
+    /// the same tick on the same condition leaves (its decision keys name
+    /// them), otherwise Keep.
+    fn previous_reference(
+        &self, model: &Model, tick_atoms: i64, partition: &crate::control::condition::ConditionPartition,
+    ) -> Result<crate::control::reference::ReferencePolicy> {
         let model_sha = model.sha256()?;
         Ok(self.control.as_deref()
             .filter(|control| control.active_model_sha256() == model_sha)
             .and_then(|control| control.continuation.released.as_ref())
-            .filter(|table| table.tick_atoms == tick_atoms)
+            .filter(|table| table.tick_atoms == tick_atoms && table.condition_partition == *partition)
             .map(crate::control::publication::ReleasedTable::reference_policy)
             .unwrap_or_default())
     }

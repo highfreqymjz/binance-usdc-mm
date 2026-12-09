@@ -1048,7 +1048,7 @@ pub(crate) fn optimize_live_quotes(
         let mark = continuation.official_mark_risk.as_ref()
             .ok_or("Unknown: the release lacks its Official Mark risk evidence")?;
         let law = super::kernel::market_events::ProductionLaw::from_model(
-            model, mark, inputs.tick_atoms, condition_cache, &mut work,
+            model, mark, inputs.tick_atoms, &table.condition_partition, Some(condition_cache), &mut work,
         )?;
         let phases = super::pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
         let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;

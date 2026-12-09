@@ -166,26 +166,31 @@ pub(crate) struct ConditionCache {
 struct CachedCondition {
     parameters: crate::joint::hawkes::Parameters,
     exposure: crate::control::model::ConditionalExposureEvidence,
+    partition: crate::control::condition::ConditionPartition,
     chain: std::sync::Arc<(crate::control::condition::ConditionLeaves, Vec<ConditionRow>)>,
 }
 
 impl ConditionCache {
-    /// The chain of `parameters` at `exposure`: the cached one when both
-    /// are equal to those it was built from, otherwise built and cached.
+    /// The chain of `parameters` at `exposure` on `partition`: the cached
+    /// one when all three are equal to those it was built from, otherwise
+    /// built and cached.
     pub(crate) fn chain(
         &self,
         parameters: &crate::joint::hawkes::Parameters,
         exposure: &crate::control::model::ConditionalExposureEvidence,
+        partition: &crate::control::condition::ConditionPartition,
         work: &mut dyn SolverWork,
     ) -> Result<std::sync::Arc<(crate::control::condition::ConditionLeaves, Vec<ConditionRow>)>> {
         let mut built = self.built.lock().map_err(|_| "condition cache poisoned")?;
         if let Some(cached) = built.as_ref()
-            && cached.parameters == *parameters && cached.exposure == *exposure
+            && cached.parameters == *parameters && cached.exposure == *exposure && cached.partition == *partition
         {
             return Ok(cached.chain.clone());
         }
-        let chain = std::sync::Arc::new(crate::control::condition::build_evidence_rows(parameters, exposure, work)?);
-        *built = Some(CachedCondition { parameters: parameters.clone(), exposure: exposure.clone(), chain: chain.clone() });
+        let chain = std::sync::Arc::new(crate::control::condition::build_evidence_rows(parameters, exposure, partition, work)?);
+        *built = Some(CachedCondition {
+            parameters: parameters.clone(), exposure: exposure.clone(), partition: partition.clone(), chain: chain.clone(),
+        });
         Ok(chain)
     }
 }
@@ -231,13 +236,19 @@ impl<'a> ProductionLaw<'a> {
         model: &'a crate::control::model::Model,
         mark: &'a crate::control::mark_risk::OfficialMarkRiskEvidence,
         tick_atoms: i64,
-        cache: &ConditionCache,
+        partition: &crate::control::condition::ConditionPartition,
+        cache: Option<&ConditionCache>,
         work: &mut dyn SolverWork,
     ) -> Result<OwnedProductionLaw<'a>> {
         if !model.built_through.covers(&model.market.conditional_exposure.through) {
             return Err("Unknown: condition exposure is outside the frozen model cut".into());
         }
-        let chain = cache.chain(&model.market.parameters, &model.market.conditional_exposure, work)?;
+        let chain = match cache {
+            Some(cache) => cache.chain(&model.market.parameters, &model.market.conditional_exposure, partition, work)?,
+            None => std::sync::Arc::new(crate::control::condition::build_evidence_rows(
+                &model.market.parameters, &model.market.conditional_exposure, partition, work,
+            )?),
+        };
         let response = mark.price_response.as_ref()
             .filter(|_| mark.price_response_unavailable.is_none())
             .ok_or("Unknown: no qualified conditional price response")?;
@@ -975,19 +986,20 @@ mod tests {
         exposure.covered_seconds = 2.0;
         let cache = ConditionCache::default();
         let mut work = usize::MAX;
-        let first = cache.chain(&parameters, &exposure, &mut work).unwrap();
-        let again = cache.chain(&parameters, &exposure, &mut work).unwrap();
+        let coarse = crate::control::condition::ConditionPartition::coarse(1);
+        let first = cache.chain(&parameters, &exposure, &coarse, &mut work).unwrap();
+        let again = cache.chain(&parameters, &exposure, &coarse, &mut work).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &again));
-        let direct = crate::control::condition::build_evidence_rows(&parameters, &exposure, &mut usize::MAX.clone()).unwrap();
+        let direct = crate::control::condition::build_evidence_rows(&parameters, &exposure, &coarse, &mut usize::MAX.clone()).unwrap();
         assert_eq!(format!("{:?}", first.1), format!("{:?}", direct.1));
         let mut longer = exposure.clone();
         longer.points[0].seconds = 3.0;
         longer.covered_seconds = 3.0;
-        let rebuilt = cache.chain(&parameters, &longer, &mut work).unwrap();
+        let rebuilt = cache.chain(&parameters, &longer, &coarse, &mut work).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&first, &rebuilt));
         let mut other = parameters.clone();
         other.channels[0].cap = 2.0;
-        assert!(!std::sync::Arc::ptr_eq(&rebuilt, &cache.chain(&other, &longer, &mut work).unwrap()));
+        assert!(!std::sync::Arc::ptr_eq(&rebuilt, &cache.chain(&other, &longer, &coarse, &mut work).unwrap()));
     }
 
     fn rows() -> Vec<ConditionRow> {

@@ -185,13 +185,17 @@ pub(crate) struct ValueRead {
 
 impl PublishedValue {
     /// The published table: what decisions read and the WAL records.
-    pub(crate) fn table(&self, tick_atoms: i64, constraints: &super::reward::OperatingConstraints) -> Result<ReleasedTable> {
+    pub(crate) fn table(
+        &self, tick_atoms: i64, constraints: &super::reward::OperatingConstraints,
+        condition_partition: &super::condition::ConditionPartition,
+    ) -> Result<ReleasedTable> {
         let bound = |value: f64| value.is_finite().then_some(value);
         let table = ReleasedTable {
             tick_atoms,
             constraints: constraints.clone(),
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
+            condition_partition: condition_partition.clone(),
             reference: self.bands.first()
                 .map(|band| band.policy.decisions.iter().map(|(key, plan)| (*key, plan.clone())).collect())
                 .unwrap_or_default(),
@@ -235,6 +239,10 @@ pub struct ReleasedTable {
     /// first band): where the next release of the same model starts
     /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
     pub(crate) reference: Vec<(super::reference::DecisionKey, Vec<super::reference::RelativeCommand>)>,
+    /// The market condition leaves the release valued on (§4 residual
+    /// refinement): decision keys and class keys name these leaves, and
+    /// every decision reading the table projects onto them.
+    pub(crate) condition_partition: super::condition::ConditionPartition,
     pub(crate) leaves: Vec<ReleasedLeaf>,
     /// Descending in time: the first piece ends at T.
     pub(crate) pieces: Vec<ReleasedPiece>,
@@ -278,6 +286,8 @@ impl ReleasedTable {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let channels = self.condition_partition.boxes.first().map_or(0, |leaf| leaf.lower.len());
+        self.condition_partition.validate(channels)?;
         use super::kernel::generator::FEATURES;
         let n = self.leaves.len();
         self.constraints.validate()?;
@@ -1045,7 +1055,7 @@ pub(crate) mod tests {
 
     /// The table as the WAL carries it: through its JSON and back.
     fn journaled(published: &PublishedValue) -> ReleasedTable {
-        let json = serde_json::to_string(&published.table(1, &crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] }).unwrap()).unwrap();
+        let json = serde_json::to_string(&published.table(1, &crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] }, &crate::control::condition::ConditionPartition::coarse(1)).unwrap()).unwrap();
         let table: ReleasedTable = serde_json::from_str(&json).unwrap();
         table.validate().unwrap();
         table

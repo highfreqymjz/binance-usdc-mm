@@ -265,6 +265,17 @@ pub(crate) fn decide(
     Ok(selection)
 }
 
+/// How far two valuations of the same cut on two condition partitions move
+/// the action differences (§4 step 3, "同一比较点估计动作差改善"): the
+/// largest |A' − A| over plans valued in both, less both numerical errors;
+/// 0 when no difference leaves its errors.
+pub(crate) fn action_difference_change(before: &Selection, after: &Selection) -> f64 {
+    after.valued.iter().filter_map(|refined| {
+        let coarse = before.valued.iter().find(|valued| valued.candidate == refined.candidate)?;
+        Some((refined.advantage - coarse.advantage).abs() - refined.error - coarse.error)
+    }).fold(0.0, f64::max)
+}
+
 /// Two selections of the same cut at two inventories of its unbooked
 /// support: a plan valued at both keeps the valuation of least B; a plan
 /// valued at only one is omitted; the choice is the largest positive
@@ -318,6 +329,27 @@ mod tests {
     /// chosen plan has the largest positive B and quotes both sides (the
     /// round trip earns the spread less fees and requests), Keep is the
     /// baseline with A = 0, and every valued plan's B ≤ its A.
+    /// Action differences move between two partitions only beyond both
+    /// numerical errors; a plan valued on one partition only is no
+    /// comparison point.
+    #[test]
+    fn a_refinement_counts_only_action_differences_beyond_their_errors() {
+        let plan = |order: usize| Candidate {
+            label_style: CandidateLabelStyle::Action,
+            kind: CandidateKind::Cancel { order_id: order as u64 },
+            plan: crate::joint::control::Plan { commands: Vec::new() },
+            risk_increasing: false,
+        };
+        let selection = |values: &[(usize, f64, f64)]| Selection {
+            valued: values.iter().map(|&(commands, advantage, error)| Valued { candidate: plan(commands), advantage, error }).collect(),
+            omitted: Vec::new(), choice: None,
+        };
+        let coarse = selection(&[(0, 0.0, 0.0), (1, 0.010, 0.001), (2, 0.020, 0.001)]);
+        assert_eq!(action_difference_change(&coarse, &selection(&[(0, 0.0, 0.0), (1, 0.0115, 0.001), (2, 0.020, 0.001)])), 0.0);
+        let moved = action_difference_change(&coarse, &selection(&[(0, 0.0, 0.0), (1, 0.010, 0.001), (2, 0.025, 0.001), (3, 1.0, 0.0)]));
+        assert!((moved - 0.003).abs() < 1e-15, "{moved}");
+    }
+
     #[test]
     fn decision_on_the_release_quotes_both_sides_where_the_round_trip_pays() {
         let facts = facts([0, 0]);
@@ -344,7 +376,7 @@ mod tests {
             domain: Domain { quote_sides: [true; 2], maximum_inventory_lots: 1 }, reference: ReferencePolicy::default(),
         };
         let published = build(&inputs, &mut usize::MAX.clone()).unwrap();
-        let table = published.table(1, &constraints).unwrap();
+        let table = published.table(1, &constraints, &crate::control::condition::ConditionPartition::coarse(1)).unwrap();
         let selection = decide(&cut, &decision_law, &table, &legal, &mut usize::MAX.clone()).unwrap();
         assert!(selection.omitted.is_empty(), "{:?}", selection.omitted);
         assert!(matches!(selection.valued[0].candidate.kind, CandidateKind::Keep));

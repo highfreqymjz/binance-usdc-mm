@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 94;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 95;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -459,7 +459,7 @@ mod tests {
         let table = |start_ns: u64, end_ns: u64| -> super::super::publication::ReleasedTable {
             serde_json::from_value(serde_json::json!({
                 "tick_atoms": 1, "constraints": {"running_risk": 0.5, "resources": [0.25, 0.0]},
-                "operating_end_ns": end_ns, "improvements": 0, "reference": [],
+                "operating_end_ns": end_ns, "improvements": 0, "reference": [], "condition_partition": {"boxes": [{"lower": [null], "upper": [null]}]},
                 "leaves": [{
                     "class": {
                         "duties": [

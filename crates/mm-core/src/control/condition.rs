@@ -71,6 +71,40 @@ pub(crate) struct ConditionLeaves {
     pub leaves: Vec<ConditionLeaf>,
 }
 
+/// The leaf boxes of a condition chain over the channel intensities, as a
+/// release publishes them (§4 residual refinement): the decisions that read
+/// the release project onto the same leaves. A bound of None is unbounded.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionPartition {
+    pub boxes: Vec<ConditionBox>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionBox {
+    pub lower: Vec<Option<f64>>,
+    pub upper: Vec<Option<f64>>,
+}
+
+impl ConditionPartition {
+    /// One box covering every intensity of `channels` channels.
+    pub(crate) fn coarse(channels: usize) -> Self {
+        Self { boxes: vec![ConditionBox { lower: vec![None; channels], upper: vec![None; channels] }] }
+    }
+
+    pub(crate) fn validate(&self, channels: usize) -> Result<()> {
+        if self.boxes.is_empty() || self.boxes.iter().any(|leaf| {
+            leaf.lower.len() != channels || leaf.upper.len() != channels
+                || leaf.lower.iter().chain(&leaf.upper).flatten().any(|bound| !bound.is_finite())
+                || leaf.lower.iter().zip(&leaf.upper).any(|(low, high)| matches!((low, high), (Some(l), Some(h)) if l >= h))
+        }) {
+            return Err("invalid condition partition".into());
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn intensities(law: &Parameters, memory: &[Vec<f64>], features: &[f64]) -> Result<Vec<f64>> {
     if memory.len() != law.channels.len()
         || memory.iter().any(|row| row.len() != law.beta.len() || row.iter().any(|v| !(v.is_finite() && *v >= 0.0)))
@@ -98,24 +132,91 @@ impl ConditionLeaf {
 }
 
 impl ConditionLeaves {
-    /// Open the condition partition from real covered stay-time exposure.
-    /// An empty or resource-truncated publication provides no A1 rows.
+    /// The leaves of `partition` holding real covered stay-time exposure:
+    /// each point in the box of its intensities. A box without a point, or
+    /// a point outside every box, is refused. An empty or
+    /// resource-truncated publication provides no A1 rows.
     pub(crate) fn from_evidence(
         law: &Parameters,
         evidence: &crate::control::model::ConditionalExposureEvidence,
+        partition: &ConditionPartition,
     ) -> Result<Self> {
         if !evidence.complete || evidence.points.is_empty() || evidence.covered_seconds <= 0.0 {
             return Err("Unknown: conditional Hawkes exposure is absent or resource-truncated".into());
         }
-        let points = evidence.points.iter().map(|point| ConditionPoint {
-            memory: point.memory.clone(),
-            features: point.features.clone(),
-            weight: point.seconds,
-        }).collect();
-        Self::coarse(law.channels.len(), points)
+        partition.validate(law.channels.len())?;
+        let mut leaves = Self { leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
+            lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
+            upper: leaf.upper.iter().map(|bound| bound.unwrap_or(f64::INFINITY)).collect(),
+            points: Vec::new(),
+        }).collect() };
+        for point in &evidence.points {
+            if !(point.seconds.is_finite() && point.seconds > 0.0) {
+                return Err("condition point weight must be positive".into());
+            }
+            let rates = intensities(law, &point.memory, &point.features)?;
+            let leaf = leaves.project(&rates)?;
+            leaves.leaves[leaf].points.push(ConditionPoint {
+                memory: point.memory.clone(), features: point.features.clone(), weight: point.seconds,
+            });
+        }
+        if leaves.leaves.iter().any(|leaf| leaf.points.is_empty()) {
+            return Err("condition partition has a leaf without exposure".into());
+        }
+        Ok(leaves)
+    }
+
+    /// The published boxes of these leaves.
+    pub(crate) fn partition(&self) -> ConditionPartition {
+        let bound = |value: f64| value.is_finite().then_some(value);
+        ConditionPartition { boxes: self.leaves.iter().map(|leaf| ConditionBox {
+            lower: leaf.lower.iter().copied().map(bound).collect(),
+            upper: leaf.upper.iter().copied().map(bound).collect(),
+        }).collect() }
+    }
+
+    /// The observed-quantile splits of every leaf (§4 step 3: "枚举观测分位
+    /// 切分"): for each leaf and channel axis, the exposure-weighted
+    /// median of its points' intensities on that axis, when both parts
+    /// keep exposure. (leaf, axis, threshold), largest leaf exposure first.
+    pub(crate) fn quantile_splits(&self, law: &Parameters) -> Result<Vec<(usize, usize, f64)>> {
+        let mut splits = Vec::new();
+        for (index, leaf) in self.leaves.iter().enumerate() {
+            let rates = leaf.points.iter()
+                .map(|point| Ok((intensities(law, &point.memory, &point.features)?, point.weight)))
+                .collect::<Result<Vec<_>>>()?;
+            let total: f64 = rates.iter().map(|(_, weight)| weight).sum();
+            for axis in 0..leaf.lower.len() {
+                let mut values: Vec<(f64, f64)> = rates.iter().map(|(rate, weight)| (rate[axis], *weight)).collect();
+                values.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut below = 0.0;
+                let threshold = values.iter().find_map(|&(value, weight)| {
+                    below += weight;
+                    (below >= total / 2.0).then_some(value)
+                });
+                // Half-open boxes: the split at t puts λ < t below. The
+                // median's own value goes above, so take the next distinct
+                // value when the median is the smallest.
+                let threshold = threshold.and_then(|median| {
+                    if values.first().is_some_and(|&(smallest, _)| smallest < median) {
+                        Some(median)
+                    } else {
+                        values.iter().map(|&(value, _)| value).find(|&value| value > median)
+                    }
+                });
+                if let Some(threshold) = threshold
+                    && leaf.lower[axis] < threshold && threshold < leaf.upper[axis]
+                {
+                    splits.push((index, axis, threshold, total));
+                }
+            }
+        }
+        splits.sort_by(|a, b| b.3.total_cmp(&a.3));
+        Ok(splits.into_iter().map(|(leaf, axis, threshold, _)| (leaf, axis, threshold)).collect())
     }
 
     /// One coarse leaf covering every intensity.
+    #[cfg(test)]
     pub(crate) fn coarse(channels: usize, points: Vec<ConditionPoint>) -> Result<Self> {
         if points.iter().any(|point| !(point.weight.is_finite() && point.weight > 0.0)) {
             return Err("condition point weight must be positive".into());
@@ -287,14 +388,14 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
 pub(crate) fn build_evidence_rows(
     law: &Parameters,
     evidence: &crate::control::model::ConditionalExposureEvidence,
+    partition: &ConditionPartition,
     work: &mut dyn SolverWork,
 ) -> Result<(ConditionLeaves, Vec<ConditionRow>)> {
-    let leaves = ConditionLeaves::from_evidence(law, evidence)?;
+    let leaves = ConditionLeaves::from_evidence(law, evidence, partition)?;
     let rows = condition_rows(&leaves, law, work)?;
     Ok((leaves, rows))
 }
 
-#[cfg(test)]
 impl ConditionLeaves {
     /// Split a leaf at `threshold` on channel `axis`; points move with
     /// their intensities, and both parts keep at least one point.
@@ -399,6 +500,45 @@ mod tests {
         let bottom = leaves.project(&[0.8]).unwrap();
         let ConditionRow::Built { decay, .. } = &rows[bottom] else { panic!() };
         assert!(decay.is_empty());
+    }
+
+    /// A published partition places each exposure point in the box of its
+    /// intensities, round-trips through its boxes, and refuses a box
+    /// without exposure; the observed-quantile split is the
+    /// exposure-weighted median, and a split leaf yields the refined boxes.
+    #[test]
+    fn a_partition_places_the_exposure_and_splits_at_the_weighted_median() {
+        use crate::control::model::{ConditionExposurePoint, ConditionalExposureEvidence, Watermark};
+        let law = law(0.5);
+        let mut evidence = ConditionalExposureEvidence::empty("cd".repeat(32), Watermark { sequence: 1, chain_sha256: "ab".repeat(32) });
+        // λ = 0.5 + 0.5 h: 0.8 (3 s), 1.7 (1 s), 2.5 (1 s).
+        for (h, seconds) in [(0.6, 3.0), (2.4, 1.0), (4.0, 1.0)] {
+            evidence.points.push(ConditionExposurePoint { memory: vec![vec![h]], features: vec![1.0], seconds });
+        }
+        evidence.covered_seconds = 5.0;
+        let coarse = ConditionPartition::coarse(1);
+        let leaves = ConditionLeaves::from_evidence(&law, &evidence, &coarse).unwrap();
+        assert_eq!(leaves.partition(), coarse);
+        assert_eq!(leaves.leaves[0].points.len(), 3);
+        // Weighted median of {0.8×3, 1.7, 2.5} is 0.8, the smallest: the
+        // split goes at the next value so both parts keep exposure.
+        let splits = leaves.quantile_splits(&law).unwrap();
+        assert_eq!(splits.len(), 1);
+        assert_eq!((splits[0].0, splits[0].1), (0, 0));
+        assert!((splits[0].2 - 1.7).abs() < 1e-12);
+        let mut split = leaves.clone();
+        split.split(&law, 0, 0, splits[0].2).unwrap();
+        let refined = split.partition();
+        assert_eq!(refined.boxes.len(), 2);
+        let again = ConditionLeaves::from_evidence(&law, &evidence, &refined).unwrap();
+        assert_eq!(again.leaves.iter().map(|leaf| leaf.points.len()).collect::<Vec<_>>(), vec![1, 2]);
+        let serialized: ConditionPartition = serde_json::from_str(&serde_json::to_string(&refined).unwrap()).unwrap();
+        assert_eq!(serialized, refined);
+        // A box no point lies in is refused.
+        let mut empty = refined.clone();
+        empty.boxes[1].lower[0] = Some(3.0);
+        empty.boxes.push(ConditionBox { lower: vec![Some(1.7)], upper: vec![Some(3.0)] });
+        assert!(ConditionLeaves::from_evidence(&law, &evidence, &empty).is_err());
     }
 
     #[test]
