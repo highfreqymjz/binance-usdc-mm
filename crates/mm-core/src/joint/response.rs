@@ -186,31 +186,6 @@ impl QuantityImpact {
         (self.touch_weight > 0.0).then(|| self.touch_changed_weight / self.touch_weight)
     }
 
-    /// E[J | class, touch outcome] when the attributed-price and touch
-    /// outcomes cover the same observations. A row whose BBO is unchanged
-    /// has exactly zero midpoint jump. For a changed row, divide the
-    /// attributed jump sum by the weight of changed observations, rather
-    /// than reusing the unconditional class mean.
-    pub fn conditional_jump_ticks(&self, changed: bool) -> Option<f64> {
-        let probability = self.touch_change()?;
-        let scale = self.jump_weight.max(self.touch_weight);
-        let rounding = 8.0 * f64::EPSILON * scale;
-        if !(probability.is_finite() && (0.0..=1.0).contains(&probability))
-            || (self.jump_weight - self.touch_weight).abs() > rounding
-        {
-            return None;
-        }
-        if !changed {
-            return Some(0.0);
-        }
-        if self.touch_changed_weight <= 0.0 {
-            return (self.jump_ticks == 0.0).then_some(0.0);
-        }
-        let jump_sum = self.jump_ticks * self.jump_weight;
-        let conditional = jump_sum / self.touch_changed_weight;
-        conditional.is_finite().then_some(conditional)
-    }
-
     pub fn jump_standard_error(&self) -> Option<f64> {
         standard_error(self.jump_ticks, self.jump_ticks_squared, self.effective_jump_events)
     }
@@ -265,19 +240,6 @@ impl PublicTradeMark {
             && self.normal_quantity_atoms.is_none_or(|quantity|
                 quantity >= 0 && quantity <= self.quantity_atoms)
     }
-
-    /// Feasible ordinary FIFO service in lots. A public aggregate quantity
-    /// bounds service from above, but does not identify which displayed
-    /// orders received it or how much was outside the ordinary book.
-    pub fn ordinary_service_lots_support(&self, lot_atoms: i64) -> Result<[u64; 2]> {
-        if !self.valid() || lot_atoms <= 0 {
-            return Err("invalid public trade FIFO support".into());
-        }
-        let ordinary_upper = self.normal_quantity_atoms.unwrap_or(self.quantity_atoms);
-        let upper = u64::try_from(ordinary_upper / lot_atoms)
-            .map_err(|_| "public trade FIFO support overflow")?;
-        Ok([0, upper])
-    }
 }
 
 /// One canonical L2 delta with its covered before and after quantities.
@@ -287,22 +249,6 @@ pub struct DepthLevelTransition {
     pub price_atoms: i64,
     /// Unknown outside the coverage of the corresponding book.
     pub quantity_atoms: [Option<i64>; 2],
-}
-
-/// Feasible queue effects retained from one real aggregate trade aligned
-/// with a real same-millisecond L2 transition. These bounds do not assign
-/// probability to a FIFO split or order the trade against other events in
-/// the batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FifoEventSupport {
-    pub record_sequence: u64,
-    pub trade_id: u64,
-    pub resting_side: usize,
-    pub price_atoms: i64,
-    pub level_quantity_atoms: [Option<i64>; 2],
-    pub ordinary_service_lots: [u64; 2],
-    pub queue_removal_ahead_lots: [u64; 2],
-    pub trades_complete: bool,
 }
 
 /// Observed changes in a depth batch. Exchange transaction time can associate
@@ -337,108 +283,6 @@ pub struct DepthTransition {
 impl DepthTransition {
     pub const CAPACITY: usize = 256;
     pub const MAX_LEVEL_CHANGES: usize = 256;
-
-    /// Feasible cancellation service ahead of one order at a changed
-    /// level. Additions within the event window can offset cancellations in
-    /// the net book delta, so every amount from zero through the pre-event
-    /// displayed quantity remains possible. The result is support only.
-    pub fn queue_removal_ahead_lots_support(
-        &self, side: usize, price_atoms: i64, queue_ahead_lots: u64, lot_atoms: i64,
-    ) -> Result<Option<[u64; 2]>> {
-        if side >= self.levels.len() || price_atoms <= 0 || lot_atoms <= 0 {
-            return Err("invalid public depth FIFO support query".into());
-        }
-        let Some(level) = self.levels[side].iter()
-            .find(|level| level.price_atoms == price_atoms)
-        else {
-            return Ok(None);
-        };
-        let Some(before_atoms) = level.quantity_atoms[0] else {
-            return Ok(None);
-        };
-        let displayed_lots = u64::try_from(before_atoms / lot_atoms)
-            .map_err(|_| "public depth FIFO support overflow")?;
-        Ok(Some([0, queue_ahead_lots.min(displayed_lots)]))
-    }
-
-    /// Pair a retained trade receipt with this real L2 transition and
-    /// return only the queue-effect support justified by both observations.
-    pub fn fifo_event_support(
-        &self,
-        trade_id: u64,
-        price_atoms: i64,
-        queue_ahead_lots: u64,
-        lot_atoms: i64,
-    ) -> Result<Option<FifoEventSupport>> {
-        let Some(trade) = self.same_millisecond_trades.iter()
-            .find(|trade| trade.trade_id == trade_id)
-        else {
-            return Ok(None);
-        };
-        if !trade.valid()
-            || trade.transaction_ms != self.exchange_transaction_ms
-        {
-            return Err("misaligned public trade and depth FIFO evidence".into());
-        }
-        if trade.price_atoms != price_atoms {
-            return Ok(None);
-        }
-        let resting_side = usize::from(trade.side > 0);
-        let Some(level) = self.levels[resting_side].iter()
-            .find(|level| level.price_atoms == price_atoms)
-        else {
-            return Ok(None);
-        };
-        let ordinary_service_lots = trade.ordinary_service_lots_support(lot_atoms)?;
-        let queue_removal_ahead_lots = self.queue_removal_ahead_lots_support(
-            resting_side, price_atoms, queue_ahead_lots, lot_atoms,
-        )?.ok_or("aligned depth level lost its queue support")?;
-        Ok(Some(FifoEventSupport {
-            record_sequence: self.record_sequence,
-            trade_id,
-            resting_side,
-            price_atoms,
-            level_quantity_atoms: level.quantity_atoms,
-            ordinary_service_lots,
-            queue_removal_ahead_lots,
-            trades_complete: self.trades_complete,
-        }))
-    }
-
-    /// Whether this observed transition ends at the committed Core book.
-    /// This checks only the retained L2 coordinates. It does not identify a
-    /// future transition law or turn the net delta into a cancellation mark.
-    pub fn ends_at_book(&self, book: &crate::facts::Book) -> bool {
-        let Some(coverage) = book.coverage.as_ref() else {
-            return false;
-        };
-        let Some(bid) = book.bids.last_key_value().map(|(price, _)| *price) else {
-            return false;
-        };
-        let Some(ask) = book.asks.first_key_value().map(|(price, _)| *price) else {
-            return false;
-        };
-        if book.invalid.is_some()
-            || self.epoch != book.epoch
-            || self.depth_sequences[1] != book.sequence
-            || self.receive_ns[1] != book.receive_ns
-            || self.bbo_atoms[1] != [bid, ask]
-            || self.coverage_atoms[1] != [coverage.bid_floor, coverage.ask_ceiling]
-        {
-            return false;
-        }
-        self.levels.iter().enumerate().all(|(side, levels)| {
-            levels.iter().all(|level| {
-                let Some(expected) = level.quantity_atoms[1] else {
-                    return true;
-                };
-                let observed = if side == 0 { &book.bids } else { &book.asks };
-                observed.iter()
-                    .find_map(|(price, quantity)| (*price == level.price_atoms).then_some(*quantity))
-                    .unwrap_or(0) == expected
-            })
-        })
-    }
 
     pub fn observe(
         before: &crate::facts::Book, after: &crate::facts::Book, delta: &crate::facts::Delta,
@@ -695,11 +539,6 @@ impl JointQuantityImpact {
                 <= self.touch_weight * (1.0 + f64::EPSILON * (self.aligned_marks.len() + 2) as f64)
     }
 
-    /// Fraction among attributed observations. Unattributed mass is
-    /// retained in `weight` and has no inferred touch outcome.
-    pub fn touch_change_given_attribution(&self) -> Option<f64> {
-        (self.touch_weight > 0.0).then(|| self.touch_changed_weight / self.touch_weight)
-    }
 }
 
 /// Prospective score of the response against realized BBO-mid changes over
@@ -980,31 +819,6 @@ impl PriceResponse {
     /// observed event.
     pub fn class_of(&self, channel: usize, lower_lots: i64) -> Option<&QuantityImpact> {
         self.classes.get(channel)?.iter().find(|class| class.lower_lots == lower_lots)
-    }
-
-    /// Conditional ordinary-quantity classes within one Hawkes total-mark
-    /// category, with the class tilt evaluated at the current covariates.
-    pub fn joint_class_probabilities(
-        &self,
-        channel: usize,
-        total_lower_lots: i64,
-        features: &[f64],
-    ) -> Option<Vec<(&JointQuantityImpact, f64)>> {
-        let classes: Vec<_> = self.joint_classes.get(channel)?.iter()
-            .filter(|class| class.total_lower_lots == total_lower_lots)
-            .collect();
-        if classes.is_empty() || features.iter().any(|value| !value.is_finite())
-            || classes.iter().any(|class| !class.tilt.is_empty() && class.tilt.len() != features.len())
-        {
-            return None;
-        }
-        let weights: Vec<_> = classes.iter().map(|class| class.weight).collect();
-        let linear: Vec<_> = classes.iter().map(|class| {
-            class.tilt.iter().zip(features).map(|(a, b)| a * b).sum()
-        }).collect();
-        let mut probabilities = Vec::with_capacity(classes.len());
-        super::online::tilted_probabilities(&weights, &linear, &mut probabilities)?;
-        Some(classes.into_iter().zip(probabilities).collect())
     }
 
     /// Aligned observation shares conditional on one exact total quantity.
@@ -1375,55 +1189,6 @@ impl ResponseOperator {
                 for index in 0..n {
                     out[index] = node.response[index] + next[index];
                 }
-            }
-        }
-        if out.iter().any(|value| !value.is_finite()) {
-            return Err("conditional price response overflow".into());
-        }
-        Ok(())
-    }
-
-    /// rowᵀe^{D·seconds} into `out`: with `row` = cᵀΦ(L), the response
-    /// cᵀΦ(L)e^{Dv} that transports a difference between two initial
-    /// memories under the same closed affine law. For absolute memory the
-    /// immigration term must also be included, for example by centering at
-    /// the stationary memory.
-    /// Unknown beyond the cached horizon.
-    pub fn propagated_row(&self, row: &[f64], seconds: f64, out: &mut [f64]) -> Result<()> {
-        let n = self.dimension;
-        if row.len() != n || out.len() != n || !(seconds.is_finite() && seconds >= 0.0)
-            || seconds > self.maximum_seconds * (1.0 + 4.0 * f64::EPSILON)
-        {
-            return Err("Unknown: conditional price response requested outside its cached horizon".into());
-        }
-        let largest = 1u128 << (self.nodes.len() - 1).min(120);
-        let whole = ((seconds / self.step_seconds).floor() as u128).min(largest);
-        let remainder = (seconds - whole as f64 * self.step_seconds).clamp(0.0, self.step_seconds);
-        // xᵀe^{Dr} = Σ_{m≥0} r^m xᵀD^m/m!, with ‖D‖r ≤ 1/2.
-        let mut term = row.to_vec();
-        out.copy_from_slice(row);
-        let mut next = vec![0.0; n];
-        if remainder > 0.0 {
-            for order in 1..=64u32 {
-                row_times(&term, &self.drift, n, &mut next);
-                let scale = remainder / f64::from(order);
-                let mut changed = false;
-                for index in 0..n {
-                    term[index] = next[index] * scale;
-                    let before = out[index];
-                    out[index] += term[index];
-                    changed |= before != out[index];
-                }
-                if !changed {
-                    break;
-                }
-            }
-        }
-        // e^{D(a+b)} = e^{Da}e^{Db} over the binary digits of `whole`.
-        for (level, node) in self.nodes.iter().enumerate() {
-            if level < 128 && whole >> level & 1 == 1 {
-                row_times(out, &node.propagator, n, &mut next);
-                out.copy_from_slice(&next);
             }
         }
         if out.iter().any(|value| !value.is_finite()) {

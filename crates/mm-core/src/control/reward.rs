@@ -53,6 +53,11 @@ impl EconomicPrice {
         Ok(Self(2 * i128::from(atoms)))
     }
 
+    /// The mid in price atoms (half-atom resolution).
+    pub(crate) fn half_atoms(self) -> f64 {
+        self.0 as f64 / 2.0
+    }
+
     /// Value the signed inventory in settlement currency at this exact BBO.
     pub fn inventory_value(self, contract: &Contract, position_atoms: i64) -> Result<Interval> {
         position_value(contract, position_atoms, self.0, 2)
@@ -249,32 +254,6 @@ pub(crate) fn economic_opening_order_fee_reserve_atoms(
     contract.execution_fee_reserve(price_atoms, quantity_atoms, false, at_ns)
 }
 
-/// Upper bound for order margin plus fee liability across every reachable
-/// filled prefix of an opening generation. The margin bound follows the
-/// contract's actual tier schedule and fee exposure follows all remaining
-/// quantity atoms.
-pub(crate) fn economic_opening_order_reserve_upper_atoms(
-    contract: &Contract,
-    maximum_position_atoms: i64,
-    quantity_atoms: i64,
-    price_atoms: i64,
-    at_ns: u64,
-) -> Result<i128> {
-    if maximum_position_atoms < 0 || quantity_atoms < 0 {
-        return Err("negative reachable opening-order resource exposure".into());
-    }
-    if quantity_atoms == 0 {
-        return Ok(0);
-    }
-    let margin = contract.opening_order_margin_upper(
-        maximum_position_atoms,
-        quantity_atoms,
-        price_atoms,
-    )?;
-    let fee = economic_opening_order_fee_reserve_atoms(contract, quantity_atoms, price_atoms, at_ns)?;
-    margin.checked_add(fee)
-        .ok_or_else(|| "opening-order margin and fee upper bound overflow".into())
-}
 
 /// Self-financing reward of an execution at the contemporaneous BBO,
 /// with the signed execution quantity and its fee in settlement currency.
@@ -284,6 +263,17 @@ pub(crate) fn economic_execution(
     let x = x.ok_or("Unknown: execution lacks its economic BBO")?;
     let execution = EconomicPrice::from_execution_atoms(execution_atoms)?;
     position_value(contract, quantity_atoms, x.0 - execution.0, 2)?.sub(fee)
+}
+
+/// Money value of `quantity_atoms` moved by `ticks` price ticks (a real
+/// expected offset), enclosed outward: quantity × ticks × tick × multiplier
+/// / money scale.
+pub(crate) fn tick_offset_value(contract: &Contract, quantity_atoms: i64, ticks: f64) -> Result<Interval> {
+    if !ticks.is_finite() {
+        return Err("invalid tick offset".into());
+    }
+    let atoms = position_value(contract, quantity_atoms, i128::from(contract.units().tick), 1)?;
+    atoms.mul(Interval::point(ticks))
 }
 
 /// Net cash of one execution in the same native units as economic_execution.
@@ -391,9 +381,6 @@ impl ValueVector {
             ],
         })
     }
-    pub(super) fn intersect(&self, other: &Self) -> Result<Self> {
-        self.combine(other, |left, right| left.clamp(right.lower, right.upper))
-    }
     /// The componentwise hull of two enclosures.
     pub fn hull(&self, other: &Self) -> Result<Self> {
         self.validate()?;
@@ -479,6 +466,21 @@ impl MakerFee {
             units_per_money: 10_i128.checked_pow(u32::from(scale)).ok_or("fee scale overflow")?,
             fee_residual_rate: zero_fee_residual(),
         })
+    }
+
+    /// The official taker fee law of the same schedule (final design §5.2:
+    /// the authorized disposal's protective reductions take liquidity).
+    /// Private Maker fee calibration does not apply to taker executions.
+    pub fn taker(contract: &crate::contracts::Contract, now_ns: u64) -> Result<Self> {
+        let fees = contract.fee_schedule.as_ref()
+            .filter(|fees| fees.usable_at(now_ns / 1_000_000))
+            .ok_or("no eligible official fee schedule")?;
+        if fees.taker_fee_millibp < 0 {
+            return Err("terminal protective taker execution cannot receive a fee rebate".into());
+        }
+        let mut law = Self::new(contract, now_ns)?;
+        law.rate_millibp = fees.taker_fee_millibp;
+        Ok(law)
     }
 
     /// Attach the released private calibration to the current official
@@ -569,23 +571,6 @@ pub(super) struct MixtureScratch {
 
 impl MixtureScratch {
 
-    pub(super) fn interval<I>(&mut self, branches: I) -> Result<Interval>
-    where
-        I: Iterator<Item = (Interval, Interval)> + Clone,
-    {
-        validate_mixture_mass_iter(branches.clone())?;
-        for (_, value) in branches.clone() {
-            value.validate()?;
-        }
-        let mut supported = branches.clone().filter(|(p, _)| p.upper > 0.0);
-        let (p, left) = supported.next().ok_or("conditional mixture has no supported outcome")?;
-        match (supported.next(), supported.next()) {
-            (None, _) => return Ok(left),
-            (Some((q, right)), None) => return BinaryMixture::new(p, q)?.enclose(left, right),
-            _ => {}
-        }
-        self.mix(branches, std::convert::identity)
-    }
 
     fn mix<T, I>(&mut self, branches: I, component: impl Fn(T) -> Interval + Copy) -> Result<Interval>
     where

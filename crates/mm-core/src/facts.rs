@@ -40,10 +40,6 @@ pub struct SettlementCash {
 }
 
 impl SettlementCash {
-    pub(crate) fn is_linear(&self) -> bool {
-        self.conditional_per_long_lot.iter()
-            .all(|(&lots, &rate)| lots == 0 || rate == self.per_long_lot)
-    }
 
     pub fn validate(&self) -> Result<()> {
         if !self.per_long_lot.is_finite() || self.conditional_per_long_lot.iter()
@@ -102,6 +98,21 @@ pub struct FundingHistory {
 }
 
 impl FundingHistory {
+    /// The support of a settled rate the venue's rules allow: the adjusted
+    /// floor and cap fundingInfo published for the symbol, or else the
+    /// standard bounds (`standard_funding_rate_bounds`).
+    pub fn rate_bounds(&self, contract: &crate::contracts::Contract) -> Option<crate::control::interval::Interval> {
+        use crate::control::interval::Interval;
+        match self.adjusted_rate_bounds {
+            Some((floor, cap)) => {
+                let scale = Interval::from_integer(10_i128.checked_pow(u32::from(SETTLED_FUNDING_RATE_SCALE))?);
+                Some(Interval::from_integer(floor).div_positive(scale).ok()?
+                    .hull(Interval::from_integer(cap).div_positive(scale).ok()?))
+            }
+            None => standard_funding_rate_bounds(contract),
+        }
+    }
+
     /// Advance the regular calendar from its latest regular settlement.
     /// Special settlements are retained separately and do not change this
     /// cadence; an adjusted interval must still agree with the observed one.

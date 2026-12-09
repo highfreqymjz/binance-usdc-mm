@@ -458,34 +458,6 @@ impl TerminalOpeningState {
             scope.disposal_cutoff_ns, self,
         ))
     }
-
-    /// Match the coordinates carried by this reference projection. A matching
-    /// representative additionally needs the exact full opening condition.
-    pub(super) fn matches_reference(
-        &self, state: &super::inventory::ReferenceState, tick_atoms: i64,
-    ) -> bool {
-        if self.inventory_lots != state.inventory_lots || self.cancels != [None; 2]
-            || self.prepared_reduce.is_some() || self.reduce.is_some() || self.in_flight_makers != [None; 2]
-            || self.maker_reports != [None; 2] || !self.obligations.pending_cash_ids.is_empty()
-            || !self.obligations.pending_execution_fees.is_empty()
-            || !self.obligations.pending_maker_terminals.is_empty()
-            || !self.obligations.pending_funding.is_empty()
-        {
-            return false;
-        }
-        match (state.side, state.price_ticks, state.remaining_lots, state.queue_ahead_lots, state.command_stage) {
-            (None, None, None, None, None) => self.obligations.working_makers == [None; 2],
-            (Some(side @ 0..=1), Some(ticks), Some(remaining), Some(ahead), Some(0)) => {
-                self.obligations.working_makers[1 - side].is_none()
-                    && self.obligations.working_makers[side].is_some_and(|order| {
-                        Some(order.price_atoms) == ticks.checked_mul(tick_atoms)
-                            && order.remaining_lots == remaining
-                    })
-                    && self.maker_ahead_lots[side] == Some(ahead)
-            }
-            _ => false,
-        }
-    }
 }
 
 /// One conditional disposal law at the opening state.
@@ -694,6 +666,7 @@ impl TerminalExitRow {
                             }
                         };
                         if *execution_id == 0 || *signed_lots == 0
+                            || ledger.lookup_trade(*execution_id)?.is_some()
                             || execution_fees.insert(*execution_id, pending_fee).is_some()
                         {
                             return Err("invalid or repeated terminal execution".into());
@@ -1312,25 +1285,5 @@ impl TerminalExitEvidence {
         })
     }
 
-    pub(super) fn value_at_opening(&self, opening: &TerminalOpeningState) -> Result<Option<&ValueVector>> {
-        Ok(self.state_values.get(&opening.identity(&self.scope)?).and_then(Option::as_ref))
-    }
 
-    pub(crate) fn validate(&self, lattice: &std::ops::RangeInclusive<i64>, operating_end_ns: u64) -> Result<()> {
-        self.scope.validate()?;
-        self.opening_mark_money_per_lot.validate()?;
-        if self.scope.operating_end_ns != operating_end_ns
-            || self.opening_mark_money_per_lot.lower <= 0.0
-            || self.covered_until_ns < self.scope.disposal_cutoff_ns
-            || !self.state_values.values().any(Option::is_some)
-            || self.scope.funding.iter().any(|window| window.earliest_ns > self.covered_until_ns)
-            || self.terminal_values_sha256 != fingerprint(&(
-                "terminal-exit-economic-values-v21", &self.scope, self.opening_mark_money_per_lot,
-                self.covered_until_ns, &self.state_values, lattice,
-            ))?
-        {
-            return Err("Unknown: terminal exit evidence differs from the continuation terminal values or deadline".into());
-        }
-        Ok(())
-    }
 }

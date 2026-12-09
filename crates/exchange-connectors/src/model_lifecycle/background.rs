@@ -390,15 +390,6 @@ pub(crate) fn yield_to_foreground() {
     THREAD_OBSERVATION_PAUSED_NS.with(|total| total.set(total.get().saturating_add(observation_only_ns.min(paused))));
 }
 
-/// A running unit on this thread was refused a resource: the units open on
-/// it are stopped, not completed.
-pub(crate) fn note_stopped(cause: Shortage) {
-    if BACKGROUND_THREAD.with(Cell::get) {
-        STOPPED[cause as usize].fetch_add(1, SeqCst);
-        STOPS.with(|stops| stops.set(stops.get() + 1));
-        LAST_STOP.with(|last| last.set(Some(cause)));
-    }
-}
 
 /// The rate (millionths of a core) one background thread can obtain now,
 /// with the measurements it came from; `None` when the host is not measured.
@@ -496,11 +487,6 @@ pub(crate) fn stopped_shortage(kind: Kind) -> Option<Shortage> {
     (background_rate()?.obtainable <= obtained).then_some(cause)
 }
 
-/// The CPU need of `kind` against the solve budget `budget_ns`, once a
-/// unit of the kind has completed (`Unit::short_of_need`).
-pub(crate) fn need(kind: Kind, budget_ns: u64) -> Option<Need> {
-    Some(Need { cpu_ns: Some(NEED_CPU_NS[kind as usize].load(SeqCst)).filter(|&cpu| cpu != 0)?, budget_ns })
-}
 
 /// Record that a unit of `kind` was not started for `cause`. Returns whether
 /// the cause is new in the kind's current episode.
@@ -541,14 +527,6 @@ pub(crate) fn try_slot(kind: Kind, need: Option<Need>) -> Option<MutexGuard<'sta
     Some(slot)
 }
 
-/// `try_slot` with the unit's wall and CPU time measured until it ends.
-/// On the learning thread a backlog of the event thread is waited out
-/// first, so a pass already under way does not lose its reference work to it.
-pub(crate) fn try_unit(kind: Kind, need: Option<Need>) -> Option<(MutexGuard<'static, ()>, Unit)> {
-    yield_to_foreground();
-    let slot = try_slot(kind, need)?;
-    Some((slot, Unit::begin(kind)))
-}
 
 /// The learning thread waits its turn for a job it must still run: a fit
 /// that has an adoption state waiting, or the replay of observations
@@ -588,14 +566,10 @@ pub(crate) fn wait_for_slot(kind: Kind, yields_to_foreground: bool) -> MutexGuar
 
 use resource_pressure::thread_cpu_ns;
 
-/// Wall and CPU time of one unit, and why it was stopped if it was.
+/// Wall time of one unit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Measured {
     pub wall: Duration,
-    pub cpu_ns: Option<u64>,
-    /// The unit did not complete: a resource was refused to it or to a unit
-    /// inside it, for this cause.
-    pub stopped: Option<Shortage>,
 }
 
 /// One background unit of work on the thread that runs it: its wall time
@@ -605,10 +579,6 @@ pub(crate) struct Unit {
     started: Instant,
     cpu_started_ns: Option<u64>,
     stops_before: u64,
-    paused_before_ns: u64,
-    observation_paused_before_ns: u64,
-    /// The need the work of a solve whose stages ended short shows.
-    need_ns: Option<u64>,
     recorded: bool,
 }
 
@@ -619,62 +589,11 @@ impl Unit {
             started: Instant::now(),
             cpu_started_ns: thread_cpu_ns(),
             stops_before: STOPS.with(Cell::get),
-            paused_before_ns: THREAD_PAUSED_NS.with(Cell::get),
-            observation_paused_before_ns: THREAD_OBSERVATION_PAUSED_NS.with(Cell::get),
-            need_ns: None,
             recorded: false,
         }
     }
 
-    /// The solver returned without a result after `budget` of wall time
-    /// since `started`: its deadline stopped it. The cause is what took the
-    /// most of the unit's own wall time: the CPU it consumed itself (its
-    /// need is then what did not fit: `deadline`), standing still for the
-    /// event thread, CPU the hypervisor withheld (the steal share read now,
-    /// applied to the time it was not standing still), or the rest, which
-    /// the Trader's other threads took.
-    pub(crate) fn overran(&self, started: Instant, budget: Duration) -> Option<Shortage> {
-        if started.elapsed() < budget {
-            return None;
-        }
-        let wall_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let paused_ns = THREAD_PAUSED_NS.with(Cell::get).saturating_sub(self.paused_before_ns).min(wall_ns);
-        let observation_ns = THREAD_OBSERVATION_PAUSED_NS.with(Cell::get)
-            .saturating_sub(self.observation_paused_before_ns).min(paused_ns);
-        let ingress_ns = paused_ns - observation_ns;
-        let backlog = if observation_ns > ingress_ns { Shortage::ObservationBacklog } else { Shortage::IngressBacklog };
-        let cause = match self.cpu_started_ns.zip(thread_cpu_ns()).map(|(from, to)| to.saturating_sub(from)) {
-            // Without a CPU reading only the standing still is known.
-            None if paused_ns > wall_ns - paused_ns => backlog,
-            None => Shortage::Deadline,
-            Some(cpu_ns) => {
-                let runnable_ns = wall_ns - paused_ns;
-                let steal_ppm = resource_pressure::cpu().map_or(0, |cpu| cpu.steal_ppm);
-                let stolen_ns = u64::try_from(u128::from(runnable_ns) * u128::from(steal_ppm) / 1_000_000)
-                    .unwrap_or(u64::MAX).min(runnable_ns.saturating_sub(cpu_ns));
-                let preempted_ns = runnable_ns.saturating_sub(cpu_ns).saturating_sub(stolen_ns);
-                // The first of equal shares, in this order.
-                [
-                    (cpu_ns, Shortage::Deadline),
-                    (ingress_ns, Shortage::IngressBacklog),
-                    (observation_ns, Shortage::ObservationBacklog),
-                    (stolen_ns, Shortage::Steal),
-                    (preempted_ns, Shortage::ForegroundCpu),
-                ].into_iter().rev().max_by_key(|(share, _)| *share).map_or(Shortage::Deadline, |(_, cause)| cause)
-            }
-        };
-        note_stopped(cause);
-        Some(cause)
-    }
 
-    /// The solve published what its stages completed, some stage of it
-    /// ended by its time or the solver's resources: the CPU the unit took
-    /// is not its need. `need_ns`, what the completed work shows the whole
-    /// solve needs, is the kind's need
-    /// when it is more.
-    pub(crate) fn short_of_need(&mut self, need_ns: Option<u64>) {
-        self.need_ns = need_ns;
-    }
 
     fn record(&mut self) -> Measured {
         self.recorded = true;
@@ -704,14 +623,12 @@ impl Unit {
             if let Some(cpu_ns) = cpu_ns {
                 // 0 means "not measured": a completed unit used at least 1 ns.
                 LAST_CPU_NS[at].store(cpu_ns.max(1), SeqCst);
-                // A unit whose stages ended short of their work needs what
-                // that work shows (`short_of_need`) when that is more.
-                NEED_CPU_NS[at].store(self.need_ns.map_or(cpu_ns, |need| need.max(cpu_ns)).max(1), SeqCst);
+                NEED_CPU_NS[at].store(cpu_ns.max(1), SeqCst);
             }
             STOPPED_RATE[at].store(0, SeqCst);
             STOPPED_CAUSE[at].store(0, SeqCst);
         }
-        Measured { wall, cpu_ns, stopped }
+        Measured { wall }
     }
 
     pub(crate) fn end(mut self) -> Measured {
@@ -994,23 +911,5 @@ mod tests {
         // A need no core completes within its budget.
         let whole = rate_of(cpu(2, 0, 0, 0, None), 0);
         assert_eq!(rate_shortage(&whole, Some(Need { cpu_ns: 2_000_000_000, ..NEED })), Some(Shortage::Deadline));
-    }
-
-    #[test]
-    fn a_solve_stopped_short_is_admitted_on_the_need_its_work_shows() {
-        let kind = Kind::LearningStatus;
-        let mut unit = Unit::begin(kind);
-        let started = Instant::now();
-        let mut spin = 0u64;
-        while started.elapsed() < Duration::from_millis(5) {
-            spin = std::hint::black_box(spin.wrapping_add(1));
-        }
-        let need_ns = 10_000_000_000;
-        unit.short_of_need(Some(need_ns));
-        let measured = unit.end();
-        if let Some(cpu_ns) = measured.cpu_ns {
-            assert_eq!(need(kind, 1).map(|need| need.cpu_ns), Some(need_ns));
-            assert_eq!(LAST_CPU_NS[kind as usize].load(SeqCst), cpu_ns.max(1));
-        }
     }
 }

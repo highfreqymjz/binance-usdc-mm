@@ -319,7 +319,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
         control_valid_until_ns: state.control.as_ref().map(|control| control.active_valid_until_ns()),
         control_continuation_evidence_sha256: state.control.as_ref()
-            .filter(|control| control.covers(now_ns) && !control.review_expired(now_ns))
+            .filter(|control| control.covers(now_ns))
             .map(|control| control.active_continuation().evidence_sha256.clone()),
         control_constraints: state.control.as_ref().map(|control| control.constraints.clone()),
         authority_faults: state.authority_faults.clone(),

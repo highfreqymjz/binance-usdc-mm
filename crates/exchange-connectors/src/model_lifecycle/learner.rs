@@ -3,6 +3,8 @@
 //! (`ControlSolver::solve`) builds the model and the local operating contract
 //! from an immutable snapshot and hands the release back to the lifecycle.
 mod exit_value;
+mod touch_depth;
+mod report_delay;
 mod private_calibration;
 mod queue_entry;
 
@@ -107,6 +109,7 @@ pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
 #[serde(deny_unknown_fields)]
 struct MarketStatistics {
     last_ticker: Option<mm_core::facts::Ticker>,
+    condition_exposure: ConditionExposureStatistics,
     touch_shifts: [u64; 2],
     touch_shift_up: [u64; 2],
     touch_exposure_seconds: f64,
@@ -118,6 +121,19 @@ struct MarketStatistics {
     /// millisecond (`trade_through_ms`), so they span no more than that
     /// connection's delivery of one Mark interval and one publication lag.
     pending_shifts: VecDeque<(u64, [Option<bool>; 2])>,
+    /// The signed best bid and ask changes (price atoms, 0 for an unchanged
+    /// side) of each waiting change, in lockstep with `pending_shifts`.
+    /// Empty for changes recorded by a checkpoint before this field: those
+    /// are counted with an unresolved mark.
+    #[serde(default)]
+    pending_shift_changes: VecDeque<[i64; 2]>,
+    /// The joint law of a touch shift's marks: per observed (bid change,
+    /// ask change) in price atoms, the frames that shifted by it, sorted.
+    #[serde(default)]
+    touch_shift_marks: Vec<([i64; 2], u64)>,
+    /// Shift frames whose changes were not retained.
+    #[serde(default)]
+    touch_shift_unresolved: u64,
     /// Exchange milliseconds of the trades not yet behind the quote stream;
     /// every committed quote passes those before it.
     trade_ms: VecDeque<u64>,
@@ -136,6 +152,182 @@ struct MarketStatistics {
     level_removal: LevelRemovalStatistics,
 }
 
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct ConditionExposureStatistics {
+    parameters_sha256: Option<String>,
+    /// The most recent covered stay-time points under these parameters,
+    /// oldest first. When the calibration memory budget is reached the
+    /// oldest points leave (with their seconds and bytes): the publication
+    /// is the real exposure of the retained recent window, never averaged
+    /// memories (an average memory is not the average intensity, §4.2).
+    points: std::collections::VecDeque<mm_core::control::model::ConditionExposurePoint>,
+    covered_seconds: f64,
+    retained_bytes: usize,
+    /// False when an eligible interval could not be recorded at all (its
+    /// memory could not be advanced, or one point exceeds the budget).
+    complete: bool,
+}
+
+impl ConditionExposureStatistics {
+    /// The channel of a public trade this transition excited into the
+    /// installed market memory (exactly one more trade on the same model).
+    fn excited_channel(before: &State, after: &State, event: &Event) -> Option<usize> {
+        let Event::PublicTrade(trade) = event else { return None };
+        let (Some(model), Some(market), Some(next_market)) = (
+            after.model.as_deref(), before.market.as_deref(), after.market.as_deref(),
+        ) else { return None };
+        (market.model_sha256 == next_market.model_sha256 && next_market.trades == market.trades.checked_add(1)?)
+            .then(|| model.market.channel_for_aggressor(trade.side).ok())
+            .flatten()
+    }
+
+    fn record(&mut self, before: &State, after: &State, event: &Event) {
+        let channel = Self::excited_channel(before, after, event);
+        // An event at an instant the clock did not pass is counted with the
+        // stay that ended at that instant (the newest point, of the same
+        // parameters): same-instant events differ from it only by the
+        // excitation of the earlier ones at that instant (declared).
+        if after.clock_ns <= before.clock_ns
+            && let Some(channel) = channel
+            && after.model.as_deref().is_some_and(|model| self.parameters_sha256.as_deref() == Some(model.market.parameters_sha256.as_str()))
+            && self.count_same_instant(channel)
+        {
+            return;
+        }
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || after.clock_ns <= before.clock_ns
+            || before.book.invalid.is_some()
+            || after.book.invalid.is_some()
+            || before.public_sources.values().any(|source| source.identified_gap())
+            || after.public_sources.values().any(|source| source.identified_gap())
+        {
+            return;
+        }
+        let (Some(model), Some(next_model), Some(market), Some(next_market)) = (
+            before.model.as_deref(), after.model.as_deref(),
+            before.market.as_deref(), after.market.as_deref(),
+        ) else { return };
+        if market.degraded.is_some() || next_market.degraded.is_some()
+            || market.model_sha256 != next_market.model_sha256
+            || !before.model.as_ref().zip(after.model.as_ref())
+                .is_some_and(|(prior, current)| std::sync::Arc::ptr_eq(prior, current))
+            || model.market.parameters_sha256 != next_model.market.parameters_sha256
+        {
+            return;
+        }
+        let parameters_sha256 = &model.market.parameters_sha256;
+        if self.parameters_sha256.as_deref() != Some(parameters_sha256) {
+            *self = Self { parameters_sha256: Some(parameters_sha256.clone()), complete: true, ..Self::default() };
+        }
+        let mut memory = market.memory.clone();
+        let Ok(time) = model.market.model_time(before.clock_ns) else { return };
+        if time > memory.time && memory.advance(&model.market.parameters, time).is_err() {
+            self.complete = false;
+            return;
+        }
+        let features = market.features.clone();
+        if features.iter().any(|value| !value.is_finite()) {
+            return;
+        }
+        let seconds = (after.clock_ns - before.clock_ns) as f64 / 1e9;
+        self.add_stay(
+            memory.h, features, seconds, model.market.parameters.channels.len(), channel,
+            after.calibration_index_budget_bytes() as usize,
+        );
+    }
+
+    /// One more event of `channel` at an instant the clock did not pass,
+    /// counted with the newest point. False when there is none to count
+    /// it with.
+    fn count_same_instant(&mut self, channel: usize) -> bool {
+        let Some(count) = self.points.back_mut().and_then(|last| last.events.get_mut(channel)) else { return false };
+        *count = count.saturating_add(1);
+        true
+    }
+
+    /// A stay of `seconds` at intensity memory `memory` and covariates
+    /// `features`, ended by one event of `channel` (a trade received at its
+    /// end) or by none: merged into the newest point when its memory and
+    /// covariates are the same, else retained as a new point within
+    /// `budget` bytes.
+    fn add_stay(
+        &mut self, memory: Vec<Vec<f64>>, features: Vec<f64>, seconds: f64, channels: usize,
+        channel: Option<usize>, budget: usize,
+    ) {
+        if !(seconds.is_finite() && seconds > 0.0) {
+            return;
+        }
+        let mut events = vec![0u64; channels];
+        if let Some(channel) = channel
+            && let Some(count) = events.get_mut(channel)
+        {
+            *count = 1;
+        }
+        if let Some(last) = self.points.back_mut()
+            && last.memory == memory && last.features == features
+            && last.events.len() == events.len()
+        {
+            last.seconds += seconds;
+            for (total, count) in last.events.iter_mut().zip(&events) {
+                *total = total.saturating_add(*count);
+            }
+            self.covered_seconds += seconds;
+            return;
+        }
+        let point = mm_core::control::model::ConditionExposurePoint { memory, features, seconds, events };
+        self.retain(point, budget);
+    }
+
+    /// Keep `point` as the newest, dropping the oldest points while the
+    /// budget would be exceeded; a point larger than the budget itself
+    /// cannot be recorded and the exposure is incomplete.
+    fn retain(&mut self, point: mm_core::control::model::ConditionExposurePoint, budget: usize) {
+        let bytes = Self::point_bytes(&point);
+        if bytes > budget {
+            self.complete = false;
+            return;
+        }
+        while self.retained_bytes.saturating_add(bytes) > budget {
+            let Some(oldest) = self.points.pop_front() else { break };
+            self.covered_seconds = (self.covered_seconds - oldest.seconds).max(0.0);
+            self.retained_bytes = self.retained_bytes.saturating_sub(Self::point_bytes(&oldest));
+        }
+        if self.points.is_empty() {
+            self.covered_seconds = 0.0;
+        }
+        self.covered_seconds += point.seconds;
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        self.points.push_back(point);
+    }
+
+    fn point_bytes(point: &mm_core::control::model::ConditionExposurePoint) -> usize {
+        std::mem::size_of::<mm_core::control::model::ConditionExposurePoint>()
+            .saturating_add(point.memory.iter().map(|row| row.len()).sum::<usize>()
+                .saturating_add(point.features.len()).saturating_mul(std::mem::size_of::<f64>()))
+            .saturating_add(point.events.len().saturating_mul(std::mem::size_of::<u64>()))
+    }
+
+    fn publication(
+        &self,
+        parameters_sha256: &str,
+        through: Watermark,
+    ) -> mm_core::control::model::ConditionalExposureEvidence {
+        if self.parameters_sha256.as_deref() != Some(parameters_sha256) {
+            return mm_core::control::model::ConditionalExposureEvidence::empty(parameters_sha256.into(), through);
+        }
+        mm_core::control::model::ConditionalExposureEvidence {
+            parameters_sha256: parameters_sha256.into(),
+            through,
+            // Recomputed from the retained points: the published total is
+            // their exact sum (`ConditionalExposureEvidence::validate`).
+            covered_seconds: self.points.iter().map(|point| point.seconds).sum(),
+            complete: self.complete,
+            points: self.points.iter().cloned().collect(),
+        }
+    }
+}
+
 /// The best level of one side as the removal statistics follow it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +344,11 @@ struct FollowedLevel {
     /// Own lots that left the level without a fill (a cancel or an
     /// amendment) and are not yet seen as a fall of it.
     own_left_lots: i64,
+    /// Own confirmed lots at the price when `level_lots` was read, and the
+    /// own lots filled there since: with them the net change of the
+    /// external lots over a depth window is identified.
+    own_at_depth: i64,
+    own_filled_lots: i64,
 }
 
 /// The latest fall counted as a removal on one side: a print of its window
@@ -193,6 +390,25 @@ struct LevelRemovalStatistics {
     counted: [Option<CountedFall>; 2],
     removed_lots: [f64; 2],
     lot_seconds: [f64; 2],
+    /// External lots added at the best level, net of removals inside the
+    /// same depth window (a lower estimate, like the removals), and the
+    /// seconds the best level was followed: the addition rate per second
+    /// of the visible level's evolution law.
+    added_lots: [f64; 2],
+    level_seconds: [f64; 2],
+}
+
+/// External additions less external removals at one level over a depth
+/// window. With total displayed lots L₀ → L₁, prints P (external and own
+/// ordinary lots), own lots O₀ → O₁ and own fills F in the window:
+/// L₁ − L₀ = (added − removed − P_ext) + (O₁ − O₀) and P = P_ext + F, so
+/// added − removed = (L₁ − L₀) + P − (O₁ − O₀) − F. Own cancellations are in
+/// O₁ − O₀ already.
+fn external_net_change(level: [i64; 2], printed: i64, own: [i64; 2], own_filled: i64) -> i64 {
+    (level[1] - level[0])
+        .saturating_add(printed)
+        .saturating_sub(own[1] - own[0])
+        .saturating_sub(own_filled)
 }
 
 impl LevelRemovalStatistics {
@@ -217,7 +433,10 @@ impl LevelRemovalStatistics {
         if !covered(before) || !covered(after) || after.clock_ns < before.clock_ns || units.lot <= 0 || units.tick <= 0
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
         {
-            *self = Self { removed_lots: self.removed_lots, lot_seconds: self.lot_seconds, ..Self::default() };
+            *self = Self {
+                removed_lots: self.removed_lots, lot_seconds: self.lot_seconds,
+                added_lots: self.added_lots, level_seconds: self.level_seconds, ..Self::default()
+            };
             return;
         }
         let facts: &[mm_core::input::Fact] = match event {
@@ -278,8 +497,9 @@ impl LevelRemovalStatistics {
                 self.forget(side);
             }
             if let Some(mut level) = self.followed[side].take() {
-                self.lot_seconds[side] += (level.level_lots - level.own_lots).max(0) as f64
-                    * after.clock_ns.saturating_sub(level.since_ns) as f64 / 1e9;
+                let followed_seconds = after.clock_ns.saturating_sub(level.since_ns) as f64 / 1e9;
+                self.lot_seconds[side] += (level.level_lots - level.own_lots).max(0) as f64 * followed_seconds;
+                self.level_seconds[side] += followed_seconds;
                 level.since_ns = after.clock_ns;
                 let own = own_at(level.price_atoms);
                 let own_filled: i64 = facts.iter().filter_map(|fact| match fact {
@@ -289,6 +509,7 @@ impl LevelRemovalStatistics {
                 }).sum();
                 // Own lots that left without a fill: out of the fall already
                 // counted, or of the next one.
+                level.own_filled_lots = level.own_filled_lots.saturating_add(own_filled);
                 let own_left = (level.own_lots - own - own_filled).max(0);
                 level.own_left_lots += own_left - self.take_back(side, level.price_atoms, own_left);
                 level.own_lots = own;
@@ -308,6 +529,16 @@ impl LevelRemovalStatistics {
                     });
                     let removed = (fall - printed - level.own_left_lots).max(0);
                     self.removed_lots[side] += removed as f64;
+                    // External additions − removals over the window: the
+                    // total change, plus the prints (external and own), less
+                    // the own lots' change and own fills. Only a positive net
+                    // is an observed addition.
+                    let external_net = external_net_change(
+                        [level.level_lots, now], printed, [level.own_at_depth, own], level.own_filled_lots,
+                    );
+                    self.added_lots[side] += external_net.max(0) as f64;
+                    level.own_at_depth = own;
+                    level.own_filled_lots = 0;
                     self.counted[side] = Some(CountedFall {
                         price_atoms: level.price_atoms, from_ms: level.depth_ms, to_ms: to, removed_lots: removed,
                     });
@@ -324,6 +555,7 @@ impl LevelRemovalStatistics {
                 self.followed[side] = best.zip(depth_ms).map(|(price_atoms, depth_ms)| FollowedLevel {
                     price_atoms, level_lots: level_at(price_atoms), own_lots: own_at(price_atoms),
                     since_ns: after.clock_ns, depth_ms, pending_prints: Vec::new(), own_left_lots: 0,
+                    own_at_depth: own_at(price_atoms), own_filled_lots: 0,
                 });
             }
         }
@@ -332,6 +564,7 @@ impl LevelRemovalStatistics {
 
 impl MarketStatistics {
     fn observe(&mut self, before: &State, after: &State, event: &Event) {
+        self.condition_exposure.record(before, after, event);
         let covered = |state: &State| {
             state.book.invalid.is_none()
                 && !state.public_sources.values().any(|source| source.identified_gap())
@@ -341,6 +574,7 @@ impl MarketStatistics {
         {
             self.last_ticker = None;
             self.pending_shifts.clear();
+            self.pending_shift_changes.clear();
             self.trade_ms.clear();
             self.trade_connection = None;
             self.trade_event_ms = None;
@@ -393,8 +627,9 @@ impl MarketStatistics {
                     // belong to no trade, those in it to this one.
                     while let Some((shift_ms, sides)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= ms) {
                         self.pending_shifts.pop_front();
+                        let changes = self.pop_shift_changes();
                         if shift_ms < ms {
-                            self.count_shift(sides);
+                            self.count_shift(sides, changes);
                         }
                     }
                     if self.trade_ms.back() != Some(&ms) {
@@ -404,6 +639,7 @@ impl MarketStatistics {
                 // A trade without its exchange time attributes nothing.
                 None => {
                     self.pending_shifts.clear();
+                    self.pending_shift_changes.clear();
                     self.trade_ms.clear();
                 }
             }
@@ -412,7 +648,8 @@ impl MarketStatistics {
         if let Some(through) = self.trade_through_ms() {
             while let Some((_, sides)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= through) {
                 self.pending_shifts.pop_front();
-                self.count_shift(sides);
+                let changes = self.pop_shift_changes();
+                self.count_shift(sides, changes);
             }
         }
         let Some(ticker) = after.last_ticker.as_ref().filter(|ticker| {
@@ -430,6 +667,7 @@ impl MarketStatistics {
                 (ticker.bid != last.bid).then_some(ticker.bid > last.bid),
                 (ticker.ask != last.ask).then_some(ticker.ask < last.ask),
             ];
+            let changes = [ticker.bid - last.bid, ticker.ask - last.ask];
             // The quote stream is at its own exchange time: trades before it
             // can no longer share a later change.
             if let Some(ms) = frame_ms {
@@ -445,8 +683,12 @@ impl MarketStatistics {
                         } else if self.trade_ms.front().is_some_and(|trade| *trade > ms)
                             || self.trade_through_ms().is_some_and(|through| ms <= through)
                         {
-                            self.count_shift(sides);
+                            self.count_shift(sides, Some(changes));
                         } else {
+                            // The change deque is aligned to the back of the
+                            // waiting shifts: a checkpoint before the change
+                            // field leaves only its own older shifts without one.
+                            self.pending_shift_changes.push_back(changes);
                             self.pending_shifts.push_back((ms, sides));
                         }
                     }
@@ -466,12 +708,29 @@ impl MarketStatistics {
         Some(self.trade_event_ms?.saturating_sub(self.trade_lag_ms?).saturating_sub(1))
     }
 
-    fn count_shift(&mut self, sides: [Option<bool>; 2]) {
+    /// The changes of the waiting shift just popped, when retained in
+    /// lockstep: the change deque is aligned to the back of the shifts.
+    fn pop_shift_changes(&mut self) -> Option<[i64; 2]> {
+        if self.pending_shift_changes.len() > self.pending_shifts.len() {
+            self.pending_shift_changes.pop_front()
+        } else {
+            None
+        }
+    }
+
+    fn count_shift(&mut self, sides: [Option<bool>; 2], changes: Option<[i64; 2]>) {
         for (side, improved) in sides.into_iter().enumerate() {
             if let Some(improved) = improved {
                 self.touch_shifts[side] += 1;
                 self.touch_shift_up[side] += u64::from(improved);
             }
+        }
+        match changes {
+            Some(changes) => match self.touch_shift_marks.binary_search_by_key(&changes, |entry| entry.0) {
+                Ok(index) => self.touch_shift_marks[index].1 += 1,
+                Err(index) => self.touch_shift_marks.insert(index, (changes, 1)),
+            },
+            None => self.touch_shift_unresolved += 1,
         }
     }
 }
@@ -546,6 +805,101 @@ impl TouchEvidence {
 #[cfg(test)]
 mod touch_evidence_tests {
     use super::TouchEvidence;
+
+    /// The joint shift-mark table keeps each frame's (bid, ask) change
+    /// once, sorted, beside the per-side counts; a waiting change from a
+    /// checkpoint without the change field is counted unresolved, and the
+    /// lockstep deque stays aligned to the back of the waiting shifts.
+    /// The level's external net change: 10 → 14 displayed with 3 lots
+    /// printed, of which 1 own fill, own lots 2 → 4 (one new own order of 3
+    /// less the fill): external +4 − 2 + 3 − 1 = 4 added net.
+    #[test]
+    fn external_level_change_excludes_own_lots_and_fills() {
+        assert_eq!(super::external_net_change([10, 14], 3, [2, 4], 1), 4);
+        // Only own activity: an own order of 5 joins, nothing external.
+        assert_eq!(super::external_net_change([10, 15], 0, [0, 5], 0), 0);
+        // An own cancellation of 2 and an external print of 3: −5 total.
+        assert_eq!(super::external_net_change([10, 5], 3, [2, 0], 0), 0);
+        // External cancellations of 4: negative net, no addition observed.
+        assert_eq!(super::external_net_change([10, 6], 0, [0, 0], 0), -4);
+    }
+
+    /// The retained exposure is the most recent window within the budget:
+    /// the oldest points leave with their seconds, the publication's total
+    /// is the retained points' exact sum, and an oversized point marks the
+    /// exposure incomplete.
+    #[test]
+    fn condition_exposure_keeps_the_recent_window() {
+        let point = |seconds: f64, h: f64| mm_core::control::model::ConditionExposurePoint {
+            memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new(),
+        };
+        let mut statistics = super::ConditionExposureStatistics {
+            parameters_sha256: Some("a".repeat(64)), complete: true, ..Default::default()
+        };
+        let bytes = super::ConditionExposureStatistics::point_bytes(&point(1.0, 0.0));
+        for (index, seconds) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
+            statistics.retain(point(seconds, index as f64), 3 * bytes);
+        }
+        assert_eq!(statistics.points.len(), 3);
+        assert_eq!(statistics.points.front().unwrap().seconds, 2.0);
+        assert_eq!(statistics.covered_seconds, 9.0);
+        let watermark = mm_core::control::model::Watermark { sequence: 1, chain_sha256: "b".repeat(64) };
+        let published = statistics.publication(&"a".repeat(64), watermark);
+        assert!(published.complete);
+        assert_eq!(published.covered_seconds, 9.0);
+        statistics.retain(point(1.0, 9.0), bytes - 1);
+        assert!(!statistics.complete);
+    }
+
+    /// A stay is ended by the trade received at its end: its channel
+    /// counts one on that stay's point; a stay at the same memory and
+    /// covariates merges seconds and counts; a trade at an instant the
+    /// clock did not pass counts with the newest point; a new memory is a
+    /// new point; a stay of no time records nothing.
+    #[test]
+    fn condition_exposure_attributes_each_event_to_the_stay_it_ends() {
+        let mut statistics = super::ConditionExposureStatistics {
+            parameters_sha256: Some("a".repeat(64)), complete: true, ..Default::default()
+        };
+        assert!(!statistics.count_same_instant(0), "no point to count with");
+        let budget = 1 << 20;
+        statistics.add_stay(vec![vec![0.5]], vec![1.0], 2.0, 2, Some(1), budget);
+        statistics.add_stay(vec![vec![0.5]], vec![1.0], 1.0, 2, None, budget);
+        assert_eq!(statistics.points.len(), 1);
+        assert_eq!((statistics.points[0].seconds, statistics.points[0].events.clone()), (3.0, vec![0, 1]));
+        assert!(statistics.count_same_instant(0));
+        assert_eq!(statistics.points[0].events, vec![1, 1]);
+        statistics.add_stay(vec![vec![0.9]], vec![1.0], 0.5, 2, Some(0), budget);
+        statistics.add_stay(vec![vec![0.9]], vec![1.0], 0.0, 2, Some(0), budget);
+        assert_eq!(statistics.points.len(), 2);
+        assert_eq!((statistics.points[1].seconds, statistics.points[1].events.clone()), (0.5, vec![1, 0]));
+        assert_eq!(statistics.covered_seconds, 3.5);
+    }
+
+    #[test]
+    fn shift_frames_keep_their_joint_marks() {
+        let mut statistics = super::MarketStatistics::default();
+        statistics.count_shift([Some(true), None], Some([10, 0]));
+        statistics.count_shift([Some(false), Some(false)], Some([-10, 10]));
+        statistics.count_shift([Some(true), None], Some([10, 0]));
+        assert_eq!(statistics.touch_shift_marks, vec![([-10, 10], 1), ([10, 0], 2)]);
+        assert_eq!(statistics.touch_shifts, [3, 1]);
+        assert_eq!(statistics.touch_shift_up, [2, 0]);
+        // An old checkpoint: one waiting shift without its change.
+        statistics.pending_shifts.push_back((5, [None, Some(true)]));
+        statistics.pending_shifts.push_back((6, [Some(true), None]));
+        statistics.pending_shift_changes.push_back([10, 0]);
+        statistics.pending_shifts.pop_front();
+        let first = statistics.pop_shift_changes();
+        assert_eq!(first, None);
+        statistics.count_shift([None, Some(true)], first);
+        statistics.pending_shifts.pop_front();
+        let second = statistics.pop_shift_changes();
+        assert_eq!(second, Some([10, 0]));
+        statistics.count_shift([Some(true), None], second);
+        assert_eq!(statistics.touch_shift_unresolved, 1);
+        assert_eq!(statistics.touch_shift_marks, vec![([-10, 10], 1), ([10, 0], 3)]);
+    }
 
     #[test]
     fn later_counts_refute_touch_laws_only_beyond_their_sampling_error() {
@@ -1439,6 +1793,11 @@ impl ExecutionStatistics {
                 }),
                 law.fee_residual.observations,
             ),
+            (
+                "price residual blocks",
+                self.labels.price_residual_law().blocks.iter().sum(),
+                law.price_residual.blocks.iter().sum(),
+            ),
         ].into_iter().find(|(_, held, installed)| held < installed)
             .map(|(name, held, installed)| format!("{name} {held} < {installed}"))
             .or_else(|| ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
@@ -1465,6 +1824,8 @@ impl ExecutionStatistics {
                     entry_cohorts: self.entry.cohorts.clone().into(),
                     removed_lots: removal.removed_lots,
                     lot_seconds: removal.lot_seconds,
+                    added_lots: removal.added_lots,
+                    level_seconds: removal.level_seconds,
                     reached_generations: self.queue_removal.reached_generations,
                     unreached_generations: self.queue_removal.unreached_generations,
                     informative_generations: self.queue_removal.informative_generations,
@@ -1481,7 +1842,12 @@ impl ExecutionStatistics {
         Ok(ExecutionLaw {
             queue_removal,
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
+            price_residual: self.labels.price_residual_law(),
             confirmation_latency: Some(self.commands.law()?),
+            // Attached by the host from the disposal depth statistics.
+            disposal_depth: None,
+            touch_depth: None,
+            report_delay: None,
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
                 fills: self.fills,
@@ -1491,6 +1857,8 @@ impl ExecutionStatistics {
                 exposure_seconds: self.exposure_seconds,
                 touch_shifts: market.touch_shifts,
                 touch_shift_up: market.touch_shift_up,
+                touch_shift_marks: market.touch_shift_marks.clone(),
+                touch_shift_unresolved: market.touch_shift_unresolved,
                 touch_exposure_seconds: exposure,
                 tracked_orders: self.tracked_orders,
                 through,
@@ -3801,6 +4169,8 @@ struct FundingForecastPair {
 /// pairs of its lead band that also give its support.
 struct FundingPoint<'a> {
     target_ms: u64,
+    /// Regular settlements after the venue's next one (0: that one).
+    step: u64,
     lead_band: u32,
     rate: f64,
     /// w of the shrinkage: 0 is the venue's forecast alone (the prior).
@@ -3809,45 +4179,67 @@ struct FundingPoint<'a> {
     within: Option<f64>,
     between: Option<f64>,
     absolute: Vec<f64>,
-    evidence: Vec<&'a FundingForecastPair>,
+    /// Each matched forecast with the pair that holds the settlement
+    /// `step` regular settlements after its own target.
+    evidence: Vec<(&'a CommittedFundingForecast, &'a FundingForecastPair)>,
 }
 
 impl FundingForecastCalibration {
-    /// Signed and absolute errors (settled − forecast) of one (target_ms, lead band)
-    /// group over consecutive regular settlements ending at the latest one,
-    /// newest first, with the pairs themselves.
+    /// Signed and absolute errors (settled − forecast) of one (lead band,
+    /// step) group: each forecast of the band for a regular settlement X,
+    /// against the settled rate of X + step·cadence, over consecutive
+    /// regular X ending at the latest settlement less step·cadence, newest
+    /// first, with the forecasts and the pairs that hold the settlements.
+    /// Step 0 is the forecast's own settlement.
     fn group_errors<'a>(
-        &'a self, next_ms: u64, band: u32, through: &Watermark, history: &mm_core::facts::FundingHistory,
-    ) -> (Vec<f64>, Vec<f64>, Vec<&'a FundingForecastPair>) {
+        &'a self, next_ms: u64, band: u32, step: u64, through: &Watermark, history: &mm_core::facts::FundingHistory,
+    ) -> (Vec<f64>, Vec<f64>, Vec<(&'a CommittedFundingForecast, &'a FundingForecastPair)>) {
         let (mut signed, mut absolute, mut evidence) = (Vec::new(), Vec::new(), Vec::new());
         let Some(last) = history.latest_regular else { return (signed, absolute, evidence) };
         let Some(cadence) = history.following_regular_settlement_ms(next_ms).map(|following| following - next_ms)
         else { return (signed, absolute, evidence) };
         let Some(pairs) = self.scored.get(&band) else { return (signed, absolute, evidence) };
-        let mut expected = last.settlement_ms;
+        let Some(offset) = step.checked_mul(cadence) else { return (signed, absolute, evidence) };
+        let Some(mut expected) = last.settlement_ms.checked_sub(offset) else { return (signed, absolute, evidence) };
+        // The settled rate of every retained settlement, from any group (one
+        // settlement observation is shared by all its pairs).
+        let settled = |settlement_ms: u64| self.scored.values().flat_map(|pairs| pairs.iter().rev())
+            .find(|pair| pair.actual.settlement_ms == settlement_ms && through.covers(&pair.actual_through));
+        let start = expected;
         for pair in pairs.iter().rev()
-            .filter(|pair| through.covers(&pair.actual_through) && through.covers(&pair.forecast.through))
+            .filter(|pair| through.covers(&pair.forecast.through))
+            .skip_while(move |pair| pair.actual.settlement_ms > start)
         {
             if pair.actual.settlement_ms != expected || expected < history.since_ms
                 || expected > history.requested_end_ms { break; }
+            let Some(actual) = expected.checked_add(offset).and_then(settled) else { break };
+            let Ok(error) = actual.actual.rate_interval().and_then(|rate| rate.sub(pair.forecast.forecast.rate_interval()?))
+            else { break };
             // Both rates rounded to binary64, then subtracted.
-            signed.push(pair.actual.rate() - pair.forecast.forecast.rate());
-            absolute.push(pair.actual_less_forecast_rate.lower.abs().max(pair.actual_less_forecast_rate.upper.abs()));
-            evidence.push(pair);
+            signed.push(actual.actual.rate() - pair.forecast.forecast.rate());
+            absolute.push(error.lower.abs().max(error.upper.abs()));
+            evidence.push((&pair.forecast, actual));
             let Some(previous) = expected.checked_sub(cadence) else { break };
             expected = previous;
         }
         (signed, absolute, evidence)
     }
 
-    /// Produce a calibrated point law for the given target settlement and lead band.
-    /// Uses the venue's forecast as prior and shrinks toward the bias estimated
-    /// from past forecast errors for settlements with the same lead band.
-    fn point<'a>(&'a self, state: &'a State, through: &Watermark, target_ms: u64, lead_band: u32) -> Option<FundingPoint<'a>> {
+    /// The calibrated point law of the regular settlement `step` after the
+    /// venue's next one, at the current forecast's lead band. The venue's
+    /// forecast is the prior; it shrinks toward the bias of the past errors
+    /// of forecasts of the same band against the settlement `step` after
+    /// theirs, by the between-band to within-band variance ratio.
+    fn point<'a>(&'a self, state: &'a State, through: &Watermark, step: u64, lead_band: u32) -> Option<FundingPoint<'a>> {
         let forecast = state.funding_forecast.as_ref()?;
         let history = state.funding_history.as_ref()?;
-        // The forecast's next_funding_ms must match our target_ms
-        if forecast.next_funding_ms != target_ms { return None; }
+        let next_ms = forecast.next_funding_ms;
+        let target_ms = if step == 0 {
+            next_ms
+        } else {
+            let cadence = history.following_regular_settlement_ms(next_ms)? - next_ms;
+            next_ms.checked_add(step.checked_mul(cadence)?)?
+        };
         let mean = |errors: &[f64]| errors.iter().sum::<f64>() / errors.len() as f64;
         let variance = |errors: &[f64]| {
             let center = mean(errors);
@@ -3856,7 +4248,7 @@ impl FundingForecastCalibration {
         let mut moments = Vec::new();
         let mut own = (Vec::new(), Vec::new(), Vec::new());
         for &band in self.scored.keys() {
-            let errors = self.group_errors(target_ms, band, through, history);
+            let errors = self.group_errors(next_ms, band, step, through, history);
             if errors.0.len() >= 2 {
                 moments.push(mean(&errors.0).powi(2) - variance(&errors.0) / errors.0.len() as f64);
             }
@@ -3874,22 +4266,38 @@ impl FundingForecastCalibration {
         let bias = if own.0.is_empty() { 0.0 } else { mean(&own.0) };
         let rate = forecast.rate() + weight * bias;
         rate.is_finite().then_some(FundingPoint {
-            target_ms, lead_band, rate, data_weight: weight, samples: own.0.len() as u64,
+            target_ms, step, lead_band, rate, data_weight: weight, samples: own.0.len() as u64,
             within, between, absolute: own.1, evidence: own.2,
         })
     }
 
-    /// Evidence for the current venue forecast. Core maps the exchange target
-    /// to its monotonic clock and decides whether it falls in the horizon.
+    /// Predictions of the venue's next settlement and of every regular one
+    /// after it whose settlement window ends by the authorized disposal
+    /// cutoff T_g (the calendar the release values,
+    /// `Engine::funding_horizon_from_facts`), in order. Each settlement
+    /// needs its own prediction: the list stops at the first one without.
     fn predictions(&self, state: &State, through: &Watermark) -> Vec<mm_core::facts::LocalFundingPrediction> {
-        let predict = || {
-            let forecast = state.funding_forecast.as_ref()?;
-            let history = state.funding_history.as_ref().filter(|history| history.complete)?;
-            let lead_band = forecast.lead_ms().filter(|&lead| lead > 0)?.ilog2();
-            let point = self.point(state, through, forecast.next_funding_ms, lead_band)?;
-            Self::prediction(state, forecast, history, through, &point)
-        };
-        predict().into_iter().collect()
+        let mut predictions = Vec::new();
+        let (Some(forecast), Some(history)) = (
+            state.funding_forecast.as_ref(),
+            state.funding_history.as_ref().filter(|history| history.complete),
+        ) else { return predictions };
+        let Some(lead_band) = forecast.lead_ms().filter(|&lead| lead > 0).map(u64::ilog2) else { return predictions };
+        let clock = state.model.as_deref()
+            .and_then(|model| state.current_inventory_funding(model, state.clock_ns).ok())
+            .map(|(_, clock, _)| clock);
+        for step in 0u64.. {
+            let Some(point) = self.point(state, through, step, lead_band) else { break };
+            if step > 0 {
+                let ends_by_cutoff = clock.zip(state.config.mandate.disposal_cutoff_ns)
+                    .and_then(|(clock, cutoff)| clock.exchange_clock_bounds_ns(point.target_ms)
+                        .map(|(_, latest)| latest <= cutoff));
+                if ends_by_cutoff != Some(true) { break; }
+            }
+            let Some(prediction) = Self::prediction(state, forecast, history, through, &point) else { break };
+            predictions.push(prediction);
+        }
+        predictions
     }
 
     /// One settlement's prediction: the point law and its support. The
@@ -3914,22 +4322,15 @@ impl FundingForecastCalibration {
             let radius = absolute[rank - 1];
             forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?
         } else {
-            match history.adjusted_rate_bounds {
-                Some((floor, cap)) => {
-                    let scale = Interval::from_integer(10_i128.pow(u32::from(mm_core::facts::SETTLED_FUNDING_RATE_SCALE)));
-                    Interval::from_integer(floor).div_positive(scale).ok()?
-                        .hull(Interval::from_integer(cap).div_positive(scale).ok()?)
-                }
-                None => mm_core::facts::standard_funding_rate_bounds(&state.config.contract)?,
-            }
+            history.rate_bounds(&state.config.contract)?
         };
         let rate = support.hull(Interval::point(point.rate));
         let cash = Self::settlement_cash(state, point)?;
         Some(mm_core::facts::LocalFundingPrediction {
             target_ms: point.target_ms,
             rate, point_rate: point.rate, point_data_weight: point.data_weight,
-            evidence_sha256: fingerprint(&("settled-mark-rate-position-v1", &cash,
-                through, history, forecast, point.lead_band, point.samples, point.data_weight,
+            evidence_sha256: fingerprint(&("settled-mark-rate-position-step-v2", &cash,
+                through, history, forecast, point.step, point.lead_band, point.samples, point.data_weight,
                 point.within, point.between, &point.evidence, rate, point.rate)).ok()?,
             cash,
         })
@@ -3944,10 +4345,10 @@ impl FundingForecastCalibration {
         // settlement's price return and rate, and its reported inventory.
         let mut pooled = (0.0, 0usize);
         let mut conditional = BTreeMap::<i64, (f64, usize)>::new();
-        for pair in &point.evidence {
-            let (Some(at), Some(from)) = (pair.actual.mark_price_18, pair.forecast.mark_price_18) else { continue };
+        for &(forecast, pair) in &point.evidence {
+            let (Some(at), Some(from)) = (pair.actual.mark_price_18, forecast.mark_price_18) else { continue };
             if at <= 0 || from <= 0 { continue; }
-            let delta = (at as f64 / from as f64) * pair.actual.rate() - pair.forecast.forecast.rate();
+            let delta = (at as f64 / from as f64) * pair.actual.rate() - forecast.forecast.rate();
             pooled.0 += delta;
             pooled.1 += 1;
             if let Some(q) = pair.settlement_lots {
@@ -4100,6 +4501,12 @@ pub(super) struct LearnerState {
     funding_forecast_calibration: FundingForecastCalibration,
     /// The public displayed-depth law of the terminal disposal (#407 K4/K6).
     exit_depth: exit_value::ExitDepthLaw,
+    /// The public law of the external lots at a new best level.
+    #[serde(default)]
+    touch_depth: touch_depth::TouchDepthStatistics,
+    /// The private report clock of own fills.
+    #[serde(default)]
+    report_delay: report_delay::ReportDelayStatistics,
     #[serde(deserialize_with = "Option::deserialize")]
     terminal_disposal: Option<TerminalDisposalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4344,6 +4751,8 @@ impl LearnerState {
         self.inventory_exits.observe(before, after, event);
         self.funding_forecast_calibration.observe(sequence, &hash, before, after, event)?;
         self.exit_depth.observe(after);
+        self.touch_depth.observe(after);
+        self.report_delay.observe(after, event);
         TerminalDisposalObservation::observe(
             &mut self.terminal_disposal, sequence, hash, previous, before, after, event, &execution.entry,
         );
@@ -4371,6 +4780,7 @@ impl LearnerState {
 fn market_law(
     candidate: &super::public_learner::MarketCandidate,
     imbalance_levels: usize,
+    conditional_exposure: mm_core::control::model::ConditionalExposureEvidence,
 ) -> MarketLaw {
     let qualification = candidate.prospective.as_ref().map(|p| MarketQualification {
         events: p.events,
@@ -4386,6 +4796,7 @@ fn market_law(
         instrument: candidate.instrument.clone(),
         parameters: candidate.parameters.clone(),
         parameters_sha256: candidate.parameters_sha256.clone(),
+        conditional_exposure,
         features: vec![
             MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels },
             MarketFeature::ReferenceImbalance,
@@ -4716,8 +5127,16 @@ impl ControlSolver {
             let sha = encoded.sha256();
             model = Some((encoded, sha));
         }
+        let exposure_through = current.position.as_ref().map(|(sequence, hash, _)| Watermark {
+            sequence: *sequence,
+            chain_sha256: mm_core::journal::hex(hash),
+        });
         let candidate = incumbent.filter(|candidate| {
-            if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels)) {
+            let Some(through) = exposure_through.clone() else { return false };
+            let exposure = current.statistics.condition_exposure.publication(
+                &candidate.parameters_sha256, through,
+            );
+            if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels, exposure)) {
                 return false;
             }
             let incumbent = model.as_ref().map(|(model, _)| &**model)
@@ -4785,7 +5204,11 @@ impl ControlSolver {
                     let (seq, hash, state) = current.position.as_ref()
                         .ok_or("market candidate lacks a verified Core cut")?;
                     let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                    let mut market = market_law(candidate, public.imbalance_levels);
+                    let exposure_through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                    let mut market = market_law(candidate, public.imbalance_levels,
+                        current.statistics.condition_exposure.publication(
+                            &candidate.parameters_sha256, exposure_through,
+                        ));
                     let residual_from_ns = if let Some(installed) = &state.model {
                         if market.shares_memory_basis(&installed.market) {
                             let formed_ns = state.model_since_ns
@@ -4871,6 +5294,12 @@ impl ControlSolver {
                         state.clock_ns,
                     ).ok().map(|fee| fee.schedule_identity());
                     current.execution.law(&current.statistics, through.clone(), fee_schedule)
+                        .map(|mut law| {
+                            law.disposal_depth = current.exit_depth.published();
+                            law.touch_depth = current.touch_depth.published();
+                            law.report_delay = current.report_delay.published();
+                            law
+                        })
                 }
             };
             match execution {
@@ -5003,7 +5432,7 @@ impl ControlSolver {
                         && reference.authorization_sha256 == authorization_sha256
                         && current.constraints.as_ref() == Some(&reference.constraints)
                         && !reference.renewal_due(now_ns)
-                        && reference.covers(now_ns) && !reference.review_expired(now_ns)
+                        && reference.covers(now_ns)
                         && state.check_control_applicability(m, reference, now_ns).is_ok()
                 });
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
@@ -5014,8 +5443,9 @@ impl ControlSolver {
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
-                    terminal: Err("authorized terminal policy lacks a joint X, execution, and residual liability law".into()),
                     funding,
+                    constraints: current.constraints.clone()
+                        .ok_or_else(|| "operating constraint prices have no committed evidence".to_string()),
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                 };
                 let continuation = state.local_continuation_from_facts(
@@ -5071,7 +5501,6 @@ impl ControlSolver {
                             && previous.constraints == constraints
                             && previous.active_continuation().matches_solve_inputs(continuation)
                             && previous.covers(now_ns)
-                            && !previous.review_expired(now_ns)
                             && previous.active_valid_until_ns() <= evidence_until_ns
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });
@@ -5234,5 +5663,65 @@ impl ControlSolver {
     pub(super) fn unreleased_model(&self) -> Option<&str> {
         let (_, sha) = self.model.as_ref()?;
         self.last_publication.as_ref().is_none_or(|release| release.model_sha256 != *sha).then_some(sha.as_str())
+    }
+}
+
+#[cfg(test)]
+mod funding_step_tests {
+    use super::{CommittedFundingForecast, FundingForecastCalibration, FundingForecastPair};
+    use mm_core::control::model::Watermark;
+    use mm_core::facts::{FundingForecast, FundingHistory, FundingSettlementObservation};
+
+    const C: u64 = 28_800_000;
+
+    fn mark(sequence: u64) -> Watermark {
+        Watermark { sequence, chain_sha256: "ab".repeat(32) }
+    }
+
+    /// A forecast of 1e-4·f for settlement X and the settled 1e-4·a.
+    fn pair(x: u64, f: i128, a: i128) -> FundingForecastPair {
+        let forecast = CommittedFundingForecast {
+            through: mark(x / C),
+            forecast: FundingForecast { rate_atoms: f, rate_scale: 4, next_funding_ms: x, event_ms: x - 1_000_000, receive_ns: 0 },
+            mark_price_18: None,
+        };
+        let actual = FundingSettlementObservation { settlement_ms: x, rate_atoms: a * 100_000_000_000_000, mark_price_18: None };
+        FundingForecastPair {
+            actual_less_forecast_rate: actual.rate_interval().unwrap().sub(forecast.forecast.rate_interval().unwrap()).unwrap(),
+            forecast, actual_through: mark(x / C + 1), actual, settlement_lots: None,
+        }
+    }
+
+    /// The k-step group pairs each forecast of the band with the settlement
+    /// k regular settlements after its own target, newest first, over the
+    /// consecutive run that ends k settlements before the latest; step 0
+    /// is the forecast's own settlement.
+    #[test]
+    fn a_later_settlement_is_scored_against_the_forecast_k_settlements_before() {
+        let history = FundingHistory {
+            adjusted_interval_ms: None, adjusted_rate_bounds: None, since_ms: 0, requested_end_ms: 10 * C,
+            complete: true, regular: None, special: None,
+            latest_regular: Some(FundingSettlementObservation { settlement_ms: 3 * C, rate_atoms: 0, mark_price_18: None }),
+        };
+        let mut calibration = FundingForecastCalibration::default();
+        // (forecast, settled) at C, 2C, 3C.
+        calibration.scored.insert(5, [pair(C, 1, 2), pair(2 * C, 3, 5), pair(3 * C, 4, 9)].into_iter().collect());
+        let through = mark(100);
+        let near = |left: &[f64], right: &[f64]| left.len() == right.len()
+            && left.iter().zip(right).all(|(l, r)| (l - r).abs() < 1e-15);
+        let (signed, absolute, evidence) = calibration.group_errors(4 * C, 5, 0, &through, &history);
+        assert!(near(&signed, &[5e-4, 2e-4, 1e-4]), "{signed:?}");
+        assert!(near(&absolute, &[5e-4, 2e-4, 1e-4]));
+        assert_eq!(evidence.len(), 3);
+        let (signed, _, evidence) = calibration.group_errors(4 * C, 5, 1, &through, &history);
+        // 9 − 3 and 5 − 1.
+        assert!(near(&signed, &[6e-4, 4e-4]), "{signed:?}");
+        assert_eq!(evidence.iter().map(|(forecast, pair)| (forecast.forecast.next_funding_ms, pair.actual.settlement_ms))
+            .collect::<Vec<_>>(), vec![(2 * C, 3 * C), (C, 2 * C)]);
+        let (signed, _, _) = calibration.group_errors(4 * C, 5, 2, &through, &history);
+        assert!(near(&signed, &[8e-4]), "{signed:?}");
+        assert!(calibration.group_errors(4 * C, 5, 3, &through, &history).0.is_empty());
+        // A settlement the cut does not cover is no evidence.
+        assert!(calibration.group_errors(4 * C, 5, 1, &mark(3), &history).0.is_empty());
     }
 }

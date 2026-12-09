@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 43;
+pub const MODEL_SCHEMA_VERSION: u32 = 45;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -175,12 +175,83 @@ pub struct MarketLaw {
     pub instrument: String,
     pub parameters: Parameters,
     pub parameters_sha256: String,
+    /// Conditional stay-time exposure observed under these exact parameters.
+    /// A1 builds rows only from these points and flux reached from them.
+    pub conditional_exposure: ConditionalExposureEvidence,
     pub features: Vec<MarketFeature>,
     pub trained_through: Watermark,
     pub qualification: Option<MarketQualification>,
     pub memory_initialization: Option<MarketMemoryInitialization>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_initialization_bound: Option<MemoryInitializationBound>,
+}
+
+/// One observed market condition and the covered seconds spent there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionExposurePoint {
+    /// Hawkes memory coordinates, channel × decay basis, in 1/s.
+    pub memory: Vec<Vec<f64>>,
+    /// Baseline covariates in `MarketLaw::features` order.
+    pub features: Vec<f64>,
+    pub seconds: f64,
+    /// Events of each channel that ended this stay (the event counts N of
+    /// the condition calibration, §4). Empty: not recorded (evidence from
+    /// before counting); a chain with such a point keeps the public law.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<u64>,
+}
+
+/// Covered condition exposure for one frozen QR-Hawkes parameter set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalExposureEvidence {
+    pub parameters_sha256: String,
+    pub through: Watermark,
+    pub covered_seconds: f64,
+    /// False when the learner's resource budget truncated this exposure.
+    /// A1 must leave the affected conditional law unavailable.
+    pub complete: bool,
+    pub points: Vec<ConditionExposurePoint>,
+}
+
+impl ConditionalExposureEvidence {
+    pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
+        Self { parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Vec::new() }
+    }
+
+    fn validate(&self, law: &MarketLaw) -> Result<()> {
+        self.through.validate()?;
+        if self.parameters_sha256 != law.parameters_sha256
+            || !is_sha256(&self.parameters_sha256)
+            || !self.covered_seconds.is_finite()
+            || self.covered_seconds < 0.0
+        {
+            return Err("conditional exposure identity or watermark differs from its market law".into());
+        }
+        let mut total = 0.0;
+        for point in &self.points {
+            if point.memory.len() != law.parameters.channels.len()
+                || point.memory.iter().any(|channel| channel.len() != law.parameters.beta.len()
+                    || channel.iter().any(|value| !value.is_finite() || *value < 0.0))
+                || point.features.len() != law.features.len()
+                || point.features.iter().any(|value| !value.is_finite())
+                || !(point.seconds.is_finite() && point.seconds > 0.0)
+                || !(point.events.is_empty() || point.events.len() == law.parameters.channels.len())
+            {
+                return Err("invalid conditional market exposure point".into());
+            }
+            law.parameters.baseline(&point.features)?;
+            total += point.seconds;
+        }
+        if !total.is_finite()
+            || (total - self.covered_seconds).abs() > 64.0 * f64::EPSILON * total.max(1.0)
+            || (self.points.is_empty() != (self.covered_seconds == 0.0))
+        {
+            return Err("conditional exposure total differs from its retained points".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +341,7 @@ impl MarketLaw {
             return Err("invalid market law identity or covariates".into());
         }
         self.parameters.validate(0.0, 10_000)?;
+        self.conditional_exposure.validate(self)?;
         if let Some(initialization) = &self.memory_initialization {
             initialization.validate(
                 &self.parameters,
@@ -383,6 +455,30 @@ mod memory_tests {
     use super::*;
     use crate::joint::hawkes::{Channel, MarkBin, MarkLaw};
 
+    /// f = min(lots, D): P(D = 0) = 0.2, P(D = 1) = 0.3, P(D ≥ 2) = 0.5;
+    /// a 2-lot sweep fills 0, 1 or 2 lots with the cost given f.
+    #[test]
+    fn disposal_sweep_fills_the_displayed_depth() {
+        let law = DisposalDepthLaw {
+            tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
+            sides: [Some(DisposalDepthSide {
+                probability: vec![0.2, 0.3, 0.5],
+                // covered[m] = E[Σ_{j≤m} dist; D ≥ m]; partial[d] = E[Σ_{j≤d} dist; D = d].
+                covered: vec![0.0, 0.8 * 1.0, 0.5 * 3.0],
+                partial: vec![0.0, 0.3 * 1.0, 0.5 * 3.0],
+            }), None],
+        };
+        law.validate().unwrap();
+        let outcomes = law.sweep(0, 2).unwrap();
+        assert_eq!(outcomes.iter().map(|o| o.filled_lots).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(outcomes.iter().map(|o| o.probability).collect::<Vec<_>>(), vec![0.2, 0.3, 0.5]);
+        assert_eq!((outcomes[1].cost_ticks, outcomes[2].cost_ticks), (1.0, 3.0));
+        let one = law.sweep(0, 1).unwrap();
+        assert_eq!((one[1].filled_lots, one[1].probability, one[1].cost_ticks), (1, 0.8, 1.0));
+        assert!(law.sweep(0, 3).unwrap_err().to_string().starts_with("Unknown"));
+        assert!(law.sweep(1, 1).unwrap_err().to_string().starts_with("Unknown"));
+    }
+
     #[test]
     fn memory_residual_bound_is_formation_cut_scoped() -> Result<()> {
         let origin = 1_000_000_000;
@@ -411,6 +507,10 @@ mod memory_tests {
                     .to_vec(),
             },
             parameters_sha256: parameters_sha256.clone(),
+            conditional_exposure: ConditionalExposureEvidence::empty(
+                parameters_sha256.clone(),
+                Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
+            ),
             features: vec![MarketFeature::Intercept],
             trained_through: Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
             qualification: None,
@@ -450,6 +550,10 @@ mod memory_tests {
     }
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Own-order lifecycle evidence the execution law rests on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -466,6 +570,14 @@ pub struct ExecutionEvidence {
     /// aggregate trade, per side, and the covered seconds they were counted on.
     pub touch_shifts: [u64; 2],
     pub touch_shift_up: [u64; 2],
+    /// The joint law of a touch shift's marks over the same exposure: per
+    /// (best bid change, best ask change) in price atoms, the shift frames
+    /// with it, sorted; a frame changes at least one side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touch_shift_marks: Vec<([i64; 2], u64)>,
+    /// Shift frames whose changes were not retained (earlier evidence).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub touch_shift_unresolved: u64,
     pub touch_exposure_seconds: f64,
     pub tracked_orders: u64,
     pub through: Watermark,
@@ -520,6 +632,13 @@ pub struct QueueRemovalEvidence {
     /// lot-seconds they were counted on.
     pub removed_lots: [f64; 2],
     pub lot_seconds: [f64; 2],
+    /// External lots added at the best bid and ask net of removals inside
+    /// one depth window (a lower estimate), and the seconds each best level
+    /// was followed: the addition rate of the visible level, lots/s.
+    #[serde(default)]
+    pub added_lots: [f64; 2],
+    #[serde(default)]
+    pub level_seconds: [f64; 2],
     /// Own resting generations whose label matured: those a fill reached
     /// and those that ended unreached (left-censored).
     pub reached_generations: u64,
@@ -625,6 +744,44 @@ impl FeeResidualLaw {
     }
 }
 
+/// The private residual δ of the reference (mid) change carried by own
+/// filled lots, per side (own bids, own asks), in ticks per filled lot
+/// (final design §12): the shrunk block mean of matured decision labels'
+/// realized change minus the frozen base forecast E[F·ΔM]/E[F]. The event
+/// law applies it as a support-preserving exponential tilt of the marks of
+/// an event that fills an own order (`ProductionLaw::trades`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillPriceResidualLaw {
+    pub ticks: [f64; 2],
+    /// Independent blocks of overlapping labels behind each side.
+    pub blocks: [u64; 2],
+}
+
+impl FillPriceResidualLaw {
+    pub const ZERO: Self = Self { ticks: [0.0; 2], blocks: [0; 2] };
+
+    fn no_observations() -> Self {
+        Self::ZERO
+    }
+
+    fn is_zero(&self) -> bool {
+        *self == Self::ZERO
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for side in 0..2 {
+            if !self.ticks[side].is_finite() {
+                return Err("fill price residual is not finite".into());
+            }
+            if self.blocks[side] == 0 && self.ticks[side] != 0.0 {
+                return Err("fill price residual exists without matured label blocks".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl QueueRemovalLaw {
     /// The rate at which one lot ahead of an own order on `side` (+1 a
     /// bid, −1 an ask) leaves without a trade, 1/s, with `ahead` external
@@ -661,10 +818,12 @@ impl QueueRemovalLaw {
         if self.per_lot_second.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
             || !(self.ahead_odds.is_finite() && self.ahead_odds > 0.0)
             || evidence.removed_lots.iter().chain(&evidence.lot_seconds)
+                .chain(&evidence.added_lots).chain(&evidence.level_seconds)
                 .chain([&evidence.odds_information])
                 .any(|value| !(value.is_finite() && *value >= 0.0))
             || !evidence.odds_score.is_finite()
             || evidence.lot_seconds.iter().any(|exposure| *exposure <= 0.0)
+            || evidence.level_seconds.iter().any(|exposure| *exposure <= 0.0)
         {
             return Err("invalid queue removal law".into());
         }
@@ -693,6 +852,8 @@ pub struct ExecutionLaw {
     pub queue_removal: Option<QueueRemovalLaw>,
     /// Private residual of the fill-conditional price change; zero without
     /// matured labels: the public conditional response alone (the base law).
+    #[serde(default = "FillPriceResidualLaw::no_observations", skip_serializing_if = "FillPriceResidualLaw::is_zero")]
+    pub price_residual: FillPriceResidualLaw,
     /// Matured private fee feedback, applied around the current official
     /// schedule by quote valuation.
     #[serde(default = "FeeResidualLaw::no_observations", skip_serializing_if = "FeeResidualLaw::is_zero")]
@@ -703,7 +864,185 @@ pub struct ExecutionLaw {
     /// formed any law; an operation with no base law has no points.
     #[serde(deserialize_with = "Option::deserialize")]
     pub confirmation_latency: Option<ConfirmationLatencyLaw>,
+    /// The displayed depth an authorized reduction sweeps (final design
+    /// §5.2 terminal disposal). None (Unknown) before the Learner tracked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposal_depth: Option<DisposalDepthLaw>,
+    /// The external lots at a new best level (final design §3–§4). None
+    /// (Unknown) before the Learner observed any market move of the best.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_depth: Option<TouchDepthLaw>,
+    /// The delay of an own fill's private report after the public print
+    /// that filled it. None (Unknown) before any own fill was paired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_delay: Option<ReportDelayLaw>,
     pub evidence: ExecutionEvidence,
+}
+
+/// The private report clock of own fills (final design §3, late reports),
+/// measured on the Core clock from the committed public print that holds
+/// the own trade to the committed private fill: the share of reports at or
+/// before their print (`immediate`) and, for the others, an exponential
+/// clock of the same mean delay (`delayed_seconds` over the delayed
+/// reports; the declared clock approximation, as for the Mark clock).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportDelayLaw {
+    pub reports: u64,
+    pub immediate: u64,
+    pub delayed_seconds: f64,
+}
+
+impl ReportDelayLaw {
+    pub fn validate(&self) -> Result<()> {
+        if self.reports == 0 || self.immediate > self.reports
+            || !(self.delayed_seconds.is_finite() && self.delayed_seconds >= 0.0)
+            || ((self.immediate < self.reports) != (self.delayed_seconds > 0.0))
+        {
+            return Err("invalid fill report delay law".into());
+        }
+        Ok(())
+    }
+
+    pub fn immediate_share(&self) -> f64 {
+        self.immediate as f64 / self.reports as f64
+    }
+
+    /// Reports per second of a delayed report; None when every report
+    /// came with its print.
+    pub fn rate(&self) -> Option<f64> {
+        (self.immediate < self.reports).then(|| (self.reports - self.immediate) as f64 / self.delayed_seconds)
+    }
+}
+
+/// The public law of the external whole lots displayed at the best level
+/// right after a market move of the best (own-caused moves excluded), per
+/// side (0 bid, 1 ask) and direction (0 improved, 1 worsened): atoms
+/// (lots, probability) with their observation counts. Its additions and
+/// removals between moves are `QueueRemovalEvidence::added_lots /
+/// level_seconds` and `QueueRemovalLaw::per_lot_second`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TouchDepthLaw {
+    pub lot_atoms: i64,
+    pub after_shift: [[Vec<(u64, f64)>; 2]; 2],
+    pub observations: [[u64; 2]; 2],
+}
+
+impl TouchDepthLaw {
+    pub fn validate(&self) -> Result<()> {
+        if self.lot_atoms <= 0 {
+            return Err("invalid touch depth basis".into());
+        }
+        for (laws, counts) in self.after_shift.iter().zip(&self.observations) {
+            for (law, &count) in laws.iter().zip(counts) {
+                let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+                if (count == 0) != law.is_empty()
+                    || law.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                    || law.iter().any(|(_, probability)| !(probability.is_finite() && *probability > 0.0))
+                    || (!law.is_empty() && (total - 1.0).abs() > 1e-9)
+                {
+                    return Err("invalid touch depth law".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The new level's lots on `side` after a move of its best, conditioned
+    /// on at least `minimum` lots (an own order already at the new best
+    /// shows that many external lots ahead of it). Unknown without mass.
+    pub fn after(&self, side: usize, improved: bool, minimum: u64) -> Result<Vec<(u64, f64)>> {
+        let law = self.after_shift.get(side).ok_or("invalid touch depth side")?[usize::from(!improved)]
+            .iter().filter(|(lots, _)| *lots >= minimum).copied().collect::<Vec<_>>();
+        let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+        if !(total > 0.0) {
+            return Err("Unknown: no observed new best level of this kind".into());
+        }
+        Ok(law.into_iter().map(|(lots, probability)| (lots, probability / total)).collect())
+    }
+}
+
+/// The public law of the external displayed depth a reduce-only sweep takes
+/// (final design §5.2, the authorized disposal's executions): per reducing
+/// side (0 sells into the bids, 1 buys from the asks), over d = 0..=K whole
+/// lots (the last cell D ≥ K), the time-weighted, forgetting-discounted
+/// P(D = d) and the sweep costs in ticks from the external mid,
+/// E[Σ_{j≤m} dist_j; D ≥ m] (`covered[m]`) and E[Σ_{j≤d} dist_j; D = d]
+/// (`partial[d]`). It is the law of the book at the disposal's time,
+/// independent of the cut's book (a declared hypothesis the Learner scores
+/// prospectively); a side without coverage is None.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisposalDepthLaw {
+    pub tick_atoms: i64,
+    pub lot_atoms: i64,
+    pub sides: [Option<DisposalDepthSide>; 2],
+    /// κ, 1/s, learned from the prospective error.
+    pub forgetting_per_second: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisposalDepthSide {
+    pub probability: Vec<f64>,
+    pub covered: Vec<f64>,
+    pub partial: Vec<f64>,
+}
+
+/// The outcome law of one reduce-only sweep of `lots`: P(filled = f) and
+/// the expected sweep cost (ticks from the mid, summed over the filled
+/// lots) given f, for every f with mass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SweepOutcome {
+    pub filled_lots: u64,
+    pub probability: f64,
+    pub cost_ticks: f64,
+}
+
+impl DisposalDepthLaw {
+    pub fn validate(&self) -> Result<()> {
+        if self.tick_atoms <= 0 || self.lot_atoms <= 0
+            || !(self.forgetting_per_second.is_finite() && self.forgetting_per_second >= 0.0)
+        {
+            return Err("invalid disposal depth law basis".into());
+        }
+        for side in self.sides.iter().flatten() {
+            let cells = side.probability.len();
+            let total: f64 = side.probability.iter().sum();
+            if cells == 0 || side.covered.len() != cells || side.partial.len() != cells
+                || side.probability.iter().chain(&side.covered).chain(&side.partial).any(|value| !(value.is_finite() && *value >= 0.0))
+                || (total - 1.0).abs() > 1e-9
+            {
+                return Err("invalid disposal depth side".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The sweep of `lots` on `side`: f = min(lots, D). Lots beyond the
+    /// tracked K are Unknown (the law says only D ≥ K there).
+    pub fn sweep(&self, side: usize, lots: u64) -> Result<Vec<SweepOutcome>> {
+        let law = self.sides.get(side).ok_or("invalid sweep side")?.as_ref()
+            .ok_or("Unknown: no disposal depth law on the reducing side")?;
+        let tracked = law.probability.len() - 1;
+        let lots_index = usize::try_from(lots).map_err(|_| "sweep size overflow")?;
+        if lots_index > tracked {
+            return Err("Unknown: the reduction exceeds the tracked disposal depth".into());
+        }
+        let mut outcomes = Vec::with_capacity(lots_index + 1);
+        for d in 0..lots_index {
+            let probability = law.probability[d];
+            if probability > 0.0 {
+                outcomes.push(SweepOutcome { filled_lots: d as u64, probability, cost_ticks: law.partial[d] / probability });
+            }
+        }
+        let full: f64 = law.probability[lots_index..].iter().sum();
+        if full > 0.0 {
+            outcomes.push(SweepOutcome { filled_lots: lots, probability: full, cost_ticks: law.covered[lots_index] / full });
+        }
+        Ok(outcomes)
+    }
 }
 
 /// One retained point of a command's answer-time law: the law at
@@ -725,10 +1064,8 @@ pub struct ConfirmationLatencyPoint {
     /// for a point that adds no mass.
     pub mean_seconds: f64,
     /// s²: the variance, seconds², of the answer time within that mass, at
-    /// most c·(`seconds` − c) (a law on [0, `seconds`] of mean c). A law
-    /// convolved from published laws (the resend law) carries the sums of
-    /// its factors' means and variances, exactly (independent sums), and
-    /// the merged groups' by the law of total variance.
+    /// most c·(`seconds` − c) (a law on [0, `seconds`] of mean c); merged
+    /// groups' by the law of total variance.
     pub variance: f64,
 }
 
@@ -836,14 +1173,12 @@ pub enum ShareSource {
 /// samples' law is published in two parts:
 /// - `thinning`: what the thinning skipped, a numerical error of the
 ///   published step law: the largest rise skipped between two retained
-///   points. For a law thinned once (the resolution clock R, its direct
-///   part and every law scaled from them) it is zero at the law's own
-///   retained points: there the published value is the thinned law's.
-///   The resend law is convolved from thinned laws, so its thinning (every
-///   round's, at its weight) holds at every time.
+///   points. Every law here is thinned once (the resolution clock R and
+///   the laws scaled from it), so it is zero at the law's own retained
+///   points: there the published value is the thinned law's.
 /// - `resolution`: the sample sketches' gaps (the local delays, the
 ///   channel's round trips and the own answers, each at its weight) and
-///   the query or resend rounds not unrolled. It is the resolution of the
+///   the query rounds not unrolled. It is the resolution of the
 ///   evidence behind the law, a statistical prediction error of the
 ///   identified model: it belongs to calibration and to how far a ranking
 ///   can be trusted, not to the numerical error, and it stays at a retained
@@ -865,27 +1200,6 @@ pub struct ConfirmationLatencyLaw {
     /// to one: no command stays unanswered for ever. Empty without a base
     /// law. Each outcome's incidence is its share times R.
     pub answered: [Vec<ConfirmationLatencyPoint>; 3],
-    /// The direct-answer part of `answered`: settled by the venue's answer
-    /// within the request timeout. `answered` less this is the query branch.
-    pub direct_answered: [Vec<ConfirmationLatencyPoint>; 3],
-    /// The two parts of sup |published − full-sample law| of
-    /// `direct_answered`.
-    pub direct_thinning: [f64; 3],
-    pub direct_resolution: [f64; 3],
-    /// The time law, from the first Cancel's cut, of a resting order
-    /// leaving the book under the policy that sends a Cancel again whenever
-    /// the venue refuses it (the reference cycle's policy): applied by a
-    /// direct answer or found gone by the query, after any number of
-    /// resends. It tends to one; `thinning[1]` and `resolution[1]` bound
-    /// its published error (the unrolled remainder in the latter). None
-    /// before the first
-    /// answered Cancel (the shares are Unknown).
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub cancel_gone: Option<Vec<ConfirmationLatencyPoint>>,
-    /// The order-entry client's request timeout, seconds: the direct
-    /// answers end there and the query branch starts.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub request_timeout_seconds: Option<f64>,
     pub basis: [CommandLawBasis; 3],
     /// Amendments the venue terminated instead of amending, built like
     /// `operations`. None (Unknown) before the first answered amendment:
@@ -928,37 +1242,14 @@ impl ConfirmationLatencyLaw {
         }
     }
 
-    /// The point CDF of `points` at `seconds` by binary search: the value
-    /// at the latest retained time at or before it, zero before the first.
-    /// None when `seconds` is not a time.
-    fn point_cdf(points: &[ConfirmationLatencyPoint], seconds: f64) -> Option<f64> {
-        if !(seconds.is_finite() && seconds >= 0.0) {
-            return None;
-        }
-        let before = points.partition_point(|point| point.seconds <= seconds);
-        Some(before.checked_sub(1).map_or(0.0, |index| points[index].point))
-    }
-
     fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
-        self.operations.iter().chain(&self.answered).chain(&self.direct_answered).chain(self.amend_terminated.as_ref())
-            .chain(self.cancel_gone.as_ref())
+        self.operations.iter().chain(&self.answered).chain(self.amend_terminated.as_ref())
             .chain(self.rejected.iter().flatten())
     }
 
     /// What the point law of `operation` rests on.
     pub fn basis(&self, operation: CommandOperation) -> &CommandLawBasis {
         &self.basis[Self::index(operation)]
-    }
-
-    /// Point P(the command is settled, whatever its outcome, within
-    /// `seconds` of the cut) (`answered`, #409 M4): published from the base
-    /// law before the operation's first answer. None without a base law.
-    pub fn answered_point(&self, operation: CommandOperation, seconds: f64) -> Option<f64> {
-        let points = &self.answered[Self::index(operation)];
-        if points.is_empty() {
-            return None;
-        }
-        Self::point_cdf(points, seconds)
     }
 
     /// The largest number of retained points of one law: the work of a
@@ -1010,10 +1301,7 @@ impl ConfirmationLatencyLaw {
                 return Err("command outcome incidences exceed one".into());
             }
         }
-        if self.request_timeout_seconds.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
-            return Err("command request timeout is not a positive time".into());
-        }
-        if self.thinning.iter().chain(&self.resolution).chain(&self.direct_thinning).chain(&self.direct_resolution)
+        if self.thinning.iter().chain(&self.resolution)
             .any(|error| !(0.0..=1.0).contains(error))
         {
             return Err("confirmation latency discretization outside the unit interval".into());
@@ -1034,6 +1322,8 @@ impl ExecutionLaw {
             && self.same_command_parameters(other)
             && self.evidence.touch_shifts == other.evidence.touch_shifts
             && self.evidence.touch_shift_up == other.evidence.touch_shift_up
+            && self.evidence.touch_shift_marks == other.evidence.touch_shift_marks
+            && self.evidence.touch_shift_unresolved == other.evidence.touch_shift_unresolved
             && self.evidence.touch_exposure_seconds == other.evidence.touch_exposure_seconds
     }
 
@@ -1044,6 +1334,7 @@ impl ExecutionLaw {
         self.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
             == other.queue_removal.as_ref().map(|law| &law.evidence.entry_cohorts)
             && self.fee_residual == other.fee_residual
+            && self.price_residual == other.price_residual
             && self.confirmation_latency == other.confirmation_latency
     }
 
@@ -1055,6 +1346,7 @@ impl ExecutionLaw {
             latency.validate()?;
         }
         self.fee_residual.validate()?;
+        self.price_residual.validate()?;
         if !self.evidence.exposure_seconds.is_finite()
             || self.evidence.exposure_seconds < 0.0
             || !self.evidence.touch_exposure_seconds.is_finite()
@@ -1210,6 +1502,7 @@ impl Model {
         self.support.validate()?;
         self.built_through.validate()?;
         if !self.built_through.covers(&self.market.trained_through)
+            || !self.built_through.covers(&self.market.conditional_exposure.through)
             || !self.built_through.covers(&self.execution.evidence.through)
             || self.market.qualification.as_ref().is_some_and(|proof| {
                 !self.built_through.covers(&proof.scored_through)

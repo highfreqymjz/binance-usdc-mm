@@ -371,7 +371,7 @@ impl ClockSketch {
 }
 
 /// An operation's matured decision commands: the settlement times of the
-/// answered ones, the direct-answer times, and the weight of all matured
+/// answered ones, how many were answered directly, and the weight of all matured
 /// ones (an unanswered one, which the Core's construction does not produce
 /// for a sent command, would leave its weight unresolved in R), each
 /// discounted at the operation's answer-clock η.
@@ -379,7 +379,6 @@ impl ClockSketch {
 #[serde(deny_unknown_fields)]
 struct OwnClock {
     resolved: ClockSketch,
-    direct: ClockSketch,
     matured: f64,
     count: u64,
     timed: u64,
@@ -387,19 +386,17 @@ struct OwnClock {
 }
 
 impl OwnClock {
-    fn insert(&mut self, at_ns: u64, forgetting_per_second: f64, resolved: Option<f64>, direct: Option<f64>) {
+    fn insert(&mut self, at_ns: u64, forgetting_per_second: f64, resolved: Option<f64>, direct: bool) {
         let elapsed = at_ns.saturating_sub(self.latest_ns) as f64 / 1e9;
         let rho = if self.count == 0 { 1.0 } else { (-forgetting_per_second * elapsed).exp() };
         self.resolved.discount(rho);
-        self.direct.discount(rho);
         self.matured = self.matured * rho + 1.0;
         self.latest_ns = self.latest_ns.max(at_ns);
         self.count = self.count.saturating_add(1);
         if let Some(seconds) = resolved {
             self.resolved.insert(seconds);
         }
-        if let Some(seconds) = direct {
-            self.direct.insert(seconds);
+        if direct {
             self.timed = self.timed.saturating_add(1);
         }
     }
@@ -577,17 +574,13 @@ fn bernoulli(share: &mut Information, now_ns: u64, outcome: bool) {
     share.consume(now_ns, (0.0, 0.0), score, fisher, 1.0, f64::from(u8::from(outcome)));
 }
 
-/// The resolution clock of one operation, its direct-answer part, their
-/// discretizations and the grid step they were thinned to.
+/// The resolution clock of one operation and its discretization.
 struct AnswerClock {
     resolved: Vec<ConfirmationLatencyPoint>,
     /// `ConfirmationLatencyLaw::answered_tail_seconds`.
     tail_seconds: Option<f64>,
-    direct: Vec<ConfirmationLatencyPoint>,
-    /// (thinning, resolution) of `resolved` and of `direct`
-    /// (`ConfirmationLatencyLaw`).
-    discretization: [(f64, f64); 2],
-    step: f64,
+    /// (thinning, resolution) of `resolved` (`ConfirmationLatencyLaw`).
+    discretization: (f64, f64),
 }
 
 /// A piece of an answer law's mass: `mass` of answers by `seconds`, of
@@ -605,93 +598,6 @@ impl Atom {
     fn sample(seconds: f64, mass: f64) -> Self {
         Self { seconds, mean: seconds, variance: 0.0, mass }
     }
-
-    /// The sum of two independent answer times, one of each piece: by the
-    /// sum of their ends, the means and the variances added.
-    fn plus(&self, other: &Self) -> Self {
-        Self {
-            seconds: self.seconds + other.seconds, mean: self.mean + other.mean,
-            variance: self.variance + other.variance, mass: self.mass * other.mass,
-        }
-    }
-}
-
-/// The pieces of a published step law: each retained point's added mass
-/// with its published mean and variance.
-fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<Atom> {
-    let mut held = 0.0;
-    points.iter().map(|point| {
-        let mass = (point.point - held).max(0.0);
-        held = point.point;
-        Atom { seconds: point.seconds, mean: point.mean_seconds, variance: point.variance, mass }
-    }).collect()
-}
-
-/// The time law of a resting order leaving the book under the policy that
-/// sends a Cancel and sends it again whenever the venue refuses it (final
-/// design §6, the reference cycle: a refused Cancel leaves the order in the
-/// book, and the policy cancels it again). Each Cancel is settled on the
-/// resolution clock R (`resolved`, from its cut) and applied with share
-/// `applied`, refused with `refused`; a resend's cut is the refusal. So
-/// gone = Σ_k applied·refused^k·R^{*(k+1)}, unrolled while refused^(k+1) exceeds
-/// one grid step `step`; each convolution is thinned on the same grid.
-/// A round's pieces are the pairs of the round before's and the clock's:
-/// the sum of two independent answer times, so each pair's mean and
-/// variance are the sums of its two pieces' (`Atom::plus`), and every
-/// thinning merges pieces by the law of total variance (`thin`). The
-/// published means and variances of the resend law are therefore those of
-/// the full samples' resend law within each retained point's mass, exactly,
-/// whatever the thinning skipped.
-/// Before each round its convolution buffer is charged to the solver's
-/// memory (`resource_pressure::check_solver_memory`); a round the host
-/// cannot take is not unrolled, nor one after the published error has
-/// reached the whole unit. Returns the law and the two parts of
-/// sup |published − gone| (`ConfirmationLatencyLaw`): the thinning, each
-/// round's at its weight; and the resolution, the remainder not unrolled
-/// (its whole mass). R's own two parts `error` go through the k-fold
-/// convolution each into its own (a convolution of laws each within d of
-/// its own is within the sum of the d, so round k carries (k + 1)·error).
-/// With no Cancel applied the law is zero everywhere, exactly.
-fn resend_law(
-    resolved: &[ConfirmationLatencyPoint], error: (f64, f64), applied: f64, refused: f64, step: f64,
-) -> (Vec<ConfirmationLatencyPoint>, (f64, f64)) {
-    if !(applied > 0.0) {
-        return (Vec::new(), (0.0, 0.0));
-    }
-    let clock = atoms_of(resolved);
-    let mut current = clock.clone();
-    let mut gone: Vec<Atom> = Vec::new();
-    let (mut weight, mut thinned, mut unresolved, mut rounds) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    loop {
-        rounds += 1.0;
-        gone.extend(current.iter().map(|atom| Atom { mass: applied * weight * atom.mass, ..*atom }));
-        thinned += applied * weight * rounds * error.0;
-        unresolved += applied * weight * rounds * error.1;
-        weight *= refused;
-        // Stop once the remainder is within one grid step, or once the
-        // published error is already the whole unit (further rounds cannot
-        // narrow it), or once the host cannot hold the next round.
-        if !(weight > step) || current.is_empty() || thinned + unresolved + weight >= 1.0 {
-            break;
-        }
-        let atoms = current.len().saturating_mul(clock.len());
-        if crate::model_lifecycle::resource_pressure::check_solver_memory(
-            atoms.saturating_add(current.len()).saturating_mul(std::mem::size_of::<Atom>()),
-        ).is_err() {
-            break;
-        }
-        let mut next: Vec<Atom> = Vec::with_capacity(atoms);
-        for first in &current {
-            for second in &clock {
-                next.push(first.plus(second));
-            }
-        }
-        let (points, thinning) = thin(next, step);
-        thinned += applied * weight * thinning;
-        current = atoms_of(&points);
-    }
-    let (points, thinning) = thin(gone, step);
-    (points, ((thinning + thinned).clamp(0.0, 1.0), (unresolved + weight).clamp(0.0, 1.0)))
 }
 
 /// A step law from its pieces, thinned: a point is kept once the law has
@@ -870,7 +776,7 @@ impl CommandCalibration {
         let local_seconds = seconds(local_ns);
         let forgetting = self.hazard[operation].forgetting_per_second();
         self.own[operation].insert(
-            at_ns, forgetting, answer.then_some(local_seconds + follow_up), direct.map(|delay| local_seconds + delay),
+            at_ns, forgetting, answer.then_some(local_seconds + follow_up), direct.is_some(),
         );
         let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
         if self.channel.is_empty() {
@@ -938,8 +844,7 @@ impl CommandCalibration {
     }
 
     /// The resolution clock R of `operation` from the decision cut (see the
-    /// type's description) and its direct-answer part, each exactly as a
-    /// step function, then thinned to the resolution of the m + n samples
+    /// type's description) exactly as a step function, then thinned to the resolution of the m + n samples
     /// behind it: a point is kept once the law has risen by 1/⌈√(m + n)⌉
     /// since the last kept one, and the last step is always kept. Each
     /// discretization is sup |published − law|: the largest rise skipped
@@ -954,7 +859,7 @@ impl CommandCalibration {
     /// hold is not formed, and the model in force stays.
     fn clock(&self, operation: usize) -> Result<AnswerClock> {
         let empty = || AnswerClock {
-            resolved: Vec::new(), tail_seconds: None, direct: Vec::new(), discretization: [(0.0, 0.0); 2], step: 1.0,
+            resolved: Vec::new(), tail_seconds: None, discretization: (0.0, 0.0),
         };
         let Some(timeout) = self.request_timeout_ns.map(|ns| ns as f64 / 1e9).filter(|seconds| *seconds > 0.0) else {
             return Ok(empty());
@@ -979,18 +884,15 @@ impl CommandCalibration {
         let channel: Vec<(f64, f64)> = self.channel.atoms.iter().copied().filter(|atom| atom.0 <= timeout).collect();
         let total = channel.iter().map(|atom| atom.1).sum::<f64>() + 1.0;
         let survival = |weight: f64, ratio: f64| ((total - weight).max(1.0) / total).powf(ratio);
-        // One pass of local delays × channel round trips, in `direct` and
-        // `resolved` both for the first pass, in `resolved` alone after.
+        // One pass of local delays × channel round trips.
         let pass = local.len().saturating_mul(channel.len()).saturating_mul(std::mem::size_of::<Atom>());
-        crate::model_lifecycle::resource_pressure::check_solver_memory(pass.saturating_mul(2))?;
-        let mut direct: Vec<Atom> = Vec::new();
+        crate::model_lifecycle::resource_pressure::check_solver_memory(pass)?;
         let mut resolved: Vec<Atom> = Vec::new();
         for (delay, share) in &local {
             let mut before = 0.0;
             for (seconds, weight) in &channel {
                 let mass = (survival(before, ratio) - survival(before + weight, ratio)) * base_weight * share;
                 before += weight;
-                direct.push(Atom::sample(delay + seconds, mass));
                 resolved.push(Atom::sample(delay + seconds, mass));
             }
         }
@@ -1027,40 +929,33 @@ impl CommandCalibration {
             remaining = 1.0;
         }
         crate::model_lifecycle::resource_pressure::check_solver_memory(
-            (own.resolved.atoms.len() + own.direct.atoms.len()).saturating_mul(std::mem::size_of::<Atom>()),
+            own.resolved.atoms.len().saturating_mul(std::mem::size_of::<Atom>()),
         )?;
-        direct.extend(own.direct.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
         resolved.extend(own.resolved.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
         // The sketches' gaps: the local delays and the channel's round trips
         // within the base law's weight, the own clocks within their own.
         let base_gap = base_weight * (self.local.gap() + self.channel.gap());
         let own_gap = |sketch: &ClockSketch| base_weight * sketch.total * sketch.gap();
         let (resolved, resolved_thinning) = thin(resolved, step);
-        let (direct, direct_thinning) = thin(direct, step);
         let tail_seconds = tail_seconds.map(|tail| resolved.last().map_or(tail, |last| tail.max(last.seconds)));
         Ok(AnswerClock {
             resolved,
             tail_seconds,
-            direct,
-            discretization: [
-                (resolved_thinning.clamp(0.0, 1.0), (base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0)),
-                (direct_thinning.clamp(0.0, 1.0), (base_gap + own_gap(&own.direct)).clamp(0.0, 1.0)),
-            ],
-            step,
+            discretization: (
+                resolved_thinning.clamp(0.0, 1.0),
+                (base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0),
+            ),
         })
     }
 
     /// The command law of these statistics, its buffers charged to the
-    /// solver's memory as one reservation (`clock`, `resend_law`).
+    /// solver's memory as one reservation (`clock`).
     pub(super) fn law(&self) -> Result<ConfirmationLatencyLaw> {
         crate::model_lifecycle::resource_pressure::with_solver_memory(|| self.law_reserved())
     }
 
     fn law_reserved(&self) -> Result<ConfirmationLatencyLaw> {
-        let mut law = ConfirmationLatencyLaw {
-            request_timeout_seconds: self.request_timeout_ns.map(|ns| ns as f64 / 1e9),
-            ..ConfirmationLatencyLaw::default()
-        };
+        let mut law = ConfirmationLatencyLaw::default();
         let scaled = |points: &[ConfirmationLatencyPoint], share: f64| -> Vec<ConfirmationLatencyPoint> {
             points.iter().map(|point| ConfirmationLatencyPoint { point: share * point.point, ..point.clone() }).collect()
         };
@@ -1073,19 +968,10 @@ impl CommandCalibration {
                 law.rejected[operation] = Some(scaled(&clock.resolved, rejection));
                 if operation == 2 {
                     law.amend_terminated = Some(scaled(&clock.resolved, termination));
-                    (law.thinning[3], law.resolution[3]) = clock.discretization[0];
+                    (law.thinning[3], law.resolution[3]) = clock.discretization;
                 }
             }
-            (law.thinning[operation], law.resolution[operation]) = clock.discretization[0];
-            (law.direct_thinning[operation], law.direct_resolution[operation]) = clock.discretization[1];
-            if operation == 1 && let Some((refused, _)) = known && !clock.resolved.is_empty() {
-                let (gone, error) =
-                    resend_law(&clock.resolved, clock.discretization[0], 1.0 - refused, refused, clock.step);
-                law.cancel_gone = Some(gone);
-                // Each part bounds both the Cancel's own law and the resend law.
-                law.thinning[1] = law.thinning[1].max(error.0);
-                law.resolution[1] = law.resolution[1].max(error.1);
-            }
+            (law.thinning[operation], law.resolution[operation]) = clock.discretization;
             law.basis[operation] = CommandLawBasis {
                 source: self.source(operation),
                 channel_samples: self.channel.count,
@@ -1099,7 +985,6 @@ impl CommandCalibration {
             };
             law.answered[operation] = clock.resolved;
             law.answered_tail_seconds[operation] = clock.tail_seconds;
-            law.direct_answered[operation] = clock.direct;
         }
         law.validate()?;
         Ok(law)
@@ -1302,6 +1187,28 @@ struct Forecast {
     lots_squared: f64,
     /// E[Σ_k ΔM̃·1{lot k filled}], ticks × lots.
     lot_mark_ticks: f64,
+}
+
+impl Forecast {
+    fn frozen(moments: &mm_core::control::select::FillForecastMoments) -> Self {
+        Self {
+            probability: moments.probability, lots: moments.lots,
+            lots_squared: moments.lots_squared, lot_mark_ticks: moments.lot_mark_ticks,
+        }
+    }
+
+    /// Inside the realizable domain of F ∈ {0, …, q}: P ≤ E[F] ≤ qP,
+    /// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the solver's
+    /// span resolution (1e-9, `select::order_fill_forecasts`).
+    fn realizable(&self, lots: i64) -> bool {
+        let q = lots as f64;
+        let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + 1e-9 * (1.0 + q * q);
+        (-slack..=1.0 + slack).contains(&self.probability)
+            && self.lots + slack >= self.probability
+            && self.lots <= q * self.probability + slack
+            && self.lots * self.lots <= self.lots_squared + slack
+            && self.lots_squared <= q * self.lots + slack
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2558,19 +2465,158 @@ impl DecisionLabels {
         }
     }
 
-    fn note_unavailable_forecast(&mut self, record: &mm_core::engine::DecisionRecord) {
-        match &record.decision.choice {
+    /// Open a label for every order the chosen action leaves working whose
+    /// fill forecast was frozen at the decision (`Evaluated::fill_forecasts`,
+    /// the joint law with and without the private calibration). An order
+    /// whose label is still open is the same exposure, not a new label.
+    fn decision(&mut self, sequence: u64, record: &mm_core::engine::DecisionRecord, before: &State) {
+        let decision = &record.decision;
+        let chosen = match &decision.choice {
             Choice::Unknown(_) => {
                 self.counts.unknown_decisions = self.counts.unknown_decisions.saturating_add(1);
+                return;
             }
-            Choice::Candidate(_) if record.plan.commands.len() != 1 || record.certificate.is_none() => {
-                self.counts.unsent_decisions = self.counts.unsent_decisions.saturating_add(1);
+            Choice::Baseline => decision.baseline,
+            Choice::Candidate(index) => {
+                if record.certificate.is_none() {
+                    self.counts.unsent_decisions = self.counts.unsent_decisions.saturating_add(1);
+                    return;
+                }
+                *index
             }
-            Choice::Baseline if record.decision.evaluated.get(record.decision.baseline)
-                .is_none_or(|evaluated| evaluated.command_fill_forecast.is_none()) => {}
-            _ => {
+        };
+        let Some(evaluated) = decision.evaluated.get(chosen) else { return };
+        if evaluated.fill_forecasts.is_empty() {
+            if !record.plan.commands.is_empty() || before.orders.values().any(|managed| !managed.order.terminal && managed.order.total > managed.order.filled) {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
+            return;
+        }
+        // The preceding state supplies resting generations only for its own cut.
+        if record.sequence != before.sequence {
+            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            return;
+        }
+        let Ok(maker_fee) = mm_core::control::reward::MakerFee::new(&before.config.contract, decision.now_ns) else {
+            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            return;
+        };
+        let execution_through = before.model.as_ref().map_or(0, |model| model.execution.evidence.through.sequence);
+        let authorization = before.control.as_ref().map(|snapshot| snapshot.authorization_sha256.as_str());
+        let command_of = |order_id: u64| record.plan.commands.iter().find(|command| match &command.action {
+            Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id == order_id,
+            Action::Reduce { .. } => false,
+        });
+        // Two orders share one step: one two-sided label when the jointly
+        // frozen forecast exists and the other order is kept (a label
+        // follows only its main order's command), the commanded order main.
+        let forecasts = &evaluated.fill_forecasts;
+        let groups: Vec<(usize, Option<usize>)> = match (forecasts.len(), evaluated.joint_fill_forecast) {
+            (2, Some(_)) if command_of(forecasts[0].order_id).is_none() => vec![(1, Some(0))],
+            (2, Some(_)) if command_of(forecasts[1].order_id).is_none() => vec![(0, Some(1))],
+            _ => (0..forecasts.len()).map(|index| (index, None)).collect(),
+        };
+        for (main, other_index) in groups {
+            let frozen = &forecasts[main];
+            let order_id = frozen.order_id;
+            let ids = [Some(order_id), other_index.map(|index| forecasts[index].order_id)];
+            if self.labels.iter().any(|label| ids.contains(&Some(label.order_id))
+                || label.other.as_ref().is_some_and(|other| ids.contains(&Some(other.order_id))))
+            {
+                self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
+                continue;
+            }
+            let (corrected, base) = (Forecast::frozen(&frozen.corrected), Forecast::frozen(&frozen.base));
+            let other_realizable = other_index.is_none_or(|index| {
+                let theirs = &forecasts[index];
+                Forecast::frozen(&theirs.corrected).realizable(theirs.lots) && Forecast::frozen(&theirs.base).realizable(theirs.lots)
+            });
+            if !(corrected.realizable(frozen.lots) && base.realizable(frozen.lots) && other_realizable) {
+                self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
+                continue;
+            }
+            let other = other_index.zip(evaluated.joint_fill_forecast).map(|(index, joint)| {
+                let theirs = &forecasts[index];
+                // Fréchet: max(0, P_b + P_a − 1) ≤ P(both) ≤ min(P_b, P_a), and
+                // E[F_bF_a] is zero exactly when P(both) is; to the solver's
+                // 1e-9 resolution.
+                let slack = 64.0 * f64::EPSILON + 1e-9;
+                let (own, their_probability) = (corrected.probability, theirs.corrected.probability);
+                if joint.probability < (own + their_probability - 1.0).max(0.0) - slack
+                    || joint.probability > own.min(their_probability) + slack
+                    || (joint.probability <= slack) != (joint.lots <= slack)
+                {
+                    self.counts.two_sided_unrealizable = self.counts.two_sided_unrealizable.saturating_add(1);
+                }
+                OtherSide {
+                    order_id: theirs.order_id, max_lots: theirs.lots,
+                    generation: Some(theirs.generation), price_ticks: Some(theirs.price_ticks),
+                    probability: their_probability, joint_probability: joint.probability, joint_lots: joint.lots,
+                    base_lots: Some(theirs.base.lots), corrected_lots: Some(theirs.corrected.lots),
+                    lot_mark_ticks: Some(theirs.corrected.lot_mark_ticks),
+                    base_lot_mark_ticks: Some(theirs.base.lot_mark_ticks),
+                    filled_lots: 0, fills: Vec::new(),
+                }
+            });
+            let command = command_of(order_id);
+            let (action, generation, amend_generation) = match command.map(|command| &command.action) {
+                Some(Action::Post { .. }) => (LabelAction::Post, frozen.generation, None),
+                Some(Action::Cancel { key }) => (LabelAction::Cancel, key.generation, None),
+                Some(Action::Amend { key, new_generation, .. }) => (LabelAction::Amend, key.generation, Some(*new_generation)),
+                Some(Action::Reduce { .. }) => continue,
+                None => (LabelAction::Keep, frozen.generation, None),
+            };
+            self.counts.opened = self.counts.opened.saturating_add(1);
+            let version = match self.versions.iter().next_back().filter(|(_, held)| {
+                held.model_sha256 == decision.model_sha256 && held.basis_sha256 == decision.basis_sha256
+                    && held.authorization_sha256.as_deref() == authorization && held.execution_through == execution_through
+            }) {
+                Some((version, _)) => *version,
+                None => {
+                    self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
+                    self.versions.insert(sequence, LabelVersion {
+                        model_sha256: decision.model_sha256.clone(),
+                        basis_sha256: decision.basis_sha256.clone(),
+                        authorization_sha256: authorization.map(str::to_owned),
+                        execution_through,
+                    });
+                    sequence
+                }
+            };
+            let endpoint_ns = before.config.mandate.expires_ns
+                .map_or(frozen.endpoint_ns, |operating_end| frozen.endpoint_ns.min(operating_end));
+            self.labels.push(DecisionLabel {
+                decision_sequence: sequence,
+                core_cut_sequence: Some(before.sequence),
+                core_cut_clock_ns: Some(before.clock_ns),
+                decided_ns: decision.now_ns,
+                version,
+                action,
+                command_id: command.map(|command| command.id),
+                order_id,
+                generation: Some(generation),
+                amend_generation,
+                side: frozen.side,
+                price_ticks: frozen.price_ticks,
+                lots: frozen.lots,
+                endpoint_ns,
+                endpoint_reference_ticks: None,
+                endpoint_interrupted: false,
+                execution_clock: ExecutionClock::at_cut(before, decision.now_ns),
+                corrected,
+                base,
+                reference_ticks: frozen.reference_ticks,
+                maker_fee,
+                other,
+                front: before.execution.orders.values().any(|order| order.order_id == order_id
+                    && order.generation == generation && order.resting
+                    && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),
+                prints_through: before.last_public_trade.as_ref()
+                    .and_then(|trade| trade.trade_ids.map(|(_, last)| last)),
+                filled_lots: 0,
+                fills: Vec::new(),
+                closed: None,
+            });
         }
     }
 
@@ -2597,8 +2643,8 @@ impl DecisionLabels {
                     && cut.last_ticker.as_ref().zip(before.last_ticker.as_ref())
                         .is_some_and(|(then, now)| then.bid == now.bid && then.ask == now.ask)
             });
-            if cut.is_some() {
-                self.note_unavailable_forecast(record);
+            if let Some(cut) = cut {
+                self.decision(sequence, record, cut);
             } else {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
@@ -2841,6 +2887,15 @@ impl DecisionLabels {
         self.fees.residual_law(schedule)
     }
 
+    /// δ per side as the event law applies it (zero without blocks: the
+    /// base law).
+    pub(super) fn price_residual_law(&self) -> mm_core::control::model::FillPriceResidualLaw {
+        mm_core::control::model::FillPriceResidualLaw {
+            ticks: [0, 1].map(|side| if self.price[side].blocks == 0 { 0.0 } else { self.price[side].ticks() }),
+            blocks: [0, 1].map(|side| self.price[side].blocks),
+        }
+    }
+
     pub(super) fn status(&self) -> DecisionLabelStatus<'_> {
         DecisionLabelStatus {
             immature: self.labels.len(),
@@ -3000,6 +3055,17 @@ pub(super) struct DecisionLabelStatus<'a> {
 mod moment_thinning_tests {
     use super::*;
 
+    /// The pieces of a published step law: each retained point's added mass
+    /// with its published mean and variance.
+    fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<Atom> {
+        let mut held = 0.0;
+        points.iter().map(|point| {
+            let mass = (point.point - held).max(0.0);
+            held = point.point;
+            Atom { seconds: point.seconds, mean: point.mean_seconds, variance: point.variance, mass }
+        }).collect()
+    }
+
     /// 600 samples of equal weight at scattered times between 3 ms and
     /// about 90 ms.
     fn samples() -> Vec<Atom> {
@@ -3040,43 +3106,6 @@ mod moment_thinning_tests {
         let (published, full) = (moments(atoms_of(&points).iter()), moments(full.iter()));
         assert!((published.1 - full.1).abs() < 1e-13 && (published.2 - full.2).abs() < 1e-14);
     }
-
-    /// The resend law convolved from the thinned clock has, round for
-    /// round, the first two moments of the one convolved from the full
-    /// samples: Σ_k a·r^k·R^{*(k+1)} with R of mean μ and variance σ² has
-    /// mass Σ a r^k, mean Σ a r^k (k + 1) μ and second moment
-    /// Σ a r^k ((k + 1) σ² + (k + 1)² μ²), whatever the thinning skipped.
-    #[test]
-    fn the_resend_law_keeps_the_full_laws_moments() {
-        let full = samples();
-        let (total, first, second) = moments(full.iter());
-        let (mean, variance) = (first / total, second / total - (first / total).powi(2));
-        let step = 1.0 / 25.0;
-        let (clock, _) = thin(full, step);
-        let (applied, refused) = (0.7, 0.3);
-        let (gone, _) = crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
-            resend_law(&clock, (0.0, 0.0), applied, refused, step)
-        });
-        let published = moments(atoms_of(&gone).iter());
-        // The rounds unrolled, from the published mass.
-        let rounds = (1..40).find(|&rounds| {
-            (published.0 - applied * (1.0 - refused.powi(rounds)) / (1.0 - refused)).abs() < 1e-12
-        }).expect("the published mass is that of a whole number of rounds");
-        assert!(rounds >= 2);
-        let (mut first, mut second) = (0.0, 0.0);
-        for round in 0..rounds {
-            let (weight, sends) = (applied * refused.powi(round), f64::from(round + 1));
-            first += weight * sends * mean;
-            second += weight * (sends * variance + (sends * mean).powi(2));
-        }
-        assert!((published.1 - first).abs() < 1e-13, "{} against {first}", published.1);
-        assert!((published.2 - second).abs() < 1e-14, "{} against {second}", published.2);
-        // Each mass lies in [0, its point's time].
-        for point in &gone {
-            assert!(point.mean_seconds >= 0.0 && point.mean_seconds <= point.seconds);
-            assert!(point.variance >= 0.0 && point.variance <= point.mean_seconds * (point.seconds - point.mean_seconds) + 1e-18);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3101,12 +3130,274 @@ mod clock_sketch_tests {
     #[test]
     fn own_clock_discounts_by_the_elapsed_time() {
         let mut own = OwnClock::default();
-        own.insert(0, 1.0, Some(0.1), Some(0.1));
-        own.insert(1_000_000_000, 1.0, Some(0.2), None);
+        own.insert(0, 1.0, Some(0.1), true);
+        own.insert(1_000_000_000, 1.0, Some(0.2), false);
         let rho = (-1.0_f64).exp();
         assert!((own.matured - (1.0 + rho)).abs() < 1e-12);
         assert!((own.resolved.total - (1.0 + rho)).abs() < 1e-12);
-        assert!((own.direct.total - rho).abs() < 1e-12);
         assert_eq!((own.count, own.timed), (2, 1));
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    use mm_core::control::interval::Interval;
+    use mm_core::control::select::{
+        Candidate, CandidateKind, CandidateLabelStyle, Decision, EconomicQualification, Evaluated,
+        FillForecastMoments, OrderFillForecast,
+    };
+    use serde_json::json;
+
+    fn state() -> State {
+        let requests = mm_core::request_budget::ManagedRequests {
+            budget: mm_core::request_budget::RequestBudget::new(
+                1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
+            ).unwrap(),
+            command_costs: Default::default(),
+        };
+        let config: mm_core::engine::Config = serde_json::from_value(json!({
+            "contract": {
+                "identity": {
+                    "venue": "binance", "account": "label-test", "instrument": "TESTUSDC",
+                    "settlement_currency": "USDC", "rules_version": 1, "model_version": 1, "mandate_version": 1
+                },
+                "limits": {
+                    "symbol": "TESTUSDC", "version": 1,
+                    "units": { "price_decimals": 0, "quantity_decimals": 0, "tick": 1, "lot": 1 },
+                    "min_price": 1, "max_price": 100, "min_quantity": 1, "max_quantity": 10,
+                    "min_notional_product_atoms": 0
+                },
+                "multiplier_numerator": 1, "multiplier_denominator": 1, "money_decimals": 0,
+                "capabilities": {
+                    "post_only": true, "cancel": true, "amend_loses_priority": false,
+                    "reduce_only_limit": false, "reduce_only_market": false
+                },
+                "account_policy": { "leverage": 1, "margin_mode": "isolated", "position_mode": "one_way", "auto_add_margin": false },
+                "maintenance": [{ "floor": 0, "cap": 1_000_000_000, "rate_numerator": 0, "rate_denominator": 1, "cumulative": 0 }],
+                "exit_reserve_numerator": 0, "exit_reserve_denominator": 1,
+                "fee_schedule": {
+                    "venue": "binance", "instrument": "TESTUSDC", "account": "label-test", "source": "test",
+                    "version": 1, "effective_ms": 1, "expires_ms": null, "maker_fee_millibp": 0,
+                    "taker_fee_millibp": 0, "fee_currency": "USDC", "eligible": true, "rounding_scale": 2
+                }
+            },
+            "mandate": {
+                "loss_reference_equity_product_atoms": 100,
+                "capital_authorization": mm_core::risk::CapitalAuthorization::AccountEquity,
+                "protected_product_atoms": 0, "maximum_loss_product_atoms": 10, "provenance": "label test",
+                "expires_ns": 5_000_000_000u64, "quote_sides": null, "exit_policy": null
+            },
+            "maximum_orders": 2, "maximum_book_levels": 1, "maximum_frame_facts": 1,
+            "maximum_sources": 1, "maximum_commands": 1, "requests": requests,
+            "safety_policy": { "provenance": "label test", "health_ttl_ms": 100, "countdown_ms": 1_000, "delivery_budget_ms": 10 }
+        })).unwrap();
+        let mut state = State::new(config).unwrap();
+        state.sequence = 7;
+        state.clock_ns = 1_000_000_000;
+        state
+    }
+
+    fn moments(probability: f64, lots: f64, lots_squared: f64, lot_mark_ticks: f64) -> FillForecastMoments {
+        FillForecastMoments { probability, lots, lots_squared, lot_mark_ticks }
+    }
+
+    fn record(forecast: Option<OrderFillForecast>, choice: Choice) -> mm_core::engine::DecisionRecord {
+        mm_core::engine::DecisionRecord {
+            sequence: 7,
+            decision: Decision {
+                now_ns: 1_000_000_000,
+                model_sha256: "model".into(),
+                basis_sha256: "basis".into(),
+                evaluated: vec![Evaluated {
+                    candidate: Candidate {
+                        label_style: CandidateLabelStyle::Keep, kind: CandidateKind::Keep,
+                        plan: Default::default(), risk_increasing: false,
+                    },
+                    score: Interval::point(0.0),
+                    elapsed_seconds: Interval::point(0.0),
+                    fill_forecasts: forecast.into_iter().collect(),
+                    joint_fill_forecast: None,
+                }],
+                evaluated_count: None,
+                omission_count: None,
+                baseline: 0,
+                choice,
+                desired_state: None,
+                review_ns: 9_000_000_000,
+                omissions: Vec::new(),
+                economic_qualification: EconomicQualification::NotApplicable,
+                live_scan: None,
+                outcome_support: None,
+                advantage: None,
+                live_status: None,
+            },
+            plan: Default::default(),
+            certificate: None,
+            review_ns: 9_000_000_000,
+            execution_signature: String::new(),
+            economic_observation: None,
+            working_transition_cut: None,
+            service_identity_sequence: None,
+        }
+    }
+
+    fn bid(corrected: FillForecastMoments) -> OrderFillForecast {
+        OrderFillForecast {
+            side: 1, order_id: 11, generation: 3, price_ticks: 100, lots: 2,
+            reference_ticks: 100.5, endpoint_ns: 9_000_000_000,
+            corrected, base: moments(0.5, 0.75, 1.25, -0.25),
+        }
+    }
+
+    /// A Keep decision with a frozen forecast opens one label carrying the
+    /// frozen moments, the cut mid and the endpoint capped at the mandate's
+    /// expiry; a second decision on the same order is the same exposure;
+    /// a forecast outside F ∈ {0,1,2}'s moment domain is not opened; an
+    /// Unknown decision is counted.
+    #[test]
+    fn decisions_open_labels_from_their_frozen_forecasts() {
+        let before = state();
+        let mut labels = DecisionLabels::default();
+        let corrected = moments(0.6, 0.9, 1.5, -0.3);
+        labels.decision(8, &record(Some(bid(corrected)), Choice::Baseline), &before);
+        assert_eq!(labels.labels.len(), 1);
+        let label = &labels.labels[0];
+        assert!(label.action == LabelAction::Keep && label.order_id == 11 && label.generation == Some(3));
+        assert_eq!((label.side, label.price_ticks, label.lots, label.reference_ticks), (1, 100, 2, 100.5));
+        assert_eq!(label.endpoint_ns, 5_000_000_000);
+        assert!(label.corrected == Forecast::frozen(&corrected) && label.base.lots == 0.75);
+        assert!(label.other.is_none() && label.closed.is_none());
+        assert_eq!(labels.counts.opened, 1);
+
+        labels.decision(9, &record(Some(bid(corrected)), Choice::Baseline), &before);
+        assert_eq!((labels.labels.len(), labels.counts.overlapping_decisions), (1, 1));
+
+        let mut fresh = DecisionLabels::default();
+        // E[F] > 2P is impossible for F ≤ 2.
+        fresh.decision(8, &record(Some(bid(moments(0.2, 0.9, 1.5, 0.0))), Choice::Baseline), &before);
+        assert_eq!((fresh.labels.len(), fresh.counts.unrealizable_forecasts), (0, 1));
+        fresh.decision(8, &record(None, Choice::Unknown("Unknown: test".into())), &before);
+        assert_eq!(fresh.counts.unknown_decisions, 1);
+    }
+
+    /// The cut's venue clock proof: wall = receive − 1 s, offset within
+    /// the 5 ms accounting uncertainty, valid to 100 s.
+    fn with_clock(mut state: State) -> State {
+        state.book.invalid = None;
+        state.authority_sources.insert("/fapi/v1/time".into(), mm_core::input::AuthorityObservation {
+            endpoint: "/fapi/v1/time".into(), evidence_hash: "clock".into(), contract_sha256: "contract".into(),
+            receive_ns: 500_000_000, request_started_ns: None, wall_time_ns: Some(1_500_000_000_000_000_000),
+            valid_until_ns: Some(100_000_000_000), clock_offset_ms: Some((-1, 1)),
+            accounting_time_policy: Some(mm_core::input::AccountingTimePolicy { uncertainty_ms: 5, admission_ms: 50, timeout_ms: 10 }),
+            rate_limits: Default::default(),
+        });
+        state.recovery = Some(mm_core::recovery::Report { snapshot_hash: "snapshot".into(), completed_ns: 400_000_000, issues: Vec::new() });
+        state.last_ticker = Some(mm_core::facts::Ticker { bid: 100, bid_quantity: 3, ask: 101, ask_quantity: 3, receive_ns: 900_000_000 });
+        state
+    }
+
+    /// A Keep label with no fill matures at the first public touch shift
+    /// once a clean reconciliation covers the venue fill history over its
+    /// step: it is scored in the zero-fill class against both frozen
+    /// forecasts, and nothing stays open.
+    #[test]
+    fn a_zero_fill_label_matures_at_a_touch_shift_under_covered_fill_history() {
+        let before = with_clock(state());
+        let mut labels = DecisionLabels::default();
+        labels.decision(8, &record(Some(bid(moments(0.6, 0.9, 1.5, -0.3))), Choice::Baseline), &before);
+        assert_eq!(labels.labels.len(), 1);
+        assert!(labels.labels[0].execution_clock.is_some());
+
+        let mut after = before.clone();
+        after.sequence = 9;
+        after.clock_ns = 2_000_000_000;
+        after.last_ticker = Some(mm_core::facts::Ticker { bid: 99, bid_quantity: 4, ask: 101, ask_quantity: 3, receive_ns: 2_000_000_000 });
+        let frame = mm_core::input::Frame {
+            run_id: "test".into(), identity: before.config.contract.identity.clone(), source: "public/ticker".into(),
+            epoch: 1, sequence: 1, receive_ns: 2_000_000_000, wall_time_ns: 0, exchange_time_ns: None,
+            evidence_hash: "frame".into(), facts: Vec::new(),
+        };
+        // The fill history the reconciliation covered, venue ms: the step
+        // runs from the cut (wall 1.5e18 + 0.5 s) to the shift (+ 1.5 s).
+        let entry = super::super::queue_entry::EntryFeedback::covering_fill_history(
+            400_000_000, "snapshot", [1_500_000_000_000, 1_500_000_010_000], &[],
+        );
+        let frame = std::sync::Arc::new(frame);
+        // Without a reconciliation covering the step, the closed label waits.
+        let mut uncovered = labels.clone();
+        uncovered.observe(9, &before, &Event::EvidenceFrame(frame.clone()), &after, None, &Default::default()).unwrap();
+        assert_eq!(uncovered.labels.len(), 1);
+        assert!(uncovered.labels[0].closed.as_ref().is_some_and(|closed| matches!(closed.end, StepEnd::TouchShift)));
+        assert_eq!(uncovered.classes[0].labels, 0);
+        labels.observe(9, &before, &Event::EvidenceFrame(frame), &after, None, &entry).unwrap();
+        assert!(labels.labels.is_empty(), "the label is still open");
+        assert_eq!((labels.classes[0].labels, labels.classes[1].labels, labels.classes[2].labels), (1, 0, 0));
+        assert_eq!(labels.classes[0].priced, 1);
+    }
+
+    fn public_frame(state: &State, receive_ns: u64, facts: Vec<Fact>) -> Event {
+        Event::EvidenceFrame(std::sync::Arc::new(mm_core::input::Frame {
+            run_id: "test".into(), identity: state.config.contract.identity.clone(), source: "public/market".into(),
+            epoch: 1, sequence: receive_ns, receive_ns, wall_time_ns: 0, exchange_time_ns: None,
+            evidence_hash: "frame".into(), facts,
+        }))
+    }
+
+    /// A filled label: the print at the bid (aggressor sell, venue ids
+    /// 50..=50) ends the step; the own fill booked after it, native id 50
+    /// at the bid, is attributed to the label; the endpoint (the mandate's
+    /// expiry, 5 s) takes the mid of the last ticker before it, 100 after
+    /// the bid moved to 99. The label matures in the partial class and the
+    /// bid residual gains one block: realized −0.5 against the base
+    /// forecast's −0.25/0.75 = −1/3 per lot, shrunk toward zero.
+    #[test]
+    fn a_filled_label_matures_at_its_endpoint_and_updates_the_price_residual() {
+        let s0 = with_clock(state());
+        let mut labels = DecisionLabels::default();
+        labels.decision(8, &record(Some(bid(moments(0.6, 0.9, 1.5, -0.3))), Choice::Baseline), &s0);
+        // Coverage needs the private stream through sequence 5: only the
+        // states from the fill's booking on have it.
+        let entry = super::super::queue_entry::EntryFeedback::covering_fill_history(
+            400_000_000, "snapshot", [1_500_000_000_000, 1_500_000_010_000], &[("private/user", 5)],
+        );
+        // The print.
+        let print = mm_core::facts::PublicTrade {
+            trade_id: 50, side: -1, price: 100, quantity: 1, normal_quantity: Some(1),
+            receive_ns: 2_000_000_000, trade_ids: Some((50, 50)),
+        };
+        let mut s1 = s0.clone();
+        (s1.sequence, s1.clock_ns, s1.last_public_trade) = (9, 2_000_000_000, Some(print.clone()));
+        labels.observe(9, &s0, &public_frame(&s0, 2_000_000_000, vec![Fact::PublicTrade(print)]), &s1, None, &entry).unwrap();
+        assert!(labels.labels[0].closed.as_ref().is_some_and(|closed| matches!(closed.end, StepEnd::Print(_))));
+        // The own fill.
+        let trade = mm_core::ledger::Trade {
+            symbol: "TESTUSDC".into(), id: 900, native_trade_id: Some(50), managed_order_id: Some(11),
+            managed_order_generation: Some(3), side: 1, quantity: 1, price: 100, maker: Some(true),
+            execution_ms: Some(1_500_000_001_400), fee: Some(0), fee_residual: 0,
+        };
+        let mut s2 = s1.clone();
+        (s2.sequence, s2.clock_ns) = (10, 2_100_000_000);
+        s2.ledger.trade(trade.clone()).unwrap();
+        // The reconciliation covering the step has seen the private stream
+        // through the fill.
+        s2.source_sequences.insert("private/user".into(), (5, "fill".into()));
+        labels.observe(10, &s1, &Event::Fill { order_id: 11, generation: Some(3), trade }, &s2, None, &entry).unwrap();
+        assert_eq!((labels.labels.len(), labels.labels[0].filled_lots), (1, 1), "the fill is the label's, awaiting its endpoint");
+        // The bid moves to 99 before the endpoint; then the clock passes it.
+        let ticker = mm_core::facts::Ticker { bid: 99, bid_quantity: 2, ask: 101, ask_quantity: 3, receive_ns: 4_000_000_000 };
+        let mut s3 = s2.clone();
+        (s3.sequence, s3.clock_ns, s3.last_ticker) = (11, 4_000_000_000, Some(ticker));
+        labels.observe(11, &s2, &public_frame(&s2, 4_000_000_000, Vec::new()), &s3, None, &entry).unwrap();
+        let mut s4 = s3.clone();
+        (s4.sequence, s4.clock_ns) = (12, 6_000_000_000);
+        labels.observe(12, &s3, &public_frame(&s3, 6_000_000_000, Vec::new()), &s4, None, &entry).unwrap();
+        assert!(labels.labels.is_empty(), "the label is still open");
+        assert_eq!((labels.classes[0].labels, labels.classes[1].labels), (0, 1));
+        let residual = &labels.price[0];
+        assert_eq!((residual.labels, residual.blocks), (1, 1));
+        let delta = labels.price_residual_law().ticks[0];
+        assert!(delta < 0.0 && delta > -1.0 / 6.0 - 1e-12, "δ {delta}");
+        assert_eq!(labels.price_residual_law().blocks, [1, 0]);
     }
 }

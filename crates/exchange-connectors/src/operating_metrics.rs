@@ -1246,7 +1246,7 @@ impl OperatingMetrics {
         }
         match &state.control {
             None => gates |= bit(Gap::ControlMissing),
-            Some(control) if !control.covers(now_ns) || control.review_expired(now_ns) => {
+            Some(control) if !control.covers(now_ns) => {
                 gates |= bit(Gap::ControlExpired);
             }
             Some(_) => {}
