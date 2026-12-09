@@ -414,13 +414,24 @@ fn in_flight_ages(cut: &ControlInputs<'_>, state: &joint_fill::State) -> Result<
     Ok(ages)
 }
 
+/// The public condition leaf of the cut: its Hawkes memory and features
+/// read as channel intensities, projected on the release's condition leaves.
+pub(crate) fn cut_condition(
+    cut: &ControlInputs<'_>, leaves: &super::condition::ConditionLeaves, law: &crate::joint::hawkes::Parameters,
+) -> Result<usize> {
+    let rates = super::condition::intensities(law, &cut.memory_h, &cut.features)?;
+    leaves.project(&rates)
+}
+
 pub(crate) fn stage(
     cut: &ControlInputs<'_>,
+    condition: usize,
     plan: Option<&crate::joint::control::Plan>,
     phases: &CommandPhases<'_>,
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<Staged> {
     let (mut base, queue_orders) = core_cut_state(cut)?;
+    base.market = condition;
     // Phase posteriors of the commands in flight at the cut.
     let ages = in_flight_ages(cut, &base)?;
     let mut phase_laws: [Vec<(u8, f64)>; 2] = [vec![(0, 1.0)], vec![(0, 1.0)]];
@@ -502,7 +513,25 @@ pub(crate) fn stage(
             }
         }
     }
-    // Age-0 answer atoms of the commands sent now.
+    let mut states = immediate_answers(states, sent_now, phases, cut.tick_atoms, send_ns)?;
+    let total: f64 = states.iter().map(|(_, mass)| mass).sum();
+    if !(total > 0.0) {
+        return Err("staged state law has no mass".into());
+    }
+    for (_, mass) in &mut states {
+        *mass /= total;
+    }
+    Ok(Staged { states, immediate, error })
+}
+
+/// The age-0 answer atoms of the commands sent now (§2 stage): a command
+/// sent at the decision starts its answer law at age 0, so its immediate
+/// atoms are answered on sending: rejection, removal, or the installation
+/// of its generation in the visible queue (`market_events::installation`).
+pub(crate) fn immediate_answers(
+    mut states: Vec<(ModelState, f64)>, sent_now: [Option<joint_fill::PendingCommand>; 2],
+    phases: &CommandPhases<'_>, tick_atoms: i64, send_ns: [u64; 2],
+) -> Result<Vec<(ModelState, f64)>> {
     for side in 0..2 {
         let Some(command) = sent_now[side] else { continue };
         let law = phases.of(command.kind)?;
@@ -529,7 +558,7 @@ pub(crate) fn stage(
                         // The generation joins the visible queue at its price.
                         let mut answered_state = state;
                         let pending = answered_state.core.pending[side].ok_or("staged command is not in flight")?;
-                        for change in super::kernel::market_events::installation(&answered_state.core, side, pending, cut.tick_atoms)? {
+                        for change in super::kernel::market_events::installation(&answered_state.core, side, pending, tick_atoms)? {
                             if let joint_fill::Change::EconomicBbo(bbo) = change {
                                 answered_state.core.economic_bbo_atoms = bbo;
                             } else {
@@ -548,12 +577,5 @@ pub(crate) fn stage(
         }
         states = next;
     }
-    let total: f64 = states.iter().map(|(_, mass)| mass).sum();
-    if !(total > 0.0) {
-        return Err("staged state law has no mass".into());
-    }
-    for (_, mass) in &mut states {
-        *mass /= total;
-    }
-    Ok(Staged { states, immediate, error })
+    Ok(states)
 }

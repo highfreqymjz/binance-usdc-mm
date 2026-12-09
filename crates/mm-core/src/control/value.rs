@@ -619,17 +619,30 @@ pub(crate) struct ImprovementResidual {
     pub proven: bool,
 }
 
-pub(crate) fn improvement_residual(current: &JointRows, proposed: &JointRows, value: &[f64], value_span_error: f64) -> Result<ImprovementResidual> {
+/// Only the rows marked `available` are compared (a closed subsystem of
+/// both row sets: every successor of an available row is available); the
+/// other rows have no value and no residual (NaN, error ∞).
+pub(crate) fn improvement_residual(
+    current: &JointRows, proposed: &JointRows, value: &[f64], value_span_error: f64, available: &[bool],
+) -> Result<ImprovementResidual> {
     current.validate()?;
     proposed.validate()?;
     let n = current.len();
-    if proposed.len() != n || value.len() != n || value.iter().any(|v| !v.is_finite())
+    if proposed.len() != n || value.len() != n || available.len() != n
+        || (0..n).any(|i| available[i] && !value[i].is_finite())
         || !(value_span_error.is_finite() && value_span_error >= 0.0)
     {
         return Err("invalid improvement residual input".into());
     }
-    if let Some(row) = (0..n).find(|&i| current.status[i] != RowStatus::Built || proposed.status[i] != RowStatus::Built) {
+    if let Some(row) = (0..n).find(|&i| available[i] && (current.status[i] != RowStatus::Built || proposed.status[i] != RowStatus::Built)) {
         return Err(format!("Unknown: improvement residual reads row {row}, which is not built"));
+    }
+    for rows in [current, proposed] {
+        for i in (0..n).filter(|&i| available[i]) {
+            if rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j]) {
+                return Err("improvement residual rows are not closed on the available set".into());
+            }
+        }
     }
     let apply = |rows: &JointRows, i: usize| -> (f64, f64, f64) {
         // (L V)_i written as Σ_j L_ij (V_j − V_i): a constant in V cancels,
@@ -649,6 +662,11 @@ pub(crate) fn improvement_residual(current: &JointRows, proposed: &JointRows, va
     let mut residual = Vec::with_capacity(n);
     let mut error = Vec::with_capacity(n);
     for i in 0..n {
+        if !available[i] {
+            residual.push(f64::NAN);
+            error.push(f64::INFINITY);
+            continue;
+        }
         let (new, new_rounding, new_departure) = apply(proposed, i);
         let (old, old_rounding, old_departure) = apply(current, i);
         let reward = proposed.reward[i].sub(current.reward[i])?;
@@ -659,25 +677,27 @@ pub(crate) fn improvement_residual(current: &JointRows, proposed: &JointRows, va
             + (new_departure + old_departure) * value_span_error
             + 4.0 * EPS * (reward.midpoint().abs() + value_part.abs())) * (1.0 + 4.0 * EPS));
     }
-    let proven = residual.iter().zip(&error).all(|(rho, bound)| *rho >= -*bound);
+    let proven = (0..n).filter(|&i| available[i]).all(|i| residual[i] >= -error[i]);
     Ok(ImprovementResidual { residual, error, proven })
 }
 
 /// Linear interpolation inside one frozen segment between strip nodes Δs
 /// apart: span error ≤ Δs² span(L(LG + b))/8 (V'' = e^{sL} L(LG + b) and
 /// e^{sL} is span non-expansive); endpoint errors are added by the reader.
-pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spacing: f64) -> Result<f64> {
+/// Over the `available` rows (closed: no available row reaches another).
+pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spacing: f64, available: &[bool]) -> Result<f64> {
     rows.validate()?;
     let n = rows.len();
-    if terminal.len() != n || !(spacing.is_finite() && spacing >= 0.0)
-        || rows.status.iter().any(|status| *status != RowStatus::Built)
+    if terminal.len() != n || available.len() != n || !(spacing.is_finite() && spacing >= 0.0)
+        || (0..n).any(|i| available[i] && (rows.status[i] != RowStatus::Built || !terminal[i].is_finite()
+            || rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j])))
     {
         return Err("invalid interpolation error input".into());
     }
     let apply = |vector: &[f64]| -> (Vec<f64>, f64) {
         let mut out = vec![0.0; n];
         let mut error = 0.0_f64;
-        for i in 0..n {
+        for i in (0..n).filter(|&i| available[i]) {
             let mut sum = rows.diagonal[i] * vector[i];
             let mut magnitude = sum.abs();
             for entry in rows.row_start[i]..rows.row_start[i + 1] {
@@ -689,17 +709,24 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
         }
         (out, error)
     };
-    let (mut first, first_error) = apply(terminal);
+    let masked = |vector: &[f64]| -> Vec<f64> {
+        (0..n).filter(|&i| available[i]).map(|i| vector[i]).collect()
+    };
+    let terminal: Vec<f64> = (0..n).map(|i| if available[i] { terminal[i] } else { 0.0 }).collect();
+    let (mut first, first_error) = apply(&terminal);
     let mut reward_half = 0.0_f64;
-    for i in 0..n {
+    for i in (0..n).filter(|&i| available[i]) {
         first[i] += rows.reward[i].midpoint();
         reward_half = reward_half.max((rows.reward[i].upper - rows.reward[i].lower) / 2.0);
     }
-    let departure = rows.diagonal.iter().map(|value| -value).fold(0.0, f64::max);
+    let departure = (0..n).filter(|&i| available[i]).map(|i| -rows.diagonal[i]).fold(0.0, f64::max);
     let (second, second_error) = apply(&first);
+    if !available.iter().any(|&a| a) {
+        return Ok(0.0);
+    }
     // L maps a sup error e to at most 2·departure·e.
-    let error = 2.0 * (second_error + 2.0 * departure * (first_error + reward_half + EPS * sup(&first)));
-    Ok(spacing * spacing * (span(&second) + error) / 8.0 * (1.0 + 4.0 * EPS))
+    let error = 2.0 * (second_error + 2.0 * departure * (first_error + reward_half + EPS * sup(&masked(&first))));
+    Ok(spacing * spacing * (span(&masked(&second)) + error) / 8.0 * (1.0 + 4.0 * EPS))
 }
 
 #[cfg(test)]
@@ -985,7 +1012,8 @@ mod tests {
         let value = reference(&current, &terminal, s);
         // Better: a direct move from 0 to 2 at extra rate, and more reward at 1.
         let better = chain(&[&[0.0, 1.0, 0.5], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]], &[0.0, 0.1, 0.0]);
-        let check_better = improvement_residual(&current, &better, &value, 0.0).unwrap();
+        let all = vec![true; value.len()];
+        let check_better = improvement_residual(&current, &better, &value, 0.0, &all).unwrap();
         assert!(check_better.proven, "{check_better:?}");
         for horizon in [0.5, 1.0, 2.0] {
             let old = reference(&current, &terminal, horizon);
@@ -993,7 +1021,7 @@ mod tests {
             assert!(old.iter().zip(&new).all(|(a, b)| b >= &(a - 1e-12)));
         }
         let mixed = chain(&[&[0.0, 1.0, 0.5], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]], &[0.0, -0.5, 0.0]);
-        assert!(!improvement_residual(&current, &mixed, &value, 0.0).unwrap().proven);
+        assert!(!improvement_residual(&current, &mixed, &value, 0.0, &all).unwrap().proven);
     }
 
     #[test]
@@ -1007,7 +1035,7 @@ mod tests {
         let rows = chain(&[&[0.0, 2.0], &[0.5, 0.0]], &[1.0, -1.0]);
         let terminal = [0.0, 3.0];
         let (a, b) = (1.0, 1.5);
-        let bound = interpolation_span_error(&rows, &terminal, b - a).unwrap();
+        let bound = interpolation_span_error(&rows, &terminal, b - a, &vec![true; terminal.len()]).unwrap();
         let (va, vb, vm) = (reference(&rows, &terminal, a), reference(&rows, &terminal, b), reference(&rows, &terminal, 1.25));
         let interpolated: Vec<f64> = va.iter().zip(&vb).map(|(x, y)| (x + y) / 2.0).collect();
         let error = span(&vm.iter().zip(&interpolated).map(|(x, y)| x - y).collect::<Vec<_>>());
