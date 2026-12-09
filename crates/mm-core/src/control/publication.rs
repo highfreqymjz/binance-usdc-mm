@@ -908,8 +908,8 @@ fn improved(
                     let domain = Domain { depth: None, ..inputs.domain };
                     for_each_candidate(&observed, &domain, tick, work, &mut |plan, _| {
                         let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
-                        let (q, error) = match score_reaction(state, mark, changes, evaluated, values, node, span_error, economics)? {
-                            Reaction::Value(q, error) => (q, error),
+                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, economics)? {
+                            Reaction::Value(value) => value,
                             Reaction::Outside(successor) => {
                                 outside.push((successor, flux));
                                 return Ok(());
@@ -917,13 +917,11 @@ fn improved(
                             Reaction::Unavailable => return Ok(()),
                         };
                         let position = *index.entry(plan.to_vec()).or_insert_with(|| {
-                            entry.push([Integrated::default(); 2]);
+                            entry.push([Integrated::default(), Integrated::default()]);
                             entry.len() - 1
                         });
                         for (slot, weight) in entry[position].iter_mut().zip([reached, flux]) {
-                            slot.q += weight * q;
-                            slot.error += weight * error;
-                            slot.seen += 1;
+                            slot.add(weight, &value);
                         }
                         Ok(())
                     })?;
@@ -939,10 +937,10 @@ fn improved(
     for (key, (index, integrated)) in scores {
         let (count, reached) = occurrences[&key];
         let weighing = usize::from(reached <= 0.0);
-        let plans: Vec<Integrated> = integrated.iter().map(|pair| pair[weighing]).collect();
+        let plans: Vec<Integrated> = integrated.iter().map(|pair| pair[weighing].clone()).collect();
         let present = current.decisions.get(&key).cloned().unwrap_or_default();
         let Some(&present_index) = index.get(&present) else { continue };
-        let Some(chosen) = common_action(&plans, present_index, count, strict) else { continue };
+        let Some(chosen) = common_action(&plans, present_index, count, strict, span_error)? else { continue };
         let Some((plan, _)) = index.iter().find(|(_, position)| **position == chosen) else { continue };
         if plan.is_empty() {
             next.decisions.remove(&key);
@@ -1040,43 +1038,91 @@ fn weights<'a>(inputs: &ReleaseInputs<'_>, evaluated: &'a Evaluated, band: usize
     Ok(evaluated.weights.get().and_then(|all| all.get(band)).and_then(|band| band.as_ref()).map(|(weights, _)| weights.as_slice()))
 }
 
-/// One plan's score at one observation, integrated over every hidden
-/// state (integration point and mark) that gives the observation: Σ weight·Q,
-/// Σ weight·error, and the number of hidden states it was valued at.
-#[derive(Clone, Copy, Debug, Default)]
+/// One plan's value at one observation, integrated over every hidden
+/// state (integration point and mark) that gives the observation, built
+/// from the decision's own per-state `decide::PlanValue`s
+/// (`decide::score`): Σ weight·Q, Σ weight·(reward half-width), the
+/// weighted successor rows, the weight total and the hidden states it was
+/// valued at. The integrated law is the mixture of its successors, so its
+/// value weights are the mixture of theirs.
+#[derive(Clone, Debug, Default)]
 struct Integrated {
     q: f64,
-    error: f64,
+    rounding: f64,
+    truncation: f64,
+    weights: BTreeMap<usize, f64>,
+    total: f64,
     seen: usize,
+}
+
+impl Integrated {
+    fn add(&mut self, weight: f64, value: &super::decide::PlanValue) {
+        self.q += weight * value.q;
+        self.rounding += weight * value.rounding;
+        self.truncation += weight * value.truncation;
+        for &(row, mass) in &value.weights {
+            *self.weights.entry(row).or_insert(0.0) += weight * mass;
+        }
+        self.total += weight;
+        self.seen += 1;
+    }
+
+    /// The integrated plan as one `decide::PlanValue` read at `span_error`.
+    fn value(&self, span_error: f64) -> Option<super::decide::PlanValue> {
+        (self.total > 0.0).then(|| super::decide::PlanValue {
+            q: self.q / self.total,
+            weights: self.weights.iter().map(|(&row, &mass)| (row, mass / self.total)).collect(),
+            span_error,
+            truncation: self.truncation / self.total,
+            rounding: self.rounding / self.total,
+        })
+    }
 }
 
 /// The one common action of an observation history (maintainer 12-09):
 /// integrate over the hidden states first, then maximize — max E[Q], never
 /// E[max Q] (a maximum per hidden state the Trader cannot see). Only plans
-/// valued at every hidden state (`count`) compete. Strict: a plan must beat
-/// the present one beyond both errors and is ranked by Q − error; not
-/// strict: the largest Q, the present plan included. Ties go to the first
-/// in the stable legal order (`plans` is in first-enumerated order).
-fn common_action(plans: &[Integrated], present: usize, count: usize, strict: bool) -> Option<usize> {
-    let base = plans.get(present)?;
-    if base.seen != count {
-        return None;
-    }
+/// valued at every hidden state (`count`) compete. Strict: the decision's
+/// own rule on the decision's own numbers — A and ε_num against the
+/// present plan from `decide::advantage`, B = A − ε, the largest positive
+/// B, ties to the first in the stable legal order (the same rule as
+/// `decide::choose`, whose argument is the cut's joint `Candidate`, not a
+/// relative reaction). Not strict: the largest Q, the present plan
+/// included, ties first. `plans` is in first-enumerated order.
+fn common_action(
+    plans: &[Integrated], present: usize, count: usize, strict: bool, span_error: f64,
+) -> Result<Option<usize>> {
+    let Some(base) = plans.get(present).filter(|base| base.seen == count).and_then(|base| base.value(span_error)) else {
+        return Ok(None);
+    };
     let mut best: Option<(usize, f64)> = None;
     for (i, plan) in plans.iter().enumerate() {
-        if plan.seen != count || (strict && !(plan.q - plan.error > base.q + base.error)) {
+        if plan.seen != count {
             continue;
         }
-        let score = if strict { plan.q - plan.error } else { plan.q };
+        let Some(value) = plan.value(span_error) else { continue };
+        let score = if strict {
+            if i == present {
+                continue;
+            }
+            let (advantage, error) = super::decide::advantage(&value, &base)?;
+            let bound = advantage - error;
+            if !(bound > 0.0) {
+                continue;
+            }
+            bound
+        } else {
+            value.q
+        };
         if best.is_none_or(|(_, top)| score > top) {
             best = Some((i, score));
         }
     }
-    best.map(|(i, _)| i)
+    Ok(best.map(|(i, _)| i))
 }
 
 enum Reaction {
-    Value(f64, f64),
+    Value(super::decide::PlanValue),
     /// The successor lies in no row yet.
     Outside(ModelState),
     Unavailable,
@@ -1105,8 +1151,18 @@ fn score_reaction(
         }
         return Ok(Reaction::Unavailable);
     }
-    let scored = economics.constraints.score(&reward)?;
-    Ok(Reaction::Value(scored.midpoint() + values.nodes[node].values[row], scored.width() / 2.0 + span_error / 2.0))
+    // The decision's own Q(a) = j + wᵀV (`decide::score`) on the reaction's
+    // one successor: its reward is the staged immediate reward.
+    let staged = super::pipeline::Staged { states: vec![(successor, 1.0)], immediate: reward, error: 0.0 };
+    let read = ValueRead {
+        value: values.nodes[node].values[row], weights: vec![(row, 1.0)], span_error,
+        span: super::value::span_of(&values.nodes[node].values, &values.available),
+    };
+    match super::decide::score(economics.constraints, &staged, read) {
+        Ok(value) => Ok(Reaction::Value(value)),
+        Err(reason) if reason.starts_with("Unknown") => Ok(Reaction::Unavailable),
+        Err(reason) => Err(reason),
+    }
 }
 
 /// The representation with each leaf's current integration points as its
@@ -1684,30 +1740,39 @@ mod tests {
 
     /// Maintainer 12-09: one common action per observation history. Two
     /// hidden states of one observation, each with weight 1/2: plan a
-    /// earns (2, −2), b (−2, 2), c (0.5, 0.5), Wait (0, 0). The maximum per
-    /// hidden state would take a in one and b in the other, E[max Q] = 2;
-    /// the Trader cannot tell them apart, and max E[Q] = 0.5 is c's.
+    /// earns (2, −2), b (−2, 2), c (0.5, 0.5), Wait (0, 0); each hidden
+    /// state's successor is its own row. The maximum per hidden state would
+    /// take a in one and b in the other, E[max Q] = 2; the Trader cannot
+    /// tell them apart, and max E[Q] = 0.5 is c's, chosen by B = A − ε from
+    /// `decide::advantage` (ε = ‖w_a − w_0‖₁E_V/2 + the rest).
     #[test]
     fn integrate_over_hidden_states_before_maximizing() {
         let hidden = [0.5, 0.5];
         let q = [[0.0, 0.0], [2.0, -2.0], [-2.0, 2.0], [0.5, 0.5]];
-        let plans: Vec<Integrated> = q.iter().map(|values| Integrated {
-            q: values.iter().zip(&hidden).map(|(value, weight)| value * weight).sum(),
-            error: 0.0,
-            seen: 2,
-        }).collect();
+        let span_error = 1e-6;
+        let plan = |plan: usize, values: &[f64; 2], seen: usize| {
+            let mut integrated = Integrated::default();
+            for (h, value) in values.iter().enumerate().take(seen) {
+                let read = crate::control::decide::PlanValue {
+                    q: *value, weights: vec![(2 * plan + h, 1.0)], span_error, truncation: 0.0, rounding: 0.0,
+                };
+                integrated.add(hidden[h], &read);
+            }
+            integrated
+        };
+        let plans: Vec<Integrated> = q.iter().enumerate().map(|(i, values)| plan(i, values, 2)).collect();
         let per_state_max: f64 = (0..2).map(|h| q.iter().map(|plan| plan[h]).fold(f64::NEG_INFINITY, f64::max) * hidden[h]).sum();
         assert_eq!(per_state_max, 2.0);
-        assert_eq!(common_action(&plans, 0, 2, true), Some(3));
-        assert_eq!(common_action(&plans, 0, 2, false), Some(3));
+        assert_eq!(common_action(&plans, 0, 2, true, span_error).unwrap(), Some(3));
+        assert_eq!(common_action(&plans, 0, 2, false, span_error).unwrap(), Some(3));
         // A plan not valued at every hidden state does not compete.
         let mut partial = plans.clone();
-        partial[3].seen = 1;
-        assert_eq!(common_action(&partial, 0, 2, true), None);
+        partial[3] = plan(3, &q[3], 1);
+        assert_eq!(common_action(&partial, 0, 2, true, span_error).unwrap(), None);
         // Ties go to the first in the stable legal order.
-        let tied = [Integrated { q: 0.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }];
-        assert_eq!(common_action(&tied, 0, 1, true), Some(1));
-        assert_eq!(common_action(&tied, 0, 1, false), Some(1));
+        let tied: Vec<Integrated> = [[0.0, 0.0], [1.0, 1.0], [1.0, 1.0]].iter().enumerate().map(|(i, v)| plan(i, v, 2)).collect();
+        assert_eq!(common_action(&tied, 0, 2, true, span_error).unwrap(), Some(1));
+        assert_eq!(common_action(&tied, 0, 2, false, span_error).unwrap(), Some(1));
     }
 
     /// §4.2 step 3: a split is kept only when the rebuilt solve moves some
