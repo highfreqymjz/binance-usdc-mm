@@ -185,4 +185,6 @@ pub mod operating_report;
 /// economics of the running Trader, per window (#408).
 pub mod operating_metrics;
 mod learning_window;
+#[cfg(test)]
+mod engine_rig;
 mod wake;
