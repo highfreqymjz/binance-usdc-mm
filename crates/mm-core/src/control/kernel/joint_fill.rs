@@ -136,7 +136,7 @@ pub(crate) enum CommandKind {
     Reduce,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CommandOutcome {
     Rejected,
     Removed,
@@ -1557,7 +1557,7 @@ impl TerminalLaw {
             price: [vec![zero; bid_width], vec![zero; ask_width]],
             joint: vec![vec![zero; ask_width + 1]; bid_width + 1],
         };
-        let mut add = |certain: bool, possible: bool, mass: Interval, target: &mut Interval| -> Result<()> {
+        let add = |certain: bool, possible: bool, mass: Interval, target: &mut Interval| -> Result<()> {
             if certain {
                 *target = target.add(mass)?;
             } else if possible {

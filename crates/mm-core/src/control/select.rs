@@ -1422,29 +1422,97 @@ pub(crate) fn optimize_live_quotes(
         if only_wait {
             return Ok(());
         }
-        // Compare the actual commands against Keep/Wait at one endpoint.
-        if let super::snapshot::ContinuationApproximation::LocalReview {
-            ..
-        } = &control.continuation.approximation
-        {
-            return score_live_candidates(
-                inputs,
-                model,
-                control,
-                review_ns,
-                horizon,
-                &working,
-                &mut decision,
-                &mut work,
-                &check_reachable,
-                &quote_legal,
-            );
-        }
         // An exact settled-flat publication supports waiting. A resting
         // order requires a continuation that covers its obligations.
-        if inputs.orders.iter().any(|order| order.remaining_lots > 0) {
-            return Err("Unknown: no applicable continuation for a resting order at this cut".into());
+        let continuation = control.active_continuation();
+        let Some(table) = continuation.released.as_ref() else {
+            if inputs.orders.iter().any(|order| order.remaining_lots > 0) {
+                return Err("Unknown: no applicable continuation for a resting order at this cut".into());
+            }
+            return Ok(());
+        };
+        // Every legal joint plan at the cut, valued on the one release
+        // (`decide::decide`: Q = j + wᵀV, B = A − ε_num, largest positive B).
+        let mark = continuation.official_mark_risk.as_ref()
+            .ok_or("Unknown: the release lacks its Official Mark risk evidence")?;
+        let (leaves, law) = super::kernel::market_events::ProductionLaw::from_model(model, mark, inputs.tick_atoms, &mut work)?;
+        let phases = super::pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
+        let condition = super::pipeline::cut_condition(inputs, &leaves, &model.market.parameters)?;
+        let lattice = &boundary.inventory_lattice;
+        let decision_law = super::decide::DecisionLaw {
+            phases: &phases,
+            condition,
+            domain: super::reference::Domain {
+                quote_sides: [inputs.bid_lots.is_some(), inputs.ask_lots.is_some()],
+                maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
+            },
+            constraints: &control.constraints,
+        };
+        let legal = |plan: &Plan| quote_legal(plan, review_ns);
+        let selection = super::decide::decide(inputs, &decision_law, table, &legal, &mut work)?;
+        let mut model_unidentified = false;
+        for (candidate, reason) in selection.omitted {
+            let unknown = reason.starts_with("Unknown");
+            model_unidentified |= unknown;
+            let code = if unknown { OmissionCode::UnvaluedModel } else { OmissionCode::CandidateRejected };
+            decision.omissions.push(Omission::text(OmissionSubject::Candidate(candidate.kind), code, reason));
         }
+        decision.evaluated.clear();
+        let mut numerical_unresolved = false;
+        let mut best: Option<(usize, super::decide::Valued, DesiredState)> = None;
+        for (index, valued) in selection.valued.into_iter().enumerate() {
+            let keep = index == 0;
+            // The plan's resting orders and reachable inventory: inside the
+            // released lattice, or the plan is not executable here.
+            let target = if keep {
+                Ok(working.clone())
+            } else {
+                working.propose(inputs, &valued.candidate)
+                    .and_then(|target| check_reachable(&target).map(|()| target))
+            };
+            let target = match target {
+                Ok(target) => target,
+                Err(reason) => {
+                    decision.omissions.push(Omission::text(
+                        OmissionSubject::Candidate(valued.candidate.kind.clone()), OmissionCode::CandidateRejected, reason,
+                    ));
+                    continue;
+                }
+            };
+            let position = decision.evaluated.len();
+            decision.evaluated.push(Evaluated {
+                candidate: valued.candidate.clone(),
+                score: super::decide::advantage_interval(&valued)?,
+                elapsed_seconds,
+                command_fill_forecast: None,
+            });
+            if keep {
+                continue;
+            }
+            numerical_unresolved |= valued.advantage > 0.0 && valued.bound() <= 0.0;
+            if valued.bound() > 0.0 && best.as_ref().is_none_or(|(_, incumbent, _)| valued.bound() > incumbent.bound()) {
+                best = Some((position, valued, target));
+            }
+        }
+        let positive = best.is_some();
+        if let Some((position, valued, target)) = best {
+            decision.choice = Choice::Candidate(position);
+            decision.desired_state = Some(target);
+            decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
+            decision.advantage = Some(AdvantageBound {
+                lower_bound: valued.advantage - valued.error,
+                upper_bound: valued.advantage + valued.error,
+            });
+        }
+        decision.live_status = Some(LiveStatus {
+            positive_economic_advantage: positive,
+            // B is the rule: the largest positive B over every valued plan.
+            ranking_unproven: false,
+            search_incomplete: !decision.omissions.is_empty(),
+            model_unidentified,
+            numerical_unresolved,
+            no_positive_edge: !positive && decision.omissions.is_empty() && !numerical_unresolved,
+        });
         Ok(())
     })();
     if let Err(reason) = execute {

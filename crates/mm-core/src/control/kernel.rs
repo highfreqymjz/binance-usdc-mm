@@ -2945,6 +2945,9 @@ pub(crate) mod end_to_end_tests {
                 operating_end_ns: OPERATING_END,
                 valid_until_ns: OPERATING_END,
                 settlements: Vec::new(),
+                disposal_cutoff_ns: OPERATING_END,
+                disposal: Vec::new(),
+                after_disposal_earliest_ns: OPERATING_END + 1,
             },
             book,
             ticker: crate::facts::Ticker {

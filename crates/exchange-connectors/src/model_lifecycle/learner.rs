@@ -4192,14 +4192,7 @@ impl FundingForecastCalibration {
             let radius = absolute[rank - 1];
             forecast.rate_interval().ok()?.add(Interval::new(-radius, radius).ok()?).ok()?
         } else {
-            match history.adjusted_rate_bounds {
-                Some((floor, cap)) => {
-                    let scale = Interval::from_integer(10_i128.pow(u32::from(mm_core::facts::SETTLED_FUNDING_RATE_SCALE)));
-                    Interval::from_integer(floor).div_positive(scale).ok()?
-                        .hull(Interval::from_integer(cap).div_positive(scale).ok()?)
-                }
-                None => mm_core::facts::standard_funding_rate_bounds(&state.config.contract)?,
-            }
+            history.rate_bounds(&state.config.contract)?
         };
         let rate = support.hull(Interval::point(point.rate));
         let cash = Self::settlement_cash(state, point)?;
@@ -5309,7 +5302,7 @@ impl ControlSolver {
                         && reference.authorization_sha256 == authorization_sha256
                         && current.constraints.as_ref() == Some(&reference.constraints)
                         && !reference.renewal_due(now_ns)
-                        && reference.covers(now_ns) && !reference.review_expired(now_ns)
+                        && reference.covers(now_ns)
                         && state.check_control_applicability(m, reference, now_ns).is_ok()
                 });
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
@@ -5320,8 +5313,9 @@ impl ControlSolver {
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
-                    terminal: Err("authorized terminal policy lacks a joint X, execution, and residual liability law".into()),
                     funding,
+                    constraints: current.constraints.clone()
+                        .ok_or_else(|| "operating constraint prices have no committed evidence".to_string()),
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                 };
                 let continuation = state.local_continuation_from_facts(
@@ -5377,7 +5371,6 @@ impl ControlSolver {
                             && previous.constraints == constraints
                             && previous.active_continuation().matches_solve_inputs(continuation)
                             && previous.covers(now_ns)
-                            && !previous.review_expired(now_ns)
                             && previous.active_valid_until_ns() <= evidence_until_ns
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });

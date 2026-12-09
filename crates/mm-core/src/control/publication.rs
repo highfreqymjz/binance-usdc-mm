@@ -47,12 +47,20 @@ use std::collections::BTreeMap;
 
 const EPS: f64 = f64::EPSILON;
 
-/// A Regular Funding settlement inside the release horizon: its Core time
-/// and the rate support it settles at.
+/// A Regular Funding settlement inside the release horizon: the latest
+/// Core time of its official window, the window's width, and the rate
+/// support it settles at. The jump is applied at the window's end; the
+/// settlement may happen anywhere in it, which moves the value by at most
+/// P(an event in the window)·span(cash) ≤ Λ·width·2·max|cash|, carried in
+/// the enclosure.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FundingSettlement {
     pub at_ns: u64,
+    pub window_ns: u64,
+    /// The support of the settled rate.
     pub rate: Interval,
+    /// Its conditional mean (inside `rate`): the value the model jumps by.
+    pub point_rate: f64,
 }
 
 pub(crate) struct ReleaseInputs<'a> {
@@ -178,11 +186,135 @@ pub(crate) struct ValueRead {
 }
 
 impl PublishedValue {
+    /// The published table: what decisions read and the WAL records.
+    pub(crate) fn table(&self, tick_atoms: i64, constraints: &super::reward::OperatingConstraints) -> Result<ReleasedTable> {
+        let bound = |value: f64| value.is_finite().then_some(value);
+        let table = ReleasedTable {
+            tick_atoms,
+            constraints: constraints.clone(),
+            operating_end_ns: self.operating_end_ns,
+            improvements: self.improvements,
+            leaves: self.representatives.leaves.iter().map(|leaf| ReleasedLeaf {
+                class: leaf.class,
+                lower: leaf.lower.iter().map(|value| bound(*value)).collect(),
+                upper: leaf.upper.iter().map(|value| bound(*value)).collect(),
+            }).collect(),
+            pieces: self.pieces.iter().map(|piece| ReleasedPiece {
+                start_ns: piece.start_ns,
+                end_ns: piece.end_ns,
+                available: piece.values.available.clone(),
+                nodes: piece.values.nodes.iter().map(|node| ReleasedNode {
+                    seconds: node.seconds,
+                    values: node.values.iter().zip(&piece.values.available)
+                        .map(|(value, available)| if *available { *value } else { 0.0 }).collect(),
+                    span_error: node.span_error,
+                }).collect(),
+                interpolation_error: piece.interpolation_error,
+                enclosure: piece.enclosure,
+            }).collect(),
+        };
+        table.validate()?;
+        Ok(table)
+    }
+}
+
+/// The released value table (§5 "one value release"): the leaves a state
+/// projects on (class and feature box; ±∞ bounds as None) and, per
+/// ordinary piece, the centered values at its nodes. It is the only value
+/// a decision reads, and it is journaled with the control publication.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleasedTable {
+    pub(crate) tick_atoms: i64,
+    /// The constraint prices its rewards were scored with.
+    pub(crate) constraints: super::reward::OperatingConstraints,
+    pub(crate) operating_end_ns: u64,
+    pub(crate) improvements: usize,
+    pub(crate) leaves: Vec<ReleasedLeaf>,
+    /// Descending in time: the first piece ends at T.
+    pub(crate) pieces: Vec<ReleasedPiece>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleasedLeaf {
+    pub class: super::kernel::generator::ClassKey,
+    pub lower: Vec<Option<f64>>,
+    pub upper: Vec<Option<f64>>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleasedPiece {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub available: Vec<bool>,
+    /// Ascending remaining seconds inside the piece, from 0 to its length.
+    pub nodes: Vec<ReleasedNode>,
+    pub interpolation_error: f64,
+    pub enclosure: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleasedNode {
+    pub seconds: f64,
+    pub values: Vec<f64>,
+    pub span_error: f64,
+}
+
+impl ReleasedTable {
+    pub fn validate(&self) -> Result<()> {
+        use super::kernel::generator::FEATURES;
+        let n = self.leaves.len();
+        self.constraints.validate()?;
+        if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
+            || self.leaves.iter().any(|leaf| leaf.lower.len() != FEATURES || leaf.upper.len() != FEATURES
+                || leaf.lower.iter().chain(&leaf.upper).flatten().any(|bound| !bound.is_finite()))
+            || self.pieces.first().map(|piece| piece.end_ns) != Some(self.operating_end_ns)
+            || self.pieces.windows(2).any(|pair| pair[1].end_ns != pair[0].start_ns)
+        {
+            return Err("invalid released value table".into());
+        }
+        for piece in &self.pieces {
+            if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
+                || piece.nodes.first().map(|node| node.seconds) != Some(0.0)
+                || piece.nodes.windows(2).any(|pair| !(pair[0].seconds < pair[1].seconds))
+                || ((piece.nodes.last().map_or(0.0, |node| node.seconds) * 1e9).round() as u64) != piece.end_ns - piece.start_ns
+                || !(piece.interpolation_error.is_finite() && piece.interpolation_error >= 0.0)
+                || !(piece.enclosure.is_finite() && piece.enclosure >= 0.0)
+                || piece.nodes.iter().any(|node| node.values.len() != n || node.values.iter().any(|v| !v.is_finite())
+                    || !(node.span_error.is_finite() && node.span_error >= 0.0))
+            {
+                return Err("invalid released value piece".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The leaf a state projects on: its class and the leaf box holding its
+    /// features. None: no leaf of the table holds it.
+    fn project(&self, state: &ModelState) -> Result<Option<usize>> {
+        let class = super::kernel::generator::ClassKey::of(state);
+        let point = super::kernel::generator::features(state, self.tick_atoms)?;
+        let mut found = self.leaves.iter().enumerate().filter(|(_, leaf)| {
+            leaf.class == class && (0..point.len()).all(|axis| {
+                leaf.lower[axis].is_none_or(|lower| lower <= point[axis])
+                    && leaf.upper[axis].is_none_or(|upper| point[axis] < upper)
+            })
+        }).map(|(index, _)| index);
+        let leaf = found.next();
+        if found.next().is_some() {
+            return Err("released leaves overlap".into());
+        }
+        Ok(leaf)
+    }
+
     /// The value of a state law at `at_ns`: each state projected on its
     /// row, the piece holding `at_ns`, linear interpolation between its
     /// neighbouring nodes. A state outside the rows, or on an unavailable
     /// row, has no value (Unknown).
-    pub(crate) fn read(&self, states: &[(ModelState, f64)], at_ns: u64, tick_atoms: i64) -> Result<ValueRead> {
+    pub(crate) fn read(&self, states: &[(ModelState, f64)], at_ns: u64) -> Result<ValueRead> {
         let piece = self.pieces.iter().find(|piece| (piece.start_ns..piece.end_ns).contains(&at_ns))
             .ok_or("Unknown: the release does not cover this time")?;
         let total: f64 = states.iter().map(|(_, mass)| mass).sum();
@@ -191,31 +323,33 @@ impl PublishedValue {
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
         for (state, mass) in states {
-            match self.representatives.project(state, tick_atoms)? {
-                Projection::Leaf(row) => *law.entry(row).or_insert(0.0) += mass / total,
-                Projection::NewClass => return Err("Unknown: a decision state lies outside the released rows".into()),
+            let row = self.project(state)?.ok_or("Unknown: a decision state lies outside the released rows")?;
+            if !piece.available[row] {
+                return Err(format!("Unknown: value of row {row} is unavailable"));
             }
+            *law.entry(row).or_insert(0.0) += mass / total;
         }
-        let weights: Vec<(usize, f64)> = law.into_iter().collect();
-        let normalized: f64 = weights.iter().map(|(_, w)| w).sum();
-        let weights: Vec<(usize, f64)> = weights.into_iter().map(|(row, w)| (row, w / normalized)).collect();
+        let normalized: f64 = law.values().sum();
+        let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
+        let at = |node: &ReleasedNode| weights.iter().map(|&(row, w)| w * node.values[row]).sum::<f64>();
         let remaining = (piece.end_ns - at_ns) as f64 / 1e9;
-        let nodes = &piece.values.nodes;
+        let nodes = &piece.nodes;
         let upper = nodes.iter().position(|node| node.seconds >= remaining).ok_or("release node grid does not reach this time")?;
+        let rounding = |value: f64| 4.0 * EPS * (weights.len() as f64 + 1.0) * value.abs();
         let (value, span_error) = if upper == 0 || nodes[upper].seconds == remaining {
-            (piece.values.read(upper, &weights)?, nodes[upper].span_error)
+            let value = at(&nodes[upper]);
+            (value, nodes[upper].span_error + rounding(value))
         } else {
             let lower = upper - 1;
             let fraction = (remaining - nodes[lower].seconds) / (nodes[upper].seconds - nodes[lower].seconds);
-            let a = piece.values.read(lower, &weights)?;
-            let b = piece.values.read(upper, &weights)?;
+            let (a, b) = (at(&nodes[lower]), at(&nodes[upper]));
             let value = a + fraction * (b - a);
             let error = nodes[lower].span_error.max(nodes[upper].span_error) + piece.interpolation_error
-                + 4.0 * EPS * (a.abs() + b.abs());
+                + rounding(a) + rounding(b);
             (value, error)
         };
-        let node_span = |node: &NodeValue| {
-            let (low, high) = node.values.iter().zip(&piece.values.available).filter(|(_, available)| **available)
+        let node_span = |node: &ReleasedNode| {
+            let (low, high) = node.values.iter().zip(&piece.available).filter(|(_, available)| **available)
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (value, _)| (low.min(*value), high.max(*value)));
             if low <= high { high - low } else { 0.0 }
         };
@@ -257,8 +391,25 @@ fn propagate(
     loop {
         // Settlements at the piece's end apply before (in backward time) it.
         while index < boundaries.len() && boundaries[index].at_ns == piece_end {
-            let (reward, successors) = funding_jump(&rows_points, contract, boundaries[index].rate, constraints)?;
-            let (reward, width) = midpoint_jump(&reward);
+            let settlement = boundaries[index];
+            if !settlement.rate.contains(settlement.point_rate) {
+                return Err("Funding mean rate outside its support".into());
+            }
+            // The model jumps by the cash at the conditional mean rate; the
+            // cash over the rate support is the enclosure: twice the largest
+            // distance of a support end from the point.
+            let (reward, successors) = funding_jump(&rows_points, contract, Interval::point(settlement.point_rate), constraints)?;
+            let (support, _) = funding_jump(&rows_points, contract, settlement.rate, constraints)?;
+            let (reward, rounding) = midpoint_jump(&reward);
+            let width = reward.iter().zip(&support).filter(|(point, _)| point.lower.is_finite())
+                .map(|(point, support)| 2.0 * (support.upper - point.lower).max(point.lower - support.lower))
+                .fold(rounding, f64::max);
+            let departure = (0..rows.len()).filter(|&i| terminal.available[i])
+                .map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
+            let largest = support.iter().filter(|cash| cash.lower.is_finite())
+                .map(|cash| cash.lower.abs().max(cash.upper.abs())).fold(0.0_f64, f64::max);
+            let timing = departure * settlement.window_ns as f64 / 1e9 * 2.0 * largest;
+            let width = width + timing;
             let after = terminal.centered();
             let jumped = calendar_jump(&after, 0, &CalendarJump { reward: &reward, successors: &successors })?;
             terminal = Terminal {
@@ -644,6 +795,37 @@ fn improvement_split(
 }
 
 /// Build the release (module doc).
+/// The release at the finest span budget the resources reach (§5:
+/// "误差预算按实际动作差分辨率、算术精度和计算资源决定"). The first build
+/// uses the action resolution `resolution`: the money of one lot moved by
+/// one tick, the smallest price step a decision distinguishes. Each
+/// refinement quarters the budget (twice the interpolation nodes) while
+/// the wall time left holds at least twice the last build's; a refinement
+/// that fails (resources, arithmetic resolution) ends it and the finest
+/// completed release stands. The first build's failure is the release's.
+pub(crate) fn refine(mut inputs: ReleaseInputs<'_>, resolution: f64, work: &mut dyn SolverWork) -> Result<PublishedValue> {
+    if !(resolution.is_finite() && resolution > 0.0) {
+        return Err("invalid release action resolution".into());
+    }
+    inputs.budget = resolution;
+    let mut started = std::time::Instant::now();
+    let mut finest = build(&inputs, work)?;
+    loop {
+        let spent = started.elapsed();
+        let Some(left) = work.time_left() else { break };
+        if left < spent.saturating_mul(2) {
+            break;
+        }
+        inputs.budget /= 4.0;
+        started = std::time::Instant::now();
+        match build(&inputs, work) {
+            Ok(release) => finest = release,
+            Err(_) => break,
+        }
+    }
+    Ok(finest)
+}
+
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
     if !(inputs.now_ns < inputs.operating_end_ns && inputs.operating_end_ns <= inputs.cutoff_ns)
         || !(inputs.budget.is_finite() && inputs.budget > 0.0) || inputs.exposure.is_empty()
@@ -852,6 +1034,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// The table as the WAL carries it: through its JSON and back.
+    fn journaled(published: &PublishedValue) -> ReleasedTable {
+        let json = serde_json::to_string(&published.table(1, &crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] }).unwrap()).unwrap();
+        let table: ReleasedTable = serde_json::from_str(&json).unwrap();
+        table.validate().unwrap();
+        table
+    }
+
     pub(crate) fn disposal_economics(contract: &crate::contracts::Contract) -> RowEconomics<'static> {
         let mut disposal = economics(contract, &crate::control::reward::OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] });
         disposal.pricing.taker_fee = Some(MakerFee::taker(contract, 1_000_000).unwrap());
@@ -890,19 +1080,20 @@ pub(crate) mod tests {
         assert!(terminal.available.iter().all(|&available| available));
         let g = terminal.values[row_a] - terminal.values[row_b];
         let b = rows.reward[row_a].midpoint() - rows.reward[row_b].midpoint();
+        let table = journaled(&published);
         let mut b_state = a;
         b_state.core.orders[0] = None;
         b_state.core.inventory = 1;
         for at_ns in [0u64, 1_234_567_891, 10_000_000_000, 19_999_999_999] {
             let s = (20_000_000_000 - at_ns) as f64 / 1e9;
             let exact = (-lambda * s).exp() * g + b * (1.0 - (-lambda * s).exp()) / lambda;
-            let read_a = published.read(&[(a, 1.0)], at_ns, 1).unwrap();
-            let read_b = published.read(&[(b_state, 1.0)], at_ns, 1).unwrap();
+            let read_a = table.read(&[(a, 1.0)], at_ns).unwrap();
+            let read_b = table.read(&[(b_state, 1.0)], at_ns).unwrap();
             let gap = read_a.value - read_b.value;
             let bound = read_a.span_error + terminal.span_error.max(0.0) + rows.reward[row_a].width() * s + 1e-9;
             assert!((gap - exact).abs() <= bound, "{at_ns}: {gap} {exact} {bound}");
         }
-        assert!(published.read(&[(a, 1.0)], 20_000_000_000, 1).unwrap_err().starts_with("Unknown"));
+        assert!(table.read(&[(a, 1.0)], 20_000_000_000).unwrap_err().starts_with("Unknown"));
     }
 
     /// From flat with frequent fills and observed public messages, a
@@ -948,7 +1139,7 @@ pub(crate) mod tests {
         flat_order.core.orders[0] = Some(Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1 });
         let exposure = [(flat_order, 1.0), (long, 1.0)];
         let domain = Domain { quote_sides: [false; 2], maximum_inventory_lots: 1 };
-        let settlement = [FundingSettlement { at_ns: 8_000_000_000, rate: Interval::point(0.01) }];
+        let settlement = [FundingSettlement { at_ns: 8_000_000_000, window_ns: 0, rate: Interval::point(0.01), point_rate: 0.01 }];
         let with = build(&inputs(&law, &ordinary, &disposal, &exposure, domain, &settlement), &mut usize::MAX.clone()).unwrap();
         let without = build(&inputs(&law, &ordinary, &disposal, &exposure, domain, &[]), &mut usize::MAX.clone()).unwrap();
         assert_eq!(with.pieces.len(), 2);
@@ -956,13 +1147,14 @@ pub(crate) mod tests {
         // Before the settlement the long row pays M·f = 100 × 0.01 = 1.00
         // relative to the order row, which is long only after a fill.
         let at = 1_000_000_000;
-        let gap = |published: &PublishedValue| {
-            published.read(&[(long, 1.0)], at, 1).unwrap().value - published.read(&[(flat_order, 1.0)], at, 1).unwrap().value
+        let (with, without) = (journaled(&with), journaled(&without));
+        let gap = |table: &ReleasedTable| {
+            table.read(&[(long, 1.0)], at).unwrap().value - table.read(&[(flat_order, 1.0)], at).unwrap().value
         };
         let filled_by_settlement = 1.0 - (-0.3f64 * 7.0).exp();
         let expected = -1.0 * (1.0 - filled_by_settlement);
         let bound: f64 = [&with, &without].iter().flat_map(|published| {
-            [long, flat_order].map(|state| published.read(&[(state, 1.0)], at, 1).unwrap().span_error)
+            [long, flat_order].map(|state| published.read(&[(state, 1.0)], at).unwrap().span_error)
         }).sum();
         assert!((gap(&with) - gap(&without) - expected).abs() <= bound, "{} {} {bound}", gap(&with) - gap(&without), expected);
     }

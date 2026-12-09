@@ -597,7 +597,7 @@ impl Lifecycle {
                     // the Learner renews it or releases the next bundle.
                     let installed_within_validity = engine.state().control.as_deref().is_some_and(|control| {
                         control.active_model_sha256() == current.as_str()
-                            && control.covers(now_ns) && !control.review_expired(now_ns)
+                            && control.covers(now_ns)
                     });
                     if published_snapshot.is_none()
                         && engine.state().model_cuts_verified()
@@ -720,7 +720,7 @@ impl Lifecycle {
             {
                 return Ok(());
             }
-            if !snapshot.covers(now_ns) || snapshot.review_expired(now_ns) {
+            if !snapshot.covers(now_ns) {
                 self.status.refusal = Some("published control snapshot is outside its validity".into());
                 return Ok(());
             }
@@ -807,7 +807,7 @@ impl Lifecycle {
         if let Some(control) = &state.control {
             self.status.control_published_ns = Some(control.active_published_at_ns());
             self.status.control_valid_until_ns = Some(control.active_valid_until_ns());
-            self.status.continuation_evidence_sha256 = (control.covers(state.clock_ns) && !control.review_expired(state.clock_ns))
+            self.status.continuation_evidence_sha256 = control.covers(state.clock_ns)
                 .then(|| control.active_continuation().evidence_sha256.clone());
         } else {
             self.status.control_published_ns = None;

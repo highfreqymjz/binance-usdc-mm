@@ -20,7 +20,7 @@ use super::inventory::SolverWork;
 use super::kernel::generator::{ModelState, Observable};
 use super::kernel::joint_fill::{Change, CommandKind};
 use super::pipeline::{CommandPhases, Staged, core_cut_state, stage};
-use super::publication::PublishedValue;
+use super::publication::ReleasedTable;
 use super::reference::{Domain, candidates, materialize};
 use super::reward::OperatingConstraints;
 use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg};
@@ -209,16 +209,18 @@ pub(crate) fn exposure(
 pub(crate) fn decide(
     cut: &ControlInputs<'_>,
     law: &DecisionLaw<'_>,
-    published: &PublishedValue,
+    table: &ReleasedTable,
     legal: &dyn Fn(&Plan) -> Result<()>,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
-    let tick = cut.tick_atoms;
+    if table.tick_atoms != cut.tick_atoms {
+        return Err("Unknown: the released value table uses another tick".into());
+    }
     let (staged, omitted) = staged_candidates(cut, law, legal, work)?;
     let mut selection = Selection { omitted, ..Selection::default() };
     let mut keep: Option<(f64, Vec<(usize, f64)>, f64, f64)> = None;
     for (candidate, staged) in staged {
-        let read = match published.read(&staged.states, cut.now_ns, tick) {
+        let read = match table.read(&staged.states, cut.now_ns) {
             Ok(read) => read,
             Err(reason) if reason.starts_with("Unknown") && !candidate.plan.commands.is_empty() => {
                 selection.omitted.push((candidate, reason));
@@ -300,7 +302,8 @@ mod tests {
             domain: Domain { quote_sides: [true; 2], maximum_inventory_lots: 1 }, reference: ReferencePolicy::default(),
         };
         let published = build(&inputs, &mut usize::MAX.clone()).unwrap();
-        let selection = decide(&cut, &decision_law, &published, &legal, &mut usize::MAX.clone()).unwrap();
+        let table = published.table(1, &constraints).unwrap();
+        let selection = decide(&cut, &decision_law, &table, &legal, &mut usize::MAX.clone()).unwrap();
         assert!(selection.omitted.is_empty(), "{:?}", selection.omitted);
         assert!(matches!(selection.valued[0].candidate.kind, CandidateKind::Keep));
         assert_eq!((selection.valued[0].advantage, selection.valued[0].error), (0.0, 0.0));

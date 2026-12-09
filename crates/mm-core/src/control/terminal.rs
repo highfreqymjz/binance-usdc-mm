@@ -458,34 +458,6 @@ impl TerminalOpeningState {
             scope.disposal_cutoff_ns, self,
         ))
     }
-
-    /// Match the coordinates carried by this reference projection. A matching
-    /// representative additionally needs the exact full opening condition.
-    pub(super) fn matches_reference(
-        &self, state: &super::inventory::ReferenceState, tick_atoms: i64,
-    ) -> bool {
-        if self.inventory_lots != state.inventory_lots || self.cancels != [None; 2]
-            || self.prepared_reduce.is_some() || self.reduce.is_some() || self.in_flight_makers != [None; 2]
-            || self.maker_reports != [None; 2] || !self.obligations.pending_cash_ids.is_empty()
-            || !self.obligations.pending_execution_fees.is_empty()
-            || !self.obligations.pending_maker_terminals.is_empty()
-            || !self.obligations.pending_funding.is_empty()
-        {
-            return false;
-        }
-        match (state.side, state.price_ticks, state.remaining_lots, state.queue_ahead_lots, state.command_stage) {
-            (None, None, None, None, None) => self.obligations.working_makers == [None; 2],
-            (Some(side @ 0..=1), Some(ticks), Some(remaining), Some(ahead), Some(0)) => {
-                self.obligations.working_makers[1 - side].is_none()
-                    && self.obligations.working_makers[side].is_some_and(|order| {
-                        Some(order.price_atoms) == ticks.checked_mul(tick_atoms)
-                            && order.remaining_lots == remaining
-                    })
-                    && self.maker_ahead_lots[side] == Some(ahead)
-            }
-            _ => false,
-        }
-    }
 }
 
 /// One conditional disposal law at the opening state.

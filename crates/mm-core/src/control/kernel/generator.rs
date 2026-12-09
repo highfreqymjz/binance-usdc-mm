@@ -158,7 +158,7 @@ pub(crate) trait ReactivePolicy {
 }
 
 /// The discrete responsibility structure of one side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CommandShape {
     Post,
     Cancel,
@@ -166,7 +166,7 @@ pub(crate) enum CommandShape {
     Reduce,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SideDuty {
     pub working: bool,
     pub in_flight: Option<CommandShape>,
@@ -179,7 +179,7 @@ pub(crate) struct SideDuty {
 /// A class of states that never mix: the order/command structure of both
 /// sides, the public condition leaf, the signed inventory and the counted
 /// fills of a counting extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClassKey {
     pub duties: [SideDuty; 2],
     pub condition: usize,

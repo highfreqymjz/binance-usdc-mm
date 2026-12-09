@@ -1,16 +1,15 @@
 //! Immutable operating evidence, prices of constraints and local continuation
 //! bounds, including the Learner-selected inventory reference policy.
 use super::interval::Interval;
-use super::inventory::{InventoryBoundary, ReferenceValue};
+use super::inventory::InventoryBoundary;
 use super::mark_risk::{MarkVariation, OfficialMarkRiskEvidence};
 use super::model::{Model, Watermark, is_sha256};
 use super::reward::OperatingConstraints;
-use super::terminal::TerminalExitEvidence;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 93;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 94;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -54,14 +53,26 @@ pub struct HorizonFundingEvidence {
     pub operating_end_ns: u64,
     pub valid_until_ns: u64,
     pub settlements: Vec<HorizonFundingSettlement>,
+    /// T_g: the authorized disposal cutoff the release's disposal solves
+    /// through (≥ T).
+    pub disposal_cutoff_ns: u64,
+    /// The settlements after T whose windows end by T_g, latest first:
+    /// calendar jumps of the release's disposal.
+    pub disposal: Vec<HorizonFundingSettlement>,
+    /// Earliest possible start of the first settlement after `disposal`.
+    /// Its window ends after T_g; the release bounds what it can add
+    /// (`release::AfterCutoff`).
+    pub after_disposal_earliest_ns: u64,
 }
 
-/// Components produced independently of the reference solve. The core
-/// constructs the terminal inventory vector and rechecks the Funding schedule.
-pub struct ContinuationInputs<'a> {
+/// Components produced independently of the release solve. The core
+/// rechecks the Funding schedule and solves the release on them.
+pub struct ContinuationInputs {
     pub official_mark: Result<OfficialMarkRiskEvidence>,
-    pub terminal: Result<(super::terminal::TerminalExitScope, &'a [super::terminal::TerminalExitRow])>,
     pub funding: Result<HorizonFundingEvidence>,
+    /// The constraint prices the release's rewards are scored with: those
+    /// the snapshot publishing it carries.
+    pub constraints: Result<OperatingConstraints>,
     pub solver: ContinuationSolverSettings,
 }
 
@@ -96,16 +107,9 @@ impl ContinuationSolverSettings {
 #[serde(deny_unknown_fields)]
 pub enum ContinuationApproximation {
     ExactSettledFlat,
-    /// The reference solved at the source cut (#407 K5/K6): its review
-    /// deadline and the identities of its inputs and cut.
-    LocalReview {
-        review_end_ns: u64,
-        inputs_sha256: String,
-        cut_sha256: String,
-    },
-    /// Short-term inputs for a future reference solve. These inputs alone
-    /// do not qualify for publication.
-    ProvisionalRenewal,
+    /// The one value release solved at the source cut (#407 A2,
+    /// `LocalContinuation::released`).
+    Released,
 }
 
 /// Conditional evidence for keeping outstanding orders through the operating
@@ -127,14 +131,13 @@ pub struct LocalContinuation {
     #[serde(deserialize_with = "Option::deserialize")]
     pub official_mark_risk: Option<OfficialMarkRiskEvidence>,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub terminal_exit: Option<TerminalExitEvidence>,
-    #[serde(deserialize_with = "Option::deserialize")]
     pub funding_evidence: Option<HorizonFundingEvidence>,
     pub inventory_boundary: InventoryBoundary,
-    /// Candidate finite-horizon Markov Reward values. Publication is blocked
-    /// until the table can be validated against the common H and source cut.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reference_values: Option<ReferenceValue>,
+    /// The one released value table (#407 A2): every live decision reads
+    /// it (`decide`). Its last piece ends at the operating end and it
+    /// covers the continuation's validity.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub released: Option<super::publication::ReleasedTable>,
 }
 
 impl LocalContinuation {
@@ -159,7 +162,8 @@ impl LocalContinuation {
             && self.maximum_gross_lots == fresh.maximum_gross_lots
             && self.maximum_order_portfolio_lots == fresh.maximum_order_portfolio_lots
             && mark(self) == mark(fresh)
-            && self.terminal_exit == fresh.terminal_exit
+            && self.funding_evidence.as_ref().map(|funding| funding.disposal_cutoff_ns)
+                == fresh.funding_evidence.as_ref().map(|funding| funding.disposal_cutoff_ns)
             && boundary.same_cash_boundary(next_boundary)
             && boundary.maximum_solver_work == next_boundary.maximum_solver_work
             && boundary.maximum_command_attempts == next_boundary.maximum_command_attempts
@@ -172,7 +176,7 @@ impl LocalContinuation {
             (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
                 self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
             &self.official_mark_risk,
-            (&self.terminal_exit, &self.funding_evidence, &boundary.inventory_lattice,
+            (&self.released, &self.funding_evidence, &boundary.inventory_lattice,
                 boundary.maximum_solver_work, boundary.maximum_command_attempts, &boundary.funding),
         ))
     }
@@ -180,17 +184,20 @@ impl LocalContinuation {
     pub fn validate(&self) -> Result<()> {
         self.validate_inputs()?;
         match &self.approximation {
-            ContinuationApproximation::ProvisionalRenewal =>
-                Err("Unknown: provisional renewal cannot be published".into()),
-            ContinuationApproximation::LocalReview { .. } =>
-                Err("Unknown: local review lacks a qualified common-H reference and joint terminal valuation".into()),
-            ContinuationApproximation::ExactSettledFlat => Ok(()),
+            ContinuationApproximation::Released if self.released.is_some() => Ok(()),
+            ContinuationApproximation::Released => Err("Unknown: a nonflat continuation lacks its value release".into()),
+            ContinuationApproximation::ExactSettledFlat if self.released.is_none() => Ok(()),
+            ContinuationApproximation::ExactSettledFlat => Err("the exact settled flat policy has no value release".into()),
         }
     }
 
     pub(crate) fn validate_inputs(&self) -> Result<()> {
-        if self.reference_values.is_some() {
-            return Err("Unknown: R4 reference values cannot yet be validated for publication".into());
+        if let Some(table) = &self.released {
+            table.validate()?;
+            let earliest = table.pieces.last().map(|piece| piece.start_ns);
+            if table.operating_end_ns != self.operating_end_ns || earliest.is_none_or(|start| start > self.valid_from_ns) {
+                return Err("released value table does not cover the continuation".into());
+            }
         }
         if self.maximum_order_portfolio_lots > self.maximum_gross_lots || !is_sha256(&self.evidence_sha256)
             || !is_sha256(&self.market_parameters_sha256)
@@ -205,9 +212,6 @@ impl LocalContinuation {
         if self.maximum_gross_lots != 0 {
             self.official_mark_risk.as_ref().ok_or("Unknown: nonflat inventory lacks conditional Official Mark risk")?
                 .validate(&self.market_parameters_sha256, self.valid_from_ns, self.operating_end_ns)?;
-            let exit = self.terminal_exit.as_ref()
-                .ok_or("Unknown: nonflat inventory lacks authorized terminal exit evidence")?;
-            exit.validate(&self.inventory_boundary.inventory_lattice, self.operating_end_ns)?;
             let funding = self.funding_evidence.as_ref()
                 .ok_or("Unknown: nonflat inventory lacks horizon Funding evidence")?;
             funding.through.validate()?;
@@ -217,6 +221,18 @@ impl LocalContinuation {
                 || funding.first_excluded_earliest_ns <= self.operating_end_ns
                 || funding.settlements.len() != self.inventory_boundary.funding.len()
                 || funding.settlements.windows(2).any(|pair| pair[0].settlement_ms <= pair[1].settlement_ms)
+                || funding.disposal_cutoff_ns < self.operating_end_ns
+                || funding.disposal.windows(2).any(|pair| pair[0].settlement_ms <= pair[1].settlement_ms
+                    || pair[1].latest_ns >= pair[0].earliest_ns)
+                || funding.disposal.last().is_some_and(|first| first.earliest_ns != funding.first_excluded_earliest_ns
+                    || funding.settlements.first().is_some_and(|last| last.settlement_ms >= first.settlement_ms))
+                || funding.disposal.iter().any(|settlement| settlement.latest_ns > funding.disposal_cutoff_ns
+                    || settlement.latest_ns < settlement.earliest_ns || settlement.rate.validate().is_err()
+                    || !settlement.rate.contains(settlement.point_rate) || !is_sha256(&settlement.rate_evidence_sha256))
+                || match funding.disposal.first() {
+                    Some(last) => funding.after_disposal_earliest_ns <= last.latest_ns,
+                    None => funding.after_disposal_earliest_ns != funding.first_excluded_earliest_ns,
+                }
             {
                 return Err("Unknown: Funding evidence does not cover the continuation horizon".into());
             }
@@ -237,8 +253,8 @@ impl LocalContinuation {
             ContinuationApproximation::ExactSettledFlat if self.maximum_gross_lots != 0 => {
                 return Err("exact flat continuation has nonzero gross support".into());
             }
-            ContinuationApproximation::ProvisionalRenewal if self.maximum_gross_lots == 0 => {
-                return Err("provisional renewal must use a nonzero gross domain".into());
+            ContinuationApproximation::Released if self.maximum_gross_lots == 0 => {
+                return Err("a value release must use a nonzero gross domain".into());
             }
             _ => {}
         }
@@ -251,7 +267,6 @@ impl LocalContinuation {
         if self.maximum_gross_lots == 0
             && (self.inventory_boundary.inventory_lattice != (0..=0)
                 || self.official_mark_risk.is_some()
-                || self.terminal_exit.is_some()
                 || self.funding_evidence.is_some()
                 || !self.inventory_boundary.funding.is_empty())
         {
@@ -289,17 +304,6 @@ impl LocalContinuation {
         self.official_mark_risk.as_ref().and_then(|evidence| evidence.price_response.as_ref())
     }
 
-    /// Look up a reference value by ReferenceState
-    pub fn reference_value_at(&self, state: &super::inventory::ReferenceState) -> Option<Interval> {
-        self.reference_values.as_ref().and_then(|rv| {
-            rv.states.iter().position(|s| s == state).and_then(|idx| rv.values.get(idx).copied().flatten())
-        })
-    }
-
-    /// Stage a candidate reference table on a draft continuation.
-    pub fn set_reference_values(&mut self, values: super::inventory::ReferenceValue) {
-        self.reference_values = Some(values);
-    }
 
     /// Check if price response is unavailable
     pub fn price_response_unavailable(&self) -> Option<&str> {
@@ -356,11 +360,7 @@ impl ControlSnapshot {
     }
 
     pub fn active_valid_until_ns(&self) -> u64 {
-        let limit = self.valid_until_ns.min(self.active_continuation().valid_until_ns);
-        match &self.continuation.approximation {
-            ContinuationApproximation::LocalReview { review_end_ns, .. } => limit.min(*review_end_ns),
-            _ => limit,
-        }
+        self.valid_until_ns.min(self.active_continuation().valid_until_ns)
     }
 
     pub fn active_continuation(&self) -> &LocalContinuation {
@@ -384,24 +384,16 @@ impl ControlSnapshot {
         if self.continuation.official_mark_risk.as_ref().is_some_and(|risk| !self.evidence_through.covers(&risk.through)) {
             return Err("Unknown: Official Mark risk evidence follows the committed snapshot cut".into());
         }
-        if self.continuation.terminal_exit.as_ref().is_some_and(|exit| {
-            let scope = &exit.scope;
-            !self.evidence_through.covers(&scope.through) || scope.authorization_sha256 != self.authorization_sha256
-                || scope.model_sha256 != self.model_sha256
-                || scope.valuation_cut_sha256 != self.valuation_cut_sha256
-        }) {
-            return Err("Unknown: terminal exit law belongs to another model, authorization or evidence cut".into());
+        if let Some(table) = &self.continuation.released
+            && (table.constraints != self.constraints || self.published_at_ns != self.continuation.valid_from_ns)
+        {
+            return Err("Unknown: the value release was solved under other constraint prices or at another cut".into());
         }
         if self.continuation.funding_evidence.as_ref().is_some_and(|funding| {
             !self.evidence_through.covers(&funding.through) || funding.authorization_sha256 != self.authorization_sha256
                 || funding.model_sha256 != self.model_sha256 || funding.valuation_cut_sha256 != self.valuation_cut_sha256
         }) {
             return Err("Unknown: Funding evidence belongs to another model, authorization or evidence cut".into());
-        }
-        if let ContinuationApproximation::LocalReview { cut_sha256, .. } = &self.continuation.approximation
-            && (self.published_at_ns != self.continuation.valid_from_ns || cut_sha256 != &self.valuation_cut_sha256)
-        {
-            return Err("local review differs from its committed valuation cut".into());
         }
         if !self.continuation.applies(
             &self.continuation.market_parameters_sha256, self.expires_ns, self.published_at_ns,
@@ -433,7 +425,7 @@ impl ControlSnapshot {
 
     /// Whether half of the time this reference covers has passed since the
     /// cut its values were solved at. The cover ends at `active_valid_until_ns`
-    /// (validity, review end, and the continuation's validity).
+    /// (validity and the continuation's validity).
     /// A solve bounded by half of the window it publishes with and started by
     /// then installs before this cover ends, so consecutive controls cover
     /// the operating time without gaps.
@@ -441,22 +433,17 @@ impl ControlSnapshot {
         let covered_ns = self.active_valid_until_ns().saturating_sub(self.published_at_ns);
         now_ns >= self.published_at_ns.saturating_add(covered_ns / 2)
     }
-
-    pub fn review_expired(&self, now_ns: u64) -> bool {
-        matches!(
-            &self.continuation.approximation,
-            ContinuationApproximation::LocalReview { review_end_ns, .. } if now_ns >= *review_end_ns
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::inventory::ReferenceState;
 
+    /// A released table must end at the continuation's operating end and
+    /// begin by its validity start; otherwise publication is refused. The
+    /// exact settled flat policy carries none.
     #[test]
-    fn continuation_rejects_unverified_reference_values_for_publication() {
+    fn continuation_requires_its_released_table_to_cover_it() {
         let identity = "a".repeat(64);
         let mut continuation = LocalContinuation {
             evidence_sha256: identity.clone(),
@@ -469,7 +456,6 @@ mod tests {
             maximum_order_portfolio_lots: 0,
             approximation: ContinuationApproximation::ExactSettledFlat,
             official_mark_risk: None,
-            terminal_exit: None,
             funding_evidence: None,
             inventory_boundary: InventoryBoundary {
                 inventory_lattice: 0..=0,
@@ -478,26 +464,40 @@ mod tests {
                 maximum_command_attempts: 0,
                 funding: Vec::new(),
             },
-            reference_values: None,
+            released: None,
         };
         continuation.validate().unwrap();
-        continuation.set_reference_values(ReferenceValue {
-            values: vec![Some(Interval::point(0.0))],
-            states: vec![ReferenceState {
-                inventory_lots: 0,
-                side: None,
-                price_ticks: None,
-                remaining_lots: None,
-                queue_ahead_lots: None,
-                command_stage: None,
-            }],
-            operating_end_ns: continuation.operating_end_ns,
-            step_seconds: 1.0,
-        });
-
-        assert_eq!(
-            continuation.validate().unwrap_err().to_string(),
-            "Unknown: R4 reference values cannot yet be validated for publication",
-        );
+        let table = |start_ns: u64, end_ns: u64| -> super::super::publication::ReleasedTable {
+            serde_json::from_value(serde_json::json!({
+                "tick_atoms": 1, "constraints": {"running_risk": 0.5, "resources": [0.25, 0.0]},
+                "operating_end_ns": end_ns, "improvements": 0,
+                "leaves": [{
+                    "class": {
+                        "duties": [
+                            {"working": false, "in_flight": null, "effect_known": null, "waiting": null, "unreported": false},
+                            {"working": false, "in_flight": null, "effect_known": null, "waiting": null, "unreported": false}
+                        ],
+                        "condition": 0, "inventory": 0, "counted": [0, 0]
+                    },
+                    "lower": vec![serde_json::Value::Null; 13], "upper": vec![serde_json::Value::Null; 13]
+                }],
+                "pieces": [{
+                    "start_ns": start_ns, "end_ns": end_ns, "available": [true],
+                    "nodes": [
+                        {"seconds": 0.0, "values": [0.0], "span_error": 0.0},
+                        {"seconds": (end_ns - start_ns) as f64 / 1e9, "values": [0.0], "span_error": 0.0}
+                    ],
+                    "interpolation_error": 0.0, "enclosure": 0.0
+                }]
+            })).unwrap()
+        };
+        continuation.released = Some(table(0, 1_000_000_000));
+        continuation.validate_inputs().unwrap();
+        // The exact settled flat policy has no release to read.
+        assert_eq!(continuation.validate().unwrap_err(), "the exact settled flat policy has no value release");
+        continuation.released = Some(table(1, 1_000_000_000));
+        assert_eq!(continuation.validate_inputs().unwrap_err(), "released value table does not cover the continuation");
+        continuation.released = Some(table(0, 900_000_000));
+        assert!(continuation.validate_inputs().is_err());
     }
 }
