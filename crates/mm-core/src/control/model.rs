@@ -785,15 +785,15 @@ impl FeeResidualLaw {
 #[serde(deny_unknown_fields)]
 pub struct FillPriceResidualLaw {
     pub tilt: [f64; 2],
-    /// Closed blocks of overlapping label windows holding each side.
-    pub blocks: [u64; 2],
+    /// Matured window labels of each side behind the fit.
+    pub labels: [u64; 2],
     /// The hierarchical fit is identified (module `price_tilt` of the
     /// Learner); without it `tilt` is zero.
     pub identified: bool,
 }
 
 impl FillPriceResidualLaw {
-    pub const ZERO: Self = Self { tilt: [0.0; 2], blocks: [0; 2], identified: false };
+    pub const ZERO: Self = Self { tilt: [0.0; 2], labels: [0; 2], identified: false };
 
     fn no_observations() -> Self {
         Self::ZERO
@@ -810,8 +810,8 @@ impl FillPriceResidualLaw {
         if !self.identified && self.tilt != [0.0; 2] {
             return Err("fill price tilt exists without an identified fit".into());
         }
-        if self.identified && self.blocks.iter().any(|blocks| *blocks == 0) {
-            return Err("fill price tilt is identified without blocks of both sides".into());
+        if self.identified && self.labels.contains(&0) {
+            return Err("fill price tilt is identified without labels of both sides".into());
         }
         Ok(())
     }

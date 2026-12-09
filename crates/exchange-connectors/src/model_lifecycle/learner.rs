@@ -1418,7 +1418,12 @@ impl QueueRemovalCalibration {
         self.informative_generations = self.informative_generations.saturating_add(1);
         self.odds_score += vector;
         self.odds_information += observed;
-        self.information.consume(now_ns, &mut self.forgetting, prior, slope * innovation / mean, fisher, observed, vector);
+        // The label's weighted least-squares quasi-likelihood in θ:
+        // ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score at θ̂.
+        let held = self.log_odds();
+        let score = slope * innovation / mean;
+        self.information.consume(now_ns, &mut self.forgetting, prior, score, fisher, observed, vector,
+            |theta| 0.5 * fisher * (theta - held - score / fisher).powi(2));
     }
 
     fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
@@ -1684,8 +1689,8 @@ pub(super) struct ExecutionInputs {
     report_delay_revision: u64,
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
-    /// Matured blocks of the fill price residual, per side.
-    price_residual_blocks: [u64; 2],
+    /// Matured window labels of the fill price tilt, per side.
+    price_residual_labels: [u64; 2],
     /// Booked fees consumed by the fee residual (including late commissions).
     fee_residual_observations: u64,
     /// The official schedule currently active for a new frozen fee law.
@@ -2018,7 +2023,7 @@ impl ExecutionStatistics {
             report_delay_revision: 0,
             depth_levels_revision: 0,
             best_level_evidence: [[0; 2]; 4],
-            price_residual_blocks: self.labels.price_residual_law().blocks,
+            price_residual_labels: self.labels.price_residual_law().labels,
             fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
             fee_schedule,
         }
@@ -2057,8 +2062,8 @@ impl ExecutionStatistics {
             return Some("booked-fee calibration holds fewer observations than the law in force".into());
         }
         let price = self.labels.price_residual_law();
-        if (0..2).any(|side| price.blocks[side] < law.price_residual.blocks[side]) {
-            return Some("price-residual calibration holds fewer side-specific blocks than the law in force".into());
+        if (0..2).any(|side| price.labels[side] < law.price_residual.labels[side]) {
+            return Some("price-tilt calibration holds fewer side-specific labels than the law in force".into());
         }
         law.confirmation_latency.as_ref().and_then(|latency| {
             ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
@@ -2139,9 +2144,9 @@ impl ExecutionStatistics {
         }
 
         // The tilt is one joint parameter of both sides: a history gap that
-        // lost blocks of either side keeps the installed fit whole.
+        // lost labels of either side keeps the installed fit whole.
         let price = self.labels.price_residual_law();
-        if (0..2).any(|side| price.blocks[side] < installed.price_residual.blocks[side]) {
+        if (0..2).any(|side| price.labels[side] < installed.price_residual.labels[side]) {
             refreshed.price_residual = installed.price_residual;
         }
 
