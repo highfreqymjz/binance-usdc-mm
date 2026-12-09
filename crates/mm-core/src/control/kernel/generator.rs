@@ -1779,4 +1779,43 @@ pub(crate) mod tests {
         Observable::observe(&state.core.clone(), &mut state.core, 1);
         assert_eq!(Observable::of(&state).ahead_bound[0], Some(0));
     }
+
+    struct EarlyCancel;
+    impl ReactivePolicy for EarlyCancel {
+        fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
+            if observed.orders[0].is_some() {
+                return Err("the policy saw an order whose effect is not reported".into());
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    /// A physical effect without its receipt does not let the reference
+    /// policy act early: after an observed public event the policy sees the
+    /// command still in flight and no order, never the installed one.
+    #[test]
+    fn an_unreported_effect_triggers_no_early_reaction() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let mut effected = base();
+        let key = OrderKey { id: 3, generation: 1 };
+        effected.core.pending[0] = Some(joint_fill::PendingCommand {
+            id: 9, kind: joint_fill::CommandKind::Post, key,
+            replacement: Some(joint_fill::RequestedOrder { price_ticks: 99, lots: 1 }),
+        });
+        effected.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 99, ahead: 4, remaining: 1 });
+        effected.core.awaiting_receipt[0] = Some(joint_fill::AwaitingReceipt {
+            outcome: joint_fill::CommandOutcome::Installed, outcome_support_ns: [0; 2],
+        });
+        let law = Law(Box::new(|state: &ModelState| Ok(if state.core.economic_bbo_atoms == Some([100, 101]) {
+            vec![PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)] }]
+        } else {
+            Vec::new()
+        })));
+        let mut representatives = Representatives::default();
+        representatives.add_exposure(effected, 1.0, 1).unwrap();
+        let rows = build_rows(&mut representatives, &law, &EarlyCancel, &economics, None, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
+        assert!(representatives.leaves.iter().all(|leaf| state_of(leaf).core.pending[0].is_some_and(|command| command.id == 9)));
+    }
 }

@@ -151,7 +151,7 @@ pub(crate) struct Fill {
     pub lots: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Change {
     /// Send one economic command and retain its intent until the receipt.
     Send { side: usize, command: PendingCommand },
@@ -202,8 +202,9 @@ pub(crate) enum Change {
     /// The answer of an in-flight protective reduction: `filled_lots`
     /// executed against the external book at `cost_ticks` from the mid
     /// summed over the filled lots (`DisposalDepthLaw::sweep`); the rest
-    /// expired. The command resolves; dependants whose predecessor it is
-    /// proceed.
+    /// expired. With nothing filled the command resolves and dependants
+    /// proceed; an execution stays in flight, unreported, until its
+    /// Receipt.
     Reduction {
         side: usize,
         command: u64,
@@ -212,7 +213,7 @@ pub(crate) enum Change {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Effect {
     Reject,
     Cancel,
@@ -245,6 +246,42 @@ impl PendingCommand {
     }
 }
 
+
+/// One service episode of exactly `served` lots against a latent queue of
+/// `ahead` lots and an order of `remaining` lots, by the one FIFO primitive
+/// of the Trader's filter (`execution::QueueBelief::serve_outcomes` on the
+/// point belief): the own fill and the queue ahead after it.
+pub(crate) fn served_point(ahead: u64, served: u64, remaining: u64) -> Result<(u64, u64)> {
+    let lots = |value: u64| i64::try_from(value).map_err(|_| "queue lots overflow");
+    let outcomes = crate::control::execution::QueueBelief::point(lots(ahead)?)
+        .serve_outcomes(&[(lots(served)?, 1.0)], lots(remaining)?)?;
+    let [(fill, _, after)] = outcomes.as_slice() else {
+        return Err("a point service has one outcome".into());
+    };
+    let [(after, _)] = after.atoms() else {
+        return Err("a point service leaves a point queue".into());
+    };
+    Ok((u64::try_from(*fill).map_err(|_| "negative fill")?, u64::try_from(*after).map_err(|_| "negative queue")?))
+}
+
+/// The removal of one displayed lot of a level with `ahead` latent lots
+/// ahead of the own order and `behind` behind it, by the one FIFO removal
+/// primitive (`execution::QueueBelief::remove` of one lot among the
+/// population L = ahead + behind, odds ω, B_a = L − a): the probabilities
+/// that the lot came from ahead and from behind.
+pub(crate) fn lot_removal_split(ahead: u64, behind: u64, odds: f64) -> Result<(f64, f64)> {
+    let lots = |value: u64| i64::try_from(value).map_err(|_| "queue lots overflow");
+    let population = lots(ahead.checked_add(behind).ok_or("queue level overflow")?)?;
+    if population == 0 {
+        return Err("a removal from an empty level".into());
+    }
+    let mut belief = crate::control::execution::QueueBelief::point(lots(ahead)?);
+    let (from_ahead, _) = belief.remove(1, population, odds)?;
+    if !(0.0..=1.0).contains(&from_ahead) {
+        return Err("queue removal split is not a probability".into());
+    }
+    Ok((from_ahead, 1.0 - from_ahead))
+}
 
 impl State {
     /// Apply one change outside a propagation, for successor producers
@@ -410,10 +447,27 @@ impl State {
                     return Err("joint reduction would increase or reverse the position".into());
                 }
                 self.inventory = next.try_into().map_err(|_| "joint inventory overflow")?;
-                self.pending[side] = None;
-                self.sent_ns[side] = None;
-                // An IOC answer is final: dependants proceed after it.
-                self.resolve_dependencies(command, true);
+                if filled_lots == 0 {
+                    // Nothing executed: the IOC answer is final and
+                    // dependants proceed after it.
+                    self.pending[side] = None;
+                    self.sent_ns[side] = None;
+                    self.resolve_dependencies(command, true);
+                    return Ok(None);
+                }
+                // Executed: the position moved; the Reduce stays in flight
+                // until its report (Core's reduce_in_flight /
+                // terminal_execution_unreconciled), and the Trader sees the
+                // position before it (the execution is unreported).
+                let unreported = self.unreported[side].get_or_insert(Unreported {
+                    view: Order { key: pending.key, price_ticks: pending.replacement.map_or(0, |order| order.price_ticks), ahead: 0, remaining: 0 },
+                    lots: 0,
+                });
+                if unreported.view.key.id != pending.key.id {
+                    return Err("Unknown: a reduction executes while another order's fills are unreported".into());
+                }
+                unreported.lots = unreported.lots.checked_add(filled_lots).ok_or("unreported fill overflow")?;
+                self.awaiting_receipt[side] = Some(AwaitingReceipt { outcome: CommandOutcome::Removed, outcome_support_ns: [0; 2] });
                 return Ok(None);
             }
             Change::Send { command, .. } => {
@@ -455,8 +509,10 @@ impl State {
                 let Some(working) = order else {
                     return Ok(None);
                 };
-                let fill = lots.saturating_sub(working.ahead).min(working.remaining);
-                working.ahead = working.ahead.saturating_sub(lots);
+                // The one FIFO service (§3, `execution::QueueBelief`) on this latent
+                // queue: A' = max(A − V, 0), f = min(Q, max(V − A, 0)).
+                let (fill, ahead) = served_point(working.ahead, lots, working.remaining)?;
+                working.ahead = ahead;
                 let key = working.key;
                 let price_ticks = working.price_ticks;
                 // Service is reported later (`Change::Report`).
@@ -922,5 +978,20 @@ pub(crate) mod tests {
         // A buy reduction of a long position would increase it.
         state.apply([state.time; 2], Change::Send { side: 0, command: reduce(1) }).unwrap();
         assert!(state.apply([state.time; 2], Change::Reduction { side: 0, command: 9, filled_lots: 1, cost_ticks: 0.0 }).is_err());
+    }
+
+    /// The kernel's latent-state FIFO is the shared belief primitive on a
+    /// point: service A' = max(A − V, 0), f = min(Q, max(V − A, 0)); one
+    /// removed lot comes from ahead with ωa/(ωa + B).
+    #[test]
+    fn latent_queue_transitions_are_the_shared_fifo_primitive() {
+        assert_eq!(served_point(2, 5, 2).unwrap(), (2, 0));
+        assert_eq!(served_point(4, 1, 3).unwrap(), (0, 3));
+        assert_eq!(served_point(1, 3, 5).unwrap(), (2, 0));
+        let (ahead, behind) = lot_removal_split(3, 5, 2.0).unwrap();
+        assert!((ahead - 6.0 / 11.0).abs() < 1e-15 && (behind - 5.0 / 11.0).abs() < 1e-15);
+        assert_eq!(lot_removal_split(0, 4, 1.0).unwrap(), (0.0, 1.0));
+        let (all, none) = lot_removal_split(2, 0, 0.5).unwrap();
+        assert!((all - 1.0).abs() < 1e-15 && none == 0.0);
     }
 }

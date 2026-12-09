@@ -300,10 +300,9 @@ impl<'a> ProductionLaw<'a> {
 }
 
 impl ProductionLaw<'_> {
-    /// The answer of an in-flight protective reduction: every accepting
-    /// answer (Post outcomes 0 and 1) executes f = min(lots, D) against
-    /// the disposal depth law, one mark per f with its expected cost; the
-    /// rejecting answer is the ordinary Resolve.
+    /// The answer of an in-flight protective reduction (`reduction_marks`)
+    /// at the accepting answer rate (Post outcomes 0 and 1); the rejecting
+    /// answer is the ordinary Resolve.
     fn reduction(
         &self, state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
         current: &super::phases::Phase, events: &mut Vec<PredictedEvent>,
@@ -312,36 +311,133 @@ impl ProductionLaw<'_> {
         if rate == 0.0 {
             return Ok(());
         }
-        let law = self.disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
-        if law.tick_atoms != self.tick_atoms {
-            return Err("disposal depth law is in another tick basis".into());
-        }
-        let requested = command.replacement.ok_or("joint reduction lacks its size")?;
-        if requested.price_ticks != 0 {
-            // The depth law gives the swept lots and their cost, not the
-            // depth at or better than a limit price.
-            return Err("Unknown: the disposal depth law does not resolve a limited reduction by price".into());
-        }
-        // Reduce-only: the venue caps the order at the position (the
-        // actual one; the Trader may not yet have seen every fill).
-        let reducible = if side == 1 { state.core.inventory.max(0) } else { state.core.inventory.min(0).saturating_neg() };
-        let lots = requested.lots.min(reducible.unsigned_abs());
-        // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
-        let outcomes = law.sweep(1 - side, lots)?;
-        let mut phases = state.phase;
-        phases[side] = 0;
-        let marks = outcomes.into_iter().map(|outcome| JointMark {
-            probability: outcome.probability,
-            changes: vec![Change::Reduction {
-                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
-            }],
-            condition: state.core.market,
-            phase: Some(phases),
-            observed: true,
-        }).collect();
+        let marks = reduction_marks(state, side, command, self.disposal, self.tick_atoms, self.report)?;
         events.push(PredictedEvent { rate, marks });
         Ok(())
     }
+}
+
+/// The execution of a protective reduction at its answer, its size first
+/// capped at the actual position (reduce-only; the Trader may not yet have
+/// seen every fill, and the touch rule takes no inventory, so the cap comes
+/// first on both paths):
+///
+/// * a market reduction sweeps the disposal depth law, f = min(lots, D),
+///   one mark per f with its expected cost;
+/// * a touch-limit IOC fills at the opposite best by the one disposal rule
+///   (`terminal::touch_limit_fill`), one mark, the rest expiring. The filled
+///   lots leave the tracked opposite best; a best it empties moves away by
+///   the completion of the levels. Depth basis: the model's displayed lots
+///   are whole lots rounded up from the bookTicker quantity, Core's are the
+///   covered depth book in atoms, so the model may overstate a touch fill
+///   by less than one lot.
+///
+/// The taker fee is charged once, by the row's taker reduction economics
+/// (`EventPricing::taker_reduction`), never here. An executed reduction
+/// stays in flight until its report: the position moves at the execution,
+/// the Trader still sees the Reduce in flight and the position before it
+/// (Core's reduce_in_flight / terminal_execution_unreconciled), and the
+/// report comes with the answer with the report law's immediate share or
+/// later at its clock (`reduction_settlement`). The report law is measured
+/// on Maker fills; using it for a taker IOC's report is a declared
+/// transfer assumption until taker reports are measured apart. A
+/// reduction that fills nothing ends at its answer. An execution whose
+/// report has not come and that changes no public level is not observed
+/// by the Trader (no reaction).
+pub(crate) fn reduction_marks(
+    state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
+    disposal: Option<&crate::control::model::DisposalDepthLaw>, tick_atoms: i64,
+    report: Option<&crate::control::model::ReportDelayLaw>,
+) -> Result<Vec<JointMark>> {
+    if command.kind != CommandKind::Reduce {
+        return Err("reduction marks of a command that is not a reduction".into());
+    }
+    let requested = command.replacement.ok_or("joint reduction lacks its size")?;
+    let reducible = if side == 1 { state.core.inventory.max(0) } else { state.core.inventory.min(0).saturating_neg() };
+    let lots = requested.lots.min(reducible.unsigned_abs());
+    let mut phases = state.phase;
+    phases[side] = 0;
+    let mark = |probability: f64, changes: Vec<Change>| JointMark {
+        probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
+    };
+    let executed: Vec<JointMark> = if requested.price_ticks != 0 {
+        let mut changes = Vec::with_capacity(2);
+        if lots > 0 {
+            let fill = crate::control::terminal::touch_limit_fill(
+                side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots, tick_atoms,
+            )?;
+            changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
+            // The filled lots leave the tracked opposite best. A level the
+            // IOC empties drops to zero external lots: the completion of the
+            // event's levels moves that best away by the shift law and sets
+            // the new level (`Levels::complete`), so no lots remain at a
+            // price that no longer holds any.
+            if state.core.touch_lots[1 - side].is_some() && fill.filled_lots > 0 {
+                changes.push(Change::LevelRemove { side: 1 - side, lots: fill.filled_lots });
+            }
+        } else {
+            changes.push(Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: 0.0 });
+        }
+        vec![mark(1.0, changes)]
+    } else {
+        let law = disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
+        if law.tick_atoms != tick_atoms {
+            return Err("disposal depth law is in another tick basis".into());
+        }
+        // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
+        law.sweep(1 - side, lots)?.into_iter().map(|outcome| mark(outcome.probability, vec![Change::Reduction {
+            side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
+        }])).collect()
+    };
+    let mut marks = Vec::with_capacity(executed.len() * 2);
+    for executed in executed {
+        let filled = executed.changes.iter().any(|change| matches!(change, Change::Reduction { filled_lots, .. } if *filled_lots > 0));
+        if !filled {
+            marks.push(executed);
+            continue;
+        }
+        let law = report.ok_or("Unknown: no fill report clock for an executed reduction")?;
+        let immediate = law.immediate_share();
+        if immediate > 0.0 {
+            let mut now = executed.clone();
+            now.probability *= immediate;
+            now.changes.push(Change::Receipt { side, command: command.id });
+            marks.push(now);
+        }
+        if immediate < 1.0 {
+            let mut later = executed;
+            later.probability *= 1.0 - immediate;
+            later.observed = later.changes.iter().any(|change| matches!(change,
+                Change::LevelRemove { .. } | Change::EconomicBbo(_)));
+            marks.push(later);
+        }
+    }
+    Ok(marks)
+}
+
+/// The report of an executed reduction still in flight, at the report
+/// law's delayed clock (`reduction_marks`): the Receipt ends the command and
+/// clears its unreported execution.
+pub(crate) fn reduction_settlement(
+    state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
+    report: Option<&crate::control::model::ReportDelayLaw>,
+) -> Result<Option<PredictedEvent>> {
+    if command.kind != CommandKind::Reduce || state.core.awaiting_receipt[side].is_none() {
+        return Ok(None);
+    }
+    let law = report.ok_or("Unknown: no fill report clock for an executed reduction")?;
+    let Some(rate) = law.rate() else {
+        return Err("an executed reduction awaits a report the law always gives at once".into());
+    };
+    let mut phases = state.phase;
+    phases[side] = 0;
+    Ok(Some(PredictedEvent { rate, marks: vec![JointMark {
+        probability: 1.0,
+        changes: vec![Change::Receipt { side, command: command.id }],
+        condition: state.core.market,
+        phase: Some(phases),
+        observed: true,
+    }] }))
 }
 
 fn unknown(reason: &str) -> String {
@@ -412,6 +508,12 @@ impl ProductionLaw<'_> {
             {
                 return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
             }
+            // One event per transition: the quantities are marks of it,
+            // each weighted by its share of the transition's mass, so marks
+            // of different quantities with the same physical successor (a
+            // print through the whole own order and level, the tail of the
+            // range) merge in `predict` instead of being enumerated apart.
+            let mut event_marks: Vec<JointMark> = Vec::new();
             for (_lots, shares, mass) in resolved {
                 let share = mass / resolved_mass;
                 let mut marks = Vec::new();
@@ -530,11 +632,14 @@ impl ProductionLaw<'_> {
                     return Err("Unknown: no identified print of this trade quantity carries a mark".into());
                 }
                 for mark in &mut marks {
-                    mark.probability /= identified;
+                    mark.probability *= share / identified;
                 }
-                normalize(&mut marks)?;
-                out.push(PredictedEvent { rate: transition.rate * share, marks });
+                crate::control::inventory::reserve_solver_items::<JointMark>(work, event_marks.len().saturating_add(marks.len()))?;
+                event_marks.try_reserve(marks.len()).map_err(|_| "solver resource exhausted: trade marks")?;
+                event_marks.append(&mut marks);
             }
+            normalize(&mut event_marks)?;
+            out.push(PredictedEvent { rate: transition.rate, marks: event_marks });
         }
         Ok(())
     }
@@ -577,7 +682,8 @@ impl ProductionLaw<'_> {
     }
 
     /// Removal of the external queue ahead of an own order without a trade
-    /// (§3 FIFO): each lot ahead leaves at `ahead_rate`, one lot per event
+    /// (§3 FIFO): each lot ahead leaves at κ, one lot per event, through the
+    /// shared removal (`joint_fill::lot_removal_split`)
     /// (the per-lot exchangeability the base law states; the design's
     /// declared approximation). The base law is measured at the best level
     /// only, so an order behind its touch is Unknown. With ω ≠ 1 the rate
@@ -603,15 +709,17 @@ impl ProductionLaw<'_> {
             if law.ahead_odds != 1.0 {
                 return Err("Unknown: the displayed level behind the queue ahead is not in the model state".into());
             }
-            let sign = if side == 0 { 1 } else { -1 };
-            let ahead = i64::try_from(order.ahead).map_err(|_| "queue ahead overflow")?;
-            let rate = order.ahead as f64 * law.ahead_rate(sign, ahead, ahead);
+            // With ω = 1 a lot ahead leaves at κ whatever the lots behind:
+            // the removals that move A are those among the a lots ahead, the
+            // population of the shared removal (L = a, nothing behind it).
+            let rate = order.ahead as f64 * law.per_lot_second[side];
             if !(rate.is_finite() && rate >= 0.0) {
                 return Err("queue removal rate is not a rate".into());
             }
             if rate > 0.0 {
+                let (from_ahead, _) = super::joint_fill::lot_removal_split(order.ahead, 0, law.ahead_odds)?;
                 out.push(PredictedEvent { rate, marks: vec![JointMark {
-                    probability: 1.0,
+                    probability: from_ahead,
                     changes: vec![Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 }],
                     condition: state.core.market,
                     phase: None,
@@ -625,6 +733,10 @@ impl ProductionLaw<'_> {
     fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
         for side in 0..2 {
             let Some(command) = state.core.pending[side] else { continue };
+            if let Some(event) = reduction_settlement(state, side, command, self.report)? {
+                out.push(event);
+                continue;
+            }
             // A reduction is a new order (immediate-or-cancel) on the same
             // order endpoint as Post: its answer clock is the Post answer
             // law (declared: the venue answers both new-order kinds alike).
@@ -764,6 +876,12 @@ impl ProductionLaw<'_> {
             if state.core.unreported[side].is_none() {
                 continue;
             }
+            // An executed reduction is reported by its Receipt (`commands`).
+            if state.core.pending[side].is_some_and(|command| command.kind == CommandKind::Reduce)
+                && state.core.awaiting_receipt[side].is_some()
+            {
+                continue;
+            }
             let law = self.report.ok_or("Unknown: no fill report clock")?;
             let rate = law.rate().ok_or("an unreported fill under a law whose reports all come with the print")?;
             out.push(PredictedEvent { rate, marks: vec![JointMark {
@@ -778,6 +896,11 @@ impl ProductionLaw<'_> {
     /// quantity, so it reports every unreported fill of the side), and is
     /// delayed otherwise.
     fn report_split(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>) -> Result<()> {
+        // A reduction's execution is split by its own report (`reduction_marks`).
+        if mark.changes.iter().any(|change| matches!(change, Change::Reduction { .. })) {
+            out.push(mark);
+            return Ok(());
+        }
         let mut next = state.core;
         for &change in &mark.changes {
             if let Change::EconomicBbo(bbo) = change {
@@ -835,8 +958,10 @@ impl ProductionLaw<'_> {
     /// Lots added to and removed without a trade from each tracked best
     /// level (§3 FIFO): additions join behind at α; the level loses κ per
     /// displayed lot. With an own order at the best (a lots ahead, L
-    /// external), one lot ahead leaves at ωκL/(ωa + L − a) (`ahead_rate`)
-    /// and one behind at κL/(ωa + L − a): together κL. With no own order
+    /// external) the level loses a lot at κL, taken from ahead with the
+    /// shared FIFO removal probability ωa/(ωa + L − a)
+    /// (`joint_fill::lot_removal_split`, `execution::QueueBelief::remove`)
+    /// and from behind otherwise. With no own order
     /// there the level's last lot leaves only with a move of the best (the
     /// shift law counts every move, depletions included), so the level
     /// loses κ(L − 1).
@@ -857,21 +982,21 @@ impl ProductionLaw<'_> {
                     return Err("the queue ahead exceeds the displayed level".into());
                 }
                 let law = self.queue.expect("level_rates read it");
-                let sign = if side == 0 { 1 } else { -1 };
-                let (ahead, total) = (order.ahead as f64, level as f64);
-                let ahead_lot = law.ahead_rate(sign, i64::try_from(order.ahead).map_err(|_| "queue ahead overflow")?,
-                    i64::try_from(level).map_err(|_| "displayed level overflow")?);
-                let denominator = law.ahead_odds * ahead + total - ahead;
-                let behind_lot = if denominator > 0.0 { removal * total / denominator } else { 0.0 };
-                if order.ahead > 0 {
-                    out.push(PredictedEvent { rate: ahead * ahead_lot, marks: vec![mark(vec![
-                        Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 },
-                        Change::LevelRemove { side, lots: 1 },
-                    ])] });
-                }
-                let behind = total - ahead;
-                if behind > 0.0 && behind_lot > 0.0 {
-                    out.push(PredictedEvent { rate: behind * behind_lot, marks: vec![mark(vec![Change::LevelRemove { side, lots: 1 }])] });
+                // The level loses κ per displayed lot; which lot leaves is
+                // the shared FIFO removal (hypergeometric with odds ω).
+                if removal > 0.0 && level > 0 {
+                    let (from_ahead, from_behind) = super::joint_fill::lot_removal_split(order.ahead, level - order.ahead, law.ahead_odds)?;
+                    let mut marks = Vec::with_capacity(2);
+                    if from_ahead > 0.0 {
+                        marks.push(JointMark { probability: from_ahead, ..mark(vec![
+                            Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 },
+                            Change::LevelRemove { side, lots: 1 },
+                        ]) });
+                    }
+                    if from_behind > 0.0 {
+                        marks.push(JointMark { probability: from_behind, ..mark(vec![Change::LevelRemove { side, lots: 1 }]) });
+                    }
+                    out.push(PredictedEvent { rate: removal * level as f64, marks });
                 }
             } else if level >= 2 && removal > 0.0 {
                 out.push(PredictedEvent { rate: removal * (level - 1) as f64, marks: vec![mark(vec![Change::LevelRemove { side, lots: 1 }])] });
@@ -884,8 +1009,8 @@ impl ProductionLaw<'_> {
     /// evolves by the depth law of its distance from the best
     /// (`QueueRemovalLaw::depth_rates`): additions join behind at α_d; the
     /// level loses κ_d per external lot. With the own order resting there
-    /// (a lots ahead, L external) one lot ahead leaves at ωκ_dL/(ωa + L − a)
-    /// and one behind at κ_dL/(ωa + L − a), together κ_dL, as at the best.
+    /// (a lots ahead, L external) a lot leaves at κ_dL, from ahead with the
+    /// shared FIFO removal probability, as at the best.
     /// While the own price only awaits an in-flight or held order, the
     /// level is the queue that order will join.
     fn own_levels(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
@@ -915,20 +1040,19 @@ impl ProductionLaw<'_> {
                     if order.ahead > level.lots {
                         return Err("the queue ahead exceeds the own displayed level".into());
                     }
-                    let ahead = order.ahead as f64;
-                    let ahead_lot = law.ahead_rate_at(removal, order.ahead, level.lots);
-                    let denominator = law.ahead_odds * ahead + total - ahead;
-                    let behind_lot = if denominator > 0.0 { removal * total / denominator } else { 0.0 };
-                    if order.ahead > 0 && ahead_lot > 0.0 {
-                        out.push(PredictedEvent { rate: ahead * ahead_lot, marks: vec![mark(vec![
+                    let (from_ahead, from_behind) =
+                        super::joint_fill::lot_removal_split(order.ahead, level.lots - order.ahead, law.ahead_odds)?;
+                    let mut marks = Vec::with_capacity(2);
+                    if from_ahead > 0.0 {
+                        marks.push(JointMark { probability: from_ahead, ..mark(vec![
                             Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 },
                             Change::OwnLevelRemove { side, lots: 1 },
-                        ])] });
+                        ]) });
                     }
-                    let behind = total - ahead;
-                    if behind > 0.0 && behind_lot > 0.0 {
-                        out.push(PredictedEvent { rate: behind * behind_lot, marks: vec![mark(vec![Change::OwnLevelRemove { side, lots: 1 }])] });
+                    if from_behind > 0.0 {
+                        marks.push(JointMark { probability: from_behind, ..mark(vec![Change::OwnLevelRemove { side, lots: 1 }]) });
                     }
+                    out.push(PredictedEvent { rate: removal * total, marks });
                 }
                 None => out.push(PredictedEvent { rate: removal * total, marks: vec![mark(vec![Change::OwnLevelRemove { side, lots: 1 }])] }),
             }
@@ -945,6 +1069,19 @@ impl ProductionLaw<'_> {
     /// alone, with the new level from the worsened law. Probabilities
     /// multiply; the mark keeps its rate.
     fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8) -> Result<()> {
+        Levels { touch: self.touch, shift: &self.shift, tick_atoms: self.tick_atoms }.complete(state, mark, out, depth)
+    }
+}
+
+/// The public laws that complete a mark's displayed levels.
+pub(crate) struct Levels<'a> {
+    pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
+    pub shift: &'a std::result::Result<ShiftLaw, String>,
+    pub tick_atoms: i64,
+}
+
+impl Levels<'_> {
+    pub(crate) fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8) -> Result<()> {
         if state.core.touch_lots == [None; 2] && state.core.own_level == [None; 2] {
             out.push(mark);
             return Ok(());
@@ -1073,6 +1210,25 @@ fn bbo_ticks(state: &ModelState, tick_atoms: i64, what: &str) -> Result<[i64; 2]
     Ok(bbo.map(|atoms| atoms / tick_atoms))
 }
 
+/// Merge the marks of one event with the same physical successor (the same
+/// changes in the same order, condition leaf, phases and observation):
+/// their probabilities add, no mass is dropped (§4.2 "相同物理后继合并概率").
+fn merge_identical(marks: &mut Vec<JointMark>, work: &mut dyn SolverWork) -> Result<()> {
+    let mut merged: Vec<JointMark> = Vec::with_capacity(marks.len());
+    for mark in marks.drain(..) {
+        work.charge(merged.len().max(1))?;
+        match merged.iter_mut().find(|kept| {
+            kept.changes == mark.changes && kept.condition == mark.condition && kept.phase == mark.phase
+                && kept.observed == mark.observed
+        }) {
+            Some(kept) => kept.probability += mark.probability,
+            None => merged.push(mark),
+        }
+    }
+    *marks = merged;
+    Ok(())
+}
+
 fn normalize(marks: &mut [JointMark]) -> Result<()> {
     let total: f64 = marks.iter().map(|mark| mark.probability).sum();
     if !(total > 0.0) || (total - 1.0).abs() > 64.0 * f64::EPSILON * marks.len().max(1) as f64 {
@@ -1124,8 +1280,187 @@ impl EventLaw for ProductionLaw<'_> {
                 }
             }
             event.marks = std::mem::take(&mut marks);
+            merge_identical(&mut event.marks, work)?;
             normalize(&mut event.marks)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark(probability: f64, lots: u64, observed: bool) -> JointMark {
+        JointMark { probability, changes: vec![Change::LevelRemove { side: 0, lots }], condition: 0, phase: None, observed }
+    }
+
+    /// Marks with the same physical successor merge with their summed
+    /// probability; a different change or observation stays apart and the
+    /// law keeps its mass.
+    #[test]
+    fn marks_with_the_same_successor_merge() {
+        let mut marks = vec![mark(0.25, 1, true), mark(0.25, 2, true), mark(0.125, 1, true), mark(0.375, 1, false)];
+        merge_identical(&mut marks, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(marks.len(), 3);
+        assert_eq!(marks[0].probability, 0.375);
+        normalize(&mut marks).unwrap();
+    }
+
+    use super::super::generator::tests::{Wait, base, constraints, economics};
+    use super::super::joint_fill::{PendingCommand, RequestedOrder, tests::test_contract};
+
+    /// A held long position of `inventory` lots, BBO 100/101 (tick 1 atom),
+    /// `bid_lots` external at the best bid, a touch-limit sell (side 1) of
+    /// `lots` at `limit` in flight.
+    fn selling(inventory: i64, bid_lots: u64, lots: u64, limit: i64) -> (ModelState, PendingCommand) {
+        let command = PendingCommand {
+            id: 7, kind: CommandKind::Reduce, key: crate::joint::control::OrderKey { id: 7, generation: 1 },
+            replacement: Some(RequestedOrder { price_ticks: limit, lots }),
+        };
+        let mut state = base();
+        state.core.inventory = inventory;
+        state.core.touch_lots = [Some(bid_lots), Some(4)];
+        state.core.pending[1] = Some(command);
+        (state, command)
+    }
+
+    /// A quarter of the reports come with the execution, the other three
+    /// after a mean of 2/3 s (2 s over 3 delayed reports): rate 1.5/s.
+    fn report() -> crate::control::model::ReportDelayLaw {
+        crate::control::model::ReportDelayLaw { reports: 4, immediate: 1, delayed_seconds: 2.0 }
+    }
+
+    fn reduction_of(mark: &JointMark) -> (u64, f64) {
+        mark.changes.iter().find_map(|change| match change {
+            Change::Reduction { filled_lots, cost_ticks, .. } => Some((*filled_lots, *cost_ticks)),
+            _ => None,
+        }).unwrap()
+    }
+
+    /// At the limit with enough opposite lots, the whole capped size fills
+    /// at the best bid (half a spread from X per lot) and the bid level
+    /// keeps the rest; the report splits ¼ now (Receipt) and ¾ later.
+    #[test]
+    fn a_touch_limit_reduction_at_the_limit_fills_from_the_touch() {
+        let (state, command) = selling(3, 5, 3, 100);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        assert_eq!(marks.len(), 2);
+        assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
+        for mark in &marks {
+            assert_eq!(reduction_of(mark), (3, 1.5));
+            assert!(mark.changes.contains(&Change::LevelRemove { side: 0, lots: 3 }));
+        }
+        let now = marks.iter().find(|mark| mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();
+        assert_eq!(now.probability, 0.25);
+    }
+
+    /// Too few lots at the touch: the IOC fills what is displayed (2 of 3)
+    /// and expires the rest. The emptied bid drops to zero external lots
+    /// and the completion of the levels moves it away (here one tick down,
+    /// the only observed move away) and sets the new level (3 lots): no lots
+    /// remain at a price that holds none, and the completed law keeps its
+    /// mass. The displayed lots are whole lots rounded up, so the fill may
+    /// overstate Core's by less than one lot.
+    #[test]
+    fn a_short_touch_fills_partly_and_the_emptied_best_moves_away() {
+        let (state, command) = selling(3, 2, 3, 100);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        for mark in &marks {
+            assert_eq!(reduction_of(mark).0, 2);
+            assert!(mark.changes.contains(&Change::LevelRemove { side: 0, lots: 2 }));
+            assert!(mark.observed);
+        }
+        let touch = crate::control::model::TouchDepthLaw {
+            lot_atoms: 1, after_shift: [[Vec::new(), vec![(3, 1.0)]], [Vec::new(), Vec::new()]], observations: [[0, 1], [0, 0]],
+        };
+        let shift = Ok(ShiftLaw { rate: 1.0, marks: vec![([-1, 0], 1.0)] });
+        let levels = Levels { touch: Some(&touch), shift: &shift, tick_atoms: 1 };
+        let mut completed = Vec::new();
+        for mark in marks {
+            levels.complete(&state, mark, &mut completed, 0).unwrap();
+        }
+        assert_eq!(completed.len(), 2);
+        assert!((completed.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
+        for mark in &completed {
+            assert!(mark.changes.contains(&Change::EconomicBbo(Some([99, 101]))));
+            assert!(mark.changes.contains(&Change::LevelSet { side: 0, lots: 3 }));
+        }
+        let (fill, _) = reduction_of(&completed[0]);
+        assert!(fill <= state.core.touch_lots[0].unwrap() && state.core.touch_lots[0].unwrap() - fill < 1);
+    }
+
+    /// A market reduction sweeps the disposal depth law; its unreported
+    /// executions change no public level, so the Trader does not observe
+    /// them (no reaction) until the report; the reported ones are observed.
+    #[test]
+    fn an_unreported_market_execution_is_not_observed() {
+        let law = crate::control::model::DisposalDepthLaw {
+            tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
+            sides: [Some(crate::control::model::DisposalDepthSide {
+                probability: vec![0.2, 0.3, 0.5], covered: vec![0.0, 0.8, 1.5], partial: vec![0.0, 0.3, 1.5],
+            }), None],
+        };
+        let (state, command) = selling(2, 9, 2, 0);
+        let marks = reduction_marks(&state, 1, command, Some(&law), 1, Some(&report())).unwrap();
+        assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
+        for mark in &marks {
+            let reported = mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }));
+            let filled = reduction_of(mark).0 > 0;
+            assert_eq!(mark.observed, reported || !filled, "{mark:?}");
+        }
+    }
+
+    /// A bid already below the sell limit: nothing fills, the IOC expires at
+    /// its answer (one mark, no report to wait for).
+    #[test]
+    fn a_touch_past_the_limit_fills_nothing() {
+        let (state, command) = selling(3, 5, 3, 101);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].probability, 1.0);
+        assert_eq!(reduction_of(&marks[0]), (0, 0.0));
+        let mut after = state.core;
+        for &change in &marks[0].changes {
+            after.apply_change([0; 2], change).unwrap();
+        }
+        assert!(after.pending[1].is_none() && after.awaiting_receipt[1].is_none());
+    }
+
+    /// Reduce-only: a request of 5 against a long of 2 is capped at 2
+    /// before the touch rule (which takes no inventory) sees it.
+    #[test]
+    fn the_reduction_is_capped_at_the_actual_position() {
+        let (state, command) = selling(2, 9, 5, 100);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        assert!(marks.iter().all(|mark| reduction_of(mark).0 == 2));
+    }
+
+    /// The taker fee is charged once: the row reward of the mark equals one
+    /// taker reduction priced at X, and the execution stays in flight —
+    /// position moved, the Trader still seeing the Reduce and the position
+    /// before it — until the report settles it at the delayed clock.
+    #[test]
+    fn an_executed_reduction_pays_one_taker_fee_and_waits_for_its_report() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let (state, command) = selling(3, 5, 3, 100);
+        let marks = reduction_marks(&state, 1, command, None, 1, Some(&report())).unwrap();
+        let later = marks.iter().find(|mark| !mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();
+        let (successor, reward) = super::super::generator::mark_successor(&state, later, &Wait, &economics).unwrap();
+        let x = crate::control::reward::EconomicPrice::from_bbo_atoms(100, 101).ok();
+        let (profit, _) = economics.pricing.taker_reduction(x, 1, 3, 1.5).unwrap();
+        assert!((reward.profit.midpoint() - profit.midpoint()).abs() <= 1e-12 * profit.midpoint().abs().max(1.0));
+        assert_eq!(successor.core.inventory, 0);
+        assert!(successor.core.pending[1].is_some() && successor.core.awaiting_receipt[1].is_some());
+        assert_eq!(super::super::generator::Observable::of(&successor).inventory, 3);
+        assert!(super::super::generator::Observable::of(&successor).in_flight[1].is_some());
+        let event = reduction_settlement(&successor, 1, command, Some(&report())).unwrap().unwrap();
+        assert_eq!(event.rate, 1.5);
+        let mut settled = successor.core;
+        for &change in &event.marks[0].changes {
+            settled.apply_change([0; 2], change).unwrap();
+        }
+        assert!(settled.pending[1].is_none() && settled.unreported[1].is_none() && settled.awaiting_receipt[1].is_none());
     }
 }
