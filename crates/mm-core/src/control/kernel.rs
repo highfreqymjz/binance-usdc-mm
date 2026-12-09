@@ -155,7 +155,7 @@ impl InventoryReview {
         state: &joint_fill::State,
         incoming_ns: [u64; 2],
         end: u64,
-        command_receipts: [Option<CommandReceiptSupport>; 2],
+        command_decisions: &std::collections::BTreeMap<u64, u64>,
         partitions: &mut EconomicPublicPartitions,
         work: &mut dyn SolverWork,
     ) -> Result<Vec<joint_fill::ConditionalEvent>> {
@@ -223,15 +223,40 @@ impl InventoryReview {
         // survival branch only up to a Funding window: the window's cash is
         // booked on settled branches alone.
         let identified_working_survival = unchanged_mark && no_funding_before_end;
+        // The others' BBO of the conditioning node: own resting orders are
+        // added back by the private projection (X counts the own quote).
         let node_bbo_ticks = if state.market == 0 {
-            cut.economic_bbo.and_then(|bbo| {
-                (cut.tick_atoms > 0 && bbo.bid % cut.tick_atoms == 0 && bbo.ask % cut.tick_atoms == 0)
-                    .then(|| [bbo.bid / cut.tick_atoms, bbo.ask / cut.tick_atoms])
-            })
+            others_bbo_at_cut(cut)
         } else {
             partitions.markets.get(state.market - 1)
                 .ok_or("joint state names no public market node")?.bbo
         };
+        // Answer clocks of the commands in flight. Every one must have its
+        // anchored clock for the private state to be projected; an intent
+        // waiting for a predecessor or an owed receipt is read by the tail.
+        let mut clocks: [Option<private::CommandClock<'_>>; 2] = [None, None];
+        let mut in_flight_known = state.deferred == [None; 2] && state.awaiting_receipt == [None; 2];
+        for side in 0..2 {
+            let Some(command) = state.pending[side] else { continue };
+            let operation = match command.kind {
+                joint_fill::CommandKind::Post => super::model::CommandOperation::Post,
+                joint_fill::CommandKind::Cancel => super::model::CommandOperation::Cancel,
+                joint_fill::CommandKind::Amend { .. } => super::model::CommandOperation::Amend,
+            };
+            let clock = match (input.execution.confirmation_latency.as_ref(), command_decisions.get(&command.id)) {
+                (Some(latency), Some(&decision)) => private::CommandClock::new(latency, operation, decision)
+                    .and_then(|clock| clock.survival_given(incoming_ns, incoming_ns[1]).map(|_| clock)),
+                _ => Err("Unknown: command in flight has no anchored answer clock".into()),
+            };
+            match clock {
+                Ok(clock) => clocks[side] = Some(clock),
+                Err(error) if error.to_string().starts_with("Unknown") => in_flight_known = false,
+                Err(error) => return Err(error),
+            }
+        }
+        if !in_flight_known {
+            clocks = [None, None];
+        }
         let materialized = (|| -> Result<Vec<joint_fill::ConditionalEvent>> {
             let key = (state.market, incoming_ns, stop, project_public, no_funding_before_end);
             if !partitions.cells.contains_key(&key) {
@@ -245,7 +270,6 @@ impl InventoryReview {
                 cell: PublicArrivalCell,
                 trade: Option<PublicTradeSupport>,
                 successor_market: Option<usize>,
-                receipts: [Option<CommandReceipt>; 2],
                 public_parent: (usize, Interval),
                 probability: Interval,
                 split: bool,
@@ -271,14 +295,13 @@ impl InventoryReview {
                 let projection = project_private_successors(
                     state, input.execution.queue_removal.as_ref(), node_bbo_ticks,
                     cell, trade, successor_bbo_ticks, incoming_ns,
-                    identified, identified_working_survival, work,
+                    identified, identified_working_survival, in_flight_known, work,
                 )?;
                 let unidentified_support = PublicSuccessorSupport {
                     source: cell.source,
                     trade,
                     depth_history_matches_cut,
                     mark_history_matches_cut,
-                    receipts,
                     resource_limited: false,
                 };
                 let holding_moment = if split {
@@ -359,36 +382,108 @@ impl InventoryReview {
                 }
                 Ok(())
             };
-            let branches = |side: usize| {
-                command_receipts[side].map_or_else(
-                    CommandReceiptSupport::unrestricted,
-                    |receipt| receipt.branches,
-                )
-            };
-            let bid = branches(0);
-            let ask = branches(1);
-            let branch_count = |branches: &[ReceiptBranch; 7]| {
-                branches.iter().filter(|(_, mass)| mass.upper > 0.0).count()
-            };
-            let split = command_receipts.iter().any(Option::is_some);
-            let one = Interval::point(1.0);
-            work.charge(cells.len().saturating_mul(branch_count(&bid).saturating_mul(branch_count(&ask))))?;
+            // Public cells and the answer clocks of the commands in flight
+            // compete as independent first arrivals given the conditioning
+            // state (private.rs model statement). A public cell is first when
+            // no command has answered by its time: its mass times each clock's
+            // conditional survival over the cell, enclosed between the
+            // survivals at the cell's two ends.
+            let split = clocks.iter().any(Option::is_some);
+            work.charge(cells.len())?;
             for &EconomicPublicCell { arrival: cell, trade, successor_market, public_parent } in cells {
-                if !split {
-                    emit(cell, trade, successor_market, [None; 2], public_parent, cell.mass, false, work)?;
-                    continue;
+                let mut probability = cell.mass;
+                for clock in clocks.iter().flatten() {
+                    probability = probability.mul(clock.survival_over(incoming_ns, cell.time_support_ns)?)?;
                 }
-                // All three marginals refer to the same conditioning node.
-                // No public/private or cross-side independence is assumed.
-                for (bid_by, bid_mass) in bid.into_iter().filter(|(_, mass)| mass.upper > 0.0) {
-                    for (ask_by, ask_mass) in ask.into_iter().filter(|(_, mass)| mass.upper > 0.0) {
-                        let lower = cell.mass.add(bid_mass)?.add(ask_mass)?
-                            .sub(one)?.sub(one)?.lower.max(0.0);
-                        let upper = cell.mass.upper.min(bid_mass.upper).min(ask_mass.upper);
-                        emit(
-                            cell, trade, successor_market, [bid_by, ask_by], public_parent,
-                            Interval::new(lower, upper)?, true, work,
+                emit(cell, trade, successor_market, public_parent, probability.probability()?, split, work)?;
+            }
+            // An answer is first in a panel (a, b] when no public event and no
+            // other answer came before it: its conditional cause increment
+            // times the public survival and the other clocks' survivals over
+            // the panel.
+            if split {
+                let (stops, last) = panel_stops(incoming_ns, stop);
+                let public_survival = |at: u64| -> Result<Interval> {
+                    Interval::sum(cells.iter()
+                        .filter(|cell| cell.arrival.time_support_ns[0] >= at)
+                        .map(|cell| cell.arrival.mass))?
+                        .probability()
+                };
+                for side in 0..2 {
+                    let Some(clock) = &clocks[side] else { continue };
+                    for window in stops[..=last].windows(2) {
+                        let window_ns = [window[0], window[1]];
+                        let mut others = Interval::new(
+                            public_survival(window_ns[1])?.lower,
+                            public_survival(window_ns[0])?.upper,
                         )?;
+                        if let Some(other) = &clocks[1 - side] {
+                            others = others.mul(other.survival_over(incoming_ns, window_ns)?)?;
+                        }
+                        let elapsed = public_elapsed_ns(incoming_ns, window_ns)?;
+                        for (cause, mass) in clock.causes_given(incoming_ns, window_ns)? {
+                            let probability = mass.mul(others)?.probability()?;
+                            if probability.upper == 0.0 {
+                                continue;
+                            }
+                            work.charge(1)?;
+                            let projection = project_answer(
+                                state, side, cause, node_bbo_ticks,
+                                input.execution.queue_removal.as_ref(), elapsed, work,
+                            )?;
+                            let unidentified = |mass: Interval| joint_fill::ConditionalEvent {
+                                event: joint_fill::Event {
+                                    mass: 0.0, time: window_ns[1], market: state.market, changes: Vec::new(),
+                                },
+                                probability: mass,
+                                public_parent: None,
+                                time_support_ns: window_ns,
+                                holding_moment: None,
+                                successor_knowledge: joint_fill::SuccessorKnowledge::Unidentified(PublicSuccessorSupport {
+                                    source: RowSource::Unresolved,
+                                    trade: None,
+                                    depth_history_matches_cut,
+                                    mark_history_matches_cut,
+                                    resource_limited: false,
+                                }),
+                            };
+                            reserve_solver_items::<joint_fill::ConditionalEvent>(work, 1)?;
+                            let Some(projection) = projection else {
+                                events.try_reserve(1).map_err(|_| "joint answer successor allocation failed")?;
+                                events.push(unidentified(probability));
+                                continue;
+                            };
+                            let extra = projection.rows.len() + 1;
+                            reserve_solver_items::<joint_fill::ConditionalEvent>(work, extra)?;
+                            events.try_reserve(extra).map_err(|_| "joint answer successor allocation failed")?;
+                            for row in projection.rows {
+                                let mass = probability.mul(row.mass)?.probability()?;
+                                if mass.upper == 0.0 {
+                                    continue;
+                                }
+                                let mut changes = row.changes;
+                                if let Some([bid, ask]) = row.successor_bbo_ticks {
+                                    let atoms = [bid, ask].map(|ticks| ticks.checked_mul(cut.tick_atoms));
+                                    let [Some(bid), Some(ask)] = atoms else {
+                                        return Err("economic BBO price overflow".into());
+                                    };
+                                    changes.push(joint_fill::Change::EconomicBbo(Some([bid, ask])));
+                                }
+                                events.push(joint_fill::ConditionalEvent {
+                                    event: joint_fill::Event {
+                                        mass: 0.0, time: window_ns[1], market: state.market, changes,
+                                    },
+                                    probability: mass,
+                                    public_parent: None,
+                                    time_support_ns: window_ns,
+                                    holding_moment: None,
+                                    successor_knowledge: joint_fill::SuccessorKnowledge::Bounded,
+                                });
+                            }
+                            if projection.residual.upper > 0.0 {
+                                events.push(unidentified(probability.mul(projection.residual)?.probability()?));
+                            }
+                        }
                     }
                 }
             }
@@ -428,7 +523,6 @@ impl InventoryReview {
                     trade: None,
                     depth_history_matches_cut: false,
                     mark_history_matches_cut: false,
-                    receipts: [None; 2],
                     resource_limited,
                 },
             ),
@@ -477,18 +571,7 @@ impl InventoryReview {
             };
             (hawkes, node.features.clone(), node.bbo, node.touch_atoms)
         };
-        let mut stops = [stop; ARRIVAL_BOUNDARIES_NS.len() + 2];
-        stops[0] = incoming_ns[0];
-        let mut last = 1;
-        for offset in ARRIVAL_BOUNDARIES_NS {
-            let Some(at) = incoming_ns[0].checked_add(offset).filter(|&at| at < stop) else {
-                break;
-            };
-            if at >= incoming_ns[1] {
-                stops[last] = at;
-                last += 1;
-            }
-        }
+        let (stops, last) = panel_stops(incoming_ns, stop);
         let can_project = |cell: PublicArrivalCell| {
             let last = cell.time_support_ns[1];
             // A continuous public event can stop the empty reference in
@@ -668,36 +751,19 @@ impl InventoryReview {
             unresolved_tail: &unresolved_tail,
         };
         let end = boundary.deadline_ns();
-        let mut command_receipts = [None; 2];
-        if let (OpeningQueueCoverage::Expanded, Some((state, _)), Some(latency)) = (
-            opening_coverage, initial.first(), input.execution.confirmation_latency.as_ref(),
-        ) {
-            let checkpoint = funding.settlements.iter().rev()
-                .map(|payment| payment.earliest_ns)
-                .find(|&at| cut.now_ns < at && at < end)
-                .unwrap_or_else(|| cut.now_ns + end.saturating_sub(cut.now_ns) / 2);
-            for (side, support) in command_receipts.iter_mut().enumerate() {
-                let Some(command) = state.pending[side].filter(|_| state.awaiting_receipt[side].is_none()) else {
-                    continue;
-                };
-                let existing = cut.pending.iter().find(|existing| existing.command_id == command.id);
-                let decision_ns = if let Some(existing) = existing {
-                    // An attempt with no durable Send has no anchored clock.
-                    if existing.sent_ns.is_none() {
-                        continue;
-                    }
-                    existing.decision_ns
-                } else {
-                    let is_immediate = plan.is_some_and(|plan| plan.commands.iter()
-                        .any(|candidate| candidate.id == command.id && candidate.after_ack.is_empty()));
-                    if !is_immediate {
-                        continue;
-                    }
-                    cut.now_ns
-                };
-                *support = CommandReceiptSupport::from_clock(
-                    state, command, latency, decision_ns, checkpoint, end,
-                )?;
+        // The decision cut each opening command's answer clock is anchored
+        // at: a sent Core command's own decision, and the Core cut for the
+        // candidate's immediate commands. A command without one (no durable
+        // Send yet, or sent later inside the model) has no clock.
+        let mut command_decisions = std::collections::BTreeMap::new();
+        for existing in &cut.pending {
+            if existing.sent_ns.is_some() && existing.waiting_after_ack.is_none() {
+                command_decisions.insert(existing.command_id, existing.decision_ns);
+            }
+        }
+        for command in plan.into_iter().flat_map(|plan| &plan.commands) {
+            if command.after_ack.is_empty() {
+                command_decisions.insert(command.id, cut.now_ns);
             }
         }
         joint_fill::economic_review_from(
@@ -717,21 +783,10 @@ impl InventoryReview {
                         return Self::economic_unread_successor(state, incoming, end, true, work);
                     }
                 }
-                let mut receipts = [None; 2];
-                if state.time == cut.now_ns && command_receipts.iter().any(Option::is_some) {
-                    let index = initial.binary_search_by_key(state, |(opening, _)| *opening)
-                        .map_err(|_| "receipt support lost its opening FIFO atom")?;
-                    let opening_mass = initial[index].1.enclosure.lower;
-                    for (conditioned, marginal) in receipts.iter_mut().zip(command_receipts) {
-                        if let Some(marginal) = marginal {
-                            *conditioned = Some(marginal.on_opening_atom(opening_mass)?);
-                        }
-                    }
-                }
                 let mut partitions = partitions.try_borrow_mut()
                     .map_err(|_| "joint successor partition overlaps a tail read")?;
                 self.economic_public_successors_from(
-                    cut, input, state, incoming, end, receipts, &mut partitions, work,
+                    cut, input, state, incoming, end, &command_decisions, &mut partitions, work,
                 )
             },
             &economics,
@@ -1341,24 +1396,12 @@ impl InventoryReview {
             };
             let [working, requested, deferred] = order_exposures[side];
             let working_margin = order_reserve(working)?;
-            let permanent_working = if path.previous_generation_ends_by_ns(side).is_some() {
-                0
-            } else {
-                working_margin
-            };
+            // The answer time is unread on this path: the old generation, the
+            // requested replacement and a waiting intent can each hold their
+            // reservation through the whole suffix.
             let requested_margin = order_reserve(requested)?;
-            let permanent_request = if path.replacement_excluded(side) { 0 } else { requested_margin };
-            let permanent_margin = permanent_working.max(permanent_request).max(order_reserve(deferred)?);
-            let side_margin = permanent_margin.max(working_margin).max(requested_margin);
-            let lease_ns = path.replacement_receipt_by_ns(side).or(path.previous_generation_ends_by_ns(side))
-                .map_or(duration_ns, |receipt| receipt.min(stop_ns).saturating_sub(start_ns));
-            let lease = Interval::from_integer(i128::from(lease_ns))
-                .div_positive(Interval::point(1_000_000_000.0))?;
-            // While the sent command is unresolved, its reservation can
-            // add to the maximum over the old and any later activated order.
-            capital_seconds = capital_seconds
-                .add(money_seconds(permanent_margin, seconds)?)?
-                .add(money_seconds(side_margin - permanent_margin, lease)?)?;
+            let side_margin = working_margin.max(requested_margin).max(order_reserve(deferred)?);
+            capital_seconds = capital_seconds.add(money_seconds(side_margin, seconds)?)?;
         }
 
         let zero = Interval::point(0.0);
@@ -1585,7 +1628,6 @@ pub(crate) struct PublicSuccessorSupport {
     /// The latest retained Official Mark receipt pair ends at the actual
     /// committed Mark. This is alignment evidence, not a future point law.
     pub mark_history_matches_cut: bool,
-    pub(super) receipts: [Option<CommandReceipt>; 2],
     /// The full successor marginal could not be materialized within the
     /// publication resources. The single unread cell retains unit mass.
     pub resource_limited: bool,
@@ -1596,114 +1638,6 @@ enum OpeningQueueCoverage {
     Expanded,
     Unobserved,
     Budget,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct CommandReceipt {
-    pub(super) command: u64,
-    pub(super) outcome: joint_fill::CommandOutcome,
-    pub(super) window_ns: [u64; 2],
-}
-
-type ReceiptBranch = (Option<CommandReceipt>, Interval);
-
-#[derive(Clone, Copy)]
-struct CommandReceiptSupport {
-    branches: [ReceiptBranch; 7],
-}
-
-impl CommandReceiptSupport {
-    fn unrestricted() -> [ReceiptBranch; 7] {
-        let mut branches = [(None, Interval::point(0.0)); 7];
-        branches[0].1 = Interval::point(1.0);
-        branches
-    }
-
-    /// Receipt windows of one command from its competing-risk answer
-    /// clock (`private::CommandClock`, final design §6): per window and
-    /// outcome the conditional cause increment with the common survival
-    /// denominator at the conditioning age, and the no-answer branch by the
-    /// end. Every enclosure is already conditional on the risk set, so no
-    /// share is multiplied with a clock.
-    fn from_clock(
-        state: &joint_fill::State,
-        command: joint_fill::PendingCommand,
-        latency: &super::model::ConfirmationLatencyLaw,
-        decision_ns: u64,
-        checkpoint: u64,
-        end: u64,
-    ) -> Result<Option<Self>> {
-        use joint_fill::CommandOutcome::{Installed, Rejected, Removed};
-        use super::model::CommandOperation;
-        use private::AnswerCause;
-        let operation = match command.kind {
-            joint_fill::CommandKind::Post => CommandOperation::Post,
-            joint_fill::CommandKind::Cancel => CommandOperation::Cancel,
-            joint_fill::CommandKind::Amend { .. } => CommandOperation::Amend,
-        };
-        if decision_ns > state.time || !(state.time <= checkpoint && checkpoint <= end) {
-            return Err("joint command clock windows do not follow its decision".into());
-        }
-        let clock = match private::CommandClock::new(latency, operation, decision_ns, state.time) {
-            Ok(clock) => clock,
-            // No clock or no positive survival: the receipt keeps its
-            // unrestricted support on every path.
-            Err(error) if error.to_string().starts_with("Unknown") => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let mut branches = Self::unrestricted();
-        branches[0].1 = clock.survival(end)?;
-        let windows = [[state.time, checkpoint], [checkpoint, end]];
-        for (window_index, window_ns) in windows.into_iter().enumerate() {
-            for (cause, mass) in clock.cause_in(window_ns[0], window_ns[1])? {
-                let (outcome, slot) = match (cause, operation) {
-                    (AnswerCause::Rejected, _) => (Rejected, 0),
-                    (AnswerCause::Applied, CommandOperation::Cancel) | (AnswerCause::Terminated, _) => (Removed, 1),
-                    (AnswerCause::Applied, _) => (Installed, 2),
-                };
-                let branch = &mut branches[1 + 3 * window_index + slot];
-                let held = if branch.0.is_some() { branch.1 } else { Interval::point(0.0) };
-                *branch = (
-                    Some(CommandReceipt { command: command.id, outcome, window_ns }),
-                    held.add(mass)?.probability()?,
-                );
-            }
-        }
-        Ok(Some(Self { branches }))
-    }
-
-    fn on_opening_atom(mut self, mass_lower: f64) -> Result<Self> {
-        let one = Interval::point(1.0);
-        for (_, mass) in &mut self.branches {
-            // The unselected opening atoms can carry up to 1 - P(atom) of
-            // either outcome. Divide through by P(atom) using its lower bound.
-            if mass_lower == 0.0 {
-                if mass.lower != 1.0 && mass.upper != 0.0 {
-                    *mass = Interval::new(0.0, 1.0)?;
-                }
-            } else {
-                let selected = Interval::point(mass_lower);
-                let complement = one.sub(*mass)?.probability()?;
-                let lower = one.sub(Self::probability_ratio(complement, selected)?)?.lower.max(0.0);
-                let upper = Self::probability_ratio(*mass, selected)?.upper;
-                *mass = Interval::new(lower, upper)?;
-            }
-        }
-        Ok(self)
-    }
-
-    fn probability_ratio(numerator: Interval, denominator: Interval) -> Result<Interval> {
-        if denominator.lower <= 0.0 {
-            return Err("joint receipt conditioning has no positive mass".into());
-        }
-        let divide = |n: f64, d: f64| {
-            Interval::point(n.min(d)).div_positive(Interval::point(d))
-        };
-        Interval::new(
-            divide(numerator.lower, denominator.upper)?.lower.max(0.0),
-            divide(numerator.upper, denominator.lower)?.upper.min(1.0),
-        )
-    }
 }
 
 /// The representative market condition a reference row starts from
@@ -1766,6 +1700,7 @@ fn project_private_successors(
     incoming_ns: [u64; 2],
     identified_settled_survival: bool,
     identified_working_survival: bool,
+    in_flight_known: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Option<ProjectedSuccessors>> {
     let one = Interval::point(1.0);
@@ -1782,13 +1717,22 @@ fn project_private_successors(
             None => None,
         });
     }
-    if state.pending.iter().any(Option::is_some)
+    if (state.pending.iter().any(Option::is_some) && !in_flight_known)
         || state.deferred.iter().any(Option::is_some)
         || state.awaiting_receipt.iter().any(Option::is_some)
     {
         return Ok(None);
     }
-    let (Some(law), Some([bid, ask])) = (queue_removal, node_bbo_ticks) else {
+    // A print on a side with a command in flight may meet a generation
+    // whose venue effect precedes the unanswered command (a live Post or
+    // Amend replacement, an old generation already cancelled): the answer
+    // clock does not identify the effect time.
+    if let Some(trade) = trade
+        && state.pending[trade.resting_side].is_some()
+    {
+        return Ok(None);
+    }
+    let Some([bid, ask]) = node_bbo_ticks else {
         return Ok(None);
     };
     // Every working order at its touch: a bid at or above the best bid, an
@@ -1811,21 +1755,9 @@ fn project_private_successors(
         _ => return Ok(None),
     };
     let elapsed = public_elapsed_ns(incoming_ns, cell.time_support_ns)?;
-    // Thinning of the lots ahead on each side, before the cell's event.
-    let mut thinning: [Vec<private::Outcome<u64>>; 2] = [Vec::new(), Vec::new()];
-    let mut residual = zero;
-    for side in 0..2 {
-        let Some(order) = state.orders[side] else {
-            thinning[side] = vec![private::Outcome { value: 0, mass: one, estimate: 1.0 }];
-            continue;
-        };
-        let rate = private::ahead_rate(law, if side == 0 { 1 } else { -1 }, order.ahead, None)?;
-        let survival = private::lot_survival(rate, elapsed)?;
-        let outcomes = private::binomial_outcomes(order.ahead, survival, f64::EPSILON)?;
-        work.charge(outcomes.outcomes.len().saturating_add(1))?;
-        residual = residual.add(outcomes.residual)?;
-        thinning[side] = outcomes.outcomes;
-    }
+    let Some((thinning, residual)) = queue_thinning(state, queue_removal, elapsed, work)? else {
+        return Ok(None);
+    };
     let mut rows = Vec::new();
     for bid_kept in &thinning[0] {
         for ask_kept in &thinning[1] {
@@ -1927,6 +1859,209 @@ fn project_private_successors(
         }
     }
     Ok(Some(ProjectedSuccessors { rows, residual: residual.probability()? }))
+}
+
+/// Panel boundaries of a public first-arrival partition from `incoming_ns`
+/// to `stop`: the incoming start, the fixed arrival boundaries after the
+/// incoming support, and the stop. Returns the array and its last index.
+fn panel_stops(incoming_ns: [u64; 2], stop: u64) -> ([u64; ARRIVAL_BOUNDARIES_NS.len() + 2], usize) {
+    let mut stops = [stop; ARRIVAL_BOUNDARIES_NS.len() + 2];
+    stops[0] = incoming_ns[0];
+    let mut last = 1;
+    for offset in ARRIVAL_BOUNDARIES_NS {
+        let Some(at) = incoming_ns[0].checked_add(offset).filter(|&at| at < stop) else {
+            break;
+        };
+        if at >= incoming_ns[1] {
+            stops[last] = at;
+            last += 1;
+        }
+    }
+    (stops, last)
+}
+
+/// The others' BBO at the Core cut, in ticks: the economic ticker less the
+/// own resting quantity. Where an own order makes up the whole displayed
+/// quantity of its touch, the others' best is the next covered L2 level.
+/// None when the cut does not identify it.
+fn others_bbo_at_cut(cut: &super::select::ControlInputs<'_>) -> Option<[i64; 2]> {
+    let ticker = cut.economic_bbo?;
+    if cut.tick_atoms <= 0 || ticker.bid % cut.tick_atoms != 0 || ticker.ask % cut.tick_atoms != 0 {
+        return None;
+    }
+    let own_at = |side: i8, price_atoms: i64| -> Option<i64> {
+        cut.orders.iter()
+            .filter(|order| order.resting && order.remaining_lots > 0 && order.side == side
+                && order.price_ticks.checked_mul(cut.tick_atoms) == Some(price_atoms))
+            .try_fold(0_i64, |total, order| total.checked_add(order.remaining_lots.checked_mul(cut.lot_atoms)?))
+    };
+    let coverage = cut.book.coverage.as_ref().filter(|_| cut.book.invalid.is_none());
+    let bid = if own_at(1, ticker.bid)? < ticker.bid_quantity {
+        ticker.bid
+    } else {
+        let floor = coverage?.bid_floor;
+        *cut.book.bids.iter().rev()
+            .find(|&(&price, &quantity)| price < ticker.bid && price >= floor && quantity > 0)?.0
+    };
+    let ask = if own_at(-1, ticker.ask)? < ticker.ask_quantity {
+        ticker.ask
+    } else {
+        let ceiling = coverage?.ask_ceiling;
+        *cut.book.asks.iter()
+            .find(|&(&price, &quantity)| price > ticker.ask && price <= ceiling && quantity > 0)?.0
+    };
+    (bid % cut.tick_atoms == 0 && ask % cut.tick_atoms == 0 && bid < ask)
+        .then(|| [bid / cut.tick_atoms, ask / cut.tick_atoms])
+}
+
+type Thinning = ([Vec<private::Outcome<u64>>; 2], Interval);
+
+/// The lots ahead of each working order over an elapsed time support: each
+/// lot ahead stays with the removal law's survival, independently
+/// (`private::binomial_outcomes`), the rate enclosed over every displayed
+/// level at least the lots ahead. None without a removal law for a
+/// nonempty queue.
+fn queue_thinning(
+    state: &joint_fill::State,
+    queue_removal: Option<&super::model::QueueRemovalLaw>,
+    elapsed: Interval,
+    work: &mut dyn SolverWork,
+) -> Result<Option<Thinning>> {
+    let one = Interval::point(1.0);
+    let mut thinning: [Vec<private::Outcome<u64>>; 2] = [Vec::new(), Vec::new()];
+    let mut residual = Interval::point(0.0);
+    for side in 0..2 {
+        let order = state.orders[side].filter(|order| order.ahead > 0);
+        let Some(order) = order else {
+            let ahead = state.orders[side].map_or(0, |order| order.ahead);
+            thinning[side] = vec![private::Outcome { value: ahead, mass: one, estimate: 1.0 }];
+            continue;
+        };
+        let Some(law) = queue_removal else {
+            return Ok(None);
+        };
+        let rate = private::ahead_rate(law, if side == 0 { 1 } else { -1 }, order.ahead, None)?;
+        let survival = private::lot_survival(rate, elapsed)?;
+        let outcomes = private::binomial_outcomes(order.ahead, survival, f64::EPSILON)?;
+        work.charge(outcomes.outcomes.len().saturating_add(1))?;
+        residual = residual.add(outcomes.residual)?;
+        thinning[side] = outcomes.outcomes;
+    }
+    Ok(Some((thinning, residual.probability()?)))
+}
+
+/// The economic BBO with the own resting orders: an own order at a better
+/// price than the others' touch is the touch. None when crossed.
+fn effective_bbo(others: [i64; 2], orders: [Option<joint_fill::Order>; 2]) -> Option<[i64; 2]> {
+    let mut effective = others;
+    if let Some(order) = orders[0] {
+        effective[0] = effective[0].max(order.price_ticks);
+    }
+    if let Some(order) = orders[1] {
+        effective[1] = effective[1].min(order.price_ticks);
+    }
+    (effective[0] < effective[1]).then_some(effective)
+}
+
+/// The private successor of an answer of the command in flight on `side`
+/// arriving first in its panel (final design §6): the queues ahead thinned
+/// over the elapsed time, then the venue effect proven by the answer.
+/// A rejection leaves the order book unchanged; an applied Cancel or a
+/// terminated Amend removes the generation. An installed Post or Amend
+/// joins at the back of its price level at its effect time: a price better
+/// than the others' touch has nobody ahead (no touch shift arrived before
+/// the answer), while a join at an occupied level has no identified queue
+/// (no addition law) and is left to the tail. The economic BBO afterwards
+/// includes the own resting orders.
+fn project_answer(
+    state: &joint_fill::State,
+    side: usize,
+    cause: private::AnswerCause,
+    others_bbo_ticks: Option<[i64; 2]>,
+    queue_removal: Option<&super::model::QueueRemovalLaw>,
+    elapsed: Interval,
+    work: &mut dyn SolverWork,
+) -> Result<Option<ProjectedSuccessors>> {
+    let command = state.pending[side].ok_or("joint answer names no command in flight")?;
+    let Some(others) = others_bbo_ticks else {
+        return Ok(None);
+    };
+    if state.deferred.iter().any(Option::is_some) || state.awaiting_receipt.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    for other in 0..2 {
+        if let Some(order) = state.orders[other] {
+            let at_touch = if other == 0 { order.price_ticks >= others[0] } else { order.price_ticks <= others[1] };
+            if !at_touch {
+                return Ok(None);
+            }
+        }
+    }
+    use private::AnswerCause::{Applied, Rejected, Terminated};
+    let effect = match (cause, command.kind) {
+        (Rejected, _) => joint_fill::Effect::Reject,
+        (Applied, joint_fill::CommandKind::Cancel) | (Terminated, _) => joint_fill::Effect::Cancel,
+        (Applied, _) => {
+            let Some(requested) = command.replacement.filter(|requested| requested.lots > 0) else {
+                return Ok(None);
+            };
+            let opposite = state.orders[1 - side].map(|order| order.price_ticks);
+            let improves = if side == 0 {
+                requested.price_ticks > others[0]
+                    && requested.price_ticks < opposite.map_or(others[1], |ask| ask.min(others[1]))
+            } else {
+                requested.price_ticks < others[1]
+                    && requested.price_ticks > opposite.map_or(others[0], |bid| bid.max(others[0]))
+            };
+            if !improves {
+                return Ok(None);
+            }
+            joint_fill::Effect::Replace(joint_fill::Order {
+                key: command.key,
+                price_ticks: requested.price_ticks,
+                ahead: 0,
+                remaining: requested.lots,
+            })
+        }
+    };
+    let Some((thinning, residual)) = queue_thinning(state, queue_removal, elapsed, work)? else {
+        return Ok(None);
+    };
+    let mut rows = Vec::new();
+    for bid_kept in &thinning[0] {
+        for ask_kept in &thinning[1] {
+            let kept = [bid_kept.value, ask_kept.value];
+            let mut next = *state;
+            let mut changes = Vec::new();
+            for other in 0..2 {
+                if let Some(order) = state.orders[other] {
+                    let removed = order.ahead - kept[other];
+                    if removed > 0 {
+                        let change = joint_fill::Change::RemoveAhead {
+                            side: other, price_ticks: order.price_ticks, lots: removed,
+                        };
+                        next.apply_change([state.time; 2], change)?;
+                        changes.push(change);
+                    }
+                }
+            }
+            let resolve = joint_fill::Change::Resolve { side, command: command.id, effect };
+            next.apply_change([state.time; 2], resolve)?;
+            changes.push(resolve);
+            if next.deferred.iter().any(Option::is_some) {
+                return Ok(None);
+            }
+            let Some(successor) = effective_bbo(others, next.orders) else {
+                return Ok(None);
+            };
+            rows.push(ProjectedRow {
+                changes,
+                mass: bid_kept.mass.mul(ask_kept.mass)?.probability()?,
+                successor_bbo_ticks: Some(successor),
+            });
+        }
+    }
+    Ok(Some(ProjectedSuccessors { rows, residual }))
 }
 
 /// Safe duration support by subtraction of two absolute time cells.
@@ -2655,7 +2790,7 @@ mod private_projection_tests {
         let mut work = usize::MAX;
         let rows = project_private_successors(
             &state, Some(&law), Some([100, 102]), cell(RowSource::Deadline, 1_000_000_000), None, None,
-            [0; 2], false, true, &mut work,
+            [0; 2], false, true, false, &mut work,
         ).unwrap().unwrap();
         assert_eq!(rows.rows.len(), 4);
         let p = (-1.0_f64).exp();
@@ -2675,7 +2810,7 @@ mod private_projection_tests {
         // A Funding window before the end leaves working survival to the tail.
         assert!(project_private_successors(
             &state, Some(&law), Some([100, 102]), cell(RowSource::Deadline, 1_000_000_000), None, None,
-            [0; 2], false, false, &mut work,
+            [0; 2], false, false, false, &mut work,
         ).unwrap().is_none());
     }
 
@@ -2694,7 +2829,7 @@ mod private_projection_tests {
         let mut work = usize::MAX;
         let rows = project_private_successors(
             &state, Some(&law), Some([100, 102]), cell(RowSource::Channel(0), 0), Some(trade),
-            Some(Some([99, 102])), [0; 2], false, true, &mut work,
+            Some(Some([99, 102])), [0; 2], false, true, false, &mut work,
         ).unwrap().unwrap();
         assert_eq!(rows.rows.len(), 1);
         let row = &rows.rows[0];
@@ -2715,7 +2850,7 @@ mod private_projection_tests {
         let trade = PublicTradeSupport { resting_side: 0, quantity: (2, Some(2)), aligned: None };
         assert!(project_private_successors(
             &working(1, 3), Some(&law), Some([100, 102]), cell(RowSource::Channel(0), 0), Some(trade),
-            Some(Some([99, 102])), [0; 2], false, true, &mut work,
+            Some(Some([99, 102])), [0; 2], false, true, false, &mut work,
         ).unwrap().is_none());
         // A held position after a successor without X goes to the tail; a
         // flat settled state keeps the absent X.
@@ -2724,19 +2859,394 @@ mod private_projection_tests {
         held.inventory = 2;
         assert!(project_private_successors(
             &held, None, Some([100, 102]), cell(RowSource::Shift(0), 0), None, Some(None),
-            [0; 2], false, true, &mut work,
+            [0; 2], false, true, false, &mut work,
         ).unwrap().is_none());
         held.inventory = 0;
         assert!(project_private_successors(
             &held, None, Some([100, 102]), cell(RowSource::Shift(0), 0), None, Some(None),
-            [0; 2], false, true, &mut work,
+            [0; 2], false, true, false, &mut work,
         ).unwrap().is_some());
         // An order behind the touch has no identified queue law.
         let mut behind = working(1, 1);
         behind.orders[0].as_mut().unwrap().price_ticks = 99;
         assert!(project_private_successors(
             &behind, Some(&law), Some([100, 102]), cell(RowSource::Deadline, 1), None, None,
-            [0; 2], false, true, &mut work,
+            [0; 2], false, true, false, &mut work,
         ).unwrap().is_none());
+    }
+
+    fn pending(kind: joint_fill::CommandKind, generation: u64, price_ticks: i64, lots: u64) -> joint_fill::PendingCommand {
+        joint_fill::PendingCommand {
+            id: 7,
+            kind,
+            key: OrderKey { id: 1, generation },
+            replacement: (kind != joint_fill::CommandKind::Cancel)
+                .then_some(joint_fill::RequestedOrder { price_ticks, lots }),
+        }
+    }
+
+    #[test]
+    fn installed_post_inside_the_spread_joins_with_nobody_ahead() {
+        let mut work = usize::MAX;
+        let mut state = working(0, 1);
+        state.orders = [None; 2];
+        state.pending[0] = Some(pending(joint_fill::CommandKind::Post, 1, 101, 2));
+        let elapsed = Interval::point(0.0);
+        let installed = project_answer(
+            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, elapsed, &mut work,
+        ).unwrap().unwrap();
+        assert_eq!(installed.rows.len(), 1);
+        let row = &installed.rows[0];
+        assert_eq!(row.successor_bbo_ticks, Some([101, 102]));
+        let mut next = state;
+        for &change in &row.changes {
+            next.apply_for_test(change);
+        }
+        let order = next.orders[0].unwrap();
+        assert_eq!((order.price_ticks, order.ahead, order.remaining), (101, 0, 2));
+        assert!(next.settled() || next.pending == [None; 2]);
+        // A refusal leaves the book as it was.
+        let refused = project_answer(
+            &state, 0, private::AnswerCause::Rejected, Some([100, 102]), None, elapsed, &mut work,
+        ).unwrap().unwrap();
+        assert_eq!(refused.rows[0].successor_bbo_ticks, Some([100, 102]));
+        // Joining an occupied level has no identified queue.
+        state.pending[0] = Some(pending(joint_fill::CommandKind::Post, 1, 100, 2));
+        assert!(project_answer(
+            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, elapsed, &mut work,
+        ).unwrap().is_none());
+    }
+
+    #[test]
+    fn applied_cancel_of_the_own_best_bid_returns_x_to_the_others_touch() {
+        let mut work = usize::MAX;
+        let mut state = working(0, 1);
+        state.orders[0].as_mut().unwrap().price_ticks = 101;
+        state.economic_bbo_atoms = Some([101, 102]);
+        state.pending[0] = Some(pending(joint_fill::CommandKind::Cancel, 1, 0, 0));
+        let cancelled = project_answer(
+            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, Interval::point(0.0), &mut work,
+        ).unwrap().unwrap();
+        let row = &cancelled.rows[0];
+        assert_eq!(row.successor_bbo_ticks, Some([100, 102]));
+        let mut next = state;
+        for &change in &row.changes {
+            next.apply_for_test(change);
+        }
+        assert!(next.orders[0].is_none() && next.settled());
+    }
+}
+
+/// End-to-end reads of the shared kernel from a real Core cut (#407 A1
+/// completion conditions): flat, held inventory, an existing order, two
+/// sided quotes, a partly filled order and a Post in flight, each through
+/// `InventoryReview::live` and `economic_core_review_from`.
+#[cfg(test)]
+mod end_to_end_tests {
+    use super::*;
+    use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw, Parameters};
+    use super::super::model::{
+        CalibrationInformation, CommandOperation, ConfirmationLatencyLaw, ConfirmationLatencyPoint,
+        ExecutionEvidence, ExecutionLaw, FeeResidualLaw, MarketFeature, MarketSupport, QueueRemovalEvidence,
+        QueueRemovalLaw, Watermark,
+    };
+
+    const NOW: u64 = 1_000_000_000_000;
+    const REVIEW: u64 = NOW + 1_000_000_000;
+    const OPERATING_END: u64 = NOW + 10_000_000_000;
+
+    fn hex(c: char) -> String {
+        std::iter::repeat_n(c, 64).collect()
+    }
+
+    fn watermark() -> Watermark {
+        Watermark { sequence: 1, chain_sha256: hex('0') }
+    }
+
+    fn channel(kind: EventKind) -> Channel {
+        Channel {
+            kind, cap: 0.5, weights: vec![0.0], mark_scale: 1.0,
+            marks: MarkLaw {
+                bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 0.6 }],
+                tail_start: 2, tail_probability: 0.4, tail_success: 0.5, tail_offset: 0,
+            },
+        }
+    }
+
+    fn market_law() -> MarketLaw {
+        MarketLaw {
+            time_origin_ns: 0,
+            instrument: "pair".into(),
+            parameters: Parameters {
+                beta: vec![1.0],
+                excitation: vec![vec![vec![0.2], vec![0.1]], vec![vec![0.1], vec![0.2]]],
+                channels: vec![channel(EventKind::ConsumeBid), channel(EventKind::ConsumeAsk)],
+            },
+            parameters_sha256: hex('a'),
+            features: vec![MarketFeature::Intercept],
+            trained_through: watermark(),
+            qualification: None,
+            memory_initialization: None,
+            memory_initialization_bound: None,
+        }
+    }
+
+    fn latency_point(seconds: f64, point: f64) -> ConfirmationLatencyPoint {
+        ConfirmationLatencyPoint { seconds, point, mean_seconds: seconds, variance: 0.0 }
+    }
+
+    fn execution_law() -> ExecutionLaw {
+        let mut latency = ConfirmationLatencyLaw::default();
+        for operation in 0..3 {
+            latency.answered[operation] = vec![latency_point(0.05, 0.5), latency_point(0.2, 0.9), latency_point(2.0, 1.0)];
+        }
+        let information = CalibrationInformation {
+            prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0,
+            forgetting_per_second: 0.0, labels: 0,
+        };
+        ExecutionLaw {
+            queue_removal: Some(QueueRemovalLaw {
+                per_lot_second: [0.5; 2],
+                ahead_odds: 1.0,
+                evidence: QueueRemovalEvidence {
+                    entry_cohorts: std::sync::Arc::from(Vec::new()),
+                    removed_lots: [0.0; 2], lot_seconds: [0.0; 2],
+                    reached_generations: 0, unreached_generations: 0, informative_generations: 0,
+                    odds_score: 0.0, odds_information: 0.0, information,
+                },
+            }),
+            fee_residual: FeeResidualLaw::ZERO,
+            confirmation_latency: Some(latency),
+            evidence: ExecutionEvidence {
+                attempts: 0, fills: 0, partial_fills: 0, cancels: 0, rejections: 0,
+                exposure_seconds: 0.0, touch_shifts: [10, 10], touch_shift_up: [5, 5],
+                touch_exposure_seconds: 100.0, tracked_orders: 0, through: watermark(),
+            },
+        }
+    }
+
+    fn support() -> MarketSupport {
+        MarketSupport {
+            minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 90, maximum_mark_ticks: 112,
+            maximum_market_age_ns: u64::MAX, maximum_order_lots: 10, maximum_inventory_lots: 10,
+        }
+    }
+
+    fn touch() -> super::super::market::Touch {
+        super::super::market::Touch {
+            bid_ticks: 100, ask_ticks: 102, depth_lots: [5, 5], next_gap_ticks: [1, 1], next_depth_lots: [5, 5],
+            mark_ticks: Interval::point(101.0), mark_floor_ticks: 101, margin_mark_atoms: 101,
+        }
+    }
+
+    fn order(id: u64, side: i8, price_ticks: i64, remaining: i64, ahead: i64, filled: i64) -> super::super::execution::OrderBelief {
+        super::super::execution::OrderBelief {
+            order_id: id, generation: 1, side, price_ticks, remaining_lots: remaining,
+            queue_ahead_lots: Some(Interval::point(ahead as f64)),
+            same_level_ahead_lots: Some(ahead),
+            conditioned_effect_ms: None,
+            queue_ahead: Some(super::super::execution::QueueBelief::point(ahead)),
+            queue_track: None, queue_entry: None, amend_entry: None, queue_entering: false,
+            filled_lots: filled, resting: true, command_pending: false, reduce_only: false,
+        }
+    }
+
+    struct Facts {
+        contract: crate::contracts::Contract,
+        mark: crate::facts::OfficialMark,
+        risk: super::super::mark_risk::OfficialMarkRiskEvidence,
+        funding: super::super::snapshot::HorizonFundingEvidence,
+        book: crate::facts::Book,
+        ticker: crate::facts::Ticker,
+        law: MarketLaw,
+        execution: ExecutionLaw,
+        support: MarketSupport,
+    }
+
+    fn facts(own_at_touch: [i64; 2]) -> Facts {
+        let mut contract = joint_fill::tests::test_contract();
+        contract.price_band = Some(crate::rules::PriceBand { multiplier_up: 110, multiplier_down: 90, multiplier_decimals: 2 });
+        let units = contract.limits.units.clone();
+        let mut book = crate::facts::Book::new(units, 100).unwrap();
+        book.bids.insert(100, 5 + own_at_touch[0]);
+        book.bids.insert(99, 5);
+        book.asks.insert(102, 5 + own_at_touch[1]);
+        book.asks.insert(103, 5);
+        book.coverage = Some(crate::facts::Coverage { bid_floor: 90, ask_ceiling: 112 });
+        book.receive_ns = NOW;
+        book.invalid = None;
+        Facts {
+            contract,
+            mark: crate::facts::OfficialMark::from_venue(101, 0, 0, NOW).unwrap(),
+            risk: super::super::mark_risk::OfficialMarkRiskEvidence {
+                through: watermark(),
+                conditional_law_sha256: hex('b'),
+                future_domain_evidence_sha256: hex('c'),
+                market_parameters_sha256: hex('a'),
+                tick_atoms: 1,
+                valid_from_ns: NOW,
+                operating_end_ns: OPERATING_END,
+                variation: super::super::mark_risk::MarkVariation::ZERO,
+                receipt_pairs: Vec::new(),
+                depth_transitions: Vec::new(),
+                price_response: None,
+                price_response_unavailable: Some("no attributed price change in the test law".into()),
+            },
+            funding: super::super::snapshot::HorizonFundingEvidence {
+                through: watermark(),
+                model_sha256: hex('d'), authorization_sha256: hex('e'), schedule_sha256: hex('f'),
+                first_excluded_earliest_ns: OPERATING_END + 1,
+                valuation_cut_sha256: hex('1'),
+                operating_end_ns: OPERATING_END,
+                valid_until_ns: OPERATING_END,
+                settlements: Vec::new(),
+            },
+            book,
+            ticker: crate::facts::Ticker {
+                bid: 100, bid_quantity: 5 + own_at_touch[0], ask: 102, ask_quantity: 5 + own_at_touch[1], receive_ns: NOW,
+            },
+            law: market_law(),
+            execution: execution_law(),
+            support: support(),
+        }
+    }
+
+    fn cut<'a>(
+        facts: &'a Facts,
+        inventory: i64,
+        orders: Vec<super::super::execution::OrderBelief>,
+        pending: Vec<super::super::select::PendingCommand>,
+    ) -> super::super::select::ControlInputs<'a> {
+        super::super::select::ControlInputs {
+            now_ns: NOW,
+            official_mark: &facts.mark,
+            operating_end_ns: OPERATING_END,
+            official_mark_risk: Some(&facts.risk),
+            funding_horizon: Some(&facts.funding),
+            mark_domain_ticks: Interval::new(96.0, 106.0).unwrap(),
+            inventory_lots: inventory,
+            touch: touch(),
+            economic_bbo: Some(&facts.ticker),
+            venue_passive_touch_atoms: None,
+            venue_quote_bounds_atoms: None,
+            book: &facts.book,
+            contract: &facts.contract,
+            tick_atoms: 1,
+            lot_atoms: 1,
+            memory_h: vec![vec![0.0], vec![0.0]],
+            features: vec![1.0],
+            own_price_bounds: orders.iter().map(|order| (order.side, order.price_ticks)).collect(),
+            orders,
+            pending,
+            reachable_inventory_lots: [-10, 10],
+            unallocated: Ok([0, 0]),
+            terminal_obligations_covered: true,
+            bid_lots: Some(10),
+            ask_lots: Some(10),
+            amend_allowed: true,
+            cancel_allowed: true,
+            money_per_lot_tick: 0.01,
+            request_headroom: 10,
+            request_windows: Err("no request windows in the test cut".into()),
+            funding_review_limit_ns: OPERATING_END,
+            next_funding_settlement_ms: 0,
+            funding_time_support_ns: [OPERATING_END + 1, OPERATING_END + 2],
+            seconds_to_expiry: 1.0e6,
+            next_order_id: 10,
+            next_command_id: 10,
+        }
+    }
+
+    fn review(facts: &Facts, cut: &super::super::select::ControlInputs<'_>) -> Result<joint_fill::TerminalLaw> {
+        let input = KernelInput {
+            now_ns: NOW,
+            law: &facts.law,
+            execution: &facts.execution,
+            memory_h: &cut.memory_h,
+            features: &cut.features,
+            touch: cut.touch.clone(),
+            horizon_seconds: 1.0,
+            price_response: None,
+            market_support: &facts.support,
+        };
+        let mut work = 2_000_000_usize;
+        let kernel = InventoryReview::live(&input, OPERATING_END, REVIEW, &mut work)?;
+        kernel.economic_core_review_from(
+            cut, &input, None, joint_fill::ReviewBoundary { scheduled_ns: REVIEW },
+            &mut EconomicPublicPartitions::default(), &mut work,
+        )
+    }
+
+    fn check(law: &joint_fill::TerminalLaw) -> super::super::reward::ValueVector {
+        let value = law.economics().expect("economic law").clone();
+        for interval in [value.profit, value.running_risk] {
+            assert!(interval.lower.is_finite() && interval.upper.is_finite(), "{value:?}");
+        }
+        // Running risk is a second moment: its enclosure may reach below 0
+        // only by outward rounding of an exact 0.
+        assert!(value.running_risk.upper >= 0.0 && value.running_risk.lower > -f64::EPSILON, "{value:?}");
+        value
+    }
+
+    #[test]
+    fn flat_cut_is_valued_exactly_flat() {
+        let facts = facts([0, 0]);
+        let law = review(&facts, &cut(&facts, 0, Vec::new(), Vec::new())).unwrap();
+        let value = check(&law);
+        // Public paths past the work budget stay in the tail with their
+        // mass; with no exposure the tail is worth exactly nothing.
+        assert_eq!(value.profit, Interval::point(0.0));
+        assert_eq!(value.running_risk.upper, 0.0);
+        assert!(law.unresolved_probability.upper <= 1.0);
+    }
+
+    #[test]
+    fn held_inventory_is_valued_on_the_declared_x_support() {
+        let facts = facts([0, 0]);
+        let law = review(&facts, &cut(&facts, 2, Vec::new(), Vec::new())).unwrap();
+        let value = check(&law);
+        // Survival keeps X; prints without an aligned BBO go to the bounded
+        // tail on X ∈ [86, 116] (band 91..111 widened by half of 10 ticks).
+        assert!(value.profit.contains(0.0));
+        assert!(value.profit.lower >= -2.0 * 15.0 - 1e-9 && value.profit.upper <= 2.0 * 15.0 + 1e-9, "{value:?}");
+        assert!(law.unresolved_probability.upper > 0.0);
+    }
+
+    #[test]
+    fn existing_order_two_sided_quotes_and_partial_fill() {
+        // A bid with 2 lots ahead at the touch.
+        let facts1 = facts([3, 0]);
+        let law = review(&facts1, &cut(&facts1, 0, vec![order(1, 1, 100, 3, 2, 0)], Vec::new())).unwrap();
+        check(&law);
+        // The survival branch thins the queue ahead: positions 0, 1 and 2 remain.
+        let aheads: std::collections::BTreeSet<u64> = law.states.keys()
+            .filter_map(|state| state.orders[0].map(|order| order.ahead)).collect();
+        assert!(aheads.len() > 1, "{aheads:?}");
+        // Two-sided quotes, the ask partly filled before the cut.
+        let facts2 = facts([3, 2]);
+        let law = review(&facts2, &cut(
+            &facts2, -1, vec![order(1, 1, 100, 3, 2, 0), order(2, -1, 102, 2, 1, 1)], Vec::new(),
+        )).unwrap();
+        check(&law);
+        assert!(law.states.keys().any(|state| state.orders == [None; 2] || state.orders.iter().all(Option::is_some)));
+    }
+
+    #[test]
+    fn post_in_flight_competes_with_the_market() {
+        let facts = facts([0, 0]);
+        let post = super::super::select::PendingCommand {
+            command_id: 5, order_id: 3, operation: CommandOperation::Post, side: 1,
+            booked_filled_lots: 0, fully_filled_generation: None, order_generation: 1, new_generation: None,
+            decision_ns: NOW - 10_000_000, attempted_ns: Some(NOW - 9_000_000), sent_ns: Some(NOW - 8_000_000),
+            waiting_after_ack: None, post: Some((1, 101, 2)), amend: None,
+        };
+        let law = review(&facts, &cut(&facts, 0, Vec::new(), vec![post])).unwrap();
+        check(&law);
+        // Some paths install the bid inside the spread with nobody ahead,
+        // some refuse it, some leave it in flight at the review.
+        let installed = law.states.keys().any(|state| state.orders[0].is_some_and(|order| order.price_ticks == 101 && order.ahead == 0));
+        let resolved_empty = law.states.keys().any(|state| state.orders[0].is_none() && state.pending[0].is_none());
+        let in_flight = law.states.keys().any(|state| state.pending[0].is_some());
+        assert!(installed && resolved_empty && in_flight, "{installed} {resolved_empty} {in_flight}");
     }
 }

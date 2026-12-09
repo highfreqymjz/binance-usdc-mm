@@ -239,6 +239,12 @@ impl PendingCommand {
 }
 
 impl State {
+    /// Apply one change outside a propagation, for successor producers
+    /// that need the private coordinates a change leaves.
+    pub(crate) fn apply_change(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<Fill>> {
+        self.apply(time_support, change)
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_for_test(&mut self, change: Change) {
         self.apply([self.time; 2], change).expect("valid joint test change");
@@ -804,45 +810,16 @@ pub(crate) struct UnresolvedPath {
 }
 
 impl UnresolvedPath {
-    pub(crate) fn replacement_excluded(self, side: usize) -> bool {
-        self.replacement_receipt_by_ns(side).is_some()
-    }
-
-    fn command_receipt(self, side: usize) -> Option<super::CommandReceipt> {
-        match self.reason {
-            StopReason::UnidentifiedSupport { public, .. } => public.receipts[side],
-            _ => None,
-        }
-    }
-
     pub(super) fn deadline_ns(self) -> u64 {
         Stopping { operating_end_ns: self.operating_end_ns, boundary: self.boundary }.horizon()
     }
 
-    fn receipt_by_deadline(self, side: usize) -> Option<super::CommandReceipt> {
-        self.command_receipt(side).filter(|receipt| receipt.window_ns[1] <= self.deadline_ns())
-    }
-
-    pub(crate) fn replacement_receipt_by_ns(self, side: usize) -> Option<u64> {
-        // A rejected, never-installed replacement cannot fill anywhere
-        // on this path, even if its rejection receipt is still pending.
-        self.command_receipt(side)
-            .filter(|receipt| receipt.outcome != CommandOutcome::Installed)
-            .map(|receipt| receipt.window_ns[1])
-    }
-
-    pub(crate) fn previous_generation_ends_by_ns(self, side: usize) -> Option<u64> {
-        self.receipt_by_deadline(side)
-            .filter(|receipt| receipt.outcome != CommandOutcome::Rejected)
-            .map(|receipt| receipt.window_ns[1])
-    }
-
+    /// Every fill the state's working order, command in flight and
+    /// retained waiting intent can still produce on this unread path. The
+    /// answer of a command in flight is an explicit successor of the
+    /// propagation, so an unread path keeps the whole command support.
     pub(crate) fn remaining_fill_capacity(self, state: &State, side: usize) -> Result<u64> {
-        let active = if self.replacement_excluded(side) {
-            state.orders[side].map_or(0, |order| order.remaining)
-        } else {
-            state.active_fill_capacity(side)?
-        };
+        let active = state.active_fill_capacity(side)?;
         let waiting = self.retained_deferred(state)[side].and_then(|deferred| deferred.command.replacement)
             .map_or(0, |requested| requested.lots);
         active.checked_add(waiting).ok_or_else(|| "joint deferred fill support overflow".into())
@@ -850,25 +827,14 @@ impl UnresolvedPath {
 
     pub(crate) fn retained_deferred(self, state: &State) -> [Option<DeferredCommand>; 2] {
         let mut constrained = *state;
-        for receipt in (0..2).filter_map(|side| self.command_receipt(side)) {
-            if receipt.outcome == CommandOutcome::Rejected {
-                constrained.resolve_dependencies(receipt.command, false);
-            }
-        }
-        if self.deadline_ns() == self.operating_end_ns {
-            // A Maker intent that still needs an ACK occurring at or after
-            // the exclusive send deadline cannot become a venue order.
+        if self.deadline_ns() == self.operating_end_ns && self.incoming_ns[0] >= self.operating_end_ns {
+            // A Maker intent that still needs an ACK at or after the
+            // exclusive send deadline cannot become a venue order.
             // Rejecting its dependency chain here affects only the valued
             // set of possible sends. Core retains its own command state.
             for side in 0..constrained.deferred.len() {
                 let Some(waiting) = constrained.deferred[side] else { continue };
-                let misses_send_window = waiting.command.kind != CommandKind::Cancel
-                    && (self.incoming_ns[0] >= self.operating_end_ns
-                        || (0..2).filter_map(|side| self.command_receipt(side)).any(|receipt| {
-                            waiting.after_ack.contains(&receipt.command)
-                                && receipt.window_ns[0] >= self.operating_end_ns
-                        }));
-                if misses_send_window {
+                if waiting.command.kind != CommandKind::Cancel {
                     constrained.deferred[side] = None;
                     constrained.resolve_dependencies(waiting.command.id, false);
                 }
@@ -1133,7 +1099,6 @@ impl TerminalLaw {
                     trade: None,
                     depth_history_matches_cut: false,
                     mark_history_matches_cut: false,
-                    receipts: public.receipts,
                     resource_limited: false,
                 },
             };
@@ -2230,7 +2195,7 @@ fn propagate_until(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn start() -> State {
@@ -2255,7 +2220,7 @@ mod tests {
         }
     }
 
-    fn test_contract() -> Contract {
+    pub(crate) fn test_contract() -> Contract {
         use crate::contracts::{AccountPolicy, Capabilities, FeeSchedule, MarginMode, PositionMode};
         use crate::joint::controller::Identity;
         use crate::rules::{LimitRules, Units};

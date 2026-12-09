@@ -257,17 +257,16 @@ enum CauseLaw<'a> {
 }
 
 /// Competing-risk answer clock of one command (final design §6, "已在途命令
-/// 的条件时钟与误差"): per cause cumulative incidence from the decision cut,
-/// conditional on no answer at the age `a` the conditioning state was read,
-/// G_a,c(t) = (F_c(t) − F_c(a)) / S(a) with the common survival S = 1 − ΣF_c.
-/// The published CDF error d enters every incidence, and the ratio is
+/// 的条件时钟与误差"): per cause cumulative incidence F_c from the decision
+/// cut, read conditional on no answer at the time t_in the conditioning
+/// state was reached, G_c(t) = (F_c(t) − F_c(t_in)) / S(t_in) with the
+/// common survival S = 1 − ΣF_c. The published CDF error d enters every
+/// incidence, t_in ranges over its whole time support, and each ratio is
 /// enclosed at its joint extremes; no cause is normalized on its own. No
-/// positive lower bound of S(a) leaves the clock Unknown.
+/// positive lower bound of S(t_in) leaves the clock Unknown.
 pub(crate) struct CommandClock<'a> {
     law: CauseLaw<'a>,
     decision_ns: u64,
-    /// Survival to the conditioning state, an enclosure.
-    survival_at_start: Interval,
 }
 
 impl<'a> CommandClock<'a> {
@@ -275,7 +274,6 @@ impl<'a> CommandClock<'a> {
         latency: &'a ConfirmationLatencyLaw,
         operation: CommandOperation,
         decision_ns: u64,
-        conditioned_ns: u64,
     ) -> Result<Self> {
         let index = match operation {
             CommandOperation::Post => 0,
@@ -321,21 +319,13 @@ impl<'a> CommandClock<'a> {
             };
             CauseLaw::Resolution { answered, error: error[index], causes, exact }
         };
-        if conditioned_ns < decision_ns {
-            return Err("command clock read before its decision".into());
-        }
-        let mut clock = Self { law, decision_ns, survival_at_start: Interval::point(1.0) };
-        let age = clock.seconds(conditioned_ns);
-        let survival = Interval::point(1.0).sub(clock.answered_by(age)?)?.probability()?;
-        if survival.lower <= 0.0 {
-            return Err("Unknown: in-flight command has no positive survival lower bound".into());
-        }
-        clock.survival_at_start = survival;
-        Ok(clock)
+        Ok(Self { law, decision_ns })
     }
 
-    fn seconds(&self, at_ns: u64) -> f64 {
-        (at_ns - self.decision_ns) as f64 / 1e9
+    fn seconds(&self, at_ns: u64) -> Result<f64> {
+        at_ns.checked_sub(self.decision_ns)
+            .map(|ns| ns as f64 / 1e9)
+            .ok_or_else(|| "command clock read before its decision".into())
     }
 
     /// The published point CDF at `seconds` with its error: the value at
@@ -349,8 +339,9 @@ impl<'a> CommandClock<'a> {
         Interval::new((point - error).max(0.0), (point + error).min(1.0))
     }
 
-    /// Unconditional probability of any answer by `seconds` after the cut.
-    fn answered_by(&self, seconds: f64) -> Result<Interval> {
+    /// Unconditional probability of any answer by `at_ns`.
+    fn answered_by(&self, at_ns: u64) -> Result<Interval> {
+        let seconds = self.seconds(at_ns)?;
         match &self.law {
             CauseLaw::Incidences(causes) => {
                 let mut total = Interval::point(0.0);
@@ -363,38 +354,70 @@ impl<'a> CommandClock<'a> {
         }
     }
 
-    /// Conditional survival (no answer) at `at_ns`.
-    pub(crate) fn survival(&self, at_ns: u64) -> Result<Interval> {
-        if at_ns < self.decision_ns {
-            return Err("command clock read before its decision".into());
-        }
-        let surviving = Interval::point(1.0).sub(self.answered_by(self.seconds(at_ns))?)?.probability()?;
-        ratio(surviving, self.survival_at_start)
+    fn unconditional_survival(&self, at_ns: u64) -> Result<Interval> {
+        Interval::point(1.0).sub(self.answered_by(at_ns)?)?.probability()
     }
 
-    /// Conditional probability of each possible cause answering in
-    /// (from_ns, to_ns]. Causes with no support are omitted.
-    pub(crate) fn cause_in(&self, from_ns: u64, to_ns: u64) -> Result<Vec<(AnswerCause, Interval)>> {
-        if to_ns < from_ns || from_ns < self.decision_ns {
+    /// S(t_in) over the incoming time support: S is nonincreasing.
+    fn denominator(&self, incoming_ns: [u64; 2]) -> Result<Interval> {
+        if incoming_ns[0] > incoming_ns[1] {
+            return Err("invalid command clock conditioning support".into());
+        }
+        let late = self.unconditional_survival(incoming_ns[1])?;
+        let early = self.unconditional_survival(incoming_ns[0])?;
+        let denominator = Interval::new(late.lower, early.upper)?;
+        if denominator.lower <= 0.0 {
+            return Err("Unknown: in-flight command has no positive survival lower bound".into());
+        }
+        Ok(denominator)
+    }
+
+    /// P(no answer by `at_ns` | no answer at t_in), t_in in `incoming_ns`.
+    pub(crate) fn survival_given(&self, incoming_ns: [u64; 2], at_ns: u64) -> Result<Interval> {
+        let denominator = self.denominator(incoming_ns)?;
+        let late = self.unconditional_survival(at_ns.max(incoming_ns[1]))?;
+        let early = self.unconditional_survival(at_ns.max(incoming_ns[0]))?;
+        ratio(Interval::new(late.lower, early.upper)?, denominator)
+    }
+
+    /// The conditional survival over a window [a, b]: between its values
+    /// at the two ends.
+    pub(crate) fn survival_over(&self, incoming_ns: [u64; 2], window_ns: [u64; 2]) -> Result<Interval> {
+        let end = self.survival_given(incoming_ns, window_ns[1])?;
+        let start = self.survival_given(incoming_ns, window_ns[0])?;
+        Interval::new(end.lower, start.upper)
+    }
+
+    /// P(cause answers in (a, b] | no answer at t_in) for every possible
+    /// cause, t_in in `incoming_ns` and a ≥ the first incoming time.
+    pub(crate) fn causes_given(&self, incoming_ns: [u64; 2], window_ns: [u64; 2]) -> Result<Vec<(AnswerCause, Interval)>> {
+        let [a, b] = window_ns;
+        if b < a || a < incoming_ns[0] {
             return Err("invalid command clock window".into());
         }
-        let (from, to) = (self.seconds(from_ns), self.seconds(to_ns));
+        let denominator = self.denominator(incoming_ns)?;
+        let (from_late, from_early, to) = (
+            self.seconds(a.max(incoming_ns[1]).min(b))?,
+            self.seconds(a)?,
+            self.seconds(b)?,
+        );
+        // The answers after t_in up to b: at least F(b) − F(max(a, last
+        // incoming)), at most F(b) − F(a).
         let increment = |points: &[ConfirmationLatencyPoint], error: f64| -> Result<Interval> {
-            // Both ends carry the same published error: the increment of
-            // the true law lies within the difference of the enclosures.
-            let start = Self::incidence(points, from, error)?;
             let end = Self::incidence(points, to, error)?;
-            end.sub(start)?.max(Interval::point(0.0)).probability()
+            let least = end.lower - Self::incidence(points, from_late, error)?.upper;
+            let most = end.upper - Self::incidence(points, from_early, error)?.lower;
+            Interval::new(least.max(0.0), most.max(0.0))?.probability()
         };
         let mut out = Vec::new();
         match &self.law {
             CauseLaw::Incidences(causes) => {
                 for (cause, points, error) in causes {
-                    out.push((*cause, ratio(increment(points, *error)?, self.survival_at_start)?));
+                    out.push((*cause, ratio(increment(points, *error)?, denominator)?));
                 }
             }
             CauseLaw::Resolution { answered, error, causes, exact } => {
-                let resolved = ratio(increment(answered, *error)?, self.survival_at_start)?;
+                let resolved = ratio(increment(answered, *error)?, denominator)?;
                 for cause in causes {
                     let mass = if *exact { resolved } else { Interval::new(0.0, resolved.upper)? };
                     out.push((*cause, mass));
@@ -486,12 +509,13 @@ mod tests {
         law.rejected[0] = Some(vec![point(1.0, 0.1), point(2.0, 0.2)]);
         law.answered[0] = vec![point(1.0, 0.4), point(2.0, 0.8)];
         law.basis[0].outcome_share_known = true;
-        let clock = CommandClock::new(&law, CommandOperation::Post, 0, 1_000_000_000).unwrap();
-        let causes = clock.cause_in(1_000_000_000, 2_000_000_000).unwrap();
+        let clock = CommandClock::new(&law, CommandOperation::Post, 0).unwrap();
+        let at = [1_000_000_000; 2];
+        let causes = clock.causes_given(at, [1_000_000_000, 2_000_000_000]).unwrap();
         let applied = causes.iter().find(|cause| cause.0 == AnswerCause::Applied).unwrap().1;
         let rejected = causes.iter().find(|cause| cause.0 == AnswerCause::Rejected).unwrap().1;
         assert!(applied.contains(0.3 / 0.6) && rejected.contains(0.1 / 0.6), "{applied:?} {rejected:?}");
-        assert!(clock.survival(2_000_000_000).unwrap().contains(0.2 / 0.6));
+        assert!(clock.survival_given(at, 2_000_000_000).unwrap().contains(0.2 / 0.6));
     }
 
     #[test]
@@ -501,14 +525,32 @@ mod tests {
         law.answered[0] = vec![point(1.0, 0.5)];
         law.basis[1].rejection_source = crate::control::model::ShareSource::StructuralNoCancelRefusal;
         law.basis[1].rejection_share = Some(0.0);
-        let cancel = CommandClock::new(&law, CommandOperation::Cancel, 0, 0).unwrap();
-        let causes = cancel.cause_in(0, 1_000_000_000).unwrap();
+        let cancel = CommandClock::new(&law, CommandOperation::Cancel, 0).unwrap();
+        let causes = cancel.causes_given([0; 2], [0, 1_000_000_000]).unwrap();
         assert_eq!(causes, vec![(AnswerCause::Applied, causes[0].1)]);
         assert!(causes[0].1.contains(0.5) && causes[0].1.lower > 0.0);
-        let post = CommandClock::new(&law, CommandOperation::Post, 0, 0).unwrap();
-        for (_, mass) in post.cause_in(0, 1_000_000_000).unwrap() {
+        let post = CommandClock::new(&law, CommandOperation::Post, 0).unwrap();
+        for (_, mass) in post.causes_given([0; 2], [0, 1_000_000_000]).unwrap() {
             assert_eq!(mass.lower, 0.0);
             assert!(mass.upper >= 0.5);
         }
+    }
+
+    #[test]
+    fn conditioning_over_an_incoming_support_encloses_both_ends() {
+        // Resolution clock R: 0.2 by 1 s, 0.5 by 2 s, 0.9 by 3 s (Post, no
+        // own answer: each outcome keeps [0, ΔR]).
+        let mut law = ConfirmationLatencyLaw::default();
+        law.answered[0] = vec![point(1.0, 0.2), point(2.0, 0.5), point(3.0, 0.9)];
+        let clock = CommandClock::new(&law, CommandOperation::Post, 0).unwrap();
+        let incoming = [1_000_000_000, 2_000_000_000];
+        // No answer by 3 s given none at t_in ∈ [1, 2]: 0.1/0.8 or 0.1/0.5.
+        let survival = clock.survival_given(incoming, 3_000_000_000).unwrap();
+        assert!(survival.contains(0.1 / 0.8) && survival.contains(0.1 / 0.5), "{survival:?}");
+        // Answers in (2, 3]: 0.4/0.8 at t_in = 1, 0.4/0.5 at t_in = 2.
+        for (_, mass) in clock.causes_given(incoming, [2_000_000_000, 3_000_000_000]).unwrap() {
+            assert!(mass.upper >= 0.4 / 0.5 && mass.lower == 0.0, "{mass:?}");
+        }
+        assert!(clock.survival_over(incoming, [2_000_000_000, 3_000_000_000]).unwrap().contains(1.0));
     }
 }
