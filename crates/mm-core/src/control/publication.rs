@@ -186,6 +186,38 @@ pub(crate) struct PublishedValue {
     pub operating_end_ns: u64,
     /// Accepted improvement rounds.
     pub improvements: usize,
+    /// The reference proposals' weights on the final evaluation (§5.3),
+    /// when they were computed.
+    pub proposal_weights: Option<ProposalWeights>,
+}
+
+/// How the reference proposals were weighed (§5.3, maintainer 12-09):
+/// bands with actual arrival-flux weights, bands that fell back to the
+/// conditional point law (the forward law did not complete within its
+/// cap), and the largest L1 occupancy error of a weighed band (seconds ×
+/// probability; weights rank proposals only and never enter ε_num).
+/// Journaled with the release for the live measurement (A4).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalWeights {
+    pub(crate) bands: usize,
+    pub(crate) fallback_bands: usize,
+    pub(crate) occupancy_error: f64,
+}
+
+impl ProposalWeights {
+    fn of(weights: &[Option<(Vec<f64>, f64)>]) -> Self {
+        let fallback_bands = weights.iter().filter(|band| band.is_none()).count();
+        let occupancy_error = weights.iter().flatten().map(|(_, error)| *error).fold(0.0_f64, f64::max);
+        Self { bands: weights.len(), fallback_bands, occupancy_error }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.fallback_bands > self.bands || !(self.occupancy_error.is_finite() && self.occupancy_error >= 0.0) {
+            return Err("invalid proposal weights record".into());
+        }
+        Ok(())
+    }
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -219,6 +251,7 @@ impl PublishedValue {
             constraints: constraints.clone(),
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
+            proposal_weights: self.proposal_weights,
             condition_partition: condition_partition.clone(),
             command_phases,
             reference: self.bands.first()
@@ -262,6 +295,8 @@ pub struct ReleasedTable {
     pub(crate) constraints: super::reward::OperatingConstraints,
     pub(crate) operating_end_ns: u64,
     pub(crate) improvements: usize,
+    /// How the release's reference proposals were weighed (§5.3).
+    pub(crate) proposal_weights: Option<ProposalWeights>,
     /// The proved reference policy in force from the release's start (its
     /// first band): where the next release of the same model starts
     /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
@@ -339,6 +374,9 @@ impl ReleasedTable {
         use super::kernel::generator::FEATURES;
         let n = self.leaves.len();
         self.constraints.validate()?;
+        if let Some(weights) = &self.proposal_weights {
+            weights.validate()?;
+        }
         if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
             || self.leaves.iter().any(|leaf| leaf.lower.len() != FEATURES || leaf.upper.len() != FEATURES
                 || leaf.lower.iter().chain(&leaf.upper).flatten().any(|bound| !bound.is_finite()))
@@ -643,7 +681,7 @@ struct Evaluated {
     bands: Vec<Band>,
     pieces: Vec<PublishedPiece>,
     /// The proposal weights of every band (`all_occupancy`), on first use.
-    weights: std::cell::OnceCell<Vec<Option<Vec<f64>>>>,
+    weights: std::cell::OnceCell<Vec<Option<(Vec<f64>, f64)>>>,
 }
 
 /// Rows of every band on one representation. Each band's build may reach
@@ -926,7 +964,7 @@ fn improved(
 /// band whose forward law does not complete within it, and every later
 /// band, has None: its proposals use the conditional point law instead
 /// (weights rank proposals only; acceptance is proved separately).
-fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork) -> Result<Vec<Option<Vec<f64>>>> {
+fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork) -> Result<Vec<Option<(Vec<f64>, f64)>>> {
     let tick = inputs.economics.tick_atoms;
     let n = evaluated.representatives.leaves.len();
     let mut out = vec![None; evaluated.bands.len()];
@@ -945,8 +983,12 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
     }
     let mut cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0usize, usize::saturating_add);
     let rows_points = points(&evaluated.representatives);
+    // L1 error of the law carried into the next piece (probability).
+    let mut carried = 0.0_f64;
     for (index, range) in evaluated.bands.iter().enumerate() {
         let mut occupied = vec![0.0; n];
+        // L1 error of this band's occupancy (seconds × probability).
+        let mut error = 0.0_f64;
         let mut at = range.start_ns;
         let mut stops: Vec<(u64, Option<FundingSettlement>)> = inputs.funding.iter()
             .filter(|settlement| settlement.at_ns > range.start_ns && settlement.at_ns <= range.end_ns)
@@ -954,14 +996,16 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
         stops.push((range.end_ns, None));
         for (until, settlement) in stops {
             if until > at {
-                let mut before = cap;
-                let forward = super::value::occupancy(&range.rows, &law, (until - at) as f64 / 1e9, cap, &mut before)?;
+                let forward = super::value::occupancy(&range.rows, &law, (until - at) as f64 / 1e9, cap, work)?;
+                cap = cap.saturating_sub(forward.used);
                 if !forward.complete {
                     return Ok(out);
                 }
-                let used = cap - before;
-                work.charge(used)?;
-                cap = before;
+                // The law error at the piece's start moves its occupancy by
+                // at most that error times the piece's length (P and the
+                // jumps are L1 non-expansive); then the piece's own errors.
+                error += forward.occupancy_error + carried * (until - at) as f64 / 1e9;
+                carried += forward.law_error;
                 for (sum, add) in occupied.iter_mut().zip(&forward.occupancy) {
                     *sum += add;
                 }
@@ -982,7 +1026,7 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
                 law = moved;
             }
         }
-        out[index] = Some(occupied);
+        out[index] = Some((occupied, error * (1.0 + 4.0 * EPS)));
     }
     Ok(out)
 }
@@ -993,7 +1037,7 @@ fn weights<'a>(inputs: &ReleaseInputs<'_>, evaluated: &'a Evaluated, band: usize
         let computed = all_occupancy(inputs, evaluated, work)?;
         let _ = evaluated.weights.set(computed);
     }
-    Ok(evaluated.weights.get().and_then(|all| all.get(band)).and_then(|band| band.as_deref()))
+    Ok(evaluated.weights.get().and_then(|all| all.get(band)).and_then(|band| band.as_ref()).map(|(weights, _)| weights.as_slice()))
 }
 
 /// One plan's score at one observation, integrated over every hidden
@@ -1577,6 +1621,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         pieces: evaluated.pieces,
         operating_end_ns: inputs.operating_end_ns,
         improvements,
+        proposal_weights: evaluated.weights.get().map(|weights| ProposalWeights::of(weights)),
     })
 }
 
