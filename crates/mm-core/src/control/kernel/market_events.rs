@@ -433,8 +433,7 @@ impl ProductionLaw<'_> {
                                 order_lots: order.remaining,
                                 ordinary_lots: ordinary,
                             };
-                            let p = self.service.probability(condition)
-                                .ok_or("Unknown: own service has no covered conditional calibration")?;
+                            let p = self.service.allocation_probability(condition);
                             let count = if p == 0.0 || p == 1.0 {
                                 1
                             } else {
