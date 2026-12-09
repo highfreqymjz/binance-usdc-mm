@@ -59,7 +59,6 @@ impl ModelState {
         if let Some((side, count)) = counted {
             core.fills[side] = count;
         }
-        core.trading_cash_change = joint_fill::TradingCashChange::default();
         core.sent_ns = [None; 2];
         Self { core, phase }
     }
@@ -1228,7 +1227,6 @@ pub(crate) mod tests {
             unreported: [None; 2],
             fills: [0; 2],
             inventory: 0,
-            trading_cash_change: joint_fill::TradingCashChange::default(),
         };
         ModelState { core, phase: [0; 2] }
     }

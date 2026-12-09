@@ -61,13 +61,10 @@ pub(crate) struct State {
     /// Trader still sees the order as it last saw it. Economic effects
     /// (inventory, cash) occur at the fill.
     pub unreported: [Option<Unreported>; 2],
-    /// Bid and ask fills since this propagation's initial cut.
+    /// Bid and ask fills since the cut; a model state keeps only the
+    /// counted fills of a counting extension's target (`ModelState::normalized`).
     pub fills: [u64; 2],
     pub inventory: i64,
-    /// Capital-neutral cash accrued since the propagation's opening cut.
-    /// Keeping it on each branch preserves its dependence on the continuing
-    /// portfolio. Its interval includes conditional fees and Funding.
-    pub trading_cash_change: TradingCashChange,
 }
 
 /// A displayed level behind the best: its price and external whole lots.
@@ -83,15 +80,6 @@ pub(crate) struct OwnLevel {
 pub(crate) struct Unreported {
     pub view: Order,
     pub lots: u64,
-}
-
-/// A finite interval with canonical endpoint identities for frontier keys.
-/// The bit ordering is used only for deterministic identity comparison.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TradingCashChange([u64; 2]);
-
-impl TradingCashChange {
-
 }
 
 /// The command identity and the generation whose venue outcome is expected.
@@ -808,7 +796,6 @@ pub(crate) mod tests {
             unreported: [None; 2],
             fills: [0; 2],
             inventory: 0,
-            trading_cash_change: TradingCashChange::default(),
         }
     }
 
