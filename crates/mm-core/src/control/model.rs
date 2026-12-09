@@ -1706,6 +1706,106 @@ impl Model {
     }
 }
 
+/// Test support only, like `Model::test_minimal`: a model with every law
+/// the kernel needs to build non-flat rows (#406 rig, the end-to-end
+/// counterexamples). Every number below is a test fixture constant, not a
+/// production parameter and not a market estimate. It is shaped after the
+/// final design §8 positive-opportunity example: one-lot prints on both
+/// sides at one per second each, no excitation and no adverse price
+/// response (the companion `PriceResponse::test_quoting`), commands
+/// answered within 50 ms, so a quote inside or at a two-tick spread earns
+/// the half spread on a fill. The trade mark laws have one bin of one lot
+/// and no geometric tail (tail probability 0) so the aligned prints cover
+/// their whole mass; that is a fixture setting, not a production rule.
+/// The cut the caller forms must track the touch (a covered book) for
+/// quotes at the best; the disposal depth law is absent (disposal then
+/// prices at the tracked touch).
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Model {
+    pub fn test_quoting(
+        contract_sha256: String, time_origin_ns: u64, expires_ns: u64, through: Watermark, tick_atoms: i64, lot_atoms: i64,
+    ) -> Result<Self> {
+        use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
+        if tick_atoms <= 0 || lot_atoms <= 0 {
+            return Err("fixture units must be positive".into());
+        }
+        let mut model = Self::test_minimal(contract_sha256, time_origin_ns, expires_ns, through.clone())?;
+        // One-lot prints, no tail; baseline cap 2/s gives λ = 2·σ(0) = 1/s.
+        let channel = |kind| Channel {
+            kind, cap: 2.0, weights: vec![0.0], mark_scale: 1.0,
+            marks: MarkLaw {
+                bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 1.0 }],
+                tail_start: 2, tail_probability: 0.0, tail_success: 0.5, tail_offset: 0,
+            },
+        };
+        model.market.parameters.channels = vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)];
+        model.market.parameters_sha256 = crate::joint::controller::fingerprint(&model.market.parameters)?;
+        // 1000 covered seconds at the empty memory.
+        model.market.conditional_exposure = ConditionalExposureEvidence {
+            parameters_sha256: model.market.parameters_sha256.clone(),
+            through: through.clone(),
+            covered_seconds: 1000.0,
+            complete: true,
+            points: vec![ConditionExposurePoint {
+                memory: vec![vec![0.0]; 2], features: vec![1.0], seconds: 1000.0, events: Vec::new(),
+            }],
+        };
+        // Every command answered: half by 10 ms, all by 50 ms; no refusal.
+        let points = vec![
+            ConfirmationLatencyPoint { seconds: 0.01, point: 0.5, mean_seconds: 0.005, variance: 0.0 },
+            ConfirmationLatencyPoint { seconds: 0.05, point: 1.0, mean_seconds: 0.03, variance: 0.0 },
+        ];
+        let basis = CommandLawBasis {
+            source: CommandLawSource::CalibratedChannelResponseClock,
+            channel_samples: 10, own_samples: 10, hazard_ratio: 1.0, local_samples: 0,
+            outcome_share_known: true, rejection_share: Some(0.0), termination_share: Some(0.0),
+            rejection_source: ShareSource::OwnAnswers,
+        };
+        model.execution.confirmation_latency = Some(ConfirmationLatencyLaw {
+            operations: [points.clone(), points.clone(), points.clone()],
+            answered: [points.clone(), points.clone(), points],
+            basis: [basis.clone(), basis.clone(), basis],
+            ..ConfirmationLatencyLaw::default()
+        });
+        // External lots leave the best at 0.01/lot/s and join at 0.01 lot/s.
+        model.execution.queue_removal = Some(QueueRemovalLaw {
+            per_lot_second: [0.01; 2],
+            ahead_odds: 1.0,
+            evidence: QueueRemovalEvidence {
+                entry_cohorts: std::sync::Arc::from(Vec::new()),
+                removed_lots: [10.0; 2], lot_seconds: [1000.0; 2],
+                added_lots: [10.0; 2], level_seconds: [1000.0; 2],
+                depth: Vec::new(),
+                reached_generations: 0, unreached_generations: 0, informative_generations: 0,
+                odds_score: 0.0, odds_information: 0.0,
+                information: CalibrationInformation {
+                    prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0,
+                    forgetting_per_second: 0.0, labels: 0,
+                },
+            },
+        });
+        // A new best level holds 5 external lots.
+        let five = || vec![(5_u64, 1.0)];
+        model.execution.touch_depth = Some(TouchDepthLaw {
+            lot_atoms,
+            after_shift: [[five(), five()], [five(), five()]],
+            observations: [[10; 2]; 2],
+        });
+        // Own fills are reported with their print.
+        model.execution.report_delay = Some(ReportDelayLaw { reports: 10, immediate: 10, delayed_seconds: 0.0 });
+        // Touch shifts over 1000 s: either side one tick away or back.
+        model.execution.evidence.touch_exposure_seconds = 1000.0;
+        model.execution.evidence.touch_shifts = [2, 2];
+        model.execution.evidence.touch_shift_up = [1, 1];
+        model.execution.evidence.touch_shift_marks = vec![
+            ([-tick_atoms, 0], 1), ([0, -tick_atoms], 1), ([0, tick_atoms], 1), ([tick_atoms, 0], 1),
+        ];
+        model.execution.evidence.touch_shift_marks.sort();
+        model.validate()?;
+        Ok(model)
+    }
+}
+
 #[cfg(test)]
 mod fixture_tests {
     use super::*;
@@ -1714,8 +1814,11 @@ mod fixture_tests {
     #[test]
     fn the_minimal_model_validates() {
         let through = Watermark { sequence: 1, chain_sha256: "0".repeat(64) };
-        let model = Model::test_minimal("a".repeat(64), 1_000, 2_000_000_000, through).unwrap();
+        let model = Model::test_minimal("a".repeat(64), 1_000, 2_000_000_000, through.clone()).unwrap();
         model.validate().unwrap();
         assert!(is_sha256(&model.sha256().unwrap()));
+        let quoting = Model::test_quoting("a".repeat(64), 1_000, 2_000_000_000, through, 10, 1_000).unwrap();
+        quoting.validate().unwrap();
+        assert!(quoting.execution.confirmation_latency.is_some() && quoting.execution.touch_depth.is_some());
     }
 }

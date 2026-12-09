@@ -363,6 +363,8 @@ pub struct ReductionSummary {
     pub structural_error_max: f64,
     pub unreduced_work_estimate: f64,
     pub reduced_work_estimate: f64,
+    /// Work units charged to the release's `SolverWork` by the pieces'
+    /// solves (sparse mat-vec entries and rows; not seconds).
     pub actual_solve_work: u64,
     /// Unreduced pieces by refusal (`ReductionRefusal`, its variant name).
     pub refusals: std::collections::BTreeMap<String, usize>,
@@ -684,10 +686,10 @@ struct Disposal {
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let constraints = inputs.economics.constraints;
     let tick = inputs.economics.tick_atoms;
-    let switch = Switch::new(ordinary, &DisposalPolicy, constraints, work)?;
+    let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, constraints, work)?;
     let mut representatives = Representatives::default();
     switch.add_points(&mut representatives, tick)?;
-    let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy, inputs.disposal_economics, None, work)?;
+    let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
     let settled_rows: Vec<bool> = representatives.leaves.iter().map(|leaf| settled(&leaf.class)).collect();
     let g = settle_until_flat(&midpoint(&rows), &settled_rows, budget / 2.0, inputs.after_cutoff, work)?;
     // The enclosure carried by the same transience factor N/(1 − ρ).
@@ -709,7 +711,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
 fn switch_terminal(
     inputs: &ReleaseInputs<'_>, ordinary: &Representatives, disposal: &Disposal, work: &mut dyn SolverWork,
 ) -> Result<(Terminal, Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let switch = Switch::new(ordinary, &DisposalPolicy, inputs.economics.constraints, work)?;
+    let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)?;
     let successors = switch.successors(&disposal.representatives, inputs.economics.tick_atoms)?;
     let after = disposal.at_operating_end.centered();
     let jumped = calendar_jump(&after, 0, &switch.jump(&successors))?;
@@ -924,6 +926,8 @@ fn improved(
     let node = piece.values.nodes.len() - 1;
     let values = &piece.values;
     let span_error = values.nodes[node].span_error;
+    // The span of the values read, once per band (ValueRead::span).
+    let span = super::value::span_of(&values.nodes[node].values, &values.available);
     // Per observation: per plan (index in first-seen legal order), the
     // integrated scores weighed by occupancy flux and by the fallback
     // point law; the observation's occurrences and occupancy flux.
@@ -967,7 +971,7 @@ fn improved(
                     let domain = Domain { depth: None, ..inputs.domain };
                     for_each_candidate(&observed, &domain, tick, work, &mut |plan, work| {
                         let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
-                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, economics)? {
+                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, span, economics)? {
                             Reaction::Value(value) => value,
                             Reaction::Outside(successor) => {
                                 outside.push((successor, flux));
@@ -1206,7 +1210,7 @@ enum Reaction {
 #[allow(clippy::too_many_arguments)]
 fn score_reaction(
     state: &ModelState, mark: &JointMark, changes: Vec<Change>, evaluated: &Evaluated, values: &CenteredValues,
-    node: usize, span_error: f64, economics: &RowEconomics<'_>,
+    node: usize, span_error: f64, span: f64, economics: &RowEconomics<'_>,
 ) -> Result<Reaction> {
     let (successor, reward) = match mark_successor(state, mark, &Fixed(changes), economics) {
         Ok(successor) => successor,
@@ -1229,7 +1233,7 @@ fn score_reaction(
     let staged = super::pipeline::Staged { states: vec![(successor, 1.0)], immediate: reward, error: 0.0 };
     let read = ValueRead {
         value: values.nodes[node].values[row], weights: vec![(row, 1.0)], span_error,
-        span: super::value::span_of(&values.nodes[node].values, &values.available),
+        span,
     };
     match super::decide::score(economics.constraints, &staged, read) {
         Ok(value) => Ok(Reaction::Value(value)),
@@ -1512,10 +1516,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             .collect();
         // The disposal is kept while every switched point has its row:
         // its values are then those the proved bands were compared on.
-        let reusable = disposal_in.filter(|disposal| {
-            Switch::new(&representatives, &DisposalPolicy, inputs.economics.constraints, &mut usize::MAX.clone())
-                .and_then(|switch| switch.successors(&disposal.representatives, tick)).is_ok()
-        });
+        // The check is charged to the release's work like any other step.
+        let reusable = match disposal_in {
+            Some(disposal) => match Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)
+                .and_then(|switch| switch.successors(&disposal.representatives, tick))
+            {
+                Ok(_) => Some(disposal),
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Err(reason),
+                Err(_) => None,
+            },
+            None => None,
+        };
         let disposal = match reusable {
             Some(disposal) => disposal.clone(),
             None => disposal(inputs, &representatives, disposal_budget, work)?,

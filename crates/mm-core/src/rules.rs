@@ -93,8 +93,6 @@ pub struct PriceBand {
     pub multiplier_decimals: u8,
 }
 
-/// Basis points in one.
-const BP: i128 = 10_000;
 impl PriceBand {
     pub fn validate(&self) -> super::Result<()> {
         if self.multiplier_decimals > 18 {
@@ -106,39 +104,20 @@ impl PriceBand {
         }
         Ok(())
     }
-    /// Whether a limit at `price` on `side` (positive buys, negative sells)
-    /// passes against `mark` (both in price atoms), with the band narrowed
-    /// by `margin_bp` on the side it binds: a buy must be at or below
-    /// `mark × up × (1 − margin)`, a sell at or above
-    /// `mark × down × (1 + margin)`. Exact integers; an overflow is an error.
-    pub fn admits(&self, side: i64, price: i64, mark: i64, margin_bp: u32) -> super::Result<bool> {
-        if side == 0 || price <= 0 {
-            return Err("invalid price band check".into());
-        }
-        let [minimum_ask, maximum_bid] = self.quote_bounds(mark, margin_bp)?;
-        Ok(if side > 0 {
-            i128::from(price) <= maximum_bid
-        } else {
-            i128::from(price) >= minimum_ask
-        })
-    }
-
-    /// Inclusive price-atom bounds, rounded towards the permitted side.
-    pub(crate) fn quote_bounds(&self, mark: i64, margin_bp: u32) -> super::Result<[i128; 2]> {
+    /// The venue's inclusive price-atom bounds around `mark` (a buy at or
+    /// below `mark × up`, a sell at or above `mark × down`), rounded towards
+    /// the permitted side. Exact integers; an overflow is an error.
+    pub(crate) fn quote_bounds(&self, mark: i64) -> super::Result<[i128; 2]> {
         self.validate()?;
-        let margin = i128::from(margin_bp);
-        if mark <= 0 || margin >= BP {
+        if mark <= 0 {
             return Err("invalid price band check".into());
         }
-        let scale = 10i128.pow(u32::from(self.multiplier_decimals)) * BP;
-        let numerator = |multiplier: i64, factor: i128| {
-            i128::from(mark)
-                .checked_mul(i128::from(multiplier))
-                .and_then(|value| value.checked_mul(factor))
-                .ok_or("price band overflow")
+        let scale = 10i128.pow(u32::from(self.multiplier_decimals));
+        let numerator = |multiplier: i64| {
+            i128::from(mark).checked_mul(i128::from(multiplier)).ok_or("price band overflow")
         };
-        let ask = numerator(self.multiplier_down, BP + margin)?;
-        let bid = numerator(self.multiplier_up, BP - margin)?;
+        let ask = numerator(self.multiplier_down)?;
+        let bid = numerator(self.multiplier_up)?;
         Ok([ask / scale + i128::from(ask % scale != 0), bid / scale])
     }
 }

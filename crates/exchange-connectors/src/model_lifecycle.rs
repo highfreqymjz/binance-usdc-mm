@@ -129,6 +129,31 @@ pub struct Timings {
     pub control_encoded_maximum_bytes: u64,
 }
 
+/// The run log values of one installation (#408 measurement list, control
+/// renewal): its event-thread time and, with a control snapshot, its journal
+/// size, the age of its cut and the cover it has left. One record per
+/// installed control, so every renewal of a window is listed.
+fn control_install_values(
+    install_ns: u64,
+    commit: &mm_core::engine::WalCommit,
+    control: Option<&mm_core::engine::Encoded<mm_core::control::snapshot::ControlSnapshot>>,
+    now_ns: u64,
+) -> Vec<(&'static str, i128)> {
+    // The WAL record this installation appended: its sequence and bytes.
+    let mut values = vec![
+        ("install_ns", i128::from(install_ns)),
+        ("wal_sequence", i128::from(commit.sequence)),
+        ("wal_bytes", i128::from(commit.wal_bytes)),
+    ];
+    if let Some(encoded) = control {
+        let snapshot = encoded.value();
+        values.push(("control_encoded_bytes", encoded.json().len() as i128));
+        values.push(("control_cut_age_ns", i128::from(now_ns.saturating_sub(snapshot.active_published_at_ns()))));
+        values.push(("control_cover_left_ns", i128::from(snapshot.active_valid_until_ns().saturating_sub(now_ns))));
+    }
+    values
+}
+
 /// Elapsed time since `started` in ns, saturated.
 fn elapsed_ns(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -139,6 +164,10 @@ pub struct Note {
     pub phase: Phase,
     pub detail: String,
     pub model_sha256: Option<String>,
+    /// Integer readings of the transition, written as run log values (the
+    /// detail text is redacted and short): one record per control
+    /// installation carries its size, the age of its cut and its cover left.
+    pub values: Vec<(&'static str, i128)>,
 }
 
 pub struct Lifecycle {
@@ -151,6 +180,10 @@ pub struct Lifecycle {
     observed_ns: u64,
     /// The installed control snapshot `status.release_reduction` was read from.
     reduction_of: Option<String>,
+    /// The control solve totals last recorded in the run log (completed and
+    /// stopped units, their wall and CPU time): each newer pass is recorded
+    /// once, by the difference.
+    solves_recorded: Option<(u64, u64, u64, u64)>,
     /// The journal encoding of the control snapshot in force, kept from
     /// its installation or being made on a thread of its own
     /// (`installed_control_encoded`).
@@ -300,14 +333,9 @@ impl Lifecycle {
             learning,
             observed_ns: 0,
             reduction_of: None,
+            solves_recorded: None,
             control_encoding: None,
         })
-    }
-    pub fn status(&self) -> &Status {
-        &self.status
-    }
-    pub fn policy(&self) -> &Policy {
-        &self.policy
     }
     /// A resumed service: the installed model and snapshot are in the
     /// journaled state; the session reads its cancel policy from here.
@@ -409,6 +437,7 @@ impl Lifecycle {
                         phase: Phase::Recovering,
                         detail: format!("model epoch retired: {reason}"),
                         model_sha256: None,
+                        values: Vec::new(),
                     });
                 }
                 Err(refused) => {
@@ -432,6 +461,7 @@ impl Lifecycle {
                         phase: Phase::Warming,
                         detail: format!("market coverage returned: memory re-formed from rest in {recovery_ns} ns"),
                         model_sha256: Some(model.sha256()?),
+                        values: Vec::new(),
                     });
                 }
                 Err(refused) => self.status.refusal = Some(format!("market recovery refused: {refused}")),
@@ -451,10 +481,34 @@ impl Lifecycle {
                 self.status.timings.host_tick_last_ns = tick_ns;
                 self.status.timings.host_tick_maximum_ns = self.status.timings.host_tick_maximum_ns.max(tick_ns);
                 self.status.learning = Some(learning.status().clone());
+                // One run log record per background control solve that
+                // ended since the last one (#408 measurement list, control
+                // renewal): its wall and CPU time. The totals are cumulative,
+                // so a pass seen a sample late is still counted once.
+                let solve = learning.status().background.kinds.control_solve;
+                let totals = (solve.units, solve.stopped_units, solve.wall_ns, solve.cpu_ns);
+                match self.solves_recorded {
+                    Some(seen) if (totals.0, totals.1) != (seen.0, seen.1) => {
+                        notes.push(Note {
+                            phase: self.status.phase,
+                            detail: "background control solve ended".into(),
+                            model_sha256: None,
+                            values: vec![
+                                ("solves_completed", i128::from(totals.0.saturating_sub(seen.0))),
+                                ("solves_stopped", i128::from(totals.1.saturating_sub(seen.1))),
+                                ("solve_wall_ns", i128::from(totals.2.saturating_sub(seen.2))),
+                                ("solve_cpu_ns", i128::from(totals.3.saturating_sub(seen.3))),
+                            ],
+                        });
+                        self.solves_recorded = Some(totals);
+                    }
+                    Some(_) => {}
+                    None => self.solves_recorded = Some(totals),
+                }
                 // Changes in what background work waits for and in what the
                 // fast path is served by, for the run log.
                 while let Some(detail) = learning.take_background_note() {
-                    notes.push(Note { phase: self.status.phase, detail, model_sha256: None });
+                    notes.push(Note { phase: self.status.phase, detail, model_sha256: None, values: Vec::new() });
                 }
                 // Statistics that stopped, were formed again or could not be
                 // are a transition the run log records, not only a status line.
@@ -463,6 +517,7 @@ impl Lifecycle {
                         phase: self.status.phase,
                         detail: format!("learning: {detail}"),
                         model_sha256: self.status.model_sha256.clone(),
+                        values: Vec::new(),
                     });
                 }
                 // Without its observation thread nothing is learned,
@@ -597,6 +652,7 @@ impl Lifecycle {
                                 engine.state().model_epoch
                             ),
                             model_sha256: Some(model_sha256.clone()),
+                            values: Vec::new(),
                         });
                     }
                     Err(reason) => {
@@ -680,7 +736,7 @@ impl Lifecycle {
                         published_model, control.as_ref().map(|(encoded, _)| encoded), now_ns,
                     );
                     match switched {
-                        Ok(_) => {
+                        Ok(commit) => {
                             let switch_ns = elapsed_ns(switch_started);
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
@@ -695,10 +751,13 @@ impl Lifecycle {
                             notes.push(Note {
                                 phase: self.phase(engine.state()),
                                 detail: format!(
-                                    "model switched on the current market memory basis in {switch_ns} ns (control {})",
+                                    "model switched on the current market memory basis (control {})",
                                     control.is_some(),
                                 ),
                                 model_sha256: Some(model_sha256.clone()),
+                                values: control_install_values(
+                                    switch_ns, &commit, control.as_ref().map(|(encoded, _)| encoded), now_ns,
+                                ),
                             });
                         }
                         Err(reason) => self.note_refusal(format!("compatible model switch refused: {reason}"), notes),
@@ -719,6 +778,7 @@ impl Lifecycle {
                                 phase: Phase::Recovering,
                                 detail: "model epoch retired for a newer publication".into(),
                                 model_sha256: Some(current),
+                                values: Vec::new(),
                             });
                         }
                         Err(refused) => {
@@ -750,6 +810,7 @@ impl Lifecycle {
                                 phase: self.phase(engine.state()),
                                 detail: "withdrawal of the control snapshot committed".into(),
                                 model_sha256: Some(model_sha256.clone()),
+                                values: Vec::new(),
                             });
                         }
                         Err(reason) => self.status.refusal = Some(format!("control withdrawal refused: {reason}")),
@@ -776,7 +837,7 @@ impl Lifecycle {
             // verified is tried again each turn: the attempt checks, and
             // copies nothing of the snapshot until it is accepted.
             match engine.install_control(encoded, now_ns) {
-                Ok(_) => {
+                Ok(commit) => {
                     let install_ns = elapsed_ns(install_started);
                     self.note_control_bytes(encoded);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
@@ -786,8 +847,9 @@ impl Lifecycle {
                     self.status.refusal = None;
                     notes.push(Note {
                         phase: self.phase(engine.state()),
-                        detail: format!("control snapshot {sha} installed in {install_ns} ns"),
+                        detail: "control snapshot installed".into(),
                         model_sha256: Some(model_sha256.clone()),
+                        values: control_install_values(install_ns, &commit, Some(encoded), now_ns),
                     });
                 }
                 Err(reason) => self.note_refusal(format!("control snapshot refused: {reason}"), notes),
@@ -806,7 +868,7 @@ impl Lifecycle {
     }
     fn note_refusal(&mut self, refusal: String, notes: &mut Vec<Note>) {
         if self.status.refusal.as_deref() != Some(refusal.as_str()) {
-            notes.push(Note { phase: self.status.phase, detail: refusal.clone(), model_sha256: self.status.model_sha256.clone() });
+            notes.push(Note { phase: self.status.phase, detail: refusal.clone(), model_sha256: self.status.model_sha256.clone(), values: Vec::new() });
         }
         self.status.refusal = Some(refusal);
     }
@@ -854,6 +916,7 @@ impl Lifecycle {
                 phase,
                 detail: format!("{:?} -> {:?}", self.status.phase, phase),
                 model_sha256: self.status.model_sha256.clone(),
+                values: Vec::new(),
             });
             self.status.phase = phase;
         }

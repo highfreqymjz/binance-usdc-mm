@@ -5815,8 +5815,30 @@ impl ControlSolver {
                             && previous.active_valid_until_ns() <= evidence_until_ns
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });
-                    if !incumbent_usable {
-                        snapshot = None;
+                    // A new Value release of this model at this cut (A0
+                    // #485) when the one in force no longer applies or its
+                    // renewal is due (half its cover elapsed,
+                    // `ControlSnapshot::renewal_due`): one compatible
+                    // Model+Value whole from the continuation
+                    // `local_continuation_from_facts` just solved for `m`.
+                    // A refused construction publishes nothing new: the
+                    // incumbent stays only while it still applies (a
+                    // partial, defaulted or no longer applicable table is
+                    // never published).
+                    let renewal_due = last_snapshot.is_some_and(|previous| previous.renewal_due(now_ns));
+                    let (next, refusal) = mm_core::control::snapshot::next_publication(
+                        snapshot.take(), incumbent_usable, renewal_due,
+                        || if m.evidence_covered_by(&evidence_through) {
+                            state.control_snapshot(m, Arc::clone(continuation), constraints.clone(), evidence_through.clone())
+                        } else {
+                            Err("Unknown: the local operating evidence cut does not cover the model evidence".into())
+                        },
+                    );
+                    snapshot = next;
+                    match refusal {
+                        mm_core::control::snapshot::RefusalUpdate::Keep => {}
+                        mm_core::control::snapshot::RefusalUpdate::Clear => current.last_refusal = None,
+                        mm_core::control::snapshot::RefusalUpdate::Set(reason) => current.last_refusal = Some(reason),
                     }
                     if let Some(candidate) = snapshot.as_ref() {
                         let coverage = state.inventory_lattice(

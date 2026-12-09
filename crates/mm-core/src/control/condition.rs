@@ -274,15 +274,20 @@ impl ConditionLeaves {
     /// The observed-quantile splits of every leaf (§4 step 3: "枚举观测分位
     /// 切分"): for each leaf and channel axis, every observed intensity of
     /// its segments that leaves exposure on both sides (a split at t puts
-    /// λ < t below). Ranked by the stay of the smaller child,
-    /// min(below, total − below) — the exposure the split can learn from on
-    /// both sides — so a large leaf's balanced split comes before every
-    /// candidate of a small leaf. Each candidate costs one full solve, so
-    /// this orders them by the expected improvement per unit of compute; a
-    /// relative balance |below/total − ½| alone would still put a perfectly
-    /// balanced split of a tiny leaf first. (leaf, axis, threshold).
+    /// λ < t below). The stay of the smaller child, min(below, total −
+    /// below), is the key: a proxy for what the split can learn from both
+    /// sides (it estimates no improvement and divides by no cost). Within
+    /// one (leaf, axis) the candidates are ranked by it; across them the
+    /// order rotates — every (leaf, axis)'s best first (by key), then every
+    /// second best, and so on — so near-duplicate thresholds next to one
+    /// median do not take the budget before the other axes' best. A large
+    /// leaf's balanced split comes before a small leaf's (a relative balance
+    /// |below/total − ½| alone would put a balanced split of a tiny leaf
+    /// first). (leaf, axis, threshold).
     pub(crate) fn quantile_splits(&self, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<(usize, usize, f64)>> {
-        let mut splits = Vec::new();
+        // Per (leaf, axis): its candidates (threshold, key), best first.
+        let mut groups: Vec<Vec<(usize, usize, f64, f64)>> = Vec::new();
+        let mut count = 0usize;
         for (index, leaf) in self.leaves.iter().enumerate() {
             work.charge(leaf.points.len().saturating_mul(law.channels.len().max(1)))?;
             let rates = leaf.points.iter()
@@ -290,24 +295,60 @@ impl ConditionLeaves {
                 .collect::<Result<Vec<_>>>()?;
             let total: f64 = rates.iter().map(|(_, weight)| weight).sum();
             for axis in 0..leaf.lower.len() {
-                let count = rates.len().max(1);
-                work.charge(count.saturating_mul(count.ilog2() as usize + 1))?;
+                let points = rates.len().max(1);
+                work.charge(points.saturating_mul(points.ilog2() as usize + 1))?;
                 crate::control::inventory::reserve_solver_items::<(f64, f64)>(work, rates.len())?;
                 let mut values: Vec<(f64, f64)> = rates.iter().map(|(rate, weight)| (rate[axis], *weight)).collect();
                 values.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let mut below = 0.0;
+                let mut group = Vec::new();
                 for pair in values.windows(2) {
                     below += pair[0].1;
                     let threshold = pair[1].0;
                     if pair[0].0 < threshold && leaf.lower[axis] < threshold && threshold < leaf.upper[axis] {
-                        crate::control::inventory::reserve_solver_items::<(usize, usize, f64, f64)>(work, splits.len() + 1)?;
-                        splits.push((index, axis, threshold, below.min(total - below)));
+                        count = count.checked_add(1).ok_or("split candidate count overflow")?;
+                        crate::control::inventory::reserve_solver_items::<(usize, usize, f64, f64)>(work, count)?;
+                        group.push((index, axis, threshold, below.min(total - below)));
                     }
+                }
+                if !group.is_empty() {
+                    group.sort_by(|a, b| b.3.total_cmp(&a.3));
+                    groups.push(group);
                 }
             }
         }
-        splits.sort_by(|a, b| b.3.total_cmp(&a.3));
-        Ok(splits.into_iter().map(|(leaf, axis, threshold, _)| (leaf, axis, threshold)).collect())
+        let mut order = Vec::with_capacity(count);
+        let mut rank = 0;
+        loop {
+            let mut layer: Vec<(usize, usize, f64, f64)> = groups.iter().filter_map(|group| group.get(rank).copied()).collect();
+            if layer.is_empty() {
+                break;
+            }
+            work.charge(layer.len().saturating_mul(layer.len().ilog2() as usize + 1))?;
+            layer.sort_by(|a, b| b.3.total_cmp(&a.3));
+            order.extend(layer.into_iter().map(|(leaf, axis, threshold, _)| (leaf, axis, threshold)));
+            rank += 1;
+        }
+        Ok(order)
+    }
+
+    /// The partition after splitting `leaf` at `threshold` on `axis`: only
+    /// the boxes, for a caller whose solve cuts the stays itself (each
+    /// candidate is cut once, by the solve). The new boundary must lie
+    /// strictly inside the leaf's box.
+    pub(crate) fn split_partition(&self, leaf: usize, axis: usize, threshold: f64) -> Result<ConditionPartition> {
+        let parent = self.leaves.get(leaf).ok_or("unknown condition leaf")?;
+        if axis >= parent.lower.len() || !threshold.is_finite()
+            || !(parent.lower[axis] < threshold && threshold < parent.upper[axis])
+        {
+            return Err("invalid condition leaf split".into());
+        }
+        let mut partition = self.partition();
+        let mut upper = partition.boxes[leaf].clone();
+        partition.boxes[leaf].upper[axis] = Some(threshold);
+        upper.lower[axis] = Some(threshold);
+        partition.boxes.push(upper);
+        Ok(partition)
     }
 
     /// One coarse leaf covering every intensity.
@@ -759,6 +800,28 @@ pub(crate) mod tests {
         unrecorded[2].events.clear();
         let leaves = self::leaves(&law_excited, unrecorded);
         assert!(leaf_multipliers(&leaves, &law_excited).unwrap().iter().all(|row| row == &vec![1.0]));
+    }
+
+    /// Candidates rotate across (leaf, axis): a large top leaf (two
+    /// thresholds of key 10 ms) and a small bottom leaf (four thresholds of
+    /// keys 2, 2, 1, 1 ms) interleave — each leaf's best, then each one's
+    /// second — instead of the large leaf's near-duplicates first. A
+    /// candidate's partition equals the boxes of the full split.
+    #[test]
+    fn split_candidates_rotate_across_leaf_axes() {
+        let law = law(0.5);
+        // λ = 0.5 + 0.5 h: bottom 0.55 … 0.75 (1 ms each), top 1.1, 1.3, 1.5 (10 ms each).
+        let mut stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 0.4, 0.5].into_iter().map(|h| point(h, 1e-3)).collect();
+        stays.extend([1.2, 1.6, 2.0].into_iter().map(|h| point(h, 1e-2)));
+        let mut leaves = ConditionLeaves::coarse(&law, stays).unwrap();
+        leaves.split(&law, 0, 0, 1.0, &mut usize::MAX.clone()).unwrap();
+        let candidates = leaves.quantile_splits(&law, &mut usize::MAX.clone()).unwrap();
+        let order: Vec<usize> = candidates.iter().map(|(leaf, _, _)| *leaf).collect();
+        assert_eq!(order, vec![1, 0, 1, 0, 0, 0]);
+        let (leaf, axis, threshold) = candidates[0];
+        let mut full = leaves.clone();
+        full.split(&law, leaf, axis, threshold, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(leaves.split_partition(leaf, axis, threshold).unwrap(), full.partition());
     }
 
     #[test]

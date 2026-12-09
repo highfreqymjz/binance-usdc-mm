@@ -191,6 +191,37 @@ def release_reduction_summary(events):
     return {"releases": len(releases), "readings": releases}
 
 
+def control_renewal_summary(events):
+    """Each control installation and each background control solve the run
+    log recorded (model_lifecycle records with values): the installations in
+    order with their event-thread time, WAL record bytes, journal size, cut
+    age and cover left, and the solves' wall and CPU time. Records only."""
+    installs, solves = [], {"records": 0, "completed": 0, "stopped": 0,
+                            "wall_ns_total": 0, "cpu_ns_total": 0,
+                            "wall_ns_max": 0, "cpu_ns_max": 0}
+    for event in events:
+        values = event.get("values")
+        if event.get("reason") != "model_lifecycle" or not isinstance(values, dict):
+            continue
+        if "wal_bytes" in values:
+            installs.append({name: values.get(name) for name in (
+                "install_ns", "wal_sequence", "wal_bytes", "control_encoded_bytes",
+                "control_cut_age_ns", "control_cover_left_ns")})
+        elif "solve_wall_ns" in values:
+            wall, cpu = int(values.get("solve_wall_ns", 0) or 0), int(values.get("solve_cpu_ns", 0) or 0)
+            solves["records"] += 1
+            solves["completed"] += int(values.get("solves_completed", 0) or 0)
+            solves["stopped"] += int(values.get("solves_stopped", 0) or 0)
+            solves["wall_ns_total"] += wall
+            solves["cpu_ns_total"] += cpu
+            solves["wall_ns_max"] = max(solves["wall_ns_max"], wall)
+            solves["cpu_ns_max"] = max(solves["cpu_ns_max"], cpu)
+    wal = [item["wal_bytes"] for item in installs if isinstance(item.get("wal_bytes"), int)]
+    return {"installs": installs, "install_count": len(installs),
+            "wal_bytes_total": sum(wal), "wal_bytes_max": max(wal) if wal else None,
+            "solves": solves}
+
+
 def ingress_batch_summary(events):
     batches = records = 0
     maximum = 0
@@ -298,6 +329,7 @@ def runtime_summary(run, status, last_report, events):
         "ingress_batch": ingress_batch_summary(events),
         "operating_quotes": operating_quote_summary(events),
         "release_reduction": release_reduction_summary(events),
+        "control_renewals": control_renewal_summary(events),
         "latency": latency_summary(events),
         "peak_rss_bytes": report.get("peak_rss_bytes"),
         "maximum_ingress_lag_ns": report.get("maximum_ingress_lag_ns"),

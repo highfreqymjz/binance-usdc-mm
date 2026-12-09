@@ -114,17 +114,16 @@ impl ControlInputs<'_> {
     /// Commands of `operation` the cut's request windows still admit
     /// before the first of them resets: the fewest over the windows that
     /// charge it, with the pending-command capacity. Hard legal domain
-    /// (final design §2.2); None when a window lacks its server-counter
-    /// baseline, which leaves admission to the Core's own check of the
-    /// command.
-    pub(crate) fn admitted(&self, operation: CommandOperation) -> Option<u64> {
-        let windows = self.request_windows.as_ref().ok()?;
-        Some(
-            windows
-                .iter()
-                .filter_map(|window| window.admits(operation))
-                .fold(u64::from(self.request_headroom), u64::min),
-        )
+    /// (§6.1 request quota). Unknown when a window lacks its server-counter
+    /// baseline: a decision that sends at this cut is then Unknown, never
+    /// one that ignores the windows.
+    pub(crate) fn admitted(&self, operation: CommandOperation) -> Result<u64> {
+        let windows = self.request_windows.as_ref()
+            .map_err(|reason| format!("Unknown: request windows unavailable at the decision cut: {reason}"))?;
+        Ok(windows
+            .iter()
+            .filter_map(|window| window.admits(operation))
+            .fold(u64::from(self.request_headroom), u64::min))
     }
 
 
@@ -1022,7 +1021,7 @@ pub(crate) fn optimize_live_quotes(
             cut.inventory_lots = inputs.inventory_lots.checked_add(delta).ok_or("unbooked inventory overflow")?;
             Ok(cut)
         }).collect::<Result<Vec<_>>>()?;
-        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, &legal, &mut work)?;
+        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, &legal, true, &mut work)?;
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage, selection.search_ended.is_some(),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1111,8 +1110,10 @@ pub struct LiveScanCoverage {
     pub plans_domain: u64,
     /// Plans the enumeration reached: valued, or omitted with a reason.
     pub plans_visited: u64,
-    /// Plans the quote gate, request quota or reachable lattice refused.
+    /// Plans the quote gate, request quota, mandate or reachable lattice
+    /// refused; of them, those the request windows refused now.
     pub plans_refused: u64,
+    pub plans_quota_refused: u64,
     /// Plans valued after the baseline, one- and two-sided.
     pub quantities_valued: u64,
     /// Passive prices of both sides whose every legal size was valued.
@@ -1139,6 +1140,7 @@ impl LiveScanCoverage {
             plans_domain: coverage.plans,
             plans_visited: coverage.visited,
             plans_refused: coverage.refused,
+            plans_quota_refused: coverage.quota_refused,
             quantities_valued: coverage.valued.saturating_sub(1),
             prices_valued: coverage.sides[0].valued.saturating_add(coverage.sides[1].valued),
             prices_uncovered: coverage.sides[0].uncovered.saturating_add(coverage.sides[1].uncovered),
@@ -1337,7 +1339,9 @@ mod tests {
             cancel_allowed: true,
             money_per_lot_tick: 0.01,
             request_headroom: 10,
-            request_windows: Err("no window baseline in the fixture".into()),
+            // No window charges an economic command: the pending-command
+            // headroom alone bounds them.
+            request_windows: Ok(Vec::new()),
             funding_review_limit_ns: END_NS,
             funding_time_support_ns: [END_NS; 2],
             seconds_to_expiry: 10.0,
@@ -1427,7 +1431,7 @@ mod tests {
         };
         let table = release(cut, &law, &laws, &constraints, axis, threshold, value);
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, &law, &table, &|_| Ok(()), &mut work).unwrap();
+        let selection = decide::decide(cut, &law, &table, &|_| Ok(()), true, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         if let Some(index) = selection.choice {
@@ -1642,5 +1646,59 @@ mod tests {
         assert!(some.search_ended.is_some());
         assert!(some.points.len() < all.points.len() && !some.points.is_empty());
         assert!(some.points.iter().zip(&all.points).all(|(a, b)| a.action == b.action));
+    }
+
+    /// §6.1 request quota: a window admitting one more Post this second
+    /// bounds the live decision (no two-Post plan is staged, a one-sided
+    /// Post is), while the release's exposure, read by later cuts with
+    /// their own windows, is not bounded by it. A cut whose windows cannot
+    /// be read makes the live decision Unknown, never one that ignores them.
+    #[test]
+    fn request_windows_bound_only_what_is_sent_now() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.request_windows = Ok(vec![RequestWindow {
+            state: crate::request_budget::WindowState {
+                dimension: "orders".into(), window_ms: 1_000, capacity: 10, remaining: 1, in_flight: 0, to_reset_ms: 400,
+            },
+            costs: [1, 1, 1],
+        }]);
+        let two_posts = |candidate: &Candidate| candidate.plan.commands.len() == 2;
+        let selection = decide_at(&cut, 1, 4, f64::MAX, &|class, _| match working(class) {
+            [true, true] => 0.00395,
+            [true, false] => 0.00190,
+            [false, true] => 0.00105,
+            [false, false] => 0.0,
+        });
+        assert!(selection.valued.iter().all(|plan| !two_posts(&plan.candidate)));
+        assert!(selection.omitted.iter().any(|(candidate, _)| two_posts(candidate)));
+        assert!(selection.coverage.quota_refused > 0 && selection.coverage.quota_refused <= selection.coverage.refused);
+        // The quota leaves the bid alone, the best one-sided plan.
+        assert_eq!(legs(&selection).len(), 1);
+        assert!(matches!(legs(&selection)[0], JointLeg::Post { side: 1, .. }));
+        // The exposure keeps the pairs: their states are there for later cuts.
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let mut work = usize::MAX;
+        let states = decide::exposure(&cut, &law, &|_| Ok(()), &mut work).unwrap();
+        assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
+        // Unreadable windows: the live decision is Unknown.
+        cut.request_windows = Err("no server-counter baseline".into());
+        let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
+        let mut work = usize::MAX;
+        let unknown = decide::decide(&cut, &law, &table, &|_| Ok(()), true, &mut work).unwrap_err();
+        assert!(unknown.starts_with("Unknown: request windows unavailable"), "{unknown}");
+        // The release's own-cut decision sends nothing: unreadable windows
+        // neither fail it nor bound it.
+        let mut work = usize::MAX;
+        let release_cut = decide::decide(&cut, &law, &table, &|_| Ok(()), false, &mut work).unwrap();
+        assert_eq!(release_cut.coverage.quota_refused, 0);
+        assert!(release_cut.valued.iter().any(|plan| plan.candidate.plan.commands.len() == 2));
     }
 }

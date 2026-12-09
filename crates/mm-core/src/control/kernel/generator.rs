@@ -671,6 +671,49 @@ pub(crate) struct RowEconomics<'a> {
     pub segment_ns: u64,
 }
 
+impl<'a> RowEconomics<'a> {
+    /// The economics of ordinary rows at a segment starting `segment_ns`:
+    /// the official Maker schedule usable then, with the private booked-fee
+    /// residual measured under that same schedule (`MakerFee::
+    /// with_fee_residual_law`; a residual of another schedule is not
+    /// applied), no taker. Also returns the last instant (ns, exclusive) the
+    /// schedule is usable, None when it has no expiry: rows priced on it
+    /// must not be reused past it.
+    pub(crate) fn ordinary(
+        contract: &'a crate::contracts::Contract, model: &crate::control::model::Model,
+        constraints: &'a OperatingConstraints, tick_atoms: i64, segment_ns: u64,
+    ) -> Result<(Self, Option<u64>)> {
+        let maker_fee = crate::control::reward::MakerFee::new(contract, segment_ns)?
+            .with_fee_residual_law(&model.execution.fee_residual)?;
+        Ok((Self {
+            pricing: EventPricing { contract, maker_fee, taker_fee: None },
+            constraints, tick_atoms, segment_ns,
+        }, fee_schedule_until(contract, segment_ns)?))
+    }
+
+    /// The disposal segment's economics: the same Maker law as `ordinary`
+    /// and the official taker fee of the same schedule (the authorized
+    /// disposal's reductions take liquidity; no private Maker residual on
+    /// taker executions). Same usable-until instant.
+    pub(crate) fn disposal(
+        contract: &'a crate::contracts::Contract, model: &crate::control::model::Model,
+        constraints: &'a OperatingConstraints, tick_atoms: i64, segment_ns: u64,
+    ) -> Result<(Self, Option<u64>)> {
+        let (mut economics, until) = Self::ordinary(contract, model, constraints, tick_atoms, segment_ns)?;
+        economics.pricing.taker_fee = Some(crate::control::reward::MakerFee::taker(contract, segment_ns)?);
+        Ok((economics, until))
+    }
+}
+
+/// The instant (ns) the fee schedule usable at `at_ns` stops being usable,
+/// None when it does not expire.
+fn fee_schedule_until(contract: &crate::contracts::Contract, at_ns: u64) -> Result<Option<u64>> {
+    let fees = contract.fee_schedule.as_ref()
+        .filter(|fees| fees.usable_at(at_ns / 1_000_000))
+        .ok_or("no eligible official fee schedule")?;
+    fees.expires_ms.map(|ms| ms.checked_mul(1_000_000).ok_or_else(|| "fee schedule expiry overflow".into())).transpose()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowStatus {
     Built,
@@ -1767,5 +1810,67 @@ pub(crate) mod tests {
         state.core.touch_lots[0] = Some(9);
         Observable::observe(&state.core.clone(), &mut state.core, 1);
         assert_eq!(Observable::of(&state).ahead_bound[0], Some(0));
+    }
+
+    struct EarlyCancel;
+    impl ReactivePolicy for EarlyCancel {
+        fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
+            if observed.orders[0].is_some() {
+                return Err("the policy saw an order whose effect is not reported".into());
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    /// A physical effect without its receipt does not let the reference
+    /// policy act early: after an observed public event the policy sees the
+    /// command still in flight and no order, never the installed one.
+    #[test]
+    fn an_unreported_effect_triggers_no_early_reaction() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let mut effected = base();
+        let key = OrderKey { id: 3, generation: 1 };
+        effected.core.pending[0] = Some(joint_fill::PendingCommand {
+            id: 9, kind: joint_fill::CommandKind::Post, key,
+            replacement: Some(joint_fill::RequestedOrder { price_ticks: 99, lots: 1 }),
+        });
+        effected.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 99, ahead: 4, remaining: 1 });
+        effected.core.awaiting_receipt[0] = Some(joint_fill::AwaitingReceipt {
+            outcome: joint_fill::CommandOutcome::Installed, outcome_support_ns: [0; 2],
+        });
+        let law = Law(Box::new(|state: &ModelState| Ok(if state.core.economic_bbo_atoms == Some([100, 101]) {
+            vec![PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)] }]
+        } else {
+            Vec::new()
+        })));
+        let mut representatives = Representatives::default();
+        representatives.add_exposure(effected, 1.0, 1).unwrap();
+        let rows = build_rows(&mut representatives, &law, &EarlyCancel, &economics, None, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
+        assert!(representatives.leaves.iter().all(|leaf| state_of(leaf).core.pending[0].is_some_and(|command| command.id == 9)));
+    }
+
+    /// The one constructor of row economics: the usable schedule's Maker
+    /// fee, no taker for ordinary rows, the taker fee for the disposal, and
+    /// the schedule's usable-until instant (None without expiry; its expiry
+    /// in ns otherwise). Outside the schedule's window there is no
+    /// economics at all.
+    #[test]
+    fn row_economics_come_from_the_usable_schedule() {
+        let mut contract = test_contract();
+        let model = crate::control::model::Model::test_minimal(
+            "ab".repeat(32), 0, u64::MAX, crate::control::model::Watermark { sequence: 1, chain_sha256: "cd".repeat(32) },
+        ).unwrap();
+        let constraints = constraints();
+        let (ordinary, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        assert!(ordinary.pricing.taker_fee.is_none() && until.is_none() && ordinary.segment_ns == 2_000_000);
+        let (disposal, _) = RowEconomics::disposal(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        assert!(disposal.pricing.taker_fee.is_some());
+        assert_eq!(disposal.pricing.maker_fee, ordinary.pricing.maker_fee);
+        contract.fee_schedule.as_mut().unwrap().expires_ms = Some(5);
+        let (_, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        assert_eq!(until, Some(5_000_000));
+        assert!(RowEconomics::ordinary(&contract, &model, &constraints, 1, 5_000_000).is_err());
     }
 }
