@@ -39,7 +39,7 @@
 //! complete turnover that gains).
 
 use super::interval::Interval;
-use super::inventory::SolverWork;
+use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
     EventLaw, JointMark, JointRows, ModelState, Observable, Projection, ReactivePolicy, Representatives,
     RowEconomics, RowStatus, build_rows, mark_successor,
@@ -49,6 +49,7 @@ use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, fo
 use super::release::{AfterCutoff, DisposalPolicy, Switch, funding_jump, settle_until_flat, settled};
 use super::reward::OperatingConstraints;
 use super::value::{
+    action_difference_error,
     CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, evaluate, improvement_residual,
     interpolation_span_error,
 };
@@ -98,6 +99,10 @@ pub(crate) struct ReleaseInputs<'a> {
     pub domain: Domain<'a>,
     /// The reference to start from (the previous release's, or Keep).
     pub reference: ReferencePolicy,
+    /// The decision's comparison points at the cut (`decide::comparisons`):
+    /// each legal plan's post-decision law against the baseline's. They
+    /// place the residual refinement (`kernel::refine::propose`).
+    pub comparisons: &'a [super::kernel::refine::Comparison],
 }
 
 /// Values of one row set at one time under the midpoint rewards, the span
@@ -181,6 +186,38 @@ pub(crate) struct PublishedValue {
     pub operating_end_ns: u64,
     /// Accepted improvement rounds.
     pub improvements: usize,
+    /// The reference proposals' weights on the final evaluation (§5.3),
+    /// when they were computed.
+    pub proposal_weights: Option<ProposalWeights>,
+}
+
+/// How the reference proposals were weighed (§5.3, maintainer 12-09):
+/// bands with actual arrival-flux weights, bands that fell back to the
+/// conditional point law (the forward law did not complete within its
+/// cap), and the largest L1 occupancy error of a weighed band (seconds ×
+/// probability; weights rank proposals only and never enter ε_num).
+/// Journaled with the release for the live measurement (A4).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalWeights {
+    pub bands: usize,
+    pub fallback_bands: usize,
+    pub occupancy_error: f64,
+}
+
+impl ProposalWeights {
+    fn of(weights: &[Option<(Vec<f64>, f64)>]) -> Self {
+        let fallback_bands = weights.iter().filter(|band| band.is_none()).count();
+        let occupancy_error = weights.iter().flatten().map(|(_, error)| *error).fold(0.0_f64, f64::max);
+        Self { bands: weights.len(), fallback_bands, occupancy_error }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.fallback_bands > self.bands || !(self.occupancy_error.is_finite() && self.occupancy_error >= 0.0) {
+            return Err("invalid proposal weights record".into());
+        }
+        Ok(())
+    }
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -214,6 +251,7 @@ impl PublishedValue {
             constraints: constraints.clone(),
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
+            proposal_weights: self.proposal_weights,
             condition_partition: condition_partition.clone(),
             command_phases,
             reference: self.bands.first()
@@ -257,6 +295,8 @@ pub struct ReleasedTable {
     pub(crate) constraints: super::reward::OperatingConstraints,
     pub(crate) operating_end_ns: u64,
     pub(crate) improvements: usize,
+    /// How the release's reference proposals were weighed (§5.3).
+    pub(crate) proposal_weights: Option<ProposalWeights>,
     /// The proved reference policy in force from the release's start (its
     /// first band): where the next release of the same model starts
     /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
@@ -305,6 +345,12 @@ pub(crate) struct ReleasedNode {
 }
 
 impl ReleasedTable {
+    /// How the release's reference proposals were weighed (§5.3): for the
+    /// run log and status (A4). None when they were never computed.
+    pub fn proposal_weights(&self) -> Option<&ProposalWeights> {
+        self.proposal_weights.as_ref()
+    }
+
     /// The reference the next release of the same model starts from.
     pub(crate) fn reference_policy(&self) -> super::reference::ReferencePolicy {
         super::reference::ReferencePolicy {
@@ -334,6 +380,9 @@ impl ReleasedTable {
         use super::kernel::generator::FEATURES;
         let n = self.leaves.len();
         self.constraints.validate()?;
+        if let Some(weights) = &self.proposal_weights {
+            weights.validate()?;
+        }
         if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
             || self.leaves.iter().any(|leaf| leaf.lower.len() != FEATURES || leaf.upper.len() != FEATURES
                 || leaf.lower.iter().chain(&leaf.upper).flatten().any(|bound| !bound.is_finite()))
@@ -638,7 +687,7 @@ struct Evaluated {
     bands: Vec<Band>,
     pieces: Vec<PublishedPiece>,
     /// The proposal weights of every band (`all_occupancy`), on first use.
-    weights: std::cell::OnceCell<Vec<Option<Vec<f64>>>>,
+    weights: std::cell::OnceCell<Vec<Option<(Vec<f64>, f64)>>>,
 }
 
 /// Rows of every band on one representation. Each band's build may reach
@@ -702,88 +751,76 @@ impl ReactivePolicy for Fixed {
     }
 }
 
-/// Select an observed split by the between-child reduction of weighted
-/// squared Bellman residual. Within a leaf the derivative of its published
-/// value is common to every point, so it cancels in the child mean gap.
-fn economic_split(
+/// The release's values at the cut: the node of the first band's first
+/// piece at the cut, its available rows and span error.
+fn at_cut(evaluated: &Evaluated) -> Result<(&NodeValue, &[bool])> {
+    let start = evaluated.bands.first().ok_or("release has no band")?.start_ns;
+    let piece = evaluated.pieces.iter().find(|piece| piece.start_ns == start).ok_or("release has no piece at the cut")?;
+    let node = piece.values.nodes.last().ok_or("release piece has no node")?;
+    Ok((node, &piece.values.available))
+}
+
+/// Each comparison point's action difference at the cut on one evaluation,
+/// A_c = w_aᵀV − w_0ᵀV with its numerical error ‖w_a − w_0‖₁E_V/2 (§5.1),
+/// or None where a staged state has no available row there.
+fn comparison_differences(
     inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork,
-) -> Result<Option<(usize, usize, f64)>> {
-    use super::kernel::generator::{FEATURES, features, residual_row};
-    let mut projection = frozen(&evaluated.representatives);
-    let mut best: Option<(f64, usize, usize, f64)> = None;
-    for (index, leaf) in evaluated.representatives.leaves.iter().enumerate() {
-        let points = leaf.points();
-        if points.len() < 2 {
+) -> Result<Vec<Option<(f64, f64)>>> {
+    let tick = inputs.economics.tick_atoms;
+    let (node, available) = at_cut(evaluated)?;
+    let weights = |law: &[(ModelState, f64)]| -> Result<Option<Vec<(usize, f64)>>> {
+        let total: f64 = law.iter().map(|(_, mass)| mass).sum();
+        if !(total > 0.0) {
+            return Ok(None);
+        }
+        let mut out: BTreeMap<usize, f64> = BTreeMap::new();
+        for (state, mass) in law {
+            match evaluated.representatives.project(state, tick)? {
+                Projection::Leaf(row) if available[row] => *out.entry(row).or_insert(0.0) += mass / total,
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(out.into_iter().collect()))
+    };
+    let mut out = Vec::with_capacity(inputs.comparisons.len());
+    for comparison in inputs.comparisons {
+        work.charge(comparison.action.len() + comparison.baseline.len() + 1)?;
+        let (Some(action), Some(baseline)) = (weights(&comparison.action)?, weights(&comparison.baseline)?) else {
+            out.push(None);
             continue;
-        }
-        for band in &evaluated.bands {
-            let pieces: Vec<_> = evaluated.pieces.iter().filter(|piece| {
-                piece.start_ns >= band.start_ns && piece.end_ns <= band.end_ns
-                    && piece.values.available[index]
-            }).collect();
-            if pieces.is_empty() {
-                continue;
-            }
-            super::inventory::reserve_solver_items::<([f64; super::kernel::generator::FEATURES], f64, f64, Vec<(usize, f64)>)>(work, points.len())?;
-            let mut samples = Vec::with_capacity(points.len());
-            for &(state, weight) in &points {
-                work.charge(1)?;
-                let (reward, edges) = match residual_row(&mut projection, index, state, inputs.law, &band.policy, inputs.economics, work) {
-                    Ok(row) => row,
-                    Err(reason) if reason.starts_with("Unknown") && !super::inventory::solver_resource_exhausted(&reason) => continue,
-                    Err(reason) => return Err(reason),
-                };
-                samples.push((features(&state, inputs.economics.tick_atoms)?, weight, reward, edges));
-            }
-            if samples.len() != points.len() {
-                continue;
-            }
-            for piece in pieces {
-                if samples.iter().any(|sample| sample.3.iter().any(|(target, _)| !piece.values.available[*target])) {
-                    continue;
-                }
-                for node in [piece.values.nodes.first(), piece.values.nodes.last()].into_iter().flatten() {
-                    let seconds = (piece.end_ns - piece.start_ns) as f64 / 1e9;
-                    super::inventory::reserve_solver_items::<([f64; super::kernel::generator::FEATURES], f64, f64)>(work, samples.len())?;
-                    let mut data: Vec<_> = samples.iter().map(|(features, weight, reward, edges)| {
-                        let drift = reward + edges.iter().map(|&(j, rate)| {
-                            rate * (node.values[j] - node.values[index])
-                        }).sum::<f64>();
-                        (*features, *weight, drift)
-                    }).collect();
-                    let total: f64 = data.iter().map(|sample| sample.1).sum();
-                    let mean: f64 = data.iter().map(|sample| sample.1 * sample.2).sum::<f64>() / total;
-                    let rate = samples.iter().map(|sample| sample.3.iter().map(|(_, rate)| rate).sum::<f64>()).fold(0.0, f64::max);
-                    let noise = 2.0 * rate * (node.span_error + piece.interpolation_error);
-                    for axis in 0..FEATURES {
-                        work.charge(data.len().saturating_mul(data.len().ilog2() as usize + 1))?;
-                        data.sort_unstable_by(|a, b| a.0[axis].total_cmp(&b.0[axis]));
-                        let (mut left, mut bias) = (0.0, 0.0);
-                        for pair in data.windows(2) {
-                            left += pair[0].1;
-                            bias += pair[0].1 * (pair[0].2 - mean);
-                            let right = total - left;
-                            let boundary = pair[1].0[axis];
-                            if pair[0].0[axis] >= boundary || right <= 0.0 {
-                                continue;
-                            }
-                            let gap = (bias / left + bias / right).abs() - noise;
-                            if !(gap * seconds > inputs.budget) {
-                                continue;
-                            }
-                            // Resource choice: the value moved per unit of the
-                            // rebuild it costs (the leaf's integration points).
-                            let gain = seconds * gap * (left * right / total).sqrt() / points.len() as f64;
-                            if best.is_none_or(|(previous, ..)| gain > previous) {
-                                best = Some((gain, index, axis, boundary));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        };
+        let read = |weights: &[(usize, f64)]| weights.iter().map(|&(row, weight)| weight * node.values[row]).sum::<f64>();
+        let difference = read(&action) - read(&baseline);
+        let rounding = 4.0 * EPS * (action.len() + baseline.len() + 1) as f64 * node.values.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        out.push(Some((difference, action_difference_error(&action, &baseline, node.span_error, rounding)?)));
     }
-    Ok(best.map(|(_, row, axis, boundary)| (row, axis, boundary)))
+    Ok(out)
+}
+
+/// Whether a refinement's rebuilt solve confirms it at the same comparison
+/// points (`kernel::refine` module doc): a split must move some action
+/// difference beyond both numerical errors (it resolves what the coarse
+/// leaf hid); a merge must move none beyond them (it is harmless). Neither
+/// may lose a comparison that was read. The caller compares a merge with
+/// the values after the last accepted split (or the first solve), so a
+/// chain of merges cannot accumulate moves that each stay within errors.
+fn confirmed(split: bool, before: &[Option<(f64, f64)>], after: &[Option<(f64, f64)>]) -> bool {
+    if before.len() != after.len()
+        // A comparison read before and lost after is a change, whatever the
+        // refinement: never accepted on the others' movement.
+        || before.iter().zip(after).any(|(b, a)| b.is_some() && a.is_none())
+    {
+        return false;
+    }
+    let moved = |b: &Option<(f64, f64)>, a: &Option<(f64, f64)>| match (b, a) {
+        (Some((old, old_error)), Some((new, new_error))) => Some((new - old).abs() > old_error + new_error),
+        _ => None,
+    };
+    if split {
+        before.iter().zip(after).any(|(b, a)| moved(b, a) == Some(true))
+    } else {
+        before.iter().zip(after).all(|(b, a)| b.is_none() || moved(b, a) == Some(false))
+    }
 }
 
 /// π' of one band: the legal plan of largest flux-weighted Q per
@@ -939,7 +976,7 @@ fn improved(
 /// band whose forward law does not complete within it, and every later
 /// band, has None: its proposals use the conditional point law instead
 /// (weights rank proposals only; acceptance is proved separately).
-fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork) -> Result<Vec<Option<Vec<f64>>>> {
+fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork) -> Result<Vec<Option<(Vec<f64>, f64)>>> {
     let tick = inputs.economics.tick_atoms;
     let n = evaluated.representatives.leaves.len();
     let mut out = vec![None; evaluated.bands.len()];
@@ -957,9 +994,15 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
         *mass /= total;
     }
     let mut cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0usize, usize::saturating_add);
+    // The cached occupancy of every band, the law and its jump buffer.
+    reserve_solver_items::<f64>(work, evaluated.bands.len().saturating_add(3).saturating_mul(n))?;
     let rows_points = points(&evaluated.representatives);
+    // L1 error of the law carried into the next piece (probability).
+    let mut carried = 0.0_f64;
     for (index, range) in evaluated.bands.iter().enumerate() {
         let mut occupied = vec![0.0; n];
+        // L1 error of this band's occupancy (seconds × probability).
+        let mut error = 0.0_f64;
         let mut at = range.start_ns;
         let mut stops: Vec<(u64, Option<FundingSettlement>)> = inputs.funding.iter()
             .filter(|settlement| settlement.at_ns > range.start_ns && settlement.at_ns <= range.end_ns)
@@ -967,14 +1010,16 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
         stops.push((range.end_ns, None));
         for (until, settlement) in stops {
             if until > at {
-                let mut before = cap;
-                let forward = super::value::occupancy(&range.rows, &law, (until - at) as f64 / 1e9, cap, &mut before)?;
+                let forward = super::value::occupancy(&range.rows, &law, (until - at) as f64 / 1e9, cap, work)?;
+                cap = cap.saturating_sub(forward.used);
                 if !forward.complete {
                     return Ok(out);
                 }
-                let used = cap - before;
-                work.charge(used)?;
-                cap = before;
+                // The law error at the piece's start moves its occupancy by
+                // at most that error times the piece's length (P and the
+                // jumps are L1 non-expansive); then the piece's own errors.
+                error += forward.occupancy_error + carried * (until - at) as f64 / 1e9;
+                carried += forward.law_error;
                 for (sum, add) in occupied.iter_mut().zip(&forward.occupancy) {
                     *sum += add;
                 }
@@ -995,7 +1040,7 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
                 law = moved;
             }
         }
-        out[index] = Some(occupied);
+        out[index] = Some((occupied, error * (1.0 + 4.0 * EPS)));
     }
     Ok(out)
 }
@@ -1006,7 +1051,7 @@ fn weights<'a>(inputs: &ReleaseInputs<'_>, evaluated: &'a Evaluated, band: usize
         let computed = all_occupancy(inputs, evaluated, work)?;
         let _ = evaluated.weights.set(computed);
     }
-    Ok(evaluated.weights.get().and_then(|all| all.get(band)).and_then(|band| band.as_deref()))
+    Ok(evaluated.weights.get().and_then(|all| all.get(band)).and_then(|band| band.as_ref()).map(|(weights, _)| weights.as_slice()))
 }
 
 /// One plan's score at one observation, integrated over every hidden
@@ -1367,31 +1412,101 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // Reassess economic residuals after policy changes as well as at the
     // initial evaluation. Retain the last complete release if a proposed
     // split cannot be evaluated within the available resources.
+    // §4.2 step 3 residual refinement (`kernel::refine::propose`) at the
+    // decision's comparison points: one split or merge at a time, the rows
+    // rebuilt and solved again, kept only if the same comparison points
+    // confirm it (`confirmed`); the first unconfirmed proposal list ends it.
+    // Without comparison points nothing is proposed.
     let refine_economics = |disposal: &mut Disposal, evaluated: &mut Evaluated,
                             ranges: &[(u64, u64, ReferencePolicy)], work: &mut dyn SolverWork| -> Result<bool> {
         let mut changed = false;
+        let seconds = (inputs.operating_end_ns - inputs.now_ns) as f64 / 1e9;
+        if inputs.comparisons.is_empty() {
+            return Ok(false);
+        }
+        // Merges are judged against the values after the last accepted
+        // split (the first solve until one is): no drift by small steps.
+        let mut anchor = match comparison_differences(inputs, evaluated, work) {
+            Ok(anchor) => anchor,
+            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(false),
+            Err(reason) => return Err(reason),
+        };
+        // Rejected proposals may spend at most one complete solve, as
+        // measured (the pieces' solve work), before the refinement ends.
+        let rejected_cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0, usize::saturating_add);
+        let mut rejected_spent = 0usize;
         loop {
-            let split = match economic_split(inputs, evaluated, work) {
-                Ok(split) => split,
+            let report = {
+                let (node, available) = at_cut(evaluated)?;
+                let band = &evaluated.bands[0];
+                // An occupation error δ (s·probability) moves a predicted
+                // action difference by about δ·span(V)/s: δ = s·budget/span(V)
+                // keeps it at the action resolution.
+                let value_span = super::value::span_of(&node.values, available);
+                let occupation_budget = seconds * inputs.budget / value_span.max(inputs.budget);
+                let mut representatives = frozen(&evaluated.representatives);
+                let residual = super::kernel::refine::ResidualInputs {
+                    law: inputs.law, policy: &band.policy, economics: inputs.economics, rows: &band.rows,
+                    values: &node.values, available, value_span_error: node.span_error, seconds,
+                    comparisons: inputs.comparisons, occupation_budget,
+                };
+                match super::kernel::refine::propose(&mut representatives, &residual, work) {
+                    Ok(report) => report,
+                    Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => break,
+                    Err(reason) => return Err(reason),
+                }
+            };
+            let before = match comparison_differences(inputs, evaluated, work) {
+                Ok(before) => before,
                 Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
                 Err(reason) => return Err(reason),
             };
-            let Some((row, axis, boundary)) = split else { break };
-            match super::inventory::reserve_solver_items::<super::kernel::generator::Leaf>(work, evaluated.representatives.leaves.len().checked_add(1).ok_or("refinement leaf count overflow")?) {
-                Ok(()) => {}
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
-                Err(reason) => return Err(reason),
-            }
-            let mut refined = frozen(&evaluated.representatives);
-            refined.split(row, axis, boundary, tick)?;
-            match evaluate_bands(refined, ranges, None, work) {
-                Ok((next_disposal, next)) => {
+            let mut accepted = false;
+            for proposal in report.splits.iter().chain(&report.merges) {
+                if rejected_spent >= rejected_cap {
+                    return Ok(changed);
+                }
+                let remaining = work.remaining();
+                let mut refined = frozen(&evaluated.representatives);
+                let (applied, split) = match proposal.refinement {
+                    super::kernel::refine::Refinement::Split { leaf, axis, boundary } => (refined.split(leaf, axis, boundary, tick), true),
+                    super::kernel::refine::Refinement::Merge { kept, absorbed } => (refined.merge(kept, absorbed), false),
+                };
+                if applied.is_err() {
+                    continue;
+                }
+                // The disposal is reused while every switched point keeps
+                // its row (`evaluate_bands`): only the ordinary rows change.
+                let (next_disposal, next) = match evaluate_bands(refined, ranges, Some(&*disposal), work) {
+                    Ok(next) => next,
+                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
+                    Err(reason) if reason.starts_with("Unknown") => {
+                        // This proposal's rows have an unknown; others may not.
+                        rejected_spent = rejected_spent.saturating_add(remaining.saturating_sub(work.remaining()));
+                        continue;
+                    }
+                    Err(reason) => return Err(reason),
+                };
+                let after = match comparison_differences(inputs, &next, work) {
+                    Ok(after) => after,
+                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
+                    Err(reason) => return Err(reason),
+                };
+                let reference = if split { &before } else { &anchor };
+                if confirmed(split, reference, &after) {
+                    if split {
+                        anchor = after;
+                    }
                     *disposal = next_disposal;
                     *evaluated = next;
                     changed = true;
+                    accepted = true;
+                    break;
                 }
-                Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => break,
-                Err(reason) => return Err(reason),
+                rejected_spent = rejected_spent.saturating_add(remaining.saturating_sub(work.remaining()));
+            }
+            if !accepted {
+                break;
             }
         }
         Ok(changed)
@@ -1550,6 +1665,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         pieces: evaluated.pieces,
         operating_end_ns: inputs.operating_end_ns,
         improvements,
+        proposal_weights: evaluated.weights.get().map(|weights| ProposalWeights::of(weights)),
     })
 }
 
@@ -1636,5 +1752,25 @@ mod tests {
         let tied = [Integrated { q: 0.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }];
         assert_eq!(common_action(&tied, 0, 1, true), Some(1));
         assert_eq!(common_action(&tied, 0, 1, false), Some(1));
+    }
+
+    /// §4.2 step 3: a split is kept only when the rebuilt solve moves some
+    /// comparison's action difference beyond both numerical errors; a
+    /// merge only when it moves none beyond them and loses none.
+    #[test]
+    fn refinements_are_confirmed_at_the_same_comparison_points() {
+        let before = [Some((0.010, 0.001)), Some((-0.002, 0.001)), None];
+        let moved = [Some((0.013, 0.001)), Some((-0.002, 0.001)), None];
+        let still = [Some((0.0105, 0.001)), Some((-0.0021, 0.001)), None];
+        assert!(confirmed(true, &before, &moved));
+        assert!(!confirmed(true, &before, &still));
+        assert!(confirmed(false, &before, &still));
+        assert!(!confirmed(false, &before, &moved));
+        // A merge that leaves a comparison unread is not harmless, and a
+        // split may not lose one either, whatever the others moved.
+        let lost = [None, Some((-0.002, 0.001)), None];
+        assert!(!confirmed(false, &before, &lost));
+        let lost_moved = [None, Some((0.004, 0.001)), None];
+        assert!(!confirmed(true, &before, &lost_moved));
     }
 }

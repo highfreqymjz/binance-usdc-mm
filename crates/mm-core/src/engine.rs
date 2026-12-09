@@ -2899,11 +2899,13 @@ impl State {
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
             let exposure = decide::exposure(&cut, &decision_law, &|_| Ok(()), work)?;
+            let comparisons = decide::comparisons(&cut, &decision_law, &|_| Ok(()), work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                 funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
                 domain, reference: self.previous_reference(model, tick, partition)?,
+                comparisons: &comparisons.points,
             };
             let published = if finest {
                 publication::refine(inputs, cut.money_per_lot_tick, work)?

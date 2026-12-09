@@ -1092,17 +1092,6 @@ pub(crate) fn leaf_row(
     Ok(row)
 }
 
-/// Pointwise b and L on the published projection. No new classes or
-/// arrival weights are introduced by the residual diagnostic.
-pub(crate) fn residual_row(
-    representatives: &mut Representatives, index: usize, state: ModelState,
-    law: &dyn EventLaw, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
-    work: &mut dyn SolverWork,
-) -> Result<(f64, Vec<(usize, f64)>)> {
-    let row = leaf_row(representatives, index, &Integration::Stay(vec![(state, 1.0)]), law, policy, economics, None, work, Reach::Closed)?;
-    Ok((row.reward.midpoint(), row.entries.into_iter().map(|(target, (rate, _))| (target, rate)).collect()))
-}
-
 /// Replace the arrivals one parent sends into one reached leaf; true when
 /// they changed beyond rounding.
 fn replace_arrivals(leaf: &mut Leaf, parent: usize, flux: &BTreeMap<ModelState, f64>) -> bool {
