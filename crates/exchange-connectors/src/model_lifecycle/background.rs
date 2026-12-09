@@ -1,12 +1,12 @@
-//! Self-limiting of the Trader's background work (final design K0 fast and
-//! slow paths, K5 minimal background valuation, K7 performance contract,
-//! §16.3; #409 M0).
+//! Self-limiting of the Trader's background work (final design §6.2
+//! publication off the fast path, §7 resources: cgroup/RSS/peak, CPU/steal,
+//! backlog; #409 A4).
 //!
 //! Background work is everything the Trader can rebuild later: public
 //! parameter fits, control and inventory reference solves, routine
 //! checkpoints, operator status. It yields to authoritative facts and to
 //! decisions according to what the host delivers, and every refusal names
-//! the one resource that was short (§16.3: CPU, steal, memory and backlog
+//! the one resource that was short (§7: CPU, steal, memory and backlog
 //! are counted apart):
 //!
 //! - `ingress_backlog`: the event thread ended its last turn with a record

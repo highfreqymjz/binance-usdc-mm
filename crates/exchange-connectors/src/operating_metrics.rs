@@ -630,7 +630,7 @@ struct Wealth {
 }
 impl Wealth {
     /// The change since `open`, and the check of the attribution of
-    /// R3 §8 (经济归因): passive pairs + inherited closes + change of the
+    /// final design §6.3 (已配对价差与未配对库存): passive pairs + inherited closes + change of the
     /// unpaired mark value − fees + Funding + other trading cash equals the
     /// change of exact trading cash plus the change of the position's mark
     /// value. It is checked when both ends have a Mark, every lot has a
