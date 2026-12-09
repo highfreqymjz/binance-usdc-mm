@@ -203,7 +203,7 @@ pub(crate) fn step_forecast(
         diagonal: Vec::with_capacity(nodes.len()),
         reward: vec![Interval::point(0.0); nodes.len()],
         components: vec![ValueVector::zero(); nodes.len()],
-        tilt: None,
+        price_increment: None, stopped: Vec::new(),
         status: vec![RowStatus::Built; nodes.len()],
     };
     rows.row_start.push(0);
