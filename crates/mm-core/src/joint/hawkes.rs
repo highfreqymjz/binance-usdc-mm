@@ -483,20 +483,10 @@ impl Memory {
     /// Each channel's compensator ∫ λ⁰ ds from the memory's time to `end`
     /// without events: μΔ + Σ_jk a_ejk h_jk (1 − e^{−β_k Δ})/β_k (the base
     /// exposure B of the leaf calibration, `calibration::exposure_integral`).
+    /// The same integral as `compensate_and_advance`, on a copy.
     pub fn compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
         let mut values = p.baseline(features)?;
-        self.validate(p)?;
-        if !end.is_finite() || end < self.time {
-            return Err("invalid exposure interval".into());
-        }
-        let dt = end - self.time;
-        let integrals: Vec<_> = p.beta.iter().map(|&beta| Self::integrated_decay(beta, dt)).collect();
-        for (value, row) in values.iter_mut().zip(&p.excitation) {
-            *value = self.integrate_excitation(row, |basis| integrals[basis], *value * dt);
-            if !value.is_finite() {
-                return Err("integrated intensity overflow".into());
-            }
-        }
+        self.clone().compensate_and_advance(p, end, &mut values)?;
         Ok(values)
     }
 

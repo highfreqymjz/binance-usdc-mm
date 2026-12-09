@@ -159,27 +159,45 @@ impl PhaseLaw {
 
     /// §3 filtering of a command still unanswered at `age` seconds after
     /// its send: p ← p exp(aD₀)/(p exp(aD₀)1) from entry into the first
-    /// phase (the age-0 atom is excluded by the conditioning), D₀ the
-    /// sub-generator of no answer (−total rate on the diagonal, ageing on
-    /// the superdiagonal). Computed by uniformization, P = I + D₀/Λ with Λ
-    /// the largest total rate, v = Σ_n Pois(n; Λa) e₁Pⁿ; the Poisson mass
-    /// past the last term bounds the omitted part (every e₁Pⁿ has mass at
-    /// most one). A zero unanswered probability is a law that does not
-    /// support the fact.
+    /// phase (the age-0 atom is excluded by the conditioning). `survival`
+    /// includes the atom.
     pub(crate) fn unanswered_posterior(&self, age: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Posterior> {
-        if !(age.is_finite() && age >= 0.0) || self.phases.is_empty() {
+        if self.phases.is_empty() {
             return Err("invalid command age or empty phase law".into());
         }
+        let mut entry = vec![0.0; self.phases.len()];
+        entry[0] = 1.0;
+        let mut posterior = self.propagate(&entry, age, work)?;
+        posterior.survival *= 1.0 - self.immediate.iter().sum::<f64>();
+        Ok(posterior)
+    }
+
+    /// No observable answer for `seconds` from the hidden phase belief
+    /// `from`: p ← p exp(ΔD₀)/(p exp(ΔD₀)1), D₀ the sub-generator of no
+    /// answer (−total rate on the diagonal, ageing on the superdiagonal);
+    /// `survival` is the normalizer p exp(ΔD₀)1, the likelihood of the
+    /// silence. Computed by uniformization, P = I + D₀/Λ with Λ the largest
+    /// total rate, v = Σ_n Pois(n; ΛΔ) pPⁿ; the Poisson mass past the last
+    /// term bounds the omitted part (every pPⁿ has mass at most one). A zero
+    /// normalizer is a law that does not support the fact.
+    pub(crate) fn propagate(&self, from: &[f64], seconds: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Posterior> {
+        let k = self.phases.len();
+        if !(seconds.is_finite() && seconds >= 0.0) || k == 0 || from.len() != k
+            || from.iter().any(|p| !(p.is_finite() && *p >= 0.0))
+        {
+            return Err("invalid command age or phase belief".into());
+        }
+        let start: f64 = from.iter().sum();
+        if !(start > 0.0) {
+            return Err("command phase belief has no mass".into());
+        }
+        let mut current: Vec<f64> = from.iter().map(|p| p / start).collect();
         let totals: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum::<f64>() + phase.advance).collect();
         let rate = totals.iter().fold(0.0_f64, |most, total| most.max(*total));
-        let k = self.phases.len();
-        let not_immediate = 1.0 - self.immediate.iter().sum::<f64>();
-        let mut current = vec![0.0; k];
-        current[0] = 1.0;
-        if age == 0.0 || rate == 0.0 {
-            return Ok(Posterior { phases: current, survival: not_immediate, error: 0.0 });
+        if seconds == 0.0 || rate == 0.0 {
+            return Ok(Posterior { phases: current, survival: 1.0, error: 0.0 });
         }
-        let mean = rate * age;
+        let mean = rate * seconds;
         let mut tails = crate::control::value::PoissonTails::new(mean)?;
         let mut accumulated = vec![0.0; k];
         let mut n: u64 = 0;
@@ -200,7 +218,7 @@ impl PhaseLaw {
                 let posterior: Vec<f64> = accumulated.iter().map(|value| value / mass).collect();
                 return Ok(Posterior {
                     phases: posterior,
-                    survival: mass * not_immediate,
+                    survival: mass,
                     error: (2.0 * omitted / mass + rounding).min(2.0),
                 });
             }
@@ -215,6 +233,102 @@ impl PhaseLaw {
             current = next;
             n = n.checked_add(1).ok_or("uniformization step overflow")?;
         }
+    }
+
+    /// The marked intensity of answer `outcome` (0 applied, 1 terminated,
+    /// 2 rejected) in each phase, 1/s: the diagonal of D_y. D₀ + Σ_y D_y has
+    /// rows summing to 0 by construction (ageing + answers = total rate).
+    pub(crate) fn answer_rates(&self, outcome: usize) -> Result<Vec<f64>> {
+        if outcome > 2 {
+            return Err("unknown command outcome".into());
+        }
+        Ok(self.phases.iter().map(|phase| phase.answer[outcome]).collect())
+    }
+
+    /// Log score of matured samples under this law, each predicted before it
+    /// was seen: (age in s at which the answer was observed, its outcome),
+    /// or (age reached, None) for a command censored unanswered. The score
+    /// of an answer at t > 0 is ln[(1 − Σ immediate) e₁exp(tD₀)D_y1], of an
+    /// immediate answer ln immediate_y, of a censored one the log survival.
+    /// The answer is the exchange's reply as the law defines it (send to
+    /// receipt): an effect seen earlier is a different observation and is
+    /// never scored as the answer.
+    pub(crate) fn log_score(&self, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<f64> {
+        let mut score = 0.0;
+        for &(age, outcome) in samples {
+            let value = if age == 0.0 {
+                match outcome {
+                    Some(y) => *self.immediate.get(y).ok_or("unknown command outcome")?,
+                    None => 1.0,
+                }
+            } else {
+                let mut posterior = self.unanswered_posterior(age, work)?;
+                match outcome {
+                    Some(y) => posterior.survival * posterior.condition(&self.answer_rates(y)?)?,
+                    None => posterior.survival,
+                }
+            };
+            if !(value > 0.0) {
+                return Err("Unknown: a matured command sample has zero probability under the phase law".into());
+            }
+            score += value.ln();
+        }
+        Ok(score)
+    }
+
+    /// The phase breakpoints with the highest prospective log score
+    /// (`log_score` on samples matured after the law was formed) among
+    /// `candidates` (each a valid argument of `PhaseLaw::of`; None is every
+    /// retained point). Candidates are tried in increasing phase count; a
+    /// candidate the work budget cannot score ends the search with the best
+    /// scored so far, and equal scores keep the fewer phases. The number of
+    /// phases is thus chosen by predictive evidence and resource, never
+    /// fixed.
+    pub(crate) fn select(
+        law: &ConfirmationLatencyLaw, operation: CommandOperation, candidates: &[Option<Vec<f64>>],
+        samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<(Self, f64)> {
+        let mut laws = Vec::new();
+        for candidate in candidates {
+            laws.push(Self::of(law, operation, candidate.as_deref())?);
+        }
+        laws.sort_by_key(|phases| phases.phases.len());
+        let mut best: Option<(Self, f64)> = None;
+        for phases in laws {
+            let score = match phases.log_score(samples, work) {
+                Ok(score) => score,
+                // The budget cannot score a larger law: keep the best so far.
+                Err(reason) if best.is_some() && (reason.contains("resource") || reason.contains("budget")) => break,
+                Err(reason) => return Err(reason),
+            };
+            if best.as_ref().is_none_or(|(_, top)| score > *top) {
+                best = Some((phases, score));
+            }
+        }
+        best.ok_or_else(|| "Unknown: no phase law could be scored within the work budget".into())
+    }
+}
+
+impl Posterior {
+    /// An observation y of the command at the current belief:
+    /// p ← p D_y / (p D_y 1) with the per-phase likelihood `likelihood`
+    /// (the diagonal of D_y: `PhaseLaw::answer_rates` for the exchange's
+    /// answer, or the phase likelihood a public or private fact has under
+    /// the event law). Returns the normalizer, the observation's
+    /// likelihood; zero means the model does not support the fact and is
+    /// an error for the caller to check against its facts, never patched.
+    pub(crate) fn condition(&mut self, likelihood: &[f64]) -> Result<f64> {
+        if likelihood.len() != self.phases.len() || likelihood.iter().any(|l| !(l.is_finite() && *l >= 0.0)) {
+            return Err("invalid command observation likelihood".into());
+        }
+        let total: f64 = self.phases.iter().zip(likelihood).map(|(p, l)| p * l).sum();
+        if !(total > 0.0) {
+            return Err("Unknown: the command phase law does not support the observed fact".into());
+        }
+        for (p, l) in self.phases.iter_mut().zip(likelihood) {
+            *p *= l / total;
+        }
+        Ok(total)
     }
 }
 
@@ -324,6 +438,50 @@ mod tests {
             }
             assert!(posterior.error < 1e-12);
         }
+    }
+
+    /// §8: the filter of an observation history does not read the hidden
+    /// phase. One second of silence gives the same belief and likelihood
+    /// whether it is filtered whole or in two pieces (a latent ageing early
+    /// or late is not an input), and conditioning on an observed answer
+    /// weighs the phases by its rates.
+    #[test]
+    fn the_filter_does_not_read_the_hidden_phase() {
+        let phases = PhaseLaw {
+            immediate: [0.0; 3],
+            phases: vec![Phase { answer: [1.0, 0.0, 0.0], advance: 1.0 }, Phase { answer: [0.75, 0.0, 0.25], advance: 0.0 }],
+            breakpoints: vec![0.5],
+        };
+        let whole = phases.propagate(&[1.0, 0.0], 1.0, &mut usize::MAX.clone()).unwrap();
+        let first = phases.propagate(&[1.0, 0.0], 0.3, &mut usize::MAX.clone()).unwrap();
+        let second = phases.propagate(&first.phases, 0.7, &mut usize::MAX.clone()).unwrap();
+        for phase in 0..2 {
+            assert!((whole.phases[phase] - second.phases[phase]).abs() < 1e-12);
+        }
+        assert!((whole.survival - first.survival * second.survival).abs() < 1e-12);
+        // A rejection can only come from the second phase.
+        let mut posterior = whole.clone();
+        let likelihood = posterior.condition(&phases.answer_rates(2).unwrap()).unwrap();
+        assert!((likelihood - 0.25 * whole.phases[1]).abs() < 1e-15);
+        assert_eq!(posterior.phases[0], 0.0);
+        // A fact the law cannot produce is not patched.
+        let mut first_only = Posterior { phases: vec![1.0, 0.0], survival: 1.0, error: 0.0 };
+        assert!(first_only.condition(&phases.answer_rates(2).unwrap()).is_err());
+    }
+
+    /// The selected phase count maximizes the prospective score: answers
+    /// that cluster at the first retained time favour the fine law.
+    #[test]
+    fn the_phase_count_follows_the_prospective_score() {
+        let points = vec![point(0.01, 0.5, 0.009), point(0.02, 0.6, 0.015), point(0.05, 1.0, 0.03)];
+        let law = law(points, None, 0.0);
+        let samples: Vec<(f64, Option<usize>)> = (0..20).map(|i| (0.008 + 0.0001 * i as f64, Some(0))).collect();
+        let candidates = [Some(vec![0.05]), None];
+        let (chosen, score) = PhaseLaw::select(&law, CommandOperation::Post, &candidates, &samples, &mut usize::MAX.clone()).unwrap();
+        let coarse = PhaseLaw::of(&law, CommandOperation::Post, Some(&[0.05])).unwrap()
+            .log_score(&samples, &mut usize::MAX.clone()).unwrap();
+        assert!(score >= coarse);
+        assert_eq!(chosen.phases.len(), 3);
     }
 
     #[test]
