@@ -61,6 +61,15 @@ pub(crate) struct State {
     /// Trader still sees the order as it last saw it. Economic effects
     /// (inventory, cash) occur at the fill.
     pub unreported: [Option<Unreported>; 2],
+    /// The Trader's observable policy memory of each side (final design
+    /// §4.1; maintainer decision of 2026-12-09): the order it sees working
+    /// there and the running minimum of the external lots it has seen
+    /// displayed at that order's price since the order joined, an upper
+    /// bound on the lots ahead of it (the Core's `same_level_ahead_lots`).
+    /// A deterministic function of the observed history, never of the
+    /// latent queue; set at the cut (`pipeline::core_cut_state`) and moved
+    /// only at observed events (`generator::Observable::observe`).
+    pub ahead_bound: [Option<(OrderKey, u64)>; 2],
     /// Bid and ask fills since the cut; a model state keeps only the
     /// counted fills of a counting extension's target (`ModelState::normalized`).
     pub fills: [u64; 2],
@@ -794,6 +803,7 @@ pub(crate) mod tests {
             awaiting_receipt: [None; 2],
             sent_ns: [None; 2],
             unreported: [None; 2],
+            ahead_bound: [None; 2],
             fills: [0; 2],
             inventory: 0,
         }
