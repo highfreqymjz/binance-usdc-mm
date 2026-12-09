@@ -3,6 +3,11 @@ name = "mm-core"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
+[features]
+# Test constructors for other crates' tests (`Model::test_minimal`); never
+# enabled by a production build.
+test-fixtures = []
+
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
