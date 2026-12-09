@@ -2382,6 +2382,9 @@ pub(crate) fn run_stoppable(
                             if let Some(hash) = &note.model_sha256 {
                                 event = event.hash(hash);
                             }
+                            for (name, value) in note.values {
+                                event = event.value(name, value);
+                            }
                             runlog.emit(event);
                         }
             };
