@@ -300,9 +300,12 @@ impl<'a> ProductionLaw<'a> {
 }
 
 impl ProductionLaw<'_> {
-    /// The answer of an in-flight protective reduction: every accepting
-    /// answer (Post outcomes 0 and 1) executes f = min(lots, D) against
-    /// the disposal depth law, one mark per f with its expected cost; the
+    /// The answer of an in-flight protective reduction, its size first
+    /// capped at the actual position (reduce-only). Every accepting answer
+    /// (Post outcomes 0 and 1) executes it: a market reduction sweeps the
+    /// disposal depth law, f = min(lots, D), one mark per f with its
+    /// expected cost; a touch-limit IOC fills at the opposite best by the
+    /// one disposal rule (`terminal::touch_limit_fill`), one mark. The
     /// rejecting answer is the ordinary Resolve.
     fn reduction(
         &self, state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
@@ -312,33 +315,52 @@ impl ProductionLaw<'_> {
         if rate == 0.0 {
             return Ok(());
         }
-        let law = self.disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
-        if law.tick_atoms != self.tick_atoms {
-            return Err("disposal depth law is in another tick basis".into());
-        }
         let requested = command.replacement.ok_or("joint reduction lacks its size")?;
-        if requested.price_ticks != 0 {
-            // The depth law gives the swept lots and their cost, not the
-            // depth at or better than a limit price.
-            return Err("Unknown: the disposal depth law does not resolve a limited reduction by price".into());
-        }
         // Reduce-only: the venue caps the order at the position (the
-        // actual one; the Trader may not yet have seen every fill).
+        // actual one; the Trader may not yet have seen every fill). The
+        // touch rule takes no inventory, so the cap comes first on both
+        // paths.
         let reducible = if side == 1 { state.core.inventory.max(0) } else { state.core.inventory.min(0).saturating_neg() };
         let lots = requested.lots.min(reducible.unsigned_abs());
-        // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
-        let outcomes = law.sweep(1 - side, lots)?;
         let mut phases = state.phase;
         phases[side] = 0;
-        let marks = outcomes.into_iter().map(|outcome| JointMark {
-            probability: outcome.probability,
-            changes: vec![Change::Reduction {
+        let mark = |probability: f64, changes: Vec<Change>| JointMark {
+            probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
+        };
+        let marks: Vec<JointMark> = if requested.price_ticks != 0 {
+            // A touch-limit IOC (the one disposal rule, `terminal::touch_limit_fill`):
+            // it fills at the opposite best up to its displayed lots and
+            // expires the rest; one outcome. The taker fee is charged once,
+            // by the row's taker reduction economics.
+            let mut changes = Vec::with_capacity(2);
+            if lots > 0 {
+                let fill = crate::control::terminal::touch_limit_fill(
+                    side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots, self.tick_atoms,
+                )?;
+                changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
+                // The filled lots leave the tracked opposite best. A level the
+                // IOC empties is not a coordinate the model state carries
+                // after a taker sweep (as for a market reduction): it is
+                // left to the next public event that re-reads the best.
+                if let Some(available) = state.core.touch_lots[1 - side]
+                    && fill.filled_lots > 0 && fill.filled_lots < available
+                {
+                    changes.push(Change::LevelRemove { side: 1 - side, lots: fill.filled_lots });
+                }
+            } else {
+                changes.push(Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: 0.0 });
+            }
+            vec![mark(1.0, changes)]
+        } else {
+            let law = self.disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
+            if law.tick_atoms != self.tick_atoms {
+                return Err("disposal depth law is in another tick basis".into());
+            }
+            // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
+            law.sweep(1 - side, lots)?.into_iter().map(|outcome| mark(outcome.probability, vec![Change::Reduction {
                 side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
-            }],
-            condition: state.core.market,
-            phase: Some(phases),
-            observed: true,
-        }).collect();
+            }])).collect()
+        };
         events.push(PredictedEvent { rate, marks });
         Ok(())
     }
