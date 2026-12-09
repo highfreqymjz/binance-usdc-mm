@@ -183,11 +183,13 @@ impl ConditionLeaves {
         law: &Parameters,
         evidence: &crate::control::model::ConditionalExposureEvidence,
         partition: &ConditionPartition,
+        work: &mut dyn SolverWork,
     ) -> Result<Self> {
         if !evidence.complete || evidence.points.is_empty() || evidence.covered_seconds <= 0.0 {
             return Err("Unknown: conditional Hawkes exposure is absent or resource-truncated".into());
         }
         partition.validate(law.channels.len())?;
+        crate::control::inventory::reserve_solver_items::<ConditionStay>(work, evidence.points.len())?;
         let mut leaves = Self {
             leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
                 lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
@@ -199,7 +201,7 @@ impl ConditionLeaves {
                 events: point.events.clone(),
             }).collect(),
         };
-        leaves.segment(law)?;
+        leaves.segment(law, work)?;
         if leaves.leaves.iter().any(|leaf| leaf.points.is_empty()) {
             return Err("condition partition has a leaf without exposure".into());
         }
@@ -207,8 +209,9 @@ impl ConditionLeaves {
     }
 
     /// Cut every stay into its segments in the current leaves (module
-    /// doc), replacing the leaves' points.
-    pub(crate) fn segment(&mut self, law: &Parameters) -> Result<()> {
+    /// doc), replacing the leaves' points. Each segment is charged its
+    /// exit search and compensator and its storage reserved first.
+    pub(crate) fn segment(&mut self, law: &Parameters, work: &mut dyn SolverWork) -> Result<()> {
         let channels = law.channels.len();
         for leaf in &mut self.leaves {
             leaf.points.clear();
@@ -223,6 +226,14 @@ impl ConditionLeaves {
             let mut memory = stay.memory.clone();
             let mut left = stay.seconds;
             loop {
+                // One projection, the exit search (a doubling and a
+                // bisection to the rounding of the time, at most the
+                // exponent and mantissa widths), one compensator.
+                work.charge(self.leaves.len().saturating_add(2 * (f64::MANTISSA_DIGITS as usize + 11)).saturating_mul(channels.max(1)))?;
+                crate::control::inventory::reserve_solver_buffers(work, &[
+                    (1, std::mem::size_of::<ConditionPoint>()),
+                    (stay.memory.iter().map(Vec::len).sum::<usize>() + stay.features.len() + 2 * channels, std::mem::size_of::<f64>()),
+                ])?;
                 let leaf = self.project(&intensities(law, &memory, &stay.features)?)?;
                 let exit = decay_exit(self, law, leaf, &memory, &stay.features)?.map(|(seconds, _)| seconds);
                 let last = exit.is_none_or(|seconds| seconds >= left);
@@ -263,16 +274,22 @@ impl ConditionLeaves {
     /// The observed-quantile splits of every leaf (§4 step 3: "枚举观测分位
     /// 切分"): for each leaf and channel axis, every observed intensity of
     /// its segments that leaves exposure on both sides (a split at t puts
-    /// λ < t below), the most exposure-balanced first, then larger leaves
-    /// first. (leaf, axis, threshold).
-    pub(crate) fn quantile_splits(&self, law: &Parameters) -> Result<Vec<(usize, usize, f64)>> {
+    /// λ < t below). Ranked by the stay of the smaller child,
+    /// min(below, total − below) — the exposure the split can learn from on
+    /// both sides — so a large leaf's balanced split comes before every
+    /// candidate of a small leaf. (leaf, axis, threshold).
+    pub(crate) fn quantile_splits(&self, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<(usize, usize, f64)>> {
         let mut splits = Vec::new();
         for (index, leaf) in self.leaves.iter().enumerate() {
+            work.charge(leaf.points.len().saturating_mul(law.channels.len().max(1)))?;
             let rates = leaf.points.iter()
                 .map(|point| Ok((intensities(law, &point.memory, &point.features)?, point.weight)))
                 .collect::<Result<Vec<_>>>()?;
             let total: f64 = rates.iter().map(|(_, weight)| weight).sum();
             for axis in 0..leaf.lower.len() {
+                let count = rates.len().max(1);
+                work.charge(count.saturating_mul(count.ilog2() as usize + 1))?;
+                crate::control::inventory::reserve_solver_items::<(f64, f64)>(work, rates.len())?;
                 let mut values: Vec<(f64, f64)> = rates.iter().map(|(rate, weight)| (rate[axis], *weight)).collect();
                 values.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let mut below = 0.0;
@@ -280,13 +297,14 @@ impl ConditionLeaves {
                     below += pair[0].1;
                     let threshold = pair[1].0;
                     if pair[0].0 < threshold && leaf.lower[axis] < threshold && threshold < leaf.upper[axis] {
-                        splits.push((index, axis, threshold, (below - total / 2.0).abs(), total));
+                        crate::control::inventory::reserve_solver_items::<(usize, usize, f64, f64)>(work, splits.len() + 1)?;
+                        splits.push((index, axis, threshold, below.min(total - below)));
                     }
                 }
             }
         }
-        splits.sort_by(|a, b| a.3.total_cmp(&b.3).then(b.4.total_cmp(&a.4)));
-        Ok(splits.into_iter().map(|(leaf, axis, threshold, _, _)| (leaf, axis, threshold)).collect())
+        splits.sort_by(|a, b| b.3.total_cmp(&a.3));
+        Ok(splits.into_iter().map(|(leaf, axis, threshold, _)| (leaf, axis, threshold)).collect())
     }
 
     /// One coarse leaf covering every intensity.
@@ -297,7 +315,7 @@ impl ConditionLeaves {
             leaves: vec![ConditionLeaf { lower: vec![f64::NEG_INFINITY; channels], upper: vec![f64::INFINITY; channels], points: Vec::new() }],
             stays,
         };
-        leaves.segment(law)?;
+        leaves.segment(law, &mut usize::MAX.clone())?;
         Ok(leaves)
     }
 
@@ -522,7 +540,7 @@ pub(crate) fn build_evidence_rows(
     partition: &ConditionPartition,
     work: &mut dyn SolverWork,
 ) -> Result<(ConditionLeaves, Vec<ConditionRow>)> {
-    let leaves = ConditionLeaves::from_evidence(law, evidence, partition)?;
+    let leaves = ConditionLeaves::from_evidence(law, evidence, partition, work)?;
     let rows = condition_rows(&leaves, law, work)?;
     Ok((leaves, rows))
 }
@@ -530,7 +548,7 @@ pub(crate) fn build_evidence_rows(
 impl ConditionLeaves {
     /// Split a leaf at `threshold` on channel `axis`; every stay is cut
     /// again at the new boundary, and both parts keep at least one segment.
-    pub(crate) fn split(&mut self, law: &Parameters, leaf: usize, axis: usize, threshold: f64) -> Result<usize> {
+    pub(crate) fn split(&mut self, law: &Parameters, leaf: usize, axis: usize, threshold: f64, work: &mut dyn SolverWork) -> Result<usize> {
         let parent = self.leaves.get(leaf).ok_or("unknown condition leaf")?.clone();
         if axis >= parent.lower.len() || !threshold.is_finite()
             || !(parent.lower[axis] < threshold && threshold < parent.upper[axis])
@@ -544,7 +562,7 @@ impl ConditionLeaves {
         self.leaves[leaf] = lower;
         self.leaves.push(upper);
         // Segments are cut at the new boundary too.
-        self.segment(law)?;
+        self.segment(law, work)?;
         let upper = self.leaves.len() - 1;
         if self.leaves[leaf].points.is_empty() || self.leaves[upper].points.is_empty() {
             return Err("condition split leaves a part without exposure".into());
@@ -580,8 +598,8 @@ pub(crate) mod tests {
     /// Baseline μ = sigmoid(0) = 0.5. Leaves split at λ = 1 and 2.
     fn leaves(law: &Parameters, stays: Vec<ConditionStay>) -> ConditionLeaves {
         let mut leaves = ConditionLeaves::coarse(law, stays).unwrap();
-        let upper = leaves.split(law, 0, 0, 1.0).unwrap();
-        leaves.split(law, upper, 0, 2.0).unwrap();
+        let upper = leaves.split(law, 0, 0, 1.0, &mut usize::MAX.clone()).unwrap();
+        leaves.split(law, upper, 0, 2.0, &mut usize::MAX.clone()).unwrap();
         leaves
     }
 
@@ -652,21 +670,21 @@ pub(crate) mod tests {
         }
         evidence.covered_seconds = 5.0;
         let coarse = ConditionPartition::coarse(1);
-        let leaves = ConditionLeaves::from_evidence(&law, &evidence, &coarse).unwrap();
+        let leaves = ConditionLeaves::from_evidence(&law, &evidence, &coarse, &mut usize::MAX.clone()).unwrap();
         assert_eq!(leaves.partition(), coarse);
         assert_eq!(leaves.leaves[0].points.len(), 3);
         // Every observed intensity above the smallest is a candidate (1.7
-        // and 2.5); 1.7 (3 s below, 2 s above) is the more balanced.
-        let splits = leaves.quantile_splits(&law).unwrap();
+        // and 2.5); 1.7 leaves 2 s on its smaller side, 2.5 only 1 s.
+        let splits = leaves.quantile_splits(&law, &mut usize::MAX.clone()).unwrap();
         assert_eq!(splits.len(), 2);
         assert_eq!((splits[0].0, splits[0].1), (0, 0));
         assert!((splits[0].2 - 1.7).abs() < 1e-12);
         assert!((splits[1].2 - 2.5).abs() < 1e-12);
         let mut split = leaves.clone();
-        split.split(&law, 0, 0, splits[0].2).unwrap();
+        split.split(&law, 0, 0, splits[0].2, &mut usize::MAX.clone()).unwrap();
         let refined = split.partition();
         assert_eq!(refined.boxes.len(), 2);
-        let again = ConditionLeaves::from_evidence(&law, &evidence, &refined).unwrap();
+        let again = ConditionLeaves::from_evidence(&law, &evidence, &refined, &mut usize::MAX.clone()).unwrap();
         // The stays above 1.7 decay below it within their second: each is
         // cut, its first segment above and the rest below.
         assert_eq!(again.leaves.iter().map(|leaf| leaf.points.len()).collect::<Vec<_>>(), vec![3, 2]);
@@ -678,7 +696,7 @@ pub(crate) mod tests {
         let mut empty = refined.clone();
         empty.boxes[1].lower[0] = Some(3.0);
         empty.boxes.push(ConditionBox { lower: vec![Some(1.7)], upper: vec![Some(3.0)] });
-        assert!(ConditionLeaves::from_evidence(&law, &evidence, &empty).is_err());
+        assert!(ConditionLeaves::from_evidence(&law, &evidence, &empty, &mut usize::MAX.clone()).is_err());
     }
 
     /// Stays are cut at their decay exits (§4.2 stay in the leaf): the

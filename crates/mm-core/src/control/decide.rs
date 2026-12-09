@@ -354,15 +354,26 @@ pub(crate) fn refine_condition_partition(
     let (mut selection, mut leaves, mut cost) = coarse;
     loop {
         let mut best: Option<(f64, Selection, crate::control::condition::ConditionLeaves)> = None;
-        for (leaf, axis, threshold) in leaves.quantile_splits(parameters)? {
+        let candidates = match leaves.quantile_splits(parameters, work) {
+            Ok(candidates) => candidates,
+            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+            Err(reason) => return Err(reason),
+        };
+        for (leaf, axis, threshold) in candidates {
             let Some(left) = work.time_left() else { break };
             if left < cost.saturating_mul(3) {
                 break;
             }
+            // A candidate's cost is its re-segmentation and its solve.
+            let began = std::time::Instant::now();
             let mut split = leaves.clone();
-            split.split(parameters, leaf, axis, threshold)?;
-            let (solved, spent) = solve(&split.partition(), work);
-            cost = spent;
+            match split.split(parameters, leaf, axis, threshold, work) {
+                Ok(_) => {}
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                Err(reason) => return Err(reason),
+            }
+            let (solved, _) = solve(&split.partition(), work);
+            cost = began.elapsed();
             let Ok((refined, refined_leaves)) = solved else { continue };
             let gain = action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
             if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
