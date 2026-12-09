@@ -1366,6 +1366,11 @@ pub struct State {
     pub reduce_refusals: u32,
     /// No reduce is planned before this instant after a refusal.
     pub reduce_retry_ns: u64,
+    /// The condition chain of the model being valued, built once per frozen
+    /// market law and exposure and read by every release and decision
+    /// (`ConditionCache`). Derived, not state: never journaled.
+    #[serde(skip)]
+    pub(crate) condition_cache: Arc<crate::control::kernel::market_events::ConditionCache>,
 }
 /// The release and approved configuration a service run declared at start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1973,6 +1978,7 @@ impl State {
             reduce_halts: BTreeSet::new(),
             reduce_refusals: 0,
             reduce_retry_ns: 0,
+            condition_cache: Arc::default(),
         })
     }
 
@@ -2793,10 +2799,11 @@ impl State {
         let account = self.control_account_cut(now_ns)?;
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let tick = cut.tick_atoms;
-        let (leaves, law) = kernel::market_events::ProductionLaw::from_model(model, mark, tick, work)?;
+        let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, &self.condition_cache, work)?;
         let events = law.as_law();
         let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
-        let condition = pipeline::cut_condition(&cut, &leaves, &model.market.parameters)?;
+        let leaves = &law.chain.0;
+        let condition = pipeline::cut_condition(&cut, leaves, &model.market.parameters)?;
         let domain = reference::Domain {
             quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
             maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
@@ -3808,7 +3815,7 @@ impl State {
             let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
             let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
-                &inputs, model, control, review_ns, started, check_solver_resources,
+                &inputs, model, control, &self.condition_cache, review_ns, started, check_solver_resources,
                 |plan, review_ns| {
                     if plan.commands.is_empty() {
                         return Err("live plan has no executable command".into());

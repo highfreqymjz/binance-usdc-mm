@@ -153,8 +153,45 @@ pub(crate) struct ProductionLaw<'a> {
     pub report: Option<&'a crate::control::model::ReportDelayLaw>,
 }
 
+/// The condition chain of one frozen market law and its exposure evidence
+/// (`condition::build_evidence_rows`): a pure function of the two, built
+/// once and read by every decision and release of the model (A4). Not
+/// journaled: it is rebuilt from the model after a restart.
+#[derive(Debug, Default)]
+pub(crate) struct ConditionCache {
+    built: std::sync::Mutex<Option<CachedCondition>>,
+}
+
+#[derive(Debug)]
+struct CachedCondition {
+    parameters: crate::joint::hawkes::Parameters,
+    exposure: crate::control::model::ConditionalExposureEvidence,
+    chain: std::sync::Arc<(crate::control::condition::ConditionLeaves, Vec<ConditionRow>)>,
+}
+
+impl ConditionCache {
+    /// The chain of `parameters` at `exposure`: the cached one when both
+    /// are equal to those it was built from, otherwise built and cached.
+    pub(crate) fn chain(
+        &self,
+        parameters: &crate::joint::hawkes::Parameters,
+        exposure: &crate::control::model::ConditionalExposureEvidence,
+        work: &mut dyn SolverWork,
+    ) -> Result<std::sync::Arc<(crate::control::condition::ConditionLeaves, Vec<ConditionRow>)>> {
+        let mut built = self.built.lock().map_err(|_| "condition cache poisoned")?;
+        if let Some(cached) = built.as_ref()
+            && cached.parameters == *parameters && cached.exposure == *exposure
+        {
+            return Ok(cached.chain.clone());
+        }
+        let chain = std::sync::Arc::new(crate::control::condition::build_evidence_rows(parameters, exposure, work)?);
+        *built = Some(CachedCondition { parameters: parameters.clone(), exposure: exposure.clone(), chain: chain.clone() });
+        Ok(chain)
+    }
+}
+
 pub(crate) struct OwnedProductionLaw<'a> {
-    pub condition: Vec<ConditionRow>,
+    pub chain: std::sync::Arc<(crate::control::condition::ConditionLeaves, Vec<ConditionRow>)>,
     pub response: &'a PriceResponse,
     pub market: &'a crate::joint::hawkes::Parameters,
     pub aggressor: Vec<i8>,
@@ -171,7 +208,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
 impl OwnedProductionLaw<'_> {
     pub(crate) fn as_law(&self) -> ProductionLaw<'_> {
         ProductionLaw {
-            condition: &self.condition,
+            condition: &self.chain.1,
             response: self.response,
             market: self.market,
             aggressor: &self.aggressor,
@@ -194,14 +231,13 @@ impl<'a> ProductionLaw<'a> {
         model: &'a crate::control::model::Model,
         mark: &'a crate::control::mark_risk::OfficialMarkRiskEvidence,
         tick_atoms: i64,
+        cache: &ConditionCache,
         work: &mut dyn SolverWork,
-    ) -> Result<(crate::control::condition::ConditionLeaves, OwnedProductionLaw<'a>)> {
+    ) -> Result<OwnedProductionLaw<'a>> {
         if !model.built_through.covers(&model.market.conditional_exposure.through) {
             return Err("Unknown: condition exposure is outside the frozen model cut".into());
         }
-        let (leaves, condition) = crate::control::condition::build_evidence_rows(
-            &model.market.parameters, &model.market.conditional_exposure, work,
-        )?;
+        let chain = cache.chain(&model.market.parameters, &model.market.conditional_exposure, work)?;
         let response = mark.price_response.as_ref()
             .filter(|_| mark.price_response_unavailable.is_none())
             .ok_or("Unknown: no qualified conditional price response")?;
@@ -231,8 +267,8 @@ impl<'a> ProductionLaw<'a> {
         });
         let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
         let mark = MarkUpdateLaw::of(&mark.receipt_pairs).map_err(|reason| unknown(&reason));
-        Ok((leaves, OwnedProductionLaw {
-            condition,
+        Ok(OwnedProductionLaw {
+            chain,
             response,
             market: &model.market.parameters,
             aggressor,
@@ -244,7 +280,7 @@ impl<'a> ProductionLaw<'a> {
             disposal: model.execution.disposal_depth.as_ref(),
             touch: model.execution.touch_depth.as_ref(),
             report: model.execution.report_delay.as_ref(),
-        }))
+        })
     }
 }
 
@@ -925,6 +961,33 @@ mod tests {
             excitation: vec![vec![vec![0.0]]],
             channels: vec![Channel { kind: EventKind::ConsumeBid, cap: 1.0, weights: vec![0.0], mark_scale: 1.0, marks }],
         }
+    }
+
+    /// The chain is built once per law and exposure: an equal pair reads
+    /// the same build; a changed exposure or law is rebuilt.
+    #[test]
+    fn the_condition_chain_is_built_once_per_law_and_exposure() {
+        use crate::control::model::{ConditionExposurePoint, ConditionalExposureEvidence, Watermark};
+        let parameters = market();
+        let through = Watermark { sequence: 3, chain_sha256: "ab".repeat(32) };
+        let mut exposure = ConditionalExposureEvidence::empty("cd".repeat(32), through);
+        exposure.points.push(ConditionExposurePoint { memory: vec![vec![0.5]], features: vec![0.0], seconds: 2.0 });
+        exposure.covered_seconds = 2.0;
+        let cache = ConditionCache::default();
+        let mut work = usize::MAX;
+        let first = cache.chain(&parameters, &exposure, &mut work).unwrap();
+        let again = cache.chain(&parameters, &exposure, &mut work).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        let direct = crate::control::condition::build_evidence_rows(&parameters, &exposure, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(format!("{:?}", first.1), format!("{:?}", direct.1));
+        let mut longer = exposure.clone();
+        longer.points[0].seconds = 3.0;
+        longer.covered_seconds = 3.0;
+        let rebuilt = cache.chain(&parameters, &longer, &mut work).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &rebuilt));
+        let mut other = parameters.clone();
+        other.channels[0].cap = 2.0;
+        assert!(!std::sync::Arc::ptr_eq(&rebuilt, &cache.chain(&other, &longer, &mut work).unwrap()));
     }
 
     fn rows() -> Vec<ConditionRow> {

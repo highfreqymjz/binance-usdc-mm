@@ -947,6 +947,7 @@ pub(crate) fn optimize_live_quotes(
     inputs: &ControlInputs<'_>,
     model: &Model,
     control: &super::snapshot::ControlSnapshot,
+    condition_cache: &super::kernel::market_events::ConditionCache,
     latest_review_ns: u64,
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
@@ -1046,9 +1047,11 @@ pub(crate) fn optimize_live_quotes(
         // (`decide::decide`: Q = j + wᵀV, B = A − ε_num, largest positive B).
         let mark = continuation.official_mark_risk.as_ref()
             .ok_or("Unknown: the release lacks its Official Mark risk evidence")?;
-        let (leaves, law) = super::kernel::market_events::ProductionLaw::from_model(model, mark, inputs.tick_atoms, &mut work)?;
+        let law = super::kernel::market_events::ProductionLaw::from_model(
+            model, mark, inputs.tick_atoms, condition_cache, &mut work,
+        )?;
         let phases = super::pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
-        let condition = super::pipeline::cut_condition(inputs, &leaves, &model.market.parameters)?;
+        let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;
         let lattice = &boundary.inventory_lattice;
         let decision_law = super::decide::DecisionLaw {
             phases: &phases,
