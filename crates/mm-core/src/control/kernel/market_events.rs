@@ -846,7 +846,7 @@ impl ProductionLaw<'_> {
     /// displayed lot. With an own order at the best (a lots ahead, L
     /// external) the level loses a lot at κL, taken from ahead with the
     /// shared FIFO removal probability ωa/(ωa + L − a)
-    /// (`joint_fill::lot_removal_split`, `QueueBelief::remove` with D = 1)
+    /// (`joint_fill::lot_removal_split`, `execution::QueueBelief::remove`)
     /// and from behind otherwise. With no own order
     /// there the level's last lot leaves only with a move of the best (the
     /// shift law counts every move, depletions included), so the level

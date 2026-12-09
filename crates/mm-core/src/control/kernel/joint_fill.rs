@@ -247,37 +247,39 @@ impl PendingCommand {
 
 
 /// One service episode of exactly `served` lots against a latent queue of
-/// `ahead` lots and an order of `remaining` lots, by the FIFO primitive the
-/// Trader's belief filter uses (`QueueBelief::serve` on the point belief):
-/// the own fill and the queue ahead after it.
+/// `ahead` lots and an order of `remaining` lots, by the one FIFO primitive
+/// of the Trader's filter (`execution::QueueBelief::serve_outcomes` on the
+/// point belief): the own fill and the queue ahead after it.
 pub(crate) fn served_point(ahead: u64, served: u64, remaining: u64) -> Result<(u64, u64)> {
-    let outcomes = crate::joint::fifo::QueueBelief::point(ahead).serve(&[(served, 1.0)], remaining)?;
-    let [outcome] = outcomes.as_slice() else {
+    let lots = |value: u64| i64::try_from(value).map_err(|_| "queue lots overflow");
+    let outcomes = crate::control::execution::QueueBelief::point(lots(ahead)?)
+        .serve_outcomes(&[(lots(served)?, 1.0)], lots(remaining)?)?;
+    let [(fill, _, after)] = outcomes.as_slice() else {
         return Err("a point service has one outcome".into());
     };
-    let [(after, _)] = outcome.ahead.support() else {
+    let [(after, _)] = after.atoms() else {
         return Err("a point service leaves a point queue".into());
     };
-    Ok((outcome.fill, *after))
+    Ok((u64::try_from(*fill).map_err(|_| "negative fill")?, u64::try_from(*after).map_err(|_| "negative queue")?))
 }
 
 /// The removal of one displayed lot of a level with `ahead` latent lots
-/// ahead of the own order and `behind` behind it, by the FIFO primitive
-/// (`QueueBelief::remove`, D = 1, removal odds ω): the probabilities that
-/// the lot came from ahead and from behind.
+/// ahead of the own order and `behind` behind it, by the one FIFO removal
+/// primitive (`execution::QueueBelief::remove` of one lot among the
+/// population L = ahead + behind, odds ω, B_a = L − a): the probabilities
+/// that the lot came from ahead and from behind.
 pub(crate) fn lot_removal_split(ahead: u64, behind: u64, odds: f64) -> Result<(f64, f64)> {
-    let after = crate::joint::fifo::QueueBelief::point(ahead).remove(1, behind, odds)?;
-    let mut split = (0.0, 0.0);
-    for &(lots, probability) in after.support() {
-        if lots + 1 == ahead {
-            split.0 += probability;
-        } else if lots == ahead {
-            split.1 += probability;
-        } else {
-            return Err("one removed lot moves the queue ahead by more than one".into());
-        }
+    let lots = |value: u64| i64::try_from(value).map_err(|_| "queue lots overflow");
+    let population = lots(ahead.checked_add(behind).ok_or("queue level overflow")?)?;
+    if population == 0 {
+        return Err("a removal from an empty level".into());
     }
-    Ok(split)
+    let mut belief = crate::control::execution::QueueBelief::point(lots(ahead)?);
+    let (from_ahead, _) = belief.remove(1, population, odds)?;
+    if !(0.0..=1.0).contains(&from_ahead) {
+        return Err("queue removal split is not a probability".into());
+    }
+    Ok((from_ahead, 1.0 - from_ahead))
 }
 
 impl State {
@@ -489,7 +491,7 @@ impl State {
                 let Some(working) = order else {
                     return Ok(None);
                 };
-                // The shared FIFO service (§3, `joint::fifo`) on this latent
+                // The one FIFO service (§3, `execution::QueueBelief`) on this latent
                 // queue: A' = max(A − V, 0), f = min(Q, max(V − A, 0)).
                 let (fill, ahead) = served_point(working.ahead, lots, working.remaining)?;
                 working.ahead = ahead;
