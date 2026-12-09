@@ -72,7 +72,8 @@ struct Statistics {
 
 impl Statistics {
     /// Discount to `now_ns`; returns ρ (one when no time passed).
-    fn discount(&mut self, now_ns: u64, forgetting: &ForgettingRate) -> f64 {
+    fn discount(&mut self, now_ns: u64, forgetting: &mut ForgettingRate) -> f64 {
+        forgetting.project(now_ns);
         let mut applied = 1.0;
         if let Some(last) = self.last_ns
             && now_ns > last
@@ -231,7 +232,7 @@ impl PriceTilt {
         if side > 1 || !pseudo.is_finite() || response.iter().any(|value| !value.is_finite()) || through_ns < from_ns {
             return false;
         }
-        let rho = self.statistics.discount(through_ns, &self.forgetting);
+        let rho = self.statistics.discount(through_ns, &mut self.forgetting);
         // Each retained score carries its label's weight w_l.
         for held in &mut self.recent {
             held.score = held.score.map(|value| value * rho);

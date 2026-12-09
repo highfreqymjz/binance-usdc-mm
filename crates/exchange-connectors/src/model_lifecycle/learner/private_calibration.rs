@@ -71,6 +71,9 @@ pub(super) struct Information {
     d_vector: f64,
     last_ns: Option<u64>,
     labels: u64,
+    /// Σ J of the consumed labels, undiscounted: with `labels`, the
+    /// information one label carries on average.
+    added: f64,
 }
 
 impl Information {
@@ -79,7 +82,8 @@ impl Information {
         self.labels
     }
 
-    fn discount(&mut self, now_ns: u64, forgetting: &Forgetting) {
+    fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting) {
+        forgetting.project(now_ns);
         if let Some(last) = self.last_ns
             && now_ns > last
         {
@@ -130,8 +134,18 @@ impl Information {
             self.information += information;
             self.vector += vector;
             self.labels = self.labels.saturating_add(1);
+            self.added += information;
         }
-        let required = if prior.0 > 0.0 { prior.0 } else { information };
+        // Identifiable while the retained information exceeds the prior, or
+        // without a prior one label's worth (its average, not this label's:
+        // a large or small label must not move the edge).
+        let required = if prior.0 > 0.0 {
+            prior.0
+        } else if self.labels > 0 {
+            self.added / self.labels as f64
+        } else {
+            0.0
+        };
         forgetting.register(key, now_ns,
             mm_core::learning::Discounted { value: self.information, d_value: self.d_information },
             if required > 0.0 { self.information / required } else { 0.0 });
@@ -197,7 +211,8 @@ pub(super) struct OutcomeSharesStatus {
 }
 
 impl OutcomeShares {
-    fn discount(&mut self, now_ns: u64, forgetting: &Forgetting) {
+    fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting) {
+        forgetting.project(now_ns);
         if let Some(last) = self.last_ns
             && now_ns > last
         {
@@ -397,6 +412,7 @@ struct OwnClock {
 impl OwnClock {
     fn insert(&mut self, at_ns: u64, forgetting: &mut Forgetting, key: u64, resolved: Option<f64>, direct: bool) {
         let elapsed = at_ns.saturating_sub(self.latest_ns) as f64 / 1e9;
+        forgetting.project(at_ns);
         let rho = if self.count == 0 { 1.0 } else { forgetting.rho(elapsed) };
         self.resolved.discount(rho);
         if self.count > 0 {
@@ -3002,7 +3018,7 @@ impl FeeScores {
         let existing = self.schedule_scores.iter().position(|score| score.schedule == identity);
         let mut rate_information = existing
             .map_or_else(Information::default, |index| self.schedule_scores[index].rate_information);
-        rate_information.discount(observed_ns, &self.forgetting);
+        rate_information.discount(observed_ns, &mut self.forgetting);
         let previous_rate = rate_information.estimate(FEE_RESIDUAL_PRIOR).unwrap_or(0.0);
         let prediction_score = notional_weight * (observed_rate - previous_rate);
         let vector = notional_weight * observed_rate;
@@ -3221,5 +3237,61 @@ mod price_label_tests {
         assert_eq!(status["labels_per_side"][1].as_u64(), Some(2));
         assert_eq!(status["retained_windows"].as_u64(), Some(0));
         assert_eq!(status["fit"]["identified"].as_bool(), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod forgetting_member_tests {
+    use super::*;
+
+    const US: u64 = 1_000;
+    const SECOND: u64 = 1_000_000_000;
+
+    /// A real Bernoulli member (a command rejection share through
+    /// `bernoulli`, its own score and sensitivity): 20 answers 10 µs apart,
+    /// then answers 1 s apart. Whatever the cluster did to η, the first
+    /// answer after the gap projects it onto ln(r)/1 s, so the retained
+    /// answers never underflow and η is finite and small for the rest.
+    #[test]
+    fn a_cluster_of_real_answers_then_gaps_does_not_absorb_eta() {
+        let outcomes = [true, false, false, true, false, false, false, true, false, false];
+        let mut share = Information::default();
+        let mut forgetting = Forgetting::default();
+        let mut at = 0;
+        let mut peak = 0.0_f64;
+        for k in 0..20 {
+            bernoulli(&mut share, &mut forgetting, 0, at, outcomes[k % outcomes.len()]);
+            peak = peak.max(forgetting.per_second());
+            at += 10 * US;
+        }
+        assert!(peak.is_finite());
+        for k in 0..200 {
+            at += SECOND;
+            bernoulli(&mut share, &mut forgetting, 0, at, outcomes[k % outcomes.len()]);
+            // Retained information never exceeds the answers taken.
+            let ceiling = ((21 + k) as f64).ln();
+            assert!(forgetting.per_second() <= ceiling + 1e-9, "{} after {k}", forgetting.per_second());
+            // The answers retained across the gap: at least one answer's
+            // worth (the edge), plus this one.
+            assert!(share.information >= 2.0 - 1e-9, "{} after {k}", share.information);
+        }
+    }
+
+    /// The review's service example: a cohort with labels F = 1, 2, 3 at
+    /// 0, 1 and 2 ns (V = 4), then one 1 ms later. The cluster may raise η,
+    /// but the next label's registration caps it at ln(r)/1 ms with r the
+    /// cohort's retained weight (at most 3), and the cohort keeps its data.
+    #[test]
+    fn a_nanosecond_cohort_then_a_millisecond_gap_keeps_its_data() {
+        let condition = mm_core::control::model::ServiceCondition { side: 0, distance_ticks: 0, order_lots: 10, ordinary_lots: 4 };
+        let mut service = super::super::service::ServiceCalibration::default();
+        let mut forgetting = Forgetting::default();
+        for (at, filled) in [(0, 1), (1, 2), (2, 3)] {
+            service.observe(condition, filled, at, &mut forgetting, usize::MAX, usize::MAX);
+        }
+        assert!(forgetting.per_second().is_finite());
+        service.observe(condition, 1, 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
+        assert!(forgetting.per_second() <= 3.0_f64.ln() / 1e-3 + 1e-6, "{}", forgetting.per_second());
+        assert!(service.law().probability(condition).is_some_and(|p| p > 0.0 && p < 1.0));
     }
 }

@@ -251,11 +251,17 @@ impl BlockMember {
 ///   to now): one e-fold of the oldest retained weight per step, the
 ///   region where the propagated sensitivities hold for every member that
 ///   shares η;
-/// * η rises only while every member keeps more than it needs after the
-///   step: with r_m its retained ratio aged to now and a_m its age,
-///   r_m·exp(−Δη a_m) > 1, i.e. Δη < ln(r_m)/a_m (no rise when some
-///   r_m ≤ 1). Beyond that edge a member is prior dominated, its forward
-///   loss is flat in η and η could not be brought back by its gradient;
+/// * η rises only while every identified member (registered with r_m > 1)
+///   keeps more than it needs after the step: with r_m its retained ratio
+///   aged to now and a_m its age, r_m·exp(−Δη a_m) > 1, i.e.
+///   Δη < ln(r_m)/a_m. Members not yet identified (one observation) take
+///   no part;
+/// * the same edge is a constraint at every registration and every label:
+///   η ≤ min_m ln(r_m)/el_m over the identified members, el_m the time since
+///   member m registered (`ceiling`), and η above it is projected onto it.
+///   Beyond the edge a member's weights underflow, its forward loss is flat
+///   in η and its gradient is zero, so only the projection can bring η
+///   back; it does so from the elapsed time alone;
 /// * projection on η ≥ 0;
 /// * backtracking: Δη is halved until the label's forward loss at the step
 ///   is not above its loss at the current η; a step that never improves is
@@ -279,6 +285,8 @@ pub struct ForgettingRate {
     rejected: u64,
     /// Steps held at zero by the identifiability edge.
     held: u64,
+    /// Times η was projected down onto the identifiability ceiling.
+    projected: u64,
     members: std::collections::BTreeMap<u64, BlockMember>,
 }
 
@@ -296,6 +304,10 @@ impl ForgettingRate {
     /// (for the mean age) and retained information over what keeps it
     /// identifiable.
     pub fn register(&mut self, key: u64, now_ns: u64, retained: Discounted, retained_ratio: f64) {
+        // The member's previous registration ages to now first: if η would
+        // leave it (or another identified member) without its data, η is
+        // projected back before the new state replaces it.
+        self.project(now_ns);
         self.members.insert(key, BlockMember {
             mean_age: retained.mean_age(),
             at_ns: now_ns,
@@ -312,21 +324,59 @@ impl ForgettingRate {
         &self.members
     }
 
+    /// The identifiability ceiling at `now_ns`: every identified member
+    /// (registered with r_m > 1) keeps r_m·exp(−η el_m) > 1 over the time
+    /// el_m since its registration, i.e. η ≤ min_m ln(r_m)/el_m. Members not
+    /// yet identified (a single observation, r ≤ 1) have no data-dominated
+    /// estimate to protect and take no part.
+    fn ceiling(&self, now_ns: u64) -> f64 {
+        self.members.values().filter(|member| member.retained_ratio > 1.0).fold(f64::INFINITY, |ceiling, member| {
+            let elapsed = now_ns.saturating_sub(member.at_ns) as f64 / 1e9;
+            if elapsed > 0.0 { ceiling.min(member.retained_ratio.ln() / elapsed) } else { ceiling }
+        })
+    }
+
+    /// The edge as a constraint, not only a limit on rises: η above the
+    /// ceiling is projected onto it whatever the gradient. Beyond the edge
+    /// a member's weights underflow, its sensitivity is zero and no
+    /// gradient could bring η back; the projection does, from the elapsed
+    /// time alone.
+    /// Members call it before discounting their statistics to `now_ns`, so
+    /// no statistic is ever discounted at an η beyond the edge.
+    pub fn project(&mut self, now_ns: u64) {
+        let ceiling = self.ceiling(now_ns);
+        if self.per_second > ceiling {
+            self.per_second = ceiling.max(0.0);
+            self.projected = self.projected.saturating_add(1);
+        }
+    }
+
     /// The trust radius 1/τ and the largest rise the identifiability edge
     /// allows at `now_ns` (None: no member retains any time scale yet).
+    /// τ is the oldest age among members that still retain weight; a member
+    /// whose weight underflowed is reweighted by nothing and sets τ only
+    /// when no member retains any.
     fn limits(&self, now_ns: u64) -> Option<(f64, f64)> {
         let mut oldest = 0.0_f64;
+        let mut fallback = 0.0_f64;
         let mut rise = f64::INFINITY;
         for member in self.members.values() {
             let age = member.age(now_ns);
             if !(age.is_finite() && age > 0.0) {
                 continue;
             }
-            oldest = oldest.max(age);
             let elapsed = now_ns.saturating_sub(member.at_ns) as f64 / 1e9;
             let ratio = member.retained_ratio * self.rho(elapsed);
-            rise = rise.min(if ratio > 1.0 { ratio.ln() / age } else { 0.0 });
+            if member.mean_age.is_some() && ratio > 0.0 {
+                oldest = oldest.max(age);
+            } else {
+                fallback = fallback.max(age);
+            }
+            if member.retained_ratio > 1.0 {
+                rise = rise.min(if ratio > 1.0 { ratio.ln() / age } else { 0.0 });
+            }
         }
+        let oldest = if oldest > 0.0 { oldest } else { fallback };
         (oldest > 0.0).then(|| (1.0 / oldest, rise.max(0.0)))
     }
 
@@ -341,6 +391,7 @@ impl ForgettingRate {
             }
         }
         self.curvature_ns = Some(self.curvature_ns.map_or(now_ns, |last| last.max(now_ns)));
+        self.project(now_ns);
         if !(gradient.is_finite() && information.is_finite() && information >= 0.0) {
             return;
         }
@@ -352,7 +403,7 @@ impl ForgettingRate {
         if -gradient / self.curvature > 0.0 && rise.min(radius) <= 0.0 {
             self.held = self.held.saturating_add(1);
         }
-        let upper = self.per_second + radius.min(rise);
+        let upper = (self.per_second + radius.min(rise)).min(self.ceiling(now_ns)).max(self.per_second);
         match trust_region_step(self.per_second, gradient, self.curvature, radius, (0.0, upper), loss) {
             Step::Moved(value) => {
                 self.per_second = value;
@@ -387,11 +438,15 @@ pub enum Step {
 ///   (to the loss's own rounding); a step that never improves is rejected.
 ///
 /// `loss(Δ)` is the caller's forward loss at the value `current + Δ` on its
-/// first-order path.
+/// first-order path. Precondition: `current` lies in `bounds` (the caller
+/// projects first); otherwise the bound would act as a jump beyond the
+/// radius, so nothing is tried.
 pub fn trust_region_step(
     current: f64, gradient: f64, curvature: f64, radius: f64, (lower, upper): (f64, f64), loss: impl Fn(f64) -> f64,
 ) -> Step {
-    if !(gradient.is_finite() && curvature.is_finite() && curvature > 0.0 && radius >= 0.0 && current.is_finite()) {
+    if !(gradient.is_finite() && curvature.is_finite() && curvature > 0.0 && radius >= 0.0 && current.is_finite())
+        || !(lower <= current && current <= upper)
+    {
         return Step::Kept;
     }
     let mut step = (-gradient / curvature).clamp(-radius, radius);
@@ -443,28 +498,40 @@ mod forgetting_tests {
         assert!(rate.per_second() > 0.0);
     }
 
-    /// η rises only while every member keeps more than it needs after the
-    /// step: a member at its prior holds η, a member with r = e² allows at
-    /// most 2/a.
+    /// η rises only while every identified member keeps more than it
+    /// needs after the step; a member not yet identified (one observation,
+    /// r ≤ 1) does not hold the block at zero.
     #[test]
     fn the_rise_stops_at_the_identifiability_edge() {
         let mut rate = ForgettingRate::default();
         rate.register(0, 0, retained(10.0, 1.0), 10.0);
         rate.register(1, 0, retained(1.0, 1.0), 1.0);
         rate.learn(0, -1.0, 1e-30, |step| -step);
-        assert_eq!(rate.per_second(), 0.0);
-        assert_eq!(rate.held, 1);
+        assert_eq!(rate.per_second(), 1.0, "radius 1/1, the single-observation member takes no part");
         let mut rate = ForgettingRate::default();
         rate.register(0, 0, retained(10.0, 4.0), std::f64::consts::E.powi(2));
         rate.learn(0, -1.0, 1e-30, |step| -step);
         assert!((rate.per_second() - 0.25).abs() < 1e-15, "{}", rate.per_second());
     }
 
-    /// A cluster of labels 10 µs apart can raise η, then a 1 s gap
-    /// underflows the retained weight. The block is not absorbed: the
-    /// member keeps the age of its last observation, η cannot rise
-    /// (nothing is retained), and the next cluster's forward errors bring
-    /// η back down within a few labels.
+    /// The edge is a projection at every registration: an identified
+    /// member registered with r = e² one second ago caps η at 2/s, so an η
+    /// above it comes back without any gradient.
+    #[test]
+    fn eta_is_projected_onto_the_identifiability_ceiling() {
+        let mut rate = ForgettingRate { per_second: 1e4, ..Default::default() };
+        rate.register(0, 0, retained(10.0, 1e-5), std::f64::consts::E.powi(2));
+        rate.register(1, SECOND, retained(1.0, 0.0), 1.0);
+        assert!((rate.per_second() - 2.0).abs() < 1e-12, "{}", rate.per_second());
+        assert_eq!(rate.projected, 1);
+        // The step's upper bound is the ceiling too.
+        rate.learn(SECOND, -1e9, 1.0, |step| -step);
+        assert!(rate.per_second() <= 2.0 + 1e-12, "{}", rate.per_second());
+    }
+
+    /// A cluster of labels 10 µs apart can raise η; after a 1 s gap the
+    /// member's next registration projects η onto ln(r)/1 s at once, before
+    /// any weight underflows: no absorbing state, and no gradient needed.
     #[test]
     fn a_cluster_then_a_long_gap_does_not_absorb_eta() {
         let mut rate = ForgettingRate::default();
@@ -479,31 +546,15 @@ mod forgetting_tests {
             rate.register(0, at, x, x.value);
             at += 10 * US;
         }
-        let peak = rate.per_second();
+        let (peak, ratio) = (rate.per_second(), x.value);
         assert!(peak > 0.0 && peak.is_finite());
-        // A second of silence: the weight underflows at that η.
         at += SECOND;
         let seconds = 1.0 + 10.0 * US as f64 / 1e9;
-        x.discount(rate.rho(seconds), seconds);
-        assert_eq!(x.value, 0.0);
-        rate.learn(at, -1.0, 1e-12, |step| -step);
-        assert_eq!(rate.per_second(), peak, "no rise without retained data");
-        x.add(1.0);
         rate.register(0, at, x, x.value);
-        // The next cluster's errors favor memory: η falls back.
-        for k in 0..40 {
-            at += 10 * US;
-            let seconds = 10.0 * US as f64 / 1e9;
-            x.discount(rate.rho(seconds), seconds);
-            rate.learn(at, 1.0, 1e-12, |step| step);
-            x.add(1.0);
-            rate.register(0, at, x, x.value);
-            if rate.per_second() == 0.0 {
-                assert!(k < 40);
-                break;
-            }
-        }
-        assert!(rate.per_second() < peak / 10.0, "{} {}", rate.per_second(), peak);
+        assert!(rate.per_second() <= ratio.ln() / seconds + 1e-9, "{} {}", rate.per_second(), ratio.ln() / seconds);
+        // The weights survive the gap at the projected η.
+        x.discount(rate.rho(seconds), seconds);
+        assert!(x.value > 0.0);
     }
 
     /// A step whose actual forward loss rises is halved, then rejected.

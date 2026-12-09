@@ -37,7 +37,8 @@ struct Cohort {
 }
 
 impl Cohort {
-    fn discount(&mut self, now_ns: u64, forgetting: &Forgetting) {
+    fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting) {
+        forgetting.project(now_ns);
         if now_ns > self.last_ns {
             let seconds = (now_ns - self.last_ns) as f64 / 1e9;
             let rho = (-forgetting.per_second() * seconds).exp();
