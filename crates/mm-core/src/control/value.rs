@@ -249,6 +249,13 @@ fn sup(values: &[f64]) -> f64 {
     values.iter().fold(0.0_f64, |most, v| most.max(v.abs()))
 }
 
+/// span over the available rows (0 when none).
+pub(crate) fn span_of(values: &[f64], available: &[bool]) -> f64 {
+    let (low, high) = values.iter().zip(available).filter(|(_, a)| **a)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (v, _)| (low.min(*v), high.max(*v)));
+    if low <= high { high - low } else { 0.0 }
+}
+
 /// The available sub-generator in compressed indices.
 pub(super) struct Available {
     index: Vec<usize>,
