@@ -4,7 +4,7 @@
 
 ## 当前生产调用链（`780aa17a`）
 1. Learner 在模型发布时调用 `engine::local_continuation_from_facts`：合同 X/M 约束（`OperatingConstraints`）、Official Mark 风险证据、覆盖 (T, T_g] 的 Funding 证据（`HorizonFundingEvidence.disposal_cutoff_ns/disposal/after_disposal_earliest_ns`，T_g 之后的费率界取 `FundingHistory::rate_bounds`）。Learner 对下一次及其后每个窗口在 T_g 前结束的常规结算给出预测（`7a06351f`）：第 k 次以当前场所预测为先验，按同一 lead band 过去预测对其后第 k 次结算的误差做组间/组内方差收缩，支撑为这些 k 步误差的 95% split-conformal 区间（样本不足时用场所费率上下限），现金按同一证据。
-2. `engine::release_from_facts`：真实 cut → `ProductionLaw::from_model`（条件链按冻结 Hawkes 参数与暴露证据完全相等时复用 `ConditionCache`，`780aa17a`；release 与每个决策共用）（A6 条件链、相位律、触价/队列/Mark 律）→ `pipeline::cut_condition`/`stage` → `decide::exposure` 定义暴露叶 → `RowEconomics`（Maker 费用，处置段加 Taker）→ `publication::refine`：同一投影上 T_g→T 的处置终端 G（`release.rs`）、Funding 跳跃（条件均值费率，包络为费率支撑最大偏离×2，加结算窗口时序项）、中心化增量均匀化（`value.rs`）、按条带的反应式参考策略改善（`improvement_residual` 全域 ρ≥−界才接受）；跨度预算从 `money_per_lot_tick` 起，时间允许时四等分细化。上一版同模型、同 tick 的已证参考策略作为起点（`ReleasedTable.reference`）。
+2. `engine::release_from_facts`：真实 cut → `ProductionLaw::from_model`（条件链按冻结 Hawkes 参数与暴露证据完全相等时复用 `ConditionCache`，`efd85ff7`；release 与每个决策共用）（A6 条件链、相位律、触价/队列/Mark 律）→ `pipeline::cut_condition`/`stage` → `decide::exposure` 定义暴露叶 → `RowEconomics`（Maker 费用，处置段加 Taker）→ `publication::refine`：同一投影上 T_g→T 的处置终端 G（`release.rs`）、Funding 跳跃（条件均值费率，包络为费率支撑最大偏离×2，加结算窗口时序项）、中心化增量均匀化（`value.rs`）、按条带的反应式参考策略改善（`improvement_residual` 全域 ρ≥−界才接受）；跨度预算从 `money_per_lot_tick` 起，时间允许时四等分细化。上一版同模型、同 tick 的已证参考策略作为起点（`ReleasedTable.reference`）。
 3. 结果为 `ReleasedTable`（叶、节点值、可估掩码、跨度/插值误差、奖励包络、约束、tick、operating_end、改善次数、参考策略），写入 `ControlSnapshot.continuation`（`ContinuationApproximation::Released`），随 WAL 持久化，SNAPSHOT_SCHEMA_VERSION 94；`validate` 核对约束与发布时间一致。
 4. 实时决策 `select::optimize_live_quotes` → `decide::decide`：枚举合法联合 plan（含请求窗口剩余额度 `ControlInputs::admitted`、方向/Amend/Cancel 权限、引擎报价合法性），每个 plan stage 后读表 Q=j+wᵀV，A=Q−Q_Keep，B=A−ε_num，取最大正 B，否则 Keep；Unknown/不可估只排除自身（`Omission`）。未入账成交使库存只知支撑时，对支撑内每个库存估值并取最小 B（`decide::least_over_support`）。→ Desired/Diff 经 `plan_from` 与估值转移一致性核对。
 5. 生效先于回执时（`awaiting_receipt`），回执按当前相位全部应答率到达，相位照常老化（`market_events::commands`）。
@@ -29,7 +29,7 @@
 | 3 A1 | #407 | NotVerified。生产 `EventLaw` 经 `ProductionLaw` 建 CSR 行，被 release 消费。 |
 | 4 A2 | #407 | NotVerified。唯一价值发布与带状参考改善（`cf10b4ca`、`ee18c55a`），发布即续行并持久化（`b77da3b0`），参考策略跨发布延续（`d70c25b1`）。 |
 | 5 A3 | #407 | NotVerified。生产决策读发布表，直接联合枚举（`803a4820`、`b77da3b0`）；请求窗口额度与未入账库存支撑（`d70c25b1`）。 |
-| 6 A6/A4 | #409 | NotVerified。条件链缓存（`780aa17a`）、多次结算 Funding 预测（`7a06351f`）；私有倾斜校准、叶校准、目标机性能未完成。 |
+| 6 A6/A4 | #409 | NotVerified。条件链缓存（`efd85ff7`）、条件叶细化与校准（`a38421ee`、`780aa17a`）、多次结算 Funding 预测（`7a06351f`）；私有倾斜校准、叶校准、目标机性能未完成。 |
 | 7 | #411 | NotVerified（独立核对待 A7）。删除见上。 |
 | 8 A7 | #408 | NotVerified。 |
 
