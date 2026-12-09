@@ -3297,6 +3297,58 @@ impl State {
         }
         Ok(())
     }
+    /// The one constructor of a Value release (final design §6.2): the
+    /// immutable `ControlSnapshot` that publishes `continuation`, solved by
+    /// `local_continuation_from_facts` for `model` at this state's committed
+    /// cut `evidence_through`, under this state's authorization and the
+    /// constraint prices `constraints`. Model and Value are one compatible
+    /// whole: the snapshot names `model` and is checked against it
+    /// (`check_control_binding`) and against this cut's Funding domain
+    /// (`check_inventory_funding`) before it is returned; nothing partial
+    /// or defaulted is ever returned.
+    ///
+    /// Its validity runs from the continuation's cut to the earliest of the
+    /// continuation's own validity and the authorized end T; its renewal is
+    /// due halfway (`ControlSnapshot::renewal_due`).
+    pub fn control_snapshot(
+        &self, model: &Model, continuation: Arc<crate::control::snapshot::LocalContinuation>,
+        constraints: crate::control::reward::OperatingConstraints,
+        evidence_through: crate::control::model::Watermark,
+    ) -> Result<ControlSnapshot> {
+        if continuation.operating_end_ns != model.expires_ns {
+            return Err("Unknown: the continuation values another authorized end than its model".into());
+        }
+        // A value release is published at the cut it was solved at
+        // (`ControlSnapshot::validate`). The exact settled flat policy has
+        // no release and its continuation may be reused from an earlier
+        // cut while it still applies: it is published now, inside that
+        // continuation's validity, never at the earlier cut (a publication
+        // must follow any withdrawal).
+        let published_at_ns = if continuation.released.is_some() {
+            continuation.valid_from_ns
+        } else {
+            self.clock_ns.max(continuation.valid_from_ns)
+        };
+        let valid_until_ns = continuation.valid_until_ns.min(model.expires_ns);
+        let snapshot = ControlSnapshot {
+            sha256_cache: Default::default(),
+            schema_version: crate::control::snapshot::SNAPSHOT_SCHEMA_VERSION,
+            model_sha256: model.sha256()?,
+            market_scope_sha256: ControlSnapshot::market_scope(model)?,
+            authorization_sha256: self.authorization_identity()?.to_owned(),
+            valuation_cut_sha256: self.working_transition_cut()?,
+            published_at_ns,
+            valid_until_ns,
+            expires_ns: model.expires_ns,
+            evidence_through,
+            continuation,
+            constraints,
+        };
+        self.check_control_binding(model, &snapshot)?;
+        self.check_inventory_funding(model, &snapshot, published_at_ns)?;
+        Ok(snapshot)
+    }
+
     /// The control snapshot binds the installed model and the authorization.
     pub(crate) fn check_control_contract(&self, snapshot: &ControlSnapshot) -> Result<()> {
         let model = self.model.as_ref().ok_or("control snapshot without an installed model")?;
@@ -3928,6 +3980,9 @@ impl State {
             return Err("Unknown: installed control requires WAL cut verification".into());
         }
         let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        // Unreadable request windows make the decision Unknown before any
+        // search is paid for.
+        let window_reset_ns = Self::next_window_reset_ns(&inputs, now_ns)?;
         let epochs = crate::control::snapshot::EpochTrace::of(
             core_cut.clone(), release.model_install.clone(), model.sha256()?, release.control,
         )?;
@@ -4010,7 +4065,7 @@ impl State {
             None
         };
         let economic_observation = Some(economic_observation);
-        let reevaluate_ns = Self::next_window_reset_ns(&inputs, now_ns)?
+        let reevaluate_ns = window_reset_ns
             .map_or(review_ns, |reset| reset.min(review_ns));
         Ok(DecisionRecord {
             reevaluate_ns,
@@ -4033,7 +4088,7 @@ impl State {
     /// book and Official Mark; `current_inventory_funding`: the Funding
     /// forecast; the reference ticker where the model reads it). A later
     /// fact that does not renew them (a Fill, say) does not extend it.
-    fn market_applicable_until_ns(&self, model: &Model) -> u64 {
+    pub fn market_applicable_until_ns(&self, model: &Model) -> u64 {
         let mut oldest = self.book.receive_ns;
         if let Some(mark) = &self.official_mark {
             oldest = oldest.min(mark.receive_ns);

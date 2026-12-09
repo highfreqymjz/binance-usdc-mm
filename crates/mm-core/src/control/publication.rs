@@ -588,10 +588,10 @@ struct Disposal {
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let constraints = inputs.economics.constraints;
     let tick = inputs.economics.tick_atoms;
-    let switch = Switch::new(ordinary, &DisposalPolicy, constraints, work)?;
+    let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, constraints, work)?;
     let mut representatives = Representatives::default();
     switch.add_points(&mut representatives, tick)?;
-    let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy, inputs.disposal_economics, None, work)?;
+    let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
     let settled_rows: Vec<bool> = representatives.leaves.iter().map(|leaf| settled(&leaf.class)).collect();
     let g = settle_until_flat(&midpoint(&rows), &settled_rows, budget / 2.0, inputs.after_cutoff, work)?;
     // The enclosure carried by the same transience factor N/(1 − ρ).
@@ -613,7 +613,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
 fn switch_terminal(
     inputs: &ReleaseInputs<'_>, ordinary: &Representatives, disposal: &Disposal, work: &mut dyn SolverWork,
 ) -> Result<(Terminal, Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let switch = Switch::new(ordinary, &DisposalPolicy, inputs.economics.constraints, work)?;
+    let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)?;
     let successors = switch.successors(&disposal.representatives, inputs.economics.tick_atoms)?;
     let after = disposal.at_operating_end.centered();
     let jumped = calendar_jump(&after, 0, &switch.jump(&successors))?;
@@ -1353,7 +1353,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         // The disposal is kept while every switched point has its row:
         // its values are then those the proved bands were compared on.
         let reusable = disposal_in.filter(|disposal| {
-            Switch::new(&representatives, &DisposalPolicy, inputs.economics.constraints, &mut usize::MAX.clone())
+            Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, &mut usize::MAX.clone())
                 .and_then(|switch| switch.successors(&disposal.representatives, tick)).is_ok()
         });
         let disposal = match reusable {

@@ -2,12 +2,13 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本轮基线为 `95e1f1bc057b9b0da5aed0a37ad3f6fb7f364d6a`，下面的更新为未提交工作树代码。按维护者要求，本轮未运行测试或编译。源码接线核对与 `git diff --check` 已执行，不能据此认定构建、数学验收或目标机性能通过。所有工作包仍为 NotVerified。
 
-## 并行交接（2026-12-09/10，main `9cdf60da`）
-八个工作包各有独立 worktree 与文件所有权（A0 集成、A5 资本、A6 公共、A6 私有、A1 生成元、A2 价值、A3 报价、A4 性能/核对）；子会话只开 PR，负责人独立审查后合并，每次合并后 `cargo check --workspace --all-features --all-targets`（不运行测试）。所有权调整：`control/execution.rs`（唯一 FIFO 原语 QueueBelief）与 `control/kernel/phases.rs`（唯一命令相位原语）归 A6 公共；按块共享 η 的唯一原语归 A6 私有 `learning.rs`；§5.4 签名块/T/C 唯一原语归 A1 `kernel/moments.rs`（A6 私有 step_forecast 改用 count_moments）；generator.rs 的 Observable 块与 `ahead_bound` 归 A0。QueueBelief/PhaseBelief 按 #485 维护者决定（方案 (a) 条件积分）。服务分配父层：私有行（向父层收缩，#725）→ 公共经验比例（向结构先验收缩，A6 公共）→ 结构先验 p=1（交易所价格-时间优先）。
-- 已合并：#709 #707 #710 #714 #736 #739 #732 #711 #724 #716 #734 #726 #715 #740 #713 #728 #730（及负责人修复 9cdf60da）。
-- 高优先级缺口：main 无生产代码构造新的 ControlSnapshot（d012afa2 删除了 Learner 发布块），Value 从不发布、无经济决策；A0 正在补唯一构造函数与 Learner 调用点。
-- 返修/待审：#717 #722 #743（A1）、#718 #725（A6 私有：η 吸收态、无信息观测 p=0）、#719 #721（A2）、#727 #733 #737 #738 #741（A0/A3）、#723（A3）、#729 #731 #742（A5）、#708 #712（A4）。
-- 未接线：私有价格倾斜 θ（A1 施加并暴露 → A3 拷贝）；Reduce 应答后的未结算责任（A1）；ahead_bound 进 DecisionKey（A3，随 #737）；参考反应复用共享评分与场所 SizeRule（A2/A0）。
+## 并行交接（2026-12-10，main `5361331c`）
+八个工作包各有独立 worktree 与文件所有权；子会话只开 PR，负责人独立审查后合并，每次合并后 `cargo check --workspace --all-features --all-targets`（不运行测试）。所有权：`control/execution.rs`（唯一 FIFO 原语）、`control/kernel/phases.rs`、`control/model.rs` 与测试夹具归 A6 公共；η 唯一原语 `learning::{ForgettingRate,trust_region_step}` 归 A6 私有；§5.4 计数/签名块唯一原语 `kernel/moments.rs` 归 A1；generator.rs 的 Observable 块与 `ahead_bound` 归 A0。服务分配父层：私有行（向父层收缩）→ 公共经验比例（向结构先验收缩）→ 结构先验 p=1。决策复用 release economics 的时刻取 `continuation.valid_from_ns`。请求额度：只约束实时决策；release 的 exposure/comparisons/发布 cut 不按当下额度过滤（额度尚非状态坐标，见缺口）。
+- 已合并（37）：#709 #707 #710 #714 #736 #739 #732 #711 #724 #716 #734 #726 #715 #740 #713 #728 #730 #727 #733 #731 #717 #729 #719 #747 #745 #746 #750 #708 #712 #756 #737 #738 #723 #761 #760 #763 #764（及负责人修复 9cdf60da）。
+- 最高优先级：#749（ControlSnapshot 唯一构造与 Learner 续发；d012afa2 删除的发布块）复审中，合并后才有 Value 发布与经济决策；#757 随后。
+- 返修/待审：#722 #743 #751 #754 #758（A1/A6 私有链）、#752 #755 #762 #721（A2）、#718 #725（A6 私有，η 吸收态）、#742 #748 #753（公共服务收缩，排在 #718 后）、#741（须与 #722 同批）、#759（A3 额度口径）。
+- 未接线/缺口：私有价格倾斜 θ（A1 施加并暴露 → A3 拷贝）；同侧在途撤单与在途 Reduce 并存（A1 处置槽 → A0 接 Observable 与可用量）；RowEconomics::ordinary 唯一构造及费率表到期截断（A1/A0）；能报价的测试模型 Model/PriceResponse::test_quoting（A6 公共）→ rig private_fill（A0）→ 迟到费用与 stress 反例（A5）；请求额度作为资源状态坐标（§4.1）尚未建模；engine.rs `safety_margin_bp`、contracts.rs exit_reserve 比例的来源待核（A0）。
+- 待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；是否允许运行单个 rig 测试实测报价夹具（当前规则只 cargo check）；部署前目标机实测按 OPERATIONS 清单。
 
 ## 本轮源码更新（2026-12-09，未提交）
 - `select::optimize_live_quotes` 直接读取 `ReleasedTable.command_phases` 和发布条件分区，不再调用 `ProductionLaw::from_model`。发布后台产生并持久化相位律，快照 schema 97。按责任类排序的 `rows_by_class` 用二分定位同类叶；`ReleasedReader` 在每次搜索前确定时间节点和价值跨度，每个候选共用。
