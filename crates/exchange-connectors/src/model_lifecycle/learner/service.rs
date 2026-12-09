@@ -105,6 +105,18 @@ fn truncated(n: u64, p: f64, lower: u64, upper: u64) -> (f64, f64, f64) {
 /// the representation, not to a chosen count.
 const BISECTIONS: usize = f64::MANTISSA_DIGITS as usize + 1023;
 
+/// The member key of a service cohort in the queue block: FNV-1a over the
+/// condition's fields, never the removal odds' key 0.
+pub(super) fn member_key(condition: ServiceCondition) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for field in [condition.side as u64, condition.distance_ticks as u64, condition.order_lots, condition.ordinary_lots] {
+        for byte in field.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash.max(1)
+}
+
 const SERVICE_SAMPLE_VERSION: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -263,13 +275,10 @@ impl ServiceCalibration {
         if !cohort.intervals.is_empty() && p > 0.0 && p < 1.0 {
             let variance = n as f64 * p * (1.0 - p);
             let (mut d_score, mut information) = (0.0, 0.0);
-            let mut retained = mm_core::learning::Discounted::default();
             for row in &cohort.intervals {
                 let (_, mean, conditional) = truncated(n, p, row.lower, row.upper);
                 d_score += row.d_weight * (mean - n as f64 * p);
                 information += row.weight * (variance - conditional);
-                retained.value += row.weight;
-                retained.d_value += row.d_weight;
             }
             let (_, mean, conditional) = truncated(n, p, filled, upper);
             if information > 0.0 {
@@ -278,7 +287,7 @@ impl ServiceCalibration {
                 let direction = d_score / information;
                 let logit = (p / (1.0 - p)).ln();
                 forgetting.learn(now_ns, -(mean - n as f64 * p) * direction,
-                    (variance - conditional) * direction * direction, retained.mean_age(), |step| {
+                    (variance - conditional) * direction * direction, |step| {
                         let moved = 1.0 / (1.0 + (-(logit + step * direction)).exp());
                         -truncated(n, moved, filled, upper).0
                     });
@@ -294,6 +303,12 @@ impl ServiceCalibration {
         }
         cohort.fitted.observations = cohort.fitted.observations.saturating_add(1);
         cohort.fitted.censored = cohort.fitted.censored.saturating_add(u64::from(upper > filled));
+        // The cohort is a member of the queue block: identifiable while it
+        // retains more than one observation's weight.
+        let retained = cohort.intervals.iter().fold(mm_core::learning::Discounted::default(), |total, row| {
+            mm_core::learning::Discounted { value: total.value + row.weight, d_value: total.d_value + row.d_weight }
+        });
+        forgetting.register(member_key(condition), now_ns, retained, retained.value);
         // The censored-binomial score in logit(p) is E[S | interval] - np.
         // Its sign brackets the maximum of this log-concave likelihood.
         let mut low = 0.0;
@@ -365,7 +380,8 @@ mod tests {
     fn weights_follow_the_block_forgetting() {
         let mut calibration = ServiceCalibration::default();
         let mut forgetting = Forgetting::default();
-        forgetting.learn(0, -1.0, 1.0, Some(1.0), |step| -step);
+        forgetting.register(0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
+        forgetting.learn(0, -1.0, 1.0, |step| -step);
         assert_eq!(forgetting.per_second(), 1.0);
         calibration.observe(condition(10), 0, 0, &mut forgetting, LIMITS.0, LIMITS.1);
         calibration.observe(condition(10), 4, 1_000_000_000, &mut forgetting, LIMITS.0, LIMITS.1);
