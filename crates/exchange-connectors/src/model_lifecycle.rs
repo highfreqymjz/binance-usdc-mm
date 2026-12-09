@@ -1,4 +1,4 @@
-//! The Trader's model lifecycle (final design §10, §11): install the model
+//! The Trader's model lifecycle (final design §6.2): install the model
 //! and the control snapshot the in-process learning host releases, retire a
 //! faulted epoch after its obligations settle, re-form the market memory
 //! when coverage returns, and report the phase. The Trader evaluates
@@ -96,7 +96,29 @@ pub struct Status {
     pub publication_lag_records: Option<u64>,
     pub installation_cut_refusals: u64,
     pub installation_history_refusals: u64,
+    /// Event-thread time of the lifecycle's own steps (#408 后台发布耗时,
+    /// the foreground share): reading the learning host's report, installing
+    /// or switching to a publication (journaling it included), and re-forming
+    /// the market memory. Last and largest since start, in ns. The solve
+    /// itself runs on the learning thread (`learning.background`).
+    pub timings: Timings,
     pub learning: Option<host::LearningStatus>,
+}
+
+/// Last and largest event-thread time of each lifecycle step, ns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Timings {
+    pub host_tick_last_ns: u64,
+    pub host_tick_maximum_ns: u64,
+    pub consume_last_ns: Option<u64>,
+    pub consume_maximum_ns: u64,
+    pub market_recovery_last_ns: Option<u64>,
+    pub market_recovery_maximum_ns: u64,
+}
+
+/// Elapsed time since `started` in ns, saturated.
+fn elapsed_ns(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// One lifecycle transition, for the run log.
@@ -252,6 +274,7 @@ impl Lifecycle {
                 publication_lag_records: None,
                 installation_cut_refusals: 0,
                 installation_history_refusals: 0,
+                timings: Timings::default(),
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -381,15 +404,15 @@ impl Lifecycle {
         {
             let recover_started = std::time::Instant::now();
             let recovered = engine.recover_market(now_ns);
-            if recover_started.elapsed().as_millis() >= 200 {
-                eprintln!("market recovery took {} ms", recover_started.elapsed().as_millis());
-            }
+            let recovery_ns = elapsed_ns(recover_started);
+            self.status.timings.market_recovery_last_ns = Some(recovery_ns);
+            self.status.timings.market_recovery_maximum_ns = self.status.timings.market_recovery_maximum_ns.max(recovery_ns);
             match recovered {
                 Ok(_) => {
                     self.status.market_recoveries += 1;
                     notes.push(Note {
                         phase: Phase::Warming,
-                        detail: "market coverage returned: memory re-formed from rest".into(),
+                        detail: format!("market coverage returned: memory re-formed from rest in {recovery_ns} ns"),
                         model_sha256: Some(model.sha256()?),
                     });
                 }
@@ -406,9 +429,9 @@ impl Lifecycle {
             Some(learning) => {
                 let host_started = std::time::Instant::now();
                 let release = learning.tick(engine);
-                if host_started.elapsed().as_millis() >= 200 {
-                    eprintln!("learning host tick took {} ms", host_started.elapsed().as_millis());
-                }
+                let tick_ns = elapsed_ns(host_started);
+                self.status.timings.host_tick_last_ns = tick_ns;
+                self.status.timings.host_tick_maximum_ns = self.status.timings.host_tick_maximum_ns.max(tick_ns);
                 self.status.learning = Some(learning.status().clone());
                 // Changes in what background work waits for and in what the
                 // fast path is served by, for the run log.
@@ -440,10 +463,11 @@ impl Lifecycle {
                 self.status.published_model_sha256 = Some(publication.model_sha256.clone());
                 self.status.published_control_sha256 = publication.snapshot_sha256.clone();
                 let consume_started = std::time::Instant::now();
-                self.consume(engine, session, &publication, now_ns, &mut notes)?;
-                if consume_started.elapsed().as_millis() >= 200 {
-                    eprintln!("publication consume took {} ms", consume_started.elapsed().as_millis());
-                }
+                let consumed = self.consume(engine, session, &publication, now_ns, &mut notes);
+                let consume_ns = elapsed_ns(consume_started);
+                self.status.timings.consume_last_ns = Some(consume_ns);
+                self.status.timings.consume_maximum_ns = self.status.timings.consume_maximum_ns.max(consume_ns);
+                consumed?;
             }
             Ok(None) => {}
             Err(reason) => self.status.refusal = Some(format!("learning: {reason}")),
@@ -543,7 +567,7 @@ impl Lifecycle {
                 // checks, and copies nothing of the model until accepted.
                 match engine.install_model(published_model, now_ns, Some(memory_cut)) {
                     Ok(_) => {
-                        eprintln!("model install: {} ms", install_started.elapsed().as_millis());
+                        let install_ns = elapsed_ns(install_started);
                         session.configure_model(&self.policy);
                         self.status.installs += 1;
                         self.status.model_sha256 = Some(model_sha256.clone());
@@ -551,14 +575,14 @@ impl Lifecycle {
                         notes.push(Note {
                             phase: Phase::Warming,
                             detail: format!(
-                                "model epoch {} installed from the Learner publication",
+                                "model epoch {} installed from the Learner publication in {install_ns} ns",
                                 engine.state().model_epoch
                             ),
                             model_sha256: Some(model_sha256.clone()),
                         });
                     }
                     Err(reason) => {
-                        self.note_refusal(format!("model installation refused: {reason}"));
+                        self.note_refusal(format!("model installation refused: {reason}"), notes);
                         return Ok(());
                     }
                 }
@@ -639,7 +663,7 @@ impl Lifecycle {
                     );
                     match switched {
                         Ok(_) => {
-                            eprintln!("model switch: {} ms (control {})", switch_started.elapsed().as_millis(), control.is_some());
+                            let switch_ns = elapsed_ns(switch_started);
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
                             if let Some((encoded, _)) = &control {
@@ -651,11 +675,14 @@ impl Lifecycle {
                             self.status.refusal = None;
                             notes.push(Note {
                                 phase: self.phase(engine.state()),
-                                detail: "model switched on the current market memory basis".into(),
+                                detail: format!(
+                                    "model switched on the current market memory basis in {switch_ns} ns (control {})",
+                                    control.is_some(),
+                                ),
                                 model_sha256: Some(model_sha256.clone()),
                             });
                         }
-                        Err(reason) => self.note_refusal(format!("compatible model switch refused: {reason}")),
+                        Err(reason) => self.note_refusal(format!("compatible model switch refused: {reason}"), notes),
                     }
                     return Ok(());
                 }
@@ -731,7 +758,7 @@ impl Lifecycle {
             // copies nothing of the snapshot until it is accepted.
             match engine.install_control(encoded, now_ns) {
                 Ok(_) => {
-                    eprintln!("control install: {} ms", install_started.elapsed().as_millis());
+                    let install_ns = elapsed_ns(install_started);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
                     self.status.control_installs += 1;
                     self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
@@ -739,20 +766,21 @@ impl Lifecycle {
                     self.status.refusal = None;
                     notes.push(Note {
                         phase: self.phase(engine.state()),
-                        detail: format!("control snapshot {sha} installed"),
+                        detail: format!("control snapshot {sha} installed in {install_ns} ns"),
                         model_sha256: Some(model_sha256.clone()),
                     });
                 }
-                Err(reason) => self.note_refusal(format!("control snapshot refused: {reason}")),
+                Err(reason) => self.note_refusal(format!("control snapshot refused: {reason}"), notes),
             }
         }
         Ok(())
     }
-    /// Record why a publication was not installed, and say so once: the
-    /// same refusal repeats every turn while its cause lasts.
-    fn note_refusal(&mut self, refusal: String) {
+    /// Record why a publication was not installed, and say so once in the
+    /// run log (whose writer thread encodes and writes it): the same refusal
+    /// repeats every turn while its cause lasts.
+    fn note_refusal(&mut self, refusal: String, notes: &mut Vec<Note>) {
         if self.status.refusal.as_deref() != Some(refusal.as_str()) {
-            eprintln!("{refusal}");
+            notes.push(Note { phase: self.status.phase, detail: refusal.clone(), model_sha256: self.status.model_sha256.clone() });
         }
         self.status.refusal = Some(refusal);
     }
