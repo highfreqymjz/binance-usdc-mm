@@ -1324,21 +1324,27 @@ pub(crate) struct RefreshEvidence {
 /// |Δj_a − Δj_0| + |((w'_a − w'_0) − (w_a − w_0))ᵀ V| on the published V
 /// (immediate reward and projection; USDC), both computed by the decision
 /// side (A3) from the new and old stage of the same plan (§6.2 "实际
-/// Δj,Δw 也进入 ΔA"). `b` is the published B.
+/// Δj,Δw 也进入 ΔA"). `b` is the published B = A − ε; B also moves with
+/// ε: `error_change` bounds |ε'_a − ε_a|, ε' the numerical error of the
+/// new stage's action difference read on the published table (its weights,
+/// rounding and truncation; `decide::advantage`), computed by A3 likewise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RefreshCandidate {
     pub b: f64,
     pub weight_distance: f64,
     pub other_change: f64,
+    pub error_change: f64,
 }
 
 impl RefreshEvidence {
     /// Whether the change can alter a decision: a candidate whose action
-    /// difference may move across zero, or two whose order may swap. A
-    /// moves by at most ‖w'_a − w'_0‖₁·change/2 + other_change.
+    /// difference may move across zero, or two whose order may swap. B
+    /// moves by at most ‖w'_a − w'_0‖₁·change/2 + other_change (A) plus
+    /// error_change (ε).
     pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
         let shift = |candidate: &RefreshCandidate| {
-            (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change) * (1.0 + 4.0 * EPS)
+            (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change + candidate.error_change)
+                * (1.0 + 4.0 * EPS)
         };
         candidates.iter().any(|candidate| candidate.b.abs() <= shift(candidate))
             || candidates.iter().enumerate().any(|(i, first)| {
@@ -1397,7 +1403,8 @@ impl PublishedValue {
             let (mut low, mut high, mut magnitude) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
             for (a, b) in new_reward.iter().zip(&old_reward) {
                 if !(a.lower.is_finite() && a.upper.is_finite() && b.lower.is_finite() && b.upper.is_finite()) {
-                    continue;
+                    // A jump reward without a value: not bounded here.
+                    return Ok(None);
                 }
                 let gap = a.midpoint() - b.midpoint();
                 low = low.min(gap);
@@ -1838,7 +1845,7 @@ mod tests {
     #[test]
     fn refresh_evidence_flags_only_decisions_it_can_change() {
         let evidence = RefreshEvidence { at_ns: 0, value_change: 0.002 };
-        let candidate = |b: f64, weight_distance: f64, other_change: f64| RefreshCandidate { b, weight_distance, other_change };
+        let candidate = |b: f64, weight_distance: f64, other_change: f64| RefreshCandidate { b, weight_distance, other_change, error_change: 0.0 };
         assert!(evidence.may_change(&[candidate(0.0005, 2.0, 0.0)]));
         assert!(!evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.003, 1.0, 0.0)]));
         assert!(evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.0085, 1.0, 0.0)]));
@@ -1850,5 +1857,11 @@ mod tests {
         let refresh = RefreshEvidence { at_ns: 0, value_change: 0.004 };
         assert!(refresh.may_change(&[candidate(0.0025, 1.5, 0.001)]));
         assert!(!refresh.may_change(&[candidate(0.0025, 0.5, 0.0)]));
+        // Review counterexample F-a: B = 0.003 (A 0.004, ε 0.001) with
+        // shift 0.002 in A stays positive, but ε' up to 0.004 (|Δε| 0.003)
+        // can make B' negative: the ε change counts.
+        let with_error = RefreshCandidate { b: 0.003, weight_distance: 1.0, other_change: 0.0, error_change: 0.003 };
+        assert!(refresh.may_change(&[with_error]));
+        assert!(!refresh.may_change(&[RefreshCandidate { error_change: 0.0, ..with_error }]));
     }
 }
