@@ -106,9 +106,14 @@ impl Information {
     /// function of the parameter (for the block's η: gradient −s·∂θ̂/∂η,
     /// curvature J(∂θ̂/∂η)², backtracking on `loss(θ̂ + Δη ∂θ̂/∂η)`), and the
     /// information and vector it adds.
+    ///
+    /// The scalar is member `key` of its block: after the label it
+    /// registers the mean age of its retained information and that
+    /// information over what keeps it identifiable — its prior I₀, or one
+    /// label's information when it has no prior.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn consume(
-        &mut self, now_ns: u64, forgetting: &mut Forgetting, prior: (f64, f64), score: f64, fisher: f64,
+        &mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64, prior: (f64, f64), score: f64, fisher: f64,
         information: f64, vector: f64, loss: impl Fn(f64) -> f64,
     ) {
         self.discount(now_ns, forgetting);
@@ -116,9 +121,8 @@ impl Information {
         if total > 0.0 && score.is_finite() && fisher.is_finite() && fisher > 0.0 {
             let estimate = (prior.1 + self.vector) / total;
             let sensitivity = (self.d_vector - estimate * self.d_information) / total;
-            let age = mm_core::learning::Discounted { value: self.information, d_value: self.d_information }.mean_age();
             if sensitivity.is_finite() {
-                forgetting.learn(now_ns, -score * sensitivity, fisher * sensitivity * sensitivity, age,
+                forgetting.learn(now_ns, -score * sensitivity, fisher * sensitivity * sensitivity,
                     |step| loss(estimate + step * sensitivity));
             }
         }
@@ -127,6 +131,10 @@ impl Information {
             self.vector += vector;
             self.labels = self.labels.saturating_add(1);
         }
+        let required = if prior.0 > 0.0 { prior.0 } else { information };
+        forgetting.register(key, now_ns,
+            mm_core::learning::Discounted { value: self.information, d_value: self.d_information },
+            if required > 0.0 { self.information / required } else { 0.0 });
     }
 
     /// Take undated matured outcomes whose records were not observed one
@@ -214,7 +222,8 @@ impl OutcomeShares {
     }
 
     /// One answer at `now_ns`: applied (None) or outcome `Some(k)`.
-    pub(super) fn consume(&mut self, now_ns: u64, forgetting: &mut Forgetting, outcome: Option<usize>) {
+    /// One answer at `now_ns` of member `key` of the outcome block.
+    pub(super) fn consume(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64, outcome: Option<usize>) {
         self.discount(now_ns, forgetting);
         if self.answers > 0.0 {
             let shares = [
@@ -228,9 +237,8 @@ impl OutcomeShares {
             let observed = outcome.map_or(0, |k| k + 1);
             let fisher: f64 = (0..3).filter(|k| shares[*k] > 0.0).map(|k| sensitivity[k] * sensitivity[k] / shares[k]).sum();
             if shares[observed] > 0.0 && fisher.is_finite() && fisher > 0.0 {
-                let age = mm_core::learning::Discounted { value: self.answers, d_value: self.d_answers }.mean_age();
                 let (share, slope) = (shares[observed], sensitivity[observed]);
-                forgetting.learn(now_ns, -slope / share, fisher, age, |step| {
+                forgetting.learn(now_ns, -slope / share, fisher, |step| {
                     let moved = share + step * slope;
                     if moved > 0.0 { -moved.ln() } else { f64::INFINITY }
                 });
@@ -241,6 +249,8 @@ impl OutcomeShares {
             self.outcomes[k] += 1.0;
         }
         self.labels = self.labels.saturating_add(1);
+        // Identifiable while more than one answer is retained.
+        forgetting.register(key, now_ns, mm_core::learning::Discounted { value: self.answers, d_value: self.d_answers }, self.answers);
     }
 
     /// Undated answers whose records were not observed one by one (the
@@ -377,18 +387,23 @@ impl ClockSketch {
 #[serde(deny_unknown_fields)]
 struct OwnClock {
     resolved: ClockSketch,
-    matured: f64,
+    /// Σρ over matured commands, with ∂/∂η: the clock block's member.
+    matured: mm_core::learning::Discounted,
     count: u64,
     timed: u64,
     latest_ns: u64,
 }
 
 impl OwnClock {
-    fn insert(&mut self, at_ns: u64, forgetting_per_second: f64, resolved: Option<f64>, direct: bool) {
+    fn insert(&mut self, at_ns: u64, forgetting: &mut Forgetting, key: u64, resolved: Option<f64>, direct: bool) {
         let elapsed = at_ns.saturating_sub(self.latest_ns) as f64 / 1e9;
-        let rho = if self.count == 0 { 1.0 } else { (-forgetting_per_second * elapsed).exp() };
+        let rho = if self.count == 0 { 1.0 } else { forgetting.rho(elapsed) };
         self.resolved.discount(rho);
-        self.matured = self.matured * rho + 1.0;
+        if self.count > 0 {
+            self.matured.discount(rho, elapsed);
+        }
+        self.matured.add(1.0);
+        forgetting.register(key, at_ns, self.matured, self.matured.value);
         self.latest_ns = self.latest_ns.max(at_ns);
         self.count = self.count.saturating_add(1);
         if let Some(seconds) = resolved {
@@ -579,9 +594,9 @@ fn bernoulli_score(estimate: Option<f64>, outcome: bool) -> (f64, f64) {
     }
 }
 
-fn bernoulli(share: &mut Information, forgetting: &mut Forgetting, now_ns: u64, outcome: bool) {
+fn bernoulli(share: &mut Information, forgetting: &mut Forgetting, key: u64, now_ns: u64, outcome: bool) {
     let (score, fisher) = bernoulli_score(share.estimate((0.0, 0.0)), outcome);
-    share.consume(now_ns, forgetting, (0.0, 0.0), score, fisher, 1.0, f64::from(u8::from(outcome)), |share| {
+    share.consume(now_ns, forgetting, key, (0.0, 0.0), score, fisher, 1.0, f64::from(u8::from(outcome)), |share| {
         let probability = if outcome { share } else { 1.0 - share };
         if probability > 0.0 { -probability.ln() } else { f64::INFINITY }
     });
@@ -701,7 +716,7 @@ impl CommandCalibration {
 
     /// The venue answered a sent Post (accepted or rejected).
     pub(super) fn post_answered(&mut self, now_ns: u64, rejected: bool) {
-        bernoulli(&mut self.post_rejection, &mut self.outcome_forgetting, now_ns, rejected);
+        bernoulli(&mut self.post_rejection, &mut self.outcome_forgetting, 0, now_ns, rejected);
         self.consumed.posts = self.consumed.posts.saturating_add(1);
         self.consumed.post_rejections = self.consumed.post_rejections.saturating_add(u64::from(rejected));
     }
@@ -709,7 +724,7 @@ impl CommandCalibration {
     /// The venue answered a sent amendment (amended, terminated or rejected).
     pub(super) fn amend_answered(&mut self, now_ns: u64, terminated: bool, rejected: bool) {
         let outcome = if rejected { Some(1) } else if terminated { Some(0) } else { None };
-        self.amend_outcomes.consume(now_ns, &mut self.outcome_forgetting, outcome);
+        self.amend_outcomes.consume(now_ns, &mut self.outcome_forgetting, 2, outcome);
         self.consumed.amends = self.consumed.amends.saturating_add(1);
         self.consumed.amend_terminations = self.consumed.amend_terminations.saturating_add(u64::from(outcome == Some(0)));
         self.consumed.amend_rejections = self.consumed.amend_rejections.saturating_add(u64::from(outcome == Some(1)));
@@ -760,7 +775,7 @@ impl CommandCalibration {
             self.posts_unanswered_after_attempt = self.posts_unanswered_after_attempt.saturating_add(1);
         }
         if operation == 1 && answer {
-            bernoulli(&mut self.cancel_rejection, &mut self.outcome_forgetting, at_ns, record["status"].as_str() == Some("Rejected"));
+            bernoulli(&mut self.cancel_rejection, &mut self.outcome_forgetting, 1, at_ns, record["status"].as_str() == Some("Rejected"));
         }
         if operation == 1 {
             match record["status"].as_str() {
@@ -787,9 +802,10 @@ impl CommandCalibration {
             .map(seconds)
             .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
         let local_seconds = seconds(local_ns);
-        let forgetting = self.clock_forgetting.per_second();
+        // The own clocks are members 3..6 of the clock block (the hazard
+        // ratios are 0..3).
         self.own[operation].insert(
-            at_ns, forgetting, answer.then_some(local_seconds + follow_up), direct.is_some(),
+            at_ns, &mut self.clock_forgetting, 3 + operation as u64, answer.then_some(local_seconds + follow_up), direct.is_some(),
         );
         let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
         if self.channel.is_empty() {
@@ -804,7 +820,7 @@ impl CommandCalibration {
         forward.labels = forward.labels.saturating_add(1);
         forward.base_cumulative_hazard += cumulative;
         forward.log_likelihood_gain += answer * ratio.ln() - (ratio - 1.0) * cumulative;
-        self.hazard[operation].consume(at_ns, &mut self.clock_forgetting, HAZARD_PRIOR, answer / ratio - cumulative, cumulative / ratio, cumulative, answer,
+        self.hazard[operation].consume(at_ns, &mut self.clock_forgetting, operation as u64, HAZARD_PRIOR, answer / ratio - cumulative, cumulative / ratio, cumulative, answer,
             // The proportional-hazards log likelihood of this label: a ln R − RΛ₀.
             |rate| if rate > 0.0 { rate * cumulative - answer * rate.ln() } else { f64::INFINITY });
     }
@@ -884,7 +900,7 @@ impl CommandCalibration {
         }
         let ratio = Self::ratio(&self.hazard[operation]);
         let own = &self.own[operation];
-        let base_weight = 1.0 / (1.0 + own.matured);
+        let base_weight = 1.0 / (1.0 + own.matured.value);
         let levels = (self.channel.count.saturating_add(own.count) as f64).sqrt().ceil().max(1.0);
         let step = 1.0 / levels;
         let local: Vec<(f64, f64)> = if self.local.is_empty() {
@@ -2998,8 +3014,9 @@ impl FeeScores {
         }
         // Notional-weighted squared error: the quasi-likelihood of a fee
         // rate of unit dispersion per unit notional.
+        let member = existing.unwrap_or(self.schedule_scores.len()) as u64;
         rate_information.consume(
-            observed_ns, &mut self.forgetting, FEE_RESIDUAL_PRIOR, prediction_score, notional_weight,
+            observed_ns, &mut self.forgetting, member, FEE_RESIDUAL_PRIOR, prediction_score, notional_weight,
             notional_weight, vector, |rate| 0.5 * notional_weight * (observed_rate - rate) * (observed_rate - rate),
         );
         let schedule_score = if let Some(index) = existing {
@@ -3142,11 +3159,16 @@ mod clock_sketch_tests {
 
     #[test]
     fn own_clock_discounts_by_the_elapsed_time() {
+        // η = 1/s: one step of a member aged 1 s with ample retained data.
+        let mut forgetting = Forgetting::default();
+        forgetting.register(9, 0, mm_core::learning::Discounted { value: 1e9, d_value: -1e9 }, 1e9);
+        forgetting.learn(0, -1.0, 1e-30, |step| -step);
+        assert_eq!(forgetting.per_second(), 1.0);
         let mut own = OwnClock::default();
-        own.insert(0, 1.0, Some(0.1), true);
-        own.insert(1_000_000_000, 1.0, Some(0.2), false);
+        own.insert(0, &mut forgetting, 3, Some(0.1), true);
+        own.insert(1_000_000_000, &mut forgetting, 3, Some(0.2), false);
         let rho = (-1.0_f64).exp();
-        assert!((own.matured - (1.0 + rho)).abs() < 1e-12);
+        assert!((own.matured.value - (1.0 + rho)).abs() < 1e-12);
         assert!((own.resolved.total - (1.0 + rho)).abs() < 1e-12);
         assert_eq!((own.count, own.timed), (2, 1));
     }
