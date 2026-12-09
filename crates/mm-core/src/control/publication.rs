@@ -181,13 +181,6 @@ pub(crate) struct PublishedValue {
     pub operating_end_ns: u64,
     /// Accepted improvement rounds.
     pub improvements: usize,
-    /// §4.2 step 3 sampled aggregation diagnostic (not a strict bound):
-    /// ∫ span over every integration point of R(z) = b(z) + Σ rate·(V_j −
-    /// V_i) − (b_i + (L V)_i), the point's own residual against its row's,
-    /// over the ordinary horizon. None when the resources stopped the last
-    /// residual pass (unknown, never a non-finite number: the table goes
-    /// through the JSON WAL).
-    pub aggregation_residual: Option<f64>,
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -221,7 +214,6 @@ impl PublishedValue {
             constraints: constraints.clone(),
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
-            aggregation_residual: self.aggregation_residual,
             condition_partition: condition_partition.clone(),
             command_phases,
             reference: self.bands.first()
@@ -265,9 +257,6 @@ pub struct ReleasedTable {
     pub(crate) constraints: super::reward::OperatingConstraints,
     pub(crate) operating_end_ns: u64,
     pub(crate) improvements: usize,
-    /// The sampled aggregation diagnostic of the release
-    /// (`PublishedValue::aggregation_residual`), apart from ε_num.
-    pub(crate) aggregation_residual: Option<f64>,
     /// The proved reference policy in force from the release's start (its
     /// first band): where the next release of the same model starts
     /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
@@ -346,7 +335,6 @@ impl ReleasedTable {
         let n = self.leaves.len();
         self.constraints.validate()?;
         if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
-            || self.aggregation_residual.is_some_and(|residual| !(residual.is_finite() && residual >= 0.0))
             || self.leaves.iter().any(|leaf| leaf.lower.len() != FEATURES || leaf.upper.len() != FEATURES
                 || leaf.lower.iter().chain(&leaf.upper).flatten().any(|bound| !bound.is_finite()))
             || self.pieces.first().map(|piece| piece.end_ns) != Some(self.operating_end_ns)
@@ -719,9 +707,7 @@ impl ReactivePolicy for Fixed {
 /// value is common to every point, so it cancels in the child mean gap.
 fn economic_split(
     inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork,
-) -> Result<(Option<(usize, usize, f64)>, f64)> {
-    // Per piece and endpoint node: the range of R(z) over every point.
-    let mut ranges: BTreeMap<(u64, bool), (f64, f64)> = BTreeMap::new();
+) -> Result<Option<(usize, usize, f64)>> {
     use super::kernel::generator::{FEATURES, features, residual_row};
     let mut projection = frozen(&evaluated.representatives);
     let mut best: Option<(f64, usize, usize, f64)> = None;
@@ -752,14 +738,11 @@ fn economic_split(
             if samples.len() != points.len() {
                 continue;
             }
-            let rows = midpoint(&band.rows);
             for piece in pieces {
                 if samples.iter().any(|sample| sample.3.iter().any(|(target, _)| !piece.values.available[*target])) {
                     continue;
                 }
-                for (end, node) in [(true, piece.values.nodes.first()), (false, piece.values.nodes.last())]
-                    .into_iter().filter_map(|(end, node)| node.map(|node| (end, node)))
-                {
+                for node in [piece.values.nodes.first(), piece.values.nodes.last()].into_iter().flatten() {
                     let seconds = (piece.end_ns - piece.start_ns) as f64 / 1e9;
                     super::inventory::reserve_solver_items::<([f64; super::kernel::generator::FEATURES], f64, f64)>(work, samples.len())?;
                     let mut data: Vec<_> = samples.iter().map(|(features, weight, reward, edges)| {
@@ -770,16 +753,6 @@ fn economic_split(
                     }).collect();
                     let total: f64 = data.iter().map(|sample| sample.1).sum();
                     let mean: f64 = data.iter().map(|sample| sample.1 * sample.2).sum::<f64>() / total;
-                    // The row's own drift b_i + (L V)_i: R(z) = drift(z) − it.
-                    if rows.status[index] == RowStatus::Built {
-                        let own = rows.reward[index].midpoint() + (rows.row_start[index]..rows.row_start[index + 1])
-                            .map(|entry| rows.rate[entry] * (node.values[rows.column[entry]] - node.values[index])).sum::<f64>();
-                        let range = ranges.entry((piece.start_ns, end)).or_insert((f64::INFINITY, f64::NEG_INFINITY));
-                        for sample in &data {
-                            range.0 = range.0.min(sample.2 - own);
-                            range.1 = range.1.max(sample.2 - own);
-                        }
-                    }
                     let rate = samples.iter().map(|sample| sample.3.iter().map(|(_, rate)| rate).sum::<f64>()).fold(0.0, f64::max);
                     let noise = 2.0 * rate * (node.span_error + piece.interpolation_error);
                     for axis in 0..FEATURES {
@@ -810,14 +783,7 @@ fn economic_split(
             }
         }
     }
-    // ∫ span(R): on each piece the span at its endpoints times its length.
-    let mut residual = 0.0;
-    for piece in &evaluated.pieces {
-        let seconds = (piece.end_ns - piece.start_ns) as f64 / 1e9;
-        let span = |end: bool| ranges.get(&(piece.start_ns, end)).map_or(0.0, |(low, high)| (high - low).max(0.0));
-        residual += seconds * span(true).max(span(false));
-    }
-    Ok((best.map(|(_, row, axis, boundary)| (row, axis, boundary)), residual))
+    Ok(best.map(|(_, row, axis, boundary)| (row, axis, boundary)))
 }
 
 /// π' of one band: the legal plan of largest flux-weighted Q per
@@ -1401,20 +1367,13 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // Reassess economic residuals after policy changes as well as at the
     // initial evaluation. Retain the last complete release if a proposed
     // split cannot be evaluated within the available resources.
-    let aggregation = std::cell::Cell::new(None);
     let refine_economics = |disposal: &mut Disposal, evaluated: &mut Evaluated,
                             ranges: &[(u64, u64, ReferencePolicy)], work: &mut dyn SolverWork| -> Result<bool> {
         let mut changed = false;
         loop {
             let split = match economic_split(inputs, evaluated, work) {
-                Ok((split, residual)) => {
-                    aggregation.set(residual.is_finite().then_some(residual));
-                    split
-                }
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
-                    aggregation.set(None);
-                    break;
-                }
+                Ok(split) => split,
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
                 Err(reason) => return Err(reason),
             };
             let Some((row, axis, boundary)) = split else { break };
@@ -1591,7 +1550,6 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         pieces: evaluated.pieces,
         operating_end_ns: inputs.operating_end_ns,
         improvements,
-        aggregation_residual: aggregation.get(),
     })
 }
 
