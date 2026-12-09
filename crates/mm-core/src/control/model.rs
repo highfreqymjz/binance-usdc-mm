@@ -195,6 +195,11 @@ pub struct ConditionExposurePoint {
     /// Baseline covariates in `MarketLaw::features` order.
     pub features: Vec<f64>,
     pub seconds: f64,
+    /// Events of each channel that ended this stay (the event counts N of
+    /// the condition calibration, §4). Empty: not recorded (evidence from
+    /// before counting); a chain with such a point keeps the public law.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<u64>,
 }
 
 /// Covered condition exposure for one frozen QR-Hawkes parameter set.
@@ -232,6 +237,7 @@ impl ConditionalExposureEvidence {
                 || point.features.len() != law.features.len()
                 || point.features.iter().any(|value| !value.is_finite())
                 || !(point.seconds.is_finite() && point.seconds > 0.0)
+                || !(point.events.is_empty() || point.events.len() == law.parameters.channels.len())
             {
                 return Err("invalid conditional market exposure point".into());
             }

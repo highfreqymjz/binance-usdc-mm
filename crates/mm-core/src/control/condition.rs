@@ -33,6 +33,8 @@ pub(crate) struct ConditionPoint {
     pub memory: Vec<Vec<f64>>,
     pub features: Vec<f64>,
     pub weight: f64,
+    /// Events per channel that ended the stay; empty when not recorded.
+    pub events: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +160,7 @@ impl ConditionLeaves {
             let leaf = leaves.project(&rates)?;
             leaves.leaves[leaf].points.push(ConditionPoint {
                 memory: point.memory.clone(), features: point.features.clone(), weight: point.seconds,
+                events: point.events.clone(),
             });
         }
         if leaves.leaves.iter().any(|leaf| leaf.points.is_empty()) {
@@ -341,8 +344,116 @@ fn decay_exit(leaves: &ConditionLeaves, law: &Parameters, leaf: usize, point: &C
 }
 
 /// The aggregated rows of every leaf.
+/// ln Γ(β + n) − ln Γ(β), β > 0: the exact log sum for few events, the
+/// asymptotic series where β dwarfs n (lgamma would cancel), else lgamma.
+fn ln_rising(beta: f64, n: u64) -> f64 {
+    let n_f = n as f64;
+    if n < 64 {
+        (0..n).map(|j| (beta + j as f64).ln()).sum()
+    } else if beta > 1e8 * n_f {
+        n_f * beta.ln() + n_f * (n_f - 1.0) / (2.0 * beta) - n_f * (n_f - 1.0) * (2.0 * n_f - 1.0) / (12.0 * beta * beta)
+    } else {
+        libm::lgamma(beta + n_f) - libm::lgamma(beta)
+    }
+}
+
+/// The Gamma–Poisson marginal log likelihood of event counts N_i over
+/// model exposures B_i (expected counts under the base law) with
+/// multiplier c_i ~ Gamma(mean 1, shape β), at τ = 1/β (τ = 0: the base
+/// law, Poisson), less the terms that do not depend on τ.
+fn marginal(counts: &[(u64, f64)], tau: f64) -> f64 {
+    counts.iter().map(|&(n, exposure)| {
+        let n_f = n as f64;
+        if tau == 0.0 {
+            return n_f * exposure.ln() - exposure;
+        }
+        let beta = 1.0 / tau;
+        ln_rising(beta, n) - beta * (exposure / beta).ln_1p() + n_f * (exposure.ln() - (beta + exposure).ln())
+    }).sum()
+}
+
+/// The shared strength β of one channel's leaf multipliers (§4 condition
+/// calibration; §8 "τ²/共享强度只在可辨识时用边际似然"): the maximizer of
+/// the Gamma–Poisson marginal likelihood over the leaves, with the base
+/// law (mean 1) as the prior mean. None when the base law itself (β → ∞,
+/// every c = 1) is at least as likely, or fewer than two leaves carry
+/// exposure: the public law is kept. The search runs over τ = 1/β on the
+/// powers of two 2^−60 … 2^60 and is refined by golden section between
+/// the neighbours of the best.
+fn shared_strength(counts: &[(u64, f64)]) -> Option<f64> {
+    if counts.iter().filter(|(_, exposure)| *exposure > 0.0).count() < 2 {
+        return None;
+    }
+    let base = marginal(counts, 0.0);
+    let grid: Vec<(i32, f64)> = (-60..=60).map(|k| (k, marginal(counts, 2f64.powi(k)))).collect();
+    let (best, _) = grid.iter().copied().filter(|(_, value)| value.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (mut low, mut high) = (2f64.powi(best - 1).ln(), 2f64.powi(best + 1).ln());
+    let ratio = (5f64.sqrt() - 1.0) / 2.0;
+    let at = |u: f64| marginal(counts, u.exp());
+    for _ in 0..100 {
+        let (left, right) = (high - ratio * (high - low), low + ratio * (high - low));
+        if at(left) >= at(right) { high = right } else { low = left }
+    }
+    let tau = ((low + high) / 2.0).exp();
+    // The gain over the base law must exceed the rounding of both sums
+    // (each term's magnitude, a few ulps per operation and lgamma's own).
+    let magnitude = |tau: f64| -> f64 {
+        counts.iter().map(|&(n, exposure)| {
+            let n_f = n as f64;
+            let beta = if tau == 0.0 { 0.0 } else { 1.0 / tau };
+            let shrink = if beta == 0.0 { 0.0 } else { beta * (exposure / beta).ln_1p() };
+            n_f * exposure.ln().abs() + exposure + ln_rising(beta.max(1.0), n).abs()
+                + shrink + n_f * (beta + exposure).ln().abs()
+        }).sum()
+    };
+    let rounding = 64.0 * f64::EPSILON * (magnitude(0.0) + magnitude(tau));
+    (marginal(counts, tau) - base > rounding).then_some(1.0 / tau)
+}
+
+/// The leaf multipliers c_ie = (β_e + N_ie)/(β_e + B_ie) of each channel
+/// (§4: the Gamma–Poisson mean under the frozen base law; B_ie the
+/// exposure-weighted base intensity integral of the leaf, N_ie its counted
+/// events), or 1 where the channel's strength is not identified
+/// (`shared_strength`) or a point's counts were not recorded.
+fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters) -> Result<Vec<Vec<f64>>> {
+    let channels = law.channels.len();
+    let ones = vec![vec![1.0; channels]; leaves.leaves.len()];
+    if leaves.leaves.iter().flat_map(|leaf| &leaf.points).any(|point| point.events.len() != channels) {
+        return Ok(ones);
+    }
+    let mut counts = vec![vec![(0u64, 0.0f64); leaves.leaves.len()]; channels];
+    for (index, leaf) in leaves.leaves.iter().enumerate() {
+        for point in &leaf.points {
+            let rates = intensities(law, &point.memory, &point.features)?;
+            for channel in 0..channels {
+                let entry = &mut counts[channel][index];
+                entry.0 = entry.0.checked_add(point.events[channel]).ok_or("event count overflow")?;
+                entry.1 += rates[channel] * point.weight;
+            }
+        }
+    }
+    let mut multipliers = ones;
+    for (channel, counts) in counts.iter().enumerate() {
+        // A leaf without base intensity on the channel has no exposure to
+        // calibrate; events there contradict the base law (§4: repair the
+        // base law, never a multiplier).
+        if counts.iter().any(|&(n, exposure)| exposure == 0.0 && n > 0) {
+            return Err("Unknown: events observed where the base intensity is zero".into());
+        }
+        let Some(beta) = shared_strength(counts) else { continue };
+        for (index, &(n, exposure)) in counts.iter().enumerate() {
+            if exposure > 0.0 {
+                multipliers[index][channel] = (beta + n as f64) / (beta + exposure);
+            }
+        }
+    }
+    Ok(multipliers)
+}
+
 pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<ConditionRow>> {
     let channels = law.channels.len();
+    let multipliers = leaf_multipliers(leaves, law)?;
     let mut rows = Vec::with_capacity(leaves.leaves.len());
     for (index, leaf) in leaves.leaves.iter().enumerate() {
         let total: f64 = leaf.points.iter().map(|point| point.weight).sum();
@@ -359,7 +470,8 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
             if leaves.project(&rates)? != index {
                 return Err("condition point lies outside its leaf".into());
             }
-            for (channel, &rate) in rates.iter().enumerate() {
+            for (channel, &base) in rates.iter().enumerate() {
+                let rate = base * multipliers[index][channel];
                 channel_rates[channel] += share * rate;
                 if rate == 0.0 {
                     continue;
@@ -444,7 +556,7 @@ mod tests {
     }
 
     fn point(h: f64, weight: f64) -> ConditionPoint {
-        ConditionPoint { memory: vec![vec![h]], features: vec![1.0], weight }
+        ConditionPoint { memory: vec![vec![h]], features: vec![1.0], weight, events: Vec::new() }
     }
 
     /// Baseline μ = sigmoid(0) = 0.5. Leaves split at λ = 1 and 2.
@@ -513,7 +625,7 @@ mod tests {
         let mut evidence = ConditionalExposureEvidence::empty("cd".repeat(32), Watermark { sequence: 1, chain_sha256: "ab".repeat(32) });
         // λ = 0.5 + 0.5 h: 0.8 (3 s), 1.7 (1 s), 2.5 (1 s).
         for (h, seconds) in [(0.6, 3.0), (2.4, 1.0), (4.0, 1.0)] {
-            evidence.points.push(ConditionExposurePoint { memory: vec![vec![h]], features: vec![1.0], seconds });
+            evidence.points.push(ConditionExposurePoint { memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new() });
         }
         evidence.covered_seconds = 5.0;
         let coarse = ConditionPartition::coarse(1);
@@ -539,6 +651,50 @@ mod tests {
         empty.boxes[1].lower[0] = Some(3.0);
         empty.boxes.push(ConditionBox { lower: vec![Some(1.7)], upper: vec![Some(3.0)] });
         assert!(ConditionLeaves::from_evidence(&law, &evidence, &empty).is_err());
+    }
+
+    /// Counts no more dispersed than Poisson keep the base law; dispersed
+    /// counts give the marginal-likelihood strength (its score vanishes
+    /// there) and each leaf's posterior mean (β + N)/(β + B); a chain with
+    /// unrecorded counts keeps the base law, and the multiplier scales the
+    /// leaf's trade rates.
+    #[test]
+    fn leaf_multipliers_follow_the_marginal_likelihood_strength() {
+        assert_eq!(shared_strength(&[(19, 20.0), (21, 20.0)]), None);
+        assert_eq!(shared_strength(&[(5, 20.0)]), None);
+        let counts = [(2, 20.0), (40, 20.0), (18, 20.0)];
+        let beta = shared_strength(&counts).unwrap();
+        // The score in u = ln τ vanishes at the maximum.
+        let u = (1.0 / beta).ln();
+        let h = 1e-4;
+        let slope = (marginal(&counts, (u + h).exp()) - marginal(&counts, (u - h).exp())) / (2.0 * h);
+        assert!(slope.abs() < 1e-5, "{slope} at β = {beta}");
+        assert!(marginal(&counts, 1.0 / beta) > marginal(&counts, 0.0));
+        // Three leaves on λ = 0.5 + 0.5 h.
+        let law_excited = law(0.5);
+        let mut leaves = leaves(&law_excited, vec![point(0.6, 40.0), point(2.4, 40.0), point(4.0, 40.0)]);
+        let rows_public = condition_rows(&leaves, &law_excited, &mut usize::MAX.clone()).unwrap();
+        // λ = 0.8, 1.7, 2.5 over 40 s: B = 32, 68, 100; N = 4, 120, 100.
+        for (leaf, n) in leaves.leaves.iter_mut().zip([4u64, 120, 100]) {
+            leaf.points[0].events = vec![n];
+        }
+        let multipliers = leaf_multipliers(&leaves, &law_excited).unwrap();
+        let beta = shared_strength(&[(4, 32.0), (120, 68.0), (100, 100.0)]).unwrap();
+        for ((row, n), b) in multipliers.iter().zip([4.0, 120.0, 100.0]).zip([32.0, 68.0, 100.0]) {
+            assert!((row[0] - (beta + n) / (beta + b)).abs() < 1e-12);
+        }
+        assert!(multipliers[0][0] < 1.0 && multipliers[1][0] > 1.0);
+        let rows = condition_rows(&leaves, &law_excited, &mut usize::MAX.clone()).unwrap();
+        for ((row, public), c) in rows.iter().zip(&rows_public).zip(&multipliers) {
+            let (ConditionRow::Built { channel_rates, trades, decay }, ConditionRow::Built { channel_rates: base, trades: base_trades, decay: base_decay }) = (row, public)
+            else { panic!() };
+            assert!((channel_rates[0] - c[0] * base[0]).abs() < 1e-12);
+            assert!(trades.iter().zip(base_trades).all(|(t, u)| (t.rate - c[0] * u.rate).abs() < 1e-12 && t.successor == u.successor));
+            assert_eq!(decay, base_decay);
+        }
+        // One point without counts: the base law.
+        leaves.leaves[2].points[0].events.clear();
+        assert!(leaf_multipliers(&leaves, &law_excited).unwrap().iter().all(|row| row == &vec![1.0]));
     }
 
     #[test]

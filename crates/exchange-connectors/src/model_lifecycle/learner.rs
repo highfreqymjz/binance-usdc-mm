@@ -170,7 +170,33 @@ struct ConditionExposureStatistics {
 }
 
 impl ConditionExposureStatistics {
+    /// The channel of a public trade this transition excited into the
+    /// installed market memory (exactly one more trade on the same model).
+    fn excited_channel(before: &State, after: &State, event: &Event) -> Option<usize> {
+        let Event::PublicTrade(trade) = event else { return None };
+        let (Some(model), Some(market), Some(next_market)) = (
+            after.model.as_deref(), before.market.as_deref(), after.market.as_deref(),
+        ) else { return None };
+        (market.model_sha256 == next_market.model_sha256 && next_market.trades == market.trades.checked_add(1)?)
+            .then(|| model.market.channel_for_aggressor(trade.side).ok())
+            .flatten()
+    }
+
     fn record(&mut self, before: &State, after: &State, event: &Event) {
+        let channel = Self::excited_channel(before, after, event);
+        // An event at an instant the clock did not pass is counted with the
+        // stay that ended at that instant (the newest point, of the same
+        // parameters): same-instant events differ from it only by the
+        // excitation of the earlier ones at that instant (declared).
+        if after.clock_ns <= before.clock_ns
+            && let Some(channel) = channel
+            && after.model.as_deref().is_some_and(|model| self.parameters_sha256.as_deref() == Some(model.market.parameters_sha256.as_str()))
+            && let Some(last) = self.points.back_mut()
+            && let Some(count) = last.events.get_mut(channel)
+        {
+            *count = count.saturating_add(1);
+            return;
+        }
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
             || after.clock_ns <= before.clock_ns
             || before.book.invalid.is_some()
@@ -210,14 +236,25 @@ impl ConditionExposureStatistics {
         if !(seconds.is_finite() && seconds > 0.0) {
             return;
         }
+        // The events that end this stay (a trade received at its end).
+        let mut events = vec![0u64; model.market.parameters.channels.len()];
+        if let Some(channel) = channel
+            && let Some(count) = events.get_mut(channel)
+        {
+            *count = 1;
+        }
         if let Some(last) = self.points.back_mut()
             && last.memory == memory.h && last.features == features
+            && last.events.len() == events.len()
         {
             last.seconds += seconds;
+            for (total, count) in last.events.iter_mut().zip(&events) {
+                *total = total.saturating_add(*count);
+            }
             self.covered_seconds += seconds;
             return;
         }
-        let point = mm_core::control::model::ConditionExposurePoint { memory: memory.h, features, seconds };
+        let point = mm_core::control::model::ConditionExposurePoint { memory: memory.h, features, seconds, events };
         self.retain(point, after.calibration_index_budget_bytes() as usize);
     }
 
@@ -247,6 +284,7 @@ impl ConditionExposureStatistics {
         std::mem::size_of::<mm_core::control::model::ConditionExposurePoint>()
             .saturating_add(point.memory.iter().map(|row| row.len()).sum::<usize>()
                 .saturating_add(point.features.len()).saturating_mul(std::mem::size_of::<f64>()))
+            .saturating_add(point.events.len().saturating_mul(std::mem::size_of::<u64>()))
     }
 
     fn publication(
@@ -772,7 +810,7 @@ mod touch_evidence_tests {
     #[test]
     fn condition_exposure_keeps_the_recent_window() {
         let point = |seconds: f64, h: f64| mm_core::control::model::ConditionExposurePoint {
-            memory: vec![vec![h]], features: vec![1.0], seconds,
+            memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new(),
         };
         let mut statistics = super::ConditionExposureStatistics {
             parameters_sha256: Some("a".repeat(64)), complete: true, ..Default::default()

@@ -982,7 +982,7 @@ mod tests {
         let parameters = market();
         let through = Watermark { sequence: 3, chain_sha256: "ab".repeat(32) };
         let mut exposure = ConditionalExposureEvidence::empty("cd".repeat(32), through);
-        exposure.points.push(ConditionExposurePoint { memory: vec![vec![0.5]], features: vec![0.0], seconds: 2.0 });
+        exposure.points.push(ConditionExposurePoint { memory: vec![vec![0.5]], features: vec![0.0], seconds: 2.0, events: Vec::new() });
         exposure.covered_seconds = 2.0;
         let cache = ConditionCache::default();
         let mut work = usize::MAX;
