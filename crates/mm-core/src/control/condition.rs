@@ -277,7 +277,10 @@ impl ConditionLeaves {
     /// λ < t below). Ranked by the stay of the smaller child,
     /// min(below, total − below) — the exposure the split can learn from on
     /// both sides — so a large leaf's balanced split comes before every
-    /// candidate of a small leaf. (leaf, axis, threshold).
+    /// candidate of a small leaf. Each candidate costs one full solve, so
+    /// this orders them by the expected improvement per unit of compute; a
+    /// relative balance |below/total − ½| alone would still put a perfectly
+    /// balanced split of a tiny leaf first. (leaf, axis, threshold).
     pub(crate) fn quantile_splits(&self, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<(usize, usize, f64)>> {
         let mut splits = Vec::new();
         for (index, leaf) in self.leaves.iter().enumerate() {
