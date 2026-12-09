@@ -12,8 +12,9 @@ A fresh instance starts with an empty Core WAL; the capital, loss anchor,
 leverage, margin, exit and operating authorization stay exactly as reviewed.
 An operating authorization of the retired multiplier controller is written in
 the current structure (absolute mu = its initial risk multiplier, both nu
-weights 0, no relative gamma); its capital and request rate limits are not
-carried, and the tool asks the maintainer to confirm the hard limits.
+weights 0, no relative gamma); its capital and request rate limits and its
+review_seconds (removed by #727) are not carried, and the tool asks the
+maintainer to confirm the hard limits.
 Only the deployment identity, the operating start and the operating and
 disposal deadlines (deploy/README.md "Execution 启动授权文件")
 are new; all three times are absolute nanoseconds given by the approver: this
@@ -28,6 +29,7 @@ The source config is read only. Credentials are never read: they live in
 """
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -56,9 +58,30 @@ RETIRED_OPERATING = ("minimum_profit_rate", "running_risk_rate_limit", "request_
                      "capital_limit", "risk_multiplier_step", "request_multiplier_step",
                      "capital_multiplier_step", "risk_multiplier_cap", "request_multiplier_cap",
                      "capital_multiplier_cap", "maximum_multiplier_step", "signal_noise_floor",
-                     "initial_risk_multiplier", "evidence_window_seconds")
+                     "initial_risk_multiplier", "evidence_window_seconds",
+                     # #727: the review horizon left the authorization (not a weight).
+                     "review_seconds")
 CURRENT_OPERATING = ("risk_preference", "request_price", "capital_seconds_price",
-                     "operating_stress", "review_seconds")
+                     "operating_stress")
+
+
+def finite_weight(value, name):
+    """An approved weight: a finite nonnegative number (JSON Infinity/NaN refused)."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise Refused("%s must be a finite nonnegative number, got %r" % (name, value))
+    return float(value)
+
+
+def capital_note(mandate):
+    """Where the authorized capital sits: mandate.capital_authorization."""
+    capital = mandate.get("capital_authorization")
+    if isinstance(capital, dict) and capital.get("basis") == "dedicated_amount":
+        meaning = "a dedicated cap of %r product atoms" % capital.get("limit_product_atoms")
+    elif isinstance(capital, dict) and capital.get("basis") == "account_equity":
+        meaning = "account_equity: no dedicated cap, operating capital follows reconciled account equity"
+    else:
+        meaning = "unrecognized"
+    return "mandate.capital_authorization = %s (%s)" % (json.dumps(capital, sort_keys=True), meaning)
 
 
 def operating_from(old, mandate, notes):
@@ -71,36 +94,45 @@ def operating_from(old, mandate, notes):
     if not isinstance(old, dict):
         raise Refused("source operating authorization is not an object")
     if "risk_preference" in old:
+        old = dict(old)
+        if "review_seconds" in old:
+            notes.append("review_seconds = %r not carried: #727 removed it from the operating "
+                         "authorization; it is not an authorized number" % old.pop("review_seconds"))
         unknown = sorted(set(old) - set(CURRENT_OPERATING))
         if unknown:
             raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
+        preference = old["risk_preference"]
+        if not isinstance(preference, dict):
+            raise Refused("source risk_preference is not an object")
+        if preference.get("basis") == "absolute":
+            finite_weight(preference.get("mu"), "risk_preference.mu")
+        elif preference.get("basis") == "relative":
+            finite_weight(preference.get("gamma"), "risk_preference.gamma")
+        else:
+            raise Refused("source risk_preference has an unknown basis")
+        finite_weight(old.get("request_price"), "request_price")
+        finite_weight(old.get("capital_seconds_price"), "capital_seconds_price")
         return dict(old)
     unknown = sorted(set(old) - set(RETIRED_OPERATING) - set(CURRENT_OPERATING))
     if unknown:
         raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
-    mu = old.get("initial_risk_multiplier")
-    if type(mu) not in (int, float) or not mu >= 0:
-        raise Refused("retired operating authorization lacks a nonnegative initial_risk_multiplier for mu")
-    if type(old.get("review_seconds")) not in (int, float):
-        raise Refused("source operating authorization lacks review_seconds")
+    mu = finite_weight(old.get("initial_risk_multiplier"), "initial_risk_multiplier (mu)")
     operating = {
-        "risk_preference": {"basis": "absolute", "mu": float(mu)},
+        "risk_preference": {"basis": "absolute", "mu": mu},
         "request_price": 0.0,
         "capital_seconds_price": 0.0,
-        "review_seconds": old["review_seconds"],
     }
     if old.get("operating_stress") is not None:
         operating["operating_stress"] = old["operating_stress"]
     dropped = {key: old[key] for key in ("capital_limit", "request_rate_limit") if key in old}
     notes.append("operating authorization converted from the retired multiplier controller: "
                  "mu = initial_risk_multiplier = %r, request_price = 0, capital_seconds_price = 0"
-                 % float(mu))
+                 % mu)
     notes.append("not carried (controller rates, not hard limits): %s. The maintainer must "
-                 "confirm that the authorized capital (50 USDC) is bounded by a hard limit: "
-                 "mandate.maximum_loss_product_atoms = %r, mandate.protected_product_atoms = %r, "
-                 "or the capital authorization of the account policy"
-                 % (json.dumps(dropped, sort_keys=True), mandate.get("maximum_loss_product_atoms"),
-                    mandate.get("protected_product_atoms")))
+                 "confirm that the authorized capital (50 USDC) is bounded by a hard limit: %s; "
+                 "mandate.maximum_loss_product_atoms = %r; mandate.protected_product_atoms = %r"
+                 % (json.dumps(dropped, sort_keys=True), capital_note(mandate),
+                    mandate.get("maximum_loss_product_atoms"), mandate.get("protected_product_atoms")))
     return operating
 
 

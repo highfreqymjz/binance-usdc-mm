@@ -262,6 +262,21 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         awaiting_receipt,
         sent_ns: [None; 2],
         unreported: [None; 2],
+        // The Core's observable bound on the lots ahead of each working
+        // order, the policy memory at the cut (`Observable::observe`). The
+        // Core's bound is the running minimum of the displayed level with
+        // the order itself in it; on the memory's external basis the
+        // order's own displayed remainder comes off (its remainder only
+        // falls, so this still bounds every external level seen since).
+        // A reached order stays at 0.
+        ahead_bound: std::array::from_fn(|side| {
+            let order = orders[side]?;
+            let (belief, _) = queue_orders[side]?;
+            belief.same_level_ahead_lots.map(|lots| {
+                let external = lots.saturating_sub(belief.remaining_lots.max(0)).max(0);
+                (order.key, u64::try_from(external).unwrap_or(0))
+            })
+        }),
         fills: [0; 2],
         inventory: cut.inventory_lots,
     };
