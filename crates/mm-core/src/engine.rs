@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 186;
+pub const STATE_VERSION: u32 = 187;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -167,6 +167,13 @@ pub(crate) struct AccountMargin {
     equity: i128,
     free_margin: i128,
     held_atoms: i64,
+}
+
+/// The compatible Model+Value release of one decision (`State::compatible_release`).
+struct CompatibleRelease<'a> {
+    model: &'a Model,
+    model_epoch: u64,
+    control: &'a ControlSnapshot,
 }
 
 struct ControlAccountCut {
@@ -313,6 +320,10 @@ pub struct DecisionCertificate {
     pub checked_ns: u64,
     pub expires_ns: u64,
     pub risk_increasing: bool,
+    /// The Core epoch of the decision (`EpochTrace::core_cut`): every
+    /// Attempt and Send of the command resolves to the WAL record its
+    /// decision read.
+    pub core_cut: crate::control::model::Watermark,
 }
 /// One committed decision of the Trader (final design §9, §14.2): the
 /// evaluated active set, the choice, the plan it prepared (if authorized to
@@ -322,6 +333,8 @@ pub struct DecisionCertificate {
 pub struct DecisionRecord {
     /// State sequence the decision was evaluated at.
     pub sequence: u64,
+    /// The decision's Core, Model and Value epochs (final design §6.2).
+    pub epochs: crate::control::snapshot::EpochTrace,
     pub decision: Decision,
     /// The plan the chosen candidate prepares; empty for Keep, Unknown or a
     /// session without send authorization.
@@ -3839,11 +3852,10 @@ impl State {
         check_solver_resources: fn(usize) -> Result<()>,
     ) -> Result<crate::control::select::FillForecastOutcome> {
         let started = std::time::Instant::now();
-        let model = self.model.as_deref().ok_or("no installed model")?;
+        let CompatibleRelease { model, control, .. } = self.compatible_release(decision.now_ns)?;
         if model.sha256()? != decision.model_sha256 {
             return Err("the decision's model is not this cut's".into());
         }
-        let control = self.economic_control(decision.now_ns)?;
         if control.sha256()? != decision.basis_sha256 {
             return Err("the decision's publication is not this cut's".into());
         }
@@ -3861,7 +3873,13 @@ impl State {
 
     /// Resolve the current published action at this cut. Without a current
     /// economic control nothing is quoted.
-    pub fn decide(&self, now_ns: u64, check_solver_resources: fn(usize) -> Result<()>) -> Result<DecisionRecord> {
+    ///
+    /// `core_cut` is the Core WAL record after which this state was formed
+    /// (`Engine::shared_cut`): the decision's Core epoch.
+    pub fn decide(
+        &self, now_ns: u64, core_cut: crate::control::model::Watermark,
+        check_solver_resources: fn(usize) -> Result<()>,
+    ) -> Result<DecisionRecord> {
         let started = std::time::Instant::now();
         let model = self.model.as_ref().ok_or("no installed model")?;
         self.check_model_contract(model)?;
@@ -3878,11 +3896,12 @@ impl State {
             return Err("Unknown: installed control requires WAL cut verification".into());
         }
         let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        // The one compatible Model+Value release, read once (§6.2).
+        let release = self.compatible_release(now_ns)?;
+        let epochs = crate::control::snapshot::EpochTrace::of(core_cut.clone(), release.model_epoch, release.control)?;
         let (mut decision, decision_working_cut) = {
-            let published = self.control.as_deref()
-                .ok_or("Unknown: no published local continuation evidence")?;
             let needs_working_cut = matches!(
-                &published.continuation.approximation,
+                &release.control.continuation.approximation,
                 crate::control::snapshot::ContinuationApproximation::Released
             );
             let working_cut = needs_working_cut
@@ -3891,7 +3910,7 @@ impl State {
                     &economic_observation,
                 ))
                 .transpose()?;
-            let control = self.economic_control(now_ns)?;
+            let control = release.control;
             let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
             let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
@@ -3942,6 +3961,7 @@ impl State {
                     checked_ns: now_ns,
                     expires_ns: review_ns,
                     risk_increasing: chosen.candidate.risk_increasing,
+                    core_cut: core_cut.clone(),
                 });
             }
         }
@@ -3956,6 +3976,7 @@ impl State {
         let economic_observation = Some(economic_observation);
         Ok(DecisionRecord {
             sequence: self.sequence,
+            epochs,
             decision,
             plan,
             certificate,
@@ -3981,6 +4002,20 @@ impl State {
 
     fn economic_control(&self, now_ns: u64) -> Result<&ControlSnapshot> {
         self.current_publication(now_ns)
+    }
+
+    /// The one immutable Model+Value release a decision reads (final design
+    /// §6.2): the installed model, its epoch, and the current control
+    /// snapshot published for that model. Both are shared immutable values
+    /// of this immutable state, so the hot path reads one compatible pair;
+    /// a snapshot of another model is never paired with this one.
+    fn compatible_release(&self, now_ns: u64) -> Result<CompatibleRelease<'_>> {
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        let control = self.economic_control(now_ns)?;
+        if control.active_model_sha256() != model.sha256()? {
+            return Err("Unknown: the published value release belongs to another model".into());
+        }
+        Ok(CompatibleRelease { model, model_epoch: self.model_epoch, control })
     }
 
     fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
@@ -4533,6 +4568,12 @@ impl State {
         if record.decision.basis_sha256 != control.sha256()? || record.review_ns > control.active_valid_until_ns() {
             return Err("decision does not bind the current cut: control".into());
         }
+        // The writer checked `epochs.core_cut` against its WAL before the
+        // commit; the Model and Value epochs are this state's release.
+        record.epochs.validate()?;
+        if !record.epochs.binds(self.model_epoch, control) {
+            return Err("decision does not bind the current cut: epochs".into());
+        }
         if self
             .last_decision
             .as_ref()
@@ -4554,6 +4595,7 @@ impl State {
                     || certificate.decision_sha256
                         != crate::joint::controller::fingerprint(&record.decision)?
                     || certificate.risk_increasing != chosen.candidate.risk_increasing
+                    || certificate.core_cut != record.epochs.core_cut
                 {
                     return Err("decision certificate does not describe its plan".into());
                 }
@@ -9217,6 +9259,24 @@ fn recent_wal_cut(
     cuts.get(offset).filter(|(at, _, _)| *at == sequence)
 }
 
+/// A decision's Core cut against an index of recent (WAL record, state
+/// sequence, chain hash) cuts: the record must name the state the decision
+/// read. `required`: the cut must be in the index (the writer's own recent
+/// cuts); otherwise (replay from a later checkpoint) a cut older than the
+/// index cannot be checked here and is bound by the record's chain.
+fn check_decision_cut(
+    cuts: &VecDeque<(u64, u64, [u8; 32])>, record: &DecisionRecord, required: bool,
+) -> Result<()> {
+    let cut = &record.epochs.core_cut;
+    let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid decision Core cut hash")?;
+    match recent_wal_cut(cuts, cut.sequence) {
+        Some(&(_, state_sequence, actual)) if actual == hash && state_sequence == record.sequence => Ok(()),
+        Some(_) => Err("decision Core cut differs from the WAL record of its state".into()),
+        None if !required && cuts.front().is_none_or(|(first, _, _)| cut.sequence < *first) => Ok(()),
+        None => Err("decision Core cut is not a recent Core WAL record".into()),
+    }
+}
+
 fn installation_memory_watermark(event: &Event) -> Option<(&crate::control::model::Watermark, Option<u64>)> {
     let Event::InstallModel { model, memory_cut, .. } = event else { return None };
     model.market.memory_initialization.as_ref().map(|initial| &initial.through)
@@ -9392,6 +9452,9 @@ impl Replay {
                 // The authenticated installation record is the receipt of
                 // the writer's durable-cut validation. Old source records
                 // may have been reclaimed before this replay began.
+            }
+            if let Event::Decision { record, .. } = event {
+                check_decision_cut(&self.recent_cuts, record, false)?;
             }
             if publication_verification(event)
                 && let Some((through, memory_cut)) = installation_memory_watermark(event)
@@ -9635,6 +9698,19 @@ impl Engine {
     /// The current state, shared: an immutable snapshot for background work.
     pub fn shared_state(&self) -> Arc<State> {
         Arc::clone(&self.state)
+    }
+    /// The current state with its Core cut: the WAL record (journal sequence
+    /// and chain hash) after whose application it was formed. A decision
+    /// taken on the state records the cut as its Core epoch
+    /// (`EpochTrace::core_cut`); `commit_decision` checks it again.
+    pub fn shared_cut(&self) -> Result<(Arc<State>, crate::control::model::Watermark)> {
+        let &(sequence, state_sequence, hash) = self.appended.back().ok_or("no appended Core cut")?;
+        if state_sequence != self.state.sequence {
+            return Err("the current state is not at its last appended Core cut".into());
+        }
+        Ok((Arc::clone(&self.state), crate::control::model::Watermark {
+            sequence, chain_sha256: crate::journal::hex(&hash),
+        }))
     }
 
     /// Last accepted WAL record, including records awaiting group commit.
@@ -10284,6 +10360,11 @@ impl Engine {
         if let Event::Attempt { command_id, .. } = &event {
             let intent = self.state.commands.get(command_id).ok_or("missing durable command")?;
             self.state.check_current_command_evidence(intent)?;
+        }
+        if let Event::Decision { record, .. } = &event {
+            // The Core epoch: the decided state is the one this writer
+            // formed after that WAL record (accepted, durable or not).
+            check_decision_cut(&self.appended, record, true)?;
         }
         if let Some((through, memory_cut)) = installation_memory_watermark(&event) {
             let hash = crate::journal::parse_hex(&through.chain_sha256).ok_or("invalid installation chain hash")?;

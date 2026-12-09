@@ -1,14 +1,15 @@
-//! The frozen shared A0 interface (#485/#406; final design §1, §2):
+//! The A0 pieces of the frozen shared interface (#485/#406; final design
+//! §1, §2; the full table and units are in the `control` module doc):
 //!
 //! ```text
 //! CoreCut → predict → stage → project → build_rows → evaluate → score
 //!         → Desired/Diff → freeze_prediction → mature
 //! ```
 //!
-//! Units: prices in native atoms (BBO, Mark) and ticks (orders), quantities
-//! in lots, model time in nanoseconds of the Core clock; rewards are the
-//! `ValueVector` of USDC profit, running risk and resources (requests,
-//! capital-seconds) scored once by the published weights. Order
+//! `StageCut` is the CoreCut decomposition shared by every plan of one
+//! cut: the market condition leaf, the FIFO queue belief and the Core's
+//! obligations; the legal domain is `reference::Domain` of the same cut.
+//! Order
 //! responsibility stays with the Core: the model state names orders by
 //! their real key and generation and carries every unresolved command;
 //! `stage` never invents an order or drops an obligation.
@@ -470,12 +471,24 @@ pub(crate) fn stage(
     StageCut::new(cut, condition, phases, work)?.stage(cut, plan, phases, work)
 }
 
-/// Inputs shared by all plans at the same committed cut. A plan changes
-/// command intent, never the cut's FIFO and unanswered-phase posteriors.
+/// The CoreCut decomposition (final design §1) shared by all plans at the
+/// same committed cut. A plan changes command intent, never the cut's
+/// condition, FIFO and unanswered-phase posteriors.
 pub(crate) struct StageCut {
-    base: joint_fill::State,
-    queues: [Vec<(u64, f64)>; 2],
+    /// Obligations: the Core's orders, commands in flight, deferred intents,
+    /// inventory (lots) and BBO (atoms) as one model state; its `market` is
+    /// the MarketCondition, the condition leaf of the cut
+    /// (`cut_condition`). Every queue sits at its deepest belief atom until
+    /// `stage` replaces it by `queue_belief`.
+    obligations: joint_fill::State,
+    /// QueueBelief: per side (0 bid, 1 ask), the normalized FIFO belief of
+    /// the lots ahead of the working order, (lots ahead, mass); a side
+    /// without a working order holds the single atom (0, 1).
+    queue_belief: [Vec<(u64, f64)>; 2],
+    /// Per side, the posterior of the hidden answer phase of the command in
+    /// flight given no answer by its age, (phase, mass).
     phase_laws: [Vec<(u8, f64)>; 2],
+    /// Total-variation truncation bound of the phase posteriors.
     error: f64,
 }
 
@@ -484,14 +497,14 @@ impl StageCut {
         cut: &ControlInputs<'_>, condition: usize, phases: &CommandPhases<'_>,
         work: &mut dyn super::inventory::SolverWork,
     ) -> Result<Self> {
-        let (mut base, queue_orders) = core_cut_state(cut)?;
-        base.market = condition;
+        let (mut obligations, queue_orders) = core_cut_state(cut)?;
+        obligations.market = condition;
         // Phase posteriors of the commands in flight at the cut.
-        let ages = in_flight_ages(cut, &base)?;
+        let ages = in_flight_ages(cut, &obligations)?;
         let mut phase_laws: [Vec<(u8, f64)>; 2] = [vec![(0, 1.0)], vec![(0, 1.0)]];
         let mut error = 0.0;
         for side in 0..2 {
-            let (Some(age), Some(command)) = (ages[side], base.pending[side]) else { continue };
+            let (Some(age), Some(command)) = (ages[side], obligations.pending[side]) else { continue };
             let law = phases.of(command.kind)?;
             let posterior = law.unanswered_posterior(age, work)?;
             error += posterior.error;
@@ -514,15 +527,15 @@ impl StageCut {
                 Ok((u64::try_from(ahead).map_err(|_| "negative Core FIFO belief")?, mass))
             }).collect()
         };
-        let queues = [belief(0)?, belief(1)?];
-        Ok(Self { base, queues, phase_laws, error })
+        let queue_belief = [belief(0)?, belief(1)?];
+        Ok(Self { obligations, queue_belief, phase_laws, error })
     }
 
     pub(crate) fn stage(
         &self, cut: &ControlInputs<'_>, plan: Option<&crate::joint::control::Plan>,
         phases: &CommandPhases<'_>, work: &mut dyn super::inventory::SolverWork,
     ) -> Result<Staged> {
-        let mut base = self.base;
+        let mut base = self.obligations;
         // The plan: waiting intents, then model Send events, each request once.
         let mut immediate = ValueVector::zero();
         let mut sends = Vec::new();
@@ -556,7 +569,7 @@ impl StageCut {
         for &(side, command) in &sends {
             sent_now[side] = Some(command);
         }
-        let queues = &self.queues;
+        let queues = &self.queue_belief;
         let phase_laws = &self.phase_laws;
         let count = [queues[0].len(), queues[1].len(), phase_laws[0].len(), phase_laws[1].len()]
             .into_iter().try_fold(1usize, usize::checked_mul).ok_or("staged state count overflow")?;
