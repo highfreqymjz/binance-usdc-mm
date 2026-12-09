@@ -1046,6 +1046,7 @@ pub(crate) fn fill_forecasts_of_decision(
     control: &super::snapshot::ControlSnapshot,
     condition_cache: &super::kernel::market_events::ConditionCache,
     decision: &Decision,
+    endpoint_ns: u64,
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     let continuation = control.active_continuation();
@@ -1071,8 +1072,10 @@ pub(crate) fn fill_forecasts_of_decision(
     let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
     let mut base = law.as_law();
     base.queue = base_queue.as_ref();
-    let endpoint_ns = decision.review_ns.min(model.expires_ns);
-    let seconds = endpoint_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
+    // The label's frozen endpoint, chosen by the Core for every label of
+    // the decision (`State::label_endpoint_ns`), not the review time.
+    let seconds = endpoint_ns.checked_sub(inputs.now_ns).filter(|span| *span > 0)
+        .ok_or("the label endpoint does not follow the decision")? as f64 / 1e9;
     order_fill_forecasts(&states, targets, bbo, &corrected, &base, inputs.tick_atoms, seconds, endpoint_ns, work)
 }
 
