@@ -57,6 +57,10 @@ pub(crate) struct DecisionKey {
     pub spread_ticks: i64,
     pub touch_lots: [Option<u64>; 2],
     pub sides: [SideView; 2],
+    /// The minimal observable policy memory: per side, the bound on the
+    /// lots ahead of the order the Trader sees (`Observable::ahead_bound`).
+    /// Observations that differ in it are different decision states.
+    pub ahead_bound: [Option<u64>; 2],
 }
 
 fn shape(kind: CommandKind) -> CommandShape {
@@ -94,6 +98,7 @@ impl DecisionKey {
             spread_ticks: best[1] - best[0],
             touch_lots: observed.touch_lots,
             sides,
+            ahead_bound: observed.ahead_bound,
         })
     }
 }
@@ -470,4 +475,25 @@ pub(crate) fn for_each_candidate(
     visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
 ) -> Result<()> {
     CandidateDomain::of(observed, domain, tick_atoms, domain.sizes, work)?.for_each(work, visit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::kernel::generator::tests::base;
+
+    /// Observations equal but for the policy memory are different decision
+    /// states: π may answer them differently.
+    #[test]
+    fn decision_key_carries_the_ahead_bound() {
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let mut observed = Observable::of(&state);
+        let unbounded = DecisionKey::of(&observed, 1).unwrap();
+        assert_eq!(unbounded.ahead_bound, observed.ahead_bound);
+        observed.ahead_bound = [Some(3), None];
+        let bounded = DecisionKey::of(&observed, 1).unwrap();
+        assert_eq!(bounded.ahead_bound, [Some(3), None]);
+        assert_ne!(bounded, unbounded);
+    }
 }
