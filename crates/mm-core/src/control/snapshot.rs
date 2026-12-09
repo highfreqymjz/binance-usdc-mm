@@ -169,17 +169,6 @@ impl LocalContinuation {
             && boundary.maximum_command_attempts == next_boundary.maximum_command_attempts
     }
 
-    pub(crate) fn renewal_inputs_sha256(&self) -> Result<String> {
-        let boundary = &self.inventory_boundary;
-        crate::joint::controller::fingerprint(&(
-            "continuation-inputs-v8",
-            (&self.evidence_sha256, &self.market_parameters_sha256, self.operating_end_ns,
-                self.valid_from_ns, self.valid_until_ns, self.maximum_remaining_seconds, self.maximum_gross_lots, self.maximum_order_portfolio_lots),
-            &self.official_mark_risk,
-            (&self.released, &self.funding_evidence, &boundary.inventory_lattice,
-                boundary.maximum_solver_work, boundary.maximum_command_attempts, &boundary.funding),
-        ))
-    }
 
     pub fn validate(&self) -> Result<()> {
         self.validate_inputs()?;
@@ -470,7 +459,7 @@ mod tests {
         let table = |start_ns: u64, end_ns: u64| -> super::super::publication::ReleasedTable {
             serde_json::from_value(serde_json::json!({
                 "tick_atoms": 1, "constraints": {"running_risk": 0.5, "resources": [0.25, 0.0]},
-                "operating_end_ns": end_ns, "improvements": 0,
+                "operating_end_ns": end_ns, "improvements": 0, "reference": [],
                 "leaves": [{
                     "class": {
                         "duties": [

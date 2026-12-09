@@ -132,30 +132,6 @@ impl ConditionLeaves {
         Ok(leaf)
     }
 
-    /// Split a leaf at `threshold` on channel `axis`; points move with
-    /// their intensities, and both parts keep at least one point.
-    pub(crate) fn split(&mut self, law: &Parameters, leaf: usize, axis: usize, threshold: f64) -> Result<usize> {
-        let parent = self.leaves.get(leaf).ok_or("unknown condition leaf")?.clone();
-        if axis >= parent.lower.len() || !threshold.is_finite()
-            || !(parent.lower[axis] < threshold && threshold < parent.upper[axis])
-        {
-            return Err("invalid condition leaf split".into());
-        }
-        let mut lower = ConditionLeaf { points: Vec::new(), ..parent.clone() };
-        lower.upper[axis] = threshold;
-        let mut upper = ConditionLeaf { points: Vec::new(), ..parent.clone() };
-        upper.lower[axis] = threshold;
-        for point in parent.points {
-            let rates = intensities(law, &point.memory, &point.features)?;
-            if rates[axis] < threshold { lower.points.push(point) } else { upper.points.push(point) }
-        }
-        if lower.points.is_empty() || upper.points.is_empty() {
-            return Err("condition split leaves a part without exposure".into());
-        }
-        self.leaves[leaf] = lower;
-        self.leaves.push(upper);
-        Ok(self.leaves.len() - 1)
-    }
 }
 
 fn excited(law: &Parameters, memory: &[Vec<f64>], channel: usize, gain: f64) -> Vec<Vec<f64>> {
@@ -319,6 +295,34 @@ pub(crate) fn build_evidence_rows(
 }
 
 #[cfg(test)]
+impl ConditionLeaves {
+    /// Split a leaf at `threshold` on channel `axis`; points move with
+    /// their intensities, and both parts keep at least one point.
+    pub(crate) fn split(&mut self, law: &Parameters, leaf: usize, axis: usize, threshold: f64) -> Result<usize> {
+        let parent = self.leaves.get(leaf).ok_or("unknown condition leaf")?.clone();
+        if axis >= parent.lower.len() || !threshold.is_finite()
+            || !(parent.lower[axis] < threshold && threshold < parent.upper[axis])
+        {
+            return Err("invalid condition leaf split".into());
+        }
+        let mut lower = ConditionLeaf { points: Vec::new(), ..parent.clone() };
+        lower.upper[axis] = threshold;
+        let mut upper = ConditionLeaf { points: Vec::new(), ..parent.clone() };
+        upper.lower[axis] = threshold;
+        for point in parent.points {
+            let rates = intensities(law, &point.memory, &point.features)?;
+            if rates[axis] < threshold { lower.points.push(point) } else { upper.points.push(point) }
+        }
+        if lower.points.is_empty() || upper.points.is_empty() {
+            return Err("condition split leaves a part without exposure".into());
+        }
+        self.leaves[leaf] = lower;
+        self.leaves.push(upper);
+        Ok(self.leaves.len() - 1)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
@@ -378,29 +382,6 @@ mod tests {
         assert_eq!(tail[0].successor, leaves.project(&[1.5]).unwrap());
     }
 
-    /// A tail cut where its successor leaf changes: the pieces' masses
-    /// equal the direct sums of the geometric law.
-    #[test]
-    fn the_geometric_tail_is_cut_at_leaf_boundaries() {
-        let law = law(3.0);
-        // λ = 0.5 + 3h: points at 0.8, 1.1, 3.5, 5.6; leaves split at 1, 2, 5.3.
-        // From h = 0.1, λ' = 0.8 + 6g reaches 5.3 when g ≥ .75, i.e. q ≥ 12.
-        let mut leaves = leaves(&law, vec![point(0.1, 1.0), point(0.2, 1.0), point(1.0, 1.0), point(1.7, 1.0)]);
-        let top = leaves.project(&[3.5]).unwrap();
-        leaves.split(&law, top, 0, 5.3).unwrap();
-        let rows = condition_rows(&leaves, &law, &mut usize::MAX.clone()).unwrap();
-        let ConditionRow::Built { trades, .. } = &rows[0] else { panic!() };
-        let tail: Vec<_> = trades.iter().filter(|t| t.quantity.0 >= 3).collect();
-        assert_eq!(tail.len(), 2, "{tail:?}");
-        assert_eq!(tail[0].quantity, (3, Some(11)));
-        assert_eq!(tail[1].quantity, (12, None));
-        let geometric = |q: i64| 0.4 * 0.3 * 0.7f64.powi((q - 3) as i32);
-        let first: f64 = (3..=11).map(geometric).sum();
-        assert!((tail[0].rate - 0.8 * first).abs() < 1e-12);
-        assert!((tail[1].rate - 0.8 * (0.4 - first)).abs() < 1e-12);
-        let total: f64 = trades.iter().map(|t| t.rate).sum();
-        assert!((total - 0.8).abs() < 1e-12);
-    }
 
     /// Decay exit time against λ(t) = μ + a h e^{−βt}: τ = ln(a h/(lower − μ))/β.
     #[test]

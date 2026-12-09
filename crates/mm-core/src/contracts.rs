@@ -300,36 +300,6 @@ impl Contract {
             - self.margin_requirement(self.notional(price, before)?)?).max(0))
     }
 
-    /// Bound a rounded margin increment over reachable post-order
-    /// positions. Within a bracket each rate has a bounded increment.
-    /// Across brackets retain upward jumps and separate rounding.
-    pub(crate) fn opening_order_margin_upper(
-        &self, max_post_order_position: i64, quantity: i64, price: i64,
-    ) -> Result<i128> {
-        if quantity == 0 || max_post_order_position == 0 {
-            return Ok(0);
-        }
-        let limit = self.notional(price, max_post_order_position)?;
-        self.margin_requirement(limit)?;
-        let delta = self.notional(price, quantity.min(max_post_order_position))?;
-        let (numerator, denominator) = self.initial_margin_rate();
-        let mut within_bracket = ratio_ceil(delta, numerator, denominator)?;
-        let mut across_brackets = 0_i128;
-        for bracket in self.maintenance.iter().take_while(|bracket| bracket.floor <= limit) {
-            within_bracket = within_bracket.max(ratio_ceil(
-                delta, bracket.rate_numerator, bracket.rate_denominator,
-            )?);
-            if bracket.floor > 0 {
-                let jump = self.margin_requirement(bracket.floor)?
-                    - self.margin_requirement(bracket.floor - 1)?;
-                across_brackets = across_brackets.checked_add(jump.max(0))
-                    .and_then(|bound| bound.checked_add(1))
-                    .ok_or("economic margin bracket bound overflow")?;
-            }
-        }
-        within_bracket.checked_add(across_brackets)
-            .ok_or_else(|| "economic margin increment bound overflow".into())
-    }
 }
 impl Contract {
     /// Maintenance margin plus the exit reserve of `notional`: what the

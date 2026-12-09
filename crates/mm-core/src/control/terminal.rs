@@ -1285,33 +1285,5 @@ impl TerminalExitEvidence {
         })
     }
 
-    pub(super) fn value_at_opening(&self, opening: &TerminalOpeningState) -> Result<Option<&ValueVector>> {
-        Ok(self.state_values.get(&opening.identity(&self.scope)?).and_then(Option::as_ref))
-    }
 
-    pub(crate) fn validate(&self, lattice: &std::ops::RangeInclusive<i64>, operating_end_ns: u64) -> Result<()> {
-        self.scope.validate()?;
-        self.opening_mark_money_per_lot.validate()?;
-        for (opening_identity, value) in &self.state_values {
-            if !is_sha256(opening_identity) {
-                return Err("Unknown: terminal value has an invalid opening-state identity".into());
-            }
-            if let Some(value) = value {
-                value.validate()?;
-            }
-        }
-        if self.scope.operating_end_ns != operating_end_ns
-            || self.opening_mark_money_per_lot.lower <= 0.0
-            || self.covered_until_ns < self.scope.disposal_cutoff_ns
-            || !self.state_values.values().any(Option::is_some)
-            || self.scope.funding.iter().any(|window| window.earliest_ns > self.covered_until_ns)
-            || self.terminal_values_sha256 != fingerprint(&(
-                "terminal-exit-economic-values-v21", &self.scope, self.opening_mark_money_per_lot,
-                self.covered_until_ns, &self.state_values, lattice,
-            ))?
-        {
-            return Err("Unknown: terminal exit evidence differs from the continuation terminal values or deadline".into());
-        }
-        Ok(())
-    }
 }

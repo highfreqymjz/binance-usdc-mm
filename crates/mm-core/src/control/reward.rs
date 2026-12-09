@@ -254,32 +254,6 @@ pub(crate) fn economic_opening_order_fee_reserve_atoms(
     contract.execution_fee_reserve(price_atoms, quantity_atoms, false, at_ns)
 }
 
-/// Upper bound for order margin plus fee liability across every reachable
-/// filled prefix of an opening generation. The margin bound follows the
-/// contract's actual tier schedule and fee exposure follows all remaining
-/// quantity atoms.
-pub(crate) fn economic_opening_order_reserve_upper_atoms(
-    contract: &Contract,
-    maximum_position_atoms: i64,
-    quantity_atoms: i64,
-    price_atoms: i64,
-    at_ns: u64,
-) -> Result<i128> {
-    if maximum_position_atoms < 0 || quantity_atoms < 0 {
-        return Err("negative reachable opening-order resource exposure".into());
-    }
-    if quantity_atoms == 0 {
-        return Ok(0);
-    }
-    let margin = contract.opening_order_margin_upper(
-        maximum_position_atoms,
-        quantity_atoms,
-        price_atoms,
-    )?;
-    let fee = economic_opening_order_fee_reserve_atoms(contract, quantity_atoms, price_atoms, at_ns)?;
-    margin.checked_add(fee)
-        .ok_or_else(|| "opening-order margin and fee upper bound overflow".into())
-}
 
 /// Self-financing reward of an execution at the contemporaneous BBO,
 /// with the signed execution quantity and its fee in settlement currency.
@@ -406,9 +380,6 @@ impl ValueVector {
                 self.resources[CAPITAL_SECONDS].mul(factor)?,
             ],
         })
-    }
-    pub(super) fn intersect(&self, other: &Self) -> Result<Self> {
-        self.combine(other, |left, right| left.clamp(right.lower, right.upper))
     }
     /// The componentwise hull of two enclosures.
     pub fn hull(&self, other: &Self) -> Result<Self> {
@@ -600,23 +571,6 @@ pub(super) struct MixtureScratch {
 
 impl MixtureScratch {
 
-    pub(super) fn interval<I>(&mut self, branches: I) -> Result<Interval>
-    where
-        I: Iterator<Item = (Interval, Interval)> + Clone,
-    {
-        validate_mixture_mass_iter(branches.clone())?;
-        for (_, value) in branches.clone() {
-            value.validate()?;
-        }
-        let mut supported = branches.clone().filter(|(p, _)| p.upper > 0.0);
-        let (p, left) = supported.next().ok_or("conditional mixture has no supported outcome")?;
-        match (supported.next(), supported.next()) {
-            (None, _) => return Ok(left),
-            (Some((q, right)), None) => return BinaryMixture::new(p, q)?.enclose(left, right),
-            _ => {}
-        }
-        self.mix(branches, std::convert::identity)
-    }
 
     fn mix<T, I>(&mut self, branches: I, component: impl Fn(T) -> Interval + Copy) -> Result<Interval>
     where

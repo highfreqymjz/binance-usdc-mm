@@ -12,8 +12,8 @@
 //! E_V the span error of the values read (tails, interpolation), e the
 //! staged phase posteriors' truncation mass. The plan of largest positive
 //! B is chosen; with none, Keep. ε is numerical only: the reward
-//! enclosures of the model are not an approximation of it
-//! (`publication::ValueRead::enclosure`).
+//! enclosures of the model are not an approximation of it (the release
+//! publishes them apart, `publication::ReleasedPiece::enclosure`).
 
 use super::interval::Interval;
 use super::inventory::SolverWork;
@@ -44,12 +44,9 @@ pub(crate) struct DecisionLaw<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct Valued {
     pub candidate: Candidate,
-    pub q: f64,
     /// A(a) and ε(a) against Keep (0 and 0 for Keep itself).
     pub advantage: f64,
     pub error: f64,
-    /// The reward enclosures' span bound on the values read.
-    pub enclosure: f64,
 }
 
 impl Valued {
@@ -127,10 +124,21 @@ fn core_plan(cut: &ControlInputs<'_>, changes: &[Change]) -> Result<Candidate> {
 }
 
 /// Whether the cut's mandate admits a plan's commands: per-side Post
-/// capacity, Amend and Cancel permissions (the engine's quote gate checks
-/// the rest through `legal`).
+/// capacity, Amend and Cancel permissions, and the request windows'
+/// remaining admissions per operation (final design §2.2 hard legal
+/// domain; `ControlInputs::admitted`). The engine's quote gate checks the
+/// rest through `legal`.
 fn mandate_admits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
-    plan.commands.iter().all(|command| match &command.action {
+    use super::model::CommandOperation;
+    let count = |operation: CommandOperation| plan.commands.iter().filter(|command| match (&command.action, operation) {
+        (Action::Post { .. }, CommandOperation::Post) => true,
+        (Action::Cancel { .. }, CommandOperation::Cancel) => true,
+        (Action::Amend { .. }, CommandOperation::Amend) => true,
+        _ => false,
+    }).count() as u64;
+    let windows = [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend].into_iter()
+        .all(|operation| cut.admitted(operation).is_none_or(|admitted| count(operation) <= admitted));
+    windows && plan.commands.iter().all(|command| match &command.action {
         Action::Post { side, lots, .. } => {
             let capacity = if *side > 0 { cut.bid_lots } else { cut.ask_lots };
             capacity.is_some_and(|capacity| *lots <= capacity)
@@ -237,7 +245,7 @@ pub(crate) fn decide(
                     return Err("the first candidate is not Keep".into());
                 }
                 keep = Some((q, read.weights.clone(), read.span_error, staged.error * read.span));
-                selection.valued.push(Valued { candidate, q, advantage: 0.0, error: 0.0, enclosure: read.enclosure });
+                selection.valued.push(Valued { candidate, advantage: 0.0, error: 0.0 });
             }
             Some((keep_q, keep_weights, keep_span_error, keep_truncation)) => {
                 let span_error = read.span_error.max(*keep_span_error);
@@ -245,7 +253,7 @@ pub(crate) fn decide(
                     + 4.0 * EPS * (q.abs() + keep_q.abs());
                 let error = action_difference_error(&read.weights, keep_weights, span_error, other)?;
                 selection.valued.push(Valued {
-                    candidate, q, advantage: q - keep_q, error, enclosure: read.enclosure,
+                    candidate, advantage: q - keep_q, error,
                 });
             }
         }
@@ -255,6 +263,40 @@ pub(crate) fn decide(
         .max_by(|a, b| a.1.bound().total_cmp(&b.1.bound()))
         .map(|(index, _)| index);
     Ok(selection)
+}
+
+/// Two selections of the same cut at two inventories of its unbooked
+/// support: a plan valued at both keeps the valuation of least B; a plan
+/// valued at only one is omitted; the choice is the largest positive
+/// least B.
+pub(crate) fn least_over_support(first: Selection, second: Selection) -> Selection {
+    let mut omitted = first.omitted;
+    omitted.extend(second.omitted);
+    let mut valued = Vec::with_capacity(first.valued.len());
+    let mut other = second.valued;
+    for plan in first.valued {
+        match other.iter().position(|candidate| candidate.candidate == plan.candidate) {
+            Some(index) => {
+                let at = other.swap_remove(index);
+                valued.push(if at.bound() < plan.bound() { at } else { plan });
+            }
+            None => omitted.push((plan.candidate, "not valued at every inventory of the unbooked support".into())),
+        }
+    }
+    omitted.extend(other.into_iter()
+        .map(|plan| (plan.candidate, "not valued at every inventory of the unbooked support".into())));
+    let mut unique: Vec<(Candidate, String)> = Vec::with_capacity(omitted.len());
+    for (candidate, reason) in omitted {
+        if !unique.iter().any(|(seen, _)| *seen == candidate) {
+            unique.push((candidate, reason));
+        }
+    }
+    let omitted = unique;
+    let choice = valued.iter().enumerate().skip(1)
+        .filter(|(_, valued)| valued.bound() > 0.0)
+        .max_by(|a, b| a.1.bound().total_cmp(&b.1.bound()))
+        .map(|(index, _)| index);
+    Selection { valued, omitted, choice }
 }
 
 /// The advantage interval of a valued plan as the decision records it.

@@ -2841,10 +2841,24 @@ impl State {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-            domain, reference: reference::ReferencePolicy::default(),
+            domain, reference: self.previous_reference(model, tick)?,
         };
         let published = publication::refine(inputs, cut.money_per_lot_tick, work)?;
         published.table(tick, constraints)
+    }
+
+    /// The release's starting reference (§5 "反应式参考策略"): the proved
+    /// policy of the installed release when it values the same model at
+    /// the same tick (its decision keys name this model's condition
+    /// leaves), otherwise Keep.
+    fn previous_reference(&self, model: &Model, tick_atoms: i64) -> Result<crate::control::reference::ReferencePolicy> {
+        let model_sha = model.sha256()?;
+        Ok(self.control.as_deref()
+            .filter(|control| control.active_model_sha256() == model_sha)
+            .and_then(|control| control.continuation.released.as_ref())
+            .filter(|table| table.tick_atoms == tick_atoms)
+            .map(crate::control::publication::ReleasedTable::reference_policy)
+            .unwrap_or_default())
     }
 
     fn funded_margin_and_price_from(
@@ -3589,26 +3603,19 @@ impl State {
         };
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
-        let (funding_forecast, funding_clock, (earliest_funding_ns, latest_funding_ns)) =
+        let (_, funding_clock, (earliest_funding_ns, latest_funding_ns)) =
             self.current_inventory_funding(model, now_ns)?;
         let funding_review_limit_ns = earliest_funding_ns.min(funding_clock.valid_until_ns.unwrap_or(now_ns));
         let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
         let next_command_id = self.next_command_id()?;
         let next_order_id = self.next_order_id()?;
-        let operating_end_ns = self.risk_send_deadline_ns()?;
-        let continuation = self.control.as_deref().map(ControlSnapshot::active_continuation);
         Ok(ControlInputs {
             now_ns,
             official_mark: mark,
-            operating_end_ns,
-            official_mark_risk: continuation.and_then(|value| value.official_mark_risk.as_ref()),
-            funding_horizon: continuation.and_then(|value| value.funding_evidence.as_ref()),
             mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,
             touch,
             economic_bbo: self.economic_bbo_at(now_ns)?,
-            venue_passive_touch_atoms: self.passive_touch_atoms(now_ns).ok(),
-            venue_quote_bounds_atoms: self.venue_quote_bounds_atoms(now_ns).ok(),
             book: &self.book,
             contract,
             tick_atoms: units.tick,
@@ -3681,15 +3688,6 @@ impl State {
                 order.prices.iter().map(|price| (order.side as i8, price / units.tick))
             }).collect(),
             unallocated: self.unallocated_inventory_lots().map_err(|reason| reason.to_string()),
-            terminal_obligations_covered: self.position_confirmed
-                && self.ledger.missing_fees() == 0
-                && !self.has_unsettled_terminal_reports()
-                && !self.active_orders().any(|(_, order)| order.reduce_only)
-                && !self.pending_commands().any(|(_, intent)| match &intent.command.action {
-                    Action::Reduce { .. } => true,
-                    Action::Cancel { key } => self.orders.get(&key.id).is_none_or(|order| order.reduce_only),
-                    Action::Post { .. } | Action::Amend { .. } => false,
-                }),
             bid_lots,
             ask_lots,
             amend_allowed: contract.capabilities.amend_loses_priority,
@@ -3708,7 +3706,6 @@ impl State {
                     }).collect()).map_err(|reason| reason.to_string())
             },
             funding_review_limit_ns,
-            next_funding_settlement_ms: funding_forecast.next_funding_ms,
             funding_time_support_ns: [earliest_funding_ns, latest_funding_ns],
             seconds_to_expiry,
             next_order_id,
@@ -5217,28 +5214,6 @@ impl State {
         result.map_err(Into::into)
     }
 
-    fn normalized_valuation_facts(&self) -> Result<impl Serialize + '_> {
-        let ticker = |value: &crate::facts::Ticker| {
-            (value.bid, value.bid_quantity, value.ask, value.ask_quantity)
-        };
-        let account = self.health.as_ref().map(|health| {
-            (health.mark_price, health.equity, health.free_margin,
-                health.position_equity, health.reconciled_position)
-        });
-        Ok((
-            (self.book.epoch, self.book.bids.digest(), self.book.asks.digest(),
-                &self.book.coverage, &self.book.invalid),
-            (self.last_ticker.as_ref().map(ticker), self.last_reference_ticker.as_ref().map(ticker),
-                &self.last_public_trade),
-            (self.official_mark.as_ref().map(|mark| (mark.price_atoms, mark.residual)),
-                self.reference_price.as_ref().map(|mark| mark.price_atoms),
-                self.funding_forecast.as_ref().map(|funding| {
-                    (funding.next_funding_ms, funding.rate_atoms, funding.rate_scale)
-                })),
-            (self.position_confirmed, self.ledger.position, account,
-                self.ledger.exact_trading_cash_ratio(self.config.contract.money_decimals)?),
-        ))
-    }
 
     fn prepared_working_cut(&self, command_id: u64) -> Result<String> {
         // Attempt changes this command's status and consumes a request
@@ -5285,19 +5260,6 @@ impl State {
         Ok(())
     }
 
-    /// Normalized economic facts used to establish LocalReview applicability.
-    /// Logical time and feed sequence metadata are excluded from this identity.
-    fn local_review_inputs(
-        &self,
-        execution_signature: &str,
-        pending_command_headroom: usize,
-    ) -> Result<String> {
-        crate::joint::controller::fingerprint(&(
-            self.normalized_valuation_facts()?, &self.market,
-            pending_command_headroom, execution_signature, &self.venue_sweep,
-            SerializeIterator(self.execution.orders.values()),
-        ))
-    }
 
     pub fn working_transition_cut(&self) -> Result<String> {
         if let Some(cut) = self.working_transition_cut_cache.get() {
@@ -8945,33 +8907,7 @@ impl DecodedWalEvents {
     }
 }
 
-/// The queue positions (ask, bid) a reference's queue service law is solved
-/// to: the touch's (`touch`: the displayed lots of the best level or the
-/// next, and the largest own order behind them), and on each side at least
-/// the deepest the live decision asked of the law it replaces (`requested`,
-/// `QueueServiceLaw::requested_positions`).
-fn queue_position_limits(touch: [i64; 2], requested: Option<[i64; 2]>) -> [i64; 2] {
-    let requested = requested.unwrap_or([0, 0]);
-    [touch[0].max(requested[0]), touch[1].max(requested[1])]
-}
 
-#[cfg(test)]
-mod queue_position_limit_tests {
-    use super::queue_position_limits;
-
-    /// #689 review B1: the positions the live decision registered on the
-    /// law in force survive its replacement: the new law is solved at least
-    /// as deep on each side, and no deeper than the touch where nothing was
-    /// asked.
-    #[test]
-    fn a_replaced_law_keeps_the_positions_asked_of_it() {
-        assert_eq!(queue_position_limits([120, 80], None), [120, 80]);
-        assert_eq!(queue_position_limits([120, 80], Some([0, 0])), [120, 80]);
-        // The ask side was asked deeper than the new touch, the bid not.
-        assert_eq!(queue_position_limits([120, 80], Some([450, 60])), [450, 80]);
-        assert_eq!(queue_position_limits([120, 80], Some([450, 900])), [450, 900]);
-    }
-}
 
 #[cfg(test)]
 mod decoded_wal_tests {

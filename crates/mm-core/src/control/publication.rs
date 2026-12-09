@@ -36,7 +36,7 @@ use super::kernel::generator::{
 use super::kernel::joint_fill::Change;
 use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, candidates, materialize};
 use super::release::{AfterCutoff, DisposalPolicy, Switch, funding_jump, settle_until_flat, settled};
-use super::reward::{OperatingConstraints, REQUESTS, ValueVector};
+use super::reward::OperatingConstraints;
 use super::value::{
     CalendarJump, CenteredValues, NodeValue, Segment, TailRule, calendar_jump, evaluate, improvement_residual,
     interpolation_span_error,
@@ -106,9 +106,8 @@ impl Terminal {
         CenteredValues {
             available: self.available.clone(),
             anchor: 0,
-            uniformization: 0.0,
             nodes: vec![NodeValue {
-                seconds: 0.0, values: self.values.clone(), span_error: self.span_error, terms: 0, rule: TailRule::Direct,
+                seconds: 0.0, values: self.values.clone(), span_error: self.span_error, rule: TailRule::Direct,
             }],
         }
     }
@@ -178,7 +177,6 @@ pub(crate) struct ValueRead {
     pub value: f64,
     pub weights: Vec<(usize, f64)>,
     pub span_error: f64,
-    pub enclosure: f64,
     /// Span of the values over the available rows at the nodes read: a
     /// mass e of the state law that is not resolved moves the read by at
     /// most e times it.
@@ -194,6 +192,9 @@ impl PublishedValue {
             constraints: constraints.clone(),
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
+            reference: self.bands.first()
+                .map(|band| band.policy.decisions.iter().map(|(key, plan)| (*key, plan.clone())).collect())
+                .unwrap_or_default(),
             leaves: self.representatives.leaves.iter().map(|leaf| ReleasedLeaf {
                 class: leaf.class,
                 lower: leaf.lower.iter().map(|value| bound(*value)).collect(),
@@ -230,6 +231,10 @@ pub struct ReleasedTable {
     pub(crate) constraints: super::reward::OperatingConstraints,
     pub(crate) operating_end_ns: u64,
     pub(crate) improvements: usize,
+    /// The proved reference policy in force from the release's start (its
+    /// first band): where the next release of the same model starts
+    /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
+    pub(crate) reference: Vec<(super::reference::DecisionKey, Vec<super::reference::RelativeCommand>)>,
     pub(crate) leaves: Vec<ReleasedLeaf>,
     /// Descending in time: the first piece ends at T.
     pub(crate) pieces: Vec<ReleasedPiece>,
@@ -264,6 +269,14 @@ pub(crate) struct ReleasedNode {
 }
 
 impl ReleasedTable {
+    /// The reference the next release of the same model starts from.
+    pub(crate) fn reference_policy(&self) -> super::reference::ReferencePolicy {
+        super::reference::ReferencePolicy {
+            tick_atoms: self.tick_atoms,
+            decisions: self.reference.iter().cloned().collect(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         use super::kernel::generator::FEATURES;
         let n = self.leaves.len();
@@ -354,7 +367,7 @@ impl ReleasedTable {
             if low <= high { high - low } else { 0.0 }
         };
         let span = node_span(&nodes[upper]).max(node_span(&nodes[upper.saturating_sub(1)]));
-        Ok(ValueRead { value, weights, span_error, enclosure: piece.enclosure, span })
+        Ok(ValueRead { value, weights, span_error, span })
     }
 }
 
@@ -781,7 +794,7 @@ fn improvement_split(
                 work.charge(proposed_rows.column.len() + current_rows.column.len() + n)?;
                 improvement_residual(
                     &current_rows, &proposed_rows, &node.values, node.span_error + piece.interpolation_error, available,
-                )?.proven
+                )?
             };
             nodes.push((at_ns, proven));
         }
@@ -947,12 +960,6 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     })
 }
 
-/// The scored reward of a decision's immediate requests (j_a).
-pub(crate) fn requests_reward(requests: u32, constraints: &OperatingConstraints) -> Result<Interval> {
-    let mut value = ValueVector::zero();
-    value.resources[REQUESTS] = Interval::point(f64::from(requests));
-    constraints.score(&value)
-}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -987,9 +994,11 @@ pub(crate) mod tests {
             }
             for side in 0..2 {
                 if let Some(order) = core.orders[side] {
-                    out.push(event(fill, vec![Change::Execution {
-                        side, key: order.key, price_atoms: order.price_ticks, lots: order.remaining,
-                    }]));
+                    // Served with nothing ahead and reported at once.
+                    out.push(event(fill, vec![
+                        Change::Serve { side, price_ticks: order.price_ticks, lots: order.remaining + order.ahead },
+                        Change::Report { side },
+                    ]));
                 }
                 if let Some(command) = core.pending[side] {
                     let change = match command.kind {

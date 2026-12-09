@@ -216,7 +216,6 @@ pub(crate) struct SettlementValue {
     /// N and ρ of the transience proof.
     pub block: usize,
     pub contraction: f64,
-    pub terms: usize,
 }
 
 /// Solve −L_C G = b_C on the disposal rows with settled rows as the zero
@@ -292,7 +291,7 @@ pub(crate) fn settle_until_flat(
         }
     }
     if transient.is_empty() {
-        return Ok(SettlementValue { values, available, span_error: 0.0, block: 0, contraction: 0.0, terms: 0 });
+        return Ok(SettlementValue { values, available, span_error: 0.0, block: 0, contraction: 0.0 });
     }
     let departure = transient.iter().map(|&i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
     if !(departure > 0.0 && departure.is_finite()) {
@@ -351,13 +350,11 @@ pub(crate) fn settle_until_flat(
     }
     let mut total = vec![0.0; n];
     let mut rounding = 0.0_f64;
-    let mut terms = 0usize;
     let tail = loop {
         for &i in &transient {
             total[i] += term[i];
             rounding += gamma(1) * total[i].abs();
         }
-        terms += 1;
         // The budget bounds the truncation and rounding; the reward
         // enclosure is the model's own and is carried in the error.
         let tail = sup(&term) * factor;
@@ -411,7 +408,7 @@ pub(crate) fn settle_until_flat(
         sup_error += probability.min(1.0) * after.largest_value.abs();
     }
     Ok(SettlementValue {
-        values, available, span_error: 2.0 * sup_error * (1.0 + 4.0 * EPS), block, contraction, terms,
+        values, available, span_error: 2.0 * sup_error * (1.0 + 4.0 * EPS), block, contraction,
     })
 }
 

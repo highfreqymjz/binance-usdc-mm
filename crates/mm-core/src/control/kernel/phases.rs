@@ -214,7 +214,10 @@ impl PhaseLaw {
             n = n.checked_add(1).ok_or("uniformization step overflow")?;
         }
     }
+}
 
+#[cfg(test)]
+impl PhaseLaw {
     /// P(answered within phase k | entered) and the mean stay, from the
     /// rates: the two quantities the construction preserves.
     pub(crate) fn phase_moments(&self, phase: usize) -> Option<(f64, f64)> {

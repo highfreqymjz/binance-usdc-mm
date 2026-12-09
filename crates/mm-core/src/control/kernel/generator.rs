@@ -32,7 +32,8 @@
 //! real marks (self-loop increments on the diagonal).
 
 use super::joint_fill::{self, Change, EventPricing, State};
-use super::{Result, SolverWork, reserve_solver_items};
+use crate::Result;
+use crate::control::inventory::{SolverWork, reserve_solver_items};
 use crate::control::interval::Interval;
 use crate::control::reward::{CAPITAL_SECONDS, EconomicPrice, OperatingConstraints, REQUESTS, ValueVector};
 use crate::joint::control::OrderKey;
@@ -366,38 +367,6 @@ impl Representatives {
         Ok(leaf)
     }
 
-    /// Split one leaf at `threshold` on `axis`: the leaf keeps the lower
-    /// part, a new leaf takes the upper part. Its integration points move
-    /// with their features; both parts must keep at least one point.
-    pub(crate) fn split(&mut self, leaf: usize, axis: usize, threshold: f64, tick_atoms: i64) -> Result<usize> {
-        let parent = self.leaves.get(leaf).ok_or("unknown generator leaf")?.clone();
-        if axis >= FEATURES || !threshold.is_finite()
-            || !(parent.lower[axis] < threshold && threshold < parent.upper[axis])
-        {
-            return Err("invalid generator leaf split".into());
-        }
-        let mut lower = Leaf { exposure: Vec::new(), arrivals: BTreeMap::new(), ..parent.clone() };
-        lower.upper[axis] = threshold;
-        let mut upper = Leaf { exposure: Vec::new(), arrivals: BTreeMap::new(), ..parent.clone() };
-        upper.lower[axis] = threshold;
-        for (state, weight) in parent.exposure {
-            let part = if features(&state, tick_atoms)?[axis] < threshold { &mut lower } else { &mut upper };
-            part.exposure.push((state, weight));
-        }
-        for (state, flux) in parent.arrivals {
-            let part = if features(&state, tick_atoms)?[axis] < threshold { &mut lower } else { &mut upper };
-            part.arrivals.insert(state, flux);
-        }
-        let empty = |part: &Leaf| part.exposure.is_empty() && part.arrivals.is_empty();
-        if empty(&lower) || empty(&upper) {
-            return Err("generator split leaves a part without integration points".into());
-        }
-        let index = self.leaves.len();
-        self.leaves[leaf] = lower;
-        self.leaves.push(upper);
-        self.by_class.get_mut(&parent.class).ok_or("generator class lost its leaves")?.push(index);
-        Ok(index)
-    }
 }
 
 /// Counting extension for T/C: fills of one generation on one side,
@@ -502,9 +471,6 @@ fn apply_mark(
             Change::OfficialMark { exact_atoms } => {
                 crate::control::reward::AccountingMark::from_exact_atoms(exact_atoms)?;
                 next.official_mark_exact_atoms = Some(exact_atoms);
-            }
-            Change::FundingRateSupport { .. } => {
-                return Err("Funding settlements are calendar jumps of the value equation, not event marks".into());
             }
             Change::Reduction { side, filled_lots, cost_ticks, .. } => {
                 // Priced against X before the position moves.
@@ -831,149 +797,9 @@ impl JointRows {
     }
 }
 
-/// T/C functionals at horizon s: g(s) = e^{sL} g₀ and
-/// w(s) = ∫₀ˢ e^{(s−v)L} L¹ e^{vL} g₀ dv, the derivative of e^{s(L+θL¹)} g₀
-/// at θ = 0, with their uniformization errors in the ∞ norm.
-#[derive(Clone, Debug)]
-pub(crate) struct TiltedMoments {
-    pub probability: Vec<f64>,
-    pub price: Vec<f64>,
-    pub probability_error: f64,
-    pub price_error: f64,
-}
 
-/// ln P(N ≥ r) bound for N ~ Poisson(λ), r > λ (Chernoff).
-fn upper_tail(lambda: f64, r: u64) -> f64 {
-    let r = r as f64;
-    if r <= lambda {
-        return 0.0;
-    }
-    -lambda + r * (1.0 + lambda.ln() - r.ln())
-}
 
-/// ln P(N ≤ l) bound for N ~ Poisson(λ), l < λ (Chernoff).
-fn lower_tail(lambda: f64, l: u64) -> f64 {
-    let l = l as f64;
-    if l >= lambda {
-        return 0.0;
-    }
-    if l == 0.0 {
-        return -lambda;
-    }
-    -lambda + l * (1.0 + lambda.ln() - l.ln())
-}
 
-/// Uniformization of the block system g' = Lg, w' = Lw + L¹g, w(0) = 0:
-/// with Λ ≥ max departure and P = I + L/Λ (stochastic),
-/// (g_{n+1}, w_{n+1}) = (P g_n, P w_n + (L¹/Λ) g_n) and the Poisson(Λs)
-/// mixture of the iterates with Fox–Glynn window weights (ratio recurrence
-/// from the mode, normalized over the window). The window has Chernoff
-/// tail bounds;
-/// ‖g_n‖ ≤ ‖g₀‖ and ‖w_n‖ ≤ n ‖L¹‖ ‖g₀‖ / Λ give the truncation errors
-/// (the price error uses the first-moment tail Σ_{n≥R} n π_n = λ P(N ≥ R−1)).
-pub(crate) fn uniformized_moments(
-    rows: &JointRows,
-    initial: &[f64],
-    seconds: f64,
-    tolerance: f64,
-    work: &mut dyn SolverWork,
-) -> Result<TiltedMoments> {
-    rows.validate()?;
-    let n = rows.len();
-    let tilt = rows.tilt.as_ref().ok_or("T/C needs the X tilt of a counting extension")?;
-    if initial.len() != n || initial.iter().any(|value| !value.is_finite())
-        || !(seconds.is_finite() && seconds >= 0.0) || !(tolerance > 0.0 && tolerance < 1.0)
-    {
-        return Err("invalid T/C uniformization input".into());
-    }
-    if let Some(row) = rows.status.iter().position(|status| *status != RowStatus::Built) {
-        return Err(format!("Unknown: T/C reads generator row {row}, which is not built"));
-    }
-    let departure = rows.diagonal.iter().map(|value| -value).fold(0.0, f64::max);
-    let uniform = if departure > 0.0 { departure } else { 1.0 };
-    let tilt_norm = (0..n).map(|i| {
-        tilt.diagonal[i].abs() + tilt.value[tilt.row_start[i]..tilt.row_start[i + 1]].iter().map(|v| v.abs()).sum::<f64>()
-    }).fold(0.0, f64::max);
-    let initial_norm = initial.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
-    let lambda = uniform * seconds;
-    let ln_tolerance = tolerance.ln();
-    let mut right = lambda.ceil() as u64 + 1;
-    while upper_tail(lambda, right - 1).max(upper_tail(lambda, right)) > ln_tolerance {
-        right = right.checked_add(1).ok_or("uniformization window overflow")?;
-    }
-    let mut left = lambda.floor() as u64;
-    while left > 0 && lower_tail(lambda, left.saturating_sub(1)) > ln_tolerance {
-        left -= 1;
-    }
-    let left_mass = if left == 0 { 0.0 } else { lower_tail(lambda, left - 1).exp() };
-    let right_mass = upper_tail(lambda, right).exp();
-    let right_first = lambda * upper_tail(lambda, right - 1).exp();
-    let left_first = (left as f64) * left_mass;
-    let steps = usize::try_from(right).map_err(|_| "uniformization window overflow")?;
-    let first = usize::try_from(left).map_err(|_| "uniformization window overflow")?;
-    // Fox–Glynn: weights by the ratio recurrence from the mode inside the
-    // window, normalized over the window; no e^{−Λs} underflow.
-    reserve_solver_items::<f64>(work, 4 * n + (steps - first))?;
-    let mode = (lambda.floor() as usize).clamp(first, steps - 1);
-    let mut weights = vec![0.0; steps - first];
-    weights[mode - first] = 1.0;
-    for k in mode + 1..steps {
-        weights[k - first] = weights[k - 1 - first] * lambda / k as f64;
-    }
-    for k in (first..mode).rev() {
-        weights[k - first] = weights[k + 1 - first] * (k + 1) as f64 / lambda;
-    }
-    let window: f64 = weights.iter().sum();
-    if !(window.is_finite() && window > 0.0) {
-        return Err("Fox–Glynn window weights are not finite".into());
-    }
-    for weight in &mut weights {
-        *weight /= window;
-    }
-    let mut g = initial.to_vec();
-    let mut w = vec![0.0; n];
-    let (mut g_next, mut w_next) = (vec![0.0; n], vec![0.0; n]);
-    let mut probability = vec![0.0; n];
-    let mut price = vec![0.0; n];
-    for step in 0..steps {
-        if step >= first {
-            let weight = weights[step - first];
-            for i in 0..n {
-                probability[i] += weight * g[i];
-                price[i] += weight * w[i];
-            }
-        }
-        work.charge(rows.column.len() + n)?;
-        for i in 0..n {
-            let (start, end) = (rows.row_start[i], rows.row_start[i + 1]);
-            let stay = 1.0 + rows.diagonal[i] / uniform;
-            let mut moved_g = stay * g[i];
-            let mut moved_w = stay * w[i];
-            let mut tilted = tilt.diagonal[i] * g[i];
-            for entry in start..end {
-                let j = rows.column[entry];
-                moved_g += rows.rate[entry] / uniform * g[j];
-                moved_w += rows.rate[entry] / uniform * w[j];
-                tilted += tilt.value[entry] * g[j];
-            }
-            g_next[i] = moved_g;
-            w_next[i] = moved_w + tilted / uniform;
-        }
-        std::mem::swap(&mut g, &mut g_next);
-        std::mem::swap(&mut w, &mut w_next);
-    }
-    let rounding = 4.0 * f64::EPSILON * (steps as f64 + 1.0);
-    // The window-normalized weights exceed the true Poisson weights by the
-    // factor 1/(1 − ε), ε the excluded mass: their excess is ε in total.
-    let excluded = left_mass + right_mass;
-    let probability_error = initial_norm * (2.0 * excluded + rounding);
-    let price_error = tilt_norm / uniform * initial_norm
-        * (left_first + right_first + excluded * steps as f64 + rounding * steps as f64);
-    if !(probability_error.is_finite() && price_error.is_finite()) {
-        return Err("T/C uniformization error overflow".into());
-    }
-    Ok(TiltedMoments { probability, price, probability_error, price_error })
-}
 
 #[cfg(test)]
 pub(crate) mod tests_support {
@@ -1045,8 +871,9 @@ pub(crate) mod tests {
         JointMark { probability, changes, condition: 0, phase: None, observed }
     }
 
-    fn execution(side: usize, id: u64, price_atoms: i64, lots: u64) -> Change {
-        Change::Execution { side, key: OrderKey { id, generation: 1 }, price_atoms, lots }
+    /// Service of a working order with nothing ahead, reported at once.
+    fn execution(side: usize, price_ticks: i64, lots: u64) -> [Change; 2] {
+        [Change::Serve { side, price_ticks, lots }, Change::Report { side }]
     }
 
     pub(crate) fn economics(contract: &crate::contracts::Contract, constraints: &OperatingConstraints) -> RowEconomics<'static> {
@@ -1072,124 +899,7 @@ pub(crate) mod tests {
             .find(|&entry| rows.column[entry] == to).map_or(0.0, |entry| rows.rate[entry])
     }
 
-    /// §8: L = [−λ λ; 0 0], g₀ = (0, 1): P(filled by s) = 1 − e^{−λs}.
-    #[test]
-    fn single_fill_chain_matches_the_exponential_law() {
-        let contract = test_contract();
-        let economics = economics(&contract, &constraints());
-        let lambda = 2.5;
-        let mut start = base();
-        start.core.orders[0] = Some(order(1, 100, 1));
-        let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders[0].is_some() {
-            vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, vec![execution(0, 1, 100, 1)], true)] }]
-        } else {
-            Vec::new()
-        })));
-        let mut representatives = Representatives::default();
-        let counting = Counting { side: 0, generation: OrderKey { id: 1, generation: 1 }, cap: 1 };
-        representatives.add_exposure(start, 1.0, 1).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows.diagonal, vec![-lambda, 0.0]);
-        let filled: Vec<f64> = representatives.leaves.iter().map(|leaf| f64::from(state_of(leaf).core.fills[0] >= 1)).collect();
-        // 400 s gives Λs = 1000: e^{−Λs} underflows; the window weights do not.
-        for seconds in [0.0, 0.1, 0.4, 1.0, 3.0, 400.0] {
-            let moments = uniformized_moments(&rows, &filled, seconds, 1e-12, &mut usize::MAX.clone()).unwrap();
-            let exact = 1.0 - (-lambda * seconds).exp();
-            assert!((moments.probability[0] - exact).abs() <= moments.probability_error + 1e-12, "{seconds} {moments:?}");
-            assert!(moments.probability_error < 1e-10);
-        }
-        // The same rows through the one value propagation (§5.1), with the
-        // reward set aside: G = 1{filled} gives the centered fill law.
-        let mut unrewarded = rows.clone();
-        for reward in &mut unrewarded.reward {
-            *reward = Interval::point(0.0);
-        }
-        let nodes = [0.1, 1.0, 3.0];
-        let segment = crate::control::value::Segment {
-            rows: &unrewarded, terminal: &filled, terminal_span_error: 0.0, terminal_available: None, nodes: &nodes, budget: 1e-11, laziness: 1.0,
-        };
-        let values = crate::control::value::evaluate(&segment, &mut usize::MAX.clone()).unwrap();
-        let open_leaf = 0;
-        let filled_leaf = 1;
-        for node in &values.nodes {
-            let gap = node.values[filled_leaf] - node.values[open_leaf];
-            assert!((gap - (-lambda * node.seconds).exp()).abs() <= node.span_error + 1e-15, "{node:?}");
-        }
-        // The fill earns X − p less the fee on the reward rate: X = 100.5.
-        let fill_profit = rows.components[0].profit;
-        assert!(fill_profit.upper < lambda * 0.5 && fill_profit.lower > 0.0, "{fill_profit:?}");
-    }
 
-    /// §8: the tilted generator. A two-state chain with a real self-loop
-    /// price mark: w(s) equals the θ-derivative of e^{s(L+θL¹)} g₀.
-    #[test]
-    fn tilted_block_matches_the_derivative_of_the_tilted_exponential() {
-        let contract = test_contract();
-        let economics = economics(&contract, &constraints());
-        let (fill_rate, jump_rate) = (1.5, 0.8);
-        let mut start = base();
-        start.core.orders[0] = Some(order(1, 99, 1));
-        // A real self-loop: X moves up a tick (bid and ask), the order stays.
-        let law = Law(Box::new(move |state: &ModelState| {
-            let mut events = vec![PredictedEvent {
-                rate: jump_rate,
-                marks: vec![
-                    mark(0.5, vec![Change::EconomicBbo(Some([101, 102]))], true),
-                    mark(0.5, vec![Change::EconomicBbo(Some([100, 101]))], true),
-                ],
-            }];
-            if state.core.orders[0].is_some() {
-                events.push(PredictedEvent { rate: fill_rate, marks: vec![mark(1.0, vec![
-                    execution(0, 1, 99, 1), Change::EconomicBbo(Some([99, 100])),
-                ], true)] });
-            }
-            Ok(events)
-        }));
-        let mut representatives = Representatives::default();
-        let counting = Counting { side: 0, generation: OrderKey { id: 1, generation: 1 }, cap: 1 };
-        representatives.add_exposure(start, 1.0, 1).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        let n = rows.len();
-        let tilt = rows.tilt.clone().unwrap();
-        let initial: Vec<f64> = representatives.leaves.iter().map(|leaf| f64::from(state_of(leaf).core.fills[0] >= 1)).collect();
-        let seconds = 0.7;
-        let moments = uniformized_moments(&rows, &initial, seconds, 1e-13, &mut usize::MAX.clone()).unwrap();
-        // Dense e^{sA} by Taylor series for A = L + θL¹.
-        let dense = |theta: f64| -> Vec<f64> {
-            let mut a = vec![0.0; n * n];
-            for i in 0..n {
-                a[i * n + i] = rows.diagonal[i] + theta * tilt.diagonal[i];
-                for entry in rows.row_start[i]..rows.row_start[i + 1] {
-                    a[i * n + rows.column[entry]] += rows.rate[entry] + theta * tilt.value[entry];
-                }
-            }
-            let mut term = initial.clone();
-            let mut sum = initial.clone();
-            for k in 1..200 {
-                let mut next = vec![0.0; n];
-                for i in 0..n {
-                    for j in 0..n {
-                        next[i] += a[i * n + j] * term[j] * seconds / k as f64;
-                    }
-                }
-                term = next;
-                for i in 0..n {
-                    sum[i] += term[i];
-                }
-            }
-            sum
-        };
-        let h = 1e-5;
-        let (up, down) = (dense(h), dense(-h));
-        for i in 0..n {
-            let derivative = (up[i] - down[i]) / (2.0 * h);
-            assert!((moments.price[i] - derivative).abs() < 1e-7 + moments.price_error, "{i} {} {derivative}", moments.price[i]);
-        }
-        // The X moves that keep the class are real self-loops: their
-        // increments sit on the diagonal of L¹ (virtual moves carry none).
-        assert!(tilt.diagonal.iter().any(|&value| value != 0.0));
-    }
 
     /// §8: two joint laws of (K_b, K_a) ∈ {0,1,2}² with the same uniform
     /// marginals and E[K_b K_a] = 1 but different E[min(1,K_b) min(1,K_a)]
@@ -1207,10 +917,10 @@ pub(crate) mod tests {
             let marks = (0..3).flat_map(|kb| (0..3).map(move |ka| (kb, ka))).map(|(kb, ka)| {
                 let mut changes = Vec::new();
                 if kb > 0 {
-                    changes.push(execution(0, 1, 100, 1));
+                    changes.extend(execution(0, 100, 1));
                 }
                 if ka > 0 {
-                    changes.push(execution(1, 2, 101, 1));
+                    changes.extend(execution(1, 101, 1));
                 }
                 mark(law(kb, ka), changes, true)
             }).collect::<Vec<_>>();
@@ -1263,7 +973,7 @@ pub(crate) mod tests {
                     return Err("Unknown: no command law in this test".into());
                 }
                 Ok(if state.core.orders[0].is_some() && state.core.inventory == 0 {
-                    vec![PredictedEvent { rate: 2.0, marks: vec![mark(1.0, vec![execution(0, 1, 100, 1)], observed)] }]
+                    vec![PredictedEvent { rate: 2.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), observed)] }]
                 } else {
                     Vec::new()
                 })
@@ -1283,87 +993,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Hard projection: a split class reads the leaf whose box contains
-    /// the successor; the points move with their features, and a split
-    /// that leaves a part without points or outside the box is refused.
-    #[test]
-    fn split_leaves_partition_their_class() {
-        let mut representatives = Representatives::default();
-        let mut near = base();
-        near.core.orders[0] = Some(order(1, 100, 1));
-        let mut far = near;
-        far.core.orders[0] = Some(joint_fill::Order { ahead: 8, ..order(1, 100, 1) });
-        let first = representatives.add_exposure(near, 1.0, 1).unwrap();
-        assert_eq!(representatives.add_exposure(far, 2.0, 1).unwrap(), first);
-        let second = representatives.split(first, 6, 4.0, 1).unwrap();
-        assert_eq!(representatives.leaves[first].points(), vec![(near, 1.0)]);
-        assert_eq!(representatives.leaves[second].points(), vec![(far, 2.0)]);
-        let mut probe = near;
-        probe.core.orders[0] = Some(joint_fill::Order { ahead: 3, ..order(1, 100, 1) });
-        assert!(matches!(representatives.project(&probe, 1).unwrap(), Projection::Leaf(leaf) if leaf == first));
-        probe.core.orders[0] = Some(joint_fill::Order { ahead: 5, ..order(1, 100, 1) });
-        assert!(matches!(representatives.project(&probe, 1).unwrap(), Projection::Leaf(leaf) if leaf == second));
-        assert!(representatives.split(first, 6, 5.0, 1).is_err());
-        assert!(representatives.split(first, 6, 2.0, 1).is_err());
-    }
 
-    fn walk_state(k: i64) -> ModelState {
-        let mut state = base();
-        state.core.economic_bbo_atoms = Some([100 + k, 101 + k]);
-        state
-    }
 
-    /// §8: a 21-state neighbour walk aggregated into 7 leaves of 3 states.
-    /// Each leaf centre's ±1 moves stay inside its leaf, so centre-built
-    /// rows would freeze the price; the flow rows keep all 12 directed
-    /// crossings at the boundary points' share of the rate.
-    #[test]
-    fn flow_aggregation_keeps_every_boundary_crossing() {
-        let contract = test_contract();
-        let economics = economics(&contract, &constraints());
-        let (up, down) = (1.0, 2.0);
-        let law = Law(Box::new(move |state: &ModelState| {
-            let bid = state.core.economic_bbo_atoms.unwrap()[0];
-            let k = bid - 100;
-            let mut events = Vec::new();
-            if k < 20 {
-                events.push(PredictedEvent { rate: up, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + 1, bid + 2]))], true)] });
-            }
-            if k > 0 {
-                events.push(PredictedEvent { rate: down, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid - 1, bid]))], true)] });
-            }
-            Ok(events)
-        }));
-        let mut representatives = Representatives::default();
-        for k in 0..21 {
-            representatives.add_exposure(walk_state(k), 1.0, 1).unwrap();
-        }
-        let mut current = 0;
-        for cut in 1..7 {
-            current = representatives.split(current, 0, 100.0 + 3.0 * f64::from(cut), 1).unwrap();
-        }
-        assert_eq!(representatives.leaves.len(), 7);
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
-        assert_eq!(rows.column.len(), 12);
-        for leaf in 0..7 {
-            assert_eq!(rows.status[leaf], RowStatus::Built);
-            let upward = if leaf < 6 { up / 3.0 } else { 0.0 };
-            let downward = if leaf > 0 { down / 3.0 } else { 0.0 };
-            if leaf < 6 {
-                assert!((successor_mass(&rows, leaf, leaf + 1) - upward).abs() < 1e-15);
-            }
-            if leaf > 0 {
-                assert!((successor_mass(&rows, leaf, leaf - 1) - downward).abs() < 1e-15);
-            }
-            assert!((rows.diagonal[leaf] + upward + downward).abs() < 1e-15);
-            // A centre-built row reads only the middle point, whose moves stay.
-            let centre = walk_state(3 * leaf as i64 + 1);
-            assert!(matches!(representatives.project(&centre, 1).unwrap(), Projection::Leaf(own) if own == leaf));
-            let mut moved = centre;
-            moved.core.economic_bbo_atoms = Some([101 + 3 * leaf as i64 + 1, 102 + 3 * leaf as i64 + 1]);
-            assert!(matches!(representatives.project(&moved, 1).unwrap(), Projection::Leaf(own) if own == leaf));
-        }
-    }
 
     fn poisson_at_least(mean: f64, k: u64) -> f64 {
         let mut term = (-mean).exp();
@@ -1386,7 +1017,10 @@ pub(crate) mod tests {
             Some(working) => {
                 let fill = poisson_at_least(5.0, working.ahead + 1);
                 vec![PredictedEvent { rate: 1.0, marks: vec![
-                    mark(fill, vec![execution(0, 1, 100, 1)], true),
+                    // Service through the queue ahead to the first lot.
+                    mark(fill, vec![
+                        Change::Serve { side: 0, price_ticks: 100, lots: working.ahead + 1 }, Change::Report { side: 0 },
+                    ], true),
                     mark(1.0 - fill, Vec::new(), false),
                 ] }]
             }
@@ -1425,9 +1059,10 @@ pub(crate) mod tests {
             let bid = state.core.economic_bbo_atoms.unwrap()[0];
             Ok(match (state.core.market, state.core.inventory, bid) {
                 (0, 0, _) => vec![
-                    PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![execution(0, 1, 100, 1)], true)] },
+                    PredictedEvent { rate: 1.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
                     PredictedEvent { rate: 3.0, marks: vec![mark(1.0, vec![
-                        execution(0, 1, 100, 1), Change::EconomicBbo(Some([101, 102])),
+                        Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::Report { side: 0 },
+                        Change::EconomicBbo(Some([101, 102])),
                     ], true)] },
                 ],
                 (0, 1, 100) => vec![exit(2.0)],
@@ -1465,11 +1100,11 @@ pub(crate) mod tests {
         });
         let mut effected = posted;
         effected.phase = [2, 0];
-        effected.core.apply_change([0; 2], Change::Apply {
-            side: 0,
-            command: 9,
-            effect: joint_fill::Effect::Replace(joint_fill::Order { key: OrderKey { id: 3, generation: 1 }, price_ticks: 99, ahead: 4, remaining: 1 }),
-        }).unwrap();
+        // The effect applied, its receipt pending (as a cut carries it).
+        effected.core.orders[0] = Some(joint_fill::Order { key: OrderKey { id: 3, generation: 1 }, price_ticks: 99, ahead: 4, remaining: 1 });
+        effected.core.awaiting_receipt[0] = Some(joint_fill::AwaitingReceipt {
+            outcome: joint_fill::CommandOutcome::Installed, outcome_support_ns: [0; 2],
+        });
         assert!(effected.core.orders[0].is_some() && effected.core.awaiting_receipt[0].is_some());
         assert_eq!(Observable::of(&posted), Observable::of(&effected));
     }

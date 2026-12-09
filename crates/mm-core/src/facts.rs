@@ -40,10 +40,6 @@ pub struct SettlementCash {
 }
 
 impl SettlementCash {
-    pub(crate) fn is_linear(&self) -> bool {
-        self.conditional_per_long_lot.iter()
-            .all(|(&lots, &rate)| lots == 0 || rate == self.per_long_lot)
-    }
 
     pub fn validate(&self) -> Result<()> {
         if !self.per_long_lot.is_finite() || self.conditional_per_long_lot.iter()

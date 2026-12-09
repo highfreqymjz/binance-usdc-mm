@@ -29,7 +29,8 @@
 use super::generator::{EventLaw, JointMark, ModelState, PredictedEvent};
 use super::joint_fill::{Change, CommandKind, Effect};
 use super::phases::PhaseLaw;
-use super::{Result, SolverWork};
+use crate::Result;
+use crate::control::inventory::SolverWork;
 use crate::control::condition::ConditionRow;
 use crate::joint::response::PriceResponse;
 
@@ -462,9 +463,6 @@ impl ProductionLaw<'_> {
     fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
         for side in 0..2 {
             let Some(command) = state.core.pending[side] else { continue };
-            if state.core.awaiting_receipt[side].is_some() {
-                return Err("Unknown: an applied effect awaiting its receipt has no receipt clock".into());
-            }
             // A reduction is a new order (immediate-or-cancel) on the same
             // order endpoint as Post: its answer clock is the Post answer
             // law (declared: the venue answers both new-order kinds alike).
@@ -477,6 +475,33 @@ impl ProductionLaw<'_> {
             let phase = usize::from(state.phase[side]);
             let current = law.phases.get(phase).ok_or("command phase outside its law")?;
             let mut events = Vec::new();
+            // An effect already applied (seen before its receipt): the
+            // outcome is known, so every answer of the current phase is
+            // the receipt — the same time-to-answer law, conditioned on
+            // the outcome (§3 receipt clock).
+            if state.core.awaiting_receipt[side].is_some() {
+                let rate: f64 = current.answer.iter().sum();
+                if rate > 0.0 {
+                    let mut phases = state.phase;
+                    phases[side] = 0;
+                    events.push(PredictedEvent { rate, marks: vec![JointMark {
+                        probability: 1.0,
+                        changes: vec![Change::Receipt { side, command: command.id }],
+                        condition: state.core.market,
+                        phase: Some(phases),
+                        observed: true,
+                    }] });
+                }
+                if current.advance > 0.0 {
+                    let mut phases = state.phase;
+                    phases[side] = u8::try_from(phase + 1).map_err(|_| "command phase overflow")?;
+                    events.push(PredictedEvent { rate: current.advance, marks: vec![JointMark {
+                        probability: 1.0, changes: Vec::new(), condition: state.core.market, phase: Some(phases), observed: false,
+                    }] });
+                }
+                out.extend(events);
+                continue;
+            }
             if command.kind == CommandKind::Reduce {
                 self.reduction(state, side, command, current, &mut events)?;
             }
@@ -1149,6 +1174,47 @@ mod tests {
         assert!(matches!(events.as_slice(), [event] if event.rate == 1.0 && matches!(event.marks[0].changes[0], Change::Report { side: 0 })));
         production.report = None;
         assert!(production.reports(&later, &mut Vec::new()).unwrap_err().starts_with("Unknown"));
+    }
+
+    /// An effect seen before its receipt: the receipt arrives at the whole
+    /// answer rate of the command's current phase (its outcome is known),
+    /// the phase ages as before, and the receipt resolves the command with
+    /// the outcome already applied.
+    #[test]
+    fn an_applied_effect_awaits_its_receipt_on_the_answer_clock() {
+        use crate::control::kernel::joint_fill::{AwaitingReceipt, CommandOutcome, Order, PendingCommand, RequestedOrder};
+        use crate::control::kernel::phases::{Phase, PhaseLaw};
+        use crate::joint::control::OrderKey;
+        let rows = rows();
+        let aligned = response(2.0, 0.0);
+        let mut production = law(&rows, &aligned);
+        production.phases[0] = Ok(PhaseLaw {
+            immediate: [0.0; 3],
+            phases: vec![Phase { answer: [2.0, 0.0, 0.5], advance: 1.0 }, Phase { answer: [3.0, 0.0, 0.0], advance: 0.0 }],
+            breakpoints: vec![0.1],
+        });
+        let mut state = flat();
+        let key = OrderKey { id: 3, generation: 1 };
+        state.core.pending[0] = Some(PendingCommand {
+            id: 9, kind: CommandKind::Post, key, replacement: Some(RequestedOrder { price_ticks: 100, lots: 1 }),
+        });
+        state.core.orders[0] = Some(Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
+        state.core.awaiting_receipt[0] = Some(AwaitingReceipt { outcome: CommandOutcome::Installed, outcome_support_ns: [0; 2] });
+        let mut events = Vec::new();
+        production.commands(&state, &mut events).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].rate == 2.5 && matches!(events[0].marks[0].changes.as_slice(), [Change::Receipt { side: 0, command: 9 }])
+            && events[0].marks[0].phase == Some([0, 0]));
+        assert!(events[1].rate == 1.0 && events[1].marks[0].changes.is_empty() && events[1].marks[0].phase == Some([1, 0]));
+        let mut aged = state;
+        aged.phase = [1, 0];
+        events.clear();
+        production.commands(&aged, &mut events).unwrap();
+        assert!(matches!(events.as_slice(), [event] if event.rate == 3.0));
+        let mut received = state;
+        received.core.apply_change([0; 2], events[0].marks[0].changes[0]).unwrap();
+        assert!(received.core.pending[0].is_none() && received.core.awaiting_receipt[0].is_none());
+        assert_eq!(received.core.orders[0], Some(Order { key, price_ticks: 100, ahead: 0, remaining: 1 }));
     }
 
     /// Rows from the production law: a flat state whose trade marks are

@@ -25,7 +25,7 @@ pub(crate) const REFERENCE_COMMAND_IDS: [u64; 2] = [u64::MAX - 20, u64::MAX - 21
 
 /// One side's relative command. `improve_ticks` counts ticks inside the
 /// spread from the own-side best (0: at the best).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RelativeCommand {
     Post { side: usize, improve_ticks: i64, lots: u64 },
     Cancel { side: usize },
@@ -40,7 +40,7 @@ impl RelativeCommand {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SideView {
     /// The order the Trader sees: ticks inside the best (negative: behind
     /// it) and remaining lots.
@@ -50,7 +50,7 @@ pub(crate) struct SideView {
 }
 
 /// What π reads: the observation in relative terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DecisionKey {
     pub condition: usize,
     pub inventory: i64,

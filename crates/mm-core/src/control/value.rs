@@ -212,10 +212,13 @@ pub(crate) struct NodeValue {
     pub values: Vec<f64>,
     /// Span bound on C V − (returned values): tail plus rounding plus input.
     pub span_error: f64,
-    pub terms: usize,
+    /// The tail rule that closed the node (M1 drop, M2 hold, a partial
+    /// sum, or direct): read by the two-tail verification tests.
+    #[cfg_attr(not(test), expect(dead_code, reason = "verification of the tail rule choice"))]
     pub rule: TailRule,
 }
 
+#[cfg(test)]
 impl NodeValue {
     pub(crate) fn within(&self, budget: f64) -> bool {
         self.span_error <= budget
@@ -225,11 +228,14 @@ impl NodeValue {
 #[derive(Clone, Debug)]
 pub(crate) struct CenteredValues {
     pub available: Vec<bool>,
+    /// The common anchor row the values are centered on: read by the
+    /// verification tests against analytic values.
+    #[cfg_attr(not(test), expect(dead_code, reason = "verification against analytic centered values"))]
     pub anchor: usize,
-    pub uniformization: f64,
     pub nodes: Vec<NodeValue>,
 }
 
+#[cfg(test)]
 impl CenteredValues {
     /// Σ_j w_j V_j at one node for nonnegative weights summing to one
     /// over available rows.
@@ -428,11 +434,10 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
                 seconds,
                 values: expand(&values),
                 span_error: segment.terminal_span_error + 2.0 * seconds * reward_half + rounding,
-                terms: 0,
                 rule: TailRule::Direct,
             }
         }).collect();
-        return Ok(CenteredValues { available: available_mask, anchor, uniformization: 0.0, nodes });
+        return Ok(CenteredValues { available: available_mask, anchor, nodes });
     }
     let uniform = segment.laziness * departure;
     // d₀ = C((L G + b)/Λ) with its per-row rounding bound.
@@ -467,7 +472,6 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
     let stay: Vec<f64> = sub.diagonal.iter().map(|value| 1.0 + value / uniform).collect();
     let matvec_gamma = gamma_bound(sub.longest_row + 2) + 2.0 * EPS;
     let mut next = vec![0.0; d];
-    let mut terms = 0usize;
     let mut stopped = false;
     while states.iter().any(|state| state.done.is_none()) {
         match work.charge(sub.column.len() + d) {
@@ -502,7 +506,6 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
                     seconds: state.seconds,
                     values: expand(&state.value),
                     span_error: (drop + accumulated) * (1.0 + 4.0 * EPS),
-                    terms,
                     rule: TailRule::Drop,
                 });
                 continue;
@@ -514,7 +517,6 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
                     seconds: state.seconds,
                     values: expand(&values),
                     span_error: (hold + hold_rounding + accumulated) * (1.0 + 4.0 * EPS),
-                    terms,
                     rule: TailRule::Hold,
                 });
                 continue;
@@ -528,7 +530,6 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
         }
         std::mem::swap(&mut increment, &mut next);
         increment_error = next_error;
-        terms += 1;
     }
     let nodes = states.into_iter().map(|state| match state.done {
         Some(done) => Ok(done),
@@ -539,10 +540,10 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
             let tail = tails.advance()?;
             let span_error = (tail.m1_upper() * (span(&increment) + increment_error)
                 + 2.0 * state.accumulation + state.carried + state.input) * (1.0 + 4.0 * EPS);
-            Ok(NodeValue { seconds: state.seconds, values: expand(&state.value), span_error, terms, rule: TailRule::Partial })
+            Ok(NodeValue { seconds: state.seconds, values: expand(&state.value), span_error, rule: TailRule::Partial })
         }
     }).collect::<Result<_>>()?;
-    Ok(CenteredValues { available: available_mask, anchor, uniformization: uniform, nodes })
+    Ok(CenteredValues { available: available_mask, anchor, nodes })
 }
 
 /// A calendar jump at a Funding settlement or another legal calendar
@@ -609,22 +610,15 @@ pub(crate) fn calendar_jump(after: &CenteredValues, node: usize, jump: &Calendar
 /// ρ = b_π' − b_π + (L_π' − L_π) V^π. With δV = V^π' − V^π,
 /// δV' = L_π' δV + ρ and δV(0) = 0, so ρ ≥ 0 on every state (beyond its
 /// rounding bound) proves V^π' ≥ V^π in the model at every remaining time
-/// of the segment. Returns ρ per available row and its rounding bound;
-/// only a full-domain nonnegative residual proves improvement.
-#[derive(Clone, Debug)]
-pub(crate) struct ImprovementResidual {
-    pub residual: Vec<f64>,
-    pub error: Vec<f64>,
-    /// Every row's residual is at least minus its error bound.
-    pub proven: bool,
-}
-
+/// of the segment. Returns whether every available row's ρ is at least
+/// minus its bound (rounding, reward enclosure, value span error): only a
+/// full-domain nonnegative residual proves improvement.
+///
 /// Only the rows marked `available` are compared (a closed subsystem of
-/// both row sets: every successor of an available row is available); the
-/// other rows have no value and no residual (NaN, error ∞).
+/// both row sets: every successor of an available row is available).
 pub(crate) fn improvement_residual(
     current: &JointRows, proposed: &JointRows, value: &[f64], value_span_error: f64, available: &[bool],
-) -> Result<ImprovementResidual> {
+) -> Result<bool> {
     current.validate()?;
     proposed.validate()?;
     let n = current.len();
@@ -659,12 +653,8 @@ pub(crate) fn improvement_residual(
         let rounding = gamma_bound(rows.row_start[i + 1] - rows.row_start[i] + 2) * magnitude;
         (sum, rounding, departure)
     };
-    let mut residual = Vec::with_capacity(n);
-    let mut error = Vec::with_capacity(n);
     for i in 0..n {
         if !available[i] {
-            residual.push(f64::NAN);
-            error.push(f64::INFINITY);
             continue;
         }
         let (new, new_rounding, new_departure) = apply(proposed, i);
@@ -672,13 +662,14 @@ pub(crate) fn improvement_residual(
         let reward = proposed.reward[i].sub(current.reward[i])?;
         let value_part = new - old;
         let rho = reward.midpoint() + value_part;
-        residual.push(rho);
-        error.push((reward.width() / 2.0 + new_rounding + old_rounding
+        let bound = (reward.width() / 2.0 + new_rounding + old_rounding
             + (new_departure + old_departure) * value_span_error
-            + 4.0 * EPS * (reward.midpoint().abs() + value_part.abs())) * (1.0 + 4.0 * EPS));
+            + 4.0 * EPS * (reward.midpoint().abs() + value_part.abs())) * (1.0 + 4.0 * EPS);
+        if rho < -bound {
+            return Ok(false);
+        }
     }
-    let proven = (0..n).filter(|&i| available[i]).all(|i| residual[i] >= -error[i]);
-    Ok(ImprovementResidual { residual, error, proven })
+    Ok(true)
 }
 
 /// Linear interpolation inside one frozen segment between strip nodes Δs
@@ -1013,15 +1004,14 @@ mod tests {
         // Better: a direct move from 0 to 2 at extra rate, and more reward at 1.
         let better = chain(&[&[0.0, 1.0, 0.5], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]], &[0.0, 0.1, 0.0]);
         let all = vec![true; value.len()];
-        let check_better = improvement_residual(&current, &better, &value, 0.0, &all).unwrap();
-        assert!(check_better.proven, "{check_better:?}");
+        assert!(improvement_residual(&current, &better, &value, 0.0, &all).unwrap());
         for horizon in [0.5, 1.0, 2.0] {
             let old = reference(&current, &terminal, horizon);
             let new = reference(&better, &terminal, horizon);
             assert!(old.iter().zip(&new).all(|(a, b)| b >= &(a - 1e-12)));
         }
         let mixed = chain(&[&[0.0, 1.0, 0.5], &[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]], &[0.0, -0.5, 0.0]);
-        assert!(!improvement_residual(&current, &mixed, &value, 0.0, &all).unwrap().proven);
+        assert!(!improvement_residual(&current, &mixed, &value, 0.0, &all).unwrap());
     }
 
     #[test]

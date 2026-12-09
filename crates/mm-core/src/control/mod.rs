@@ -21,7 +21,6 @@ pub(crate) mod release;
 pub mod market;
 pub mod model;
 pub mod reward;
-pub mod search;
 pub mod select;
 pub mod snapshot;
 pub mod terminal;
