@@ -3321,7 +3321,7 @@ mod label_tests {
         // The fill history the reconciliation covered, venue ms: the step
         // runs from the cut (wall 1.5e18 + 0.5 s) to the shift (+ 1.5 s).
         let entry = super::super::queue_entry::EntryFeedback::covering_fill_history(
-            400_000_000, "snapshot", [1_500_000_000_000, 1_500_000_010_000],
+            400_000_000, "snapshot", [1_500_000_000_000, 1_500_000_010_000], &[],
         );
         let frame = std::sync::Arc::new(frame);
         // Without a reconciliation covering the step, the closed label waits.
@@ -3334,5 +3334,70 @@ mod label_tests {
         assert!(labels.labels.is_empty(), "the label is still open");
         assert_eq!((labels.classes[0].labels, labels.classes[1].labels, labels.classes[2].labels), (1, 0, 0));
         assert_eq!(labels.classes[0].priced, 1);
+    }
+
+    fn public_frame(state: &State, receive_ns: u64, facts: Vec<Fact>) -> Event {
+        Event::EvidenceFrame(std::sync::Arc::new(mm_core::input::Frame {
+            run_id: "test".into(), identity: state.config.contract.identity.clone(), source: "public/market".into(),
+            epoch: 1, sequence: receive_ns, receive_ns, wall_time_ns: 0, exchange_time_ns: None,
+            evidence_hash: "frame".into(), facts,
+        }))
+    }
+
+    /// A filled label: the print at the bid (aggressor sell, venue ids
+    /// 50..=50) ends the step; the own fill booked after it, native id 50
+    /// at the bid, is attributed to the label; the endpoint (the mandate's
+    /// expiry, 5 s) takes the mid of the last ticker before it, 100 after
+    /// the bid moved to 99. The label matures in the partial class and the
+    /// bid residual gains one block: realized −0.5 against the base
+    /// forecast's −0.25/0.75 = −1/3 per lot, shrunk toward zero.
+    #[test]
+    fn a_filled_label_matures_at_its_endpoint_and_updates_the_price_residual() {
+        let s0 = with_clock(state());
+        let mut labels = DecisionLabels::default();
+        labels.decision(8, &record(Some(bid(moments(0.6, 0.9, 1.5, -0.3))), Choice::Baseline), &s0);
+        // Coverage needs the private stream through sequence 5: only the
+        // states from the fill's booking on have it.
+        let entry = super::super::queue_entry::EntryFeedback::covering_fill_history(
+            400_000_000, "snapshot", [1_500_000_000_000, 1_500_000_010_000], &[("private/user", 5)],
+        );
+        // The print.
+        let print = mm_core::facts::PublicTrade {
+            trade_id: 50, side: -1, price: 100, quantity: 1, normal_quantity: Some(1),
+            receive_ns: 2_000_000_000, trade_ids: Some((50, 50)),
+        };
+        let mut s1 = s0.clone();
+        (s1.sequence, s1.clock_ns, s1.last_public_trade) = (9, 2_000_000_000, Some(print.clone()));
+        labels.observe(9, &s0, &public_frame(&s0, 2_000_000_000, vec![Fact::PublicTrade(print)]), &s1, None, &entry).unwrap();
+        assert!(labels.labels[0].closed.as_ref().is_some_and(|closed| matches!(closed.end, StepEnd::Print(_))));
+        // The own fill.
+        let trade = mm_core::ledger::Trade {
+            symbol: "TESTUSDC".into(), id: 900, native_trade_id: Some(50), managed_order_id: Some(11),
+            managed_order_generation: Some(3), side: 1, quantity: 1, price: 100, maker: Some(true),
+            execution_ms: Some(1_500_000_001_400), fee: Some(0), fee_residual: 0,
+        };
+        let mut s2 = s1.clone();
+        (s2.sequence, s2.clock_ns) = (10, 2_100_000_000);
+        s2.ledger.trade(trade.clone()).unwrap();
+        // The reconciliation covering the step has seen the private stream
+        // through the fill.
+        s2.source_sequences.insert("private/user".into(), (5, "fill".into()));
+        labels.observe(10, &s1, &Event::Fill { order_id: 11, generation: Some(3), trade }, &s2, None, &entry).unwrap();
+        assert_eq!((labels.labels.len(), labels.labels[0].filled_lots), (1, 1), "the fill is the label's, awaiting its endpoint");
+        // The bid moves to 99 before the endpoint; then the clock passes it.
+        let ticker = mm_core::facts::Ticker { bid: 99, bid_quantity: 2, ask: 101, ask_quantity: 3, receive_ns: 4_000_000_000 };
+        let mut s3 = s2.clone();
+        (s3.sequence, s3.clock_ns, s3.last_ticker) = (11, 4_000_000_000, Some(ticker));
+        labels.observe(11, &s2, &public_frame(&s2, 4_000_000_000, Vec::new()), &s3, None, &entry).unwrap();
+        let mut s4 = s3.clone();
+        (s4.sequence, s4.clock_ns) = (12, 6_000_000_000);
+        labels.observe(12, &s3, &public_frame(&s3, 6_000_000_000, Vec::new()), &s4, None, &entry).unwrap();
+        assert!(labels.labels.is_empty(), "the label is still open");
+        assert_eq!((labels.classes[0].labels, labels.classes[1].labels), (0, 1));
+        let residual = &labels.price[0];
+        assert_eq!((residual.labels, residual.blocks), (1, 1));
+        let delta = labels.price_residual_law().ticks[0];
+        assert!(delta < 0.0 && delta > -1.0 / 6.0 - 1e-12, "δ {delta}");
+        assert_eq!(labels.price_residual_law().blocks, [1, 0]);
     }
 }
