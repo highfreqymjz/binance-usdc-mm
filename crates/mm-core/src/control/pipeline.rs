@@ -67,16 +67,16 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         if orders[side].is_some() {
             return Err("joint Core cut has more than one working order on a side".into());
         }
-        let ahead = order
-            .queue_ahead
-            .as_ref()
-            .and_then(|belief| belief.deepest().try_into().ok())
-            .or_else(|| order.same_level_ahead_lots.and_then(|lots| lots.max(0).try_into().ok()))
-            .unwrap_or(0);
         orders[side] = Some(joint_fill::Order {
             key: crate::joint::control::OrderKey { id: order.order_id, generation: order.generation },
             price_ticks: order.price_ticks,
-            ahead,
+            // Not a belief and never read as one: the cut's queue is the
+            // Trader's weighted FIFO belief, which `StageCut::stage` writes
+            // into every staged state from `StageCut::belief`; the other
+            // readers of this state do not read the lots ahead
+            // (`Observable::of` hides them, the fill targets read key,
+            // price and remainder only).
+            ahead: 0,
             remaining: order.remaining_lots as u64,
         });
         let price_atoms = order.price_ticks.checked_mul(cut.tick_atoms)
