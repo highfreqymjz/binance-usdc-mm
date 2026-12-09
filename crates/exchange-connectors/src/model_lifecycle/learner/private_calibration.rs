@@ -3280,3 +3280,146 @@ mod clock_sketch_tests {
         assert_eq!((own.count, own.timed), (2, 1));
     }
 }
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    use mm_core::control::interval::Interval;
+    use mm_core::control::select::{
+        Candidate, CandidateKind, CandidateLabelStyle, Decision, EconomicQualification, Evaluated,
+        FillForecastMoments, OrderFillForecast,
+    };
+    use serde_json::json;
+
+    fn state() -> State {
+        let requests = mm_core::request_budget::ManagedRequests {
+            budget: mm_core::request_budget::RequestBudget::new(
+                1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
+            ).unwrap(),
+            command_costs: Default::default(),
+        };
+        let config: mm_core::engine::Config = serde_json::from_value(json!({
+            "contract": {
+                "identity": {
+                    "venue": "binance", "account": "label-test", "instrument": "TESTUSDC",
+                    "settlement_currency": "USDC", "rules_version": 1, "model_version": 1, "mandate_version": 1
+                },
+                "limits": {
+                    "symbol": "TESTUSDC", "version": 1,
+                    "units": { "price_decimals": 0, "quantity_decimals": 0, "tick": 1, "lot": 1 },
+                    "min_price": 1, "max_price": 100, "min_quantity": 1, "max_quantity": 10,
+                    "min_notional_product_atoms": 0
+                },
+                "multiplier_numerator": 1, "multiplier_denominator": 1, "money_decimals": 0,
+                "capabilities": {
+                    "post_only": true, "cancel": true, "amend_loses_priority": false,
+                    "reduce_only_limit": false, "reduce_only_market": false
+                },
+                "account_policy": { "leverage": 1, "margin_mode": "isolated", "position_mode": "one_way", "auto_add_margin": false },
+                "maintenance": [{ "floor": 0, "cap": 1_000_000_000, "rate_numerator": 0, "rate_denominator": 1, "cumulative": 0 }],
+                "exit_reserve_numerator": 0, "exit_reserve_denominator": 1,
+                "fee_schedule": {
+                    "venue": "binance", "instrument": "TESTUSDC", "account": "label-test", "source": "test",
+                    "version": 1, "effective_ms": 1, "expires_ms": null, "maker_fee_millibp": 0,
+                    "taker_fee_millibp": 0, "fee_currency": "USDC", "eligible": true, "rounding_scale": 2
+                }
+            },
+            "mandate": {
+                "loss_reference_equity_product_atoms": 100,
+                "capital_authorization": mm_core::risk::CapitalAuthorization::AccountEquity,
+                "protected_product_atoms": 0, "maximum_loss_product_atoms": 10, "provenance": "label test",
+                "expires_ns": 5_000_000_000u64, "quote_sides": null, "exit_policy": null
+            },
+            "maximum_orders": 2, "maximum_book_levels": 1, "maximum_frame_facts": 1,
+            "maximum_sources": 1, "maximum_commands": 1, "requests": requests,
+            "safety_policy": { "provenance": "label test", "health_ttl_ms": 100, "countdown_ms": 1_000, "delivery_budget_ms": 10 }
+        })).unwrap();
+        let mut state = State::new(config).unwrap();
+        state.sequence = 7;
+        state.clock_ns = 1_000_000_000;
+        state
+    }
+
+    fn moments(probability: f64, lots: f64, lots_squared: f64, lot_mark_ticks: f64) -> FillForecastMoments {
+        FillForecastMoments { probability, lots, lots_squared, lot_mark_ticks }
+    }
+
+    fn record(forecast: Option<OrderFillForecast>, choice: Choice) -> mm_core::engine::DecisionRecord {
+        mm_core::engine::DecisionRecord {
+            sequence: 7,
+            decision: Decision {
+                now_ns: 1_000_000_000,
+                model_sha256: "model".into(),
+                basis_sha256: "basis".into(),
+                evaluated: vec![Evaluated {
+                    candidate: Candidate {
+                        label_style: CandidateLabelStyle::Keep, kind: CandidateKind::Keep,
+                        plan: Default::default(), risk_increasing: false,
+                    },
+                    score: Interval::point(0.0),
+                    elapsed_seconds: Interval::point(0.0),
+                    fill_forecasts: forecast.into_iter().collect(),
+                    joint_fill_forecast: None,
+                }],
+                evaluated_count: None,
+                omission_count: None,
+                baseline: 0,
+                choice,
+                desired_state: None,
+                review_ns: 9_000_000_000,
+                omissions: Vec::new(),
+                economic_qualification: EconomicQualification::NotApplicable,
+                live_scan: None,
+                outcome_support: None,
+                advantage: None,
+                live_status: None,
+            },
+            plan: Default::default(),
+            certificate: None,
+            review_ns: 9_000_000_000,
+            execution_signature: String::new(),
+            economic_observation: None,
+            working_transition_cut: None,
+            service_identity_sequence: None,
+        }
+    }
+
+    fn bid(corrected: FillForecastMoments) -> OrderFillForecast {
+        OrderFillForecast {
+            side: 1, order_id: 11, generation: 3, price_ticks: 100, lots: 2,
+            reference_ticks: 100.5, endpoint_ns: 9_000_000_000,
+            corrected, base: moments(0.5, 0.75, 1.25, -0.25),
+        }
+    }
+
+    /// A Keep decision with a frozen forecast opens one label carrying the
+    /// frozen moments, the cut mid and the endpoint capped at the mandate's
+    /// expiry; a second decision on the same order is the same exposure;
+    /// a forecast outside F ∈ {0,1,2}'s moment domain is not opened; an
+    /// Unknown decision is counted.
+    #[test]
+    fn decisions_open_labels_from_their_frozen_forecasts() {
+        let before = state();
+        let mut labels = DecisionLabels::default();
+        let corrected = moments(0.6, 0.9, 1.5, -0.3);
+        labels.decision(8, &record(Some(bid(corrected)), Choice::Baseline), &before);
+        assert_eq!(labels.labels.len(), 1);
+        let label = &labels.labels[0];
+        assert!(label.action == LabelAction::Keep && label.order_id == 11 && label.generation == Some(3));
+        assert_eq!((label.side, label.price_ticks, label.lots, label.reference_ticks), (1, 100, 2, 100.5));
+        assert_eq!(label.endpoint_ns, 5_000_000_000);
+        assert!(label.corrected == Forecast::frozen(&corrected) && label.base.lots == 0.75);
+        assert!(label.other.is_none() && label.closed.is_none());
+        assert_eq!(labels.counts.opened, 1);
+
+        labels.decision(9, &record(Some(bid(corrected)), Choice::Baseline), &before);
+        assert_eq!((labels.labels.len(), labels.counts.overlapping_decisions), (1, 1));
+
+        let mut fresh = DecisionLabels::default();
+        // E[F] > 2P is impossible for F ≤ 2.
+        fresh.decision(8, &record(Some(bid(moments(0.2, 0.9, 1.5, 0.0))), Choice::Baseline), &before);
+        assert_eq!((fresh.labels.len(), fresh.counts.unrealizable_forecasts), (0, 1));
+        fresh.decision(8, &record(None, Choice::Unknown("Unknown: test".into())), &before);
+        assert_eq!(fresh.counts.unknown_decisions, 1);
+    }
+}
