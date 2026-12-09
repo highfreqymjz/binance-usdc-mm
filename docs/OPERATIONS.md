@@ -1,8 +1,8 @@
 # 实时运行、保护与恢复
 
-系统清理和迁移边界见[迁移清单](FINAL_SYSTEM_DESIGN.md#164-迁移与旧消费者删除)。本文件只规定运行、保护和恢复操作。
+系统清理和迁移边界见[迁移清单](SYSTEM_INVARIANTS.md#5-迁移与交接)。本文件只规定运行、保护和恢复操作。
 
-值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](FINAL_SYSTEM_DESIGN.md#17-唯一数学与生产验收)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
+值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#第一阶段生产资格不要求已证明盈利)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
@@ -14,7 +14,7 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 **到期和停止。** 固定 T 到达后撤除增险单，继续核对在途命令。后续在有效处置授权内可被动退出或使用 reduce-only Taker 减仓，期间继续计费并记录真实库存。处置授权到期遗留仓位须告警并移交。记录停机时的仓位、未决命令、成交水位和责任人。
 
-[部署与运维入口](../deploy/README.md) · [首次连接](#首次连接) · [验收](FINAL_SYSTEM_DESIGN.md#17-唯一数学与生产验收)
+[部署与运维入口](../deploy/README.md) · [首次连接](#首次连接) · [验收](IMPLEMENTATION_STATUS.md#第一阶段生产资格不要求已证明盈利)
 
 **主动减仓。** 记录触发原因、被动基准、预估深度成本、费用、价格边界和可能库存。生效前后均核对在途命令。部分成交或拒单后按真实余仓重新评价，未确认时继续占用减仓额度。模型不可用或保证金危险时立即冻结增险、撤单并核账；紧急主动处置仍须符合已授权的范围、可核验盘口和单向减仓条件。
 
@@ -34,9 +34,9 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 ## 连续做市运行与放行
 
-普通服务必须使用最新已批准的完整 R4 K0–K9 release；源码/数学与现场验收分别记录。运行期间每个相关事件触发当前经济重估，已有订单与空侧补单优先，不等待后台 Markov Reward 参考传播或扩覆盖；部分成交重估余单而非自动撤销。参数/参考快照只在实际依赖适用时复用，不能靠延长 freshness 掩盖失效。前台权威事实、租约、保护和发送持久屏障不让位于学习/求解。
+普通服务必须使用最新已批准的完整 R4 稀疏后向表 release；源码/数学与现场验收分别记录。运行期间每个相关事件触发当前经济重估，已有订单与空侧补单优先，不等待后台稀疏价值表求解或扩覆盖；部分成交重估余单而非自动撤销。参数/参考快照只在实际依赖适用时复用，不能靠延长 freshness 掩盖失效。前台权威事实、租约、保护和发送持久屏障不让位于学习/求解。
 
-值班按 [数学及高频验收](FINAL_SYSTEM_DESIGN.md#持续高频经营验收408独立于数学正确性) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
+值班按 [数学及高频验收](IMPLEMENTATION_STATUS.md#第二阶段授权内真实经营研究) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
 
 主机 CPU 积分/steal、内存及磁盘分别核验；有界后台合并任务，停止非必要 profiler/日志，不能持续耗尽额度。仅在维护者批准且完成源码/数学合同后进行现场；禁止为取证强制发送。保留已有保护授权和独立 Watchdog。
 
@@ -119,7 +119,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 命令结果按 Core 保留的权威身份核对。恢复或重新成形后的首次对账记录已回答 Post、拒单、已回答 Amend、交易所终止及未知/未回答，后续按新事实增量更新。未知/未回答不作为成功或拒绝标签，只有可归属的时间进入时钟与删失估计。`learning.commands` 与 `control-learner.json` 的 `command_reconciliation` 记录切面、计数、状态分布、可用确认时刻样本及队列代际。
 
-冷启动或学习证据损失按最终设计 R4 K2/K3/K5–K7 运行；用合法 Wait/Keep 固定参考、同核共同 H 转移和有限期 V，禁止使用已退役旧参考求解器。核对公共基础律、同一下单通道真实应答时钟及生效界限，记录拒单局部支持、覆盖与依据。合法可估的无单基准包含库存、Funding 和终端义务。局部支持上的完整动作差扣除数值误差后为正，即可在 §11 与实际发送复验约束下选用，无须固定私有样本或先求得报价参考策略。若受影响候选确实缺少模型基础或可用价值界，记录具体缺口，权威订单义务持续保留。
+冷启动按最终数学规范 §3–6：从有依据的公开条件律、真实命令时钟和队列信念建立联合生成元；后台发布同一反应式价值表，前台以合法计划的提交后状态评分。无固定私有样本门，无旧 H/仿射求解器、假基准或默认估值；实际模型缺口仅影响相关动作，权威责任和独立保护继续。
 
 运行中观察失败不再清空统计：后台线程重读学习检查点，在该检查点是本写者保留的 Core 检查点切面或近期链切面时，从它接到当前账本头，失败记录所在的区间记入 `unobserved`；无法认证时才空起步并写 `history_lost`。
 
@@ -127,9 +127,9 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 人工解除统一使用 `clear-halt` 的三个子命令。`compliance --state-dir DIR --sha256 SHA256` 核对被复核文件的精确摘要并封存该文件。`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 要求停机、取得 WAL 写锁并匹配已记录的冷却终点，合规停机文件存在时拒绝解除。`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅允许解除 `external_algo_order` 或 `margin_call`，要求停机和重复确认原因，解除后重新核账。冷却及人工停机解除写入 Core WAL、Runlog 和告警。
 
-值班按[动作权限与恢复](FINAL_SYSTEM_DESIGN.md)依次处理保护、授权、账户或行情缺口、快照资格及经济排序。收到送达状态未知或迟到成交时冻结受影响的新增，查询原命令身份并补核真实成交、费用和残量。停止发单后持续跟踪全部未结义务。到 T 结束普通经营，到 T_g 核对处置状态，若仍未结清则记录残余敞口、通知当班责任人并核验独立处置权限。
+值班按[动作权限与恢复](SYSTEM_INVARIANTS.md)依次处理保护、授权、账户或行情缺口、快照资格及经济排序。收到送达状态未知或迟到成交时冻结受影响的新增，查询原命令身份并补核真实成交、费用和残量。停止发单后持续跟踪全部未结义务。到 T 结束普通经营，到 T_g 核对处置状态，若仍未结清则记录残余敞口、通知当班责任人并核验独立处置权限。
 
-事故记录包括触发原因与时间、事实及快照水位、涉及订单及请求身份、保留义务、保护返回、恢复证据和责任人。恢复前复核私有流及盘口覆盖、资金和订单、当前模型与快照、授权及请求额度。按[分阶段放行](FINAL_SYSTEM_DESIGN.md#分阶段放行)留存通过记录。
+事故记录包括触发原因与时间、事实及快照水位、涉及订单及请求身份、保留义务、保护返回、恢复证据和责任人。恢复前复核私有流及盘口覆盖、资金和订单、当前模型与快照、授权及请求额度。按[分阶段放行](IMPLEMENTATION_STATUS.md#第一阶段生产资格不要求已证明盈利)留存通过记录。
 
 切换前留存累计真实 Maker 成交额、净财富、参考权益、风险触及、当前快照身份与未结义务。Trader 按事件水位测量积压、P99/P99.9、完成决策数以及各类结果、空侧时段的时长和分母。历史探针在旧账中单独归因。正式经营按授权期对账成交额、成本和退出后的累计净利润。
 
@@ -150,17 +150,17 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 
 ## 新实例一次性部署清单（新实例、新 WAL）
 
-旧生产版本切换到 R4 按 §16.4 一次性执行。旧实例关账留档，新实例用空目录、新 Core WAL 和核对后的实际事实启动。旧 WAL、检查点、学习状态及控制快照独立留存，生产代码退役旧格式兼容读取。同版 R4 重启和 Watchdog 接管/交还从同版检查点及必要 WAL 恢复。实际资金、杠杆/保证金、经营期限及已有亏损责任按当前签署授权核对，责任或额度有任何未核清即停止放行。
+旧生产版本切换到 R4 按 SYSTEM_INVARIANTS §5 一次性执行。旧实例关账留档，新实例用空目录、新 Core WAL 和核对后的实际事实启动。旧 WAL、检查点、学习状态及控制快照独立留存，生产代码退役旧格式兼容读取。同版 R4 重启和 Watchdog 接管/交还从同版检查点及必要 WAL 恢复。实际资金、杠杆/保证金、经营期限及已有亏损责任按当前签署授权核对，责任或额度有任何未核清即停止放行。
 
 下文 `OLD` 为旧实例名（以现场只读状态核实，不使用历史实例名），`NEW` 为新实例名，`SHA` 为新发布摘要，`HOST` 为目标主机 SSH 名。
 
-### 0. 放行前提（§15、§17 分阶段放行）
+### 0. 放行前提（IMPLEMENTATION_STATUS 第一阶段资格）
 
 - [ ] main 上 M0–M5 与 #411 接管已合并，实施状态与 #485 对齐，无未验收的源码、数学及责任阻塞。#408 同版取证项已列明分母、时间窗和实际资源。
 - [ ] 维护者已收到部署前报告（源码提交、发布摘要、配置差异、经营开始时刻与 T/T_g、旧实例已用额度核账及责任延续方案、旧实例经营报告状态、`fundingInfo` 观测、已知 NotVerified 项）并明确同意。通过：同意记录在 #485 或 #mm-status。
 - [ ] 目标机 CPU 额度已恢复：`/proc/stat` 两次读数间 steal 接近 0，云控制台 CPU 积分余额足以覆盖预热。通过：记录读数与时间；额度不足就不启动（2026-12-03 的退出原因即额度耗尽）。
 
-### 1. 构建与并排安装（§16.3 持久化/状态身份；deploy/README.md「当前版本的不可变发布」）
+### 1. 构建与并排安装（SYSTEM_INVARIANTS §4 持久化/状态身份；deploy/README.md「当前版本的不可变发布」）
 
 - [ ] 在干净的提交上构建（macOS 用 Zig 交叉；需 `rustup target add x86_64-unknown-linux-gnu` 与 `llvm-tools` 已装在该精确工具链下）：
 
@@ -172,7 +172,7 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   不带 `--switch`：发布并排装到 `/opt/mm/releases/SHA`，旧服务不受影响。通过：输出 `installed releases/SHA`；`abi.json` 的 glibc 上限 ≤ 目标机 `getconf GNU_LIBC_VERSION`（2.39 是 2026-11 审计值，部署前再读一次）。
 - [ ] 发布只含清单白名单文件（`exchange-connectors`、启动/停止脚本、`mm-mkconfig.py`、`mm-mkpolicy.py`、`mm-report.py`、`mm-preflight.sh`、清单与安装器、两个 systemd 单元、`abi.json`、`build-provenance.json`）。通过：安装器的清单核验通过。
 
-### 2. 旧实例关账（§16.4 交接顺序 1–3）
+### 2. 旧实例关账（SYSTEM_INVARIANTS §5 交接顺序 1–3）
 
 - [ ] 停止新增风险：`mm-real@OLD` 为 inactive；`mm-watchdog@OLD` 已完成应急计划（`watchdog-report.json` 无未结命令）。
 - [ ] 按身份向交易所只读核对零责任。凭据只经 systemd 的 EnvironmentFile 传入，操作者不读取 env 文件：
@@ -189,13 +189,13 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 - [ ] 核验旧账本（必过）：`wal-verify --wal /var/lib/mm/OLD/core.wal` 与 `wal-verify --wal /var/lib/mm/OLD/emergency/core.wal`。通过：两份 WAL 无撕裂尾、全部检查点锚点核验成功；从输出记录最新 Core 检查点的序号与链哈希、最后 WAL 序号。
 - [ ] 经营报告（视关账状态）：`operating-report` 只读取含开账与关账切面的检查点（关账切面只在开始时刻不早于 T 的平仓核账中形成）。
   - 旧实例已过 T 并完成平仓核账：运行 `operating-report --config /var/lib/mm/OLD/config.json --checkpoint <含关账切面的 core.wal.ckpt*>`，记录期末净财富、已入账费用与 Funding、外部资本流和未结义务。
-  - 旧实例在 T 前停止且无关账切面时，按 §16.4 独立关账留证。以上一项交易所零责任核对为准。从 `wal-verify` 记录最新 Core 检查点序号与链哈希，从 `watchdog-report.json` 与 Runlog 摘要记录末次核账的净财富、费用、Funding 和未结义务。经营报告记为 NotVerified，原因为「期内停止，未形成关账切面」。
+  - 旧实例在 T 前停止且无关账切面时，按 SYSTEM_INVARIANTS §5 独立关账留证。以上一项交易所零责任核对为准。从 `wal-verify` 记录最新 Core 检查点序号与链哈希，从 `watchdog-report.json` 与 Runlog 摘要记录末次核账的净财富、费用、Funding 和未结义务。经营报告记为 NotVerified，原因为「期内停止，未形成关账切面」。
 - [ ] `sudo systemctl disable --now mm-watchdog@OLD.service mm-real@OLD.service`，再 `sudo chmod -R a-w /var/lib/mm/OLD` 留档。通过：`systemctl list-units 'mm-*@*'` 无 active 单元（同一账户与 IP 只允许一个请求作用域，`--exclusive-request-scopes`）。
 
 ### 3. 切换发布与主机预检
 
 - [ ] `sudo bash /opt/mm/releases/SHA/bin/mm-release-install.sh --release /opt/mm/releases/SHA --switch`。通过：`current -> releases/SHA`，daemon-reload 完成，单元与发布中的模板一致。
-- [ ] `sudo /opt/mm/current/bin/mm-preflight.sh --required-free-gb N`。`N` 取旧实例实测：`du -s --block-size=1G /var/lib/mm/OLD` 中 WAL、检查点与学习状态的占用（§16.1 工程资源「实测」），不取经验值。通过：六项全部 PASS。
+- [ ] `sudo /opt/mm/current/bin/mm-preflight.sh --required-free-gb N`。`N` 取旧实例实测：`du -s --block-size=1G /var/lib/mm/OLD` 中 WAL、检查点与学习状态的占用（最终规范 §7 实测资源），不取经验值。通过：六项全部 PASS。
 - [ ] Funding 上下限（只读公共接口，在目标机执行，不带凭据、不经 EnvironmentFile；不从开发机访问交易所）：
 
   ```sh
@@ -205,9 +205,9 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   python3 -I -c 'import json,sys; e=json.load(open(sys.argv[1])); print(e["source"]["body_sha256"], [r for r in e["payload"] if r.get("symbol") == "SOLUSDC"])' "$d/funding-info.json"
   ```
 
-  这是 `GET /fapi/v1/fundingInfo`（公共、无参数，只列出有调整的合约）。记录响应摘要、接收时间与适用的 `adjustedFundingRateCap`、`adjustedFundingRateFloor`、`fundingIntervalHours`。SOLUSDC 无条目时按 §2.2 核对标准 Funding 规则、实际结算日历及条件支持。证据不足的未来结算按 K6 记录价值与覆盖缺口，授权终点与未结责任继续按原期限处理。
+  这是 `GET /fapi/v1/fundingInfo`（公共、无参数，只列出有调整的合约）。记录响应摘要、接收时间与适用的 `adjustedFundingRateCap`、`adjustedFundingRateFloor`、`fundingIntervalHours`。SOLUSDC 无条目时按 SYSTEM_INVARIANTS §2.2 核对标准 Funding 规则、实际结算日历及条件支持。证据不足的未来结算按最终规范 §5 记录价值与覆盖缺口，授权终点与未结责任继续按原期限处理。
 
-### 4. 新实例身份、空目录与配置（§16.1、§16.2；deploy/README.md「Live 实例配置」）
+### 4. 新实例身份、空目录与配置（SYSTEM_INVARIANTS §3；deploy/README.md「Live 实例配置」）
 
 - [ ] 实例名 `NEW=binance-SOLUSDC-live-${SHA:0:8}`，部署身份与实例名相同；不得与任何既有 `/var/lib/mm/*` 或旧配置的 `binding.deployment` 重名。
 - [ ] 建空目录并复制凭据文件（不读内容）：
@@ -251,4 +251,4 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 
 - [ ] `sudo systemctl enable --now mm-watchdog@NEW.service`，再 `bash deploy/bin/mm-deploy.sh start "$HOST" NEW`。Watchdog 等待主进程租约；Trader 在观察到 Watchdog 就绪、保护就绪和时钟覆盖前不增加风险（driver 的新增风险门）。
 - [ ] 启动后只读核对，不重启、不调试：`mm-deploy.sh status "$HOST" NEW` 的 cgroup CPU、内存、RSS；`exchange-connectors status --socket /var/lib/mm/NEW/status.sock` 的六个区域；`model_lifecycle.json` 的 `learning`（`history_lost` 空）与 `control-learner.json` 的 `execution_law_withheld`。通过：层级到达 FeedsHealthy；模型就绪由 Trader 进程内学习决定，不设固定预热时长。
-- [ ] 经营证据按 #408 与 §17「持续高频经营验收」记录，绑定 SHA、`config_sha256`、模型身份和 WAL 水位。出现故障先停止新增风险并报告维护者，不在主机上反复重启（突发型 2 vCPU 额度会被耗尽）。
+- [ ] 经营证据按 #408 与 IMPLEMENTATION_STATUS 第二阶段记录，绑定 SHA、`config_sha256`、模型身份和 WAL 水位。出现故障先停止新增风险并报告维护者，不在主机上反复重启（突发型 2 vCPU 额度会被耗尽）。
