@@ -30,6 +30,8 @@ use crate::Result;
 
 mod reduction;
 
+pub(crate) use reduction::ReductionReport;
+
 const EPS: f64 = f64::EPSILON;
 
 fn gamma_bound(terms: usize) -> f64 {
@@ -207,6 +209,9 @@ pub(crate) struct NodeValue {
 pub(crate) struct CenteredValues {
     pub available: Vec<bool>,
     pub nodes: Vec<NodeValue>,
+    /// The verified fast–slow reduction these values came from (§5.0),
+    /// None when F = ∅.
+    pub reduction: Option<ReductionReport>,
 }
 
 /// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
@@ -332,12 +337,11 @@ struct ColumnState {
     increment: Vec<f64>,
     next: Vec<f64>,
     increment_error: f64,
+    /// span(P d − d) of the previous step: the hold tail's own residual.
+    change: f64,
     nodes: Vec<NodeState>,
 }
 
-/// Every reward column shares the CSR traversal and each time node's
-/// Poisson tails. A second kernel, when needed, runs the identical
-/// recurrence with a different uniformization rate.
 /// What a propagation needs of its segment: the strip nodes, the span
 /// budget, the terminal's carried span error and the full row count the
 /// compact values expand to.
@@ -349,6 +353,9 @@ pub(super) struct Strip<'a> {
     pub rows: usize,
 }
 
+/// Every reward column shares the CSR traversal and each time node's
+/// Poisson tails. A second kernel, when needed, runs the identical
+/// recurrence with a different uniformization rate.
 struct Propagation {
     uniform: f64,
     stay: Vec<f64>,
@@ -367,6 +374,7 @@ impl Propagation {
             ColumnState {
                 increment_error: error / uniform + 2.0 * EPS * sup(&increment),
                 increment,
+                change: f64::INFINITY,
                 next: vec![0.0; sub.index.len()],
                 nodes: segment.nodes.iter().map(|&seconds| NodeState {
                     value: terminal.to_vec(),
@@ -429,12 +437,16 @@ impl Propagation {
             let increment_span = span(&column.increment);
             let change_span = difference_span(&column.next, &column.increment) * (1.0 + 2.0 * EPS);
             // Alternation (the change exceeds both increments) or
-            // stagnation (no contraction of a nonzero increment in a
-            // step): the minimal kernel may need ~Λs steps, and the lazy
-            // kernel Λ = 2·max departure is compared (§5.1).
+            // stagnation of the hold tail's residual span(P d − d) (it
+            // does not contract from one step to the next; on several
+            // closed classes with different gains d tends to a nonconstant
+            // limit while this residual still vanishes, so they do not
+            // trigger it): the minimal kernel may need ~Λs steps, and the
+            // lazy kernel Λ = 2·max departure is compared (§5.1).
             let next_span = span(&column.next);
             alternating |= change_span > increment_span.max(next_span)
-                || (increment_span > 0.0 && next_span >= increment_span);
+                || (change_span > 0.0 && change_span >= column.change);
+            column.change = change_span;
             for (node_index, state) in column.nodes.iter_mut().enumerate() {
                 if state.done.is_some() {
                     continue;
@@ -499,7 +511,7 @@ impl Propagation {
                 }
                 NodeValue { seconds: compact.seconds, values, span_error: compact.span_error }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes })
+            Ok(CenteredValues { available: mask, nodes, reduction: None })
         }).collect()
     }
 }
@@ -641,7 +653,7 @@ pub(super) fn propagate_compact(
                         + 8.0 * EPS * (sup(terminal) + seconds * sup(&reward)),
                 }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes })
+            Ok(CenteredValues { available: mask, nodes, reduction: None })
         }).collect();
     }
     let uniform = minimal_safe_rate(departure)?;
@@ -874,7 +886,7 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! §8 numerical acceptance of the one propagation: independent analytic
     //! small chains or an independent RK4 integration of V' = b + LV.
     use super::*;
@@ -1124,6 +1136,7 @@ mod tests {
         let after = CenteredValues {
             available: vec![true, true],
             nodes: vec![NodeValue { seconds: 0.0, values: vec![0.0, 2.0], span_error: 0.25 }],
+            reduction: None,
         };
         let reward = [Interval::point(1.0), Interval::new(-0.5, -0.3).unwrap()];
         let successors = [vec![(0, 0.5), (1, 0.5)], vec![(1, 1.0)]];
@@ -1133,29 +1146,24 @@ mod tests {
     }
 
     /// §5.0/§8: a command takes effect at 1000/s with 1 ms left, G_F = 0,
-    /// G_S = 1. The truth is V_F = 1 − e^{−1}; the static recovery gives 1,
-    /// an error of e^{−1} = 0.367879. The reduction reports a bound at
-    /// least that large, so at a small budget it is refused and the
-    /// unreduced solve gives the truth.
+    /// G_S = 1. The horizon is one exit time (s·q = 1): no time-scale
+    /// evidence, so no reduction is proposed whatever the budget, and the
+    /// one solve gives the truth V_F = 1 − e^{−1}. The static recovery the
+    /// reduction would give (V_F = V_S, error e^{−1} = 0.367879) and its
+    /// bound are checked in `reduction::tests`.
     #[test]
-    fn one_millisecond_boundary_layer_refuses_the_static_recovery() {
+    fn one_millisecond_boundary_layer_is_solved_unreduced() {
         let rows = chain(2, &[(0, 1, 1000.0)], &[0.0, 0.0]);
         let terminal = [0.0, 1.0];
         let nodes = [0.0, 0.001];
-        let loose = segment(&rows, &terminal, &nodes, 10.0);
-        let checked = check_segment(&loose, None).unwrap();
-        let (values, report) = reduction::try_reduce(&loose, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
-        let node = &values.nodes[1];
-        let static_difference = node.values[0] - node.values[1];
-        assert!(static_difference.abs() < 1e-15, "the static recovery puts V_F at V_S");
-        let truth_difference = -(-1.0_f64).exp();
-        assert!(((static_difference - truth_difference).abs() - 0.367_879).abs() < 1e-6);
-        assert!(report.structural_error >= 0.367_879 && node.span_error >= 0.367_879);
-        let tight = segment(&rows, &terminal, &nodes, 1e-6);
-        let checked = check_segment(&tight, None).unwrap();
-        assert!(reduction::try_reduce(&tight, &checked, &mut usize::MAX.clone()).unwrap().is_none());
-        let values = evaluate(&tight, &mut usize::MAX.clone()).unwrap();
+        for budget in [10.0, 1e-6] {
+            let seg = segment(&rows, &terminal, &nodes, budget);
+            let checked = check_segment(&seg, None).unwrap();
+            assert!(reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().is_none());
+        }
+        let values = evaluate(&segment(&rows, &terminal, &nodes, 1e-6), &mut usize::MAX.clone()).unwrap();
         within(&values.nodes[1], &[1.0 - (-1.0_f64).exp(), 1.0], 1e-15);
+        assert!(values.reduction.is_none());
     }
 
     /// A fast transient phase (exit 10⁴/s) between two slow states: the
@@ -1195,7 +1203,9 @@ mod tests {
         let rows = chain(3, &[(0, 1, 100.0), (1, 0, 1e4), (0, 2, 1.0), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
         let terminal = [0.0, 0.0, 0.0];
         let nodes = [0.0, 10.0];
-        let loose = segment(&rows, &terminal, &nodes, 1.0);
+        // At 0.5 the wider candidate {A, F} (it carries A's whole earning
+        // in ŷ, e(0) ≈ 1) is refused and F alone is used.
+        let loose = segment(&rows, &terminal, &nodes, 0.5);
         let checked = check_segment(&loose, None).unwrap();
         let (reduced, report) = reduction::try_reduce(&loose, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
         assert_eq!(report.fast_rows, 1);
@@ -1210,6 +1220,61 @@ mod tests {
         // The unreduced solve meets the tight budget against the truth.
         let values = evaluate(&tight, &mut usize::MAX.clone()).unwrap();
         within(&values.nodes[1], &truth, 1e-9);
+    }
+
+    /// Review B1: on a short segment (Λ ≈ 10⁴/s, s = 10 ms) with fifty
+    /// distinct departures, every attempt together spends less than the
+    /// unreduced solve's estimate.
+    #[test]
+    fn reduction_attempts_never_cost_more_than_the_unreduced_solve() {
+        let d = 50;
+        let edges: Vec<(usize, usize, f64)> = (0..d).map(|i| (i, (i + 1) % d, 1e4 * (1.0 + i as f64 / 100.0))).collect();
+        let rows = chain(d, &edges, &vec![0.0; d]);
+        let terminal: Vec<f64> = (0..d).map(|i| i as f64).collect();
+        let nodes = [0.0, 0.01];
+        let seg = segment(&rows, &terminal, &nodes, 1.0);
+        let checked = check_segment(&seg, None).unwrap();
+        let start = usize::MAX / 2;
+        let mut work = start;
+        let _ = reduction::try_reduce(&seg, &checked, &mut work).unwrap();
+        let largest = 1e4 * (1.0 + (d - 1) as f64 / 100.0);
+        let unreduced = minimal_safe_rate(largest).unwrap() * 0.01 * (d as f64 + d as f64 * 3.0);
+        assert!(((start - work) as f64) < unreduced, "{} ≥ {unreduced}", start - work);
+    }
+
+    /// Review B2: when the work ends inside the reduced solve, its partial
+    /// value is kept with its valid total bound (not replaced by an
+    /// unreduced solve with nothing left).
+    #[test]
+    fn a_partial_reduced_solve_is_kept_with_its_bound() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let terminal = [0.0, 0.0, 0.0];
+        let nodes = [0.0, 5.0];
+        let seg = segment(&rows, &terminal, &nodes, 1e-2);
+        let start = usize::MAX / 2;
+        let mut unlimited = start;
+        let complete = evaluate(&seg, &mut unlimited).unwrap();
+        assert!(complete.reduction.is_some());
+        let needed = start - unlimited;
+        let mut work = needed - 1;
+        let partial = evaluate(&seg, &mut work).unwrap();
+        assert!(partial.reduction.is_some(), "the reduced partial value was dropped");
+        let truth = rk4(&rows, &terminal, 5.0, 2_000_000);
+        within(&partial.nodes[1], &truth, 1e-9);
+    }
+
+    /// Sparse fill-in: two slow states feed one fast state that leaves to
+    /// two others; L_red gets the four cross edges (S₁,S₂ → S₃,S₄) in place
+    /// of the two edges into F.
+    #[test]
+    fn reduction_reports_its_fill_in() {
+        let rows = chain(5, &[(0, 2, 1.0), (1, 2, 1.0), (2, 3, 1e4), (2, 4, 1e4), (3, 0, 1.0), (4, 1, 1.0)], &[0.0; 5]);
+        let terminal = [0.0, 0.0, 0.0, 1.0, 0.0];
+        let seg = segment(&rows, &terminal, &[0.0, 1.0], 1.0);
+        let checked = check_segment(&seg, None).unwrap();
+        let (_, report) = reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
+        assert_eq!((report.fast_rows, report.slow_rows), (1, 4));
+        assert_eq!((report.nonzeros_before, report.nonzeros_after), (6, 6));
     }
 
     /// A closed class inside the fast candidate set (two fast states that
