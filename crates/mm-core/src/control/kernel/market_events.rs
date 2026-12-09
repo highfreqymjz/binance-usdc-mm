@@ -513,6 +513,16 @@ impl ProductionLaw<'_> {
                         return Err("Unknown: a print through the own price fills it before its report".into());
                     }
                     let next = [bbo[0] + mark.bid_change_ticks, bbo[1] + mark.ask_change_ticks];
+                    // A print reaching a tracked own level behind the best,
+                    // or a best moved past a held one, sweeps lots the
+                    // own level counts by an amount the print law does not
+                    // split between the levels it took.
+                    if let Some(level) = state.core.own_level[resting]
+                        && (!beyond(resting, level.price_ticks, print_ticks)
+                            || holding_own_level(&state.core, resting).is_some_and(|price| beyond(resting, next[resting], price)))
+                    {
+                        return Err("Unknown: a print sweeps into the own displayed level behind the best".into());
+                    }
                     if next[0] <= 0 || next[1] <= next[0] {
                         return Err("aligned trade mark crosses the book at this BBO".into());
                     }
@@ -560,6 +570,9 @@ impl ProductionLaw<'_> {
         let law = self.shift.as_ref().map_err(|reason| unknown(reason))?;
         let bbo = bbo_ticks(state, self.tick_atoms, "a touch shift")?;
         let at_touch = [0, 1].map(|side| state.core.orders[side].is_some_and(|order| order.price_ticks == bbo[side]));
+        // A held own level behind the best stops the best there: moves past
+        // it are conditioned out like moves past an own order at the touch.
+        let held = [0, 1].map(|side| holding_own_level(&state.core, side));
         let mut kept = 0.0;
         let mut marks = Vec::new();
         for &([bid, ask], share) in &law.marks {
@@ -567,6 +580,9 @@ impl ProductionLaw<'_> {
                 continue;
             }
             let next = [bbo[0] + bid, bbo[1] + ask];
+            if (0..2).any(|side| held[side].is_some_and(|price| beyond(side, next[side], price))) {
+                continue;
+            }
             if next[0] <= 0 || next[1] <= next[0] {
                 return Err("Unknown: a touch shift mark crosses the book at this BBO".into());
             }
@@ -596,8 +612,10 @@ impl ProductionLaw<'_> {
     /// Unknown. With ω = 1 the rate is κ for any L, exactly.
     fn queue_removals(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
         // A tracked best level carries its own removals (`levels`).
+        // So does a tracked own level behind the best (`own_levels`).
         let waiting: Vec<usize> = (0..2).filter(|&side| {
-            state.core.touch_lots[side].is_none() && state.core.orders[side].is_some_and(|order| order.ahead > 0)
+            state.core.touch_lots[side].is_none() && state.core.own_level[side].is_none()
+                && state.core.orders[side].is_some_and(|order| order.ahead > 0)
         }).collect();
         if waiting.is_empty() {
             return Ok(());
@@ -756,7 +774,13 @@ pub(crate) fn installation(
             resolve(0),
         ])
     } else {
-        Err("Unknown: the displayed level behind the best is not in the model state".into())
+        // Behind the best: the new generation joins behind the external
+        // lots the own level has come to display while the order was in
+        // flight (§3: the start belief from the visible same-price queue
+        // and its evolution in flight, not the cut's depth).
+        let level = core.own_level[side].filter(|level| level.price_ticks == price)
+            .ok_or("Unknown: the displayed level behind the best is not in the model state")?;
+        Ok(vec![resolve(level.lots)])
     }
 }
 
@@ -883,6 +907,62 @@ impl ProductionLaw<'_> {
         Ok(())
     }
 
+    /// The displayed level at an own price behind the best (§3 FIFO): it
+    /// evolves by the depth law of its distance from the best
+    /// (`QueueRemovalLaw::depth_rates`): additions join behind at α_d; the
+    /// level loses κ_d per external lot. With the own order resting there
+    /// (a lots ahead, L external) one lot ahead leaves at ωκ_dL/(ωa + L − a)
+    /// and one behind at κ_dL/(ωa + L − a), together κ_dL, as at the best.
+    /// While the own price only awaits an in-flight or held order, the
+    /// level is the queue that order will join.
+    fn own_levels(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+        for side in 0..2 {
+            let Some(level) = state.core.own_level[side] else { continue };
+            let law = self.queue.ok_or("Unknown: no displayed level law")?;
+            let bbo = bbo_ticks(state, self.tick_atoms, "an own displayed level")?;
+            let distance = if side == 0 { bbo[0] - level.price_ticks } else { level.price_ticks - bbo[1] };
+            let distance = u64::try_from(distance).ok().filter(|distance| *distance > 0)
+                .ok_or("an own displayed level is not behind the best")?;
+            let (removal, addition) = law.depth_rates(side, distance)?;
+            if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
+                return Err("depth level rates are not rates".into());
+            }
+            let mark = |changes: Vec<Change>| JointMark {
+                probability: 1.0, changes, condition: state.core.market, phase: None, observed: true,
+            };
+            if addition > 0.0 {
+                out.push(PredictedEvent { rate: addition, marks: vec![mark(vec![Change::OwnLevelAdd { side, lots: 1 }])] });
+            }
+            if removal == 0.0 || level.lots == 0 {
+                continue;
+            }
+            let total = level.lots as f64;
+            match state.core.orders[side].filter(|order| order.price_ticks == level.price_ticks) {
+                Some(order) => {
+                    if order.ahead > level.lots {
+                        return Err("the queue ahead exceeds the own displayed level".into());
+                    }
+                    let ahead = order.ahead as f64;
+                    let ahead_lot = law.ahead_rate_at(removal, order.ahead, level.lots);
+                    let denominator = law.ahead_odds * ahead + total - ahead;
+                    let behind_lot = if denominator > 0.0 { removal * total / denominator } else { 0.0 };
+                    if order.ahead > 0 && ahead_lot > 0.0 {
+                        out.push(PredictedEvent { rate: ahead * ahead_lot, marks: vec![mark(vec![
+                            Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 },
+                            Change::OwnLevelRemove { side, lots: 1 },
+                        ])] });
+                    }
+                    let behind = total - ahead;
+                    if behind > 0.0 && behind_lot > 0.0 {
+                        out.push(PredictedEvent { rate: behind * behind_lot, marks: vec![mark(vec![Change::OwnLevelRemove { side, lots: 1 }])] });
+                    }
+                }
+                None => out.push(PredictedEvent { rate: removal * total, marks: vec![mark(vec![Change::OwnLevelRemove { side, lots: 1 }])] }),
+            }
+        }
+        Ok(())
+    }
+
     /// Complete one mark's displayed levels (§3–§4): every tracked side
     /// whose best price the mark moves takes its new level's lots from the
     /// touch depth law (at least the lots ahead of an own order already at
@@ -892,7 +972,7 @@ impl ProductionLaw<'_> {
     /// alone, with the new level from the worsened law. Probabilities
     /// multiply; the mark keeps its rate.
     fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8) -> Result<()> {
-        if state.core.touch_lots == [None; 2] {
+        if state.core.touch_lots == [None; 2] && state.core.own_level == [None; 2] {
             out.push(mark);
             return Ok(());
         }
@@ -907,6 +987,38 @@ impl ProductionLaw<'_> {
         let before = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
         let after = bbo_ticks(&ModelState { core: next, phase: state.phase }, self.tick_atoms, "a displayed level")?;
         for side in 0..2 {
+            // The own price behind the best and the best (§3): a best that
+            // falls back to the own level takes that level; a best that
+            // passes an empty, unheld own level leaves it better than the
+            // best; a best that improves past the own price leaves the old
+            // best's external lots as the own level.
+            let own_set = mark.changes.iter().any(|change| matches!(change, Change::OwnLevelSet { side: s, .. } if *s == side));
+            if !own_set && after[side] != before[side] {
+                if let Some(level) = next.own_level[side] {
+                    let mut handed = mark.clone();
+                    if after[side] == level.price_ticks {
+                        handed.changes.push(Change::LevelSet { side, lots: level.lots });
+                        handed.changes.push(Change::OwnLevelSet { side, level: None });
+                    } else if beyond(side, after[side], level.price_ticks) {
+                        if holding_own_level(&next, side).is_some() {
+                            return Err("a best moved past a held own level".into());
+                        }
+                        handed.changes.push(Change::OwnLevelSet { side, level: None });
+                    } else {
+                        handed.changes.push(Change::OwnLevelSet { side, level: Some(level) });
+                    }
+                    return self.complete(state, handed, out, depth);
+                }
+                if let (Some(price), Some(lots)) = (next.own_level_price(side), next.touch_lots[side])
+                    && price == before[side] && beyond(side, price, after[side])
+                {
+                    let mut handed = mark.clone();
+                    handed.changes.push(Change::OwnLevelSet {
+                        side, level: Some(super::joint_fill::OwnLevel { price_ticks: price, lots }),
+                    });
+                    return self.complete(state, handed, out, depth);
+                }
+            }
             if state.core.touch_lots[side].is_none() {
                 continue;
             }
@@ -929,10 +1041,14 @@ impl ProductionLaw<'_> {
                     return Err("Unknown: a vacated best level vacates again".into());
                 }
                 let shift = self.shift.as_ref().map_err(|reason| unknown(reason))?;
+                // A held own level behind it stops the move (conditioned
+                // out, as a move past an own order at the touch is).
+                let held = holding_own_level(&next, side);
                 let away: Vec<(i64, f64)> = shift.marks.iter().filter_map(|&([bid, ask], share)| {
                     let (own, other) = if side == 0 { (bid, ask) } else { (ask, bid) };
                     let moves_away = if side == 0 { own < 0 } else { own > 0 };
-                    (moves_away && other == 0).then_some((own, share))
+                    let passes = held.is_some_and(|price| beyond(side, after[side] + own, price));
+                    (moves_away && other == 0 && !passes).then_some((own, share))
                 }).collect();
                 let total: f64 = away.iter().map(|(_, share)| share).sum();
                 if !(total > 0.0) {
@@ -955,6 +1071,21 @@ impl ProductionLaw<'_> {
         out.push(mark);
         Ok(())
     }
+}
+
+/// The own price behind the best that `side`'s best cannot move past: a
+/// tracked own level with external lots displayed, or with the own order
+/// resting there (its own displayed quantity holds the level).
+fn holding_own_level(core: &super::joint_fill::State, side: usize) -> Option<i64> {
+    let level = core.own_level[side]?;
+    let resting = core.orders[side].is_some_and(|order| order.price_ticks == level.price_ticks);
+    (level.lots > 0 || resting).then_some(level.price_ticks)
+}
+
+/// Whether `price` is past `limit` away from the inside on `side` (below a
+/// bid, above an ask).
+fn beyond(side: usize, price: i64, limit: i64) -> bool {
+    if side == 0 { price < limit } else { price > limit }
 }
 
 /// The BBO of a state in ticks.
@@ -983,6 +1114,7 @@ impl EventLaw for ProductionLaw<'_> {
         let first = out.len();
         self.queue_removals(state, out)?;
         self.levels(state, out)?;
+        self.own_levels(state, out)?;
         // The Mark is a coordinate of every state that carries one: it
         // evolves by its own law whether or not the state's capital reads
         // it now. A state whose capital reads the Mark needs one.
@@ -1248,7 +1380,7 @@ mod tests {
             prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0, forgetting_per_second: 0.0, labels: 0,
         };
         let evidence = QueueRemovalEvidence {
-            entry_cohorts: std::sync::Arc::from(Vec::new()), removed_lots: [0.0; 2], lot_seconds: [0.0; 2], added_lots: [0.0; 2], level_seconds: [0.0; 2],
+            entry_cohorts: std::sync::Arc::from(Vec::new()), removed_lots: [0.0; 2], lot_seconds: [0.0; 2], added_lots: [0.0; 2], level_seconds: [0.0; 2], depth: Vec::new(),
             reached_generations: 0, unreached_generations: 0, informative_generations: 0,
             odds_score: 0.0, odds_information: 0.0, information,
         };
@@ -1292,7 +1424,7 @@ mod tests {
         };
         let evidence = QueueRemovalEvidence {
             entry_cohorts: std::sync::Arc::from(Vec::new()), removed_lots: [0.0; 2], lot_seconds: [0.0; 2],
-            added_lots: [3.0, 0.0], level_seconds: [2.0, 1.0],
+            added_lots: [3.0, 0.0], level_seconds: [2.0, 1.0], depth: Vec::new(),
             reached_generations: 0, unreached_generations: 0, informative_generations: 0,
             odds_score: 0.0, odds_information: 0.0, information,
         };

@@ -14,7 +14,7 @@
 之后（`e8cba057` 及本次）：`joint/response.rs` 无调用者的 FIFO/跳动/传播辅助函数与 `FifoEventSupport`，`ConfirmationLatencyLaw::answered_point`/`point_cdf`；命令律中无事件律读者的 `direct_answered`/`direct_thinning`/`direct_resolution`、`cancel_gone`（拒撤重发时间律）、`request_timeout_seconds` 及 Learner 的直接应答草图与 `resend_law`（事件律只读完整解决时钟 `answered`、结果份额与尾界，直接/查询两支均已含于 `answered`，拒撤后重发由反应策略产生）。模型 schema 45。
 
 ## 已知缺口（现状，非计划）
-- 未对齐成交份额、新代际起始队列、ω≠1 时前方可见量 L 的演化、非最优档队列移除仍为 Unknown；获批的真实生命周期条件服务分布未实现，未覆盖条件域保留 Unknown。
+- 深度档位队列已实现：Learner `DepthLevelStatistics` 在相邻带时间戳深度更新之间按距最优档的距离 d 统计外部可见量净减（移除）、净增（新增）、外部手·秒与跟踪秒（最优档到过、有打印、自有量变化的价位不计；迟到打印/自有变化整窗撤回），发布为 `QueueRemovalEvidence.depth`（模型 schema 46）；`QueueRemovalLaw::depth_rates` 给 κ_d、α_d，未跟踪距离为 Unknown。模型状态 `own_level` 记录自有订单（否则在途/保留替换单）价位落后最优档时该价位外部可见量（cut 取覆盖簿，快照 schema 96，生成元特征 15 维）：按 κ_d/α_d 演化、前方按 ω 移除；被持有（有外部量或自有驻留）时触价移动/空档移开越过它的标记按条件剔除；最优档退到该价位时交接为 `touch_lots`，最优档越过自有价位时原最优档量成为自有档位；落后最优档的新挂单以在途演化后的该档位为起始前方量。未对齐成交份额、扫入被跟踪自有档位的打印、最优档未跟踪（簿无覆盖）时仍为 Unknown；获批的真实生命周期条件服务分布未实现，未覆盖条件域保留 Unknown。
 - 基差律与触价移动律未按条件叶细分；相位数前瞻选择未实现。
 - 发布在 Learner 线程同步执行（不在 Trader 热路径）；决策热路径的 P99、资源与覆盖均未在目标机实测。
 - 反馈闭环已接线：自有标签成熟 → `ExecutionLaw`（命令律、队列移除 ω、费用残差、处置/触价深度、回报延迟）→ 候选模型 → 新 release → 下一决策读取；无端到端集成测试。

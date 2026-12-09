@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 45;
+pub const MODEL_SCHEMA_VERSION: u32 = 46;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -639,6 +639,13 @@ pub struct QueueRemovalEvidence {
     pub added_lots: [f64; 2],
     #[serde(default)]
     pub level_seconds: [f64; 2],
+    /// The displayed levels behind the best, by distance: entry d − 1 is
+    /// the level d ticks behind the best bid (0) and ask (1), with the
+    /// same external removals, lot-seconds, net additions and followed
+    /// seconds as the best level's (`DepthLevelEvidence`). As deep as the
+    /// covered book was observed; a distance never followed is Unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depth: Vec<DepthLevelEvidence>,
     /// Own resting generations whose label matured: those a fill reached
     /// and those that ended unreached (left-censored).
     pub reached_generations: u64,
@@ -655,6 +662,23 @@ pub struct QueueRemovalEvidence {
     /// and removals of the matured labels, and the forgetting rate η (1/s)
     /// their own forward error gave.
     pub information: CalibrationInformation,
+}
+
+/// The evolution of one displayed level behind the best (final design §3
+/// FIFO, the queue an order behind the touch waits in): over windows
+/// between two timed depth updates in which the level stayed at this
+/// distance behind the best, the best never reached it and no print was at
+/// its price, the external lots that left (a net fall: a lower estimate,
+/// as at the best) and the external lot-seconds displayed, and the
+/// external lots added (a net rise) over the seconds followed. Own lots
+/// are in neither.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthLevelEvidence {
+    pub removed_lots: [f64; 2],
+    pub lot_seconds: [f64; 2],
+    pub added_lots: [f64; 2],
+    pub level_seconds: [f64; 2],
 }
 
 /// Structural entry CDF and censoring at a local decision context.
@@ -790,6 +814,34 @@ impl QueueRemovalLaw {
     /// ahead leaves at ω times the rate r of one behind, κL = r(ωa + L − a),
     /// and so at ωκL/(ωa + L − a): the lots ahead never leave faster than
     /// the whole level. κ at ω = 1, or with nothing behind (L = a).
+    /// The level `distance` ticks behind the best on `side` (0 bid, 1
+    /// ask): its removal rate per displayed external lot and its addition
+    /// rate, 1/s. Unknown for a distance never followed: no removal law
+    /// without displayed lot-seconds, no addition law without seconds.
+    pub fn depth_rates(&self, side: usize, distance: u64) -> Result<(f64, f64)> {
+        let index = usize::try_from(distance).ok().and_then(|distance| distance.checked_sub(1))
+            .ok_or("a depth level is behind the best")?;
+        let evidence = self.evidence.depth.get(index)
+            .ok_or("Unknown: no displayed level was followed this far behind the best")?;
+        let (lot_seconds, seconds) = (evidence.lot_seconds[side], evidence.level_seconds[side]);
+        if !(lot_seconds > 0.0 && seconds > 0.0) {
+            return Err("Unknown: the displayed level this far behind the best lacks exposure".into());
+        }
+        Ok((evidence.removed_lots[side] / lot_seconds, evidence.added_lots[side] / seconds))
+    }
+
+    /// The rate at which one of `ahead` lots ahead of an own order leaves
+    /// a level of `level` external lots whose base removal rate is `rate`
+    /// per lot: ωκL/(ωa + L − a), as `ahead_rate` at the best.
+    pub fn ahead_rate_at(&self, rate: f64, ahead: u64, level: u64) -> f64 {
+        let ahead = ahead as f64;
+        let level = (level as f64).max(ahead);
+        if level <= 0.0 {
+            return rate * self.ahead_odds;
+        }
+        rate * self.ahead_odds * level / (self.ahead_odds * ahead + level - ahead)
+    }
+
     pub fn ahead_rate(&self, side: i8, ahead: i64, level: i64) -> f64 {
         let ahead = ahead.max(0) as f64;
         let level = (level.max(0) as f64).max(ahead);
@@ -824,6 +876,9 @@ impl QueueRemovalLaw {
             || !evidence.odds_score.is_finite()
             || evidence.lot_seconds.iter().any(|exposure| *exposure <= 0.0)
             || evidence.level_seconds.iter().any(|exposure| *exposure <= 0.0)
+            || evidence.depth.iter().any(|level| level.removed_lots.iter().chain(&level.lot_seconds)
+                .chain(&level.added_lots).chain(&level.level_seconds)
+                .any(|value| !(value.is_finite() && *value >= 0.0)))
         {
             return Err("invalid queue removal law".into());
         }

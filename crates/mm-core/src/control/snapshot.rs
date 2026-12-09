@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 95;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 96;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -468,7 +468,8 @@ mod tests {
                         ],
                         "condition": 0, "inventory": 0, "counted": [0, 0]
                     },
-                    "lower": vec![serde_json::Value::Null; 13], "upper": vec![serde_json::Value::Null; 13]
+                    "lower": vec![serde_json::Value::Null; crate::control::kernel::generator::FEATURES],
+                    "upper": vec![serde_json::Value::Null; crate::control::kernel::generator::FEATURES]
                 }],
                 "pieces": [{
                     "start_ns": start_ns, "end_ns": end_ns, "available": [true],

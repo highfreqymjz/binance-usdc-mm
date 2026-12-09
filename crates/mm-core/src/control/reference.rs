@@ -249,7 +249,7 @@ mod tests {
 
     fn observed(orders: [Option<Order>; 2]) -> Observable {
         Observable {
-            condition: 0, inventory: 1, economic_bbo_atoms: Some([100, 103]), touch_lots: [Some(4), Some(2)],
+            condition: 0, inventory: 1, economic_bbo_atoms: Some([100, 103]), touch_lots: [Some(4), Some(2)], own_level: [None; 2],
             official_mark_exact_atoms: None, orders, in_flight: [None; 2], waiting: [None; 2],
         }
     }

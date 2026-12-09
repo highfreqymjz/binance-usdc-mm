@@ -150,6 +150,9 @@ struct MarketStatistics {
     trade_lag_ms: Option<u64>,
     /// Identifiable removals of displayed lots at the best levels.
     level_removal: LevelRemovalStatistics,
+    /// The evolution of the displayed levels behind the best, by distance.
+    #[serde(default)]
+    depth_levels: DepthLevelStatistics,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -562,9 +565,257 @@ impl LevelRemovalStatistics {
     }
 }
 
+/// One side's displayed levels behind the best as read at a timed depth
+/// update: price atoms, distance from the best in ticks and external whole
+/// lots there.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepthRead {
+    depth_ms: u64,
+    clock_ns: u64,
+    levels: Vec<DepthLevelRead>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepthLevelRead {
+    price_atoms: i64,
+    distance: u64,
+    external_lots: i64,
+}
+
+/// One counted window of one level: what it added to the evidence, kept
+/// until the level's next window so that a print of it or an own change
+/// confirmed late takes it back whole.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepthWindow {
+    price_atoms: i64,
+    from_ms: u64,
+    to_ms: u64,
+    distance: u64,
+    removed: f64,
+    added: f64,
+    lot_seconds: f64,
+    seconds: f64,
+}
+
+/// Public law of the displayed levels behind the best (final design §3
+/// FIFO: the queue an order behind the touch waits in), published as
+/// `QueueRemovalEvidence::depth`.
+///
+/// Every timed depth update reads each price behind the best, from one
+/// tick behind it to the covered book's edge, with its external lots (the
+/// displayed lots less the own resting lots there). The next timed depth
+/// update closes the window: a level that stayed behind the best counts
+/// its net external fall as removed lots and its net rise as added lots,
+/// with its external lots at the window's start times the window's
+/// seconds as displayed lot-seconds and the seconds as followed seconds,
+/// all at its distance when the window opened (declared: a window's
+/// exposure belongs to its opening distance). A level the best reached in
+/// the window, one with a print at its price, and one whose own lots
+/// changed in it are not counted: their fall is not identified as
+/// removal. A print or an own change arriving after its window closed
+/// takes that window back whole. Only the net change of a window is
+/// observable: a removal offset by an addition inside it is not counted,
+/// so both rates are lower estimates, as at the best.
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepthLevelStatistics {
+    read: [Option<DepthRead>; 2],
+    /// Prices the best reached, printed at, or whose own lots changed,
+    /// since the read, sorted.
+    excluded: [Vec<i64>; 2],
+    counted: [Vec<DepthWindow>; 2],
+    evidence: Vec<mm_core::control::model::DepthLevelEvidence>,
+}
+
+impl DepthLevelStatistics {
+    fn exclude(&mut self, side: usize, price_atoms: i64) {
+        if let Err(index) = self.excluded[side].binary_search(&price_atoms) {
+            self.excluded[side].insert(index, price_atoms);
+        }
+    }
+
+    /// Take back the counted window of `price_atoms` on `side` when
+    /// `belongs` holds for it.
+    fn take_back(&mut self, side: usize, price_atoms: i64, belongs: impl Fn(&DepthWindow) -> bool) {
+        let Some(index) = self.counted[side].iter().position(|window| window.price_atoms == price_atoms && belongs(window)) else {
+            return;
+        };
+        let window = self.counted[side].swap_remove(index);
+        if let Some(evidence) = usize::try_from(window.distance).ok()
+            .and_then(|distance| distance.checked_sub(1)).and_then(|index| self.evidence.get_mut(index))
+        {
+            evidence.removed_lots[side] = (evidence.removed_lots[side] - window.removed).max(0.0);
+            evidence.added_lots[side] = (evidence.added_lots[side] - window.added).max(0.0);
+            evidence.lot_seconds[side] = (evidence.lot_seconds[side] - window.lot_seconds).max(0.0);
+            evidence.level_seconds[side] = (evidence.level_seconds[side] - window.seconds).max(0.0);
+        }
+    }
+
+    fn forget(&mut self) {
+        self.read = [None, None];
+        self.excluded = [Vec::new(), Vec::new()];
+        self.counted = [Vec::new(), Vec::new()];
+    }
+
+    fn observe(&mut self, before: &State, after: &State, event: &Event) {
+        let covered = |state: &State| state.book.invalid.is_none() && state.book.coverage.is_some()
+            && !state.public_sources.values().any(|source| source.identified_gap());
+        let units = *after.config.contract.units();
+        if !covered(before) || !covered(after) || after.clock_ns < before.clock_ns || units.lot <= 0 || units.tick <= 0
+            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+        {
+            self.forget();
+            return;
+        }
+        let own_at = |state: &State, side: usize, price_atoms: i64| -> i64 {
+            let sign = if side == 0 { 1 } else { -1 };
+            state.execution.orders.values()
+                .filter(|order| order.resting && order.side == sign && order.price_ticks.checked_mul(units.tick) == Some(price_atoms))
+                .map(|order| order.remaining_lots).sum()
+        };
+        // An own change at a level read behind the best: that level's open
+        // window is not counted, and its last counted window, which the
+        // change may have been reflected in, is taken back.
+        for side in 0..2 {
+            let prices: Vec<i64> = self.read[side].iter().flat_map(|read| read.levels.iter())
+                .map(|level| level.price_atoms)
+                .chain(self.counted[side].iter().map(|window| window.price_atoms))
+                .collect();
+            for price in prices {
+                if own_at(before, side, price) != own_at(after, side, price) {
+                    self.exclude(side, price);
+                    self.take_back(side, price, |_| true);
+                }
+            }
+        }
+        let facts: &[mm_core::input::Fact] = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => &frame.facts,
+            _ => &[],
+        };
+        let frame = facts.iter().find_map(|fact| match fact {
+            mm_core::input::Fact::PublicObservation(observation) => Some((observation.stream, observation.transaction_ms)),
+            _ => None,
+        });
+        let frame_ms = frame.and_then(|(_, ms)| ms);
+        for fact in facts {
+            let mm_core::input::Fact::PublicTrade(trade) = fact else { continue };
+            // A buyer aggressor (+1) takes from the ask side.
+            let side = usize::from(trade.side > 0);
+            let Some(ms) = frame_ms else {
+                // A print without its exchange time attributes to no window.
+                self.forget();
+                return;
+            };
+            match &self.read[side] {
+                Some(read) if ms > read.depth_ms => self.exclude(side, trade.price),
+                _ => self.take_back(side, trade.price, |window| ms > window.from_ms && ms <= window.to_ms),
+            }
+        }
+        let books = [&after.book.bids, &after.book.asks];
+        let best = [
+            after.book.bids.last_key_value().map(|(price, _)| *price),
+            after.book.asks.first_key_value().map(|(price, _)| *price),
+        ];
+        for side in 0..2 {
+            if let Some(price) = best[side] {
+                self.exclude(side, price);
+            }
+        }
+        let depth = match frame {
+            Some((mm_core::input::PublicStream::DepthDelta, ms)) => Some((ms, false)),
+            Some((mm_core::input::PublicStream::DepthSnapshot, ms)) => Some((ms, true)),
+            _ => None,
+        };
+        let Some((ms, rebuilt)) = depth else { return };
+        let Some(to) = ms.filter(|_| !rebuilt) else {
+            // A rebuilt book or an untimed update orders nothing: read
+            // afresh at the next timed update.
+            self.forget();
+            if let (Some(ms), true) = (ms, rebuilt) {
+                self.read_levels(after, ms, own_at);
+            }
+            return;
+        };
+        let level_at = |side: usize, price_atoms: i64| books[side].get(&price_atoms).copied().unwrap_or(0) / units.lot;
+        for side in 0..2 {
+            let Some(read) = self.read[side].take() else { continue };
+            if to <= read.depth_ms {
+                self.read[side] = Some(read);
+                continue;
+            }
+            let seconds = after.clock_ns.saturating_sub(read.clock_ns) as f64 / 1e9;
+            self.counted[side].clear();
+            for level in &read.levels {
+                let still_behind = best[side].is_some_and(|best| if side == 0 { level.price_atoms < best } else { level.price_atoms > best });
+                if !still_behind || self.excluded[side].binary_search(&level.price_atoms).is_ok() || !(seconds > 0.0) {
+                    continue;
+                }
+                let external = level_at(side, level.price_atoms) - own_at(after, side, level.price_atoms);
+                let net = external - level.external_lots;
+                let window = DepthWindow {
+                    price_atoms: level.price_atoms, from_ms: read.depth_ms, to_ms: to, distance: level.distance,
+                    removed: (-net).max(0) as f64, added: net.max(0) as f64,
+                    lot_seconds: level.external_lots.max(0) as f64 * seconds, seconds,
+                };
+                let index = usize::try_from(level.distance - 1).unwrap_or(usize::MAX);
+                if index >= self.evidence.len() {
+                    self.evidence.resize(index.saturating_add(1), mm_core::control::model::DepthLevelEvidence::default());
+                }
+                let evidence = &mut self.evidence[index];
+                evidence.removed_lots[side] += window.removed;
+                evidence.added_lots[side] += window.added;
+                evidence.lot_seconds[side] += window.lot_seconds;
+                evidence.level_seconds[side] += window.seconds;
+                self.counted[side].push(window);
+            }
+            self.excluded[side].clear();
+        }
+        self.read_levels(after, to, own_at);
+    }
+
+    /// Read every price behind the best on each side, from one tick behind
+    /// it to the covered book's edge.
+    fn read_levels(&mut self, state: &State, depth_ms: u64, own_at: impl Fn(&State, usize, i64) -> i64) {
+        let units = *state.config.contract.units();
+        let Some(coverage) = state.book.coverage.as_ref() else { return };
+        let sides = [
+            (state.book.bids.last_key_value().map(|(price, _)| *price), &state.book.bids, coverage.bid_floor),
+            (state.book.asks.first_key_value().map(|(price, _)| *price), &state.book.asks, coverage.ask_ceiling),
+        ];
+        for (side, (best, book, edge)) in sides.into_iter().enumerate() {
+            let Some(best) = best else {
+                self.read[side] = None;
+                continue;
+            };
+            let span = if side == 0 { best - edge } else { edge - best };
+            let mut levels = Vec::with_capacity(usize::try_from(span / units.tick).unwrap_or(0));
+            let mut distance = 1_u64;
+            loop {
+                let Some(price) = i64::try_from(distance).ok().and_then(|ticks| ticks.checked_mul(units.tick))
+                    .and_then(|offset| if side == 0 { best.checked_sub(offset) } else { best.checked_add(offset) })
+                else { break };
+                if if side == 0 { price < edge } else { price > edge } {
+                    break;
+                }
+                levels.push(DepthLevelRead {
+                    price_atoms: price, distance,
+                    external_lots: book.get(&price).copied().unwrap_or(0) / units.lot - own_at(state, side, price),
+                });
+                distance += 1;
+            }
+            self.read[side] = Some(DepthRead { depth_ms, clock_ns: state.clock_ns, levels });
+        }
+        self.excluded = [Vec::new(), Vec::new()];
+    }
+}
+
 impl MarketStatistics {
     fn observe(&mut self, before: &State, after: &State, event: &Event) {
         self.condition_exposure.record(before, after, event);
+        self.depth_levels.observe(before, after, event);
         let covered = |state: &State| {
             state.book.invalid.is_none()
                 && !state.public_sources.values().any(|source| source.identified_gap())
@@ -1826,6 +2077,7 @@ impl ExecutionStatistics {
                     lot_seconds: removal.lot_seconds,
                     added_lots: removal.added_lots,
                     level_seconds: removal.level_seconds,
+                    depth: market.depth_levels.evidence.clone(),
                     reached_generations: self.queue_removal.reached_generations,
                     unreached_generations: self.queue_removal.unreached_generations,
                     informative_generations: self.queue_removal.informative_generations,
