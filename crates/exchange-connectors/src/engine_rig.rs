@@ -365,4 +365,127 @@ mod tests {
         assert_eq!(rig.engine.state().recovery.as_ref().map(|recovery| recovery.issues.clone()), Some(report.issues));
         Ok(())
     }
+
+    /// The flat account of the release chain: the standard market, a cash
+    /// event so a private source exists, a clean reconciliation of a flat,
+    /// cashless position, and an account read with nothing to fund.
+    fn flat_release_rig(name: &str) -> RigResult<(Rig, u64)> {
+        let mut mandate = mandate();
+        mandate.operating = Some(mm_core::risk::OperatingAuthorization {
+            risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
+            request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
+        });
+        let mut rig = Rig::with_mandate(name, mandate)?;
+        let now = rig.standard_market()?;
+        rig.cash(MARKET_MS + 50, "DEPOSIT", "0", "0", now + 1_000_000)?;
+        rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
+        rig.account_health(now + 4_000_000, 10_000_000_000, 101, 0, 0, None)?;
+        Ok((rig, now + 4_000_000))
+    }
+
+    /// The model of the release chain at the committed cut, installed.
+    fn install_test_model(rig: &mut Rig, now: u64) -> RigResult<std::sync::Arc<mm_core::control::model::Model>> {
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
+        let state = rig.engine.state();
+        let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
+        let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
+        let model = std::sync::Arc::new(mm_core::control::model::Model::test_minimal(contract_sha256, 1, expires_ns, through)?);
+        rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, now, None)?;
+        Ok(model)
+    }
+
+    /// The Value release of the installed model at the current cut: the
+    /// continuation `local_continuation_from_facts` solves (the exact
+    /// settled flat policy here) and the snapshot `State::control_snapshot`
+    /// publishes from it.
+    fn release_at(
+        rig: &Rig, model: &mm_core::control::model::Model,
+    ) -> RigResult<(std::sync::Arc<mm_core::control::snapshot::LocalContinuation>, mm_core::control::snapshot::ControlSnapshot)> {
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
+        let state = rig.engine.state();
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(None)?;
+        let inputs = mm_core::control::snapshot::ContinuationInputs {
+            official_mark: Err("flat: not read".into()),
+            funding: Err("flat: not read".into()),
+            constraints: Ok(constraints.clone()),
+            solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
+        };
+        let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
+            model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()),
+        )?);
+        let snapshot = state.control_snapshot(model, std::sync::Arc::clone(&continuation), constraints, through)?;
+        Ok((continuation, snapshot))
+    }
+
+    /// Learner release → snapshot → Core install → the one compatible
+    /// release a decision reads: the snapshot built by `State::control_snapshot`
+    /// from the continuation solved for the installed model is accepted by
+    /// `InstallControl` on the same state and is then the applicable
+    /// control of that model.
+    #[test]
+    fn a_value_release_is_published_and_read_as_the_compatible_release() -> RigResult {
+        let (mut rig, now) = flat_release_rig("release")?;
+        let model = install_test_model(&mut rig, now)?;
+        let (_, snapshot) = release_at(&rig, &model)?;
+        assert_eq!(snapshot.schema_version, mm_core::control::snapshot::SNAPSHOT_SCHEMA_VERSION);
+        assert_eq!(snapshot.model_sha256, model.sha256()?);
+        let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
+        rig.engine.install_control(&encoded, now)?;
+        let state = rig.engine.state();
+        let installed = state.applicable_installed_control(state.clock_ns)?;
+        assert_eq!(installed.sha256()?, encoded.value().sha256()?);
+        assert_eq!(installed.active_model_sha256(), model.sha256()?.as_str());
+        Ok(())
+    }
+
+    /// A continuation that values another authorized end than its model is
+    /// not published: Err, never a snapshot.
+    #[test]
+    fn a_release_with_another_operating_end_is_refused() -> RigResult {
+        let (mut rig, now) = flat_release_rig("end")?;
+        let model = install_test_model(&mut rig, now)?;
+        let (continuation, _) = release_at(&rig, &model)?;
+        let mut other = (*continuation).clone();
+        other.operating_end_ns -= 1;
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let state = rig.engine.state();
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(None)?;
+        let refused = state.control_snapshot(
+            &model, std::sync::Arc::new(other), constraints, mm_core::control::model::Watermark { sequence, chain_sha256 },
+        );
+        assert!(refused.is_err());
+        Ok(())
+    }
+
+    /// Renewal: a release built at a later cut is published later and
+    /// replaces the incumbent; a refused construction leaves the incumbent
+    /// installed and applicable.
+    #[test]
+    fn a_renewed_release_replaces_the_incumbent_and_a_refused_one_keeps_it() -> RigResult {
+        let (mut rig, now) = flat_release_rig("renewal")?;
+        let model = install_test_model(&mut rig, now)?;
+        let (_, first) = release_at(&rig, &model)?;
+        let first = mm_core::engine::Encoded::of(std::sync::Arc::new(first))?;
+        rig.engine.install_control(&first, now)?;
+        // A later cut: a fresh account read.
+        let later = now + 1_000_000_000;
+        rig.account_health(later, 10_000_000_000, 101, 0, 0, None)?;
+        let (continuation, renewed) = release_at(&rig, &model)?;
+        assert!(renewed.published_at_ns > first.value().published_at_ns);
+        // A refused construction publishes nothing: the incumbent stays.
+        let mut other = (*continuation).clone();
+        other.operating_end_ns -= 1;
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let constraints = renewed.constraints.clone();
+        assert!(rig.engine.state().control_snapshot(
+            &model, std::sync::Arc::new(other), constraints, mm_core::control::model::Watermark { sequence, chain_sha256 },
+        ).is_err());
+        assert_eq!(rig.engine.state().applicable_installed_control(later)?.sha256()?, first.value().sha256()?);
+        let renewed = mm_core::engine::Encoded::of(std::sync::Arc::new(renewed))?;
+        rig.engine.install_control(&renewed, later)?;
+        assert_eq!(rig.engine.state().applicable_installed_control(later)?.sha256()?, renewed.value().sha256()?);
+        Ok(())
+    }
 }
