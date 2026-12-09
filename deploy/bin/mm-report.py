@@ -159,9 +159,10 @@ def operating_quote_summary(events):
 
 
 def release_reduction_summary(events):
-    """The reduction readings (final design 5.0) of each distinct installed
-    value release, in the order the operating windows first carried it, with
-    the work the verified reductions saved. Records only, not a pass."""
+    """The reduction readings (final design 5.0) and reference proposal
+    weights (#752) of each distinct installed value release, in the order the
+    operating windows first carried it, with the work the verified reductions
+    saved and the share of bands that fell back. Records only, not a pass."""
     seen, releases = set(), []
     for event in events:
         diagnostic = event.get("diagnostic")
@@ -170,7 +171,8 @@ def release_reduction_summary(events):
         reduction = diagnostic.get("release_reduction")
         if not isinstance(reduction, dict):
             continue
-        key = json.dumps(reduction, sort_keys=True)
+        weights = diagnostic.get("release_proposal_weights")
+        key = json.dumps([reduction, weights], sort_keys=True)
         if key in seen:
             continue
         seen.add(key)
@@ -179,6 +181,12 @@ def release_reduction_summary(events):
         reduced = item.get("reduced_work_estimate")
         item["reduced_work_share"] = (reduced / unreduced if isinstance(unreduced, (int, float))
                                       and isinstance(reduced, (int, float)) and unreduced > 0 else None)
+        # #752: the share of policy bands whose proposals fell back to the
+        # conditional point law; None when the weights were not computed.
+        item["proposal_weights"] = weights
+        bands = weights.get("bands") if isinstance(weights, dict) else None
+        item["proposal_fallback_share"] = (weights["fallback_bands"] / bands
+                                           if isinstance(bands, int) and bands > 0 else None)
         releases.append(item)
     return {"releases": len(releases), "readings": releases}
 

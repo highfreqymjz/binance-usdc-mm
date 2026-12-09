@@ -1814,6 +1814,10 @@ impl OperatingMetrics {
             "release_reduction": state.control.as_ref()
                 .and_then(|control| control.active_continuation().released.as_ref())
                 .map(|table| table.reduction_summary()),
+            // How that release weighed its reference proposals (#752).
+            "release_proposal_weights": state.control.as_ref()
+                .and_then(|control| control.active_continuation().released.as_ref())
+                .and_then(|table| table.proposal_weights()),
         }));
         if let Some(identity) = &state.service_identity {
             event = event.value("service_identity_sequence", identity.sequence);

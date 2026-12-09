@@ -105,9 +105,11 @@ pub struct Status {
     /// The reduction readings of the installed control snapshot's value
     /// release (final design §5.0; #408 measurement): taken once per
     /// installed snapshot, by its identity.
-    /// (`ReductionSummary`, kept as its JSON: the type is not re-exported
-    /// by `mm_core::control`).
-    pub release_reduction: Option<serde_json::Value>,
+    pub release_reduction: Option<mm_core::control::ReductionSummary>,
+    /// How the installed release weighed its reference proposals (#752):
+    /// bands, bands that fell back to the conditional point law, largest
+    /// occupancy error (seconds × probability). None: not computed.
+    pub release_proposal_weights: Option<mm_core::control::ProposalWeights>,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -289,6 +291,7 @@ impl Lifecycle {
                 installation_history_refusals: 0,
                 timings: Timings::default(),
                 release_reduction: None,
+                release_proposal_weights: None,
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -859,10 +862,9 @@ impl Lifecycle {
         // pieces, and its identity is cached on the snapshot.
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
         if installed != self.reduction_of {
-            self.status.release_reduction = state.control.as_ref().and_then(|control| {
-                let table = control.active_continuation().released.as_ref()?;
-                serde_json::to_value(table.reduction_summary()).ok()
-            });
+            let table = state.control.as_ref().and_then(|control| control.active_continuation().released.as_ref());
+            self.status.release_reduction = table.map(|table| table.reduction_summary());
+            self.status.release_proposal_weights = table.and_then(|table| table.proposal_weights().copied());
             self.reduction_of = installed;
         }
         if let Some(control) = &state.control {
