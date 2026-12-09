@@ -1,10 +1,10 @@
 # R4 实施交接、顺序与验收（2026-12-09 UTC）
 
-唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。合同基线 main `8f5b5c07`；当前源码 `remote-main` `d70c25b1`（本页随之更新）。`cargo test --workspace --locked --no-fail-fast` 全部通过（mm-core 60、exchange-connectors 31），workspace 无编译警告。全部测试是解析/确定性 fixture，不是市场回放、模拟成交、目标机性能或盈利证据。未部署、未发单、未变更风险或部署授权。所有工作包仍为 NotVerified，直到 #408 独立验收与目标机证据。
+唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。合同基线 main `8f5b5c07`；当前源码 `remote-main` `efd85ff7`（本页随之更新）。`cargo test --workspace --locked --no-fail-fast` 全部通过（mm-core 61、exchange-connectors 32），workspace 无编译警告。全部测试是解析/确定性 fixture，不是市场回放、模拟成交、目标机性能或盈利证据。未部署、未发单、未变更风险或部署授权。所有工作包仍为 NotVerified，直到 #408 独立验收与目标机证据。
 
-## 当前生产调用链（`d70c25b1`）
-1. Learner 在模型发布时调用 `engine::local_continuation_from_facts`：合同 X/M 约束（`OperatingConstraints`）、Official Mark 风险证据、覆盖 (T, T_g] 的 Funding 证据（`HorizonFundingEvidence.disposal_cutoff_ns/disposal/after_disposal_earliest_ns`，T_g 之后的费率界取 `FundingHistory::rate_bounds`）。
-2. `engine::release_from_facts`：真实 cut → `ProductionLaw::from_model`（A6 条件链、相位律、触价/队列/Mark 律）→ `pipeline::cut_condition`/`stage` → `decide::exposure` 定义暴露叶 → `RowEconomics`（Maker 费用，处置段加 Taker）→ `publication::refine`：同一投影上 T_g→T 的处置终端 G（`release.rs`）、Funding 跳跃（条件均值费率，包络为费率支撑最大偏离×2，加结算窗口时序项）、中心化增量均匀化（`value.rs`）、按条带的反应式参考策略改善（`improvement_residual` 全域 ρ≥−界才接受）；跨度预算从 `money_per_lot_tick` 起，时间允许时四等分细化。上一版同模型、同 tick 的已证参考策略作为起点（`ReleasedTable.reference`）。
+## 当前生产调用链（`efd85ff7`）
+1. Learner 在模型发布时调用 `engine::local_continuation_from_facts`：合同 X/M 约束（`OperatingConstraints`）、Official Mark 风险证据、覆盖 (T, T_g] 的 Funding 证据（`HorizonFundingEvidence.disposal_cutoff_ns/disposal/after_disposal_earliest_ns`，T_g 之后的费率界取 `FundingHistory::rate_bounds`）。Learner 对下一次及其后每个窗口在 T_g 前结束的常规结算给出预测（`7a06351f`）：第 k 次以当前场所预测为先验，按同一 lead band 过去预测对其后第 k 次结算的误差做组间/组内方差收缩，支撑为这些 k 步误差的 95% split-conformal 区间（样本不足时用场所费率上下限），现金按同一证据。
+2. `engine::release_from_facts`：真实 cut → `ProductionLaw::from_model`（条件链按冻结 Hawkes 参数与暴露证据完全相等时复用 `ConditionCache`，`efd85ff7`；release 与每个决策共用）（A6 条件链、相位律、触价/队列/Mark 律）→ `pipeline::cut_condition`/`stage` → `decide::exposure` 定义暴露叶 → `RowEconomics`（Maker 费用，处置段加 Taker）→ `publication::refine`：同一投影上 T_g→T 的处置终端 G（`release.rs`）、Funding 跳跃（条件均值费率，包络为费率支撑最大偏离×2，加结算窗口时序项）、中心化增量均匀化（`value.rs`）、按条带的反应式参考策略改善（`improvement_residual` 全域 ρ≥−界才接受）；跨度预算从 `money_per_lot_tick` 起，时间允许时四等分细化。上一版同模型、同 tick 的已证参考策略作为起点（`ReleasedTable.reference`）。
 3. 结果为 `ReleasedTable`（叶、节点值、可估掩码、跨度/插值误差、奖励包络、约束、tick、operating_end、改善次数、参考策略），写入 `ControlSnapshot.continuation`（`ContinuationApproximation::Released`），随 WAL 持久化，SNAPSHOT_SCHEMA_VERSION 94；`validate` 核对约束与发布时间一致。
 4. 实时决策 `select::optimize_live_quotes` → `decide::decide`：枚举合法联合 plan（含请求窗口剩余额度 `ControlInputs::admitted`、方向/Amend/Cancel 权限、引擎报价合法性），每个 plan stage 后读表 Q=j+wᵀV，A=Q−Q_Keep，B=A−ε_num，取最大正 B，否则 Keep；Unknown/不可估只排除自身（`Omission`）。未入账成交使库存只知支撑时，对支撑内每个库存估值并取最小 B（`decide::least_over_support`）。→ Desired/Diff 经 `plan_from` 与估值转移一致性核对。
 5. 生效先于回执时（`awaiting_receipt`），回执按当前相位全部应答率到达，相位照常老化（`market_events::commands`）。
@@ -13,14 +13,15 @@
 `control/search.rs`（区域搜索）、`kernel/private.rs`、`kernel/tail_bounds.rs`、`joint_fill` 旧事件树（Event/ConditionalEvent/TerminalLaw/propagate_until/经济复审）与其 Change 变体、旧 select 评分器及 PostRow/Cause/RowCommand、终端退出与 LocalReview 续行路径、`TerminalExitEvidence` 消费、旧 SMDP 后台 `need/short_of_need`、无读者字段。残差叶细分（`ConditionLeaves::split`）无生产消费者，已删除，取证见 `b77da3b0`。
 
 ## 已知缺口（现状，非计划）
-- Funding 预测只覆盖下一次结算；之后的结算无预测 → 该段 Unknown（不补值）。
 - 未对齐成交份额、新代际起始队列、ω≠1 时前方可见量 L 的演化、非最优档队列移除仍为 Unknown；获批的真实生命周期条件服务分布未实现，未覆盖条件域保留 Unknown。
 - 基差律与触价移动律未按条件叶细分；相位数前瞻选择未实现。
-- `ProductionLaw::from_model` 每次决策重建（A4 热路径成本），发布在 Learner 线程同步执行，非阻塞发布、P99、资源与覆盖均未实测。
-- A6 反馈闭环（冻结/成熟标签→新发布→下一评分）未核对端到端。
+- 发布在 Learner 线程同步执行（不在 Trader 热路径）；决策热路径的 P99、资源与覆盖均未在目标机实测。
+- 反馈闭环已接线：自有标签成熟 → `ExecutionLaw`（命令律、队列移除 ω、费用残差、处置/触价深度、回报延迟）→ 候选模型 → 新 release → 下一决策读取；无端到端集成测试。
+- §4 条件叶标量校准 c_e=(α_e+N_e)/(β_e+B_e) 未实现：暴露点不记事件计数，且 α,β 的先验来源（明确先验或有依据父叶、不重复消费数据）需维护者决定，未造值。
+- §8 私有残差对同一联合标记律的指数倾斜（队列实际服务 K 的删失似然、条件 X 响应）未实现；Serve 量仍取对齐公共成交的普通量经 FIFO 分配（公共结构估计）。§12 折扣统计 η 的成熟 log score 一维优化仅公共 Hawkes 有（`joint/online.rs`），私有块未实现。
 - 无目标机、真实私有数据或生产延迟证据；未验证任何经营结果。
 
-| 顺序 | Issue | 状态（`d70c25b1`） |
+| 顺序 | Issue | 状态（`efd85ff7`） |
 |---|---|---|
 | 1 A0 | #485/#406 | NotVerified。stage（含相位后验）与唯一集成在 engine/pipeline，已被 release 与 decide 共用。 |
 | 2 A5 | #410 | NotVerified。X/M 约束、处置深度律、保护性 Reduce 定价、处置策略在 T 切换、结算值 G（`844620a1`、`e44d4246`）已接入 release；Special 前瞻已删除。 |
@@ -28,7 +29,7 @@
 | 3 A1 | #407 | NotVerified。生产 `EventLaw` 经 `ProductionLaw` 建 CSR 行，被 release 消费。 |
 | 4 A2 | #407 | NotVerified。唯一价值发布与带状参考改善（`cf10b4ca`、`ee18c55a`），发布即续行并持久化（`b77da3b0`），参考策略跨发布延续（`d70c25b1`）。 |
 | 5 A3 | #407 | NotVerified。生产决策读发布表，直接联合枚举（`803a4820`、`b77da3b0`）；请求窗口额度与未入账库存支撑（`d70c25b1`）。 |
-| 6 A6/A4 | #409 | NotVerified。未实施。 |
+| 6 A6/A4 | #409 | NotVerified。条件链缓存（`efd85ff7`）、多次结算 Funding 预测（`7a06351f`）；私有倾斜校准、叶校准、目标机性能未完成。 |
 | 7 | #411 | NotVerified（独立核对待 A7）。删除见上。 |
 | 8 A7 | #408 | NotVerified。 |
 
