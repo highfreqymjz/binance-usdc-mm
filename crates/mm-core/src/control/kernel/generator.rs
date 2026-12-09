@@ -417,6 +417,60 @@ impl Representatives {
         Ok(())
     }
 
+    /// The leaves of one responsibility class.
+    pub(crate) fn class_leaves(&self, class: &ClassKey) -> &[usize] {
+        self.by_class.get(class).map_or(&[], Vec::as_slice)
+    }
+
+    /// The axis on which two leaves of one class are adjacent siblings:
+    /// their boxes agree on every other axis and touch on this one, so
+    /// their union is again a box of the class's partition.
+    pub(crate) fn sibling_axis(&self, first: usize, second: usize) -> Option<usize> {
+        let (a, b) = (self.leaves.get(first)?, self.leaves.get(second)?);
+        if first == second || a.class != b.class {
+            return None;
+        }
+        let mut axis = None;
+        for k in 0..FEATURES {
+            if a.lower[k] == b.lower[k] && a.upper[k] == b.upper[k] {
+                continue;
+            }
+            if axis.is_some() || !(a.upper[k] == b.lower[k] || b.upper[k] == a.lower[k]) {
+                return None;
+            }
+            axis = Some(k);
+        }
+        axis
+    }
+
+    /// Merge the sibling `absorbed` into `kept` (§4.2 step 3 "合并无价值兄弟
+    /// 叶"): the union box, both leaves' exposure points (the same state
+    /// adds its weights). Arrival weights are cleared on every leaf: they
+    /// name parent rows, which the rebuild that must follow recomputes.
+    /// Leaf indices above `absorbed` move down by one.
+    pub(crate) fn merge(&mut self, kept: usize, absorbed: usize) -> Result<()> {
+        let axis = self.sibling_axis(kept, absorbed).ok_or("merged leaves are not siblings of one class")?;
+        let other = self.leaves[absorbed].clone();
+        if self.leaves[kept].exposure.is_empty() != other.exposure.is_empty() {
+            return Err("merged siblings mix exposure and reached points".into());
+        }
+        let leaf = &mut self.leaves[kept];
+        leaf.lower[axis] = leaf.lower[axis].min(other.lower[axis]);
+        leaf.upper[axis] = leaf.upper[axis].max(other.upper[axis]);
+        for (state, weight) in other.exposure {
+            match leaf.exposure.iter_mut().find(|(point, _)| *point == state) {
+                Some((_, existing)) => *existing += weight,
+                None => leaf.exposure.push((state, weight)),
+            }
+        }
+        self.leaves.remove(absorbed);
+        self.by_class.clear();
+        for (index, leaf) in self.leaves.iter_mut().enumerate() {
+            leaf.arrivals.clear();
+            self.by_class.entry(leaf.class).or_default().push(index);
+        }
+        Ok(())
+    }
 }
 
 /// Counting extension for T/C: fills of one generation on one side,
@@ -584,14 +638,54 @@ fn unknown(error: &str) -> bool {
     error.starts_with("Unknown")
 }
 
+/// How a row build treats successors outside the current leaves and
+/// which successor points it records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Row construction: a successor of a new class opens its coarse leaf;
+    /// the flux into points of leaves without exposure is recorded (their
+    /// arrival weights).
+    Expand,
+    /// Pointwise rows on a fixed representation: no new class, nothing
+    /// recorded.
+    Closed,
+    /// Pointwise rows on a fixed representation, recording the flux into
+    /// every successor point of every leaf (refinement entry flux).
+    Record,
+}
+
 /// One leaf's aggregated row before CSR assembly.
-struct LeafRow {
+pub(crate) struct LeafRow {
     entries: BTreeMap<usize, (f64, f64)>,
     self_increment: f64,
     components: ValueVector,
     reward: Interval,
     /// Flux ω_z/W κ into each reached successor point, by target leaf.
     outflow: BTreeMap<usize, BTreeMap<ModelState, f64>>,
+    /// Joint marks enumerated: the work this row costs to build.
+    marks: usize,
+}
+
+impl LeafRow {
+    /// The scored reward rate b of the row.
+    pub(crate) fn reward(&self) -> Interval {
+        self.reward
+    }
+
+    /// Off-diagonal rates by target leaf (self-loops excluded).
+    pub(crate) fn rates(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.entries.iter().map(|(&target, &(rate, _))| (target, rate))
+    }
+
+    /// Recorded flux into successor points, by target leaf.
+    pub(crate) fn outflow(&self) -> &BTreeMap<usize, BTreeMap<ModelState, f64>> {
+        &self.outflow
+    }
+
+    /// The marks enumerated building the row.
+    pub(crate) fn marks(&self) -> usize {
+        self.marks
+    }
 }
 
 impl LeafRow {
@@ -602,6 +696,7 @@ impl LeafRow {
             components: ValueVector::zero(),
             reward: Interval::point(0.0),
             outflow: BTreeMap::new(),
+            marks: 0,
         }
     }
 }
@@ -609,7 +704,8 @@ impl LeafRow {
 /// L̄_ij, b̄_i of one leaf: every integration point z with weight ω_z/W,
 /// every predicted event and joint mark at z, applied in real order with
 /// the reaction on observed events, projected to its leaf.
-fn leaf_row(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn leaf_row(
     representatives: &mut Representatives,
     index: usize,
     points: &[(ModelState, f64)],
@@ -618,7 +714,7 @@ fn leaf_row(
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
     work: &mut dyn SolverWork,
-    expand: bool,
+    reach: Reach,
 ) -> Result<LeafRow> {
     let total: f64 = points.iter().map(|(_, weight)| weight).sum();
     if !(total.is_finite() && total > 0.0) {
@@ -650,6 +746,7 @@ fn leaf_row(
                 return Err("predicted joint marks are not one normalized law".into());
             }
             work.charge(event.marks.len().max(1))?;
+            row.marks = row.marks.saturating_add(event.marks.len().max(1));
             for mark in &event.marks {
                 let flux = share * event.rate * mark.probability;
                 if flux == 0.0 {
@@ -661,7 +758,7 @@ fn leaf_row(
                 row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
                 let target = match representatives.project(&successor.state, economics.tick_atoms)? {
                     Projection::Leaf(target) => target,
-                    Projection::NewClass if expand => {
+                    Projection::NewClass if reach == Reach::Expand => {
                         reserve_solver_items::<Leaf>(work, 1)?;
                         representatives.add_class(&successor.state)?
                     }
@@ -674,7 +771,13 @@ fn leaf_row(
                     entry.0 += flux;
                     entry.1 += flux * successor.x_increment;
                 }
-                if expand && representatives.leaves[target].exposure.is_empty() {
+                let record = match reach {
+                    Reach::Expand => representatives.leaves[target].exposure.is_empty(),
+                    Reach::Closed => false,
+                    Reach::Record => true,
+                };
+                if record {
+                    reserve_solver_items::<(ModelState, f64)>(work, 1)?;
                     *row.outflow.entry(target).or_default().entry(successor.state).or_insert(0.0) += flux;
                 }
             }
@@ -690,7 +793,7 @@ pub(crate) fn residual_row(
     law: &dyn EventLaw, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<(f64, Vec<(usize, f64)>)> {
-    let row = leaf_row(representatives, index, &[(state, 1.0)], law, policy, economics, None, work, false)?;
+    let row = leaf_row(representatives, index, &[(state, 1.0)], law, policy, economics, None, work, Reach::Closed)?;
     Ok((row.reward.midpoint(), row.entries.into_iter().map(|(target, (rate, _))| (target, rate)).collect()))
 }
 
@@ -748,7 +851,7 @@ pub(crate) fn build_rows(
             built[index] = None;
             continue;
         }
-        let row = match leaf_row(representatives, index, &points, law, policy, economics, counting, work, true) {
+        let row = match leaf_row(representatives, index, &points, law, policy, economics, counting, work, Reach::Expand) {
             Ok(row) => Ok(row),
             Err(error) if crate::control::inventory::solver_resource_exhausted(&error) => {
                 exhausted = true;
@@ -864,7 +967,7 @@ pub(crate) mod tests {
     use super::*;
     use joint_fill::tests::test_contract;
 
-    fn constraints() -> OperatingConstraints {
+    pub(crate) fn constraints() -> OperatingConstraints {
         OperatingConstraints {
             running_risk: 0.5,
             resources: vec![0.25, 0.0],
@@ -893,18 +996,18 @@ pub(crate) mod tests {
         ModelState { core, phase: [0; 2] }
     }
 
-    fn order(id: u64, price_ticks: i64, remaining: u64) -> joint_fill::Order {
+    pub(crate) fn order(id: u64, price_ticks: i64, remaining: u64) -> joint_fill::Order {
         joint_fill::Order { key: OrderKey { id, generation: 1 }, price_ticks, ahead: 0, remaining }
     }
 
-    struct Wait;
+    pub(crate) struct Wait;
     impl ReactivePolicy for Wait {
         fn react(&self, _: &Observable) -> Result<Vec<Change>> {
             Ok(Vec::new())
         }
     }
 
-    struct Law(Box<dyn Fn(&ModelState) -> Result<Vec<PredictedEvent>>>);
+    pub(crate) struct Law(pub(crate) Box<dyn Fn(&ModelState) -> Result<Vec<PredictedEvent>>>);
     impl EventLaw for Law {
         fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
             out.extend((self.0)(state)?);
@@ -912,12 +1015,12 @@ pub(crate) mod tests {
         }
     }
 
-    fn mark(probability: f64, changes: Vec<Change>, observed: bool) -> JointMark {
+    pub(crate) fn mark(probability: f64, changes: Vec<Change>, observed: bool) -> JointMark {
         JointMark { probability, changes, condition: 0, phase: None, observed }
     }
 
     /// Service of a working order with nothing ahead, reported at once.
-    fn execution(side: usize, price_ticks: i64, lots: u64) -> [Change; 2] {
+    pub(crate) fn execution(side: usize, price_ticks: i64, lots: u64) -> [Change; 2] {
         [Change::Serve { side, price_ticks, lots }, Change::Report { side }]
     }
 
@@ -935,11 +1038,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn state_of(leaf: &Leaf) -> ModelState {
+    pub(crate) fn state_of(leaf: &Leaf) -> ModelState {
         leaf.points()[0].0
     }
 
-    fn successor_mass(rows: &JointRows, from: usize, to: usize) -> f64 {
+    pub(crate) fn successor_mass(rows: &JointRows, from: usize, to: usize) -> f64 {
         (rows.row_start[from]..rows.row_start[from + 1])
             .find(|&entry| rows.column[entry] == to).map_or(0.0, |entry| rows.rate[entry])
     }
@@ -1147,5 +1250,131 @@ pub(crate) mod tests {
         });
         assert!(effected.core.orders[0].is_some() && effected.core.awaiting_receipt[0].is_some());
         assert_eq!(Observable::of(&posted), Observable::of(&effected));
+    }
+
+    /// A partial fill keeps the rest of the order working, moves the
+    /// inventory and prices the filled lot against X at the Maker fee:
+    /// the row's profit is the rate times the execution economics.
+    #[test]
+    fn a_partial_fill_keeps_the_rest_working_and_prices_the_filled_lots() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let mut start = base();
+        start.core.orders[0] = Some(order(1, 100, 2));
+        let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
+            Some(working) if working.remaining == 2 => {
+                vec![PredictedEvent { rate: 3.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] }]
+            }
+            _ => Vec::new(),
+        })));
+        let mut representatives = Representatives::default();
+        representatives.add_exposure(start, 1.0, 1).unwrap();
+        let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
+        let after = representatives.leaves.iter().position(|leaf| state_of(leaf).core.inventory == 1).unwrap();
+        let successor = state_of(&representatives.leaves[after]);
+        assert_eq!(successor.core.orders[0].map(|working| working.remaining), Some(1));
+        assert_eq!(successor_mass(&rows, 0, after), 3.0);
+        let fill = joint_fill::Fill { side: 0, key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, lots: 1 };
+        let (profit, _) = economics.pricing.maker_execution(price(&start.core).unwrap(), fill).unwrap();
+        let expected = profit.scale(3.0).unwrap();
+        let row_profit = rows.components[0].profit;
+        assert!((row_profit.midpoint() - expected.midpoint()).abs() <= 1e-12 * expected.midpoint().abs().max(1.0));
+        assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
+    }
+
+    /// A mark law whose probabilities do not sum to one is refused, not
+    /// renormalized or completed with a self-loop.
+    #[test]
+    fn an_unnormalized_mark_law_is_refused() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let law = Law(Box::new(|_: &ModelState| Ok(vec![PredictedEvent {
+            rate: 1.0, marks: vec![mark(0.9, vec![Change::EconomicBbo(Some([101, 102]))], true)],
+        }])));
+        let mut representatives = Representatives::default();
+        representatives.add_exposure(base(), 1.0, 1).unwrap();
+        let error = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap_err();
+        assert!(error.contains("normalized"), "{error}");
+    }
+
+    /// The held position's price moves inside one leaf are real self-loops
+    /// of the aggregated row: no generator entry, but their reward stays in
+    /// b and their X increment on the tilt diagonal. Points (bid 100, ω 3)
+    /// and (bid 101, ω 1) moving to each other at μ: diagonal tilt
+    /// ¾μ − ¼μ = μ/2 ticks per second, profit ¾μ·up + ¼μ·down.
+    pub(crate) fn self_loop_chain(fill_rate: f64, move_rate: f64) -> (Representatives, JointRows, Counting) {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let key = OrderKey { id: 1, generation: 1 };
+        let mut low = base();
+        low.core.inventory = 1;
+        low.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 99, ahead: 0, remaining: 1 });
+        let mut high = low;
+        high.core.economic_bbo_atoms = Some([101, 102]);
+        let law = Law(Box::new(move |state: &ModelState| {
+            if state.core.orders[0].is_none() {
+                return Ok(Vec::new());
+            }
+            let [bid, ask] = state.core.economic_bbo_atoms.unwrap();
+            let shift = if bid == 100 { 1 } else { -1 };
+            Ok(vec![
+                PredictedEvent { rate: move_rate, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + shift, ask + shift]))], true)] },
+                PredictedEvent { rate: fill_rate, marks: vec![mark(1.0, execution(0, 99, 1).to_vec(), true)] },
+            ])
+        }));
+        let counting = Counting { side: 0, generation: key, cap: 1 };
+        let mut representatives = Representatives::default();
+        representatives.add_exposure(low, 3.0, 1).unwrap();
+        representatives.add_exposure(high, 1.0, 1).unwrap();
+        let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
+        (representatives, rows, counting)
+    }
+
+    #[test]
+    fn real_self_loops_keep_their_reward_and_price_increment() {
+        let (move_rate, fill_rate) = (2.0, 0.5);
+        let (representatives, rows, _) = self_loop_chain(fill_rate, move_rate);
+        assert_eq!(representatives.leaves.len(), 2);
+        let tilt = rows.tilt.as_ref().unwrap();
+        assert!((tilt.diagonal[0] - move_rate / 2.0).abs() < 1e-15, "{}", tilt.diagonal[0]);
+        assert_eq!(rows.column, vec![1]);
+        assert!((rows.rate[0] - fill_rate).abs() < 1e-15);
+        // The fill does not move X: no increment on the crossing entry.
+        assert_eq!(tilt.value, vec![0.0]);
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let mut up = ValueVector::zero();
+        let mut down = ValueVector::zero();
+        let at = |bid: i64| Some(EconomicPrice::from_bbo_atoms(bid, bid + 1).unwrap());
+        economics.pricing.price_move(&mut up, 1, at(100), at(101)).unwrap();
+        economics.pricing.price_move(&mut down, 1, at(101), at(100)).unwrap();
+        let moves = 0.75 * move_rate * up.profit.midpoint() + 0.25 * move_rate * down.profit.midpoint();
+        assert!(moves > 0.0);
+        // The fill's own execution profit is in b as well; remove it.
+        let fill = joint_fill::Fill { side: 0, key: OrderKey { id: 1, generation: 1 }, price_ticks: 99, lots: 1 };
+        let (low_fill, _) = economics.pricing.maker_execution(at(100), fill).unwrap();
+        let (high_fill, _) = economics.pricing.maker_execution(at(101), fill).unwrap();
+        let fills = fill_rate * (0.75 * low_fill.midpoint() + 0.25 * high_fill.midpoint());
+        let profit = rows.components[0].profit.midpoint();
+        assert!((profit - moves - fills).abs() <= 1e-12 * (moves.abs() + fills.abs()), "{profit} {moves} {fills}");
+    }
+
+    /// Aggregation weights are nonnegative and sum to one, and every built
+    /// row is a generator row (nonnegative off-diagonal, zero row sum).
+    #[test]
+    fn aggregation_weights_and_rows_are_a_generator() {
+        let (representatives, rows, _) = self_loop_chain(0.5, 2.0);
+        for leaf in &representatives.leaves {
+            let points = leaf.points();
+            let total: f64 = points.iter().map(|(_, weight)| weight).sum();
+            assert!(points.iter().all(|(_, weight)| *weight >= 0.0));
+            assert!((points.iter().map(|(_, weight)| weight / total).sum::<f64>() - 1.0).abs() < 1e-15);
+        }
+        rows.validate().unwrap();
+        for i in 0..rows.len() {
+            let departure: f64 = rows.rate[rows.row_start[i]..rows.row_start[i + 1]].iter().sum();
+            assert!(rows.rate.iter().all(|&rate| rate >= 0.0));
+            assert!((rows.diagonal[i] + departure).abs() < 1e-15);
+        }
     }
 }
