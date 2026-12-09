@@ -711,6 +711,70 @@ pub(super) fn minimal_safe_rate(departure: f64) -> Result<f64> {
     Ok(uniform)
 }
 
+/// The forward law of one frozen segment (the dual of the value
+/// propagation, same uniformization): from a nonnegative law μ₀ over the
+/// rows, the expected occupancy O = ∫₀ˢ μ₀e^{tL}dt = Σ_k Pr(N > k)/Λ · μ₀P^k
+/// (seconds per row) and the law at the end μ(s) = Σ_k Pr(N = k) μ₀P^k.
+/// A row that is not built keeps its mass (no transition is known from
+/// it). Stops when the Poisson mass left is below the rounding of the sums
+/// or the work ends; the mass not yet distributed is left out (the weights
+/// of reference proposals only, never a value or an error certificate).
+#[derive(Clone, Debug)]
+pub(crate) struct Occupancy {
+    pub occupancy: Vec<f64>,
+    pub law: Vec<f64>,
+}
+
+pub(crate) fn occupancy(rows: &JointRows, initial: &[f64], seconds: f64, work: &mut dyn SolverWork) -> Result<Occupancy> {
+    rows.validate()?;
+    let n = rows.len();
+    let total: f64 = initial.iter().sum();
+    if initial.len() != n || initial.iter().any(|mass| !(mass.is_finite() && *mass >= 0.0)) || !(seconds.is_finite() && seconds >= 0.0) {
+        return Err("invalid forward law".into());
+    }
+    let built = |i: usize| rows.status[i] == RowStatus::Built;
+    let departure = (0..n).filter(|&i| built(i)).map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
+    if departure == 0.0 || seconds == 0.0 || total == 0.0 {
+        return Ok(Occupancy { occupancy: initial.iter().map(|mass| mass * seconds).collect(), law: initial.to_vec() });
+    }
+    reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
+    let uniform = minimal_safe_rate(departure)?;
+    let x = uniform * seconds;
+    let mut tails = PoissonTails::new(x)?;
+    let mut current = initial.to_vec();
+    let mut next = vec![0.0; n];
+    let mut occupied = vec![0.0; n];
+    let mut law = vec![0.0; n];
+    let mut k = 0u64;
+    loop {
+        let tail = tails.advance()?;
+        let (pmf, _) = poisson_pmf(k, x);
+        for i in 0..n {
+            occupied[i] += tail.survival / uniform * current[i];
+            law[i] += pmf * current[i];
+        }
+        // Pr(N > k) = 0 tail left: everything after is below rounding.
+        if tail.survival + tail.survival_error <= EPS || work.charge(rows.column.len() + n).is_err() {
+            return Ok(Occupancy { occupancy: occupied, law });
+        }
+        for value in next.iter_mut() {
+            *value = 0.0;
+        }
+        for i in 0..n {
+            if !built(i) {
+                next[i] += current[i];
+                continue;
+            }
+            next[i] += (1.0 + rows.diagonal[i] / uniform) * current[i];
+            for entry in rows.row_start[i]..rows.row_start[i + 1] {
+                next[rows.column[entry]] += rows.rate[entry] / uniform * current[i];
+            }
+        }
+        std::mem::swap(&mut current, &mut next);
+        k += 1;
+    }
+}
+
 /// A calendar jump at a Funding settlement or another legal calendar
 /// boundary (§5.2): V(t⁻, z) = E[r_jump + V(t⁺, Z⁺) | z]. Each pre-jump row
 /// has its jump reward (the scored settlement −u q_elig M f and any
@@ -1265,6 +1329,19 @@ pub(super) mod tests {
         let (_, report) = reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
         assert_eq!((report.fast_rows, report.slow_rows), (1, 4));
         assert_eq!((report.nonzeros_before, report.nonzeros_after), (6, 6));
+    }
+
+    /// The forward dual: from row 0 of L = [−λ, λ; 0, 0], the occupancy is
+    /// ((1 − e^{−λs})/λ, s − (1 − e^{−λs})/λ) and the law at s is
+    /// (e^{−λs}, 1 − e^{−λs}).
+    #[test]
+    fn forward_occupancy_matches_its_closed_form() {
+        let (lambda, seconds) = (3.0, 2.0);
+        let rows = chain(2, &[(0, 1, lambda)], &[0.0, 0.0]);
+        let forward = occupancy(&rows, &[1.0, 0.0], seconds, &mut usize::MAX.clone()).unwrap();
+        let stay = (1.0 - (-lambda * seconds).exp()) / lambda;
+        assert!((forward.occupancy[0] - stay).abs() < 1e-12 && (forward.occupancy[1] - (seconds - stay)).abs() < 1e-12);
+        assert!((forward.law[0] - (-lambda * seconds).exp()).abs() < 1e-12);
     }
 
     /// A closed class inside the fast candidate set (two fast states that
