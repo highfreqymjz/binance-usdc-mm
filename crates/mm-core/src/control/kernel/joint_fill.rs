@@ -1147,8 +1147,10 @@ impl EventPricing<'_> {
             let working = state.orders[side_index]
                 .map(|order| reserve(order.price_ticks, order.remaining))
                 .transpose()?.unwrap_or(0);
+            // A reduce-only market reduction can only shrink the position:
+            // it reserves no opening capital.
             let pending = state.pending[side_index]
-                .filter(|_| state.awaiting_receipt[side_index].is_none())
+                .filter(|command| state.awaiting_receipt[side_index].is_none() && command.kind != CommandKind::Reduce)
                 .and_then(|command| command.replacement.map(|order| (command, order)))
                 .map(|(command, order)| reserve(order.price_ticks, order.lots)
                     .map(|amount| (command, amount)))
@@ -2496,7 +2498,7 @@ fn propagate_until(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn start() -> State {

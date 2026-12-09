@@ -14,6 +14,7 @@ pub mod inventory;
 pub mod kernel;
 pub mod mark_risk;
 pub(crate) mod pipeline;
+pub(crate) mod publication;
 pub(crate) mod reference;
 pub(crate) mod release;
 pub mod market;

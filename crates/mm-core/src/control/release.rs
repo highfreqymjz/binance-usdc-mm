@@ -148,6 +148,7 @@ impl Switch {
                         }
                         next.core.apply_change([0; 2], change)?;
                     }
+                    let next = ModelState::normalized(next.core, next.phase, None);
                     let mut value = ValueVector::zero();
                     value.resources[REQUESTS] = Interval::point(f64::from(requests));
                     scored = scored.add(constraints.score(&value)?.scale(share)?)?;
@@ -248,6 +249,41 @@ pub(crate) fn settle_until_flat(
             break;
         }
     }
+    // A row that cannot reach a settled row never settles: it, and every
+    // row that can reach it, has no value (the transience proof below
+    // then holds on what remains).
+    let mut reaches = settled_rows.to_vec();
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if !reaches[i] && available[i]
+                && rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| reaches[j])
+            {
+                reaches[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..n {
+        available[i] &= reaches[i];
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if available[i] && !settled_rows[i]
+                && rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j])
+            {
+                available[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let transient: Vec<usize> = (0..n).filter(|&i| available[i] && !settled_rows[i]).collect();
     let mut values = vec![f64::NAN; n];
     for i in 0..n {
@@ -322,22 +358,22 @@ pub(crate) fn settle_until_flat(
             rounding += gamma(1) * total[i].abs();
         }
         terms += 1;
+        // The budget bounds the truncation and rounding; the reward
+        // enclosure is the model's own and is carried in the error.
         let tail = sup(&term) * factor;
-        if 2.0 * (tail + (reward_half + rounding) * factor) <= budget {
+        if 2.0 * (tail + rounding * factor) <= budget {
             break tail;
+        }
+        if 2.0 * rounding * factor > budget {
+            return Err(format!(
+                "Unknown: the disposal rounding ({:.3e}) exceeds the numerical budget",
+                2.0 * rounding * factor
+            ));
         }
         work.charge(rows.column.len() + n)?;
         let error = apply(&term, &mut scratch, false);
         rounding += error;
         std::mem::swap(&mut term, &mut scratch);
-        // The tail bound must keep falling; if the reward enclosure alone
-        // exceeds the budget, no number of terms meets it.
-        if (reward_half + rounding) * factor * 2.0 > budget {
-            return Err(format!(
-                "Unknown: the disposal reward enclosure ({:.3e}) exceeds the value budget",
-                2.0 * (reward_half + rounding) * factor
-            ));
-        }
     };
     for &i in &transient {
         values[i] = total[i];
@@ -455,7 +491,7 @@ mod tests {
             vec![built(), built(), built(), built(), RowStatus::Missing("Unknown: test".into()), built()],
         );
         let settled = [true, false, false, false, false, false];
-        let value = settle_until_flat(&rows, &settled, 1e-9, None, &mut usize::MAX).unwrap();
+        let value = settle_until_flat(&rows, &settled, 1e-9, None, &mut usize::MAX.clone()).unwrap();
         let g1 = -1.5;
         // 1.5 G₂ = −1 + 0.5 G₁ + G₃, G₃ = −2 + G₂  ⇒  0.5 G₂ = −3 + 0.5 G₁.
         let g2 = 2.0 * (-3.0 + 0.5 * g1);
@@ -465,9 +501,15 @@ mod tests {
             assert!((value.values[row] - exact).abs() <= value.span_error, "{row}: {} {exact}", value.values[row]);
         }
         assert!(value.span_error <= 1e-9 && value.contraction < 1.0);
-        // An unsettled closed class never settles: Unknown, not a value.
-        let trapped = super::tests::rows(&[&[], &[(2, 1.0)], &[(1, 1.0)]], &[0.0, -1.0, -1.0], vec![built(), built(), built()]);
-        assert!(settle_until_flat(&trapped, &[true, false, false], 1e-6, None, &mut 10_000usize).is_err());
+        // An unsettled closed class never settles: no value, not a number;
+        // a row that can fall into it has none either.
+        let trapped = super::tests::rows(
+            &[&[], &[(2, 1.0)], &[(1, 1.0)], &[(0, 1.0), (1, 1.0)], &[(0, 1.0)]],
+            &[0.0, -1.0, -1.0, -1.0, -1.0], vec![built(); 5],
+        );
+        let value = settle_until_flat(&trapped, &[true, false, false, false, false], 1e-6, None, &mut 10_000usize).unwrap();
+        assert_eq!(value.available, vec![true, false, false, false, true]);
+        assert!((value.values[4] + 1.0).abs() <= value.span_error);
     }
 
     /// A late calendar change adds at most P(unsettled at Δ) × its value:
@@ -475,9 +517,9 @@ mod tests {
     #[test]
     fn calendar_change_after_the_cutoff_is_bounded_by_the_unsettled_mass() {
         let rows = rows(&[&[], &[(0, 2.0)]], &[0.0, -3.0], vec![RowStatus::Built, RowStatus::Built]);
-        let base = settle_until_flat(&rows, &[true, false], 1e-9, None, &mut usize::MAX).unwrap();
+        let base = settle_until_flat(&rows, &[true, false], 1e-9, None, &mut usize::MAX.clone()).unwrap();
         let late = settle_until_flat(&rows, &[true, false], 1e-6,
-            Some(AfterCutoff { seconds: 3.0, largest_value: 10.0 }), &mut usize::MAX).unwrap();
+            Some(AfterCutoff { seconds: 3.0, largest_value: 10.0 }), &mut usize::MAX.clone()).unwrap();
         let added = late.span_error / 2.0 - base.span_error / 2.0;
         assert!(added >= 10.0 * (-6.0f64).exp() * 0.999, "{added}");
         assert!(late.span_error <= 2.0 * (1e-6 + 10.0 * (-6.0f64).exp()) * 1.01 + base.span_error, "{}", late.span_error);

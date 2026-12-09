@@ -52,7 +52,7 @@ pub(crate) struct ModelState {
 impl ModelState {
     /// Strip the coordinates that are not state axes. With a counting
     /// extension the counted fills of the target generation stay.
-    fn normalized(mut core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
+    pub(crate) fn normalized(mut core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
         core.time = 0;
         core.fills = [0; 2];
         if let Some((side, count)) = counted {
@@ -552,6 +552,16 @@ fn apply_mark(
     };
     let counted = counting.zip(counted).map(|(counting, count)| (counting.side, count));
     Ok(Successor { state: ModelState::normalized(next, phase, counted), reward, x_increment })
+}
+
+/// The successor of one mark under a reaction policy and its reward, as
+/// the rows apply it (no counting extension): what a policy improvement
+/// scores per candidate reaction.
+pub(crate) fn mark_successor(
+    from: &ModelState, mark: &JointMark, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
+) -> Result<(ModelState, ValueVector)> {
+    let successor = apply_mark(from, mark, policy, economics, None)?;
+    Ok((successor.state, successor.reward))
 }
 
 fn unknown(error: &str) -> bool {
