@@ -524,6 +524,63 @@ fn visit_staged(
     }
 }
 
+/// The comparison points of a residual refinement at the cut
+/// (`kernel::refine::propose`): per legal plan, its post-decision law S_a
+/// against the baseline's S_a0 (Keep/Wait), both from the same `StageCut`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Comparisons {
+    /// One per staged plan after the baseline, in the enumeration's order.
+    pub points: Vec<super::kernel::refine::Comparison>,
+    /// Plans not staged, with the reason: Unknown dependencies, and plans
+    /// the quota or `legal` refuse.
+    pub omitted: Vec<(Candidate, String)>,
+    /// The resource that ended the enumeration before every plan was
+    /// visited: the points before it stand.
+    pub search_ended: Option<String>,
+    pub coverage: Coverage,
+}
+
+/// Every legal plan at the cut paired with the baseline (`Comparisons`),
+/// by the same enumeration and staging as the decision (`visit_staged`).
+/// The baseline's Unknown is an error; a plan's Unknown omits only it; the
+/// resources end the enumeration with the points so far. Each point's two
+/// laws are admitted against `work` before they are retained.
+pub(crate) fn comparisons(
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
+) -> Result<Comparisons> {
+    let mut out = Comparisons::default();
+    let mut baseline: Option<Vec<(ModelState, f64)>> = None;
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, legal, work, &mut |plan, work| {
+        match plan {
+            StagedPlan::Omitted(candidate, reason) => {
+                let extra = candidate_heap_bytes(&candidate) + reason.capacity();
+                reserve_selection_entry(&mut out.omitted, extra, work)?;
+                out.omitted.push((candidate, reason));
+                Ok(false)
+            }
+            StagedPlan::Staged(candidate, staged) => {
+                let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a comparison stages one cut")?;
+                match &baseline {
+                    None if candidate.plan.commands.is_empty() => {
+                        baseline = Some(staged.states);
+                        Ok(true)
+                    }
+                    None => Err("the first candidate is not the baseline".into()),
+                    Some(base) => {
+                        let item = std::mem::size_of::<(ModelState, f64)>();
+                        reserve_selection_entry(&mut out.points, (staged.states.len() + base.len()) * item, work)?;
+                        out.points.push(super::kernel::refine::Comparison { action: staged.states, baseline: base.clone() });
+                        Ok(true)
+                    }
+                }
+            }
+        }
+    })?;
+    out.search_ended = ended;
+    out.coverage = coverage;
+    Ok(out)
+}
+
 /// The decision exposure a release serves: the post-submission states of
 /// every legal plan at the cut, each plan's law with weight one. An
 /// enumeration ended by the resources is the release's error.
