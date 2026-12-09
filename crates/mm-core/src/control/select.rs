@@ -991,7 +991,13 @@ pub(crate) fn optimize_live_quotes(
             },
             constraints: &control.constraints,
         };
-        let legal = |plan: &Plan| quote_legal(plan, review_ns);
+        // Executable here: the engine's quote gate, and resting orders and
+        // reachable inventory inside the released lattice (checked before
+        // staging; a refused plan is outside the legal domain).
+        let legal = |candidate: &Candidate| -> Result<()> {
+            quote_legal(&candidate.plan, review_ns)?;
+            check_reachable(&working.propose(inputs, candidate)?)
+        };
         // Executions the ledger has not booked leave the cut's inventory
         // within a known support and no law over it: every plan is valued
         // at each inventory of the support, and its B is the least of them
@@ -1028,57 +1034,35 @@ pub(crate) fn optimize_live_quotes(
             let code = if unknown { OmissionCode::UnvaluedModel } else { OmissionCode::CandidateRejected };
             decision.omissions.push(Omission::text(OmissionSubject::Candidate(candidate.kind), code, reason));
         }
+        // The one selection (`decide::choose`): the plans in the order
+        // valued, the baseline first.
         decision.evaluated.clear();
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
             .map_err(|_| "solver resource exhausted: evaluated plans")?;
-        let mut numerical_unresolved = false;
-        let mut best: Option<(usize, super::decide::Valued, DesiredState)> = None;
-        for (index, valued) in selection.valued.into_iter().enumerate() {
-            let keep = index == 0;
-            // The plan's resting orders and reachable inventory: inside the
-            // released lattice, or the plan is not executable here.
-            let target = if keep {
-                Ok(working.clone())
-            } else {
-                working.propose(inputs, &valued.candidate)
-                    .and_then(|target| check_reachable(&target).map(|()| target))
-            };
-            let target = match target {
-                Ok(target) => target,
-                Err(reason) => {
-                    decision.omissions.push(Omission::text(
-                        OmissionSubject::Candidate(valued.candidate.kind.clone()), OmissionCode::CandidateRejected, reason,
-                    ));
-                    continue;
-                }
-            };
-            let position = decision.evaluated.len();
+        let numerical_unresolved = selection.valued.iter().skip(1)
+            .any(|valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0);
+        for valued in &selection.valued {
             decision.evaluated.push(Evaluated {
                 candidate: valued.candidate.clone(),
-                score: super::decide::advantage_interval(&valued)?,
+                score: super::decide::advantage_interval(valued)?,
                 elapsed_seconds,
             });
-            if keep {
-                continue;
-            }
-            numerical_unresolved |= valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
-            if valued.bound() > 0.0 && best.as_ref().is_none_or(|(_, incumbent, _)| valued.bound() > incumbent.bound()) {
-                best = Some((position, valued, target));
-            }
         }
-        let positive = best.is_some();
+        let positive = selection.choice.is_some();
         // Plans the quote gate, quota or reachable lattice refuse are
         // outside the legal domain: not a gap of the search.
         let search_incomplete = search_ended;
-        let ranking_unproven = best.as_ref().is_some_and(|(position, winner, _)| {
+        let ranking_unproven = selection.choice.is_some_and(|position| {
+            let winner = selection.valued[position].bound();
             search_incomplete || model_unidentified || decision.evaluated.iter().enumerate().any(|(index, candidate)| {
-                index != 0 && index != *position && candidate.score.upper >= winner.bound()
+                index != 0 && index != position && candidate.score.upper >= winner
             })
         });
-        if let Some((position, valued, target)) = best {
+        if let Some(position) = selection.choice {
+            let valued = &selection.valued[position];
             decision.choice = Choice::Candidate(position);
-            decision.desired_state = Some(target);
+            decision.desired_state = Some(working.propose(inputs, &valued.candidate)?);
             decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
             decision.advantage = Some(AdvantageBound {
                 lower_bound: valued.advantage - valued.error,
@@ -1117,6 +1101,8 @@ pub struct LiveScanCoverage {
     pub plans_domain: u64,
     /// Plans the enumeration reached: valued, or omitted with a reason.
     pub plans_visited: u64,
+    /// Plans the quote gate, request quota or reachable lattice refused.
+    pub plans_refused: u64,
     /// Plans valued after the baseline, one- and two-sided.
     pub quantities_valued: u64,
     /// Passive prices of both sides whose every legal size was valued.
@@ -1127,9 +1113,6 @@ pub struct LiveScanCoverage {
     pub budget_ended: bool,
     pub elapsed_ns: u64,
     pub posts: [PostSideCoverage; 2],
-    /// Ticks behind each best through which the cut's depth has a law:
-    /// deeper legal prices are outside the covered domain.
-    pub covered_depth_ticks: [u64; 2],
     /// Two-sided plans valued, and of the domain.
     pub pair_quantities_valued: u64,
     pub pair_quantities_domain: u64,
@@ -1139,18 +1122,20 @@ impl LiveScanCoverage {
     fn of(coverage: &super::decide::Coverage, budget_ended: bool, elapsed_ns: u64) -> Self {
         let post = |side: &super::decide::SideCoverage| PostSideCoverage {
             prices: side.prices, valued: side.valued, no_legal_quantity: side.no_legal_quantity, uncovered: side.uncovered,
+            refused: side.refused, lawless: side.lawless, sizes_beyond_room: side.sizes_beyond_room,
+            covered_depth_ticks: side.covered_depth_ticks,
         };
         Self {
             plans_domain: coverage.plans,
             plans_visited: coverage.visited,
+            plans_refused: coverage.refused,
             quantities_valued: coverage.valued.saturating_sub(1),
             prices_valued: coverage.sides[0].valued.saturating_add(coverage.sides[1].valued),
             prices_uncovered: coverage.sides[0].uncovered.saturating_add(coverage.sides[1].uncovered),
             budget_ended,
             elapsed_ns,
-            posts: [post(&coverage.sides[0]), post(&coverage.sides[1])],
-            // Coverage holds bid 0, ask 1.
-            covered_depth_ticks: [coverage.covered_depth_ticks[1], coverage.covered_depth_ticks[0]],
+            // The report indexes the ask 0, the bid 1; the decision bid 0, ask 1.
+            posts: [post(&coverage.sides[1]), post(&coverage.sides[0])],
             pair_quantities_valued: coverage.pairs_valued,
             pair_quantities_domain: coverage.pairs,
         }
@@ -1171,6 +1156,15 @@ pub struct PostSideCoverage {
     pub no_legal_quantity: u32,
     /// A legal size the enumeration did not reach (deadline or budget).
     pub uncovered: u32,
+    /// A size the quote gate, request quota or reachable lattice refused.
+    pub refused: u32,
+    /// Legal prices inside the covered book with no queue law on the side:
+    /// outside the covered domain.
+    pub lawless: u32,
+    /// Sizes the venue and mandate admit above the inventory room.
+    pub sizes_beyond_room: u64,
+    /// Ticks behind the best through which the side's depth has a law.
+    pub covered_depth_ticks: u64,
 }
 
 /// The support of the inventory at the cut when unbooked executions or
@@ -1516,5 +1510,26 @@ mod tests {
         assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Amend { order_id: 5, total_lots: 2, .. })));
         let winner = &selection.valued[selection.choice.unwrap()];
         assert!((winner.advantage - 0.0038).abs() < 1e-12);
+    }
+
+    /// An Amend's sizes stop at the side's Post capacity added to what the
+    /// order has left: with 1 lot left and capacity 1, 2 lots at most,
+    /// though the inventory room is 3.
+    #[test]
+    fn amend_sizes_stop_at_the_capacity() {
+        let venue = venue(100, 103, &[(100, 5), (103, 3)]);
+        let cut = cut(&venue, 0, vec![resting(5, -1, 103, 1, 0)]);
+        let selection = decide_at(&cut, 3, 8, 1.5, &|_, _| 0.0);
+        assert!(selection.omitted.is_empty());
+        let largest = selection.valued.iter()
+            .filter_map(|plan| match &plan.candidate.kind {
+                CandidateKind::Joint { legs } => legs.iter().filter_map(|leg| match leg {
+                    JointLeg::Amend { total_lots, .. } => Some(*total_lots),
+                    _ => None,
+                }).max(),
+                _ => None,
+            }).max();
+        assert_eq!(largest, Some(2));
+        assert_eq!(selection.coverage.sides[1].sizes_beyond_room, 0);
     }
 }

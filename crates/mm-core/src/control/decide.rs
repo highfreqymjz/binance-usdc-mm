@@ -63,11 +63,15 @@ pub(crate) struct PlanValue {
 
 /// Q(a) of a staged plan read on the release (pure).
 pub(crate) fn score(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<PlanValue> {
-    let immediate = constraints.score(&staged.immediate)?;
+    // Invalid weights are the decision's; a request reward that does not
+    // score is this plan's arithmetic.
+    constraints.validate()?;
+    let immediate = constraints.score(&staged.immediate)
+        .map_err(|reason| format!("Unknown: numerically unresolved: the plan's request reward: {reason}"))?;
     let q = immediate.midpoint() + read.value;
     let truncation = staged.error * read.span;
     if !(q.is_finite() && truncation.is_finite() && truncation >= 0.0) {
-        return Err("plan value is not finite".into());
+        return Err("Unknown: numerically unresolved: the plan's value is not finite".into());
     }
     Ok(PlanValue { q, weights: read.weights, span_error: read.span_error, truncation, rounding: immediate.width() / 2.0 })
 }
@@ -126,6 +130,17 @@ pub(crate) struct SideCoverage {
     pub valued: u32,
     /// Prices with a legal size the enumeration did not reach.
     pub uncovered: u32,
+    /// Prices with a size the quote gate, request quota or reachable
+    /// lattice refused at the cut.
+    pub refused: u32,
+    /// Legal prices inside the covered book without a queue law on the
+    /// side: outside the covered domain.
+    pub lawless: u32,
+    /// Sizes the venue and mandate admit above the inventory room.
+    pub sizes_beyond_room: u64,
+    /// Ticks behind the best through which the side's depth has a law:
+    /// deeper legal prices are outside the covered domain.
+    pub covered_depth_ticks: u64,
 }
 
 /// Coverage of the direct enumeration (§6.1 "evaluated/eligible/uncovered
@@ -140,11 +155,10 @@ pub(crate) struct Coverage {
     /// Two-sided plans of the domain, and of them valued.
     pub pairs: u64,
     pub pairs_valued: u64,
-    /// Ask (0) and bid (1), as the operating report counts them.
+    /// Plans the quote gate, request quota or reachable lattice refused.
+    pub refused: u64,
+    /// Bid (0) and ask (1), as every side index of the decision.
     pub sides: [SideCoverage; 2],
-    /// Ticks behind each best through which the cut's depth has a law:
-    /// legal prices deeper are outside the covered domain.
-    pub covered_depth_ticks: [u64; 2],
 }
 
 /// Candidates not valued, with the reason.
@@ -256,11 +270,13 @@ fn working_order<'a>(cut: &'a ControlInputs<'_>, id: u64, generation: u64) -> Re
 /// The legal sizes at the cut (§6.1): the venue's least order at the price
 /// (tick, lot, minimum quantity and notional, `Contract::minimum_post_lots`;
 /// for an Amend the replacement's total, less the lots the order already
-/// filled) and the mandate's Post capacity per side.
+/// filled) and the mandate's Post capacity per side (for an Amend, added to
+/// the order's remaining lots).
 struct CutSizes<'a, 'b> {
     cut: &'a ControlInputs<'b>,
-    /// Lots the working order of each side has filled.
+    /// Lots the working order of each side has filled, and its remaining.
     filled: [u64; 2],
+    remaining: [u64; 2],
 }
 
 impl SizeRule for CutSizes<'_, '_> {
@@ -268,11 +284,13 @@ impl SizeRule for CutSizes<'_, '_> {
         let price_atoms = price_ticks.checked_mul(self.cut.tick_atoms).ok_or("candidate price overflow")?;
         let least = u64::try_from(self.cut.contract.minimum_post_lots(price_atoms)?)
             .map_err(|_| "negative venue minimum lots")?;
-        if amend {
-            return Ok((least.saturating_sub(self.filled[side]).max(1), u64::MAX));
-        }
         let capacity = if side == 0 { self.cut.bid_lots } else { self.cut.ask_lots };
         let capacity = capacity.map_or(0, |lots| u64::try_from(lots.max(0)).unwrap_or(0));
+        if amend {
+            // The replacement may add the side's Post capacity to what the
+            // order has left.
+            return Ok((least.saturating_sub(self.filled[side]).max(1), self.remaining[side].saturating_add(capacity)));
+        }
         Ok((least, capacity))
     }
 }
@@ -307,25 +325,33 @@ enum StagedPlan {
     Omitted(Candidate, String),
 }
 
-/// Per side, per level of the domain: legal sizes, one-sided plans
-/// reached, one-sided plans valued.
+/// Per side, per level of the domain: legal sizes, and the one-sided plans
+/// reached, valued and refused.
+#[derive(Clone, Copy, Default)]
+struct LevelCount {
+    sizes: u64,
+    reached: u64,
+    valued: u64,
+    refused: u64,
+}
+
 struct LevelTally {
-    counts: [Vec<(u64, u64, u64)>; 2],
+    counts: [Vec<LevelCount>; 2],
 }
 
 impl LevelTally {
     fn new(domain: &CandidateDomain, work: &mut dyn SolverWork) -> Result<Self> {
-        let mut counts: [Vec<(u64, u64, u64)>; 2] = Default::default();
+        let mut counts: [Vec<LevelCount>; 2] = Default::default();
         for (side, levels) in counts.iter_mut().enumerate() {
             let source = &domain.sides[side].levels;
-            super::inventory::reserve_solver_items::<(u64, u64, u64)>(work, source.len())?;
+            super::inventory::reserve_solver_items::<LevelCount>(work, source.len())?;
             levels.try_reserve_exact(source.len()).map_err(|_| "solver resource exhausted: coverage")?;
-            levels.extend(source.iter().map(|level| (level.sizes(), 0, 0)));
+            levels.extend(source.iter().map(|level| LevelCount { sizes: level.sizes(), ..LevelCount::default() }));
         }
         Ok(Self { counts })
     }
 
-    fn level(&mut self, domain: &CandidateDomain, plan: &[RelativeCommand]) -> Option<&mut (u64, u64, u64)> {
+    fn level(&mut self, domain: &CandidateDomain, plan: &[RelativeCommand]) -> Option<&mut LevelCount> {
         let [command] = plan else { return None };
         let (side, improve) = match *command {
             RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => (side, improve_ticks),
@@ -335,19 +361,25 @@ impl LevelTally {
         self.counts[side].get_mut(index)
     }
 
-    fn coverage(&self, coverage: &mut Coverage) {
+    fn coverage(&self, domain: &CandidateDomain, coverage: &mut Coverage) {
         for (side, levels) in self.counts.iter().enumerate() {
-            // The report counts the ask as 0, the bid as 1.
-            let out = &mut coverage.sides[1 - side];
-            for &(sizes, reached, valued) in levels {
+            let out = &mut coverage.sides[side];
+            let source = &domain.sides[side];
+            out.lawless = source.lawless_prices;
+            out.sizes_beyond_room = source.sizes_beyond_room;
+            out.covered_depth_ticks = source.covered_depth_ticks;
+            for count in levels {
                 out.prices += 1;
-                if sizes == 0 {
+                if count.sizes == 0 {
                     out.no_legal_quantity += 1;
-                } else if valued == sizes {
+                } else if count.valued == count.sizes {
                     out.valued += 1;
                 }
-                if reached < sizes {
+                if count.reached < count.sizes {
                     out.uncovered += 1;
+                }
+                if count.refused > 0 {
+                    out.refused += 1;
                 }
             }
         }
@@ -363,7 +395,8 @@ impl LevelTally {
 /// enumeration early, if one did (the plans visited before it stand), and
 /// the coverage. The baseline must be visited.
 fn visit_staged(
-    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
+    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, legal: &dyn Fn(&Candidate) -> Result<()>,
+    work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
@@ -373,22 +406,30 @@ fn visit_staged(
         core.market = law.condition;
         Ok(Observable::of(&ModelState { core, phase: [0; 2] }))
     };
-    let filled = [1i8, -1].map(|side| cut.orders.iter()
-        .find(|order| order.side == side && order.resting && order.remaining_lots > 0)
-        .map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
+    let working = [1i8, -1].map(|side| cut.orders.iter()
+        .find(|order| order.side == side && order.resting && order.remaining_lots > 0));
+    let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
+    let remaining = working.map(|order| order.map_or(0, |order| u64::try_from(order.remaining_lots.max(0)).unwrap_or(0)));
     let observed = observed_at(cut)?;
-    let domain = CandidateDomain::of(&observed, &law.domain, tick, &CutSizes { cut, filled }, work)?;
+    let domain = CandidateDomain::of(&observed, &law.domain, tick, &CutSizes { cut, filled, remaining }, work)?;
+    // The known opportunity: the release's reference plan at this
+    // observation, visited right after the baseline.
+    let known = match known {
+        Some(table) => match super::reference::DecisionKey::of(&observed, tick) {
+            Ok(key) => table.reference.binary_search_by(|(entry, _)| entry.cmp(&key)).ok()
+                .map(|index| table.reference[index].1.as_slice()),
+            Err(_) => None,
+        },
+        None => None,
+    }.unwrap_or(&[]);
     // The other inventories of the support: a plan must be legal at each.
     super::inventory::reserve_solver_items::<CandidateDomain>(work, cuts.len() - 1)?;
     let others = cuts[1..].iter()
-        .map(|other| CandidateDomain::of(&observed_at(other)?, &law.domain, tick, &CutSizes { cut: other, filled }, work))
+        .map(|other| CandidateDomain::of(&observed_at(other)?, &law.domain, tick, &CutSizes { cut: other, filled, remaining }, work))
         .collect::<Result<Vec<_>>>()?;
     let mut coverage = Coverage {
         plans: u64::try_from(domain.count()).unwrap_or(u64::MAX),
         pairs: u64::try_from(domain.count() - 1 - domain.sides[0].count() - domain.sides[1].count()).unwrap_or(u64::MAX),
-        covered_depth_ticks: law.domain.depth.map_or([0; 2], |(queue, limits)| {
-            [0, 1].map(|side| limits[side].min(queue.evidence.depth.len() as u64))
-        }),
         ..Coverage::default()
     };
     let mut tally = LevelTally::new(&domain, work)?;
@@ -402,10 +443,10 @@ fn visit_staged(
     let stage_cuts = cuts.iter().map(|cut| StageCut::new(cut, law.condition, law.phases, work)).collect::<Result<Vec<_>>>()?;
     let mut keep_visited = false;
     let mut ended = None;
-    let result = domain.for_each(work, &mut |plan, work| {
+    let result = domain.for_each_from(known, work, &mut |plan, work| {
         coverage.visited = coverage.visited.saturating_add(1);
         if let Some(level) = tally.level(&domain, plan) {
-            level.1 += 1;
+            level.reached += 1;
         }
         super::inventory::reserve_solver_items::<Change>(work, plan.len())?;
         let changes = materialize(&observed, plan, tick)?;
@@ -422,8 +463,14 @@ fn visit_staged(
         } else if !mandate_admits(cut, &candidate.plan) {
             Some("the request quota or mandate does not admit the plan".to_string())
         } else {
-            legal(&candidate.plan).err()
+            legal(&candidate).err()
         };
+        if omitted.is_some() {
+            coverage.refused = coverage.refused.saturating_add(1);
+            if let Some(level) = tally.level(&domain, plan) {
+                level.refused += 1;
+            }
+        }
         let staged = match omitted {
             Some(reason) => StagedPlan::Omitted(candidate, reason),
             None => {
@@ -463,12 +510,12 @@ fn visit_staged(
                 coverage.pairs_valued = coverage.pairs_valued.saturating_add(1);
             }
             if let Some(level) = tally.level(&domain, plan) {
-                level.2 += 1;
+                level.valued += 1;
             }
         }
         Ok(())
     });
-    tally.coverage(&mut coverage);
+    tally.coverage(&domain, &mut coverage);
     match result {
         Ok(()) => Ok((None, coverage)),
         Err(reason) if keep_visited && (ended.is_some() || exhausted(work)
@@ -481,10 +528,10 @@ fn visit_staged(
 /// every legal plan at the cut, each plan's law with weight one. An
 /// enumeration ended by the resources is the release's error.
 pub(crate) fn exposure(
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, legal, work, &mut |plan, work| {
+    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, legal, work, &mut |plan, work| {
         if let StagedPlan::Staged(_, staged) = plan {
             for staged in staged {
                 let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
@@ -576,8 +623,16 @@ impl Selector {
                 return Err("a plan is not valued at every inventory of the support".into());
             }
             let bounds = values.iter().zip(&self.baseline)
-                .map(|(value, keep)| advantage(value, keep)).collect::<Result<Vec<_>>>()?;
-            least(&bounds)?
+                .map(|(value, keep)| advantage(value, keep)).collect::<Result<Vec<_>>>()
+                .and_then(|bounds| least(&bounds));
+            match bounds {
+                Ok(bounds) => bounds,
+                // The plan's arithmetic only: it is not valued.
+                Err(reason) => {
+                    self.omit(candidate, format!("Unknown: numerically unresolved: {reason}"), work)?;
+                    return Ok(false);
+                }
+            }
         };
         reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
         self.selection.valued.push(Valued { candidate, advantage, error });
@@ -597,7 +652,7 @@ pub(crate) fn decide(
     cut: &ControlInputs<'_>,
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
-    legal: &dyn Fn(&Plan) -> Result<()>,
+    legal: &dyn Fn(&Candidate) -> Result<()>,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
     decide_over_support(std::slice::from_ref(cut), law, table, legal, work)
@@ -611,16 +666,19 @@ pub(crate) fn decide_over_support(
     cuts: &[ControlInputs<'_>],
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
-    legal: &dyn Fn(&Plan) -> Result<()>,
+    legal: &dyn Fn(&Candidate) -> Result<()>,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
-    if cuts.iter().any(|other| other.tick_atoms != table.tick_atoms || other.now_ns != cut.now_ns) {
+    if cuts.iter().any(|other| other.tick_atoms != table.tick_atoms) {
         return Err("Unknown: the released value table uses another tick".into());
+    }
+    if cuts.iter().any(|other| other.now_ns != cut.now_ns) {
+        return Err("the inventories of an unbooked support are cuts of different times".into());
     }
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
-    let (ended, coverage) = visit_staged(cuts, law, legal, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), legal, work, &mut |plan, work| {
         match plan {
             StagedPlan::Omitted(candidate, reason) => {
                 selector.omit(candidate, reason, work)?;
@@ -999,5 +1057,45 @@ mod tests {
             assert_eq!(unique, exhaustive(&observed, 3));
             assert_eq!(count, plans.len() as u128);
         }
+    }
+
+    /// §6.1 "incumbent/known opportunity first": a known pair is visited
+    /// right after the baseline and not again; the domain is unchanged. A
+    /// known plan outside the domain changes nothing.
+    #[test]
+    fn known_opportunity_first() {
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let observed = Observable::of(&state);
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
+        let mut work = usize::MAX;
+        let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
+        let visit = |known: &[RelativeCommand]| {
+            let mut plans: Vec<Vec<RelativeCommand>> = Vec::new();
+            let mut budget = usize::MAX;
+            candidates.for_each_from(known, &mut budget, &mut |plan, _| {
+                plans.push(plan.to_vec());
+                Ok(())
+            }).unwrap();
+            plans
+        };
+        let plain = visit(&[]);
+        let known = [
+            RelativeCommand::Post { side: 0, improve_ticks: 1, lots: 1 },
+            RelativeCommand::Post { side: 1, improve_ticks: 1, lots: 3 },
+        ];
+        let first = visit(&known);
+        assert_eq!(first[1], known.to_vec());
+        assert_eq!(first.len(), plain.len());
+        assert_eq!(first.iter().cloned().collect::<BTreeSet<_>>(), plain.iter().cloned().collect::<BTreeSet<_>>());
+        // Outside the domain (4 lots exceed the mandate's 3): the plain order.
+        let outside = [RelativeCommand::Post { side: 1, improve_ticks: 0, lots: 4 }];
+        assert_eq!(visit(&outside), plain);
+        // Crossing prices (bid 103, ask 101) are not a plan.
+        let crossing = [
+            RelativeCommand::Post { side: 0, improve_ticks: 3, lots: 1 },
+            RelativeCommand::Post { side: 1, improve_ticks: 3, lots: 1 },
+        ];
+        assert_eq!(visit(&crossing), plain);
     }
 }

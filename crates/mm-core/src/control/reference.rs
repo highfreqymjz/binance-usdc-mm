@@ -246,6 +246,15 @@ pub(crate) struct SideDomain {
     /// levels from the deepest, then the best and the prices inside the
     /// spread.
     pub levels: Vec<Level>,
+    /// Outside the covered domain (§6.1 "覆盖外候选明确记录"): legal
+    /// prices behind the best inside the covered book whose depth has no
+    /// queue evidence on this side, and the deepest distance behind the
+    /// best that has it (deeper legal prices are uncovered too).
+    pub lawless_prices: u32,
+    pub covered_depth_ticks: u64,
+    /// Sizes the venue and mandate admit above the inventory room, summed
+    /// over the prices (saturating).
+    pub sizes_beyond_room: u64,
 }
 
 impl SideDomain {
@@ -314,9 +323,13 @@ impl CandidateDomain {
                 inside < 0 && (distance > depth.len() as u64
                     || queue.is_none_or(|queue| queue.depth_rates(side, distance).is_err()))
             });
+            let lawful = |evidence: &super::model::DepthLevelEvidence| {
+                evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0
+            };
+            out.lawless_prices = u32::try_from(depth.iter().filter(|evidence| !lawful(evidence)).count()).unwrap_or(u32::MAX);
+            out.covered_depth_ticks = depth.iter().rposition(lawful).map_or(0, |index| index as u64 + 1);
             let deep = depth.iter().enumerate().rev().filter_map(|(index, evidence)| {
-                (evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0)
-                    .then_some(-((index + 1) as i64))
+                lawful(evidence).then_some(-((index + 1) as i64))
             });
             let prices: Vec<i64> = tracked.into_iter().chain(deep).chain(0..spread).collect();
             super::inventory::reserve_solver_items::<Level>(work, prices.len())?;
@@ -324,7 +337,11 @@ impl CandidateDomain {
             for improve_ticks in prices {
                 let Ok(price_ticks) = price(best, side, improve_ticks) else { continue };
                 let (least, most) = sizes.sizes(side, price_ticks, amend)?;
-                out.levels.push(Level { improve_ticks, price_ticks, minimum: least.max(1), maximum: most.min(room) });
+                let minimum = least.max(1);
+                if most > room {
+                    out.sizes_beyond_room = out.sizes_beyond_room.saturating_add(most - room.max(minimum - 1));
+                }
+                out.levels.push(Level { improve_ticks, price_ticks, minimum, maximum: most.min(room) });
             }
         }
         Ok(Self { sides })
@@ -369,9 +386,44 @@ impl CandidateDomain {
         &self, work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
+        self.for_each_from(&[], work, visit)
+    }
+
+    /// `for_each` visiting `known` (a known opportunity: the reference
+    /// policy's plan at this observation) right after the baseline, when
+    /// the domain holds it, and skipping it in its own place (§6.1
+    /// "incumbent/known opportunity first"): the order changes, never the
+    /// domain.
+    pub(crate) fn for_each_from(
+        &self, known: &[RelativeCommand], work: &mut dyn SolverWork,
+        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
+    ) -> Result<()> {
         work.charge(1)?;
         visit(&[], work)?;
+        let crosses = |plan: &[RelativeCommand]| match plan {
+            [RelativeCommand::Post { side: 0, .. } | RelativeCommand::Amend { side: 0, .. },
+             RelativeCommand::Post { side: 1, .. } | RelativeCommand::Amend { side: 1, .. }] => {
+                let level = |command: RelativeCommand| match command {
+                    RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => {
+                        self.sides[side].levels.iter().find(|level| level.improve_ticks == improve_ticks).map(|level| level.price_ticks)
+                    }
+                    RelativeCommand::Cancel { .. } => None,
+                };
+                matches!((level(plan[0]), level(plan[1])), (Some(bid), Some(ask)) if bid >= ask)
+            }
+            _ => false,
+        };
+        let first = !known.is_empty() && known.len() <= 2 && self.admits(known) && !crosses(known)
+            && known.iter().map(|command| command.side()).collect::<Vec<_>>().windows(2).all(|pair| pair[0] < pair[1]);
+        if first {
+            work.charge(1)?;
+            visit(known, work)?;
+        }
+        let skip = |plan: &[RelativeCommand]| first && plan == known;
         for (command, _) in self.sides[0].options(0).chain(self.sides[1].options(1)) {
+            if skip(std::slice::from_ref(&command)) {
+                continue;
+            }
             work.charge(1)?;
             visit(std::slice::from_ref(&command), work)?;
         }
@@ -381,6 +433,9 @@ impl CandidateDomain {
                 if let (Some(bid_price), Some(ask_price)) = (bid_price, ask_price)
                     && bid_price >= ask_price
                 {
+                    continue;
+                }
+                if skip(&[bid, ask]) {
                     continue;
                 }
                 visit(&[bid, ask], work)?;
