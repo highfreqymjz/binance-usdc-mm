@@ -25,7 +25,18 @@
 //! interpolation errors) is nonnegative, every Funding jump's reward does
 //! not fall, and every switch value r + wᵀG does not fall. Then
 //! δV' = L'δV + ρ with δV(0) ≥ 0 gives V^π' ≥ V^π on every row at every
-//! time. Otherwise π is kept.
+//! time. A proposal whose residual is not nonnegative everywhere is kept
+//! only if the full re-evaluation (`full_improvement`) shows, at the
+//! band's start, a meaningful improvement and no degradation beyond the
+//! numerical error; otherwise π is kept.
+//!
+//! Seed order (§5.3): observations holding inventory (passive exits,
+//! Keep/Cancel/Amend) first, the reference re-evaluated, then flat ones
+//! (Post, both sides); an accepted entry restarts the order. When no
+//! single proved step is left, the paired proposal — the best exits,
+//! re-evaluated, then the best entries under that value — is judged as a
+//! whole by the full re-evaluation (a first leg that loses can belong to a
+//! complete turnover that gains).
 
 use super::interval::Interval;
 use super::inventory::SolverWork;
@@ -154,6 +165,8 @@ pub(crate) struct PublishedPiece {
     pub interpolation_error: f64,
     /// Span bound of the reward enclosures' effect anywhere in the piece.
     pub enclosure: f64,
+    /// Sparse work its value solve took (the cap of its forward dual).
+    pub solve_work: usize,
 }
 
 /// The published release: the ordinary representation, its rows and
@@ -177,9 +190,12 @@ pub(crate) struct ValueRead {
     pub value: f64,
     pub weights: Vec<(usize, f64)>,
     pub span_error: f64,
-    /// Span of the values over the available rows at the nodes read: a
-    /// mass e of the state law that is not resolved moves the read by at
-    /// most e times it.
+    /// Span of the values over the available rows at the nodes read
+    /// (USDC). A compressed or unresolved state law moves the read by at
+    /// most (L1 probability error)·span/2 (maintainer 12-09): the L1 error
+    /// is dimensionless and kept apart from the value's span error; an
+    /// unresolved mass e renormalized away is an L1 error of 2e, so e·span.
+    /// Counted once in ε_num, by the reader of the plan's law.
     pub span: f64,
 }
 
@@ -517,6 +533,7 @@ fn propagate(
                     nodes
                 }
             };
+            let remaining = work.remaining();
             let values = evaluate(&Segment {
                 rows, terminal: &terminal.values, terminal_span_error: terminal.span_error,
                 terminal_available: Some(&terminal.available), nodes: &nodes, budget,
@@ -529,7 +546,8 @@ fn propagate(
                 let spacing = values.nodes.windows(2).map(|pair| pair[1].seconds - pair[0].seconds).fold(0.0, f64::max);
                 let error = interpolation_span_error(rows, &finite, spacing, &values.available)?;
                 debug_assert!(error <= interpolation * (1.0 + 1e-9) || spacing == seconds);
-                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure });
+                let solve_work = remaining.saturating_sub(work.remaining());
+                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, solve_work });
             }
             terminal = next;
         }
@@ -619,6 +637,8 @@ struct Evaluated {
     representatives: Representatives,
     bands: Vec<Band>,
     pieces: Vec<PublishedPiece>,
+    /// The proposal weights of every band (`all_occupancy`), on first use.
+    weights: std::cell::OnceCell<Vec<Option<Vec<f64>>>>,
 }
 
 /// Rows of every band on one representation. Each band's build may reach
@@ -660,7 +680,7 @@ fn ordinary_values(
         pieces.extend(band_pieces);
         terminal = next;
     }
-    Ok(Evaluated { representatives, bands, pieces })
+    Ok(Evaluated { representatives, bands, pieces, weights: std::cell::OnceCell::new() })
 }
 
 /// Records the observation a reaction policy is asked about; reacts Keep.
@@ -751,7 +771,9 @@ fn economic_split(
                             if !(gap * seconds > inputs.budget) {
                                 continue;
                             }
-                            let gain = seconds * gap * (left * right / total).sqrt();
+                            // Resource choice: the value moved per unit of the
+                            // rebuild it costs (the leaf's integration points).
+                            let gain = seconds * gap * (left * right / total).sqrt() / points.len() as f64;
                             if best.is_none_or(|(previous, ..)| gain > previous) {
                                 best = Some((gain, index, axis, boundary));
                             }
@@ -772,8 +794,42 @@ fn economic_split(
 /// rows are returned (with their flux) for the representation to take in
 /// before any comparison: the rows are extended on demand, never valued
 /// by a guess.
+/// The seed order of §5.3: observations holding inventory (passive exits,
+/// Keep/Cancel/Amend) are improved first and the reference re-evaluated;
+/// only then the flat observations (Post, both sides) are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Inventory,
+    Entry,
+}
+
+impl Stage {
+    fn holds(self, key: &DecisionKey) -> bool {
+        match self {
+            Self::Inventory => key.inventory != 0,
+            Self::Entry => key.inventory == 0,
+        }
+    }
+}
+
+/// `strict`: a plan replaces the current one only if it beats it by more
+/// than the error of the difference (a proposal for the residual proof).
+/// Not strict: the best plan of each observation of the stage, even when
+/// it does not beat the current one (the exit half of a paired entry/exit
+/// proposal, judged only by the full re-evaluation).
+///
+/// Weights (maintainer 12-09, "实际到达流量权重"): an observation reached
+/// from row i's integration point z through mark m weighs
+/// O_i·(ω_z/W_i)·rate·p — O_i the row's expected occupancy in the band
+/// under π from the cut's exposure (`band_occupancy`), so rows count by
+/// how often π actually arrives there. An observation that no occupied row
+/// reaches (π never arrives; it can matter only to a paired proposal) is
+/// weighed by its rows' own conditional point law. Either way the hidden
+/// states of one observation are integrated before the plan is chosen
+/// (`common_action`).
 fn improved(
-    inputs: &ReleaseInputs<'_>, band: usize, evaluated: &Evaluated, work: &mut dyn SolverWork,
+    inputs: &ReleaseInputs<'_>, band: usize, evaluated: &Evaluated, occupancy: Option<&[f64]>, stage: Stage, strict: bool,
+    work: &mut dyn SolverWork,
 ) -> Result<(ReferencePolicy, Vec<(ModelState, f64)>)> {
     let mut outside = Vec::new();
     let economics = inputs.economics;
@@ -784,9 +840,11 @@ fn improved(
     let node = piece.values.nodes.len() - 1;
     let values = &piece.values;
     let span_error = values.nodes[node].span_error;
-    // Per observation: per plan, (Σ flux·Q, Σ flux·error, occurrences).
-    let mut scores: BTreeMap<DecisionKey, BTreeMap<Vec<RelativeCommand>, (f64, f64, usize)>> = BTreeMap::new();
-    let mut occurrences: BTreeMap<DecisionKey, usize> = BTreeMap::new();
+    // Per observation: per plan (index in first-seen legal order), the
+    // integrated scores weighed by occupancy flux and by the fallback
+    // point law; the observation's occurrences and occupancy flux.
+    let mut scores: BTreeMap<DecisionKey, (BTreeMap<Vec<RelativeCommand>, usize>, Vec<[Integrated; 2]>)> = BTreeMap::new();
+    let mut occurrences: BTreeMap<DecisionKey, (usize, f64)> = BTreeMap::new();
     let mut events = Vec::new();
     for (row, leaf) in evaluated.representatives.leaves.iter().enumerate() {
         if !values.available[row] {
@@ -804,6 +862,7 @@ fn improved(
                     if flux == 0.0 {
                         continue;
                     }
+                    let reached = occupancy.map_or(0.0, |occupancy| occupancy[row] * flux);
                     let recorder = Recorder(RefCell::new(None));
                     mark_successor(state, mark, &recorder, economics)?;
                     let Some(observed) = recorder.0.into_inner() else { continue };
@@ -811,8 +870,13 @@ fn improved(
                         continue;
                     }
                     let key = DecisionKey::of(&observed, tick)?;
-                    *occurrences.entry(key).or_insert(0) += 1;
-                    let entry = scores.entry(key).or_default();
+                    if !stage.holds(&key) {
+                        continue;
+                    }
+                    let seen = occurrences.entry(key).or_insert((0, 0.0));
+                    seen.0 += 1;
+                    seen.1 += reached;
+                    let (index, entry) = scores.entry(key).or_default();
                     // An observation of the model state carries no displayed
                     // level behind the best but its own order's: a reaction
                     // there has no depth law (`Domain::depth_at_cut`).
@@ -827,10 +891,15 @@ fn improved(
                             }
                             Reaction::Unavailable => return Ok(()),
                         };
-                        let slot = entry.entry(plan.to_vec()).or_insert((0.0, 0.0, 0));
-                        slot.0 += flux * q;
-                        slot.1 += flux * error;
-                        slot.2 += 1;
+                        let position = *index.entry(plan.to_vec()).or_insert_with(|| {
+                            entry.push([Integrated::default(); 2]);
+                            entry.len() - 1
+                        });
+                        for (slot, weight) in entry[position].iter_mut().zip([reached, flux]) {
+                            slot.q += weight * q;
+                            slot.error += weight * error;
+                            slot.seen += 1;
+                        }
                         Ok(())
                     })?;
                 }
@@ -842,24 +911,137 @@ fn improved(
     if !outside.is_empty() {
         return Ok((next, outside));
     }
-    for (key, plans) in scores {
-        let count = occurrences[&key];
-        let complete: Vec<(&Vec<RelativeCommand>, &(f64, f64, usize))> =
-            plans.iter().filter(|(_, (_, _, seen))| *seen == count).collect();
+    for (key, (index, integrated)) in scores {
+        let (count, reached) = occurrences[&key];
+        let weighing = usize::from(reached <= 0.0);
+        let plans: Vec<Integrated> = integrated.iter().map(|pair| pair[weighing]).collect();
         let present = current.decisions.get(&key).cloned().unwrap_or_default();
-        let Some(&(_, &(base, base_error, _))) = complete.iter().find(|(plan, _)| **plan == present) else { continue };
-        let best = complete.iter().copied()
-            .filter(|(_, (q, error, _))| q - error > base + base_error)
-            .max_by(|a, b| (a.1.0 - a.1.1).total_cmp(&(b.1.0 - b.1.1)));
-        if let Some((plan, _)) = best {
-            if plan.is_empty() {
-                next.decisions.remove(&key);
-            } else {
-                next.decisions.insert(key, plan.clone());
-            }
+        let Some(&present_index) = index.get(&present) else { continue };
+        let Some(chosen) = common_action(&plans, present_index, count, strict) else { continue };
+        let Some((plan, _)) = index.iter().find(|(_, position)| **position == chosen) else { continue };
+        if plan.is_empty() {
+            next.decisions.remove(&key);
+        } else {
+            next.decisions.insert(key, plan.clone());
         }
     }
     Ok((next, outside))
+}
+
+/// Expected occupancy (seconds) of every row during each band under the
+/// bands' references, forward from the cut's decision exposure, in one
+/// pass: each band (`value::occupancy`, the dual of the value
+/// propagation, with its hold/drop tails) and each Funding settlement (its
+/// normalized successor law) moves the law. The weights of `improved`,
+/// computed once per evaluation. Their work is capped by the sparse work
+/// the same pieces' value solves actually took (`PublishedPiece::
+/// solve_work`): the dual of a solve is not given more than the solve. A
+/// band whose forward law does not complete within it, and every later
+/// band, has None: its proposals use the conditional point law instead
+/// (weights rank proposals only; acceptance is proved separately).
+fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork) -> Result<Vec<Option<Vec<f64>>>> {
+    let tick = inputs.economics.tick_atoms;
+    let n = evaluated.representatives.leaves.len();
+    let mut out = vec![None; evaluated.bands.len()];
+    let mut law = vec![0.0; n];
+    for (state, weight) in inputs.exposure {
+        if let Projection::Leaf(row) = evaluated.representatives.project(state, tick)? {
+            law[row] += weight;
+        }
+    }
+    let total: f64 = law.iter().sum();
+    if !(total > 0.0) {
+        return Ok(out);
+    }
+    for mass in &mut law {
+        *mass /= total;
+    }
+    let mut cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0usize, usize::saturating_add);
+    let rows_points = points(&evaluated.representatives);
+    for (index, range) in evaluated.bands.iter().enumerate() {
+        let mut occupied = vec![0.0; n];
+        let mut at = range.start_ns;
+        let mut stops: Vec<(u64, Option<FundingSettlement>)> = inputs.funding.iter()
+            .filter(|settlement| settlement.at_ns > range.start_ns && settlement.at_ns <= range.end_ns)
+            .map(|settlement| (settlement.at_ns, Some(*settlement))).collect();
+        stops.push((range.end_ns, None));
+        for (until, settlement) in stops {
+            if until > at {
+                let mut before = cap;
+                let forward = super::value::occupancy(&range.rows, &law, (until - at) as f64 / 1e9, cap, &mut before)?;
+                if !forward.complete {
+                    return Ok(out);
+                }
+                let used = cap - before;
+                work.charge(used)?;
+                cap = before;
+                for (sum, add) in occupied.iter_mut().zip(&forward.occupancy) {
+                    *sum += add;
+                }
+                law = forward.law;
+                at = until;
+            }
+            if let Some(settlement) = settlement {
+                let (_, successors) = funding_jump(&rows_points, inputs.contract, Interval::point(settlement.point_rate), inputs.economics.constraints)?;
+                let mut moved = vec![0.0; n];
+                for (row, mass) in law.iter().enumerate() {
+                    match successors.get(row).filter(|list| !list.is_empty()) {
+                        Some(list) => for &(target, weight) in list {
+                            moved[target] += mass * weight;
+                        },
+                        None => moved[row] += mass,
+                    }
+                }
+                law = moved;
+            }
+        }
+        out[index] = Some(occupied);
+    }
+    Ok(out)
+}
+
+/// The cached weights of one evaluation (computed on first use).
+fn weights<'a>(inputs: &ReleaseInputs<'_>, evaluated: &'a Evaluated, band: usize, work: &mut dyn SolverWork) -> Result<Option<&'a [f64]>> {
+    if evaluated.weights.get().is_none() {
+        let computed = all_occupancy(inputs, evaluated, work)?;
+        let _ = evaluated.weights.set(computed);
+    }
+    Ok(evaluated.weights.get().and_then(|all| all.get(band)).and_then(|band| band.as_deref()))
+}
+
+/// One plan's score at one observation, integrated over every hidden
+/// state (integration point and mark) that gives the observation: Σ weight·Q,
+/// Σ weight·error, and the number of hidden states it was valued at.
+#[derive(Clone, Copy, Debug, Default)]
+struct Integrated {
+    q: f64,
+    error: f64,
+    seen: usize,
+}
+
+/// The one common action of an observation history (maintainer 12-09):
+/// integrate over the hidden states first, then maximize — max E[Q], never
+/// E[max Q] (a maximum per hidden state the Trader cannot see). Only plans
+/// valued at every hidden state (`count`) compete. Strict: a plan must beat
+/// the present one beyond both errors and is ranked by Q − error; not
+/// strict: the largest Q, the present plan included. Ties go to the first
+/// in the stable legal order (`plans` is in first-enumerated order).
+fn common_action(plans: &[Integrated], present: usize, count: usize, strict: bool) -> Option<usize> {
+    let base = plans.get(present)?;
+    if base.seen != count {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for (i, plan) in plans.iter().enumerate() {
+        if plan.seen != count || (strict && !(plan.q - plan.error > base.q + base.error)) {
+            continue;
+        }
+        let score = if strict { plan.q - plan.error } else { plan.q };
+        if best.is_none_or(|(_, top)| score > top) {
+            best = Some((i, score));
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 enum Reaction {
@@ -951,6 +1133,163 @@ fn improvement_split(
         Some(failure) => nodes.iter().filter(|(at, proven)| *proven && *at < failure).map(|(at, _)| *at).max(),
     };
     Ok(split.filter(|&split| split > range.start_ns))
+}
+
+/// A piece's values at `seconds` remaining inside it: its node there, or
+/// the linear interpolant between the neighbouring nodes, with the span
+/// error of the read.
+fn read_piece(piece: &PublishedPiece, seconds: f64) -> (Vec<f64>, f64) {
+    let nodes = &piece.values.nodes;
+    let upper = nodes.partition_point(|node| node.seconds < seconds).min(nodes.len() - 1);
+    let right = &nodes[upper];
+    if right.seconds == seconds || upper == 0 {
+        return (right.values.clone(), right.span_error);
+    }
+    let left = &nodes[upper - 1];
+    let fraction = (seconds - left.seconds) / (right.seconds - left.seconds);
+    let values: Vec<f64> = left.values.iter().zip(&right.values).map(|(a, b)| a + fraction * (b - a)).collect();
+    let rounding = 4.0 * EPS * values.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+    (values, left.span_error.max(right.span_error) + piece.interpolation_error + rounding)
+}
+
+/// The full re-evaluation of §5.3 on one band: `proposed` differs from
+/// `current` only by the band's reference, on the same frozen points,
+/// calendar and terminal, so δV = V' − V vanishes at the band's end. The
+/// tables are centered; recentered on a common anchor a, Δ = CV' − CV =
+/// δV − δV(a)1 is read at every node of either table (both piecewise
+/// linear between them), and c = δV(a) solves
+///
+///   c' = (L'Δ)(a) + ρ(a),   ρ = b' − b + (L' − L)V,
+///
+/// (L'1 = 0, so only centered values enter), integrated exactly on the
+/// affine pieces with the read errors carried: |g − ĝ| ≤ dep'_a(E' + E) +
+/// (dep'_a + dep_a)E. A Funding jump is a normalized nonnegative law both
+/// tables share with the same reward, so δV(t⁻) lies in the range of
+/// δV(t⁺). The comparison is at one time, the band's start where π'
+/// takes over (§5.3 "同一时间"; a first leg that costs makes δV < 0 just
+/// before any switch, so later times are not the comparison): accepted
+/// when no available row can degrade beyond its error
+/// (δ̂ + c_lo + E' + E ≥ 0) and some row improves beyond it
+/// (δ̂ + c_lo − E' − E > 0). Earlier bands keep their policy and e^{sL} is
+/// positive, so the band start's bound carries to them. No coverage may be
+/// lost: every row available before stays available.
+fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work: &mut dyn SolverWork) -> Result<bool> {
+    let n = current.representatives.leaves.len();
+    if proposed.representatives.leaves.len() != n || proposed.bands.len() != current.bands.len() {
+        return Ok(false);
+    }
+    let range = &current.bands[band];
+    let other = &proposed.bands[band];
+    if (other.start_ns, other.end_ns) != (range.start_ns, range.end_ns) {
+        return Ok(false);
+    }
+    let (old_rows, new_rows) = (midpoint(&range.rows), midpoint(&other.rows));
+    let pieces = |evaluated: &Evaluated| -> Vec<PublishedPiece> {
+        evaluated.pieces.iter().filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns).cloned().collect()
+    };
+    let (old_pieces, new_pieces) = (pieces(current), pieces(proposed));
+    if old_pieces.len() != new_pieces.len() || old_pieces.is_empty()
+        || old_pieces.iter().zip(&new_pieces).any(|(a, b)| (a.start_ns, a.end_ns) != (b.start_ns, b.end_ns))
+    {
+        return Ok(false);
+    }
+    let available: Vec<bool> = (0..n).map(|i| old_pieces.iter().all(|piece| piece.values.available[i])).collect();
+    if (0..n).any(|i| available[i] && new_pieces.iter().any(|piece| !piece.values.available[i]))
+        || (0..n).any(|i| available[i] && (new_rows.status[i] != RowStatus::Built || old_rows.status[i] != RowStatus::Built))
+    {
+        return Ok(false);
+    }
+    // The anchor: an available row closed in both row sets with the least
+    // departure, so the read errors widen c's interval the least.
+    let closed = |rows: &JointRows, i: usize| rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().all(|&j| available[j]);
+    let Some(anchor) = (0..n).filter(|&i| available[i] && closed(&old_rows, i) && closed(&new_rows, i))
+        .min_by(|&a, &b| (old_rows.diagonal[b] + new_rows.diagonal[b]).total_cmp(&(old_rows.diagonal[a] + new_rows.diagonal[a])))
+    else {
+        return Ok(false);
+    };
+    let departure = |rows: &JointRows| -rows.diagonal[anchor];
+    let (old_departure, new_departure) = (departure(&old_rows), departure(&new_rows));
+    let flow = |rows: &JointRows, values: &[f64]| -> (f64, f64) {
+        let mut sum = 0.0;
+        let mut magnitude = 0.0;
+        for entry in rows.row_start[anchor]..rows.row_start[anchor + 1] {
+            let term = rows.rate[entry] * (values[rows.column[entry]] - values[anchor]);
+            sum += term;
+            magnitude += term.abs();
+        }
+        (sum, magnitude)
+    };
+    let reward_gap = new_rows.reward[anchor].midpoint() - old_rows.reward[anchor].midpoint();
+    let (mut c_low, mut c_high) = (0.0_f64, 0.0_f64);
+    let mut start: Option<(Vec<f64>, f64)> = None;
+    // δV just after the previous piece's start, per row (lower, upper).
+    let mut after: Option<(f64, f64)> = None;
+    for (old, new) in old_pieces.iter().zip(&new_pieces) {
+        if let Some((low, high)) = after.take() {
+            // A calendar jump between pieces: δV(t⁻) in the range of δV(t⁺).
+            (c_low, c_high) = (low, high);
+        }
+        let mut grid: Vec<f64> = old.values.nodes.iter().chain(&new.values.nodes).map(|node| node.seconds).collect();
+        grid.sort_by(f64::total_cmp);
+        grid.dedup();
+        work.charge(grid.len().saturating_mul(n + old_rows.column.len() / n.max(1) + 1))?;
+        let mut previous: Option<(f64, f64, f64)> = None;
+        let mut last = (0.0_f64, 0.0_f64);
+        for &seconds in &grid {
+            let (old_values, old_error) = read_piece(old, seconds);
+            let (new_values, new_error) = read_piece(new, seconds);
+            let delta: Vec<f64> = (0..n).map(|j| {
+                (new_values[j] - new_values[anchor]) - (old_values[j] - old_values[anchor])
+            }).collect();
+            let (new_flow, new_magnitude) = flow(&new_rows, &delta);
+            let (plus, plus_magnitude) = flow(&new_rows, &old_values);
+            let (minus, minus_magnitude) = flow(&old_rows, &old_values);
+            let g = new_flow + reward_gap + plus - minus;
+            let g_error = new_departure * (old_error + new_error) + (new_departure + old_departure) * old_error
+                + gamma(old_rows.row_start[anchor + 1] - old_rows.row_start[anchor] + new_rows.row_start[anchor + 1] - new_rows.row_start[anchor] + 4)
+                    * (new_magnitude + plus_magnitude + minus_magnitude + reward_gap.abs());
+            if let Some((before, before_g, before_error)) = previous {
+                let width = seconds - before;
+                let integral = width * (before_g + g) / 2.0;
+                // Between the grid points the true values leave the linear
+                // reads by at most each piece's interpolation error I (a
+                // read at a node carries none of it): |g − ĝ| gains
+                // dep'_a(I' + I) + (dep'_a + dep_a)·I.
+                let interpolation = new_departure * (new.interpolation_error + old.interpolation_error)
+                    + (new_departure + old_departure) * old.interpolation_error;
+                let slack = width * (before_error.max(g_error) + interpolation)
+                    + 4.0 * EPS * (integral.abs() + c_low.abs().max(c_high.abs()));
+                c_low += integral - slack;
+                c_high += integral + slack;
+            }
+            previous = Some((seconds, g, g_error));
+            let error = old_error + new_error;
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for j in (0..n).filter(|&j| available[j]) {
+                low = low.min(delta[j] + c_low - error);
+                high = high.max(delta[j] + c_high + error);
+            }
+            last = (low, high);
+            start = Some((delta, error));
+        }
+        after = Some(last);
+    }
+    // The comparison point: the band's start, where π' takes over.
+    let Some((delta, error)) = start else { return Ok(false) };
+    let mut improved_somewhere = false;
+    for j in (0..n).filter(|&j| available[j]) {
+        // Conservative: c's whole interval counts against the row.
+        if delta[j] + c_low + error < 0.0 {
+            return Ok(false);
+        }
+        improved_somewhere |= delta[j] + c_low - error > 0.0;
+    }
+    Ok(improved_somewhere)
+}
+
+fn gamma(terms: usize) -> f64 {
+    let k = terms as f64 * EPS;
+    k / (1.0 - k)
 }
 
 /// Build the release (module doc).
@@ -1059,11 +1398,68 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     };
     refine_economics(&mut disposal, &mut evaluated, &ranges, work)?;
     let mut improvements = 0;
-    // Bands not improvable on the current representation.
+    // §5.3 seed order: inventory observations first, then flat ones; an
+    // accepted entry reaches new inventory states, so the order restarts.
+    let mut stage = Stage::Inventory;
+    // Bands not improvable on the current representation in this stage,
+    // and bands whose paired entry/exit proposal was already judged.
     let mut settled_bands = vec![false; ranges.len()];
+    let mut paired = vec![false; ranges.len()];
     loop {
-        let Some(band) = settled_bands.iter().position(|settled| !settled) else { break };
-        let (proposal, outside) = match improved(inputs, band, &evaluated, work) {
+        let Some(band) = settled_bands.iter().position(|settled| !settled) else {
+            if stage == Stage::Inventory {
+                stage = Stage::Entry;
+                settled_bands = vec![false; ranges.len()];
+                continue;
+            }
+            // No single proved step is left: the paired proposal (§5.3
+            // "首腿为负但完整周转可能为正"): the best exits, re-evaluated,
+            // then the best entries under that value, judged as a whole
+            // by the full re-evaluation against the incumbent.
+            let Some(band) = paired.iter().position(|tried| !tried) else { break };
+            paired[band] = true;
+            let attempt = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
+                let occupancy = weights(inputs, &evaluated, band, work)?;
+                let (exits, outside) = improved(inputs, band, &evaluated, occupancy, Stage::Inventory, false, work)?;
+                if !outside.is_empty() || exits == ranges[band].2 {
+                    return Ok(None);
+                }
+                let mut exit_ranges = ranges.clone();
+                exit_ranges[band].2 = exits;
+                let (_, with_exits) = evaluate_bands(frozen(&evaluated.representatives), &exit_ranges, Some(&disposal), work)?;
+                if with_exits.representatives.leaves.len() != evaluated.representatives.leaves.len() {
+                    return Ok(None);
+                }
+                let occupancy = weights(inputs, &with_exits, band, work)?;
+                let (pair, outside) = improved(inputs, band, &with_exits, occupancy, Stage::Entry, true, work)?;
+                if !outside.is_empty() || pair == exit_ranges[band].2 {
+                    return Ok(None);
+                }
+                let mut pair_ranges = ranges.clone();
+                pair_ranges[band].2 = pair;
+                let (next_disposal, next) = evaluate_bands(frozen(&evaluated.representatives), &pair_ranges, Some(&disposal), work)?;
+                Ok(full_improvement(&evaluated, &next, band, work)?.then_some((next_disposal, next, pair_ranges)))
+            })();
+            match attempt {
+                Ok(Some((next_disposal, next, next_ranges))) => {
+                    disposal = next_disposal;
+                    evaluated = next;
+                    ranges = next_ranges;
+                    improvements += 1;
+                    refine_economics(&mut disposal, &mut evaluated, &ranges, work)?;
+                    stage = Stage::Inventory;
+                    settled_bands = vec![false; ranges.len()];
+                    paired = vec![false; ranges.len()];
+                }
+                Ok(None) => {}
+                Err(error) if super::inventory::solver_resource_exhausted(&error) || error.starts_with("Unknown") => break,
+                Err(error) => return Err(error),
+            }
+            continue;
+        };
+        let (proposal, outside) = match weights(inputs, &evaluated, band, work)
+            .and_then(|occupancy| improved(inputs, band, &evaluated, occupancy, stage, true, work))
+        {
             Ok(proposal) => proposal,
             Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
             Err(error) => return Err(error),
@@ -1088,7 +1484,9 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 Err(error) => return Err(error),
             }
             refine_economics(&mut disposal, &mut evaluated, &ranges, work)?;
+            stage = Stage::Inventory;
             settled_bands = vec![false; ranges.len()];
+            paired = vec![false; ranges.len()];
             continue;
         }
         if proposal == ranges[band].2 {
@@ -1100,10 +1498,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let mut proposed_representatives = frozen(&evaluated.representatives);
         let step = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
             let proposed_rows = build_rows(&mut proposed_representatives, inputs.law, &proposal, inputs.economics, None, work)?;
-            let Some(split) = improvement_split(&evaluated, band, &proposed_representatives, &proposed_rows, work)? else {
-                return Ok(None);
-            };
             let (start, end, policy) = ranges[band].clone();
+            let Some(split) = improvement_split(&evaluated, band, &proposed_representatives, &proposed_rows, work)? else {
+                // The residual is not nonnegative on the whole domain: the
+                // proposal is kept only if the full re-evaluation of the
+                // band shows a meaningful improvement and no degradation
+                // beyond the numerical error (§5.3).
+                let mut next_ranges = ranges.clone();
+                next_ranges[band].2 = proposal.clone();
+                let (next_disposal, next) = evaluate_bands(proposed_representatives, &next_ranges, Some(&disposal), work)?;
+                return Ok(full_improvement(&evaluated, &next, band, work)?.then_some((next_disposal, next, next_ranges)));
+            };
             let mut next_ranges = ranges.clone();
             let mut replacement = vec![(start, split, proposal.clone())];
             if split < end {
@@ -1120,7 +1525,11 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 evaluated = next;
                 ranges = next_ranges;
                 improvements += 1;
-                if refine_economics(&mut disposal, &mut evaluated, &ranges, work)? {
+                paired = vec![false; ranges.len()];
+                if refine_economics(&mut disposal, &mut evaluated, &ranges, work)? || stage == Stage::Entry {
+                    // A refined representation, or an accepted entry that
+                    // reaches new inventory states: restart the seed order.
+                    stage = Stage::Inventory;
                     settled_bands = vec![false; ranges.len()];
                     continue;
                 }
@@ -1142,4 +1551,90 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         operating_end_ns: inputs.operating_end_ns,
         improvements,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::kernel::generator::{ClassKey, FEATURES, Leaf};
+    // The one JointRows test constructor (value::tests::chain).
+    use crate::control::value::tests::chain;
+
+    /// One band [0, 10 s) on two rows (0 flat, 1 holding inventory) with
+    /// G = 0 at its end, published on a 1 s node grid.
+    fn evaluated(rows: JointRows) -> Evaluated {
+        let mut representatives = Representatives::default();
+        let class = ClassKey::of(&crate::control::kernel::generator::tests::base());
+        for _ in 0..rows.len() {
+            representatives.leaves.push(Leaf {
+                class, lower: [f64::NEG_INFINITY; FEATURES], upper: [f64::INFINITY; FEATURES],
+                exposure: Vec::new(), arrivals: BTreeMap::new(), departure: BTreeMap::new(),
+            });
+        }
+        let terminal = vec![0.0; rows.len()];
+        let nodes: Vec<f64> = (0..=10).map(f64::from).collect();
+        let values = evaluate(&Segment {
+            rows: &rows, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None, nodes: &nodes, budget: 1e-9,
+        }, &mut usize::MAX.clone()).unwrap();
+        let interpolation_error = interpolation_span_error(&rows, &terminal, 1.0, &vec![true; rows.len()]).unwrap();
+        let end_ns = 10_000_000_000;
+        Evaluated {
+            representatives,
+            bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, solve_work: 0 }],
+            weights: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// §5.3/§8 "首腿为负、完整配对为正": the incumbent waits flat and exits
+    /// inventory at no gain. The pair posts from flat (a first leg costing
+    /// 0.1/s) and exits inventory earning 0.5/s. Its residual at the flat
+    /// row is ρ = −0.1 + 2(V₁ − V₀) = −0.1 under the incumbent's value, so
+    /// the residual proof fails; the full re-evaluation at the band's
+    /// start shows the improvement and accepts it. A pair whose complete
+    /// turnover loses is refused.
+    #[test]
+    fn paired_entry_and_exit_is_judged_by_the_full_re_evaluation() {
+        let incumbent = evaluated(chain(2, &[(1, 0, 1.0)], &[0.0, 0.0]));
+        let pair = evaluated(chain(2, &[(0, 1, 2.0), (1, 0, 1.0)], &[-0.1, 0.5]));
+        let residual_proof = improvement_residual(
+            &incumbent.bands[0].rows, &pair.bands[0].rows,
+            &incumbent.pieces[0].values.nodes[10].values, incumbent.pieces[0].values.nodes[10].span_error, &[true, true],
+        ).unwrap();
+        assert!(!residual_proof);
+        assert!(full_improvement(&incumbent, &pair, 0, &mut usize::MAX.clone()).unwrap());
+        let losing = evaluated(chain(2, &[(0, 1, 2.0), (1, 0, 1.0)], &[-1.0, 0.1]));
+        assert!(!full_improvement(&incumbent, &losing, 0, &mut usize::MAX.clone()).unwrap());
+        // The same policy is no meaningful improvement.
+        let same = evaluated(chain(2, &[(1, 0, 1.0)], &[0.0, 0.0]));
+        assert!(!full_improvement(&incumbent, &same, 0, &mut usize::MAX.clone()).unwrap());
+    }
+
+    /// Maintainer 12-09: one common action per observation history. Two
+    /// hidden states of one observation, each with weight 1/2: plan a
+    /// earns (2, −2), b (−2, 2), c (0.5, 0.5), Wait (0, 0). The maximum per
+    /// hidden state would take a in one and b in the other, E[max Q] = 2;
+    /// the Trader cannot tell them apart, and max E[Q] = 0.5 is c's.
+    #[test]
+    fn integrate_over_hidden_states_before_maximizing() {
+        let hidden = [0.5, 0.5];
+        let q = [[0.0, 0.0], [2.0, -2.0], [-2.0, 2.0], [0.5, 0.5]];
+        let plans: Vec<Integrated> = q.iter().map(|values| Integrated {
+            q: values.iter().zip(&hidden).map(|(value, weight)| value * weight).sum(),
+            error: 0.0,
+            seen: 2,
+        }).collect();
+        let per_state_max: f64 = (0..2).map(|h| q.iter().map(|plan| plan[h]).fold(f64::NEG_INFINITY, f64::max) * hidden[h]).sum();
+        assert_eq!(per_state_max, 2.0);
+        assert_eq!(common_action(&plans, 0, 2, true), Some(3));
+        assert_eq!(common_action(&plans, 0, 2, false), Some(3));
+        // A plan not valued at every hidden state does not compete.
+        let mut partial = plans.clone();
+        partial[3].seen = 1;
+        assert_eq!(common_action(&partial, 0, 2, true), None);
+        // Ties go to the first in the stable legal order.
+        let tied = [Integrated { q: 0.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }];
+        assert_eq!(common_action(&tied, 0, 1, true), Some(1));
+        assert_eq!(common_action(&tied, 0, 1, false), Some(1));
+    }
 }
