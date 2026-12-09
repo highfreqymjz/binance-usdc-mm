@@ -1,0 +1,687 @@
+//! Verified fast–slow reduction, the one solver's preprocessing (final
+//! design §5.0; #407 A2).
+//!
+//! A fast transient block F of the available closed subsystem, S the rest,
+//! A = −L_FF. F is eliminated state by state without subtraction (GTH
+//! form: every pivot is the current sum of exit rates, every update a sum
+//! of nonnegative terms) on F's own rows only. Replaying that elimination
+//! solves
+//!
+//!   A X = L_FS,   A y = b_F,   A ℓ = 1
+//!
+//! with no explicit inverse: X̂ the exit law, ŷ the net reward and ℓ̂ the
+//! expected stay accumulated before the exit. The slow chain is built from
+//! those computed solutions on one rounding path, L_red = L_SS + L_SF X̂,
+//! b_red = b_S + L_SF ŷ, κ_s = Σ_f L_sf ℓ̂_f, and the recovery is
+//! Ṽ_F = X̂ Ṽ_S + ŷ. It is a quasi-stationary approximation, not an exact
+//! finite-horizon elimination: ℓ is real time the slow chain does not see.
+//! The recovered strip is checked against the ORIGINAL L, b, G
+//! (e = V − Ṽ, e' = L e + R, R = b + L Ṽ − ∂_s Ṽ, Ṽ centered on one anchor):
+//!
+//!   span(e(s)) ≤ span(e(0)) + ∫₀ˢ span(R(v)) dv.
+//!
+//! For the exact reduced solution, with k = L_red G_S + b_red,
+//! R_S = c'(v)1 (the anchor's drift) and
+//! R_F = −r_X Ṽ_S − r_y − X̂ Ṽ_S'(v) (+ the anchor drift),
+//! r_X = A X̂ − L_FS, r_y = A ŷ − b_F the residuals on the original rows.
+//! Ṽ_S'(v) = e^{vL_red} k stays in [min k, max k] and a row of X̂ sums to
+//! σ_f, so with ρ = sup|r_X|₁·sup|Ṽ_S| + sup|r_y| + max|σ_f − 1|·sup|k|:
+//!
+//!   (A) span(e(s)) ≤ span(G − Ṽ(0)) + s (max(0, max k) + max(0, −min k)) + 2 s ρ.
+//!
+//! A second bound removes the quasi-static part: z_S = 0, z_F = A⁻¹R_F
+//! (main part), f = e − z, f' = L f + [L_SF z_F; 0] − z', and with
+//! κ = max_s Σ_f L_sf ℓ_f (the stay in F per unit of slow time), ℓ_max and
+//! h = L_red k:
+//!
+//!   (B) span(e(s)) ≤ span(e(0) − z(0)) + ℓ_max (max(0, max k) + max(0, −min k))
+//!                    + 2 s max(κ sup|k|, ℓ_max sup|h|) + 2 s ρ.
+//!
+//! The true ℓ is bounded through its own residual r_ℓ = A ℓ̂ − 1:
+//! |A⁻¹r_ℓ| ≤ sup|r_ℓ| A⁻¹1, so ℓ ≤ ℓ̂/(1 − sup|r_ℓ|) componentwise (and κ
+//! likewise). Every residual is computed with its own rounding bound. The
+//! smaller of (A) and (B) is used; the reduced solve's numerical error
+//! (tails, rounding, carried terminal error) is added once, then the
+//! recovery's rounding and recentering on the unreduced solve's anchor.
+//!
+//! Resources (§5.0, §7): the work of every attempt — departure scan,
+//! candidate scans, elimination, exit laws, slow rows — is accumulated
+//! across candidates, each piece admitted (memory reserved, work charged)
+//! before it is allocated, and the attempts stop once the work spent plus
+//! the cheapest possible reduced solve reaches the unreduced estimate. The
+//! reduced solve runs only if the whole reduced cost is below it, and only
+//! after the structural bound has left room in the budget. Once it runs,
+//! its result is kept even when the resources end first: a partial value
+//! with its valid total bound (§5.1), never replaced by an unreduced solve
+//! that has no resources left. Otherwise F = ∅.
+//!
+//! Candidates come from the actual departure rates: on the sorted distinct
+//! positive departures, each gap between neighbours separates a faster set,
+//! ranked by the ratio of the neighbouring exit times; the set of every
+//! transient state (an absorbing state is infinitely slow) is ranked by the
+//! horizon in units of its slowest exit time, s·q_min. No fixed rate
+//! threshold is used. States that cannot leave the candidate set (a closed
+//! class or an absorbing state inside it: A singular) stay slow.
+
+use super::{
+    Available, CenteredValues, Checked, EPS, NodeValue, Segment, Strip, available, gamma_bound, propagate_compact,
+    reserve_solver_items, solver_resource_exhausted, sup,
+};
+use crate::control::inventory::SolverWork;
+use crate::Result;
+use std::collections::BTreeMap;
+
+/// What a used reduction did: kept with the published piece.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReductionReport {
+    pub fast_rows: usize,
+    pub slow_rows: usize,
+    pub nonzeros_before: usize,
+    pub nonzeros_after: usize,
+    /// The largest structural span bound over the nodes (A or B), USDC.
+    pub structural_error: f64,
+    /// Estimated sparse work of the unreduced solve, and of the reduced
+    /// solve plus everything the attempts spent.
+    pub unreduced_work: f64,
+    pub reduced_work: f64,
+}
+
+impl ReductionReport {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.fast_rows == 0 || self.slow_rows == 0
+            || [self.structural_error, self.unreduced_work, self.reduced_work].iter().any(|value| !(value.is_finite() && *value >= 0.0))
+            || self.reduced_work >= self.unreduced_work
+        {
+            return Err("invalid reduction report".into());
+        }
+        Ok(())
+    }
+}
+
+/// One eliminated state: its exit rate at elimination time, its exits to
+/// states still present then, and its F predecessors then.
+struct Eliminated {
+    state: usize,
+    exit: f64,
+    out: Vec<(usize, f64)>,
+    fast_predecessors: Vec<(usize, f64)>,
+}
+
+/// The elimination of F on F's rows.
+struct Elimination {
+    fast: Vec<bool>,
+    order: Vec<Eliminated>,
+}
+
+impl Elimination {
+    /// Replay the forward elimination on a right-hand side r over F and
+    /// back-substitute: w = A⁻¹ r on F (zero elsewhere).
+    fn solve(&self, rhs: &[f64]) -> Vec<f64> {
+        let mut r = rhs.to_vec();
+        for step in &self.order {
+            let carried = r[step.state] / step.exit;
+            for &(predecessor, rate) in &step.fast_predecessors {
+                r[predecessor] += rate * carried;
+            }
+        }
+        let mut w = vec![0.0; rhs.len()];
+        for step in self.order.iter().rev() {
+            let mut value = r[step.state] / step.exit;
+            for &(target, rate) in &step.out {
+                if self.fast[target] {
+                    value += rate / step.exit * w[target];
+                }
+            }
+            w[step.state] = value;
+        }
+        w
+    }
+
+    /// The exit law X̂ (sparse rows over S) of every F state, each row
+    /// admitted before it is built; adds its work to `spent`.
+    fn exit_law(&self, d: usize, spent: &mut f64, work: &mut dyn SolverWork) -> Result<Vec<Vec<(usize, f64)>>> {
+        let mut law: Vec<Vec<(usize, f64)>> = vec![Vec::new(); d];
+        for step in self.order.iter().rev() {
+            let size: usize = step.out.iter().map(|&(target, _)| if self.fast[target] { law[target].len() } else { 1 }).sum();
+            reserve_solver_items::<(usize, f64)>(work, size.saturating_mul(2))?;
+            work.charge(size + 1)?;
+            *spent += (size + 1) as f64;
+            let mut row: BTreeMap<usize, f64> = BTreeMap::new();
+            for &(target, rate) in &step.out {
+                let share = rate / step.exit;
+                if self.fast[target] {
+                    for &(slow, mass) in &law[target] {
+                        *row.entry(slow).or_insert(0.0) += share * mass;
+                    }
+                } else {
+                    *row.entry(target).or_insert(0.0) += share;
+                }
+            }
+            law[step.state] = row.into_iter().collect();
+        }
+        Ok(law)
+    }
+}
+
+/// The fast candidates, strongest time-scale evidence first (module doc).
+fn candidates(departure: &[f64], seconds: f64) -> Vec<f64> {
+    let mut rates: Vec<f64> = departure.iter().copied().filter(|rate| *rate > 0.0).collect();
+    rates.sort_by(|a, b| b.total_cmp(a));
+    rates.dedup();
+    let mut gaps: Vec<(f64, f64)> = rates.windows(2).map(|pair| (pair[0] / pair[1], pair[0])).collect();
+    if let Some(&slowest) = rates.last()
+        && departure.contains(&0.0)
+        && slowest * seconds > 1.0
+    {
+        gaps.push((slowest * seconds, slowest));
+    }
+    gaps.sort_by(|a, b| b.0.total_cmp(&a.0));
+    gaps.into_iter().map(|(_, threshold)| threshold).collect()
+}
+
+/// The transient part of {i: departure ≥ threshold}: the states that reach
+/// a slow state through the candidate set.
+fn transient_block(sub: &Available, departure: &[f64], threshold: f64) -> Vec<bool> {
+    let d = sub.index.len();
+    let candidate: Vec<bool> = departure.iter().map(|rate| *rate >= threshold).collect();
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); d];
+    let mut fast = vec![false; d];
+    let mut stack = Vec::new();
+    for i in 0..d {
+        for entry in sub.row_start[i]..sub.row_start[i + 1] {
+            let j = sub.column[entry];
+            if sub.rate[entry] > 0.0 {
+                predecessors[j].push(i);
+                if candidate[i] && !candidate[j] && !fast[i] {
+                    fast[i] = true;
+                    stack.push(i);
+                }
+            }
+        }
+    }
+    while let Some(j) = stack.pop() {
+        for &i in &predecessors[j] {
+            if candidate[i] && !fast[i] {
+                fast[i] = true;
+                stack.push(i);
+            }
+        }
+    }
+    fast
+}
+
+/// Sparse work of one uncontracted uniformization: Λs steps of the step
+/// charge (nonzeros + rows·(1 + nodes)).
+fn solve_work(rate: f64, seconds: f64, nonzeros: usize, rows: usize, nodes: usize) -> f64 {
+    rate * seconds * (nonzeros as f64 + rows as f64 * (1.0 + nodes as f64))
+}
+
+/// Eliminate F on F's rows, admitting each step before it allocates.
+/// None once its work reaches `allowance`.
+fn eliminate(sub: &Available, fast: &[bool], allowance: f64, spent: &mut f64, work: &mut dyn SolverWork) -> Result<Option<Elimination>> {
+    let d = sub.index.len();
+    let entries: usize = (0..d).filter(|&i| fast[i]).map(|i| sub.row_start[i + 1] - sub.row_start[i]).sum();
+    let count = fast.iter().filter(|&&f| f).count();
+    reserve_solver_items::<(usize, f64)>(work, entries.saturating_mul(2).saturating_add(d))?;
+    work.charge(entries + count)?;
+    *spent += (entries + count) as f64;
+    let mut rows: Vec<Option<BTreeMap<usize, f64>>> = vec![None; d];
+    let mut predecessors: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); d];
+    for i in (0..d).filter(|&i| fast[i]) {
+        let row: BTreeMap<usize, f64> = (sub.row_start[i]..sub.row_start[i + 1])
+            .filter(|&entry| sub.rate[entry] > 0.0)
+            .map(|entry| (sub.column[entry], sub.rate[entry])).collect();
+        for (&j, &rate) in &row {
+            if fast[j] {
+                predecessors[j].insert(i, rate);
+            }
+        }
+        rows[i] = Some(row);
+    }
+    // Static Markowitz order: fewest in × out products first.
+    let mut order: Vec<usize> = (0..d).filter(|&i| fast[i]).collect();
+    order.sort_by_key(|&f| (predecessors[f].len() * rows[f].as_ref().map_or(0, BTreeMap::len), f));
+    let mut out = Elimination { fast: fast.to_vec(), order: Vec::with_capacity(order.len()) };
+    for f in order {
+        let row = rows[f].take().ok_or("reduction state eliminated twice")?;
+        // Subtraction-free pivot: the current exits of f.
+        let exit: f64 = row.values().sum();
+        if !(exit.is_finite() && exit > 0.0) {
+            return Ok(None);
+        }
+        let incoming = std::mem::take(&mut predecessors[f]);
+        let step = incoming.len().saturating_mul(row.len()).saturating_add(incoming.len() + row.len());
+        if *spent + step as f64 >= allowance {
+            return Ok(None);
+        }
+        reserve_solver_items::<(usize, f64)>(work, step)?;
+        work.charge(step)?;
+        *spent += step as f64;
+        let mut fast_predecessors = Vec::with_capacity(incoming.len());
+        for (&i, &rate_in) in &incoming {
+            let target = rows[i].as_mut().ok_or("reduction predecessor row is missing")?;
+            target.remove(&f);
+            for (&j, &rate_out) in &row {
+                if j == i {
+                    // i → f → i returns: no transition of the reduced chain.
+                    continue;
+                }
+                let entry = target.entry(j).or_insert(0.0);
+                *entry += rate_in * rate_out / exit;
+                if fast[j] {
+                    predecessors[j].insert(i, *entry);
+                }
+            }
+            fast_predecessors.push((i, rate_in));
+        }
+        for &j in row.keys() {
+            if fast[j] {
+                predecessors[j].remove(&f);
+            }
+        }
+        out.order.push(Eliminated { state: f, exit, out: row.into_iter().collect(), fast_predecessors });
+    }
+    Ok(Some(out))
+}
+
+/// The slow chain from the computed solutions (one rounding path):
+/// L_red = L_SS + L_SF X̂ (a return s → F → s is no transition),
+/// b_red = b_S + L_SF ŷ, κ̂_s = Σ_f L_sf ℓ̂_f.
+struct Slow {
+    rows: Available,
+    states: Vec<usize>,
+    reward: Vec<f64>,
+    kappa: f64,
+}
+
+fn slow_chain(
+    sub: &Available, fast: &[bool], exit_law: &[Vec<(usize, f64)>], accrued: &[f64], stay: &[f64], reward: &[f64],
+    total_rows: usize, spent: &mut f64, work: &mut dyn SolverWork,
+) -> Result<Slow> {
+    let d = sub.index.len();
+    let states: Vec<usize> = (0..d).filter(|&i| !fast[i]).collect();
+    let mut position = vec![usize::MAX; d];
+    for (slot, &i) in states.iter().enumerate() {
+        position[i] = slot;
+    }
+    let size: usize = states.iter().map(|&i| (sub.row_start[i]..sub.row_start[i + 1])
+        .map(|entry| if fast[sub.column[entry]] { exit_law[sub.column[entry]].len() } else { 1 }).sum::<usize>()).sum();
+    reserve_solver_items::<(usize, f64)>(work, size.saturating_mul(2).saturating_add(total_rows + 4 * states.len()))?;
+    work.charge(size + states.len())?;
+    *spent += (size + states.len()) as f64;
+    let mut out = Available {
+        index: states.iter().map(|&i| sub.index[i]).collect(),
+        position: vec![None; total_rows],
+        row_start: vec![0],
+        column: Vec::new(),
+        rate: Vec::new(),
+        diagonal: Vec::new(),
+        longest_row: 0,
+    };
+    let mut slow_reward = Vec::with_capacity(states.len());
+    let mut kappa = 0.0_f64;
+    for (slot, &s) in states.iter().enumerate() {
+        out.position[sub.index[s]] = Some(slot);
+        let mut row: BTreeMap<usize, f64> = BTreeMap::new();
+        let (mut b, mut k) = (reward[s], 0.0);
+        for entry in sub.row_start[s]..sub.row_start[s + 1] {
+            let (j, rate) = (sub.column[entry], sub.rate[entry]);
+            if !fast[j] {
+                *row.entry(position[j]).or_insert(0.0) += rate;
+                continue;
+            }
+            b += rate * accrued[j];
+            k += rate * stay[j];
+            for &(target, mass) in &exit_law[j] {
+                if target != s {
+                    *row.entry(position[target]).or_insert(0.0) += rate * mass;
+                }
+            }
+        }
+        let departure: f64 = row.values().sum();
+        for (column, rate) in row {
+            out.column.push(column);
+            out.rate.push(rate);
+        }
+        out.longest_row = out.longest_row.max(out.column.len() - out.row_start[slot]);
+        out.row_start.push(out.column.len());
+        out.diagonal.push(-departure);
+        slow_reward.push(b);
+        kappa = kappa.max(k);
+    }
+    Ok(Slow { rows: out, states, reward: slow_reward, kappa })
+}
+
+/// (L v)_i = Σ_j L_ij (v_j − v_i) on a compact CSR, with its rounding.
+fn generator_apply(sub: &Available, v: &[f64]) -> (Vec<f64>, f64) {
+    let mut out = vec![0.0; v.len()];
+    let mut error = 0.0_f64;
+    for i in 0..v.len() {
+        let mut sum = 0.0;
+        let mut magnitude = 0.0;
+        for entry in sub.row_start[i]..sub.row_start[i + 1] {
+            let term = sub.rate[entry] * (v[sub.column[entry]] - v[i]);
+            sum += term;
+            magnitude += term.abs();
+        }
+        out[i] = sum;
+        error = error.max(gamma_bound(sub.row_start[i + 1] - sub.row_start[i] + 2) * magnitude);
+    }
+    (out, error)
+}
+
+/// The fast–slow reduction of one segment, or None (F = ∅).
+pub(super) fn evaluate_reduced(segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork) -> Result<Option<CenteredValues>> {
+    match try_reduce(segment, checked, work) {
+        Ok(found) => Ok(found.map(|(mut values, report)| {
+            values.reduction = Some(report);
+            values
+        })),
+        Err(reason) if solver_resource_exhausted(&reason) || reason.starts_with("Unknown") => Ok(None),
+        Err(reason) => Err(reason),
+    }
+}
+
+pub(super) fn try_reduce(
+    segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
+) -> Result<Option<(CenteredValues, ReductionReport)>> {
+    let rows = segment.rows;
+    let n = rows.len();
+    let seconds = segment.nodes[segment.nodes.len() - 1];
+    if seconds == 0.0 || checked.columns != 1 {
+        return Ok(None);
+    }
+    let nonzeros = rows.column.len();
+    // The departures alone, before any allocation: an unreduced solve
+    // cheaper than one scan of the rows is never worth an attempt.
+    let largest = (0..n).filter(|&i| rows.status[i] == super::RowStatus::Built).map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
+    if largest == 0.0 {
+        return Ok(None);
+    }
+    let nodes = segment.nodes.len();
+    let unreduced = solve_work(super::minimal_safe_rate(largest)?, seconds, nonzeros, n, nodes);
+    let mut spent = (nonzeros + n) as f64;
+    if spent >= unreduced {
+        return Ok(None);
+    }
+    reserve_solver_items::<f64>(work, checked.items)?;
+    work.charge(nonzeros + n)?;
+    let sub = available(rows, segment.terminal_available)?;
+    let d = sub.index.len();
+    if d < 2 {
+        return Ok(None);
+    }
+    let departure: Vec<f64> = sub.diagonal.iter().map(|value| -value).collect();
+    let reward: Vec<f64> = sub.index.iter().map(|&i| rows.reward[i].midpoint()).collect();
+    let half = sub.index.iter().map(|&i| rows.reward[i].width() / 2.0).fold(0.0_f64, f64::max) * (1.0 + 2.0 * EPS);
+    let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
+    for threshold in candidates(&departure, seconds) {
+        let scan = sub.column.len() + 3 * d;
+        if spent + scan as f64 >= unreduced {
+            break;
+        }
+        reserve_solver_items::<usize>(work, scan)?;
+        work.charge(scan)?;
+        spent += scan as f64;
+        let fast = transient_block(&sub, &departure, threshold);
+        let fast_count = fast.iter().filter(|&&f| f).count();
+        if fast_count == 0 || fast_count == d {
+            continue;
+        }
+        // The cheapest reduced solve: slow-to-slow nonzeros only, at the
+        // largest slow departure (reduced departures are never larger).
+        let slow_departure = (0..d).filter(|&i| !fast[i]).map(|i| departure[i]).fold(0.0_f64, f64::max);
+        let slow_nonzeros = (0..d).filter(|&i| !fast[i])
+            .map(|i| (sub.row_start[i]..sub.row_start[i + 1]).filter(|&entry| !fast[sub.column[entry]]).count())
+            .sum::<usize>();
+        let cheapest = if slow_departure == 0.0 { 0.0 } else {
+            solve_work(super::minimal_safe_rate(slow_departure)?, seconds, slow_nonzeros, d - fast_count, nodes)
+        };
+        if spent + cheapest >= unreduced {
+            continue;
+        }
+        let Some(elimination) = eliminate(&sub, &fast, unreduced - cheapest, &mut spent, work)? else { continue };
+        if spent + cheapest >= unreduced {
+            continue;
+        }
+        let exit_law = elimination.exit_law(d, &mut spent, work)?;
+        if let Some(found) = verified(
+            segment, &sub, &elimination, &exit_law, &reward, half, &terminal, checked, unreduced, &mut spent, work,
+        )? {
+            return Ok(Some(found));
+        }
+        if spent >= unreduced {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+/// The residuals of one F row against the original rows: (|r_X|₁, |r_y|,
+/// |r_ℓ|, |σ − 1|), each with its own rounding bound.
+fn residuals(sub: &Available, fast: &[bool], exit_law: &[Vec<(usize, f64)>], accrued: &[f64], stay: &[f64], reward: &[f64], i: usize) -> [f64; 4] {
+    let exit = -sub.diagonal[i];
+    let mut row: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    let mut add = |slow: usize, value: f64| {
+        let slot = row.entry(slow).or_insert((0.0, 0.0));
+        slot.0 += value;
+        slot.1 += value.abs();
+    };
+    for &(slow, mass) in &exit_law[i] {
+        add(slow, exit * mass);
+    }
+    let (mut y, mut y_magnitude) = (exit * accrued[i] - reward[i], (exit * accrued[i]).abs() + reward[i].abs());
+    let (mut l, mut l_magnitude) = (exit * stay[i] - 1.0, (exit * stay[i]).abs() + 1.0);
+    for entry in sub.row_start[i]..sub.row_start[i + 1] {
+        let (j, rate) = (sub.column[entry], sub.rate[entry]);
+        if fast[j] {
+            for &(slow, mass) in &exit_law[j] {
+                add(slow, -rate * mass);
+            }
+            y -= rate * accrued[j];
+            y_magnitude += (rate * accrued[j]).abs();
+            l -= rate * stay[j];
+            l_magnitude += (rate * stay[j]).abs();
+        } else {
+            add(j, -rate);
+        }
+    }
+    let terms = sub.row_start[i + 1] - sub.row_start[i] + exit_law[i].len() + 3;
+    let gamma = gamma_bound(terms.saturating_mul(2));
+    let r_x: f64 = row.values().map(|(value, magnitude)| value.abs() + gamma * magnitude).sum();
+    let sigma: f64 = exit_law[i].iter().map(|(_, mass)| mass).sum();
+    [
+        r_x * (1.0 + gamma),
+        y.abs() + gamma * y_magnitude,
+        l.abs() + gamma * l_magnitude,
+        (sigma - 1.0).abs() + gamma_bound(exit_law[i].len() + 1) * sigma,
+    ]
+}
+
+/// The checks of §5.0 on one elimination, the structural bounds, the
+/// economy check, the reduced solve and the recovery. None: the bound or
+/// the work leaves no room.
+#[allow(clippy::too_many_arguments)]
+fn verified(
+    segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
+    reward: &[f64], half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, spent: &mut f64,
+    work: &mut dyn SolverWork,
+) -> Result<Option<(CenteredValues, ReductionReport)>> {
+    let d = sub.index.len();
+    let fast = &elimination.fast;
+    let ones: Vec<f64> = (0..d).map(|i| if fast[i] { 1.0 } else { 0.0 }).collect();
+    let b_fast: Vec<f64> = (0..d).map(|i| if fast[i] { reward[i] } else { 0.0 }).collect();
+    let replay = elimination.order.iter().map(|step| step.out.len() + step.fast_predecessors.len()).sum::<usize>();
+    reserve_solver_items::<f64>(work, 3 * d)?;
+    work.charge(3 * replay)?;
+    *spent += (3 * replay) as f64;
+    let stay = elimination.solve(&ones);
+    let accrued = elimination.solve(&b_fast);
+    let (mut residual_x, mut residual_y, mut residual_l, mut mass_defect) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for i in (0..d).filter(|&i| fast[i]) {
+        if exit_law[i].iter().any(|&(_, mass)| !(mass.is_finite() && mass >= 0.0)) || !(stay[i].is_finite() && stay[i] >= 0.0)
+            || !accrued[i].is_finite()
+        {
+            return Ok(None);
+        }
+        let cost = sub.row_start[i + 1] - sub.row_start[i] + exit_law[i].len() + 1;
+        work.charge(cost)?;
+        *spent += cost as f64;
+        let [x, y, l, sigma] = residuals(sub, fast, exit_law, &accrued, &stay, reward, i);
+        residual_x = residual_x.max(x);
+        residual_y = residual_y.max(y);
+        residual_l = residual_l.max(l);
+        mass_defect = mass_defect.max(sigma);
+    }
+    if !(residual_l < 1.0 && mass_defect < 1.0) {
+        return Ok(None);
+    }
+    // ℓ ≤ ℓ̂/(1 − sup|r_ℓ|) componentwise (module doc).
+    let stay_scale = 1.0 / (1.0 - residual_l) * (1.0 + 4.0 * EPS);
+    let slow = slow_chain(sub, fast, exit_law, &accrued, &stay, reward, segment.rows.len(), spent, work)?;
+    let nodes_count = segment.nodes.len();
+    let seconds = segment.nodes[nodes_count - 1];
+    let reduced_departure = slow.rows.diagonal.iter().map(|value| -value).fold(0.0_f64, f64::max);
+    let recovery = exit_law.iter().map(Vec::len).sum::<usize>() as f64 * nodes_count as f64;
+    let reduced_solve = if reduced_departure == 0.0 { 0.0 } else {
+        solve_work(super::minimal_safe_rate(reduced_departure)?, seconds, slow.rows.column.len(), slow.states.len(), nodes_count)
+    };
+    if !(*spent + reduced_solve + recovery < unreduced) {
+        return Ok(None);
+    }
+    let slow_terminal: Vec<f64> = slow.states.iter().map(|&i| terminal[i]).collect();
+    let (lg, lg_error) = generator_apply(&slow.rows, &slow_terminal);
+    let k: Vec<f64> = lg.iter().zip(&slow.reward).map(|(a, b)| a + b).collect();
+    let (h, h_error) = generator_apply(&slow.rows, &k);
+    let k_rounding = lg_error + 2.0 * EPS * sup(&k);
+    let k_up = k.iter().copied().fold(0.0_f64, f64::max) + k_rounding;
+    let k_down = k.iter().map(|value| -value).fold(0.0_f64, f64::max) + k_rounding;
+    let k_sup = k_up.max(k_down);
+    let h_sup = sup(&h) + h_error + 2.0 * EPS * sup(&h);
+    let stay_max = (0..d).filter(|&i| fast[i]).map(|i| stay[i]).fold(0.0_f64, f64::max) * stay_scale;
+    let kappa = slow.kappa * stay_scale * (1.0 + gamma_bound(sub.longest_row + 2));
+    // A priori sup of the centered slow values: span(G_S) + s·span(b_red).
+    let value_sup = super::span(&slow_terminal) + seconds * super::span(&slow.reward);
+    let rho = (residual_x * value_sup + residual_y + mass_defect * k_sup) * (1.0 + 4.0 * EPS);
+    // e(0): G − Ṽ(0), zero on S; z(0)_F = −A⁻¹(X̂ k).
+    let recovered_terminal = recover(exit_law, &slow_terminal, &slow.states, &accrued, fast, d);
+    let mut slow_position = vec![usize::MAX; d];
+    for (slot, &i) in slow.states.iter().enumerate() {
+        slow_position[i] = slot;
+    }
+    let mut x_k = vec![0.0; d];
+    for i in (0..d).filter(|&i| fast[i]) {
+        x_k[i] = exit_law[i].iter().map(|&(j, mass)| mass * k[slow_position[j]]).sum();
+    }
+    work.charge(replay)?;
+    *spent += replay as f64;
+    let w = elimination.solve(&x_k);
+    let (mut e0_low, mut e0_high, mut f0_low, mut f0_high) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for i in (0..d).filter(|&i| fast[i]) {
+        let e0 = terminal[i] - recovered_terminal[i];
+        let f0 = e0 + w[i];
+        (e0_low, e0_high) = (e0_low.min(e0), e0_high.max(e0));
+        (f0_low, f0_high) = (f0_low.min(f0), f0_high.max(f0));
+    }
+    let depth = elimination.order.len() + sub.longest_row + 4;
+    let bound_rounding = |value: f64| value * (1.0 + gamma_bound(depth + 8))
+        + 8.0 * EPS * (sup(terminal) + sup(&accrued) + seconds * k_sup);
+    let structural = |s: f64| -> f64 {
+        let a = (e0_high - e0_low) + s * (k_up + k_down) + 2.0 * s * rho;
+        let b = (f0_high - f0_low) + stay_max * (k_up + k_down)
+            + 2.0 * s * (kappa * k_sup).max(stay_max * h_sup) + 2.0 * s * rho;
+        bound_rounding(a.min(b))
+    };
+    // The reward enclosure: b_red moves by at most (1 + κ)·half, a
+    // recovered F value by at most ℓ_max·half more.
+    let enclosure_recovery = 2.0 * stay_max * half;
+    let recovery_rounding = gamma_bound(sub.longest_row.max(1) * depth + 4) * 2.0 * (value_sup + sup(&accrued));
+    let worst = segment.nodes.iter().map(|&s| structural(s)).fold(0.0_f64, f64::max);
+    let numeric_budget = (segment.budget - worst - enclosure_recovery - recovery_rounding) * (1.0 - 8.0 * EPS);
+    if !(numeric_budget > 0.0) {
+        return Ok(None);
+    }
+    let strip = Strip {
+        nodes: segment.nodes, budget: numeric_budget, terminal_span_error: segment.terminal_span_error, rows: segment.rows.len(),
+    };
+    // From here the reduced solve runs: its result is kept, complete or
+    // partial with its valid bound (module doc), whatever the resources.
+    let mut solved = propagate_compact(&slow.rows, &strip, &slow_terminal, vec![(slow.reward.clone(), half * (1.0 + kappa))], checked.items, work)?;
+    let solved = solved.pop().ok_or("missing reduced value column")?;
+    let mut nodes = Vec::with_capacity(solved.nodes.len());
+    for node in solved.nodes {
+        let slow_values: Vec<f64> = slow.states.iter().map(|&i| node.values[sub.index[i]]).collect();
+        let mut full = recover(exit_law, &slow_values, &slow.states, &accrued, fast, d);
+        // The unreduced solve's anchor: compact row 0.
+        let anchor = full[0];
+        for value in &mut full {
+            *value -= anchor;
+        }
+        let mut values = vec![0.0; segment.rows.len()];
+        for (compact, &row) in sub.index.iter().enumerate() {
+            values[row] = full[compact];
+        }
+        let span_error = (node.span_error + structural(node.seconds) + enclosure_recovery + recovery_rounding
+            + 2.0 * EPS * (sup(&full) + anchor.abs())) * (1.0 + 4.0 * EPS);
+        nodes.push(NodeValue { seconds: node.seconds, values, span_error });
+    }
+    let mut mask = vec![false; segment.rows.len()];
+    for &row in &sub.index {
+        mask[row] = true;
+    }
+    let report = ReductionReport {
+        fast_rows: d - slow.states.len(), slow_rows: slow.states.len(), nonzeros_before: sub.column.len(),
+        nonzeros_after: slow.rows.column.len(), structural_error: worst, unreduced_work: unreduced,
+        reduced_work: *spent + reduced_solve + recovery,
+    };
+    Ok(Some((CenteredValues { available: mask, nodes, reduction: None }, report)))
+}
+
+/// Ṽ_F = X̂ Ṽ_S + ŷ, Ṽ_S kept, in compact order.
+fn recover(exit_law: &[Vec<(usize, f64)>], slow_values: &[f64], slow: &[usize], accrued: &[f64], fast: &[bool], d: usize) -> Vec<f64> {
+    let mut full = vec![0.0; d];
+    for (position, &i) in slow.iter().enumerate() {
+        full[i] = slow_values[position];
+    }
+    for i in (0..d).filter(|&i| fast[i]) {
+        full[i] = exit_law[i].iter().map(|&(j, mass)| mass * full[j]).sum::<f64>() + accrued[i];
+    }
+    full
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::chain;
+    use super::*;
+
+    /// §5.0/§8, forcing F = {pending}: a command takes effect at 1000/s
+    /// with 1 ms left, G_F = 0, G_S = 1. The truth is V_F = 1 − e^{−1}; the
+    /// static recovery gives V_F = V_S = 1, an error of e^{−1} = 0.367879,
+    /// and the structural bound (span(G − Ṽ(0)) = 1) covers it.
+    #[test]
+    fn static_recovery_error_is_within_its_bound() {
+        let rows = chain(2, &[(0, 1, 1000.0)], &[0.0, 0.0]);
+        let terminal = [0.0, 1.0];
+        let nodes = [0.0, 0.001];
+        let segment = Segment { rows: &rows, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None, nodes: &nodes, budget: 10.0 };
+        let checked = super::super::check_segment(&segment, None).unwrap();
+        let sub = available(&rows, None).unwrap();
+        let departure: Vec<f64> = sub.diagonal.iter().map(|value| -value).collect();
+        let fast = transient_block(&sub, &departure, 1000.0);
+        assert_eq!(fast, vec![true, false]);
+        let mut spent = 0.0;
+        let mut work = usize::MAX;
+        let elimination = eliminate(&sub, &fast, f64::INFINITY, &mut spent, &mut work).unwrap().unwrap();
+        let exit_law = elimination.exit_law(2, &mut spent, &mut work).unwrap();
+        let (values, report) = verified(
+            &segment, &sub, &elimination, &exit_law, &[0.0, 0.0], 0.0, &terminal, &checked, f64::INFINITY, &mut spent, &mut work,
+        ).unwrap().unwrap();
+        let node = &values.nodes[1];
+        let static_difference = node.values[0] - node.values[1];
+        assert!(static_difference.abs() < 1e-15);
+        let truth_difference = -(-1.0_f64).exp();
+        assert!(((static_difference - truth_difference).abs() - 0.367_879).abs() < 1e-6);
+        assert!(report.structural_error >= 0.367_879 && node.span_error >= 0.367_879);
+    }
+}

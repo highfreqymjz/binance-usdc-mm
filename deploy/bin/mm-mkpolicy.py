@@ -10,8 +10,12 @@ usage: mm-mkpolicy.py --from-config OLD_INSTANCE/config.json
 
 A fresh instance starts with an empty Core WAL; the capital, loss anchor,
 leverage, margin, exit and operating authorization stay exactly as reviewed.
+An operating authorization of the retired multiplier controller is written in
+the current structure (absolute mu = its initial risk multiplier, both nu
+weights 0, no relative gamma); its capital and request rate limits are not
+carried, and the tool asks the maintainer to confirm the hard limits.
 Only the deployment identity, the operating start and the operating and
-disposal deadlines (final design §16.1, deploy/README.md "Execution 启动授权文件")
+disposal deadlines (deploy/README.md "Execution 启动授权文件")
 are new; all three times are absolute nanoseconds given by the approver: this
 tool derives no time, amount or rate. The old WAL retains consumed-loss
 evidence. Before activation, reconcile used authorization and prove that the
@@ -45,7 +49,62 @@ def unique_object(pairs):
     return value
 
 
-def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns):
+# Operating fields of the retired multiplier controller (#714). They are not
+# carried; `capital_limit` and `request_rate_limit` were rates the controller
+# priced, not hard limits, and leave the policy with it.
+RETIRED_OPERATING = ("minimum_profit_rate", "running_risk_rate_limit", "request_rate_limit",
+                     "capital_limit", "risk_multiplier_step", "request_multiplier_step",
+                     "capital_multiplier_step", "risk_multiplier_cap", "request_multiplier_cap",
+                     "capital_multiplier_cap", "maximum_multiplier_step", "signal_noise_floor",
+                     "initial_risk_multiplier", "evidence_window_seconds")
+CURRENT_OPERATING = ("risk_preference", "request_price", "capital_seconds_price",
+                     "operating_stress", "review_seconds")
+
+
+def operating_from(old, mandate, notes):
+    """The operating authorization in the current structure (final design §2:
+    r = D_X - mu R_X - nu_req c_req - nu_cap c_cap). A source already in that
+    structure is carried unchanged. A source of the retired multiplier
+    controller becomes an absolute mu equal to its approved initial risk
+    multiplier, with both nu weights zero: no relative gamma is generated and
+    no authorized number is changed."""
+    if not isinstance(old, dict):
+        raise Refused("source operating authorization is not an object")
+    if "risk_preference" in old:
+        unknown = sorted(set(old) - set(CURRENT_OPERATING))
+        if unknown:
+            raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
+        return dict(old)
+    unknown = sorted(set(old) - set(RETIRED_OPERATING) - set(CURRENT_OPERATING))
+    if unknown:
+        raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
+    mu = old.get("initial_risk_multiplier")
+    if type(mu) not in (int, float) or not mu >= 0:
+        raise Refused("retired operating authorization lacks a nonnegative initial_risk_multiplier for mu")
+    if type(old.get("review_seconds")) not in (int, float):
+        raise Refused("source operating authorization lacks review_seconds")
+    operating = {
+        "risk_preference": {"basis": "absolute", "mu": float(mu)},
+        "request_price": 0.0,
+        "capital_seconds_price": 0.0,
+        "review_seconds": old["review_seconds"],
+    }
+    if old.get("operating_stress") is not None:
+        operating["operating_stress"] = old["operating_stress"]
+    dropped = {key: old[key] for key in ("capital_limit", "request_rate_limit") if key in old}
+    notes.append("operating authorization converted from the retired multiplier controller: "
+                 "mu = initial_risk_multiplier = %r, request_price = 0, capital_seconds_price = 0"
+                 % float(mu))
+    notes.append("not carried (controller rates, not hard limits): %s. The maintainer must "
+                 "confirm that the authorized capital (50 USDC) is bounded by a hard limit: "
+                 "mandate.maximum_loss_product_atoms = %r, mandate.protected_product_atoms = %r, "
+                 "or the capital authorization of the account policy"
+                 % (json.dumps(dropped, sort_keys=True), mandate.get("maximum_loss_product_atoms"),
+                    mandate.get("protected_product_atoms")))
+    return operating
+
+
+def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, notes=None):
     binding, core = config["binding"], config["core"]
     contract = core["contract"]
     if binding["contract"] != contract:
@@ -59,6 +118,8 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns):
         raise Refused("source mandate carries no operating authorization")
     if not time.time_ns() <= start_ns < expires_ns <= cutoff_ns <= U64:
         raise Refused("times must satisfy now <= start < T <= T_g")
+    notes = [] if notes is None else notes
+    mandate["operating"] = operating_from(mandate["operating"], mandate, notes)
     mandate["operating_start_not_before_ns"] = start_ns
     mandate["expires_ns"] = expires_ns
     mandate["disposal_cutoff_ns"] = cutoff_ns
@@ -98,14 +159,17 @@ def main(argv=None):
         if len(raw) > 16 * 1024 * 1024:
             raise Refused("source config is too large")
         config = json.loads(raw, object_pairs_hook=unique_object)
+        notes = []
         policy = policy_from(config, a.deployment, a.operating_start_not_before_ns,
-                             a.expires_ns, a.disposal_cutoff_ns)
+                             a.expires_ns, a.disposal_cutoff_ns, notes)
         fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
         with os.fdopen(fd, "w") as output:
             json.dump(policy, output, indent=1)
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
+        for note in notes:
+            print("mm-mkpolicy: review: %s" % note, file=sys.stderr)
         print(a.out)
     except Refused as e:
         print("mm-mkpolicy: refused: %s" % e, file=sys.stderr)

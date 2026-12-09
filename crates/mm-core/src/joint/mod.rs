@@ -2,6 +2,7 @@
 //! quantities are integer ticks/lots inside this model; conversion to
 //! exchange atoms is explicit at the boundary. Model output is not
 //! execution authorization.
+pub mod calibration;
 pub mod control;
 pub mod controller;
 pub mod fitting;

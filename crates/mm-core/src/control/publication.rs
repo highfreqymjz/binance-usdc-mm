@@ -108,6 +108,7 @@ impl Terminal {
             nodes: vec![NodeValue {
                 seconds: 0.0, values: self.values.clone(), span_error: self.span_error,
             }],
+            reduction: None,
         }
     }
 
@@ -220,6 +221,7 @@ impl PublishedValue {
                 }).collect(),
                 interpolation_error: piece.interpolation_error,
                 enclosure: piece.enclosure,
+                reduction: piece.values.reduction.clone(),
             }).collect(),
         };
         table.validate()?;
@@ -272,6 +274,10 @@ pub(crate) struct ReleasedPiece {
     pub nodes: Vec<ReleasedNode>,
     pub interpolation_error: f64,
     pub enclosure: f64,
+    /// The verified fast–slow reduction of the piece's solve (§5.0): its
+    /// fast/slow rows, nonzeros before/after, structural bound and work,
+    /// recorded with the release; None when F = ∅.
+    pub reduction: Option<super::value::ReductionReport>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -328,6 +334,9 @@ impl ReleasedTable {
             return Err("invalid released row index".into());
         }
         for piece in &self.pieces {
+            if let Some(reduction) = &piece.reduction {
+                reduction.validate()?;
+            }
             if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
                 || piece.nodes.first().map(|node| node.seconds) != Some(0.0)
                 || piece.nodes.windows(2).any(|pair| !(pair[0].seconds < pair[1].seconds))

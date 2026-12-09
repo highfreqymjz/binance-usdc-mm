@@ -11,8 +11,34 @@ pub(crate) type RigResult<T = ()> = std::result::Result<T, Box<dyn std::error::E
 
 pub(crate) const SYMBOL: &str = "TESTUSDC";
 
-/// The rig's Core configuration: a one-tick, one-lot USDC perpetual.
-pub(crate) fn config() -> RigResult<Config> {
+/// A complete, valid test authorization for the rig's contract
+/// (`RiskMandate::complete`): T and T_g set, both sides quoted, gross from
+/// account resources, an exit policy; account-equity capital with loss
+/// reference 100, nothing protected, maximum loss 10 (money atoms), and no
+/// operating authorization (`Rig::with_mandate` sets one). Test fixture
+/// constants, not production values.
+pub(crate) fn mandate() -> mm_core::risk::RiskMandate {
+    mm_core::risk::RiskMandate {
+        loss_reference_equity_product_atoms: 100,
+        capital_authorization: mm_core::risk::CapitalAuthorization::AccountEquity,
+        protected_product_atoms: 0,
+        maximum_loss_product_atoms: 10,
+        operating: None,
+        operating_start_not_before_ns: None,
+        max_absolute_quantity_atoms: None,
+        provenance: "engine rig".into(),
+        expires_ns: Some(1_000_000_000_000_000_000),
+        disposal_cutoff_ns: Some(1_000_000_000_000_000_000),
+        quote_sides: Some(mm_core::risk::QuoteSides { bid: true, ask: true }),
+        max_gross_quantity_atoms: mm_core::risk::GrossQuantityLimit::AccountResources,
+        exit_policy: Some("authorized reduce-only disposal".into()),
+    }
+}
+
+/// The rig's Core configuration under `mandate`: a one-tick, one-lot USDC
+/// perpetual.
+pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Config> {
+    mandate.validate()?;
     let requests = mm_core::request_budget::ManagedRequests {
         budget: mm_core::request_budget::RequestBudget::new(
             1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
@@ -45,12 +71,7 @@ pub(crate) fn config() -> RigResult<Config> {
                 "taker_fee_millibp": 0, "fee_currency": "USDC", "eligible": true, "rounding_scale": 2
             }
         },
-        "mandate": {
-            "loss_reference_equity_product_atoms": 100,
-            "capital_authorization": mm_core::risk::CapitalAuthorization::AccountEquity,
-            "protected_product_atoms": 0, "maximum_loss_product_atoms": 10, "provenance": "engine rig",
-            "expires_ns": u64::MAX, "quote_sides": null, "exit_policy": null
-        },
+        "mandate": mandate,
         "maximum_orders": 2, "maximum_book_levels": 20, "maximum_frame_facts": 8,
         "maximum_sources": 32, "maximum_commands": 4, "requests": requests,
         "safety_policy": { "provenance": "engine rig", "health_ttl_ms": 1_000, "countdown_ms": 10_000, "delivery_budget_ms": 10 }
@@ -68,11 +89,19 @@ pub(crate) struct Rig {
 
 impl Rig {
     pub(crate) fn new(name: &str) -> RigResult<Self> {
+        Self::with_mandate(name, mandate())
+    }
+
+    /// A rig under `mandate` (capital basis, protected equity, maximum
+    /// loss, loss reference, operating authorization with its stress, …),
+    /// e.g. `Rig::with_mandate("cap", RiskMandate { capital_authorization:
+    /// DedicatedAmount(60), ..mandate() })`.
+    pub(crate) fn with_mandate(name: &str, mandate: mm_core::risk::RiskMandate) -> RigResult<Self> {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let directory = std::env::temp_dir()
             .join(format!("mm-rig-{name}-{}-{}", std::process::id(), nonce.as_nanos()));
         std::fs::create_dir(&directory)?;
-        let config = config()?;
+        let config = config_with(mandate)?;
         let contract = config.contract.clone();
         let engine = Engine::create(&directory.join("core.wal"), config, 16 * 1024 * 1024)?;
         let binding = crate::execution::Binding {
@@ -155,6 +184,123 @@ impl Rig {
     }
 }
 
+/// The rig's standard market cut (`Rig::standard_market`): exchange ms of
+/// its first message and the receive clock (ns) after its last.
+pub(crate) const MARKET_MS: u64 = 1_700_000_000_000;
+pub(crate) const MARKET_READY_NS: u64 = 1_042_000_000;
+
+impl Rig {
+    /// A valid market cut through the production session, from raw venue
+    /// messages: the depth snapshot (bids 100×5, 99×5; asks 102×5, 103×5)
+    /// and a bridging update (bid 100 → 6), one aggressive buy of 1 at 102,
+    /// the book ticker 100×6 / 102×4, the Mark 101 with Funding forecast
+    /// 0.0001 due an hour later, the exchangeInfo rules and a measured
+    /// server time. Returns the receive clock after the last message
+    /// (`MARKET_READY_NS`). The fixture of every Core-level end-to-end test
+    /// (#406): later facts are committed after it on the same clock.
+    pub(crate) fn standard_market(&mut self) -> RigResult<u64> {
+        let ms = MARKET_MS;
+        self.depth_snapshot(json!({
+            "lastUpdateId": 100, "E": ms, "T": ms,
+            "bids": [["100", "5"], ["99", "5"]], "asks": [["102", "5"], ["103", "5"]]
+        }), 1_000_000_000)?;
+        self.stream("testusdc@depth@0ms", json!({
+            "e": "depthUpdate", "E": ms + 10, "T": ms + 10, "s": SYMBOL,
+            "U": 99, "u": 101, "pu": 98, "b": [["100", "6"]], "a": []
+        }), 1_010_000_000)?;
+        self.stream("testusdc@aggTrade", json!({
+            "e": "aggTrade", "E": ms + 20, "a": 1, "s": SYMBOL, "p": "102", "q": "1",
+            "f": 1, "l": 1, "T": ms + 20, "m": false
+        }), 1_020_000_000)?;
+        self.stream("testusdc@bookTicker", json!({
+            "e": "bookTicker", "u": 102, "s": SYMBOL, "b": "100", "B": "6", "a": "102", "A": "4",
+            "T": ms + 30, "E": ms + 30
+        }), 1_030_000_000)?;
+        self.stream("testusdc@markPrice@1s", json!({
+            "e": "markPriceUpdate", "E": ms + 35, "s": SYMBOL, "p": "101", "i": "101",
+            "r": "0.0001", "T": ms + 3_600_000
+        }), 1_035_000_000)?;
+        self.official_rules(Rig::exchange_info(), 1_040_000_000, Some(100_000_000_000))?;
+        self.server_time(ms + 41, ms + 40, ms + 42, 1_040_000_000, MARKET_READY_NS, 60_000_000_000, 5)?;
+        Ok(MARKET_READY_NS)
+    }
+
+    /// The account fact of the venue's account read at `observed_ns`
+    /// (`Fact::Health` as the account adapter commits it): equity, free
+    /// margin and the isolated position equity in money atoms, the venue
+    /// Mark in price atoms, valid for `valid_ns`. The reconciled position is
+    /// the ledger's, the book cut the Core's current one, and the facts
+    /// version the next one, so the fact describes this Core cut; the
+    /// public, private and transport validity are the same window. For
+    /// capital, used-quota and risk counterexamples (#410) on a real Core.
+    pub(crate) fn account_health(
+        &mut self, observed_ns: u64, valid_ns: u64, mark_price: i64, equity: i128, free_margin: i128,
+        position_equity: Option<i128>,
+    ) -> RigResult<u64> {
+        let state = self.engine.state();
+        let valid_until_ns = observed_ns.checked_add(valid_ns).ok_or("account validity overflow")?;
+        let health = mm_core::engine::AccountHealth {
+            observed_ns, valid_until_ns, mark_price, equity, free_margin, position_equity,
+            reconciled_position: state.ledger.position,
+            facts_version: state.health.as_ref().map_or(1, |health| health.facts_version + 1),
+            public_valid_until_ns: valid_until_ns,
+            private_valid_until_ns: valid_until_ns,
+            transport_valid_until_ns: valid_until_ns,
+            book_epoch: state.book.epoch,
+            book_sequence: state.book.sequence,
+        };
+        Ok(self.engine.apply(mm_core::engine::Event::Health(health))?)
+    }
+}
+
+impl Rig {
+    /// One user data stream event (`{"e": .., ..}`) through the production
+    /// private path: the stream worker's decode (`protocol::private`,
+    /// `private::decode`) and `Session::private_decoded_at` on the rig's
+    /// private connection.
+    pub(crate) fn user_data(&mut self, event: serde_json::Value, receive_ns: u64) -> RigResult<u64> {
+        use crate::protocol::private::{Event, event_text};
+        let raw = event.to_string();
+        let text = event_text(&raw)?;
+        let parsed = Event::parse(text)?;
+        let evidence = crate::private::decode(self.binding(), &parsed, text, crate::hash(raw.as_bytes()));
+        Ok(self.session.private_decoded_at(&mut self.engine, evidence, receive_ns, receive_ns, None, Some(self.connection))?)
+    }
+
+    /// A cash movement of the settlement asset with no order: an
+    /// `ACCOUNT_UPDATE` of reason `reason` (`"FUNDING_FEE"` for Funding
+    /// income or cost, `"DEPOSIT"`/`"WITHDRAW"` for capital moved in or
+    /// out) whose wallet balance goes to `wallet` (decimal text, the
+    /// venue's units), with balance change `change`, at exchange `ms`.
+    pub(crate) fn cash(&mut self, ms: u64, reason: &str, wallet: &str, change: &str, receive_ns: u64) -> RigResult<u64> {
+        self.user_data(json!({
+            "e": "ACCOUNT_UPDATE", "E": ms, "T": ms,
+            "a": { "m": reason, "B": [{ "a": "USDC", "wb": wallet, "cw": wallet, "bc": change }], "P": [] }
+        }), receive_ns)
+    }
+
+    /// A reconciliation through the production path (`Session::recover`,
+    /// `reconcile::snapshot`, `Event::Reconciliation`) that overlaps every
+    /// private source the Core has seen (the recovery's own cursor rule,
+    /// `auto_recovery::private_cursors`): complete orders, fills and cash,
+    /// the venue `position` (lots) and `equivalent_cash` (money atoms),
+    /// with no venue orders. When they agree with the ledger the report
+    /// has no issues and the position is confirmed.
+    pub(crate) fn reconcile_private(&mut self, started_ns: u64, completed_ns: u64, position: i64, equivalent_cash: i128) -> RigResult<mm_core::recovery::Report> {
+        let watermarks: std::collections::BTreeMap<String, u64> = self.engine.state().source_sequences.iter()
+            .filter(|(source, _)| source.starts_with("private/") && source.as_str() != "private/history")
+            .map(|(source, (sequence, _))| (source.clone(), *sequence))
+            .collect();
+        let coverage = crate::reconcile::Coverage {
+            started_ns, completed_ns, private_watermarks: watermarks,
+            fills_complete: true, fill_history_ms: None, cash_complete: true, cash_history: None,
+            orders_complete: true, equivalent_cash, equivalent_cash_tolerance: 0, position,
+            evidence_hashes: vec![crate::hash(b"engine rig reconciliation")],
+        };
+        Ok(self.session.recover(&mut self.engine, coverage, &[])?)
+    }
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         // Only the files this rig's journal wrote, then its own (now empty)
@@ -180,38 +326,17 @@ mod tests {
     /// public sources, the Mark stream commits the Official Mark and the
     /// Funding forecast, and the exchangeInfo reply and a measured server
     /// time commit the rules' rate limits and the venue clock proof.
+    /// An account read then commits on that cut.
     #[test]
     fn venue_messages_through_the_session_form_a_valid_book() -> RigResult {
         let mut rig = Rig::new("book")?;
         assert!(rig.engine.state().book.invalid.is_some());
-        let ms = 1_700_000_000_000u64;
-        rig.depth_snapshot(json!({
-            "lastUpdateId": 100, "E": ms, "T": ms,
-            "bids": [["100", "5"], ["99", "5"]], "asks": [["102", "5"], ["103", "5"]]
-        }), 1_000_000_000)?;
-        rig.stream("testusdc@depth@0ms", json!({
-            "e": "depthUpdate", "E": ms + 10, "T": ms + 10, "s": SYMBOL,
-            "U": 99, "u": 101, "pu": 98, "b": [["100", "6"]], "a": []
-        }), 1_010_000_000)?;
+        rig.standard_market()?;
         let state = rig.engine.state();
         assert_eq!(state.book.invalid, None);
         assert_eq!(state.book.bids.get(&100), Some(&6));
-        rig.stream("testusdc@aggTrade", json!({
-            "e": "aggTrade", "E": ms + 20, "a": 1, "s": SYMBOL, "p": "102", "q": "1",
-            "f": 1, "l": 1, "T": ms + 20, "m": false
-        }), 1_020_000_000)?;
-        rig.stream("testusdc@bookTicker", json!({
-            "e": "bookTicker", "u": 102, "s": SYMBOL, "b": "100", "B": "6", "a": "102", "A": "4",
-            "T": ms + 30, "E": ms + 30
-        }), 1_030_000_000)?;
-        rig.stream("testusdc@markPrice@1s", json!({
-            "e": "markPriceUpdate", "E": ms + 35, "s": SYMBOL, "p": "101", "i": "101",
-            "r": "0.0001", "T": ms + 3_600_000
-        }), 1_035_000_000)?;
-        assert!(rig.engine.state().official_mark.is_some());
-        assert!(rig.engine.state().funding_forecast.as_ref().is_some_and(|forecast| forecast.next_funding_ms == ms + 3_600_000));
-        rig.official_rules(Rig::exchange_info(), 1_040_000_000, Some(100_000_000_000))?;
-        rig.server_time(ms + 41, ms + 40, ms + 42, 1_040_000_000, 1_042_000_000, 60_000_000_000, 5)?;
+        assert!(state.official_mark.is_some());
+        assert!(state.funding_forecast.as_ref().is_some_and(|forecast| forecast.next_funding_ms == MARKET_MS + 3_600_000));
         let state = rig.engine.state();
         let rules = &state.authority_sources["/fapi/v1/exchangeInfo"];
         assert!(rules.rate_limits.contains_key("x-mbx-used-weight-1m"));
@@ -220,6 +345,24 @@ mod tests {
         assert!(clock.accounting_time_policy.is_some());
         assert!(state.last_public_trade.is_some());
         assert!(state.last_ticker.as_ref().is_some_and(|ticker| ticker.bid == 100 && ticker.ask == 102));
+        rig.account_health(MARKET_READY_NS + 1_000_000, 1_000_000_000, 101, 50, 50, None)?;
+        let health = rig.engine.state().health.as_ref().ok_or("no account fact")?;
+        assert_eq!((health.equity, health.reconciled_position, health.facts_version), (50, 0, 1));
+        Ok(())
+    }
+
+    /// Private evidence through the production private path: a Funding
+    /// cash event is committed from its user data message, its private
+    /// source is then a cursor the reconciliation overlaps, and the
+    /// reconciliation commits as `Event::Reconciliation`.
+    #[test]
+    fn private_cash_and_reconciliation_through_the_session() -> RigResult {
+        let mut rig = Rig::with_mandate("private", mandate())?;
+        let now = rig.standard_market()?;
+        rig.cash(MARKET_MS + 50, "FUNDING_FEE", "100.01", "0.01", now + 1_000_000)?;
+        assert!(rig.engine.state().source_sequences.keys().any(|source| source.starts_with("private/")));
+        let report = rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
+        assert_eq!(rig.engine.state().recovery.as_ref().map(|recovery| recovery.issues.clone()), Some(report.issues));
         Ok(())
     }
 }
