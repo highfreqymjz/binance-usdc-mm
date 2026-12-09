@@ -1,6 +1,6 @@
 # R4 实施交接、顺序与验收（2026-12-09 UTC）
 
-唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本次设计更换算法，未修改 Rust 生产代码，未编译、未部署、未变更授权。源码审计基线 [b1ae6f8c / #704](https://github.com/highfreqymjz/binance-usdc-mm/commit/b1ae6f8cd4f219690e88335fc8994aaf559571fa)；此前工作进展见[旧状态固定证据](https://github.com/highfreqymjz/binance-usdc-mm/blob/ce7c0230de74f371318d5a3024d942ba78e3e299/docs/IMPLEMENTATION_STATUS.md)，不作为执行指令。旧工作树报告 55 项局部测试通过，不是本合同/最新 SHA 的验收。当前所有任务按新合同 NotVerified；不能将旧仿射/事件树的实现标为新计算完成。
+唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本次设计更换算法，未修改 Rust 生产代码，未编译、未部署、未变更授权。源码审计基线 [b1ae6f8c / #704](https://github.com/highfreqymjz/binance-usdc-mm/commit/b1ae6f8cd4f219690e88335fc8994aaf559571fa)；此前工作进展见[旧状态固定证据](https://github.com/highfreqymjz/binance-usdc-mm/blob/ce7c0230de74f371318d5a3024d942ba78e3e299/docs/IMPLEMENTATION_STATUS.md)，不作为执行指令。旧工作树报告 55 项局部测试通过，不是本合同/最新 SHA 的验收。本次独立 Python 算术核对：示例 Bid=.00180、Ask=.00095、Both=.00375；双侧同边际同 E[K_bK_a]=1 的反例截断交叉矩分别 17/36、15/36；两状态 tilted 生成元（含真实自循环价格标记）与有限差分导数最大差约 5.3e−13。仅验证公式/示例，不是 Rust 实现测试或性能证据。当前所有任务按新合同 NotVerified；不能将旧仿射/事件树的实现标为新计算完成。
 
 ## 现有可复用与实际阻塞
 - 保留权威 Core、协议、订单代际、WAL、durable Attempt、Watchdog、真实资本/已用额度、X/M 与已识别路径现金风险原语；现有 terminal 责任、private FIFO/竞争时钟和公共 QR-Hawkes/在线更新是复用起点，按实际消费者核对。
