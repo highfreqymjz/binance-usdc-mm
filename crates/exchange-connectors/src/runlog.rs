@@ -166,6 +166,9 @@ pub enum Reason {
     GateBlockedAccount,
     GateBlockedNoStrategy,
     GateBlockedRequestCooldown,
+    /// A driver step refused by the shared request budget before anything
+    /// was recorded or sent; the next turn tries again.
+    DriverStepDeferred,
     CommandRejected,
     CommandUnknown,
     CommandWithdrawnBeforeAttempt,
@@ -558,6 +561,7 @@ const REASON_CODES: &[(Reason, &str)] = &[
     (Reason::LatencyIngressToAppliedDecision, "latency_ingress_to_applied_decision"),
     (Reason::LatencyIngressToSend, "latency_ingress_to_send"),
     (Reason::LatencyLifecycleTick, "latency_lifecycle_tick"),
+    (Reason::DriverStepDeferred, "driver_step_deferred"),
     (Reason::LatencySendToAck, "latency_send_to_ack"),
     (Reason::LatencySendToFirstFill, "latency_send_to_first_fill"),
     (Reason::LatencySendToFilled, "latency_send_to_filled"),

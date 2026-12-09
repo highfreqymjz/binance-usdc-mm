@@ -2034,13 +2034,9 @@ pub(crate) fn run_stoppable(
                         last_ingress_lag_ns = Some(ingress_lag);
                         latency.record(Stage::IngressLag, ingress_lag);
                         crate::stage_marks::begin_if_idle(ingress_lag);
-                        if let stream::Body::Ended { reason, .. } = &record.body {
-                            // The worker's reason is not otherwise retained.
-                            eprintln!(
-                                "{} connection {} ended: {reason}",
-                                record.body.kind(),
-                                record.connection,
-                            );
+                        if let stream::Body::Ended { .. } = &record.body {
+                            // The worker's reason is in the run log
+                            // (`Connections::record` above).
                             if let Some(driver) = &mut driver {
                                 driver.reset_recovery(&mut engine)?;
                             }
@@ -2480,7 +2476,7 @@ pub(crate) fn run_stoppable(
                     // recorded or sent: the next turn tries again. Stopping
                     // here took the Live service down on a busy second.
                     Err(reason) if crate::driver::budget_refused(&reason) => {
-                        eprintln!("driver step deferred: {reason}");
+                        runlog.emit(Log::new(Category::Gate, Reason::DriverStepDeferred).detail(&reason));
                         None
                     }
                     other => Some(other),
