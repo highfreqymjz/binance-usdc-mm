@@ -6,7 +6,7 @@ use crate::Result;
 use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 mod service;
-pub use service::{ConditionalServiceLaw, ServiceCondition, ServiceRow, truncated_service_mean};
+pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, ServiceCondition, ServiceRow, truncated_service_mean};
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
