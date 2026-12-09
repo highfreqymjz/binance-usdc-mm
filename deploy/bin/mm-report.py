@@ -107,6 +107,44 @@ def operational_summary(events):
     return totals
 
 
+R4_CLASSES = ("no_positive_b", "illegal", "condition_missing", "value_not_applicable",
+              "numerically_unresolved", "compute_budget", "pending_obligation", "protection",
+              "unattributed")
+LIVE_STATUS = ("decisions", "decisions_positive_b", "decisions_positive_b_proven",
+               "decisions_ranking_unproven", "decisions_search_incomplete",
+               "decisions_model_unidentified", "decisions_numerically_unresolved",
+               "decisions_no_positive_edge", "decisions_without_live_status")
+
+
+def operating_quote_summary(events):
+    """Sum the operating windows: authorized time, per-side resting and empty time,
+    the empty time by final-design 6.3 no-quote class, and the decisions' live
+    status. Records only; a share with a zero denominator is None, not a pass."""
+    totals = {"windows": 0, "authorized_ns": 0}
+    sides = {side: dict.fromkeys(("resting_ns", "empty_ns") + R4_CLASSES, 0) for side in ("ask", "bid")}
+    status = dict.fromkeys(LIVE_STATUS, 0)
+    for event in events:
+        values = event.get("values")
+        if event.get("reason") != "operating_window" or not isinstance(values, dict):
+            continue
+        totals["windows"] += 1
+        totals["authorized_ns"] += int(values.get("authorized_ns", 0) or 0)
+        for side, fields in sides.items():
+            fields["resting_ns"] += int(values.get(side + "_resting_ns", 0) or 0)
+            fields["empty_ns"] += int(values.get(side + "_empty_ns", 0) or 0)
+            for name in R4_CLASSES:
+                fields[name] += int(values.get("%s_r4_%s_ns" % (side, name), 0) or 0)
+        for name in LIVE_STATUS:
+            status[name] += int(values.get(name, 0) or 0)
+    authorized = totals["authorized_ns"]
+    for fields in sides.values():
+        fields["resting_share_of_authorized"] = fields["resting_ns"] / authorized if authorized > 0 else None
+        fields["classes_sum_to_empty"] = sum(fields[name] for name in R4_CLASSES) == fields["empty_ns"]
+    status["positive_b_share"] = (status["decisions_positive_b"] / status["decisions"]
+                                  if status["decisions"] > 0 else None)
+    return {**totals, "sides": sides, "live_status": status}
+
+
 def ingress_batch_summary(events):
     batches = records = 0
     maximum = 0
@@ -212,6 +250,7 @@ def runtime_summary(run, status, last_report, events):
         "operational_rates": rates,
         "command_dispatch": command_dispatch_summary(events),
         "ingress_batch": ingress_batch_summary(events),
+        "operating_quotes": operating_quote_summary(events),
         "latency": latency_summary(events),
         "peak_rss_bytes": report.get("peak_rss_bytes"),
         "maximum_ingress_lag_ns": report.get("maximum_ingress_lag_ns"),
