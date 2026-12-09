@@ -1384,6 +1384,7 @@ mod tests {
             constraints: constraints.clone(),
             operating_end_ns: END_NS,
             improvements: 0,
+            proposal_weights: None,
             reference: Vec::new(),
             condition_partition: ConditionPartition::coarse(0),
             command_phases: laws.clone(),
