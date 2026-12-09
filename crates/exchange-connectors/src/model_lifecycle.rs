@@ -102,6 +102,12 @@ pub struct Status {
     /// the market memory. Last and largest since start, in ns. The solve
     /// itself runs on the learning thread (`learning.background`).
     pub timings: Timings,
+    /// The reduction readings of the installed control snapshot's value
+    /// release (final design §5.0; #408 measurement): taken once per
+    /// installed snapshot, by its identity.
+    /// (`ReductionSummary`, kept as its JSON: the type is not re-exported
+    /// by `mm_core::control`).
+    pub release_reduction: Option<serde_json::Value>,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -136,6 +142,8 @@ pub struct Lifecycle {
     adapter_binding: String,
     learning: Option<host::Host>,
     observed_ns: u64,
+    /// The installed control snapshot `status.release_reduction` was read from.
+    reduction_of: Option<String>,
     /// The journal encoding of the control snapshot in force, kept from
     /// its installation or being made on a thread of its own
     /// (`installed_control_encoded`).
@@ -275,6 +283,7 @@ impl Lifecycle {
                 installation_cut_refusals: 0,
                 installation_history_refusals: 0,
                 timings: Timings::default(),
+                release_reduction: None,
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -282,6 +291,7 @@ impl Lifecycle {
             adapter_binding: binding.adapter_fingerprint()?,
             learning,
             observed_ns: 0,
+            reduction_of: None,
             control_encoding: None,
         })
     }
@@ -832,6 +842,16 @@ impl Lifecycle {
             self.status.phase = phase;
         }
         self.status.epoch = state.model_epoch;
+        // Read once per installed snapshot: the summary walks the release's
+        // pieces, and its identity is cached on the snapshot.
+        let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
+        if installed != self.reduction_of {
+            self.status.release_reduction = state.control.as_ref().and_then(|control| {
+                let table = control.active_continuation().released.as_ref()?;
+                serde_json::to_value(table.reduction_summary()).ok()
+            });
+            self.reduction_of = installed;
+        }
         if let Some(control) = &state.control {
             self.status.control_published_ns = Some(control.active_published_at_ns());
             self.status.control_valid_until_ns = Some(control.active_valid_until_ns());

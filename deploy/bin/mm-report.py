@@ -158,6 +158,31 @@ def operating_quote_summary(events):
     return {**totals, "sides": sides, "live_status": status}
 
 
+def release_reduction_summary(events):
+    """The reduction readings (final design 5.0) of each distinct installed
+    value release, in the order the operating windows first carried it, with
+    the work the verified reductions saved. Records only, not a pass."""
+    seen, releases = set(), []
+    for event in events:
+        diagnostic = event.get("diagnostic")
+        if event.get("reason") != "operating_window" or not isinstance(diagnostic, dict):
+            continue
+        reduction = diagnostic.get("release_reduction")
+        if not isinstance(reduction, dict):
+            continue
+        key = json.dumps(reduction, sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        item = dict(reduction)
+        unreduced = item.get("unreduced_work_estimate")
+        reduced = item.get("reduced_work_estimate")
+        item["reduced_work_share"] = (reduced / unreduced if isinstance(unreduced, (int, float))
+                                      and isinstance(reduced, (int, float)) and unreduced > 0 else None)
+        releases.append(item)
+    return {"releases": len(releases), "readings": releases}
+
+
 def ingress_batch_summary(events):
     batches = records = 0
     maximum = 0
@@ -264,6 +289,7 @@ def runtime_summary(run, status, last_report, events):
         "command_dispatch": command_dispatch_summary(events),
         "ingress_batch": ingress_batch_summary(events),
         "operating_quotes": operating_quote_summary(events),
+        "release_reduction": release_reduction_summary(events),
         "latency": latency_summary(events),
         "peak_rss_bytes": report.get("peak_rss_bytes"),
         "maximum_ingress_lag_ns": report.get("maximum_ingress_lag_ns"),
