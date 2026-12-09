@@ -50,7 +50,7 @@ use crate::{
     session::DecisionNote,
 };
 use mm_core::{
-    control::select::Choice,
+    control::select::{Choice, OmissionCode},
     engine::{CommandStatus, State},
     joint::control::Action,
     orders::Pending,
@@ -124,8 +124,15 @@ enum Gap {
     /// The last decision valued this side's post prices, or excluded them
     /// by the proven upper bound, and kept the baseline: no positive B.
     EvaluatedNoAction,
+    /// A retained omission of a post of this side has no applicable law or
+    /// value (`OmissionCode::UnvaluedModel` on a `Candidate` whose joint
+    /// legs post this side). Last in precedence: a side that also had
+    /// valued posts without a positive B is primarily `EvaluatedNoAction`,
+    /// and this stays concurrent. The decision retains at most four
+    /// omissions, so this is a lower bound.
+    ConditionMissing,
 }
-const GAP_COUNT: usize = 19;
+const GAP_COUNT: usize = 20;
 macro_rules! gap_fields {
     ($($cause:literal),*) => {
         [
@@ -154,7 +161,8 @@ const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = gap_fields!(
     "candidate_refused",
     "no_legal_quantity",
     "no_candidate",
-    "evaluated_no_action"
+    "evaluated_no_action",
+    "condition_missing"
 );
 /// The no-quote reasons of the final design §6.3 that a structured cause
 /// gives today, plus the empty time no structured cause names: 无正 B、真实
@@ -203,6 +211,7 @@ fn r4_class(gap: usize) -> usize {
         classes[Gap::FeedGap as usize] = CONDITION_MISSING;
         classes[Gap::AccountGap as usize] = CONDITION_MISSING;
         classes[Gap::ModelUnavailable as usize] = CONDITION_MISSING;
+        classes[Gap::ConditionMissing as usize] = CONDITION_MISSING;
         classes[Gap::ControlMissing as usize] = VALUE_NOT_APPLICABLE;
         classes[Gap::ControlExpired as usize] = VALUE_NOT_APPLICABLE;
         classes[Gap::DecisionPending as usize] = COMPUTE_BUDGET;
@@ -1553,21 +1562,33 @@ impl OperatingMetrics {
                     if post.uncovered > 0 || (post.prices == 0 && scan.prices_uncovered > 0) {
                         mask |= bit(Gap::SearchUncovered);
                     }
-                    if decision.omissions.iter().any(|omission| {
-                        omission.is_post_side(if side == BID { 1 } else { -1 })
-                    }) {
-                        mask |= bit(Gap::CandidateRefused);
+                    // Retained omissions of posts of this side, by their
+                    // structured code. `SearchBudgetEnded` names the search,
+                    // not a side; `CandidateRejected` mixes the mandate, the
+                    // quote gate and a valuation missing at some inventory of
+                    // the support, and stays unattributed.
+                    let mut model = 0;
+                    for omission in &decision.omissions {
+                        if omission.is_post_side(if side == BID { 1 } else { -1 }) {
+                            match omission.code {
+                                OmissionCode::UnvaluedModel => model = bit(Gap::ConditionMissing),
+                                OmissionCode::CandidateRejected => mask |= bit(Gap::CandidateRefused),
+                                OmissionCode::SearchBudgetEnded => {}
+                            }
+                        }
                     }
                     if post.no_legal_quantity > 0 && post.valued == 0 {
                         mask |= bit(Gap::NoLegalQuantity);
                     }
                     if mask != 0 {
-                        mask
+                        mask | model
                     } else if post.valued > 0 {
                         // The side had valued candidates and none with a
                         // positive B. The decision's own unresolved signs and
                         // unidentified models are not said of either side.
-                        bit(Gap::EvaluatedNoAction)
+                        bit(Gap::EvaluatedNoAction) | model
+                    } else if model != 0 {
+                        model
                     } else {
                         // Omissions beyond the retained ones name no side.
                         bit(Gap::NoCandidate)
@@ -1779,6 +1800,10 @@ mod tests {
             assert_eq!(class == R4_UNATTRIBUTED, unattributed.contains(&gap), "gap {gap}");
         }
         assert_eq!(r4_class(Gap::EvaluatedNoAction as usize), 0);
+        assert_eq!(r4_class(Gap::ConditionMissing as usize), 2);
+        // A side with valued posts and an unvalued one: no positive B first.
+        let causes = bit(Gap::EvaluatedNoAction) | bit(Gap::ConditionMissing);
+        assert_eq!(causes.trailing_zeros() as usize, Gap::EvaluatedNoAction as usize);
     }
 
     /// The class totals of a side add up to its empty time, the uncaused
