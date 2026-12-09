@@ -147,28 +147,6 @@ pub(crate) struct Coverage {
     pub covered_depth_ticks: [u64; 2],
 }
 
-impl Coverage {
-    /// The coverage of a plan valued at every inventory of a support:
-    /// the domain's largest, the valued counts' least.
-    fn least(self, other: Self) -> Self {
-        let side = |a: SideCoverage, b: SideCoverage| SideCoverage {
-            prices: a.prices.max(b.prices),
-            no_legal_quantity: a.no_legal_quantity.max(b.no_legal_quantity),
-            valued: a.valued.min(b.valued),
-            uncovered: a.uncovered.max(b.uncovered),
-        };
-        Self {
-            plans: self.plans.max(other.plans),
-            visited: self.visited.min(other.visited),
-            valued: self.valued.min(other.valued),
-            pairs: self.pairs.max(other.pairs),
-            pairs_valued: self.pairs_valued.min(other.pairs_valued),
-            sides: [side(self.sides[0], other.sides[0]), side(self.sides[1], other.sides[1])],
-            covered_depth_ticks: [0, 1].map(|s| self.covered_depth_ticks[s].min(other.covered_depth_ticks[s])),
-        }
-    }
-}
-
 /// Candidates not valued, with the reason.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Selection {
@@ -324,7 +302,8 @@ fn mandate_admits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
 
 /// One plan of the cut's enumeration: staged, or omitted with the reason.
 enum StagedPlan {
-    Staged(Candidate, Staged),
+    /// S_a at each cut of the support.
+    Staged(Candidate, Vec<Staged>),
     Omitted(Candidate, String),
 }
 
@@ -375,25 +354,35 @@ impl LevelTally {
     }
 }
 
-/// Every legal joint plan at the cut, staged one at a time and handed to
-/// `visit` (the baseline first; a plan whose staging is Unknown is omitted
-/// with the reason, the baseline's Unknown is the decision's). `valued`
-/// tells after each visit whether the plan was valued. Returns the
-/// resource that ended the enumeration early, if one did (the plans
-/// visited before it stand), and the coverage. The baseline must be
-/// visited.
+/// Every legal joint plan at the cut, staged one at a time at each cut of
+/// `cuts` (the inventories of the unbooked support, all else equal) and
+/// handed to `visit` (the baseline first; a plan whose staging is Unknown
+/// at any of them, or that is not legal at every one, is omitted with the
+/// reason; the baseline's Unknown is the decision's). `visit` tells
+/// whether the plan was valued. Returns the resource that ended the
+/// enumeration early, if one did (the plans visited before it stand), and
+/// the coverage. The baseline must be visited.
 fn visit_staged(
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
+    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
+    let cut = cuts.first().ok_or("a decision needs a cut")?;
     let tick = cut.tick_atoms;
-    let (mut core, _) = core_cut_state(cut)?;
-    core.market = law.condition;
-    let observed = Observable::of(&ModelState { core, phase: [0; 2] });
+    let observed_at = |cut: &ControlInputs<'_>| -> Result<Observable> {
+        let (mut core, _) = core_cut_state(cut)?;
+        core.market = law.condition;
+        Ok(Observable::of(&ModelState { core, phase: [0; 2] }))
+    };
     let filled = [1i8, -1].map(|side| cut.orders.iter()
         .find(|order| order.side == side && order.resting && order.remaining_lots > 0)
         .map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
+    let observed = observed_at(cut)?;
     let domain = CandidateDomain::of(&observed, &law.domain, tick, &CutSizes { cut, filled }, work)?;
+    // The other inventories of the support: a plan must be legal at each.
+    super::inventory::reserve_solver_items::<CandidateDomain>(work, cuts.len() - 1)?;
+    let others = cuts[1..].iter()
+        .map(|other| CandidateDomain::of(&observed_at(other)?, &law.domain, tick, &CutSizes { cut: other, filled }, work))
+        .collect::<Result<Vec<_>>>()?;
     let mut coverage = Coverage {
         plans: u64::try_from(domain.count()).unwrap_or(u64::MAX),
         pairs: u64::try_from(domain.count() - 1 - domain.sides[0].count() - domain.sides[1].count()).unwrap_or(u64::MAX),
@@ -409,7 +398,8 @@ fn visit_staged(
     } else {
         CandidateLabelStyle::Wait
     };
-    let stage_cut = StageCut::new(cut, law.condition, law.phases, work)?;
+    super::inventory::reserve_solver_items::<StageCut>(work, cuts.len())?;
+    let stage_cuts = cuts.iter().map(|cut| StageCut::new(cut, law.condition, law.phases, work)).collect::<Result<Vec<_>>>()?;
     let mut keep_visited = false;
     let mut ended = None;
     let result = domain.for_each(work, &mut |plan, work| {
@@ -425,29 +415,45 @@ fn visit_staged(
             core_plan(cut, &changes, work)?
         };
         let keep = candidate.plan.commands.is_empty();
-        let staged = if keep {
+        let omitted = if keep {
             None
+        } else if !others.iter().all(|other| other.admits(plan)) {
+            Some("not legal at every inventory of the unbooked support".to_string())
         } else if !mandate_admits(cut, &candidate.plan) {
-            Some(StagedPlan::Omitted(candidate.clone(), "the request quota or mandate does not admit the plan".into()))
+            Some("the request quota or mandate does not admit the plan".to_string())
         } else {
-            legal(&candidate.plan).err().map(|reason| StagedPlan::Omitted(candidate.clone(), reason))
+            legal(&candidate.plan).err()
         };
-        let staged = match staged {
-            Some(omitted) => omitted,
-            None => match stage_cut.stage(cut, (!keep).then_some(&candidate.plan), law.phases, work) {
-                Ok(mut staged) => {
-                    for (state, _) in &mut staged.states {
-                        *state = ModelState::normalized(state.core, state.phase, None);
+        let staged = match omitted {
+            Some(reason) => StagedPlan::Omitted(candidate, reason),
+            None => {
+                super::inventory::reserve_solver_items::<Staged>(work, cuts.len())?;
+                let mut all = Vec::with_capacity(cuts.len());
+                let mut unknown = None;
+                for (stage_cut, cut) in stage_cuts.iter().zip(cuts) {
+                    match stage_cut.stage(cut, (!keep).then_some(&candidate.plan), law.phases, work) {
+                        Ok(mut staged) => {
+                            for (state, _) in &mut staged.states {
+                                *state = ModelState::normalized(state.core, state.phase, None);
+                            }
+                            all.push(staged);
+                        }
+                        Err(reason) if !keep && (exhausted(work) || super::inventory::solver_resource_exhausted(&reason)) => {
+                            ended = Some(reason.clone());
+                            return Err(reason);
+                        }
+                        Err(reason) if reason.starts_with("Unknown") && !keep => {
+                            unknown = Some(reason);
+                            break;
+                        }
+                        Err(reason) => return Err(reason),
                     }
-                    StagedPlan::Staged(candidate, staged)
                 }
-                Err(reason) if !keep && (exhausted(work) || super::inventory::solver_resource_exhausted(&reason)) => {
-                    ended = Some(reason.clone());
-                    return Err(reason);
+                match unknown {
+                    Some(reason) => StagedPlan::Omitted(candidate, reason),
+                    None => StagedPlan::Staged(candidate, all),
                 }
-                Err(reason) if reason.starts_with("Unknown") && !keep => StagedPlan::Omitted(candidate, reason),
-                Err(reason) => return Err(reason),
-            },
+            }
         };
         let was_valued = visit(staged, work)?;
         keep_visited |= keep;
@@ -478,15 +484,17 @@ pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Plan) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-    let (ended, _) = visit_staged(cut, law, legal, work, &mut |plan, work| {
+    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, legal, work, &mut |plan, work| {
         if let StagedPlan::Staged(_, staged) = plan {
-            let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
-            for (state, mass) in staged.states {
-                if mass > 0.0 {
-                    if !points.contains_key(&state) {
-                        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
+            for staged in staged {
+                let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
+                for (state, mass) in staged.states {
+                    if mass > 0.0 {
+                        if !points.contains_key(&state) {
+                            super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
+                        }
+                        *points.entry(state).or_insert(0.0) += mass / total;
                     }
-                    *points.entry(state).or_insert(0.0) += mass / total;
                 }
             }
             return Ok(true);
@@ -499,17 +507,38 @@ pub(crate) fn exposure(
     Ok(points.into_iter().collect())
 }
 
+/// The least advantage interval over the inventories of an unbooked
+/// support (§2: an unidentified state coordinate, not a parameter
+/// enclosure): its lower end is the least B, its upper end the least
+/// A + ε, returned as (A, ε) whose B never exceeds the least B. One
+/// inventory keeps its own (A, ε).
+pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
+    match bounds {
+        [] => Err("no valuation of the plan".into()),
+        [single] => Ok(*single),
+        _ => {
+            let lower = bounds.iter().map(|(advantage, error)| advantage - error).fold(f64::INFINITY, f64::min);
+            let upper = bounds.iter().map(|(advantage, error)| advantage + error).fold(f64::INFINITY, f64::min);
+            let advantage = lower * 0.5 + upper * 0.5;
+            let error = (advantage - lower).max(upper - advantage).next_up();
+            Ok((advantage, error))
+        }
+    }
+}
+
 /// Streams valued plans into a selection: the baseline first (its
 /// Unknown is the decision's), every other plan's Unknown omits only that
 /// plan (§2: a missing value marks only the actions that depend on it).
+/// Values come one per inventory of the support, each against the
+/// baseline at the same inventory.
 struct Selector {
     selection: Selection,
-    baseline: Option<PlanValue>,
+    baseline: Vec<PlanValue>,
 }
 
 impl Selector {
     fn new() -> Self {
-        Self { selection: Selection::default(), baseline: None }
+        Self { selection: Selection::default(), baseline: Vec::new() }
     }
 
     fn omit(&mut self, candidate: Candidate, reason: String, work: &mut dyn SolverWork) -> Result<()> {
@@ -519,27 +548,36 @@ impl Selector {
         Ok(())
     }
 
-    /// One plan's value or the Unknown that withholds it. Returns whether
+    /// One plan's values or the Unknown that withholds it. Returns whether
     /// the plan was valued.
-    fn push(&mut self, candidate: Candidate, value: Result<PlanValue>, work: &mut dyn SolverWork) -> Result<bool> {
+    fn push(&mut self, candidate: Candidate, values: Result<Vec<PlanValue>>, work: &mut dyn SolverWork) -> Result<bool> {
         let baseline = candidate.plan.commands.is_empty();
-        let value = match value {
-            Ok(value) => value,
+        let values = match values {
+            Ok(values) => values,
             Err(reason) if reason.starts_with("Unknown") && !baseline => {
                 self.omit(candidate, reason, work)?;
                 return Ok(false);
             }
             Err(reason) => return Err(reason),
         };
-        let (advantage, error) = match &self.baseline {
-            None if baseline => {
-                super::inventory::reserve_solver_items::<(usize, f64)>(work, value.weights.len())?;
-                self.baseline = Some(value);
-                (0.0, 0.0)
+        let (advantage, error) = if self.baseline.is_empty() {
+            if !baseline || values.is_empty() {
+                return Err("the first candidate is not the baseline".into());
             }
-            None => return Err("the first candidate is not the baseline".into()),
-            Some(_) if baseline => return Err("the baseline is valued twice".into()),
-            Some(keep) => advantage(&value, keep)?,
+            let weights = values.iter().map(|value| value.weights.len()).sum();
+            super::inventory::reserve_solver_items::<(usize, f64)>(work, weights)?;
+            self.baseline = values;
+            (0.0, 0.0)
+        } else {
+            if baseline {
+                return Err("the baseline is valued twice".into());
+            }
+            if values.len() != self.baseline.len() {
+                return Err("a plan is not valued at every inventory of the support".into());
+            }
+            let bounds = values.iter().zip(&self.baseline)
+                .map(|(value, keep)| advantage(value, keep)).collect::<Result<Vec<_>>>()?;
+            least(&bounds)?
         };
         reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
         self.selection.valued.push(Valued { candidate, advantage, error });
@@ -562,20 +600,37 @@ pub(crate) fn decide(
     legal: &dyn Fn(&Plan) -> Result<()>,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
-    if table.tick_atoms != cut.tick_atoms {
+    decide_over_support(std::slice::from_ref(cut), law, table, legal, work)
+}
+
+/// `decide` at a cut whose inventory is known only within the support
+/// the `cuts` enumerate (one cut per inventory, all else equal): each
+/// plan is legal and valued at every one, against the baseline at the
+/// same inventory, and keeps the least B (`least`).
+pub(crate) fn decide_over_support(
+    cuts: &[ControlInputs<'_>],
+    law: &DecisionLaw<'_>,
+    table: &ReleasedTable,
+    legal: &dyn Fn(&Plan) -> Result<()>,
+    work: &mut dyn SolverWork,
+) -> Result<Selection> {
+    let cut = cuts.first().ok_or("a decision needs a cut")?;
+    if cuts.iter().any(|other| other.tick_atoms != table.tick_atoms || other.now_ns != cut.now_ns) {
         return Err("Unknown: the released value table uses another tick".into());
     }
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
-    let (ended, coverage) = visit_staged(cut, law, legal, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(cuts, law, legal, work, &mut |plan, work| {
         match plan {
             StagedPlan::Omitted(candidate, reason) => {
                 selector.omit(candidate, reason, work)?;
                 Ok(false)
             }
             StagedPlan::Staged(candidate, staged) => {
-                let value = reader.read(&staged.states).and_then(|read| score(law.constraints, &staged, read));
-                selector.push(candidate, value, work)
+                let values = staged.iter()
+                    .map(|staged| reader.read(&staged.states).and_then(|read| score(law.constraints, staged, read)))
+                    .collect::<Result<Vec<_>>>();
+                selector.push(candidate, values, work)
             }
         }
     })?;
@@ -636,44 +691,6 @@ pub(crate) fn refine_condition_partition(
         leaves = refined_leaves;
     }
     Ok(leaves.partition())
-}
-
-/// Two selections of the same cut at two inventories of its unbooked
-/// support: a plan valued at both keeps the enclosure of its least
-/// advantage; a plan valued at only one is omitted. The choice is the
-/// largest positive lower bound.
-pub(crate) fn least_over_support(first: Selection, second: Selection) -> Selection {
-    let mut omitted = first.omitted;
-    omitted.extend(second.omitted);
-    let mut valued = Vec::with_capacity(first.valued.len());
-    let mut other = second.valued;
-    for plan in first.valued {
-        match other.iter().position(|candidate| candidate.candidate == plan.candidate) {
-            Some(index) => {
-                let at = other.swap_remove(index);
-                let lower = plan.bound().min(at.bound());
-                let upper = (plan.advantage + plan.error).min(at.advantage + at.error);
-                let advantage = lower * 0.5 + upper * 0.5;
-                let error = (advantage - lower).max(upper - advantage).next_up();
-                valued.push(Valued { candidate: plan.candidate, advantage, error });
-            }
-            None => omitted.push((plan.candidate, "not valued at every inventory of the unbooked support".into())),
-        }
-    }
-    omitted.extend(other.into_iter()
-        .map(|plan| (plan.candidate, "not valued at every inventory of the unbooked support".into())));
-    let mut unique: Vec<(Candidate, String)> = Vec::with_capacity(omitted.len());
-    for (candidate, reason) in omitted {
-        if !unique.iter().any(|(seen, _)| *seen == candidate) {
-            unique.push((candidate, reason));
-        }
-    }
-    let omitted = unique;
-    let choice = choose(&valued);
-    Selection {
-        valued, omitted, choice, search_ended: first.search_ended.or(second.search_ended),
-        coverage: first.coverage.least(second.coverage),
-    }
 }
 
 /// The advantage interval of a valued plan as the decision records it.
@@ -745,7 +762,7 @@ mod tests {
             let requests = candidate.plan.commands.len() as f64;
             let value = read.and_then(|(value, span_error)| {
                 let (staged, read) = staged_read(requests, value, row, span_error);
-                score(&constraints, &staged, read)
+                score(&constraints, &staged, read).map(|value| vec![value])
             });
             selector.push(candidate, value, &mut work)?;
         }
@@ -850,25 +867,32 @@ mod tests {
         assert!(missing.is_err());
     }
 
-    /// Unbooked fills: a plan valued at every inventory of the support
-    /// keeps its least B; one valued at only one is omitted.
+    /// Unbooked fills: a plan is valued at every inventory of the support
+    /// against the baseline there and keeps the least B; its upper end is
+    /// the least A + ε. One inventory keeps its own (A, ε).
     #[test]
     fn unbooked_support_takes_the_least_b() {
-        let both = joint(vec![bid(9999), ask(10001)]);
-        let one = joint(vec![bid(9999)]);
-        let first = Selection {
-            valued: vec![valued(baseline(), 0.0, 0.0), valued(both.clone(), 0.0030, 0.0010), valued(one.clone(), 0.0040, 0.0001)],
-            ..Selection::default()
+        let (advantage, error) = least(&[(0.0030, 0.0010), (0.0010, 0.0005)]).unwrap();
+        assert!(advantage - error <= 0.0005 && advantage - error > 0.0005 - 1e-15);
+        assert!(advantage + error >= 0.0015 && advantage + error < 0.0015 + 1e-15);
+        assert_eq!(least(&[(0.0030, 0.0010)]).unwrap(), (0.0030, 0.0010));
+        assert!(least(&[]).is_err());
+        // Through the selector: the plan valued at both inventories against
+        // the baseline at each.
+        let constraints = constraints();
+        let at = |requests: f64, value: f64, row: usize| {
+            let (staged, read) = staged_read(requests, value, row, 0.00001);
+            score(&constraints, &staged, read).unwrap()
         };
-        let second = Selection {
-            valued: vec![valued(baseline(), 0.0, 0.0), valued(both.clone(), 0.0010, 0.0005)],
-            ..Selection::default()
-        };
-        let merged = least_over_support(first, second);
-        assert_eq!(merged.valued.len(), 2);
-        assert!((merged.valued[1].bound() - 0.0005).abs() < 1e-15 && merged.valued[1].bound() <= 0.0005);
-        assert_eq!(merged.omitted.len(), 1);
-        assert_eq!(merged.choice, Some(1));
+        let mut selector = Selector::new();
+        let mut work = usize::MAX;
+        selector.push(baseline(), Ok(vec![at(0.0, 0.0, 0), at(0.0, 0.0010, 1)]), &mut work).unwrap();
+        selector.push(joint(vec![bid(9999)]), Ok(vec![at(1.0, 0.0031, 2), at(1.0, 0.0021, 3)]), &mut work).unwrap();
+        assert!(selector.push(joint(vec![ask(10001)]), Ok(vec![at(1.0, 0.0031, 2)]), &mut work).is_err());
+        let selection = selector.finish(None, Coverage::default());
+        // A = .0030 at the first inventory and .0010 at the second.
+        assert!((selection.valued[1].bound() - (0.0010 - 0.00001)).abs() < 1e-12);
+        assert_eq!(selection.choice, Some(1));
     }
 
     /// A test size rule: the venue minimum grows to 2 lots at prices ≥ 102

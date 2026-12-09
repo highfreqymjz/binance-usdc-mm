@@ -330,6 +330,21 @@ impl CandidateDomain {
         Ok(Self { sides })
     }
 
+    /// Whether a relative plan is in the domain: each command's side
+    /// admits it at its price and size.
+    pub(crate) fn admits(&self, plan: &[RelativeCommand]) -> bool {
+        plan.iter().all(|&command| {
+            let side = &self.sides[command.side()];
+            let (amend, improve, lots) = match command {
+                RelativeCommand::Cancel { .. } => return side.cancel,
+                RelativeCommand::Post { improve_ticks, lots, .. } => (false, improve_ticks, lots),
+                RelativeCommand::Amend { improve_ticks, lots, .. } => (true, improve_ticks, lots),
+            };
+            side.amend == amend && side.levels.iter()
+                .any(|level| level.improve_ticks == improve && (level.minimum..=level.maximum).contains(&lots))
+        })
+    }
+
     /// The number of joint plans: Keep, the one-sided commands and the
     /// pairs whose prices do not cross.
     pub(crate) fn count(&self) -> u128 {

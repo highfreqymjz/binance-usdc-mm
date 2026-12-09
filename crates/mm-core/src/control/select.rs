@@ -999,17 +999,16 @@ pub(crate) fn optimize_live_quotes(
         // at each inventory of the support, and its B is the least of them
         // (an unidentified state coordinate, not a parameter enclosure).
         let support = inputs.unallocated.clone()?;
-        let mut selection: Option<super::decide::Selection> = None;
-        for delta in support[0]..=support[1] {
+        let width = support[1].checked_sub(support[0]).and_then(|span| usize::try_from(span).ok())
+            .and_then(|span| span.checked_add(1)).ok_or("empty unbooked inventory support")?;
+        super::inventory::SolverWork::charge(&mut work, width)?;
+        super::inventory::reserve_solver_items::<ControlInputs<'_>>(&mut work, width)?;
+        let cuts = (support[0]..=support[1]).map(|delta| {
             let mut cut = inputs.clone();
             cut.inventory_lots = inputs.inventory_lots.checked_add(delta).ok_or("unbooked inventory overflow")?;
-            let at = super::decide::decide(&cut, &decision_law, table, &legal, &mut work)?;
-            selection = Some(match selection {
-                None => at,
-                Some(previous) => super::decide::least_over_support(previous, at),
-            });
-        }
-        let selection = selection.ok_or("empty unbooked inventory support")?;
+            Ok(cut)
+        }).collect::<Result<Vec<_>>>()?;
+        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, &legal, &mut work)?;
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage, selection.search_ended.is_some(),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
