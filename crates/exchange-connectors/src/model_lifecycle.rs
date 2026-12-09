@@ -290,12 +290,6 @@ impl Lifecycle {
             control_encoding: None,
         })
     }
-    pub fn status(&self) -> &Status {
-        &self.status
-    }
-    pub fn policy(&self) -> &Policy {
-        &self.policy
-    }
     /// A resumed service: the installed model and snapshot are in the
     /// journaled state; the session reads its cancel policy from here.
     pub fn restore(&mut self, engine: &Engine, session: &mut Session) -> Result<()> {

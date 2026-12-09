@@ -301,66 +301,7 @@ pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Resu
 fn public_depth(client: &Client, symbol: &str) -> Result<crate::rest::Response> {
     client.query(Query::Book, symbol, None, now_ms()?, None)
 }
-/// A public session's production REST client (`Client::new`); a private
-/// session needs credentials, which only `run` and `run_with_clock` take.
-fn public_client(options: &Options) -> Result<Client> {
-    if options.private {
-        return Err("a private session takes its credentials and client explicitly".into());
-    }
-    Client::new(
-        options.binding.venue,
-        options.binding.environment,
-        Duration::from_millis(options.timeout_ms),
-        options.maximum_bytes,
-    )
-}
-/// `run` with explicit liveness bounds and an injectable WebSocket dialer, so
-/// the read loop can be driven against a loopback server.
-///
-/// `Record::receive_ns` of a frame is taken when the frame is read from the
-/// socket, before parsing or delivery, and is strictly increasing per worker.
-/// Every wake-up drains the socket to `WouldBlock`, so a frame waits in
-/// user-space buffers no longer than the frames read before it take to process.
-pub fn run_with_transport(
-    options: Options,
-    tuning: Tuning,
-    dial: impl FnMut(
-        &str,
-        &str,
-        Duration,
-        usize,
-    ) -> std::result::Result<network::Feed, network::ConnectError>,
-    callback: impl FnMut(Record) -> Result<()>,
-) -> Result<()> {
-    run_with_io(options, tuning, dial, public_depth, callback)
-}
-/// `run_with_transport` with an injectable REST depth snapshot as well
-/// (Binance public sessions), so a whole session can run against loopback.
-pub fn run_with_io(
-    options: Options,
-    tuning: Tuning,
-    dial: impl FnMut(
-        &str,
-        &str,
-        Duration,
-        usize,
-    ) -> std::result::Result<network::Feed, network::ConnectError>,
-    snapshot: impl FnMut(&Client, &str) -> Result<crate::rest::Response>,
-    callback: impl FnMut(Record) -> Result<()>,
-) -> Result<()> {
-    let client = public_client(&options)?;
-    run_with_clock(
-        options,
-        tuning,
-        &SystemClock,
-        client,
-        None,
-        dial,
-        snapshot,
-        callback,
-    )
-}
-/// `run_with_io` on an injectable clock, with the session's REST client
+/// One stream worker on an injectable clock, with the session's REST client
 /// (depth snapshots, Binance listen keys) and, for a private session, its
 /// credentials. Neither is built or read here.
 ///
