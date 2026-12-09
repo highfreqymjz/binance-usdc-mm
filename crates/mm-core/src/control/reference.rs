@@ -462,9 +462,9 @@ impl CandidateDomain {
     }
 }
 
-/// Every legal joint relative plan at an observation under the lot grid
-/// (`CandidateDomain::for_each`, `LotGrid`): the enumeration of a model
-/// reaction.
+/// Every legal joint relative plan at an observation under the domain's
+/// size rule (`CandidateDomain::for_each`, `Domain::sizes`: the venue's,
+/// `release::VenueSizes`): the enumeration of a model reaction.
 pub(crate) fn for_each_candidate(
     observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,

@@ -1550,7 +1550,7 @@ mod tests {
         let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
             constraints: &constraints,
         };
         let mut work = usize::MAX;

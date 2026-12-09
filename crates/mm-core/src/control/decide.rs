@@ -280,18 +280,25 @@ struct CutSizes<'a, 'b> {
 }
 
 impl SizeRule for CutSizes<'_, '_> {
+    /// The venue's rule (`release::VenueSizes`, the one the release's
+    /// reference reactions use) narrowed by the cut: the mandate's Post
+    /// capacity, and for an Amend the order's fills, which count in the
+    /// venue's total (least and most both less what it filled).
     fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)> {
-        let price_atoms = price_ticks.checked_mul(self.cut.tick_atoms).ok_or("candidate price overflow")?;
-        let least = u64::try_from(self.cut.contract.minimum_post_lots(price_atoms)?)
-            .map_err(|_| "negative venue minimum lots")?;
+        let venue = super::release::VenueSizes { contract: self.cut.contract, tick_atoms: self.cut.tick_atoms };
+        let (least, most) = venue.sizes(side, price_ticks, amend)?;
         let capacity = if side == 0 { self.cut.bid_lots } else { self.cut.ask_lots };
         let capacity = capacity.map_or(0, |lots| u64::try_from(lots.max(0)).unwrap_or(0));
         if amend {
             // The replacement may add the side's Post capacity to what the
             // order has left.
-            return Ok((least.saturating_sub(self.filled[side]).max(1), self.remaining[side].saturating_add(capacity)));
+            let filled = self.filled[side];
+            return Ok((
+                least.saturating_sub(filled).max(1),
+                self.remaining[side].saturating_add(capacity).min(most.saturating_sub(filled)),
+            ));
         }
-        Ok((least, capacity))
+        Ok((least, capacity.min(most)))
     }
 }
 
