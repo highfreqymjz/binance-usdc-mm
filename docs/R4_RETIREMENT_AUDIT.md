@@ -34,6 +34,7 @@
 | R9 | `resource_pressure.rs:298` `calibration_index_budget`：余量 /128、步长 64 KiB | 固定份额，未按 §7 d_mem=floor(B/b_state) | 需 engine 暴露每索引状态字节；在此之前保留并列为 A4 缺口 | A4（需 A0 接口） |
 | R10 | 代码注释引用旧规范章节：`engine.rs`(29)、`control/model.rs`(16)、`learner/private_calibration.rs`(16)、`learner.rs`(14)、`control/execution.rs`(11)、`select.rs`(7，含 `LiveStatus` “R3 §11”)、`joint_fill.rs`(6)、`risk.rs`(5)、`daemon.rs`(5)、`session.rs`(4)、`official_mark.rs`(4)、`public_learner.rs`(4)、`market_events.rs`(3)、`reward.rs`(2)、`inventory.rs`(2)、`decide.rs`(2)、`generator.rs`(2)、`input.rs`(2)、`exit_value.rs`(2)、`response.rs`(2) | “R3 §x”“§16.3”“§17”“K0/K5/K7”等指向已被 R4 取代的章节 | 改指当前 FINAL_SYSTEM_DESIGN §0–§8 / SYSTEM_INVARIANTS / IMPLEMENTATION_STATUS | 各文件所有者 |
 | R13 | `risk.rs:119-137` 旧乘子对偶控制器：`operating_stress`、`{risk,request,capital}_multiplier_step/cap`、`maximum_multiplier_step`、`initial_risk_multiplier`、`review_seconds` 及其在 `host.rs`、`status.rs`、`operating_report.rs` 的读者 | §2 的 ν 只能来自真实约束/所有者授权，不能由自行设定步长和上限的在线乘子更新得出 | A5 用一个 PR 删除控制器和全部读者，包括 A4 文件里的读者，A4 之后 rebase | A5 |
+| R14 | 任何把 Vec 概率分布放进 `Order`/`State`/`ModelState` 的做法（含为此重写 Copy/Eq/Ord 状态键），以及任何全局 POMDP 求解器或把完整概率分布离散成键的做法 | 维护者 2026-12-09 QueueBelief/PhaseBelief 决定：采用方案 (a)，信念是 Trader 由可观察历史维护的条件分布，不是隐藏真实状态；物理坐标保留 `Order.ahead: u64`、`ModelState.phase`。当前 main 没有发现这类实现，以后作为审查禁止项 | 由 A0 的 `StageCut` 用真实 QueueBelief/PhaseBelief 构造带权 ModelState 联合支持，所有候选共用；A1/A6 共用同一 FIFO/撤单/相位原语；有影响的信念用最小可观察策略记忆 | A0、A1、A6；A7 审查 |
 | R11 | `deploy/bin/mm-report.py` 未汇总 `operating_window` | 报告缺 §6.3 空档分类与正机会率 | 已在 PR #708 增加 `operating_quotes` | A4（完成于 #708） |
 | R12 | 测试缺口导致的无消费者测试夹具 | 第 2 节逐条列出 | 见第 2 节 | 各所有者 |
 
@@ -55,6 +56,11 @@ A4 自有文件本 PR 已直接处理：`background.rs`、`host.rs`、`model_lif
 | 中心化增量均匀化：短/长时、快慢混合、非对称、周期、L=0、多闭合类、M1/M2 两尾式及选择、巨大 Poisson 均值、插值与日历边界、误差累计、预算未完成时的正 B | 无（`value.rs` 局部旧测试已随接口删除） | 全部缺（A2）；预算未完成时正 B 读数需 A3 配合 |
 | 21 状态游走聚合 7 叶保留 12 条有向跨叶边 | 无（`reached_leaves_weight_points_by_arrival_flux` 只验到达流量加权） | 缺（A1） |
 | 队列混合 A=0/20、Poisson(5) 首 lot ≈ .4966 非 .0137 | `a_mixed_queue_belief_is_not_read_at_its_mean`（断言 .4966/.0137） | — |
+| 维护者信念决定（2026-12-09）：完整队列信念首 lot 成交约 49.66%，平均前方量方法约 1.37% | `a_mixed_queue_belief_is_not_read_at_its_mean`（kernel 侧，断言 .4966/.0137） | Core 过滤器在真实 cut 上按同一 FIFO 原语更新分布、再进入 StageCut 的同一反例缺（A6 公共、A1） |
+| 维护者信念决定：相同观察、不同潜在状态执行同一策略（先条件积分再最大化） | `latent_effects_and_phases_are_not_observed`（kernel 观察不泄漏相位，部分） | 生产 π/选择在观察等价支持上给出同一动作的测试缺（A2、A3） |
+| 维护者信念决定：max E[Q] 与 E[max Q] 不可交换 | 无 | 缺：对每个潜在状态分别最大化会高估价值的反例（A2、A3） |
+| 维护者信念决定：无回报的物理生效不触发提前撤改或补单 | `the_reference_policy_reacts_only_to_observed_events`（部分） | Trader 决策侧端到端缺（A1、A3） |
+| 维护者信念决定：新单生效深度、撤单在途成交、迟到成交报告、双侧相关性、概率质量、真实经济责任、候选共享、数值误差 | `public_events_at_the_old_price_do_not_serve_a_replacement`、`a_late_fill_reclassifies_only_its_censored_generation_after_recovery`、`one_public_event_acts_on_both_sides_with_its_joint_law`、`phases_preserve_answer_mass_and_restricted_mean`（部分） | 生效时刻条件深度入队、StageCut 候选共用初始信念、概率压缩误差折算经济误差（L1 概率误差×价值跨度/2）缺（A0、A1） |
 | 命令过滤同观测信念不读隐藏阶段 | `latent_effects_and_phases_are_not_observed`、`unanswered_posterior_matches_the_matrix_exponential` | — |
 | A=.0030/ε=.0040 vs A=.0020/ε=.0001 必选后者 | 无 | 缺（A3：`decide`/`optimize_live_quotes`） |
 | 默认直接枚举与独立穷举核对 | 无 | 缺（A3）；剪枝未启用，相关反例暂不适用 |
