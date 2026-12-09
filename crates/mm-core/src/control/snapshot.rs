@@ -303,26 +303,28 @@ impl LocalContinuation {
 }
 
 /// The three semantic epochs of one decision (final design §6.2), each
-/// resolvable to persisted facts rather than an opaque counter. A
-/// `DecisionRecord` carries it; every command the decision prepares
-/// carries its `core_cut` in its `DecisionCertificate`, so every durable
-/// Attempt and Send resolves to the same three epochs through its command.
+/// resolvable to persisted facts rather than an opaque counter, and
+/// self-contained: it still names its model and release after the WAL
+/// records that carried them are reclaimed. A `DecisionRecord` carries it;
+/// every command the decision prepares carries its `core_cut` in its
+/// `DecisionCertificate` (with the model and value digests), so every
+/// durable Attempt and Send resolves to the same three epochs.
 ///
 /// - **Core**: `core_cut`, the Core WAL record (journal sequence and chain
 ///   hash, `journal::hex` of its frame hash) after whose application the
 ///   decided `State` was formed. `DecisionRecord::sequence` is that state's
 ///   applied-event sequence. The writer checks the pair against its recent
 ///   appended cuts before committing the decision; replay checks it again.
-/// - **Model**: `model_epoch`, the journal's model-epoch counter
-///   (`State::model_epoch`, advanced by every `InstallModel` and
-///   `SwitchModel`), with `Decision::model_sha256`, the digest of the frozen
-///   conditional laws and projection.
-/// - **Value**: `Decision::basis_sha256`, the digest of the immutable
+/// - **Model**: `model_install`, the WAL record of the `InstallModel` or
+///   `SwitchModel` that installed the model (`State::model_install`), and
+///   `model_sha256`, the digest of the frozen conditional laws and
+///   projection.
+/// - **Value**: `value_sha256`, the digest of the immutable
 ///   `ControlSnapshot` (the Model-compatible value release: π, V, economic
-///   weights, terminal/calendar, coverage, numerical error) persisted by its
-///   `InstallControl` or `SwitchModel` record; `value_through` is the Core WAL
-///   watermark its evidence was cut at and `authorization_sha256` the
-///   mandate it was solved under.
+///   weights, terminal/calendar, coverage, numerical error);
+///   `value_through`, the Core WAL watermark its evidence was cut at; and
+///   `authorization_sha256`, the mandate it was solved under, which is the
+///   Core's current one when the decision is taken.
 ///
 /// The configuration identity is `DecisionRecord::service_identity_sequence`
 /// (the run's `ServiceIdentity` record).
@@ -330,18 +332,23 @@ impl LocalContinuation {
 #[serde(deny_unknown_fields)]
 pub struct EpochTrace {
     pub core_cut: Watermark,
-    pub model_epoch: u64,
+    pub model_install: Watermark,
+    pub model_sha256: String,
+    pub value_sha256: String,
     pub value_through: Watermark,
     pub authorization_sha256: String,
 }
 
 impl EpochTrace {
     /// The Model and Value epochs of the one compatible release `control`
-    /// of model epoch `model_epoch`, read at Core cut `core_cut`.
-    pub fn of(core_cut: Watermark, model_epoch: u64, control: &ControlSnapshot) -> Result<Self> {
+    /// of the model `model_sha256` installed by record `model_install`,
+    /// read at Core cut `core_cut`.
+    pub fn of(core_cut: Watermark, model_install: Watermark, model_sha256: String, control: &ControlSnapshot) -> Result<Self> {
         let trace = Self {
             core_cut,
-            model_epoch,
+            model_install,
+            model_sha256,
+            value_sha256: control.sha256()?,
             value_through: control.evidence_through.clone(),
             authorization_sha256: control.authorization_sha256.clone(),
         };
@@ -351,23 +358,27 @@ impl EpochTrace {
 
     pub fn validate(&self) -> Result<()> {
         self.core_cut.validate()?;
+        self.model_install.validate()?;
         self.value_through.validate()?;
-        if self.model_epoch == 0 || !is_sha256(&self.authorization_sha256) {
-            return Err("decision epoch trace lacks its model epoch or authorization".into());
+        if !is_sha256(&self.model_sha256) || !is_sha256(&self.value_sha256) || !is_sha256(&self.authorization_sha256) {
+            return Err("decision epoch trace lacks a model, value or authorization digest".into());
         }
-        // The value release is cut from committed Core evidence that
-        // precedes the decision's own cut.
-        if !self.core_cut.covers(&self.value_through) {
-            return Err("decision reads a value release cut after its own Core cut".into());
+        // The model installation and the value release's evidence are
+        // committed Core records that precede the decision's own cut.
+        if !self.core_cut.covers(&self.model_install) || !self.core_cut.covers(&self.value_through) {
+            return Err("decision reads a model or value release cut after its own Core cut".into());
         }
         Ok(())
     }
 
-    /// Whether `control` of model epoch `model_epoch` is this trace's release.
-    pub fn binds(&self, model_epoch: u64, control: &ControlSnapshot) -> bool {
-        self.model_epoch == model_epoch
+    /// Whether `control`, released for the model `model_sha256` installed by
+    /// record `model_install`, is this trace's release.
+    pub fn binds(&self, model_install: &Watermark, model_sha256: &str, control: &ControlSnapshot) -> Result<bool> {
+        Ok(&self.model_install == model_install
+            && self.model_sha256 == model_sha256
+            && self.value_sha256 == control.sha256()?
             && self.value_through == control.evidence_through
-            && self.authorization_sha256 == control.authorization_sha256
+            && self.authorization_sha256 == control.authorization_sha256)
     }
 }
 
@@ -498,22 +509,27 @@ mod tests {
         Watermark { sequence, chain_sha256: std::iter::repeat_n(byte, 64).collect() }
     }
 
-    /// The Value epoch is cut from Core evidence at or before the decision's
-    /// own Core cut; a release cut later, a missing model epoch or a
-    /// malformed authorization digest are refused.
+    /// The model installation and the value evidence are cut at or before
+    /// the decision's own Core cut; a later cut, a missing digest or a
+    /// malformed watermark are refused.
     #[test]
-    fn epoch_trace_orders_the_value_cut_before_the_core_cut() {
-        let trace = |core: Watermark, model_epoch, value: Watermark, authorization: &str| EpochTrace {
-            core_cut: core, model_epoch, value_through: value, authorization_sha256: authorization.into(),
+    fn epoch_trace_orders_the_model_and_value_cuts_before_the_core_cut() {
+        let digest = |byte: char| std::iter::repeat_n(byte, 64).collect::<String>();
+        let trace = |core: Watermark, install: Watermark, value: Watermark, authorization: String| EpochTrace {
+            core_cut: core, model_install: install, model_sha256: digest('d'), value_sha256: digest('e'),
+            value_through: value, authorization_sha256: authorization,
         };
-        let authorization = "a".repeat(64);
-        assert!(trace(watermark(9, 'b'), 1, watermark(7, 'c'), &authorization).validate().is_ok());
+        let authorization = digest('a');
+        assert!(trace(watermark(9, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_ok());
         // Same record: the same chain hash.
-        assert!(trace(watermark(7, 'c'), 1, watermark(7, 'c'), &authorization).validate().is_ok());
-        assert!(trace(watermark(7, 'b'), 1, watermark(7, 'c'), &authorization).validate().is_err());
-        assert!(trace(watermark(6, 'b'), 1, watermark(7, 'c'), &authorization).validate().is_err());
-        assert!(trace(watermark(9, 'b'), 0, watermark(7, 'c'), &authorization).validate().is_err());
-        assert!(trace(watermark(9, 'b'), 1, watermark(7, 'c'), "x").validate().is_err());
-        assert!(trace(watermark(0, 'b'), 1, watermark(7, 'c'), &authorization).validate().is_err());
+        assert!(trace(watermark(7, 'c'), watermark(5, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_ok());
+        assert!(trace(watermark(7, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_err());
+        assert!(trace(watermark(6, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_err());
+        assert!(trace(watermark(9, 'b'), watermark(10, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_err());
+        assert!(trace(watermark(9, 'b'), watermark(0, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_err());
+        assert!(trace(watermark(9, 'b'), watermark(5, 'f'), watermark(7, 'c'), "x".into()).validate().is_err());
+        let mut missing = trace(watermark(9, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization);
+        missing.value_sha256 = String::new();
+        assert!(missing.validate().is_err());
     }
 }
