@@ -33,6 +33,7 @@
 | R8 | `learner/queue_entry.rs:121` `RETAINED_COPY_FACTOR = 3`；`learner.rs:38` `MAX_CONTROL_BYTES = 1<<20` | 资源常数未关联实测预算 | 由 resource_pressure 实测余量推导或注明工程上限及消费者 | A6 私有 |
 | R9 | `resource_pressure.rs:298` `calibration_index_budget`：余量 /128、步长 64 KiB | 固定份额，未按 §7 d_mem=floor(B/b_state) | 需 engine 暴露每索引状态字节；在此之前保留并列为 A4 缺口 | A4（需 A0 接口） |
 | R10 | 代码注释引用旧规范章节：`engine.rs`(29)、`control/model.rs`(16)、`learner/private_calibration.rs`(16)、`learner.rs`(14)、`control/execution.rs`(11)、`select.rs`(7，含 `LiveStatus` “R3 §11”)、`joint_fill.rs`(6)、`risk.rs`(5)、`daemon.rs`(5)、`session.rs`(4)、`official_mark.rs`(4)、`public_learner.rs`(4)、`market_events.rs`(3)、`reward.rs`(2)、`inventory.rs`(2)、`decide.rs`(2)、`generator.rs`(2)、`input.rs`(2)、`exit_value.rs`(2)、`response.rs`(2) | “R3 §x”“§16.3”“§17”“K0/K5/K7”等指向已被 R4 取代的章节 | 改指当前 FINAL_SYSTEM_DESIGN §0–§8 / SYSTEM_INVARIANTS / IMPLEMENTATION_STATUS | 各文件所有者 |
+| R13 | `risk.rs:119-137` 旧乘子对偶控制器：`operating_stress`、`{risk,request,capital}_multiplier_step/cap`、`maximum_multiplier_step`、`initial_risk_multiplier`、`review_seconds` 及其在 `host.rs`、`status.rs`、`operating_report.rs` 的读者 | §2 的 ν 只能来自真实约束/所有者授权，不能由自行设定步长和上限的在线乘子更新得出 | A5 用一个 PR 删除控制器和全部读者，包括 A4 文件里的读者，A4 之后 rebase | A5 |
 | R11 | `deploy/bin/mm-report.py` 未汇总 `operating_window` | 报告缺 §6.3 空档分类与正机会率 | 已在 PR #708 增加 `operating_quotes` | A4（完成于 #708） |
 | R12 | 测试缺口导致的无消费者测试夹具 | 第 2 节逐条列出 | 见第 2 节 | 各所有者 |
 
