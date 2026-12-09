@@ -1244,3 +1244,276 @@ fn order_fill_forecasts(
         .map(|(probability, lots)| JointFillForecast { probability, lots });
     Ok(FillForecastOutcome { orders: forecasts, joint, corrected_error, base_error })
 }
+
+/// §8 production consumers: a real cut, the production enumeration,
+/// `StageCut::stage`, the released value table, `decide::decide`, and the
+/// Desired → Diff transition of the winner. The table's values are the §8
+/// walk-through's inputs (USDC; not market parameters), set per class of
+/// the staged states and split on one feature.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::condition::ConditionPartition;
+    use crate::control::decide::{self, DecisionLaw, Selection};
+    use crate::control::execution::QueueBelief;
+    use crate::control::kernel::generator::{ClassKey, FEATURES};
+    use crate::control::kernel::phases::PhaseLaw;
+    use crate::control::pipeline::CommandPhases;
+    use crate::control::publication::{ReleasedLeaf, ReleasedNode, ReleasedPiece, ReleasedTable};
+    use crate::control::reference::Domain;
+    use crate::control::reward::{OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS};
+
+    const SPAN_ERROR: f64 = 0.00005;
+    const END_NS: u64 = 10_000_000_000;
+
+    struct Venue {
+        mark: crate::facts::OfficialMark,
+        book: crate::facts::Book,
+        contract: crate::contracts::Contract,
+        ticker: crate::facts::Ticker,
+    }
+
+    /// BBO `bid`/`ask` ticks (tick 1, lot 1) with `levels` displayed
+    /// (price, lots, including own) inside a covered book.
+    fn venue(bid: i64, ask: i64, levels: &[(i64, i64)]) -> Venue {
+        let contract = crate::control::kernel::joint_fill::tests::test_contract();
+        let mut book = crate::facts::Book::new(contract.limits.units.clone(), 64).unwrap();
+        book.invalid = None;
+        book.coverage = Some(crate::facts::Coverage { bid_floor: bid - 10, ask_ceiling: ask + 10 });
+        for &(price, lots) in levels {
+            if price <= bid { book.bids.insert(price, lots); } else { book.asks.insert(price, lots); }
+        }
+        Venue {
+            mark: crate::facts::OfficialMark::from_venue(i128::from(bid + ask) / 2, 0, 0, 1).unwrap(),
+            book,
+            contract,
+            ticker: crate::facts::Ticker { bid, bid_quantity: 1, ask, ask_quantity: 1, receive_ns: 1 },
+        }
+    }
+
+    fn resting(order_id: u64, side: i8, price_ticks: i64, remaining_lots: i64, ahead: i64) -> OrderBelief {
+        OrderBelief {
+            order_id, generation: 1, side, price_ticks, remaining_lots,
+            queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: None,
+            queue_ahead: Some(QueueBelief::point(ahead)), queue_track: None, queue_entry: None, amend_entry: None,
+            queue_entering: false, filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
+        }
+    }
+
+    fn cut(venue: &Venue, inventory_lots: i64, orders: Vec<OrderBelief>) -> ControlInputs<'_> {
+        let (bid, ask) = (venue.ticker.bid, venue.ticker.ask);
+        ControlInputs {
+            now_ns: 1_000,
+            official_mark: &venue.mark,
+            mark_domain_ticks: Interval::point(((bid + ask) / 2) as f64),
+            inventory_lots,
+            touch: Touch {
+                bid_ticks: bid, ask_ticks: ask, depth_lots: [0; 2], next_gap_ticks: [1; 2], next_depth_lots: [0; 2],
+                mark_ticks: Interval::point(((bid + ask) / 2) as f64), mark_floor_ticks: (bid + ask) / 2,
+                margin_mark_atoms: (bid + ask) / 2,
+            },
+            economic_bbo: Some(&venue.ticker),
+            book: &venue.book,
+            contract: &venue.contract,
+            tick_atoms: 1,
+            lot_atoms: 1,
+            memory_h: Vec::new(),
+            features: Vec::new(),
+            orders,
+            pending: Vec::new(),
+            reachable_inventory_lots: [inventory_lots; 2],
+            own_price_bounds: Vec::new(),
+            unallocated: Ok([0, 0]),
+            bid_lots: Some(1),
+            ask_lots: Some(1),
+            amend_allowed: true,
+            cancel_allowed: true,
+            money_per_lot_tick: 0.01,
+            request_headroom: 10,
+            request_windows: Err("no window baseline in the fixture".into()),
+            funding_review_limit_ns: END_NS,
+            funding_time_support_ns: [END_NS; 2],
+            seconds_to_expiry: 10.0,
+            next_order_id: 100,
+            next_command_id: 200,
+        }
+    }
+
+    /// One request costs .0001 USDC; no running risk in the walk-through.
+    fn constraints() -> OperatingConstraints {
+        let mut resources = vec![0.0; RESOURCE_DIMENSIONS.len()];
+        resources[REQUESTS] = 0.0001;
+        OperatingConstraints { running_risk: 0.0, resources }
+    }
+
+    /// Every command answered on sending (the venue's immediate atom).
+    fn answered() -> [crate::Result<PhaseLaw>; 3] {
+        std::array::from_fn(|_| Ok(PhaseLaw { immediate: [1.0, 0.0, 0.0], phases: Vec::new(), breakpoints: Vec::new() }))
+    }
+
+    /// The release valued on the classes the cut's legal plans reach
+    /// (`decide::exposure`), each split at `threshold` on feature `axis`;
+    /// `value(class, above)` is the continuation of each half.
+    fn release(
+        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, constraints: &OperatingConstraints, axis: usize, threshold: f64,
+        value: &dyn Fn(&ClassKey, bool) -> f64,
+    ) -> ReleasedTable {
+        let mut work = usize::MAX;
+        let states = decide::exposure(cut, law, &|_| Ok(()), &mut work).unwrap();
+        let classes: std::collections::BTreeSet<ClassKey> = states.iter().map(|(state, _)| ClassKey::of(state)).collect();
+        let (mut leaves, mut values) = (Vec::new(), Vec::new());
+        for class in classes {
+            for above in [false, true] {
+                let (mut lower, mut upper) = (vec![None; FEATURES], vec![None; FEATURES]);
+                if above { lower[axis] = Some(threshold) } else { upper[axis] = Some(threshold) }
+                leaves.push(ReleasedLeaf { class, lower, upper });
+                values.push(value(&class, above));
+            }
+        }
+        let n = leaves.len();
+        let node = |seconds: f64| ReleasedNode { seconds, values: values.clone(), span_error: SPAN_ERROR };
+        let table = ReleasedTable {
+            tick_atoms: 1,
+            constraints: constraints.clone(),
+            operating_end_ns: END_NS,
+            improvements: 0,
+            reference: Vec::new(),
+            condition_partition: ConditionPartition::coarse(0),
+            command_phases: answered(),
+            leaves,
+            rows_by_class: (0..n).collect(),
+            pieces: vec![ReleasedPiece {
+                start_ns: 0, end_ns: END_NS, available: vec![true; n],
+                nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0,
+            }],
+        };
+        table.validate().unwrap();
+        table
+    }
+
+    fn working(class: &ClassKey) -> [bool; 2] {
+        [class.duties[0].working, class.duties[1].working]
+    }
+
+    /// Decide at the cut on a release built by `value`, and return the
+    /// selection with the chosen plan's Desired → Diff transition checked.
+    fn decide_at(
+        cut: &ControlInputs<'_>, maximum_inventory_lots: u64, axis: usize, threshold: f64,
+        value: &dyn Fn(&ClassKey, bool) -> f64,
+    ) -> Selection {
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None },
+            constraints: &constraints,
+        };
+        let table = release(cut, &law, &constraints, axis, threshold, value);
+        let mut work = usize::MAX;
+        let selection = decide::decide(cut, &law, &table, &|_| Ok(()), &mut work).unwrap();
+        assert!(selection.search_ended.is_none());
+        assert_eq!(selection.coverage.visited, selection.coverage.plans);
+        if let Some(index) = selection.choice {
+            let chosen = &selection.valued[index].candidate;
+            let current = DesiredState::at_cut(cut);
+            let target = current.propose(cut, chosen).unwrap();
+            assert_eq!(target.plan_from(&current, cut, &chosen.plan).unwrap(), chosen.plan);
+        }
+        selection
+    }
+
+    fn legs(selection: &Selection) -> Vec<JointLeg> {
+        let index = selection.choice.expect("a chosen plan");
+        match &selection.valued[index].candidate.kind {
+            CandidateKind::Joint { legs } => legs.clone(),
+            other => panic!("not a joint plan: {other:?}"),
+        }
+    }
+
+    /// §8 positive opportunity, flat with no order: the continuation of a
+    /// bid alone .0019, an ask alone .00105, both .00395 (Q − Q(Wait) =
+    /// .0018, .00095, .00375 after the requests). Production chooses both
+    /// sides; ties among equal-valued prices go to the first legal one.
+    #[test]
+    fn positive_opportunity_quotes_both_sides() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let selection = decide_at(&cut, 1, 4, f64::MAX, &|class, _| match working(class) {
+            [true, true] => 0.00395,
+            [true, false] => 0.00190,
+            [false, true] => 0.00105,
+            [false, false] => 0.0,
+        });
+        let legs = legs(&selection);
+        assert_eq!(legs.len(), 2);
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, .. })));
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: -1, .. })));
+        let winner = &selection.valued[selection.choice.unwrap()];
+        assert!((winner.advantage - 0.00375).abs() < 1e-12);
+        assert!(winner.bound() > 0.0037);
+        // Every legal plan was reached: one-sided and the non-crossing pairs.
+        assert!(selection.coverage.pairs_valued > 0);
+    }
+
+    /// A negative opportunity waits: every quote's continuation is below
+    /// its request cost.
+    #[test]
+    fn negative_opportunity_waits() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let selection = decide_at(&cut, 1, 4, f64::MAX, &|class, _| match working(class) {
+            [true, true] => 0.00010,
+            [true, false] | [false, true] => 0.00005,
+            [false, false] => 0.0,
+        });
+        assert_eq!(selection.choice, None);
+        assert_eq!(selection.valued[0].candidate.label_style, CandidateLabelStyle::Wait);
+    }
+
+    /// §8 Keep over re-queueing: a bid at the front of 101 (nothing ahead)
+    /// continues at .0030; the same price re-queued behind the 3 external
+    /// lots continues at .0019 and pays a request: Keep is .0012 better,
+    /// and no other plan has a positive B.
+    #[test]
+    fn good_queue_keeps() {
+        let venue = venue(101, 103, &[(101, 4), (103, 4)]);
+        let cut = cut(&venue, 0, vec![resting(5, 1, 101, 1, 0)]);
+        // Feature 6: the bid's lots ahead.
+        let selection = decide_at(&cut, 1, 6, 0.5, &|class, behind| match (working(class), behind) {
+            ([true, _], false) => 0.0030,
+            ([true, _], true) => 0.0019,
+            ([false, _], _) => 0.0,
+        });
+        assert_eq!(selection.choice, None);
+        assert_eq!(selection.valued[0].candidate.label_style, CandidateLabelStyle::Keep);
+        let requeue = selection.valued.iter().find(|plan| matches!(&plan.candidate.kind,
+            CandidateKind::Joint { legs } if legs == &[JointLeg::Amend { order_id: 5, price_ticks: 101, total_lots: 1 }]))
+            .expect("the same-price amendment is valued");
+        assert!((requeue.advantage + 0.0012).abs() < 1e-12);
+    }
+
+    /// After a real fill of the bid (inventory +1, the ask of 1 lot still
+    /// at 103) the decision re-sizes and refills: with the ask's
+    /// continuation higher at 2 lots or more and a bid working again, the
+    /// winner posts a new bid and amends the ask to 2 lots together, the
+    /// first such plan in the legal order.
+    #[test]
+    fn real_fill_refills_and_resizes() {
+        let venue = venue(100, 103, &[(100, 5), (103, 3)]);
+        let cut = cut(&venue, 1, vec![resting(5, -1, 103, 1, 0)]);
+        // Feature 8: the ask's remaining lots.
+        let selection = decide_at(&cut, 2, 8, 1.5, &|class, larger| match (working(class), larger) {
+            ([true, true], true) => 0.0050,
+            ([true, true], false) => 0.0030,
+            ([false, true], true) => 0.0015,
+            ([false, true], false) => 0.0010,
+            _ => 0.0,
+        });
+        let legs = legs(&selection);
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, lots: 1, .. })));
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Amend { order_id: 5, total_lots: 2, .. })));
+        let winner = &selection.valued[selection.choice.unwrap()];
+        assert!((winner.advantage - 0.0038).abs() < 1e-12);
+    }
+}
