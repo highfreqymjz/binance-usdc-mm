@@ -601,6 +601,35 @@ mod tests {
         assert!(reconcile_wealth_change(stale, d_m, phi_t, phi_h).is_err());
     }
 
+    /// The identity without a fee interval: every quantity is an exact
+    /// integer ratio, so D_X − D_M equals Φ_H − Φ_t to rounding, with no
+    /// room for a one-atom error in either potential (0.01 USDC here).
+    #[test]
+    fn x_and_mark_wealth_differ_by_exactly_the_potential_change() {
+        let contract = test_contract();
+        let zero = Interval::point(0.0);
+        let cash = execution_cash(&contract, 2, 9999, zero).unwrap();
+        let (x_t, x_h) = (x(9999, 10001), x(10004, 10006));
+        let (m_t, m_h) = (mark(10003), mark(10002));
+        let d_x = wealth_change(
+            x_t.inventory_value(&contract, 3).unwrap(), x_h.inventory_value(&contract, 5).unwrap(), cash,
+        ).unwrap();
+        let d_m = wealth_change(
+            m_t.inventory_value(&contract, 3).unwrap(), m_h.inventory_value(&contract, 5).unwrap(), cash,
+        ).unwrap();
+        let potential = inventory_basis(&contract, 5, Some(x_h), Some(m_h)).unwrap()
+            .sub(inventory_basis(&contract, 3, Some(x_t), Some(m_t)).unwrap()).unwrap();
+        let gap = d_x.sub(d_m).unwrap().sub(potential).unwrap();
+        assert!(gap.lower.abs() < 1e-9 && gap.upper.abs() < 1e-9, "{gap:?}");
+        assert!(d_x.upper - d_x.lower < 1e-9 && d_m.upper - d_m.lower < 1e-9);
+        close(d_x, 0.27);
+        close(d_m, 0.03);
+        // One lot·atom off at the closing potential is visible.
+        let wrong = potential.add(Interval::point(0.01)).unwrap();
+        let off = d_x.sub(d_m).unwrap().sub(wrong).unwrap();
+        assert!(off.upper < -0.009);
+    }
+
     /// X is never filled from M: an exposed inventory without the economic
     /// BBO has no basis and no X reward; flat inventory has zero basis.
     #[test]
