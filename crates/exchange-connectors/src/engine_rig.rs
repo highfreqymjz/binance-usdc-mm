@@ -11,8 +11,34 @@ pub(crate) type RigResult<T = ()> = std::result::Result<T, Box<dyn std::error::E
 
 pub(crate) const SYMBOL: &str = "TESTUSDC";
 
-/// The rig's Core configuration: a one-tick, one-lot USDC perpetual.
-pub(crate) fn config() -> RigResult<Config> {
+/// A complete, valid test authorization for the rig's contract
+/// (`RiskMandate::complete`): T and T_g set, both sides quoted, gross from
+/// account resources, an exit policy; account-equity capital with loss
+/// reference 100, nothing protected, maximum loss 10 (money atoms), and no
+/// operating authorization (`Rig::with_mandate` sets one). Test fixture
+/// constants, not production values.
+pub(crate) fn mandate() -> mm_core::risk::RiskMandate {
+    mm_core::risk::RiskMandate {
+        loss_reference_equity_product_atoms: 100,
+        capital_authorization: mm_core::risk::CapitalAuthorization::AccountEquity,
+        protected_product_atoms: 0,
+        maximum_loss_product_atoms: 10,
+        operating: None,
+        operating_start_not_before_ns: None,
+        max_absolute_quantity_atoms: None,
+        provenance: "engine rig".into(),
+        expires_ns: Some(1_000_000_000_000_000_000),
+        disposal_cutoff_ns: Some(1_000_000_000_000_000_000),
+        quote_sides: Some(mm_core::risk::QuoteSides { bid: true, ask: true }),
+        max_gross_quantity_atoms: mm_core::risk::GrossQuantityLimit::AccountResources,
+        exit_policy: Some("authorized reduce-only disposal".into()),
+    }
+}
+
+/// The rig's Core configuration under `mandate`: a one-tick, one-lot USDC
+/// perpetual.
+pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Config> {
+    mandate.validate()?;
     let requests = mm_core::request_budget::ManagedRequests {
         budget: mm_core::request_budget::RequestBudget::new(
             1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
@@ -45,12 +71,7 @@ pub(crate) fn config() -> RigResult<Config> {
                 "taker_fee_millibp": 0, "fee_currency": "USDC", "eligible": true, "rounding_scale": 2
             }
         },
-        "mandate": {
-            "loss_reference_equity_product_atoms": 100,
-            "capital_authorization": mm_core::risk::CapitalAuthorization::AccountEquity,
-            "protected_product_atoms": 0, "maximum_loss_product_atoms": 10, "provenance": "engine rig",
-            "expires_ns": u64::MAX, "quote_sides": null, "exit_policy": null
-        },
+        "mandate": mandate,
         "maximum_orders": 2, "maximum_book_levels": 20, "maximum_frame_facts": 8,
         "maximum_sources": 32, "maximum_commands": 4, "requests": requests,
         "safety_policy": { "provenance": "engine rig", "health_ttl_ms": 1_000, "countdown_ms": 10_000, "delivery_budget_ms": 10 }
@@ -68,11 +89,19 @@ pub(crate) struct Rig {
 
 impl Rig {
     pub(crate) fn new(name: &str) -> RigResult<Self> {
+        Self::with_mandate(name, mandate())
+    }
+
+    /// A rig under `mandate` (capital basis, protected equity, maximum
+    /// loss, loss reference, operating authorization with its stress, …),
+    /// e.g. `Rig::with_mandate("cap", RiskMandate { capital_authorization:
+    /// DedicatedAmount(60), ..mandate() })`.
+    pub(crate) fn with_mandate(name: &str, mandate: mm_core::risk::RiskMandate) -> RigResult<Self> {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let directory = std::env::temp_dir()
             .join(format!("mm-rig-{name}-{}-{}", std::process::id(), nonce.as_nanos()));
         std::fs::create_dir(&directory)?;
-        let config = config()?;
+        let config = config_with(mandate)?;
         let contract = config.contract.clone();
         let engine = Engine::create(&directory.join("core.wal"), config, 16 * 1024 * 1024)?;
         let binding = crate::execution::Binding {
@@ -224,6 +253,54 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// One user data stream event (`{"e": .., ..}`) through the production
+    /// private path: the stream worker's decode (`protocol::private`,
+    /// `private::decode`) and `Session::private_decoded_at` on the rig's
+    /// private connection.
+    pub(crate) fn user_data(&mut self, event: serde_json::Value, receive_ns: u64) -> RigResult<u64> {
+        use crate::protocol::private::{Event, event_text};
+        let raw = event.to_string();
+        let text = event_text(&raw)?;
+        let parsed = Event::parse(text)?;
+        let evidence = crate::private::decode(self.binding(), &parsed, text, crate::hash(raw.as_bytes()));
+        Ok(self.session.private_decoded_at(&mut self.engine, evidence, receive_ns, receive_ns, None, Some(self.connection))?)
+    }
+
+    /// A cash movement of the settlement asset with no order: an
+    /// `ACCOUNT_UPDATE` of reason `reason` (`"FUNDING_FEE"` for Funding
+    /// income or cost, `"DEPOSIT"`/`"WITHDRAW"` for capital moved in or
+    /// out) whose wallet balance goes to `wallet` (decimal text, the
+    /// venue's units), with balance change `change`, at exchange `ms`.
+    pub(crate) fn cash(&mut self, ms: u64, reason: &str, wallet: &str, change: &str, receive_ns: u64) -> RigResult<u64> {
+        self.user_data(json!({
+            "e": "ACCOUNT_UPDATE", "E": ms, "T": ms,
+            "a": { "m": reason, "B": [{ "a": "USDC", "wb": wallet, "cw": wallet, "bc": change }], "P": [] }
+        }), receive_ns)
+    }
+
+    /// A reconciliation through the production path (`Session::recover`,
+    /// `reconcile::snapshot`, `Event::Reconciliation`) that overlaps every
+    /// private source the Core has seen (the recovery's own cursor rule,
+    /// `auto_recovery::private_cursors`): complete orders, fills and cash,
+    /// the venue `position` (lots) and `equivalent_cash` (money atoms),
+    /// with no venue orders. When they agree with the ledger the report
+    /// has no issues and the position is confirmed.
+    pub(crate) fn reconcile_private(&mut self, started_ns: u64, completed_ns: u64, position: i64, equivalent_cash: i128) -> RigResult<mm_core::recovery::Report> {
+        let watermarks: std::collections::BTreeMap<String, u64> = self.engine.state().source_sequences.iter()
+            .filter(|(source, _)| source.starts_with("private/") && source.as_str() != "private/history")
+            .map(|(source, (sequence, _))| (source.clone(), *sequence))
+            .collect();
+        let coverage = crate::reconcile::Coverage {
+            started_ns, completed_ns, private_watermarks: watermarks,
+            fills_complete: true, fill_history_ms: None, cash_complete: true, cash_history: None,
+            orders_complete: true, equivalent_cash, equivalent_cash_tolerance: 0, position,
+            evidence_hashes: vec![crate::hash(b"engine rig reconciliation")],
+        };
+        Ok(self.session.recover(&mut self.engine, coverage, &[])?)
+    }
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         // Only the files this rig's journal wrote, then its own (now empty)
@@ -271,6 +348,21 @@ mod tests {
         rig.account_health(MARKET_READY_NS + 1_000_000, 1_000_000_000, 101, 50, 50, None)?;
         let health = rig.engine.state().health.as_ref().ok_or("no account fact")?;
         assert_eq!((health.equity, health.reconciled_position, health.facts_version), (50, 0, 1));
+        Ok(())
+    }
+
+    /// Private evidence through the production private path: a Funding
+    /// cash event is committed from its user data message, its private
+    /// source is then a cursor the reconciliation overlaps, and the
+    /// reconciliation commits as `Event::Reconciliation`.
+    #[test]
+    fn private_cash_and_reconciliation_through_the_session() -> RigResult {
+        let mut rig = Rig::with_mandate("private", mandate())?;
+        let now = rig.standard_market()?;
+        rig.cash(MARKET_MS + 50, "FUNDING_FEE", "100.01", "0.01", now + 1_000_000)?;
+        assert!(rig.engine.state().source_sequences.keys().any(|source| source.starts_with("private/")));
+        let report = rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
+        assert_eq!(rig.engine.state().recovery.as_ref().map(|recovery| recovery.issues.clone()), Some(report.issues));
         Ok(())
     }
 }
