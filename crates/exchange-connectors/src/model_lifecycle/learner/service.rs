@@ -1,5 +1,18 @@
-//! Censored likelihood for the model's conditional service allocation.
-use mm_core::control::model::{ConditionalServiceLaw, ServiceCondition, ServiceRow, truncated_service_mean};
+//! Censored likelihood for the model's conditional service allocation
+//! (final design §6.3: F = Q is right-censored potential service, F < Q a
+//! complete exposure with mass P(K = F)).
+//!
+//! Each matured front-of-queue step adds the interval [F, F] (or [Q, V]
+//! when F = Q) of S ~ Binomial(V, p_c). Its weight is discounted by
+//! ρ = exp(−η Δt) with η of the queue block (`Forgetting`, shared with the
+//! removal odds ω: service and queue removal are one block of statistical
+//! meaning), and ∂w/∂η = ρ(∂w − Δt w) is carried with it. The fitted
+//! logit φ maximizes Σ w_i ln P(S ∈ I_i); before a new interval is taken,
+//! its score s = E[S | I] − Vp and information Var(S) − Var(S | I) at φ̂,
+//! with ∂φ̂/∂η = Σ ∂w_i s_i(φ̂) / Σ w_i (Var S − Var(S | I_i)) by the
+//! implicit function of the score equation, move the block's η.
+use super::private_calibration::Forgetting;
+use mm_core::control::model::{ConditionalServiceLaw, ServiceCondition, ServiceRow};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -7,7 +20,11 @@ use serde::{Deserialize, Serialize};
 struct IntervalCount {
     lower: u64,
     upper: u64,
+    /// Observations of this interval (evidence, undiscounted).
     count: u64,
+    /// Their discounted likelihood weight and its η-derivative.
+    weight: f64,
+    d_weight: f64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -15,9 +32,80 @@ struct IntervalCount {
 struct Cohort {
     fitted: ServiceRow,
     intervals: Vec<IntervalCount>,
+    /// Core clock of the weights.
+    last_ns: u64,
 }
 
-const SERVICE_SAMPLE_VERSION: u32 = 1;
+impl Cohort {
+    fn discount(&mut self, now_ns: u64, forgetting: &Forgetting) {
+        if now_ns > self.last_ns {
+            let seconds = (now_ns - self.last_ns) as f64 / 1e9;
+            let rho = (-forgetting.per_second() * seconds).exp();
+            if rho.is_finite() {
+                for row in &mut self.intervals {
+                    row.d_weight = rho * (row.d_weight - seconds * row.weight);
+                    row.weight *= rho;
+                }
+            }
+            self.last_ns = now_ns;
+        }
+    }
+}
+
+/// ln Γ(x), x > 0 (Lanczos, g = 7, n = 9; relative error below 1e-13).
+fn ln_gamma(x: f64) -> f64 {
+    const COEFFICIENTS: [f64; 9] = [
+        0.999_999_999_999_809_9, 676.520_368_121_885_1, -1_259.139_216_722_402_8,
+        771.323_428_777_653_1, -176.615_029_162_140_6, 12.507_343_278_686_905,
+        -0.138_571_095_265_720_12, 9.984_369_578_019_572e-6, 1.505_632_735_149_311_6e-7,
+    ];
+    let z = x - 1.0;
+    let mut sum = COEFFICIENTS[0];
+    for (i, coefficient) in COEFFICIENTS.iter().enumerate().skip(1) {
+        sum += coefficient / (z + i as f64);
+    }
+    let t = z + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + sum.ln()
+}
+
+/// ln P(lower ≤ S ≤ upper), E[S | ·] and Var(S | ·) for S ~ Binomial(n, p),
+/// by the recurrences from the interval's modal term (every relative
+/// weight at most one).
+fn truncated(n: u64, p: f64, lower: u64, upper: u64) -> (f64, f64, f64) {
+    if p <= 0.0 {
+        return (if lower == 0 { 0.0 } else { f64::NEG_INFINITY }, 0.0, 0.0);
+    }
+    if p >= 1.0 {
+        return (if upper == n { 0.0 } else { f64::NEG_INFINITY }, n as f64, 0.0);
+    }
+    let mode = (((n as f64 + 1.0) * p).floor() as u64).clamp(lower, upper);
+    let ln_mode = ln_gamma(n as f64 + 1.0) - ln_gamma(mode as f64 + 1.0) - ln_gamma((n - mode) as f64 + 1.0)
+        + mode as f64 * p.ln() + (n - mode) as f64 * (1.0 - p).ln();
+    let (mut mass, mut first, mut second) = (1.0, mode as f64, (mode as f64).powi(2));
+    let mut weight = 1.0;
+    for k in mode..upper {
+        weight *= (n - k) as f64 * p / ((k + 1) as f64 * (1.0 - p));
+        mass += weight;
+        first += weight * (k + 1) as f64;
+        second += weight * ((k + 1) as f64).powi(2);
+    }
+    weight = 1.0;
+    for k in (lower + 1..=mode).rev() {
+        weight *= k as f64 * (1.0 - p) / ((n - k + 1) as f64 * p);
+        mass += weight;
+        first += weight * (k - 1) as f64;
+        second += weight * ((k - 1) as f64).powi(2);
+    }
+    let mean = first / mass;
+    (ln_mode + mass.ln(), mean, (second / mass - mean * mean).max(0.0))
+}
+
+/// Halvings of [0, 1] until no binary64 midpoint is left (the subnormal
+/// range included): the bisection of the score runs to the resolution of
+/// the representation, not to a chosen count.
+const BISECTIONS: usize = f64::MANTISSA_DIGITS as usize + 1023;
+
+const SERVICE_SAMPLE_VERSION: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "StoredServiceCalibration")]
@@ -75,6 +163,8 @@ impl TryFrom<StoredServiceCalibration> for ServiceCalibration {
                 if interval.lower > interval.upper
                     || interval.upper > condition.ordinary_lots
                     || interval.count == 0
+                    || !(interval.weight.is_finite() && interval.weight >= 0.0 && interval.weight <= interval.count as f64)
+                    || !interval.d_weight.is_finite()
                     || !seen_intervals.insert((interval.lower, interval.upper))
                 {
                     return Err("invalid conditional service interval");
@@ -113,7 +203,10 @@ impl ServiceCalibration {
             .ok().map_or(0, |index| self.cohorts[index].fitted.observations)
     }
 
-    pub fn observe(&mut self, condition: ServiceCondition, filled: u64, work_limit: usize, byte_limit: usize) {
+    pub fn observe(
+        &mut self, condition: ServiceCondition, filled: u64, now_ns: u64, forgetting: &mut Forgetting,
+        work_limit: usize, byte_limit: usize,
+    ) {
         let n = condition.ordinary_lots;
         if n == 0 || n > (1u64 << 53) || condition.order_lots == 0 || filled > n || filled > condition.order_lots {
             self.inconsistent = self.inconsistent.saturating_add(1);
@@ -126,7 +219,7 @@ impl ServiceCalibration {
         let cost = intervals.into_iter().flatten().try_fold(0usize, |total, row| {
             total.checked_add(usize::try_from(row.upper - row.lower + 1).ok()?)
         }).and_then(|cost| cost.checked_add(if duplicate.is_some() { 0 } else { usize::try_from(upper - filled + 1).ok()? }))
-            .and_then(|cost| cost.checked_mul(64));
+            .and_then(|cost| cost.checked_mul(BISECTIONS + 2));
         let bytes = self.cohorts.iter().try_fold(0usize, |total, cohort| {
             total.checked_add(std::mem::size_of::<Cohort>())?.checked_add(cohort.intervals.len().checked_mul(std::mem::size_of::<IntervalCount>())?)
         }).and_then(|size| size.checked_add(std::mem::size_of::<Cohort>() + std::mem::size_of::<IntervalCount>()))
@@ -158,14 +251,46 @@ impl ServiceCalibration {
                 self.cohorts.insert(index, Cohort {
                     fitted: ServiceRow { condition, allocation_probability: 0.0, observations: 0, censored: 0 },
                     intervals: new_intervals,
+                    last_ns: now_ns,
                 });
                 index
             }
         };
         let cohort = &mut self.cohorts[index];
+        cohort.discount(now_ns, forgetting);
+        // The new interval's forward score at the fit formed before it.
+        let p = cohort.fitted.allocation_probability;
+        if !cohort.intervals.is_empty() && p > 0.0 && p < 1.0 {
+            let variance = n as f64 * p * (1.0 - p);
+            let (mut d_score, mut information) = (0.0, 0.0);
+            let mut retained = mm_core::learning::Discounted::default();
+            for row in &cohort.intervals {
+                let (_, mean, conditional) = truncated(n, p, row.lower, row.upper);
+                d_score += row.d_weight * (mean - n as f64 * p);
+                information += row.weight * (variance - conditional);
+                retained.value += row.weight;
+                retained.d_value += row.d_weight;
+            }
+            let (_, mean, conditional) = truncated(n, p, filled, upper);
+            if information > 0.0 {
+                // ∂φ̂/∂η, and the label's forward loss −ln P(S ∈ I) on the
+                // first-order logit path.
+                let direction = d_score / information;
+                let logit = (p / (1.0 - p)).ln();
+                forgetting.learn(now_ns, -(mean - n as f64 * p) * direction,
+                    (variance - conditional) * direction * direction, retained.mean_age(), |step| {
+                        let moved = 1.0 / (1.0 + (-(logit + step * direction)).exp());
+                        -truncated(n, moved, filled, upper).0
+                    });
+            }
+        }
         match duplicate {
-            Some(index) => cohort.intervals[index].count = cohort.intervals[index].count.saturating_add(1),
-            None => cohort.intervals.push(IntervalCount { lower: filled, upper, count: 1 }),
+            Some(index) => {
+                let row = &mut cohort.intervals[index];
+                row.count = row.count.saturating_add(1);
+                row.weight += 1.0;
+            }
+            None => cohort.intervals.push(IntervalCount { lower: filled, upper, count: 1, weight: 1.0, d_weight: 0.0 }),
         }
         cohort.fitted.observations = cohort.fitted.observations.saturating_add(1);
         cohort.fitted.censored = cohort.fitted.censored.saturating_add(u64::from(upper > filled));
@@ -173,16 +298,79 @@ impl ServiceCalibration {
         // Its sign brackets the maximum of this log-concave likelihood.
         let mut low = 0.0;
         let mut high = 1.0;
-        for _ in 0..64 {
+        loop {
             let p = low + (high - low) / 2.0;
             if p == low || p == high { break; }
-            let score: f64 = cohort.intervals.iter().map(|row| row.count as f64
-                * (truncated_service_mean(n, p, row.lower, row.upper) - n as f64 * p)).sum();
+            let score: f64 = cohort.intervals.iter().map(|row| row.weight
+                * (truncated(n, p, row.lower, row.upper).1 - n as f64 * p)).sum();
             if score > 0.0 { low = p; } else { high = p; }
         }
         cohort.fitted.allocation_probability = if cohort.intervals.iter().all(|row| row.lower == 0) { 0.0 }
             else if cohort.intervals.iter().all(|row| row.upper == n) { 1.0 }
             else { low + (high - low) / 2.0 };
         self.revision = self.revision.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: (usize, usize) = (usize::MAX, usize::MAX);
+
+    fn condition(order_lots: u64) -> ServiceCondition {
+        ServiceCondition { side: 0, distance_ticks: 0, order_lots, ordinary_lots: 4 }
+    }
+
+    fn fitted(calibration: &ServiceCalibration, order_lots: u64) -> f64 {
+        calibration.law().probability(condition(order_lots)).unwrap()
+    }
+
+    /// Complete exposures (F < Q) are exact: the MLE is ΣF/(V·N).
+    #[test]
+    fn exact_service_is_the_binomial_mean() {
+        let mut calibration = ServiceCalibration::default();
+        let mut forgetting = Forgetting::default();
+        for (at, filled) in [1u64, 2, 0, 1].into_iter().enumerate() {
+            calibration.observe(condition(10), filled, at as u64, &mut forgetting, LIMITS.0, LIMITS.1);
+        }
+        let p = fitted(&calibration, 10);
+        assert!((p - 4.0 / 16.0).abs() < 1e-12, "{p}");
+        // Only zeros: the boundary, no mass invented.
+        let mut zeros = ServiceCalibration::default();
+        zeros.observe(condition(10), 0, 0, &mut forgetting, LIMITS.0, LIMITS.1);
+        assert_eq!(fitted(&zeros, 10), 0.0);
+    }
+
+    /// F = Q is right-censored potential service S ∈ [Q, V]: it pulls the
+    /// estimate above the plug-in F/V that would treat it as exact.
+    #[test]
+    fn a_full_fill_is_right_censored() {
+        let mut calibration = ServiceCalibration::default();
+        let mut forgetting = Forgetting::default();
+        // Q = 1: fills of 0 and 1 (= Q, censored).
+        for (at, filled) in [0u64, 1, 1, 0].into_iter().enumerate() {
+            calibration.observe(condition(1), filled, at as u64, &mut forgetting, LIMITS.0, LIMITS.1);
+        }
+        let p = fitted(&calibration, 1);
+        // Plug-in treating F as exact: 2/16. Censored MLE: P(S ≥ 1) = 1/2,
+        // so 1 − (1 − p)⁴ = 1/2.
+        let censored = 1.0 - 0.5f64.powf(0.25);
+        assert!((p - censored).abs() < 1e-9 && p > 2.0 / 16.0, "{p}");
+        assert_eq!(calibration.law().rows[0].censored, 2);
+    }
+
+    /// The weights decay at the block's η: older intervals weigh less.
+    #[test]
+    fn weights_follow_the_block_forgetting() {
+        let mut calibration = ServiceCalibration::default();
+        let mut forgetting = Forgetting::default();
+        forgetting.learn(0, -1.0, 1.0, Some(1.0), |step| -step);
+        assert_eq!(forgetting.per_second(), 1.0);
+        calibration.observe(condition(10), 0, 0, &mut forgetting, LIMITS.0, LIMITS.1);
+        calibration.observe(condition(10), 4, 1_000_000_000, &mut forgetting, LIMITS.0, LIMITS.1);
+        // w(0) = e^{-η}, w(4) = 1: p̂ = 4/(4(1 + e^{-η})) at η ≥ 1 moved by the forward error.
+        let p = fitted(&calibration, 10);
+        assert!(p > 0.5, "{p}");
     }
 }

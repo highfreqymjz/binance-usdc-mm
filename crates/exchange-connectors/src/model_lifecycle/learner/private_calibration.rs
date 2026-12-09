@@ -1,21 +1,25 @@
-//! Minimal private execution calibration (final design §12, #409 M4).
+//! Minimal private execution calibration (final design §6.3, #409 A6).
 //!
 //! Own orders teach only what public data cannot identify: the effective
-//! queue (`QueueRemovalCalibration` in the parent module), the outcome and
-//! delay of commands (`CommandCalibration`) and the necessary fill-conditional
-//! price residual (`PriceResidual`). Nothing here learns a trading policy,
-//! reads PnL or waits for a number of own samples.
+//! queue (`QueueRemovalCalibration` in the parent module, and the
+//! conditional service, `service`), the outcome and delay of commands
+//! (`CommandCalibration`) and the conditional price response of own fills
+//! (the window-level tilt of the joint mark law, `price_tilt`). Nothing
+//! here learns a trading policy, reads PnL or waits for a number of own
+//! samples.
 //!
-//! Three pieces live here:
+//! Pieces here:
+//! - `Forgetting`: the forgetting rate η of one parameter block, shared by
+//!   the parameters of one statistical meaning and moved by their forward
+//!   error.
 //! - `Information`: the information state of one calibrated scalar,
-//!   I′ = I₀ + ρ(I − I₀) + J with ρ = exp(−η Δt), and the forgetting rate η
-//!   estimated from that parameter's own forward error.
+//!   I′ = I₀ + ρ(I − I₀) + J with ρ = exp(−η Δt) at its block's η.
 //! - `DecisionLabels`: what each actual decision froze (cut, chosen action,
-//!   versions, endpoints, base and corrected point forecasts), the label its
-//!   order and command facts mature, and the forward errors of both
-//!   forecasts on the same matured samples. Only immature labels and
-//!   sufficient statistics are kept; a matured label is consumed once and
-//!   dropped.
+//!   versions, endpoints, base and corrected forecasts with their window
+//!   response, the tilt in force), the label its order and command facts
+//!   mature, and the forward errors of both forecasts on the same matured
+//!   samples. Only immature labels and sufficient statistics are kept; a
+//!   matured label is consumed once and dropped.
 //! - `CommandCalibration`: matured commands as competing risks, as
 //!   sufficient statistics against the channel's observed response clock.
 use super::*;
@@ -43,6 +47,10 @@ fn decision_floor_ns(state: &State) -> u64 {
 
 // ---------------------------------------------------------------- information
 
+/// The forgetting rate of one parameter block: the shared primitive of
+/// public and private blocks (`mm_core::learning::ForgettingRate`).
+pub(super) use mm_core::learning::ForgettingRate as Forgetting;
+
 /// The information state of one calibrated scalar θ (final design §12).
 ///
 /// The prior (I₀, h₀ = I₀θ₀) is supplied by the caller; the fields here are
@@ -51,17 +59,9 @@ fn decision_floor_ns(state: &State) -> u64 {
 /// and its centre: without labels the estimate (h₀ + h)/(I₀ + I) returns to
 /// θ₀ as the data part decays. With I₀ = 0 (no legal base law) the estimate
 /// is the ratio of the discounted data and is kept while no label arrives.
-///
-/// η is not configured. It is the recursive prediction-error estimate on
-/// the labels' own one-step-ahead likelihood: with s the score of the next
-/// label at the estimate formed before it and J its Fisher information,
-/// ∂θ̂/∂η follows from the same recursion (`d_information`, `d_vector`),
-/// and η moves by s·∂θ̂/∂η over the accumulated Σ J (∂θ̂/∂η)². The only
-/// constraint is η ≥ 0, a scalar bound whose projection is the same in every
-/// metric. η starts at zero: every matured label kept, until the labels'
-/// forward error says otherwise. The derivatives are propagated at the
-/// current η (the standard recursive approximation), not recomputed over
-/// history.
+/// ρ = exp(−η Δt) with η of the parameter block (`Forgetting`); ∂I/∂η and
+/// ∂h/∂η follow the same recursion, ∂I′ = ρ(∂I − Δt I), so the block can
+/// move η by this scalar's forward error.
 #[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Information {
@@ -69,8 +69,6 @@ pub(super) struct Information {
     vector: f64,
     d_information: f64,
     d_vector: f64,
-    forgetting_per_second: f64,
-    forgetting_information: f64,
     last_ns: Option<u64>,
     labels: u64,
 }
@@ -81,12 +79,12 @@ impl Information {
         self.labels
     }
 
-    fn discount(&mut self, now_ns: u64) {
+    fn discount(&mut self, now_ns: u64, forgetting: &Forgetting) {
         if let Some(last) = self.last_ns
             && now_ns > last
         {
             let seconds = (now_ns - last) as f64 / 1e9;
-            let rho = (-self.forgetting_per_second * seconds).exp();
+            let rho = forgetting.rho(seconds);
             if rho.is_finite() {
                 self.d_information = rho * (self.d_information - seconds * self.information);
                 self.d_vector = rho * (self.d_vector - seconds * self.vector);
@@ -104,24 +102,24 @@ impl Information {
     }
 
     /// Consume one matured label at `now_ns`: its score and Fisher
-    /// information at the estimate formed before it (for η), and the
+    /// information at the estimate formed before it, its forward loss as a
+    /// function of the parameter (for the block's η: gradient −s·∂θ̂/∂η,
+    /// curvature J(∂θ̂/∂η)², backtracking on `loss(θ̂ + Δη ∂θ̂/∂η)`), and the
     /// information and vector it adds.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn consume(
-        &mut self, now_ns: u64, prior: (f64, f64), score: f64, fisher: f64, information: f64, vector: f64,
+        &mut self, now_ns: u64, forgetting: &mut Forgetting, prior: (f64, f64), score: f64, fisher: f64,
+        information: f64, vector: f64, loss: impl Fn(f64) -> f64,
     ) {
-        self.discount(now_ns);
+        self.discount(now_ns, forgetting);
         let total = prior.0 + self.information;
         if total > 0.0 && score.is_finite() && fisher.is_finite() && fisher > 0.0 {
             let estimate = (prior.1 + self.vector) / total;
             let sensitivity = (self.d_vector - estimate * self.d_information) / total;
+            let age = mm_core::learning::Discounted { value: self.information, d_value: self.d_information }.mean_age();
             if sensitivity.is_finite() {
-                self.forgetting_information += fisher * sensitivity * sensitivity;
-                if self.forgetting_information > 0.0 {
-                    let moved = self.forgetting_per_second + score * sensitivity / self.forgetting_information;
-                    if moved.is_finite() {
-                        self.forgetting_per_second = moved.max(0.0);
-                    }
-                }
+                forgetting.learn(now_ns, -score * sensitivity, fisher * sensitivity * sensitivity, age,
+                    |step| loss(estimate + step * sensitivity));
             }
         }
         if information.is_finite() && vector.is_finite() && information >= 0.0 {
@@ -141,17 +139,13 @@ impl Information {
         }
     }
 
-    pub(super) fn forgetting_per_second(&self) -> f64 {
-        self.forgetting_per_second
-    }
-
-    pub(super) fn published(&self, prior: (f64, f64)) -> CalibrationInformation {
+    pub(super) fn published(&self, prior: (f64, f64), forgetting: &Forgetting) -> CalibrationInformation {
         CalibrationInformation {
             prior_information: prior.0,
             prior_vector: prior.1,
             information: self.information,
             vector: self.vector,
-            forgetting_per_second: self.forgetting_per_second,
+            forgetting_per_second: forgetting.per_second(),
             labels: self.labels,
         }
     }
@@ -180,8 +174,6 @@ pub(super) struct OutcomeShares {
     outcomes: [f64; 2],
     d_answers: f64,
     d_outcomes: [f64; 2],
-    forgetting_per_second: f64,
-    forgetting_information: f64,
     last_ns: Option<u64>,
     labels: u64,
 }
@@ -197,12 +189,12 @@ pub(super) struct OutcomeSharesStatus {
 }
 
 impl OutcomeShares {
-    fn discount(&mut self, now_ns: u64) {
+    fn discount(&mut self, now_ns: u64, forgetting: &Forgetting) {
         if let Some(last) = self.last_ns
             && now_ns > last
         {
             let seconds = (now_ns - last) as f64 / 1e9;
-            let rho = (-self.forgetting_per_second * seconds).exp();
+            let rho = forgetting.rho(seconds);
             if rho.is_finite() {
                 self.d_answers = rho * (self.d_answers - seconds * self.answers);
                 self.answers *= rho;
@@ -222,8 +214,8 @@ impl OutcomeShares {
     }
 
     /// One answer at `now_ns`: applied (None) or outcome `Some(k)`.
-    pub(super) fn consume(&mut self, now_ns: u64, outcome: Option<usize>) {
-        self.discount(now_ns);
+    pub(super) fn consume(&mut self, now_ns: u64, forgetting: &mut Forgetting, outcome: Option<usize>) {
+        self.discount(now_ns, forgetting);
         if self.answers > 0.0 {
             let shares = [
                 1.0 - (self.outcomes[0] + self.outcomes[1]) / self.answers,
@@ -236,11 +228,12 @@ impl OutcomeShares {
             let observed = outcome.map_or(0, |k| k + 1);
             let fisher: f64 = (0..3).filter(|k| shares[*k] > 0.0).map(|k| sensitivity[k] * sensitivity[k] / shares[k]).sum();
             if shares[observed] > 0.0 && fisher.is_finite() && fisher > 0.0 {
-                self.forgetting_information += fisher;
-                let moved = self.forgetting_per_second + sensitivity[observed] / shares[observed] / self.forgetting_information;
-                if moved.is_finite() {
-                    self.forgetting_per_second = moved.max(0.0);
-                }
+                let age = mm_core::learning::Discounted { value: self.answers, d_value: self.d_answers }.mean_age();
+                let (share, slope) = (shares[observed], sensitivity[observed]);
+                forgetting.learn(now_ns, -slope / share, fisher, age, |step| {
+                    let moved = share + step * slope;
+                    if moved > 0.0 { -moved.ln() } else { f64::INFINITY }
+                });
             }
         }
         self.answers += 1.0;
@@ -263,12 +256,12 @@ impl OutcomeShares {
         }
     }
 
-    pub(super) fn status(&self) -> OutcomeSharesStatus {
+    pub(super) fn status(&self, forgetting: &Forgetting) -> OutcomeSharesStatus {
         OutcomeSharesStatus {
             shares: self.shares(),
             answers: self.answers,
             outcomes: self.outcomes,
-            forgetting_per_second: self.forgetting_per_second,
+            forgetting_per_second: forgetting.per_second(),
             labels: self.labels,
         }
     }
@@ -517,6 +510,18 @@ pub(super) struct CommandCalibration {
     cancel_refusals: u64,
     cancel_abandoned: u64,
     hazard_forward: [HazardForward; 3],
+    /// η of the answer clocks of the three operations (the hazard ratios
+    /// and the operations' own clocks): one effect/ACK clock block.
+    /// The clocks and the outcome shares are two of the four private
+    /// calibrations the design lists separately (§6.3: command results;
+    /// effect/ACK clocks): a time-to-answer law and a categorical outcome
+    /// law with different losses (proportional-hazards log likelihood;
+    /// categorical log score), so they are two blocks of statistical
+    /// meaning, not one block split for convenience.
+    clock_forgetting: Forgetting,
+    /// η of the answer shares (Post and Cancel rejection, the amendments'
+    /// outcomes): one command outcome block.
+    outcome_forgetting: Forgetting,
 }
 
 /// One answer at the base law.
@@ -574,9 +579,12 @@ fn bernoulli_score(estimate: Option<f64>, outcome: bool) -> (f64, f64) {
     }
 }
 
-fn bernoulli(share: &mut Information, now_ns: u64, outcome: bool) {
+fn bernoulli(share: &mut Information, forgetting: &mut Forgetting, now_ns: u64, outcome: bool) {
     let (score, fisher) = bernoulli_score(share.estimate((0.0, 0.0)), outcome);
-    share.consume(now_ns, (0.0, 0.0), score, fisher, 1.0, f64::from(u8::from(outcome)));
+    share.consume(now_ns, forgetting, (0.0, 0.0), score, fisher, 1.0, f64::from(u8::from(outcome)), |share| {
+        let probability = if outcome { share } else { 1.0 - share };
+        if probability > 0.0 { -probability.ln() } else { f64::INFINITY }
+    });
 }
 
 /// The resolution clock of one operation and its discretization.
@@ -693,7 +701,7 @@ impl CommandCalibration {
 
     /// The venue answered a sent Post (accepted or rejected).
     pub(super) fn post_answered(&mut self, now_ns: u64, rejected: bool) {
-        bernoulli(&mut self.post_rejection, now_ns, rejected);
+        bernoulli(&mut self.post_rejection, &mut self.outcome_forgetting, now_ns, rejected);
         self.consumed.posts = self.consumed.posts.saturating_add(1);
         self.consumed.post_rejections = self.consumed.post_rejections.saturating_add(u64::from(rejected));
     }
@@ -701,7 +709,7 @@ impl CommandCalibration {
     /// The venue answered a sent amendment (amended, terminated or rejected).
     pub(super) fn amend_answered(&mut self, now_ns: u64, terminated: bool, rejected: bool) {
         let outcome = if rejected { Some(1) } else if terminated { Some(0) } else { None };
-        self.amend_outcomes.consume(now_ns, outcome);
+        self.amend_outcomes.consume(now_ns, &mut self.outcome_forgetting, outcome);
         self.consumed.amends = self.consumed.amends.saturating_add(1);
         self.consumed.amend_terminations = self.consumed.amend_terminations.saturating_add(u64::from(outcome == Some(0)));
         self.consumed.amend_rejections = self.consumed.amend_rejections.saturating_add(u64::from(outcome == Some(1)));
@@ -752,7 +760,7 @@ impl CommandCalibration {
             self.posts_unanswered_after_attempt = self.posts_unanswered_after_attempt.saturating_add(1);
         }
         if operation == 1 && answer {
-            bernoulli(&mut self.cancel_rejection, at_ns, record["status"].as_str() == Some("Rejected"));
+            bernoulli(&mut self.cancel_rejection, &mut self.outcome_forgetting, at_ns, record["status"].as_str() == Some("Rejected"));
         }
         if operation == 1 {
             match record["status"].as_str() {
@@ -779,7 +787,7 @@ impl CommandCalibration {
             .map(seconds)
             .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
         let local_seconds = seconds(local_ns);
-        let forgetting = self.hazard[operation].forgetting_per_second();
+        let forgetting = self.clock_forgetting.per_second();
         self.own[operation].insert(
             at_ns, forgetting, answer.then_some(local_seconds + follow_up), direct.is_some(),
         );
@@ -796,7 +804,9 @@ impl CommandCalibration {
         forward.labels = forward.labels.saturating_add(1);
         forward.base_cumulative_hazard += cumulative;
         forward.log_likelihood_gain += answer * ratio.ln() - (ratio - 1.0) * cumulative;
-        self.hazard[operation].consume(at_ns, HAZARD_PRIOR, answer / ratio - cumulative, cumulative / ratio, cumulative, answer);
+        self.hazard[operation].consume(at_ns, &mut self.clock_forgetting, HAZARD_PRIOR, answer / ratio - cumulative, cumulative / ratio, cumulative, answer,
+            // The proportional-hazards log likelihood of this label: a ln R − RΛ₀.
+            |rate| if rate > 0.0 { rate * cumulative - answer * rate.ln() } else { f64::INFINITY });
     }
 
     /// Identity of the command law's inputs: the matured commands per
@@ -1019,13 +1029,13 @@ impl CommandCalibration {
                 local_atoms: self.local.atoms.len(),
                 channel_samples: self.channel.count,
                 hazard_ratio: Self::ratio(&self.hazard[operation]),
-                hazard: self.hazard[operation].published(HAZARD_PRIOR),
+                hazard: self.hazard[operation].published(HAZARD_PRIOR, &self.clock_forgetting),
                 forward: self.hazard_forward[operation],
             }),
-            post_rejection: self.post_rejection.published((0.0, 0.0)),
+            post_rejection: self.post_rejection.published((0.0, 0.0), &self.outcome_forgetting),
             posts_unanswered_after_attempt: self.posts_unanswered_after_attempt,
-            cancel_rejection: self.cancel_rejection.published((0.0, 0.0)),
-            amend_outcomes: self.amend_outcomes.status(),
+            cancel_rejection: self.cancel_rejection.published((0.0, 0.0), &self.outcome_forgetting),
+            amend_outcomes: self.amend_outcomes.status(&self.outcome_forgetting),
         }
     }
 }
@@ -1070,111 +1080,6 @@ struct CommandDelayLawStatus {
     forward: HazardForward,
 }
 
-// ---------------------------------------------------------------- price residual
-
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResidualBlock {
-    /// Bounds on the shared public path.
-    from_ns: u64,
-    through_ns: u64,
-    lots: f64,
-    residual_lots: f64,
-    forward_lots: f64,
-    forward_base: f64,
-    forward_corrected: f64,
-}
-
-/// The fill-conditional price residual of own fills on one side (final
-/// design §6, §12), in price ticks per filled lot.
-///
-/// Label of one decision whose order was filled F lots in its step: the
-/// reference price (in the frozen public response coordinate) at the decision's common endpoint minus the reference at the cut,
-/// minus the base forecast of that change given a filled lot
-/// (the frozen E[F·ΔM]/E[F] under the public conditional response).
-/// Base law: residual zero. Gaussian quasi-likelihood for its mean δ.
-///
-/// Labels whose windows [cut, endpoint] overlap share the same price path
-/// and are not independent replications: a maximal chain of overlapping
-/// labels is one block, whose lot-weighted mean residual is one
-/// observation. With a common dispersion the estimate does not depend on
-/// it; the prior is one block at δ = 0 (I₀ = 1, h₀ = 0, in block units),
-/// so I′ = 1 + ρ(I − 1) + 1 per block.
-#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PriceResidual {
-    information: Information,
-    open: Option<ResidualBlock>,
-    pending: VecDeque<ResidualBlock>,
-    labels: u64,
-    blocks: u64,
-    /// Forward squared errors on paired, decision-frozen forecasts.
-    squared_error_base: f64,
-    squared_error_corrected: f64,
-}
-
-const RESIDUAL_PRIOR: (f64, f64) = (1.0, 0.0);
-
-impl PriceResidual {
-    fn ticks(&self) -> f64 {
-        self.information.estimate(RESIDUAL_PRIOR).unwrap_or(0.0)
-    }
-
-    fn close(&mut self, block: ResidualBlock) {
-        let residual = block.residual_lots / block.lots;
-        let held = self.ticks();
-        if block.forward_lots > 0.0 {
-            self.squared_error_base += (block.forward_base / block.forward_lots).powi(2);
-            self.squared_error_corrected += (block.forward_corrected / block.forward_lots).powi(2);
-        }
-        self.blocks = self.blocks.saturating_add(1);
-        self.information.consume(block.through_ns, RESIDUAL_PRIOR, residual - held, 1.0, 1.0, residual);
-    }
-
-    fn rebind_open(&mut self) {
-        if let Some(block) = self.open.take() {
-            self.insert_block(block);
-        }
-    }
-
-    fn insert_block(&mut self, mut block: ResidualBlock) {
-        let first = self.pending.partition_point(|held| held.through_ns < block.from_ns);
-        let mut end = first;
-        while let Some(held) = self.pending.get(end).filter(|held| held.from_ns <= block.through_ns) {
-            block.from_ns = block.from_ns.min(held.from_ns);
-            block.through_ns = block.through_ns.max(held.through_ns);
-            block.lots += held.lots;
-            block.residual_lots += held.residual_lots;
-            block.forward_lots += held.forward_lots;
-            block.forward_base += held.forward_base;
-            block.forward_corrected += held.forward_corrected;
-            end += 1;
-        }
-        self.pending.drain(first..end);
-        self.pending.insert(first, block);
-    }
-
-    fn label(&mut self, decided_ns: u64, endpoint_ns: u64, lots: f64,
-        residual_ticks: f64, corrected_error: Option<f64>,
-    ) {
-        if !(lots > 0.0 && residual_ticks.is_finite()) {
-            return;
-        }
-        let paired = corrected_error.filter(|error| error.is_finite());
-        self.rebind_open();
-        self.insert_block(ResidualBlock {
-            from_ns: decided_ns,
-            through_ns: endpoint_ns,
-            lots,
-            residual_lots: lots * residual_ticks,
-            forward_lots: paired.map_or(0.0, |_| lots),
-            forward_base: paired.map_or(0.0, |_| lots * residual_ticks),
-            forward_corrected: paired.map_or(0.0, |error| lots * error),
-        });
-        self.labels = self.labels.saturating_add(1);
-    }
-}
-
 // ---------------------------------------------------------------- decision labels
 
 /// The point moments of one frozen fill forecast.
@@ -1186,6 +1091,14 @@ struct Forecast {
     lots_squared: f64,
     /// E[Σ_k ΔM̃·1{lot k filled}], ticks × lots.
     lot_mark_ticks: f64,
+    /// ∂E[F·ΔM]/∂θ_s per side at the tilt the forecast's law applied, and
+    /// that applied tilt θ⁰: the window response the price tilt is fitted
+    /// against (`price_tilt`). None while the background forecast does not
+    /// carry them (the window response PR and the A1/A3 interfaces): such a
+    /// label is scored but enters no tilt fit, so the published tilt stays
+    /// the public law.
+    lot_mark_sensitivity: Option<[f64; 2]>,
+    applied_tilt: Option<[f64; 2]>,
 }
 
 impl Forecast {
@@ -1193,6 +1106,8 @@ impl Forecast {
         Self {
             probability: moments.probability, lots: moments.lots,
             lots_squared: moments.lots_squared, lot_mark_ticks: moments.lot_mark_ticks,
+            lot_mark_sensitivity: None,
+            applied_tilt: None,
         }
     }
 
@@ -1203,6 +1118,7 @@ impl Forecast {
         let q = lots as f64;
         let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + 1e-9 * (1.0 + q * q);
         self.lot_mark_ticks.is_finite()
+            && self.lot_mark_sensitivity.is_none_or(|response| response.iter().all(|value| value.is_finite()))
             && (-slack..=1.0 + slack).contains(&self.probability)
             && self.lots + slack >= self.probability
             && self.lots <= q * self.probability + slack
@@ -1452,6 +1368,8 @@ struct OtherSide {
     base_lots: Option<f64>,
     corrected_lots: Option<f64>,
     lot_mark_ticks: Option<f64>,
+    lot_mark_sensitivity: Option<[f64; 2]>,
+    applied_tilt: Option<[f64; 2]>,
     base_lot_mark_ticks: Option<f64>,
     filled_lots: i64,
     fills: Vec<u64>,
@@ -1827,6 +1745,8 @@ struct FeeScores {
     schedule_scores: Vec<FeeScheduleScore>,
     /// Ledger trade id and original schedule while the commission is pending.
     awaiting: BTreeMap<u64, mm_core::control::reward::MakerFee>,
+    /// η of the fee residual rates of every schedule: one fee block.
+    forgetting: Forgetting,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -1854,8 +1774,8 @@ pub(super) struct DecisionLabels {
     /// under complete exposure to the step's end.
     classes: [ClassScores; 3],
     fees: FeeScores,
-    /// Own bids, own asks.
-    price: [PriceResidual; 2],
+    /// The conditional price response of own fills, both sides.
+    price: super::price_tilt::PriceTilt,
     service: super::service::ServiceCalibration,
 }
 
@@ -1885,10 +1805,6 @@ impl DecisionLabels {
 
     fn drop_label(&mut self, index: usize) -> DecisionLabel {
         self.labels.remove(index)
-    }
-
-    fn label_has_residual_side(label: &DecisionLabel, side: usize) -> bool {
-        usize::from(label.side < 0) == side || label.other.is_some() && usize::from(label.side >= 0) == side
     }
 
     fn fill_history_covers(
@@ -2070,7 +1986,7 @@ impl DecisionLabels {
 
     /// Consume one matured label, once: its forward errors, its fees and
     /// its price residual.
-    fn mature(&mut self, label: DecisionLabel, state: &State) {
+    fn mature(&mut self, label: DecisionLabel, state: &State, queue_forgetting: &mut Forgetting) {
         if label.front && label.action == LabelAction::Keep
             && !label.endpoint_interrupted
             && let Some(closed) = &label.closed
@@ -2080,7 +1996,7 @@ impl DecisionLabels {
             && let Ok(filled) = u64::try_from(label.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled,
+            self.service.observe(condition, filled, closed.observed_ns, queue_forgetting,
                 control.active_continuation().inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
@@ -2094,7 +2010,7 @@ impl DecisionLabels {
             && let Ok(filled) = u64::try_from(other.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled,
+            self.service.observe(condition, filled, closed.observed_ns, queue_forgetting,
                 control.active_continuation().inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
@@ -2125,16 +2041,14 @@ impl DecisionLabels {
         }
         if let Some(other) = &label.other {
             let other_filled = other.filled_lots.min(other.max_lots).max(0);
-            if other_filled > 0 {
-                match (change, other.base_lots.filter(|lots| *lots > 0.0), other.base_lot_mark_ticks) {
-                    (Some(change), Some(base_lots), Some(base_lot_mark_ticks)) => self.price[usize::from(label.side >= 0)].label(
-                        label.decided_ns, label.endpoint_ns, other_filled as f64,
-                        change - base_lot_mark_ticks / base_lots,
-                        other.corrected_lots.filter(|lots| *lots > 0.0)
-                            .zip(other.lot_mark_ticks).map(|(lots, moment)| change - moment / lots),
-                    ),
-                    _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
+            // The other order's window: y = F·ΔM, a real zero without a fill.
+            let realized = if other_filled == 0 { Some(0.0) } else { change.map(|change| other_filled as f64 * change) };
+            match (realized, other.lot_mark_ticks, other.lot_mark_sensitivity, other.applied_tilt) {
+                (Some(realized), Some(corrected), Some(response), Some(applied)) => {
+                    self.price.label(usize::from(label.side >= 0), label.decided_ns, label.endpoint_ns,
+                        other_filled as u64, realized, corrected, response, applied, other.base_lot_mark_ticks);
                 }
+                _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
             }
             let joint = (filled as f64) * other_filled as f64;
             self.counts.two_sided_labels = self.counts.two_sided_labels.saturating_add(1);
@@ -2144,15 +2058,16 @@ impl DecisionLabels {
             self.counts.two_sided_joint_lots += other.joint_lots;
             self.counts.two_sided_realized_joint_lots += joint;
         }
-        if filled > 0 {
-            match change.zip(label.base.filter(|base| base.lots > 0.0)) {
-                Some((change, base)) => self.price[usize::from(label.side < 0)].label(
-                    label.decided_ns, label.endpoint_ns, filled as f64,
-                    change - base.lot_mark_ticks / base.lots,
-                    label.corrected.filter(|corrected| corrected.lots > 0.0).map(|corrected| change - corrected.lot_mark_ticks / corrected.lots),
-                ),
-                None => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
+        // The window label of the main order against its frozen corrected
+        // forecast and response; every matured label enters, zero fills
+        // with y = 0, so the fit is not conditioned on the fill.
+        match (lot_mark, label.corrected, label.corrected.and_then(|corrected| corrected.lot_mark_sensitivity.zip(corrected.applied_tilt))) {
+            (Some(realized), Some(corrected), Some((response, applied))) => {
+                self.price.label(usize::from(label.side < 0), label.decided_ns, label.endpoint_ns,
+                    filled as u64, realized, corrected.lot_mark_ticks, response, applied,
+                    label.base.map(|base| base.lot_mark_ticks));
             }
+            _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
         }
     }
 
@@ -2199,7 +2114,7 @@ impl DecisionLabels {
     }
 
     pub(super) fn resume_after_gap(
-        &mut self, state: &State, entry: &super::queue_entry::EntryFeedback,
+        &mut self, state: &State, entry: &super::queue_entry::EntryFeedback, queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         self.settle_fees(state, &Event::Restart, state)?;
         self.interrupt(state, true)?;
@@ -2224,7 +2139,7 @@ impl DecisionLabels {
                 index += 1;
             }
         }
-        self.finish_closed(state, entry)?;
+        self.finish_closed(state, entry, queue_forgetting)?;
         self.finish_blocks(decision_floor_ns(state));
         Ok(())
     }
@@ -2298,6 +2213,7 @@ impl DecisionLabels {
         &mut self,
         state: &State,
         entry: &super::queue_entry::EntryFeedback,
+        queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         let mut index = 0;
         while index < self.labels.len() {
@@ -2360,28 +2276,22 @@ impl DecisionLabels {
             }
             self.settle_label_fees(index, state)?;
             let label = self.drop_label(index);
-            self.mature(label, state);
+            self.mature(label, state, queue_forgetting);
         }
         self.prune_pending();
         Ok(())
     }
 
     fn finish_blocks(&mut self, decision_floor_ns: u64) {
-        for (side, residual) in self.price.iter_mut().enumerate() {
-            residual.rebind_open();
-            let earliest = self.labels.iter()
-                .filter(|label| !label.endpoint_interrupted && Self::label_has_residual_side(label, side))
-                .map(|label| label.decided_ns)
-                .chain(Some(decision_floor_ns))
-                .min();
-            let ready = residual.pending.partition_point(|block| {
-                earliest.is_none_or(|earliest| block.through_ns < earliest)
-            });
-            for _ in 0..ready {
-                let block = residual.pending.pop_front().expect("ready residual block");
-                residual.close(block);
-            }
-        }
+        // A later label can join a block only through a window starting
+        // before the block ends: the earliest open label or future cut.
+        let earliest = self.labels.iter()
+            .filter(|label| !label.endpoint_interrupted)
+            .map(|label| label.decided_ns)
+            .chain(Some(decision_floor_ns))
+            .min()
+            .unwrap_or(decision_floor_ns);
+        self.price.retire_before(earliest);
     }
 
     fn prune_pending(&mut self) {
@@ -2635,6 +2545,8 @@ impl DecisionLabels {
                     probability: their_probability, joint_probability: joint.probability, joint_lots: joint.lots,
                     base_lots: theirs.base.map(|forecast| forecast.lots), corrected_lots: theirs.corrected.map(|forecast| forecast.lots),
                     lot_mark_ticks: theirs.corrected.map(|forecast| forecast.lot_mark_ticks),
+                    lot_mark_sensitivity: theirs.corrected.as_ref().and_then(|forecast| Forecast::frozen(forecast).lot_mark_sensitivity),
+                    applied_tilt: theirs.corrected.as_ref().and_then(|forecast| Forecast::frozen(forecast).applied_tilt),
                     base_lot_mark_ticks: theirs.base.map(|forecast| forecast.lot_mark_ticks),
                     filled_lots: 0, fills: Vec::new(),
                 })
@@ -2710,6 +2622,7 @@ impl DecisionLabels {
         after: &State,
         decision_cut: Option<&State>,
         entry: &super::queue_entry::EntryFeedback,
+        queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         self.settle_fees(before, event, after)?;
         let units = *after.config.contract.units();
@@ -2756,7 +2669,7 @@ impl DecisionLabels {
                     index += 1;
                 }
             }
-            self.finish_closed(after, entry)?;
+            self.finish_closed(after, entry, queue_forgetting)?;
             self.finish_blocks(decision_floor_ns(after));
             return Ok(());
         }
@@ -2948,7 +2861,7 @@ impl DecisionLabels {
             }
             index += 1;
         }
-        self.finish_closed(after, entry)?;
+        self.finish_closed(after, entry, queue_forgetting)?;
         self.finish_blocks(decision_floor_ns(after));
         Ok(())
     }
@@ -3003,12 +2916,14 @@ impl DecisionLabels {
         self.fees.residual_law(schedule)
     }
 
-    /// δ per side as the event law applies it (zero without blocks: the
-    /// base law).
+    /// The fill price tilt θ the event law applies (`tilt_fill_marks`):
+    /// zero, the public law, until the window fit is identified.
     pub(super) fn price_residual_law(&self) -> mm_core::control::model::FillPriceResidualLaw {
+        let fit = self.price.fit();
         mm_core::control::model::FillPriceResidualLaw {
-            ticks: [0, 1].map(|side| if self.price[side].blocks == 0 { 0.0 } else { self.price[side].ticks() }),
-            blocks: [0, 1].map(|side| self.price[side].blocks),
+            tilt: fit.tilt,
+            labels: self.price.labels_per_side(),
+            identified: fit.identified,
         }
     }
 
@@ -3035,15 +2950,7 @@ impl DecisionLabels {
             full_fill_right_censored: &self.classes[2],
             fees: &self.fees,
             fees_awaiting: self.fees.awaiting.len(),
-            price_residual: [0, 1].map(|side| PriceResidualStatus {
-                ticks: self.price[side].ticks(),
-                labels: self.price[side].labels,
-                blocks: self.price[side].blocks,
-                open_block: self.price[side].open.is_some() || !self.price[side].pending.is_empty(),
-                squared_error_base: self.price[side].squared_error_base,
-                squared_error_corrected: self.price[side].squared_error_corrected,
-                information: self.price[side].information.published(RESIDUAL_PRIOR),
-            }),
+            price_tilt: self.price.status(),
         }
     }
 }
@@ -3079,7 +2986,7 @@ impl FeeScores {
         let existing = self.schedule_scores.iter().position(|score| score.schedule == identity);
         let mut rate_information = existing
             .map_or_else(Information::default, |index| self.schedule_scores[index].rate_information);
-        rate_information.discount(observed_ns);
+        rate_information.discount(observed_ns, &self.forgetting);
         let previous_rate = rate_information.estimate(FEE_RESIDUAL_PRIOR).unwrap_or(0.0);
         let prediction_score = notional_weight * (observed_rate - previous_rate);
         let vector = notional_weight * observed_rate;
@@ -3089,9 +2996,11 @@ impl FeeScores {
         {
             return Err("Maker fee forward information overflow".into());
         }
+        // Notional-weighted squared error: the quasi-likelihood of a fee
+        // rate of unit dispersion per unit notional.
         rate_information.consume(
-            observed_ns, FEE_RESIDUAL_PRIOR, prediction_score, notional_weight,
-            notional_weight, vector,
+            observed_ns, &mut self.forgetting, FEE_RESIDUAL_PRIOR, prediction_score, notional_weight,
+            notional_weight, vector, |rate| 0.5 * notional_weight * (observed_rate - rate) * (observed_rate - rate),
         );
         let schedule_score = if let Some(index) = existing {
             &mut self.schedule_scores[index]
@@ -3135,17 +3044,6 @@ struct DecisionLabelVersion<'a> {
     version: Option<&'a LabelVersion>,
 }
 
-#[derive(Serialize)]
-struct PriceResidualStatus {
-    ticks: f64,
-    labels: u64,
-    blocks: u64,
-    open_block: bool,
-    squared_error_base: f64,
-    squared_error_corrected: f64,
-    information: CalibrationInformation,
-}
-
 /// The forward comparison as published with the Learner status: the base
 /// and the corrected forecast on the same matured labels by outcome class,
 /// with the immature and unscored denominators.
@@ -3163,8 +3061,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     full_fill_right_censored: &'a ClassScores,
     fees: &'a FeeScores,
     fees_awaiting: usize,
-    /// Own bids, own asks.
-    price_residual: [PriceResidualStatus; 2],
+    price_tilt: super::price_tilt::PriceTiltStatus,
 }
 
 #[cfg(test)]
@@ -3252,5 +3149,55 @@ mod clock_sketch_tests {
         assert!((own.matured - (1.0 + rho)).abs() < 1e-12);
         assert!((own.resolved.total - (1.0 + rho)).abs() < 1e-12);
         assert_eq!((own.count, own.timed), (2, 1));
+    }
+}
+
+#[cfg(test)]
+mod price_label_tests {
+    use super::*;
+
+    fn forecast(lot_mark_ticks: f64, response: Option<[f64; 2]>) -> Forecast {
+        Forecast { probability: 0.5, lots: 0.5, lots_squared: 0.5, lot_mark_ticks, lot_mark_sensitivity: response,
+            applied_tilt: response.map(|_| [0.1, -0.1]) }
+    }
+
+    fn label(state: &State, decided_ns: u64, filled_lots: i64, change: f64, corrected: Forecast) -> DecisionLabel {
+        DecisionLabel {
+            decision_sequence: 1, core_cut_sequence: Some(0), core_cut_clock_ns: Some(decided_ns),
+            decided_ns, version: 1, action: LabelAction::Keep, command_id: None, order_id: 7,
+            generation: Some(1), amend_generation: None, side: 1, price_ticks: 100, lots: 2,
+            endpoint_ns: decided_ns + 10, endpoint_reference_ticks: Some(100.5 + change),
+            endpoint_interrupted: false, execution_clock: None,
+            corrected: Some(corrected), base: Some(forecast(0.0, None)),
+            reference_ticks: 100.5,
+            maker_fee: mm_core::control::reward::MakerFee::new(&state.config.contract, decided_ns).unwrap(),
+            other: None, front: false, prints_through: None, filled_lots, fills: Vec::new(), closed: None,
+        }
+    }
+
+    fn tilt_labels(labels: &DecisionLabels) -> u64 {
+        serde_json::to_value(labels.price.status()).unwrap()["labels"].as_u64().unwrap()
+    }
+
+    /// Matured zero-fill and filled labels both enter the window fit (a
+    /// zero fill is a real y = 0, not a missing label), and a label whose
+    /// frozen forecast carries no window response enters none.
+    #[test]
+    fn zero_and_filled_labels_mature_into_the_tilt_fit() {
+        let state = State::new(crate::engine_rig::config().unwrap()).unwrap();
+        let mut labels = DecisionLabels::default();
+        labels.mature(label(&state, 0, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
+        assert_eq!(tilt_labels(&labels), 1);
+        labels.mature(label(&state, 100, 2, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
+        assert_eq!(tilt_labels(&labels), 2);
+        labels.mature(label(&state, 200, 1, 1.0, forecast(0.1, None)), &state, &mut Forgetting::default());
+        assert_eq!(tilt_labels(&labels), 2);
+        assert_eq!(labels.counts.price_unavailable, 1);
+        // Both labels are one side's: the fit stays the public law.
+        labels.finish_blocks(u64::MAX);
+        let status = serde_json::to_value(labels.price.status()).unwrap();
+        assert_eq!(status["labels_per_side"][1].as_u64(), Some(2));
+        assert_eq!(status["retained_windows"].as_u64(), Some(0));
+        assert_eq!(status["fit"]["identified"].as_bool(), Some(false));
     }
 }
