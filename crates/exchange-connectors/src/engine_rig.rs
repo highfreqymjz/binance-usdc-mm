@@ -97,11 +97,16 @@ impl Rig {
     /// e.g. `Rig::with_mandate("cap", RiskMandate { capital_authorization:
     /// DedicatedAmount(60), ..mandate() })`.
     pub(crate) fn with_mandate(name: &str, mandate: mm_core::risk::RiskMandate) -> RigResult<Self> {
+        Self::with_config(name, config_with(mandate)?)
+    }
+
+    /// A rig under a whole Core configuration (`config_with` adjusted, e.g.
+    /// its request costs).
+    pub(crate) fn with_config(name: &str, config: Config) -> RigResult<Self> {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let directory = std::env::temp_dir()
             .join(format!("mm-rig-{name}-{}-{}", std::process::id(), nonce.as_nanos()));
         std::fs::create_dir(&directory)?;
-        let config = config_with(mandate)?;
         let contract = config.contract.clone();
         let engine = Engine::create(&directory.join("core.wal"), config, 16 * 1024 * 1024)?;
         let binding = crate::execution::Binding {
@@ -370,12 +375,18 @@ mod tests {
     /// event so a private source exists, a clean reconciliation of a flat,
     /// cashless position, and an account read with nothing to fund.
     fn flat_release_rig(name: &str) -> RigResult<(Rig, u64)> {
+        flat_release_rig_with(name, |_| {})
+    }
+
+    fn flat_release_rig_with(name: &str, adjust: impl FnOnce(&mut Config)) -> RigResult<(Rig, u64)> {
         let mut mandate = mandate();
         mandate.operating = Some(mm_core::risk::OperatingAuthorization {
             risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
             request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
         });
-        let mut rig = Rig::with_mandate(name, mandate)?;
+        let mut config = config_with(mandate)?;
+        adjust(&mut config);
+        let mut rig = Rig::with_config(name, config)?;
         let now = rig.standard_market()?;
         rig.cash(MARKET_MS + 50, "DEPOSIT", "0", "0", now + 1_000_000)?;
         rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
@@ -385,12 +396,21 @@ mod tests {
 
     /// The model of the release chain at the committed cut, installed.
     fn install_test_model(rig: &mut Rig, now: u64) -> RigResult<std::sync::Arc<mm_core::control::model::Model>> {
+        install_test_model_with(rig, now, |_| {})
+    }
+
+    fn install_test_model_with(
+        rig: &mut Rig, now: u64, adjust: impl FnOnce(&mut mm_core::control::model::Model),
+    ) -> RigResult<std::sync::Arc<mm_core::control::model::Model>> {
         let (sequence, chain_sha256) = rig.engine.committed_watermark();
         let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
         let state = rig.engine.state();
         let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
         let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
-        let model = std::sync::Arc::new(mm_core::control::model::Model::test_minimal(contract_sha256, 1, expires_ns, through)?);
+        let mut model = mm_core::control::model::Model::test_minimal(contract_sha256, 1, expires_ns, through)?;
+        adjust(&mut model);
+        model.validate()?;
+        let model = std::sync::Arc::new(model);
         rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, now, None)?;
         Ok(model)
     }
@@ -486,6 +506,44 @@ mod tests {
         let renewed = mm_core::engine::Encoded::of(std::sync::Arc::new(renewed))?;
         rig.engine.install_control(&renewed, later)?;
         assert_eq!(rig.engine.state().applicable_installed_control(later)?.sha256()?, renewed.value().sha256()?);
+        Ok(())
+    }
+
+    /// The decision's market applicability ends one nanosecond after the
+    /// last instant Core still takes the cut's oldest market fact as fresh
+    /// (now − received ≤ age): Core reads the market at `until − 1` and
+    /// refuses it as stale at `until`.
+    #[test]
+    fn market_applicability_ends_one_nanosecond_after_cores_freshness() -> RigResult {
+        let (mut rig, now) = flat_release_rig("freshness")?;
+        let age = 1_000_000_000;
+        let model = install_test_model_with(&mut rig, now, |model| model.support.maximum_market_age_ns = age)?;
+        let state = rig.engine.state();
+        let mut oldest = state.book.receive_ns;
+        oldest = oldest.min(state.official_mark.as_ref().ok_or("no Mark")?.receive_ns);
+        oldest = oldest.min(state.funding_forecast.as_ref().ok_or("no Funding forecast")?.receive_ns);
+        let until = state.market_applicable_until_ns(&model);
+        assert_eq!(until, oldest + age + 1);
+        assert!(state.control_inputs(until - 1).err().is_none_or(|reason| !reason.to_string().contains("freshness")));
+        let stale = state.control_inputs(until).err().ok_or("a stale market was read")?;
+        assert!(stale.to_string().contains("freshness"), "{stale}");
+        Ok(())
+    }
+
+    /// Request windows Core cannot read (a priced dimension without a
+    /// server-counter baseline) make the decision Unknown before its search,
+    /// never a decision that ignores them.
+    #[test]
+    fn unreadable_request_windows_make_the_decision_unknown() -> RigResult {
+        let (mut rig, now) = flat_release_rig_with("windows", |config| {
+            config.requests.command_costs.insert("place".into(), [("requests".to_string(), 1u64)].into());
+        })?;
+        let model = install_test_model(&mut rig, now)?;
+        let (_, snapshot) = release_at(&rig, &model)?;
+        rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, now)?;
+        let (state, cut) = rig.engine.shared_cut()?;
+        let refused = state.decide(state.clock_ns, cut, |_| Ok(())).err().ok_or("a decision ignored its request windows")?;
+        assert!(refused.to_string().starts_with("Unknown: request windows unavailable"), "{refused}");
         Ok(())
     }
 }
