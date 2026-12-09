@@ -5826,24 +5826,19 @@ impl ControlSolver {
                     // partial, defaulted or no longer applicable table is
                     // never published).
                     let renewal_due = last_snapshot.is_some_and(|previous| previous.renewal_due(now_ns));
-                    if !incumbent_usable || renewal_due {
-                        let built = if m.evidence_covered_by(&evidence_through) {
+                    let (next, refusal) = mm_core::control::snapshot::next_publication(
+                        snapshot.take(), incumbent_usable, renewal_due,
+                        || if m.evidence_covered_by(&evidence_through) {
                             state.control_snapshot(m, Arc::clone(continuation), constraints.clone(), evidence_through.clone())
                         } else {
                             Err("Unknown: the local operating evidence cut does not cover the model evidence".into())
-                        };
-                        match built {
-                            Ok(fresh) => {
-                                snapshot = Some(fresh);
-                                current.last_refusal = None;
-                            }
-                            Err(reason) => {
-                                current.last_refusal = Some(format!("control publication: {reason}"));
-                                if !incumbent_usable {
-                                    snapshot = None;
-                                }
-                            }
-                        }
+                        },
+                    );
+                    snapshot = next;
+                    match refusal {
+                        mm_core::control::snapshot::RefusalUpdate::Keep => {}
+                        mm_core::control::snapshot::RefusalUpdate::Clear => current.last_refusal = None,
+                        mm_core::control::snapshot::RefusalUpdate::Set(reason) => current.last_refusal = Some(reason),
                     }
                     if let Some(candidate) = snapshot.as_ref() {
                         let coverage = state.inventory_lattice(
