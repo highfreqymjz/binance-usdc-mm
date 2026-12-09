@@ -808,6 +808,9 @@ pub(crate) fn refine_condition_partition(
     work: &mut dyn SolverWork,
 ) -> Result<crate::control::condition::ConditionPartition> {
     let (mut selection, mut leaves, mut cost) = coarse;
+    // Work units of the last candidate (the coarse solve's are not known
+    // here: the first candidate is admitted on time alone).
+    let mut units = 0usize;
     loop {
         let mut best: Option<(f64, Selection, crate::control::condition::ConditionLeaves)> = None;
         let candidates = match leaves.quantile_splits(parameters, work) {
@@ -817,19 +820,18 @@ pub(crate) fn refine_condition_partition(
         };
         for (leaf, axis, threshold) in candidates {
             let Some(left) = work.time_left() else { break };
-            if left < cost.saturating_mul(3) {
+            // Keep three of the last candidate's time and work units: it,
+            // another, and the final solve of the accepted partition.
+            if left < cost.saturating_mul(3) || work.remaining() < units.saturating_mul(3) {
                 break;
             }
-            // A candidate's cost is its re-segmentation and its solve.
+            // The solve cuts the stays into the candidate's boxes once.
+            let partition = leaves.split_partition(leaf, axis, threshold)?;
             let began = std::time::Instant::now();
-            let mut split = leaves.clone();
-            match split.split(parameters, leaf, axis, threshold, work) {
-                Ok(_) => {}
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
-                Err(reason) => return Err(reason),
-            }
-            let (solved, _) = solve(&split.partition(), work);
+            let before = work.remaining();
+            let (solved, _) = solve(&partition, work);
             cost = began.elapsed();
+            units = before.saturating_sub(work.remaining());
             let Ok((refined, refined_leaves)) = solved else { continue };
             let gain = action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
             if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
