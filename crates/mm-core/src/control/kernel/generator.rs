@@ -61,7 +61,6 @@ impl ModelState {
         }
         core.trading_cash_change = joint_fill::TradingCashChange::default();
         core.sent_ns = [None; 2];
-        core.booked_funding = None;
         Self { core, phase }
     }
 }
@@ -889,7 +888,6 @@ pub(crate) mod tests {
             unreported: [None; 2],
             fills: [0; 2],
             inventory: 0,
-            booked_funding: None,
             trading_cash_change: joint_fill::TradingCashChange::default(),
         };
         ModelState { core, phase: [0; 2] }

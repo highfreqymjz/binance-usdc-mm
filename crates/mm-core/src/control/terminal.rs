@@ -1,7 +1,6 @@
 //! Protective reduction at a confirmed position (final design §5.2): the
 //! authorized disposal's Reduce, shared by Core and the disposal policy of
-//! the value release, and the identity of one booked Regular Funding
-//! settlement. The terminal value G itself is solved on the one joint
+//! the value release. The terminal value G itself is solved on the one joint
 //! generator by the release (`release.rs`); no separate terminal path
 //! evaluator exists.
 use crate::{contracts::Contract, joint::control::Action};
@@ -52,11 +51,4 @@ pub(crate) fn reduce_for_available(
         refused = "outside_market_order_rules";
     }
     Err(refused)
-}
-
-/// A settlement credited once, in its native identity and decision-clock support.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct BookedFunding {
-    pub settlement_ms: u64,
-    pub time_support_ns: [u64; 2],
 }
