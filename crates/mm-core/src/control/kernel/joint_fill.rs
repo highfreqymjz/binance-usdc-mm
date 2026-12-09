@@ -1,5 +1,11 @@
-//! Common-time fill law on a sparse frontier. The market node names the
-//! conditional law of the next marked event, including its holding time.
+//! The private state transitions of one joint mark (final design §3 FIFO
+//! and commands, §4.3): orders with their queue ahead, commands in flight,
+//! waiting and awaiting their receipt, unreported fills and inventory,
+//! changed in the real order of a mark's changes; and the economic pricing
+//! of those changes (X moves of the held position, Maker executions at the
+//! venue fee, the authorized protective reduction, capital time). The
+//! generator (`generator`) applies them per integration point; no event
+//! tree or path is expanded here.
 use crate::Result;
 use crate::contracts::Contract;
 use crate::joint::control::OrderKey;
@@ -55,13 +61,10 @@ pub(crate) struct State {
     /// Trader still sees the order as it last saw it. Economic effects
     /// (inventory, cash) occur at the fill.
     pub unreported: [Option<Unreported>; 2],
-    /// Bid and ask fills since this propagation's initial cut.
+    /// Bid and ask fills since the cut; a model state keeps only the
+    /// counted fills of a counting extension's target (`ModelState::normalized`).
     pub fills: [u64; 2],
     pub inventory: i64,
-    /// Capital-neutral cash accrued since the propagation's opening cut.
-    /// Keeping it on each branch preserves its dependence on the continuing
-    /// portfolio. Its interval includes conditional fees and Funding.
-    pub trading_cash_change: TradingCashChange,
 }
 
 /// A displayed level behind the best: its price and external whole lots.
@@ -77,15 +80,6 @@ pub(crate) struct OwnLevel {
 pub(crate) struct Unreported {
     pub view: Order,
     pub lots: u64,
-}
-
-/// A finite interval with canonical endpoint identities for frontier keys.
-/// The bit ordering is used only for deterministic identity comparison.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TradingCashChange([u64; 2]);
-
-impl TradingCashChange {
-
 }
 
 /// The command identity and the generation whose venue outcome is expected.
@@ -802,7 +796,6 @@ pub(crate) mod tests {
             unreported: [None; 2],
             fills: [0; 2],
             inventory: 0,
-            trading_cash_change: TradingCashChange::default(),
         }
     }
 

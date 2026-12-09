@@ -13,7 +13,7 @@
 //!
 //! | §1 signature | Rust item | Owner |
 //! |---|---|---|
-//! | `CoreCut → (MarketCondition, QueueBelief, Obligations, LegalDomain)` | `select::ControlInputs` (the committed cut) → `pipeline::StageCut` (`condition`: leaf of `condition::ConditionLeaves` via `pipeline::cut_condition`; `queue_belief`: normalized FIFO atoms per side; `obligations`: `kernel::joint_fill::State` from `pipeline::core_cut_state`, with in-flight phase posteriors) and `reference::Domain` (legal domain: quote sides, gross inventory, covered depth) | A0 / A6 / A3 |
+//! | `CoreCut → (MarketCondition, QueueBelief, Obligations, LegalDomain)` | `select::ControlInputs` (the committed cut) → `pipeline::StageCut` (`obligations`: `kernel::joint_fill::State` from `pipeline::core_cut_state`, whose `market` is the condition leaf of `condition::ConditionLeaves` via `pipeline::cut_condition`; `belief`: the weighted joint support of the Trader's QueueBelief and PhaseBelief over `Order::ahead` and `ModelState::phase`, shared by every plan) and `reference::Domain` (legal domain: quote sides, gross inventory, covered depth) | A0 / A6 / A3 |
 //! | `predict(condition, event) → rate + joint_mark_law + successor_rule` | `kernel::generator::EventLaw::predict` → `PredictedEvent { rate, marks }`; production law `kernel::market_events::ProductionLaw::from_model` | A1 (A6 primitives) |
 //! | `stage(cut, legal_plan) → (post_decision_belief, immediate_model_reward)` | `pipeline::StageCut::stage` → `pipeline::Staged { states, immediate, error }` | A0 |
 //! | `project(post_decision_belief, release) → sparse weights + applicability` | `kernel::generator::Representatives::project` → `Projection`; read by `publication::ReleasedReader::read` | A1 / A2 |
@@ -37,6 +37,17 @@
 //! - Time: absolute times are nanoseconds of the Core's monotone committed
 //!   clock (`now_ns`); value segments run in seconds of remaining horizon;
 //!   event rates are per second.
+//!
+//! # Errors
+//!
+//! Probability errors and value errors are kept apart. A probability error
+//! (a compressed or truncated belief, a phase posterior's tail) is a
+//! total-variation distance, ½ of the L1 distance between the law used and
+//! the conditional law it stands for, in probability units; it becomes an
+//! economic error only when multiplied by the span of the values it weights
+//! (USDC): ½‖p̃ − p‖₁ · span(V), which enters ε_num (`decide`). A value error
+//! (`span_error` of the release) is already in USDC. The number of
+//! probability atoms is never fixed: the conversion is what bounds it.
 //!
 //! # Epochs (§6.2)
 //!

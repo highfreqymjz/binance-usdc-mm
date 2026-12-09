@@ -2,11 +2,12 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本轮基线为 `95e1f1bc057b9b0da5aed0a37ad3f6fb7f364d6a`，下面的更新为未提交工作树代码。按维护者要求，本轮未运行测试或编译。源码接线核对与 `git diff --check` 已执行，不能据此认定构建、数学验收或目标机性能通过。所有工作包仍为 NotVerified。
 
-## 并行交接（2026-12-09，main `4f746f11`）
-八个工作包各有独立 worktree 与文件所有权（A0 集成、A5 资本、A6 公共、A6 私有、A1 生成元、A2 价值、A3 报价、A4 性能/核对）；子会话只开 PR，负责人独立审查后合并，每次合并后 `cargo check --workspace --all-features --all-targets`（不运行测试）。所有权调整：`control/execution.rs` 与 `control/kernel/phases.rs` 归 A6 公共（唯一 FIFO/命令相位原语，Core 过滤器与 kernel 共用）；按块共享 η 的唯一原语归 A6 私有 `learning.rs`；§5.4 签名块均匀化唯一原语归 A1 `kernel/moments.rs`。QueueBelief/PhaseBelief 接口按 #485 维护者决定（方案 (a) 条件积分，不把分布放进状态键）。
-- 已合并：#709 冻结接口与 Core/Model/Value epoch 追溯；#707 删除无消费者终端路径估值器；#710 X/M 位势、分笔费、双侧风险与账务反例测试。
-- 退回修改：#711（删除平行 FIFO/命令过滤/预测/校准块，补到已有生产类型）、#713（实时路径改用唯一 `choose`）、#714（engine 发送期限改动交 A0 按 R4 规则替换 review_seconds 后再合；迁移核对写明 50 USDC 落在硬授权）、#715（未知通量不得补零；签名块唯一原语）、#716（约化尝试总开销上限；预算耗尽保留有效部分解）、#717（行速率 c·B/W；停留按出叶时间切段）、#718（η 信赖域/回溯；记录实际施加 θ；条件倾斜不改成交概率；HAC 依赖方差）、#708/#712（无报价原因不猜映射；审计改为 #411/#408 评论）。
-- 跨所有者缺口：engine 只放行双 Post 组合（A0）；参考反应未复用共享评分（A2）；模型处置与 Core Reduce 不同策略（A5）。
+## 并行交接（2026-12-09/10，main `9cdf60da`）
+八个工作包各有独立 worktree 与文件所有权（A0 集成、A5 资本、A6 公共、A6 私有、A1 生成元、A2 价值、A3 报价、A4 性能/核对）；子会话只开 PR，负责人独立审查后合并，每次合并后 `cargo check --workspace --all-features --all-targets`（不运行测试）。所有权调整：`control/execution.rs`（唯一 FIFO 原语 QueueBelief）与 `control/kernel/phases.rs`（唯一命令相位原语）归 A6 公共；按块共享 η 的唯一原语归 A6 私有 `learning.rs`；§5.4 签名块/T/C 唯一原语归 A1 `kernel/moments.rs`（A6 私有 step_forecast 改用 count_moments）；generator.rs 的 Observable 块与 `ahead_bound` 归 A0。QueueBelief/PhaseBelief 按 #485 维护者决定（方案 (a) 条件积分）。服务分配父层：私有行（向父层收缩，#725）→ 公共经验比例（向结构先验收缩，A6 公共）→ 结构先验 p=1（交易所价格-时间优先）。
+- 已合并：#709 #707 #710 #714 #736 #739 #732 #711 #724 #716 #734 #726 #715 #740 #713 #728 #730（及负责人修复 9cdf60da）。
+- 高优先级缺口：main 无生产代码构造新的 ControlSnapshot（d012afa2 删除了 Learner 发布块），Value 从不发布、无经济决策；A0 正在补唯一构造函数与 Learner 调用点。
+- 返修/待审：#717 #722 #743（A1）、#718 #725（A6 私有：η 吸收态、无信息观测 p=0）、#719 #721（A2）、#727 #733 #737 #738 #741（A0/A3）、#723（A3）、#729 #731 #742（A5）、#708 #712（A4）。
+- 未接线：私有价格倾斜 θ（A1 施加并暴露 → A3 拷贝）；Reduce 应答后的未结算责任（A1）；ahead_bound 进 DecisionKey（A3，随 #737）；参考反应复用共享评分与场所 SizeRule（A2/A0）。
 
 ## 本轮源码更新（2026-12-09，未提交）
 - `select::optimize_live_quotes` 直接读取 `ReleasedTable.command_phases` 和发布条件分区，不再调用 `ProductionLaw::from_model`。发布后台产生并持久化相位律，快照 schema 97。按责任类排序的 `rows_by_class` 用二分定位同类叶；`ReleasedReader` 在每次搜索前确定时间节点和价值跨度，每个候选共用。

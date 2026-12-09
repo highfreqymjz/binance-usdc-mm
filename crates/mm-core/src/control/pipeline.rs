@@ -266,7 +266,6 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         unreported: [None; 2],
         fills: [0; 2],
         inventory: cut.inventory_lots,
-        trading_cash_change: joint_fill::TradingCashChange::default(),
     };
     track_own_levels(cut, &mut initial)?;
     Ok((initial, queue_orders))
@@ -428,7 +427,11 @@ pub(crate) struct Staged {
     pub states: Vec<(ModelState, f64)>,
     /// The reward booked by the decision itself: the requests sent now.
     pub immediate: ValueVector,
-    /// Total-variation bound of the phase posteriors' truncation.
+    /// Probability error of `states` as a total-variation distance (½ L1;
+    /// probability units). A value read over the law moves by at most this
+    /// times the span of the values read (USDC), the economic error the
+    /// decision carries into ε_num (`decide`: `error · span(V)`). Kept apart
+    /// from the value table's own span error (USDC).
     pub error: f64,
 }
 
@@ -472,23 +475,76 @@ pub(crate) fn stage(
 
 /// The CoreCut decomposition (final design §1) shared by all plans at the
 /// same committed cut. A plan changes command intent, never the cut's
-/// condition, FIFO and unanswered-phase posteriors.
+/// condition or the Trader's belief over the latent coordinates.
+///
+/// The belief is the conditional law the Trader keeps from its observed
+/// history (`execution::QueueBelief` per working order, the command phase
+/// posterior per command in flight), never a hidden true state. It is held
+/// once as a weighted joint support over the latent coordinates of the
+/// model state (`Order::ahead`, `ModelState::phase`); every plan maps the
+/// same support onto its own post-submission state.
+///
+/// Conditional structure of the support (§3, maintainer decision of
+/// 2026-12-09 on QueueBelief/PhaseBelief):
+/// - A side carries a queue coordinate only while the Core holds a working
+///   order on it, and a phase coordinate only while a command of the cut is
+///   unanswered on it; a coordinate the side's responsibilities do not have
+///   is not expanded.
+/// - Within a side, the queue belief and the phase posterior are both
+///   conditioned on the same observed history (order seen resting, no
+///   answer by the command's age). Given that history the venue's request
+///   clock does not act on the external lots ahead at the level, so the
+///   side's joint law is their product (declared conditional
+///   independence). Hidden effects are not in the support: an effect the
+///   Trader has seen is a Core fact (`awaiting_receipt`), an unseen one is
+///   the phase's own answer event.
+/// - Across sides the Core filters each queue on its own level's public
+///   events and each command's answer clock on its own request; it keeps
+///   no cross-side joint belief, so the two sides' laws are combined as a
+///   product (declared approximation: a common connection delay of two
+///   requests sent together is not modelled).
+/// - Own fills already matched but not yet reported are not in the Core's
+///   belief (`QueueBelief` is over the lots ahead only), so the support
+///   holds none at the cut (gap: a joint (ahead, unreported fill) belief
+///   from A6 replaces this once the Core keeps one).
 pub(crate) struct StageCut {
     /// Obligations: the Core's orders, commands in flight, deferred intents,
     /// inventory (lots) and BBO (atoms) as one model state; its `market` is
     /// the MarketCondition, the condition leaf of the cut
-    /// (`cut_condition`). Every queue sits at its deepest belief atom until
-    /// `stage` replaces it by `queue_belief`.
+    /// (`cut_condition`). The latent coordinates are filled from `belief`.
     obligations: joint_fill::State,
-    /// QueueBelief: per side (0 bid, 1 ask), the normalized FIFO belief of
-    /// the lots ahead of the working order, (lots ahead, mass); a side
-    /// without a working order holds the single atom (0, 1).
-    queue_belief: [Vec<(u64, f64)>; 2],
-    /// Per side, the posterior of the hidden answer phase of the command in
-    /// flight given no answer by its age, (phase, mass).
-    phase_laws: [Vec<(u8, f64)>; 2],
-    /// Total-variation truncation bound of the phase posteriors.
-    error: f64,
+    /// The joint belief over the latent coordinates: per atom, the lots
+    /// ahead of each side's working order (None: no working order), the
+    /// hidden answer phase of each side's command in flight (0 without
+    /// one), and its probability. Atoms are distinct and their masses sum
+    /// to one up to rounding.
+    belief: Vec<([Option<u64>; 2], [u8; 2], f64)>,
+    /// Probability error of the belief, as a total-variation distance (½ of
+    /// the L1 distance between the support and the conditional law it
+    /// stands for; probability units, no money): the phase posteriors'
+    /// truncation and rounding.
+    probability_tv: f64,
+}
+
+/// One side's conditional law at the cut: (lots ahead, phase, mass).
+fn side_law(
+    queue: Option<Vec<(u64, f64)>>, phases: Option<Vec<(u8, f64)>>, work: &mut dyn super::inventory::SolverWork,
+) -> Result<Vec<(Option<u64>, u8, f64)>> {
+    let queue = queue.map_or_else(|| vec![(None, 1.0)], |atoms| atoms.into_iter().map(|(ahead, mass)| (Some(ahead), mass)).collect());
+    let phases = phases.unwrap_or_else(|| vec![(0, 1.0)]);
+    let count = queue.len().checked_mul(phases.len()).ok_or("side belief count overflow")?;
+    work.charge(count)?;
+    super::inventory::reserve_solver_items::<(Option<u64>, u8, f64)>(work, count)?;
+    let mut law = Vec::with_capacity(count);
+    for &(ahead, queue_mass) in &queue {
+        for &(phase, phase_mass) in &phases {
+            let mass = queue_mass * phase_mass;
+            if mass > 0.0 {
+                law.push((ahead, phase, mass));
+            }
+        }
+    }
+    Ok(law)
 }
 
 impl StageCut {
@@ -498,23 +554,24 @@ impl StageCut {
     ) -> Result<Self> {
         let (mut obligations, queue_orders) = core_cut_state(cut)?;
         obligations.market = condition;
-        // Phase posteriors of the commands in flight at the cut.
+        // Phase posteriors of the commands in flight at the cut: the L1
+        // bound of each normalized posterior's truncation and rounding.
         let ages = in_flight_ages(cut, &obligations)?;
-        let mut phase_laws: [Vec<(u8, f64)>; 2] = [vec![(0, 1.0)], vec![(0, 1.0)]];
-        let mut error = 0.0;
+        let mut phase_laws: [Option<Vec<(u8, f64)>>; 2] = [None, None];
+        let mut probability_l1 = 0.0;
         for side in 0..2 {
             let (Some(age), Some(command)) = (ages[side], obligations.pending[side]) else { continue };
             let law = phases.of(command.kind)?;
             let posterior = law.unanswered_posterior(age, work)?;
-            error += posterior.error;
-            phase_laws[side] = posterior.phases.iter().enumerate()
+            probability_l1 += posterior.error;
+            phase_laws[side] = Some(posterior.phases.iter().enumerate()
                 .filter(|(_, mass)| **mass > 0.0)
                 .map(|(phase, mass)| Ok((u8::try_from(phase).map_err(|_| "command phase overflow")?, *mass)))
-                .collect::<Result<_>>()?;
+                .collect::<Result<_>>()?);
         }
-        // FIFO beliefs, normalized point masses.
-        let belief = |side: usize| -> Result<Vec<(u64, f64)>> {
-            let Some((order, _)) = queue_orders[side] else { return Ok(vec![(0, 1.0)]) };
+        // FIFO beliefs of the working orders, normalized point masses.
+        let queue = |side: usize| -> Result<Option<Vec<(u64, f64)>>> {
+            let Some((order, _)) = queue_orders[side] else { return Ok(None) };
             let belief = order.queue_ahead.as_ref()
                 .ok_or("Unknown: a working order has no FIFO belief at the cut")?;
             let atoms = belief.atoms();
@@ -524,10 +581,26 @@ impl StageCut {
             }
             atoms.iter().map(|&(ahead, mass)| {
                 Ok((u64::try_from(ahead).map_err(|_| "negative Core FIFO belief")?, mass))
-            }).collect()
+            }).collect::<Result<Vec<_>>>().map(Some)
         };
-        let queue_belief = [belief(0)?, belief(1)?];
-        Ok(Self { obligations, queue_belief, phase_laws, error })
+        let [bid_phases, ask_phases] = phase_laws;
+        let sides = [side_law(queue(0)?, bid_phases, work)?, side_law(queue(1)?, ask_phases, work)?];
+        let count = sides[0].len().checked_mul(sides[1].len()).ok_or("staged belief count overflow")?;
+        work.charge(count)?;
+        super::inventory::reserve_solver_items::<([Option<u64>; 2], [u8; 2], f64)>(work, count)?;
+        let mut belief = Vec::with_capacity(count);
+        for &(bid_ahead, bid_phase, bid_mass) in &sides[0] {
+            for &(ask_ahead, ask_phase, ask_mass) in &sides[1] {
+                let mass = bid_mass * ask_mass;
+                if mass > 0.0 {
+                    belief.push(([bid_ahead, ask_ahead], [bid_phase, ask_phase], mass));
+                }
+            }
+        }
+        if belief.is_empty() {
+            return Err("staged belief has no mass".into());
+        }
+        Ok(Self { obligations, belief, probability_tv: (probability_l1 / 2.0).min(1.0) })
     }
 
     pub(crate) fn stage(
@@ -568,41 +641,36 @@ impl StageCut {
         for &(side, command) in &sends {
             sent_now[side] = Some(command);
         }
-        let queues = &self.queue_belief;
-        let phase_laws = &self.phase_laws;
-        let count = [queues[0].len(), queues[1].len(), phase_laws[0].len(), phase_laws[1].len()]
-            .into_iter().try_fold(1usize, usize::checked_mul).ok_or("staged state count overflow")?;
-        work.charge(count)?;
-        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, count)?;
-        let mut states = Vec::with_capacity(count);
-        for &(bid_ahead, bid_mass) in &queues[0] {
-            for &(ask_ahead, ask_mass) in &queues[1] {
-                for &(bid_phase, bid_phase_mass) in &phase_laws[0] {
-                    for &(ask_phase, ask_phase_mass) in &phase_laws[1] {
-                        let mut core = base;
-                        if let Some(order) = &mut core.orders[0] {
-                            order.ahead = bid_ahead;
-                        }
-                        if let Some(order) = &mut core.orders[1] {
-                            order.ahead = ask_ahead;
-                        }
-                        let mass = bid_mass * ask_mass * bid_phase_mass * ask_phase_mass;
-                        if mass > 0.0 {
-                            states.push((ModelState { core, phase: [bid_phase, ask_phase] }, mass));
-                        }
-                    }
+        // The shared belief on this plan's state.
+        work.charge(self.belief.len())?;
+        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, self.belief.len())?;
+        let mut states = Vec::with_capacity(self.belief.len());
+        for &(ahead, phase, mass) in &self.belief {
+            let mut core = base;
+            for side in 0..2 {
+                match (&mut core.orders[side], ahead[side]) {
+                    (Some(order), Some(lots)) => order.ahead = lots,
+                    (None, None) => {}
+                    // The plan never installs or removes an order at stage:
+                    // a Send changes orders only at its effect.
+                    _ => return Err("staged order differs from the cut's queue belief".into()),
                 }
             }
+            states.push((ModelState { core, phase }, mass));
         }
-        let mut states = immediate_answers(states, sent_now, phases, cut.tick_atoms, send_ns, work)?;
-        let total: f64 = states.iter().map(|(_, mass)| mass).sum();
+        let states = immediate_answers(states, sent_now, phases, cut.tick_atoms, send_ns, work)?;
+        // Identical physical successors (e.g. every queue atom of an order
+        // an immediate answer removed) are one state of the law.
+        let mut merged: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
+        for (state, mass) in states {
+            *merged.entry(state).or_insert(0.0) += mass;
+        }
+        let total: f64 = merged.values().sum();
         if !(total > 0.0) {
             return Err("staged state law has no mass".into());
         }
-        for (_, mass) in &mut states {
-            *mass /= total;
-        }
-        Ok(Staged { states, immediate, error: self.error })
+        let states = merged.into_iter().map(|(state, mass)| (state, mass / total)).collect();
+        Ok(Staged { states, immediate, error: self.probability_tv })
     }
 }
 
@@ -667,4 +735,29 @@ pub(crate) fn immediate_answers(
         states = next;
     }
     Ok(states)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A side expands only the latent coordinates its responsibilities
+    /// have: no working order and no command in flight is one atom; a
+    /// working order without a command expands its queue only; with a
+    /// command in flight, queue and phase; null masses are not support.
+    #[test]
+    fn side_law_expands_only_the_coordinates_the_side_holds() {
+        let work = &mut usize::MAX.clone();
+        assert_eq!(side_law(None, None, work).unwrap(), vec![(None, 0, 1.0)]);
+        let queue = vec![(0, 0.5), (20, 0.5)];
+        assert_eq!(side_law(Some(queue.clone()), None, work).unwrap(), vec![(Some(0), 0, 0.5), (Some(20), 0, 0.5)]);
+        let law = side_law(Some(queue), Some(vec![(0, 0.25), (1, 0.75), (2, 0.0)]), work).unwrap();
+        assert_eq!(law.len(), 4);
+        assert!((law.iter().map(|atom| atom.2).sum::<f64>() - 1.0).abs() < 1e-15);
+        assert!(law.contains(&(Some(20), 1, 0.375)) && law.iter().all(|atom| atom.1 != 2));
+        // A command in flight without a working order (a Post): phase only.
+        assert_eq!(side_law(None, Some(vec![(0, 1.0)]), work).unwrap(), vec![(None, 0, 1.0)]);
+        // The work it reserves is charged against the budget.
+        assert!(side_law(Some(vec![(0, 0.5), (1, 0.5)]), Some(vec![(0, 0.5), (1, 0.5)]), &mut 3usize).is_err());
+    }
 }
