@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 187;
+pub const STATE_VERSION: u32 = 188;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -340,7 +340,13 @@ pub struct DecisionRecord {
     /// session without send authorization.
     pub plan: Plan,
     pub certificate: Option<DecisionCertificate>,
+    /// When the decision lapses: the end of its cut's market applicability
+    /// or a calendar node (`State::decide`).
     pub review_ns: u64,
+    /// When a new decision is due without a new event: `review_ns`, or
+    /// earlier at a request window reset that may make another plan legal
+    /// (`decision_review_at`). Never later than `review_ns`.
+    pub reevaluate_ns: u64,
     /// The session held send authorization when it decided.
     /// Fingerprint of the order and command facts at the decision.
     pub execution_signature: String,
@@ -3317,16 +3323,15 @@ impl State {
         if !model.evidence_covered_by(snapshot.active_evidence_through()) {
             return Err("control snapshot does not cover the model evidence cut".into());
         }
-        let operating = self.config.mandate.operating.as_ref()
+        self.config.mandate.operating.as_ref()
             .ok_or("control snapshot without operating authorization")?;
-        if snapshot.review_seconds != operating.review_seconds
-            || !continuation.applies(
+        if !continuation.applies(
                 &model.market.parameters_sha256,
                 model.expires_ns,
                 continuation.valid_from_ns,
             )
         {
-            return Err("control snapshot review horizon or continuation coverage does not match the operating cut".into());
+            return Err("control snapshot continuation coverage does not match the operating cut".into());
         }
         // Cache the identity on installation or recovery, before the first Live decision.
         snapshot.sha256()?;
@@ -3912,7 +3917,11 @@ impl State {
                 .transpose()?;
             let control = release.control;
             let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
-            let review_ns = Self::next_legal_node_ns(&inputs, model, now_ns).min(deadline);
+            // The decision holds while its cut applies: until the market
+            // facts it read lapse or a calendar node (`deadline`); a new
+            // relevant event supersedes it earlier. Certificate, send limit,
+            // labels and compute budget all use this.
+            let review_ns = self.market_applicable_until_ns(model).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
                 |plan, review_ns| {
@@ -3974,7 +3983,10 @@ impl State {
             None
         };
         let economic_observation = Some(economic_observation);
+        let reevaluate_ns = Self::next_window_reset_ns(&inputs, now_ns)
+            .map_or(review_ns, |reset| reset.min(review_ns));
         Ok(DecisionRecord {
+            reevaluate_ns,
             sequence: self.sequence,
             epochs,
             decision,
@@ -3987,27 +3999,39 @@ impl State {
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
     }
-    /// The first known legal clock node after the cut (final design §6.1:
-    /// there is no fixed review span or H). A decision holds only while its
-    /// cut applies: the next relevant observable event (market, Fill, ACK,
-    /// terminal state) triggers a new decision that supersedes it, and
-    /// without one it lapses at the earliest of
-    /// - the model's market freshness after the cut
-    ///   (`MarketSupport::maximum_market_age_ns`): the cut's market facts no
-    ///   longer stand for the market after it;
-    /// - the next reset of a request window in use (`WindowState::to_reset_ms`,
-    ///   an upper bound on the true reset): the legal command set changes.
-    ///
-    /// The calendar nodes (control validity, T, the Funding review limit)
-    /// are `economic_review_deadline`. The latest revalidation before each
-    /// send is unchanged.
-    fn next_legal_node_ns(inputs: &crate::control::select::ControlInputs<'_>, model: &Model, now_ns: u64) -> u64 {
-        let freshness = now_ns.saturating_add(model.support.maximum_market_age_ns);
+    /// The end of the cut's market applicability (final design §6.1: there
+    /// is no fixed review span or H). The cut's market facts stand for the
+    /// market only within the model's freshness of the oldest of them, the
+    /// same rule Core applies to every cut (`control_inputs_for_model`:
+    /// book and Official Mark; `current_inventory_funding`: the Funding
+    /// forecast; the reference ticker where the model reads it). A later
+    /// fact that does not renew them (a Fill, say) does not extend it.
+    fn market_applicable_until_ns(&self, model: &Model) -> u64 {
+        let mut oldest = self.book.receive_ns;
+        if let Some(mark) = &self.official_mark {
+            oldest = oldest.min(mark.receive_ns);
+        }
+        if let Some(forecast) = &self.funding_forecast {
+            oldest = oldest.min(forecast.receive_ns);
+        }
+        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
+            && let Some(ticker) = &self.last_reference_ticker
+        {
+            oldest = oldest.min(ticker.receive_ns);
+        }
+        oldest.saturating_add(model.support.maximum_market_age_ns)
+    }
+
+    /// The next reset of a request window in use (`WindowState::to_reset_ms`,
+    /// an upper bound on the true reset). A reset only adds request
+    /// capacity: it never invalidates a decision, but it may make a plan
+    /// legal that was not, so a new decision is due then.
+    fn next_window_reset_ns(inputs: &crate::control::select::ControlInputs<'_>, now_ns: u64) -> Option<u64> {
         inputs.request_windows.as_ref().ok().into_iter().flatten()
             .filter(|window| window.state.to_reset_ms > 0
                 && (window.state.remaining < window.state.capacity || window.state.in_flight > 0))
             .map(|window| now_ns.saturating_add(window.state.to_reset_ms.saturating_mul(1_000_000)))
-            .fold(freshness, u64::min)
+            .min()
     }
 
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
@@ -4575,6 +4599,8 @@ impl State {
             Some("review elapsed")
         } else if record.review_ns != record.decision.review_ns.min(model.expires_ns) {
             Some("review")
+        } else if record.reevaluate_ns > record.review_ns || record.reevaluate_ns <= evaluated_ns {
+            Some("reevaluation")
         } else if record.execution_signature != execution_signature {
             Some("execution signature")
         } else if !deferred && record.economic_observation.as_ref().is_some_and(|expected| {
@@ -5437,7 +5463,7 @@ impl State {
         if last.decision.now_ns == now_ns {
             return now_ns.checked_add(1).ok_or_else(|| "decision review clock exhausted".into());
         }
-        if now_ns >= last.review_ns
+        if now_ns >= last.reevaluate_ns
             || last.execution_signature != self.execution_signature_like(&last.execution_signature)?
         {
             return Ok(now_ns);
@@ -5448,7 +5474,7 @@ impl State {
         {
             return Ok(now_ns);
         }
-        Ok(last.review_ns)
+        Ok(last.reevaluate_ns)
     }
 
     /// Exclusive deadline for a live write: the committed review, absolute T
