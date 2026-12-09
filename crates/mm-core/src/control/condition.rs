@@ -359,107 +359,47 @@ fn decay_exit(leaves: &ConditionLeaves, law: &Parameters, leaf: usize, point: &C
 }
 
 /// The aggregated rows of every leaf.
-/// ln Γ(β + n) − ln Γ(β), β > 0: the exact log sum for few events, the
-/// asymptotic series where β dwarfs n (lgamma would cancel), else lgamma.
-fn ln_rising(beta: f64, n: u64) -> f64 {
-    let n_f = n as f64;
-    if n < 64 {
-        (0..n).map(|j| (beta + j as f64).ln()).sum()
-    } else if beta > 1e8 * n_f {
-        n_f * beta.ln() + n_f * (n_f - 1.0) / (2.0 * beta) - n_f * (n_f - 1.0) * (2.0 * n_f - 1.0) / (12.0 * beta * beta)
-    } else {
-        libm::lgamma(beta + n_f) - libm::lgamma(beta)
-    }
-}
-
-/// The Gamma–Poisson marginal log likelihood of event counts N_i over
-/// model exposures B_i (expected counts under the base law) with
-/// multiplier c_i ~ Gamma(mean 1, shape β), at τ = 1/β (τ = 0: the base
-/// law, Poisson), less the terms that do not depend on τ.
-fn marginal(counts: &[(u64, f64)], tau: f64) -> f64 {
-    counts.iter().map(|&(n, exposure)| {
-        let n_f = n as f64;
-        if tau == 0.0 {
-            return n_f * exposure.ln() - exposure;
-        }
-        let beta = 1.0 / tau;
-        ln_rising(beta, n) - beta * (exposure / beta).ln_1p() + n_f * (exposure.ln() - (beta + exposure).ln())
-    }).sum()
-}
-
-/// The shared strength β of one channel's leaf multipliers (§4 condition
-/// calibration; §8 "τ²/共享强度只在可辨识时用边际似然"): the maximizer of
-/// the Gamma–Poisson marginal likelihood over the leaves, with the base
-/// law (mean 1) as the prior mean. None when the base law itself (β → ∞,
-/// every c = 1) is at least as likely, or fewer than two leaves carry
-/// exposure: the public law is kept. The search runs over τ = 1/β on the
-/// powers of two 2^−60 … 2^60 and is refined by golden section between
-/// the neighbours of the best.
-fn shared_strength(counts: &[(u64, f64)]) -> Option<f64> {
-    if counts.iter().filter(|(_, exposure)| *exposure > 0.0).count() < 2 {
-        return None;
-    }
-    let base = marginal(counts, 0.0);
-    let grid: Vec<(i32, f64)> = (-60..=60).map(|k| (k, marginal(counts, 2f64.powi(k)))).collect();
-    let (best, _) = grid.iter().copied().filter(|(_, value)| value.is_finite())
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let (mut low, mut high) = (2f64.powi(best - 1).ln(), 2f64.powi(best + 1).ln());
-    let ratio = (5f64.sqrt() - 1.0) / 2.0;
-    let at = |u: f64| marginal(counts, u.exp());
-    for _ in 0..100 {
-        let (left, right) = (high - ratio * (high - low), low + ratio * (high - low));
-        if at(left) >= at(right) { high = right } else { low = left }
-    }
-    let tau = ((low + high) / 2.0).exp();
-    // The gain over the base law must exceed the rounding of both sums
-    // (each term's magnitude, a few ulps per operation and lgamma's own).
-    let magnitude = |tau: f64| -> f64 {
-        counts.iter().map(|&(n, exposure)| {
-            let n_f = n as f64;
-            let beta = if tau == 0.0 { 0.0 } else { 1.0 / tau };
-            let shrink = if beta == 0.0 { 0.0 } else { beta * (exposure / beta).ln_1p() };
-            n_f * exposure.ln().abs() + exposure + ln_rising(beta.max(1.0), n).abs()
-                + shrink + n_f * (beta + exposure).ln().abs()
-        }).sum()
-    };
-    let rounding = 64.0 * f64::EPSILON * (magnitude(0.0) + magnitude(tau));
-    (marginal(counts, tau) - base > rounding).then_some(1.0 / tau)
-}
-
-/// The leaf multipliers c_ie = (β_e + N_ie)/(β_e + B_ie) of each channel
-/// (§4: the Gamma–Poisson mean under the frozen base law; B_ie the
-/// exposure-weighted base intensity integral of the leaf, N_ie its counted
-/// events), or 1 where the channel's strength is not identified
-/// (`shared_strength`) or a point's counts were not recorded.
+/// The leaf multipliers c_ie = (s_e + N_ie)/(s_e + B_ie) of each channel
+/// (§3 "公共条件基础", §4: the Gamma–Poisson mean of the multiplier of the
+/// frozen base law, prior mean 1 — the base law itself, which carries no
+/// leaf's own count — and the shared strength s_e of the channel's leaves,
+/// `calibration::shared_strength`). B_ie is the exact base compensator
+/// ∫λ⁰_e ds summed over the leaf's stays (`calibration::exposure_integral`
+/// from each stay's starting memory and covariates over its length), N_ie
+/// the events that ended them. 1 where the strength is not identified or a
+/// point's counts were not recorded.
 fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters) -> Result<Vec<Vec<f64>>> {
     let channels = law.channels.len();
     let ones = vec![vec![1.0; channels]; leaves.leaves.len()];
     if leaves.leaves.iter().flat_map(|leaf| &leaf.points).any(|point| point.events.len() != channels) {
         return Ok(ones);
     }
-    let mut counts = vec![vec![(0u64, 0.0f64); leaves.leaves.len()]; channels];
+    let mut counts = vec![vec![(0u64, 0.0f64, 1.0f64); leaves.leaves.len()]; channels];
     for (index, leaf) in leaves.leaves.iter().enumerate() {
         for point in &leaf.points {
-            let rates = intensities(law, &point.memory, &point.features)?;
+            let exposure = crate::joint::calibration::exposure_integral(law, &point.memory, &point.features, point.weight)?;
+            if exposure.len() != channels {
+                return Err("base compensator has the wrong channel count".into());
+            }
             for channel in 0..channels {
                 let entry = &mut counts[channel][index];
                 entry.0 = entry.0.checked_add(point.events[channel]).ok_or("event count overflow")?;
-                entry.1 += rates[channel] * point.weight;
+                entry.1 += exposure[channel];
             }
         }
     }
     let mut multipliers = ones;
     for (channel, counts) in counts.iter().enumerate() {
         // A leaf without base intensity on the channel has no exposure to
-        // calibrate; events there contradict the base law (§4: repair the
+        // calibrate; events there contradict the base law (§3: repair the
         // base law, never a multiplier).
-        if counts.iter().any(|&(n, exposure)| exposure == 0.0 && n > 0) {
+        if counts.iter().any(|&(n, exposure, _)| exposure == 0.0 && n > 0) {
             return Err("Unknown: events observed where the base intensity is zero".into());
         }
-        let Some(beta) = shared_strength(counts) else { continue };
-        for (index, &(n, exposure)) in counts.iter().enumerate() {
+        let Some(strength) = crate::joint::calibration::shared_strength(counts) else { continue };
+        for (index, &(n, exposure, mean)) in counts.iter().enumerate() {
             if exposure > 0.0 {
-                multipliers[index][channel] = (beta + n as f64) / (beta + exposure);
+                multipliers[index][channel] = (strength * mean + n as f64) / (strength + exposure);
             }
         }
     }
@@ -670,33 +610,31 @@ pub(crate) mod tests {
 
     /// Counts no more dispersed than Poisson keep the base law; dispersed
     /// counts give the marginal-likelihood strength (its score vanishes
-    /// there) and each leaf's posterior mean (β + N)/(β + B); a chain with
+    /// there) and each leaf's posterior mean (s + N)/(s + B); a chain with
     /// unrecorded counts keeps the base law, and the multiplier scales the
     /// leaf's trade rates.
     #[test]
     fn leaf_multipliers_follow_the_marginal_likelihood_strength() {
-        assert_eq!(shared_strength(&[(19, 20.0), (21, 20.0)]), None);
-        assert_eq!(shared_strength(&[(5, 20.0)]), None);
-        let counts = [(2, 20.0), (40, 20.0), (18, 20.0)];
-        let beta = shared_strength(&counts).unwrap();
-        // The score in u = ln τ vanishes at the maximum.
-        let u = (1.0 / beta).ln();
-        let h = 1e-4;
-        let slope = (marginal(&counts, (u + h).exp()) - marginal(&counts, (u - h).exp())) / (2.0 * h);
-        assert!(slope.abs() < 1e-5, "{slope} at β = {beta}");
-        assert!(marginal(&counts, 1.0 / beta) > marginal(&counts, 0.0));
-        // Three leaves on λ = 0.5 + 0.5 h.
+        // Three leaves on λ⁰ = 0.5 + 0.5 h, h decaying over each 40 s stay:
+        // B is the exact compensator, not λ⁰ at the start times 40.
         let law_excited = law(0.5);
         let mut leaves = leaves(&law_excited, vec![point(0.6, 40.0), point(2.4, 40.0), point(4.0, 40.0)]);
         let rows_public = condition_rows(&leaves, &law_excited, &mut usize::MAX.clone()).unwrap();
-        // λ = 0.8, 1.7, 2.5 over 40 s: B = 32, 68, 100; N = 4, 120, 100.
+        let exposure: Vec<f64> = leaves.leaves.iter().map(|leaf| {
+            let point = &leaf.points[0];
+            crate::joint::calibration::exposure_integral(&law_excited, &point.memory, &point.features, point.weight).unwrap()[0]
+        }).collect();
+        for (b, start) in exposure.iter().zip([0.8, 1.7, 2.5]) {
+            assert!(*b > 20.0 && *b < start * 40.0, "{b}");
+        }
         for (leaf, n) in leaves.leaves.iter_mut().zip([4u64, 120, 100]) {
             leaf.points[0].events = vec![n];
         }
         let multipliers = leaf_multipliers(&leaves, &law_excited).unwrap();
-        let beta = shared_strength(&[(4, 32.0), (120, 68.0), (100, 100.0)]).unwrap();
-        for ((row, n), b) in multipliers.iter().zip([4.0, 120.0, 100.0]).zip([32.0, 68.0, 100.0]) {
-            assert!((row[0] - (beta + n) / (beta + b)).abs() < 1e-12);
+        let siblings: Vec<(u64, f64, f64)> = [4u64, 120, 100].into_iter().zip(&exposure).map(|(n, b)| (n, *b, 1.0)).collect();
+        let strength = crate::joint::calibration::shared_strength(&siblings).unwrap();
+        for ((row, n), b) in multipliers.iter().zip([4.0, 120.0, 100.0]).zip(&exposure) {
+            assert!((row[0] - (strength + n) / (strength + b)).abs() < 1e-12);
         }
         assert!(multipliers[0][0] < 1.0 && multipliers[1][0] > 1.0);
         let rows = condition_rows(&leaves, &law_excited, &mut usize::MAX.clone()).unwrap();
