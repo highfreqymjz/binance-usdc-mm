@@ -155,6 +155,75 @@ impl Rig {
     }
 }
 
+/// The rig's standard market cut (`Rig::standard_market`): exchange ms of
+/// its first message and the receive clock (ns) after its last.
+pub(crate) const MARKET_MS: u64 = 1_700_000_000_000;
+pub(crate) const MARKET_READY_NS: u64 = 1_042_000_000;
+
+impl Rig {
+    /// A valid market cut through the production session, from raw venue
+    /// messages: the depth snapshot (bids 100×5, 99×5; asks 102×5, 103×5)
+    /// and a bridging update (bid 100 → 6), one aggressive buy of 1 at 102,
+    /// the book ticker 100×6 / 102×4, the Mark 101 with Funding forecast
+    /// 0.0001 due an hour later, the exchangeInfo rules and a measured
+    /// server time. Returns the receive clock after the last message
+    /// (`MARKET_READY_NS`). The fixture of every Core-level end-to-end test
+    /// (#406): later facts are committed after it on the same clock.
+    pub(crate) fn standard_market(&mut self) -> RigResult<u64> {
+        let ms = MARKET_MS;
+        self.depth_snapshot(json!({
+            "lastUpdateId": 100, "E": ms, "T": ms,
+            "bids": [["100", "5"], ["99", "5"]], "asks": [["102", "5"], ["103", "5"]]
+        }), 1_000_000_000)?;
+        self.stream("testusdc@depth@0ms", json!({
+            "e": "depthUpdate", "E": ms + 10, "T": ms + 10, "s": SYMBOL,
+            "U": 99, "u": 101, "pu": 98, "b": [["100", "6"]], "a": []
+        }), 1_010_000_000)?;
+        self.stream("testusdc@aggTrade", json!({
+            "e": "aggTrade", "E": ms + 20, "a": 1, "s": SYMBOL, "p": "102", "q": "1",
+            "f": 1, "l": 1, "T": ms + 20, "m": false
+        }), 1_020_000_000)?;
+        self.stream("testusdc@bookTicker", json!({
+            "e": "bookTicker", "u": 102, "s": SYMBOL, "b": "100", "B": "6", "a": "102", "A": "4",
+            "T": ms + 30, "E": ms + 30
+        }), 1_030_000_000)?;
+        self.stream("testusdc@markPrice@1s", json!({
+            "e": "markPriceUpdate", "E": ms + 35, "s": SYMBOL, "p": "101", "i": "101",
+            "r": "0.0001", "T": ms + 3_600_000
+        }), 1_035_000_000)?;
+        self.official_rules(Rig::exchange_info(), 1_040_000_000, Some(100_000_000_000))?;
+        self.server_time(ms + 41, ms + 40, ms + 42, 1_040_000_000, MARKET_READY_NS, 60_000_000_000, 5)?;
+        Ok(MARKET_READY_NS)
+    }
+
+    /// The account fact of the venue's account read at `observed_ns`
+    /// (`Fact::Health` as the account adapter commits it): equity, free
+    /// margin and the isolated position equity in money atoms, the venue
+    /// Mark in price atoms, valid for `valid_ns`. The reconciled position is
+    /// the ledger's, the book cut the Core's current one, and the facts
+    /// version the next one, so the fact describes this Core cut; the
+    /// public, private and transport validity are the same window. For
+    /// capital, used-quota and risk counterexamples (#410) on a real Core.
+    pub(crate) fn account_health(
+        &mut self, observed_ns: u64, valid_ns: u64, mark_price: i64, equity: i128, free_margin: i128,
+        position_equity: Option<i128>,
+    ) -> RigResult<u64> {
+        let state = self.engine.state();
+        let valid_until_ns = observed_ns.checked_add(valid_ns).ok_or("account validity overflow")?;
+        let health = mm_core::engine::AccountHealth {
+            observed_ns, valid_until_ns, mark_price, equity, free_margin, position_equity,
+            reconciled_position: state.ledger.position,
+            facts_version: state.health.as_ref().map_or(1, |health| health.facts_version + 1),
+            public_valid_until_ns: valid_until_ns,
+            private_valid_until_ns: valid_until_ns,
+            transport_valid_until_ns: valid_until_ns,
+            book_epoch: state.book.epoch,
+            book_sequence: state.book.sequence,
+        };
+        Ok(self.engine.apply(mm_core::engine::Event::Health(health))?)
+    }
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         // Only the files this rig's journal wrote, then its own (now empty)
@@ -180,38 +249,17 @@ mod tests {
     /// public sources, the Mark stream commits the Official Mark and the
     /// Funding forecast, and the exchangeInfo reply and a measured server
     /// time commit the rules' rate limits and the venue clock proof.
+    /// An account read then commits on that cut.
     #[test]
     fn venue_messages_through_the_session_form_a_valid_book() -> RigResult {
         let mut rig = Rig::new("book")?;
         assert!(rig.engine.state().book.invalid.is_some());
-        let ms = 1_700_000_000_000u64;
-        rig.depth_snapshot(json!({
-            "lastUpdateId": 100, "E": ms, "T": ms,
-            "bids": [["100", "5"], ["99", "5"]], "asks": [["102", "5"], ["103", "5"]]
-        }), 1_000_000_000)?;
-        rig.stream("testusdc@depth@0ms", json!({
-            "e": "depthUpdate", "E": ms + 10, "T": ms + 10, "s": SYMBOL,
-            "U": 99, "u": 101, "pu": 98, "b": [["100", "6"]], "a": []
-        }), 1_010_000_000)?;
+        rig.standard_market()?;
         let state = rig.engine.state();
         assert_eq!(state.book.invalid, None);
         assert_eq!(state.book.bids.get(&100), Some(&6));
-        rig.stream("testusdc@aggTrade", json!({
-            "e": "aggTrade", "E": ms + 20, "a": 1, "s": SYMBOL, "p": "102", "q": "1",
-            "f": 1, "l": 1, "T": ms + 20, "m": false
-        }), 1_020_000_000)?;
-        rig.stream("testusdc@bookTicker", json!({
-            "e": "bookTicker", "u": 102, "s": SYMBOL, "b": "100", "B": "6", "a": "102", "A": "4",
-            "T": ms + 30, "E": ms + 30
-        }), 1_030_000_000)?;
-        rig.stream("testusdc@markPrice@1s", json!({
-            "e": "markPriceUpdate", "E": ms + 35, "s": SYMBOL, "p": "101", "i": "101",
-            "r": "0.0001", "T": ms + 3_600_000
-        }), 1_035_000_000)?;
-        assert!(rig.engine.state().official_mark.is_some());
-        assert!(rig.engine.state().funding_forecast.as_ref().is_some_and(|forecast| forecast.next_funding_ms == ms + 3_600_000));
-        rig.official_rules(Rig::exchange_info(), 1_040_000_000, Some(100_000_000_000))?;
-        rig.server_time(ms + 41, ms + 40, ms + 42, 1_040_000_000, 1_042_000_000, 60_000_000_000, 5)?;
+        assert!(state.official_mark.is_some());
+        assert!(state.funding_forecast.as_ref().is_some_and(|forecast| forecast.next_funding_ms == MARKET_MS + 3_600_000));
         let state = rig.engine.state();
         let rules = &state.authority_sources["/fapi/v1/exchangeInfo"];
         assert!(rules.rate_limits.contains_key("x-mbx-used-weight-1m"));
@@ -220,6 +268,9 @@ mod tests {
         assert!(clock.accounting_time_policy.is_some());
         assert!(state.last_public_trade.is_some());
         assert!(state.last_ticker.as_ref().is_some_and(|ticker| ticker.bid == 100 && ticker.ask == 102));
+        rig.account_health(MARKET_READY_NS + 1_000_000, 1_000_000_000, 101, 50, 50, None)?;
+        let health = rig.engine.state().health.as_ref().ok_or("no account fact")?;
+        assert_eq!((health.equity, health.reconciled_position, health.facts_version), (50, 0, 1));
         Ok(())
     }
 }

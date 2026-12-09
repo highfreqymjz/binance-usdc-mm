@@ -266,7 +266,6 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         unreported: [None; 2],
         fills: [0; 2],
         inventory: cut.inventory_lots,
-        booked_funding: None,
         trading_cash_change: joint_fill::TradingCashChange::default(),
     };
     track_own_levels(cut, &mut initial)?;

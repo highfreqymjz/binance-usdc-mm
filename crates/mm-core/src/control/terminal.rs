@@ -1,7 +1,6 @@
 //! Protective reduction at a confirmed position (final design §5.2): the
 //! authorized disposal's Reduce, shared by Core and the disposal policy of
-//! the value release, and the identity of one booked Regular Funding
-//! settlement. The terminal value G itself is solved on the one joint
+//! the value release. The terminal value G itself is solved on the one joint
 //! generator by the release (`release.rs`); no separate terminal path
 //! evaluator exists.
 use crate::{contracts::Contract, joint::control::Action};
@@ -123,7 +122,7 @@ pub struct TouchFill {
     /// Σ over filled lots of the distance from the mid X to the execution
     /// price, in ticks: the `cost_ticks` of `Change::Reduction`. The
     /// official taker fee is added on top by the taker reduction economics
-    /// (`Pricing::taker_reduction`: −q·cost·tick − taker fee), never omitted.
+    /// (`EventPricing::taker_reduction`: −q·cost·tick − taker fee), never omitted.
     pub cost_ticks: f64,
 }
 
@@ -166,13 +165,6 @@ pub fn touch_limit_fill(
     // Distance from X = (bid + ask)/2 to the execution price, per lot.
     let half_spread_ticks = (ask - bid) as f64 / (2.0 * tick_atoms as f64);
     Ok(TouchFill { filled_lots: filled, expired_lots: lots - filled, cost_ticks: filled as f64 * half_spread_ticks })
-}
-
-/// A settlement credited once, in its native identity and decision-clock support.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct BookedFunding {
-    pub settlement_ms: u64,
-    pub time_support_ns: [u64; 2],
 }
 
 #[cfg(test)]
