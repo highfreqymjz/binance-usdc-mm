@@ -208,7 +208,7 @@ impl TryFrom<StoredServiceCalibration> for ServiceCalibration {
 
 impl ServiceCalibration {
     pub fn law(&self) -> ConditionalServiceLaw {
-        ConditionalServiceLaw { rows: self.cohorts.iter().map(|cohort| cohort.fitted.clone()).collect() }
+        ConditionalServiceLaw { rows: self.cohorts.iter().map(|cohort| cohort.fitted.clone()).collect(), public: None }
     }
 
     /// Σ w of a cohort's retained intervals.
