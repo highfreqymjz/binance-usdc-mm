@@ -7,7 +7,28 @@
 //! Conditions retain side, distance and quantities. The fitted allocation
 //! is applied to each public price mark under the explicit approximation
 //! that allocation is independent of that mark given these conditions.
-//! No fitted row applies outside its observed condition.
+//! The parent law of every condition is one (maintainer decision
+//! 2026-12-09): where published public evidence identifies the allocation
+//! at the condition, its empirical share p0 with its information in prints
+//! (`joint::response::PriceResponse::base_service`); elsewhere the
+//! structural prior p = 1 (`PUBLIC_FIFO_ALLOCATION`). The prior's source is
+//! the venue's matching rule: Binance USDⓈ-M futures match by price-time
+//! priority, so an ordinary print at a price executes against the displayed
+//! queue at that price from the front. The non-displayed retail
+//! price-improvement (RPI) orders are not in the ordinary quantity `nq`.
+//! p = 1 is a structural prior, not a claim that public aggregate service
+//! is the own order's service (R4 §3; SYSTEM_INVARIANTS: own effective
+//! service is a conditional distribution calibrated on real order
+//! lifecycles): the queue position uncertainty is carried by the FIFO belief
+//! π_A, and departures by the private residual. It does not apply to an
+//! own order still in flight or not yet effective (the kernel's order
+//! state), nor across an aggregate-trade window that spans the effect of
+//! an own cancel or amend (the old generation can still fill before it).
+//!
+//! Current state: a private row, where one exists at exactly its
+//! condition, is the raw censored-binomial fit of the private calibration
+//! and replaces the parent; its shrinkage toward the parent is #725 (A6
+//! private).
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -51,11 +72,27 @@ impl ConditionalServiceLaw {
         Ok(())
     }
 
+    /// The fitted row at exactly this condition, if any.
     pub fn probability(&self, condition: ServiceCondition) -> Option<f64> {
         self.rows.binary_search_by_key(&condition, |row| row.condition).ok()
             .map(|index| self.rows[index].allocation_probability)
     }
+
+    /// The allocation probability the production law uses: the private row
+    /// at exactly this condition where one exists, else the parent law —
+    /// the public evidence `public` of the condition
+    /// (`PriceResponse::base_service`) where published, else the structural
+    /// prior `PUBLIC_FIFO_ALLOCATION`.
+    pub fn allocation_probability(&self, condition: ServiceCondition, public: Option<&crate::joint::response::PublicServiceBase>) -> f64 {
+        self.probability(condition)
+            .unwrap_or_else(|| public.map_or(PUBLIC_FIFO_ALLOCATION, |base| base.probability))
+    }
 }
+
+/// The structural prior of the allocation of an ordinary print's lots to
+/// the displayed FIFO queue at its price: price-time priority executes every
+/// ordinary lot against that queue from the front.
+pub const PUBLIC_FIFO_ALLOCATION: f64 = 1.0;
 
 /// Mean of Binomial(n,p) conditional on lower <= S <= upper. Recurrences
 /// start at the interval's modal term, keeping every intermediate weight
@@ -106,4 +143,27 @@ pub(crate) fn service_distribution(n: u64, p: f64) -> Result<Vec<(u64, f64)>> {
     let total: f64 = weights.iter().sum();
     Ok(weights.into_iter().enumerate().filter(|(_, mass)| *mass > 0.0)
         .map(|(lots, mass)| (lots as u64, mass / total)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No private row is no gate: the parent law applies — published public
+    /// evidence, else the structural prior; a private row applies at its
+    /// own condition only.
+    #[test]
+    fn the_public_base_law_applies_without_a_private_row() {
+        let condition = ServiceCondition { side: 0, distance_ticks: 0, order_lots: 2, ordinary_lots: 5 };
+        assert_eq!(ConditionalServiceLaw::default().allocation_probability(condition, None), PUBLIC_FIFO_ALLOCATION);
+        let public = crate::joint::response::PublicServiceBase {
+            probability: 0.8, logit_information: 0.16, served_lots: 8.0, ordinary_lots: 10.0,
+            prints: 1.0, effective_prints: 1.0, unexplained_lots: 2.0,
+        };
+        assert_eq!(ConditionalServiceLaw::default().allocation_probability(condition, Some(&public)), 0.8);
+        let law = ConditionalServiceLaw { rows: vec![ServiceRow { condition, allocation_probability: 0.7, observations: 3, censored: 0 }] };
+        assert_eq!(law.allocation_probability(condition, Some(&public)), 0.7);
+        let other = ServiceCondition { ordinary_lots: 6, ..condition };
+        assert_eq!(law.allocation_probability(other, None), PUBLIC_FIFO_ALLOCATION);
+    }
 }

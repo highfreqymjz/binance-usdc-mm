@@ -20,11 +20,10 @@ use mm_core::{
             MarketMemoryInitialization, MemoryInitializationBound, MemoryResidualMethod,
             Model, Watermark,
         },
-        reward::{CAPITAL_SECONDS, EconomicPrice, OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS, booked_money},
+        reward::{EconomicPrice, OperatingConstraints, booked_money},
         snapshot::ControlSnapshot,
     },
     joint::controller::fingerprint,
-    risk::OperatingAuthorization,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -100,7 +99,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v59", policy, binding))
+    fingerprint(&("control-learner-v60", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -4180,7 +4179,8 @@ impl WindowExposure {
     }
 }
 
-/// Realized rates on frozen evidence windows (final design §14.1).
+/// Realized rates over each installed control publication: diagnostics of
+/// the approved weights against realized wealth (#410), never fed back.
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct OperatingWindows {
     window_start_ns: Option<u64>,
@@ -4193,28 +4193,44 @@ struct OperatingWindows {
     last_clock_ns: Option<u64>,
     completed_count: u64,
     latest_completed: Option<CompletedWindow>,
-    /// Last observed violation window for each authorized multiplier.
-    last_signal_ns: [Option<u64>; 3],
-    /// Decayed second moment of the risk, request, and capital violations.
-    signal_variance: [f64; 3],
-    /// Windows in a row each constraint was violated while its multiplier
-    /// sat at its cap.
-    saturated_violations: [u32; 3],
+    /// The release and calendar the open window began under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boundary: Option<WindowBoundary>,
 }
 
-const CONSTRAINTS: [&str; 3] = ["running_risk_rate", "request_rate", "capital_occupancy"];
+/// What ends a diagnostic window: a real model install, a renewed value
+/// release (its evidence cut), or a booked ordinary Funding settlement —
+/// whichever comes first, with or without an installed control.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct WindowBoundary {
+    model_epoch: u64,
+    value_through_sequence: Option<u64>,
+    latest_regular_funding_ms: Option<u64>,
+}
+
+impl WindowBoundary {
+    fn of(state: &State) -> Self {
+        Self {
+            model_epoch: state.model_epoch,
+            value_through_sequence: state.control.as_ref().map(|control| control.evidence_through.sequence),
+            latest_regular_funding_ms: state.funding_history.as_ref()
+                .and_then(|history| history.latest_regular)
+                .map(|settlement| settlement.settlement_ms),
+        }
+    }
+}
 
 impl OperatingWindows {
     /// Records were not observed: the open window lacks their requests,
     /// BBO changes and held margin, so it is dropped unfinished and the
-    /// next record opens a new one. Completed windows and the multipliers
-    /// they moved stay.
+    /// next record opens a new one. Completed windows stay.
     fn interrupt(&mut self) {
         self.window_start_ns = None;
         self.start_economic_wealth = None;
         self.last_clock_ns = None;
         self.capital_seconds = None;
         self.exposure = None;
+        self.boundary = None;
     }
 }
 
@@ -4228,12 +4244,6 @@ struct CompletedWindow {
     risk_rate_x: Option<Interval>,
     request_rate: f64,
     capital_mean: Option<Interval>,
-    /// The normalising signal scale √(v + ε) and the saturation of each
-    /// multiplier after this window, in `CONSTRAINTS` order. A zero scale
-    /// marks a multiplier this window did not update: its violation was not
-    /// observed.
-    signal_scale: [f64; 3],
-    saturated: [bool; 3],
 }
 
 impl OperatingWindows {
@@ -4242,9 +4252,7 @@ impl OperatingWindows {
         before: &State,
         after: &State,
         event: &Event,
-        authorization: &OperatingAuthorization,
         money_scale: f64,
-        constraints: &mut OperatingConstraints,
     ) -> Result<()> {
         let now_ns = after.clock_ns;
         if now_ns < before.clock_ns || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
@@ -4287,10 +4295,15 @@ impl OperatingWindows {
             self.capital_seconds = Some(Interval::point(0.0));
             self.exposure = after.execution_settled().then(|| WindowExposure::start(after, now_ns))
                 .transpose()?.flatten();
+            self.boundary = Some(WindowBoundary::of(after));
             return Ok(());
         };
-        let window_ns = (authorization.evidence_window_seconds * 1e9) as u64;
-        if now_ns < start.saturating_add(window_ns) {
+        // Diagnostic window: it ends at the next real release, model or
+        // ordinary Funding boundary (`WindowBoundary`), or as soon as its
+        // exposure record is no longer admitted inside the calibration
+        // budget, so its memory never outgrows that budget.
+        let exhausted = self.exposure.as_ref().is_some_and(|exposure| !exposure.quote_history_complete);
+        if self.boundary == Some(WindowBoundary::of(after)) && !exhausted {
             return Ok(());
         }
         let seconds = (now_ns - start) as f64 / 1e9;
@@ -4307,66 +4320,6 @@ impl OperatingWindows {
         let risk_rate_x = self.exposure.take().map(|exposure| exposure.finish(after))
             .transpose()?.flatten()
             .map(rate).transpose()?;
-        let signed_violation = |observed: Option<Interval>, limit: f64| -> Result<Option<f64>> {
-            let violation = observed.map(|rate| rate.sub(Interval::point(limit))).transpose()?;
-            Ok(violation.and_then(|violation| {
-                if violation.lower > 0.0 {
-                    Some(violation.lower)
-                } else if violation.upper < 0.0 {
-                    Some(violation.upper)
-                } else {
-                    None
-                }
-            }))
-        };
-        let violations = [
-            signed_violation(risk_rate_x, authorization.running_risk_rate_limit)?,
-            Some(request_rate - authorization.request_rate_limit),
-            signed_violation(capital_mean, authorization.capital_limit)?,
-        ];
-        let steps = [
-            authorization.risk_multiplier_step,
-            authorization.request_multiplier_step,
-            authorization.capital_multiplier_step,
-        ];
-        let caps = [
-            authorization.risk_multiplier_cap,
-            authorization.request_multiplier_cap,
-            authorization.capital_multiplier_cap,
-        ];
-        let mut values = [
-            constraints.running_risk,
-            constraints.resources[REQUESTS],
-            constraints.resources[CAPITAL_SECONDS],
-        ];
-        let mut signal_scale = [0.0f64; 3];
-        for (k, violation) in violations.into_iter().enumerate() {
-            let Some(violation) = violation else { continue };
-            // The signal variance decays over the time since this
-            // multiplier's previous update.
-            let weight = self.last_signal_ns[k].map_or(1.0, |end_ns| {
-                let elapsed_seconds = now_ns.saturating_sub(end_ns) as f64 / 1e9;
-                -(-elapsed_seconds / authorization.evidence_window_seconds).exp_m1()
-            });
-            self.signal_variance[k] = (1.0 - weight) * self.signal_variance[k] + weight * violation.powi(2);
-            let scale = (self.signal_variance[k] + authorization.signal_noise_floor).sqrt();
-            signal_scale[k] = scale;
-            if scale > 0.0 {
-                self.last_signal_ns[k] = Some(now_ns);
-            }
-            let step = (steps[k] * violation / scale)
-                .clamp(-authorization.maximum_multiplier_step, authorization.maximum_multiplier_step);
-            values[k] = (values[k] + step).clamp(0.0, caps[k]);
-            if values[k] >= caps[k] && violation > 0.0 {
-                self.saturated_violations[k] = self.saturated_violations[k].saturating_add(1);
-            } else {
-                self.saturated_violations[k] = 0;
-            }
-        }
-        let saturated: [bool; 3] = std::array::from_fn(|k| values[k] >= caps[k]);
-        constraints.running_risk = values[0];
-        constraints.resources[REQUESTS] = values[1];
-        constraints.resources[CAPITAL_SECONDS] = values[2];
         self.latest_completed = Some(CompletedWindow {
             start_ns: start,
             end_ns: now_ns,
@@ -4376,8 +4329,6 @@ impl OperatingWindows {
             risk_rate_x,
             request_rate,
             capital_mean,
-            signal_scale,
-            saturated,
         });
         self.completed_count = self.completed_count.saturating_add(1);
         self.window_start_ns = Some(now_ns);
@@ -4388,6 +4339,7 @@ impl OperatingWindows {
         self.capital_seconds = Some(Interval::point(0.0));
         self.exposure = after.execution_settled().then(|| WindowExposure::start(after, now_ns))
                 .transpose()?.flatten();
+        self.boundary = Some(WindowBoundary::of(after));
         Ok(())
     }
 }
@@ -4856,6 +4808,9 @@ pub(super) struct LearnerState {
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_zero_time_observation: Option<ZeroTimeObservation>,
     constraints: Option<OperatingConstraints>,
+    /// The authorization `constraints` was derived from.
+    #[serde(skip)]
+    constraints_of: Option<mm_core::risk::OperatingAuthorization>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
 }
@@ -5115,11 +5070,20 @@ impl LearnerState {
         self.previous = Some((sequence, hash));
         self.statistics.observe(before, after, event);
         if let Some(authorization) = authorization {
-            let m = self.constraints.get_or_insert_with(|| OperatingConstraints {
-                running_risk: authorization.initial_risk_multiplier,
-                resources: vec![0.0; RESOURCE_DIMENSIONS.len()],
-            });
-            if let Err(reason) = self.windows.observe(before, after, event, authorization, money_scale, m) {
+            // The owner's approved weights, never moved here: derived once
+            // per loaded authorization. A relative preference has no W*
+            // wired yet, so it stays Unknown.
+            if self.constraints_of.as_ref() != Some(authorization) {
+                self.constraints_of = Some(*authorization);
+                self.constraints = match authorization.constraints(None) {
+                    Ok(constraints) => Some(constraints),
+                    Err(reason) => {
+                        self.last_refusal = Some(reason);
+                        None
+                    }
+                };
+            }
+            if let Err(reason) = self.windows.observe(before, after, event, money_scale) {
                 self.windows.interrupt();
                 self.last_refusal = Some(reason);
             }
@@ -5317,9 +5281,7 @@ struct Status<'a> {
     command_reconciliation: Option<&'a CommandReconciliation>,
     windows_completed: u64,
     latest_completed_window: Option<&'a CompletedWindow>,
-    operating_profit_rate_target: Option<f64>,
     constraints: Option<&'a OperatingConstraints>,
-    consecutive_saturated_violations: std::collections::BTreeMap<&'static str, u32>,
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     funding_forecast_pairs: u64,
     funding_forecasts_evicted_before_label: u64,
@@ -5960,10 +5922,7 @@ impl ControlSolver {
                 command_reconciliation: command_reconciliation.as_ref(),
                 windows_completed: current.windows.completed_count,
                 latest_completed_window: current.windows.latest_completed.as_ref(),
-                operating_profit_rate_target: authorization.map(|scope| scope.minimum_profit_rate),
                 constraints: current.constraints.as_ref(),
-                consecutive_saturated_violations: CONSTRAINTS.into_iter()
-                    .zip(current.windows.saturated_violations).collect(),
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 funding_forecast_pairs: current.funding_forecast_calibration.matched,
                 funding_forecasts_evicted_before_label: current.funding_forecast_calibration.skipped_unlabelled,

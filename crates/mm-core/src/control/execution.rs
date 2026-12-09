@@ -973,9 +973,13 @@ impl AheadRemovals {
 }
 
 /// The belief over the external lots A ahead of one own resting order: a
-/// probability mass on whole lots (final design §6). Mass below binary64
-/// precision of the total is dropped; nothing else is merged, so the
-/// support is as wide as the allocation noise of the removals observed.
+/// probability mass on whole lots (final design §3 FIFO, §6), the one
+/// FIFO primitive of the Trader's filter and of the kernel (maintainer
+/// decision 2026-12-09, scheme (a)): the kernel applies the same laws to
+/// one concrete latent queue (`QueueBelief::point`). No probability mass is
+/// dropped: a term leaves the support only when it underflows binary64, so
+/// the support is as wide as the allocation noise of the removals observed.
+/// The belief is never read at its mean for a prediction (`lot_probability`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueBelief {
@@ -1017,8 +1021,8 @@ impl QueueBelief {
     /// independently: each atom a becomes Binomial(a, survival(a)), exactly
     /// (final design §6: removals before the service of the event; the
     /// rate of a lot ahead depends on how many are ahead,
-    /// `QueueRemovalLaw::ahead_rate`). Mass below binary64 precision of each
-    /// binomial's mode is dropped, nothing else.
+    /// `QueueRemovalLaw::ahead_rate`). Only binomial terms that underflow
+    /// binary64 leave the support (`binomial`).
     pub fn thinned(&self, survival: impl Fn(i64) -> f64) -> Self {
         let mut atoms = Vec::new();
         for &(lots, weight) in &self.atoms {
@@ -1029,7 +1033,7 @@ impl QueueBelief {
         belief
     }
 
-    /// Merge equal lots, drop mass below binary64 precision and normalize.
+    /// Merge equal lots, drop zero masses and normalize.
     fn settle(&mut self) {
         self.atoms.sort_by_key(|atom| atom.0);
         let mut merged: Vec<(i64, f64)> = Vec::with_capacity(self.atoms.len());
@@ -1039,8 +1043,7 @@ impl QueueBelief {
                 _ => merged.push((lots, mass)),
             }
         }
-        let total: f64 = merged.iter().map(|atom| atom.1).sum();
-        merged.retain(|atom| atom.1 > total * f64::EPSILON);
+        merged.retain(|atom| atom.1 > 0.0);
         let total: f64 = merged.iter().map(|atom| atom.1).sum();
         for atom in &mut merged {
             atom.1 /= total;
@@ -1114,7 +1117,7 @@ impl QueueBelief {
             while k < most {
                 value *= ratio(k);
                 k += 1;
-                if value <= f64::EPSILON { break; }
+                if value == 0.0 { break; }
                 weights.push((k, value));
             }
             value = 1.0;
@@ -1122,7 +1125,7 @@ impl QueueBelief {
             while k > least {
                 value /= ratio(k - 1);
                 k -= 1;
-                if value <= f64::EPSILON { break; }
+                if value == 0.0 { break; }
                 weights.push((k, value));
             }
             let total: f64 = weights.iter().map(|entry| entry.1).sum();
@@ -1139,10 +1142,105 @@ impl QueueBelief {
         self.settle();
         Ok((expected, variance))
     }
+
+    /// T_k = Σ_a π(a) Pr(V ≥ a + k | A = a, z) of the k-th own lot (k ≥ 1)
+    /// in one conditional service episode; `tail(a, k)` is that conditional
+    /// service tail. The belief is mixed, never replaced by its mean.
+    pub fn lot_probability(&self, k: i64, tail: impl Fn(i64, i64) -> f64) -> Result<f64> {
+        if k < 1 {
+            return Err("own lots are counted from 1".into());
+        }
+        let mut total = 0.0;
+        for &(ahead, mass) in &self.atoms {
+            let q = tail(ahead, k);
+            if !(q.is_finite() && (0.0..=1.0).contains(&q)) {
+                return Err("service tail is not a probability".into());
+            }
+            total += mass * q;
+        }
+        Ok(total)
+    }
+
+    /// A service law over whole lots must already be normalized: a
+    /// truncated law is refused, never renormalized over its kept support.
+    fn checked_service(service: &[(i64, f64)]) -> Result<()> {
+        let total: f64 = service.iter().map(|entry| entry.1).sum();
+        if service.is_empty()
+            || service.iter().any(|&(lots, p)| lots < 0 || !(p.is_finite() && p >= 0.0))
+            || (total - 1.0).abs() > 4.0 * f64::EPSILON * service.len() as f64
+        {
+            return Err("service law is not a normalized law over whole lots".into());
+        }
+        Ok(())
+    }
+
+    /// The joint law of the own fill f = min(Q, max(V − A, 0)) and the
+    /// queue A' = max(A − V, 0) after one service episode of law `service`
+    /// against an order with `remaining` lots: (f, P(f), belief of A' given
+    /// f), the point 0 whenever f > 0. A law of infinite support (Poisson)
+    /// is passed with its tail merged into one point v* ≥ max(A) + Q: f and
+    /// A' saturate there, so the merge is exact, whereas a truncated law is
+    /// refused.
+    pub fn serve_outcomes(&self, service: &[(i64, f64)], remaining: i64) -> Result<Vec<(i64, f64, QueueBelief)>> {
+        Self::checked_service(service)?;
+        let mut filled: BTreeMap<i64, f64> = BTreeMap::new();
+        let mut unfilled = Vec::new();
+        for &(ahead, pa) in &self.atoms {
+            for &(served, pv) in service {
+                let fill = (served - ahead).max(0).min(remaining.max(0));
+                if fill > 0 {
+                    *filled.entry(fill).or_insert(0.0) += pa * pv;
+                } else if pa * pv > 0.0 {
+                    unfilled.push(((ahead - served).max(0), pa * pv));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(filled.len() + 1);
+        let unfilled_mass: f64 = unfilled.iter().map(|entry: &(i64, f64)| entry.1).sum();
+        if unfilled_mass > 0.0 {
+            let mut belief = Self { atoms: unfilled };
+            belief.settle();
+            out.push((0, unfilled_mass, belief));
+        }
+        out.extend(filled.into_iter().map(|(fill, mass)| (fill, mass, Self::point(0))));
+        Ok(out)
+    }
+
+    /// A private fill of `fill` lots (0 < f ≤ remaining) reported late
+    /// conditions the belief at its real match time, not at the report:
+    /// π(a | f) ∝ π(a) Pr(min(Q, max(V − a, 0)) = f) under the service law
+    /// of the episode up to the match. Returns the posterior of A just
+    /// before the match (A = 0 after it) and the fill's likelihood; a zero
+    /// likelihood is a law that does not support the fact. The caller
+    /// replays the events after the match time on the posterior.
+    pub fn condition_on_fill(&self, service: &[(i64, f64)], remaining: i64, fill: i64) -> Result<(QueueBelief, f64)> {
+        if fill < 1 || fill > remaining {
+            return Err("a private fill must be positive and at most the remaining lots".into());
+        }
+        Self::checked_service(service)?;
+        let mut atoms = Vec::new();
+        let mut likelihood = 0.0;
+        for &(ahead, pa) in &self.atoms {
+            let p: f64 = service.iter()
+                .filter(|&&(served, _)| (served - ahead).max(0).min(remaining) == fill)
+                .map(|entry| entry.1)
+                .sum();
+            if p > 0.0 {
+                atoms.push((ahead, pa * p));
+                likelihood += pa * p;
+            }
+        }
+        if !(likelihood > 0.0) {
+            return Err("the private fill has zero probability under the queue belief".into());
+        }
+        let mut belief = Self { atoms };
+        belief.settle();
+        Ok((belief, likelihood))
+    }
 }
 
 /// Binomial(n, p) on whole lots: (k, P(K = k)), from its mode outward
-/// until a term is below binary64 precision of the mode, normalized. The
+/// until a term underflows binary64, normalized. The
 /// terms follow P(k + 1)/P(k) = (n − k)p / ((k + 1)(1 − p)).
 pub fn binomial(n: i64, p: f64) -> Vec<(i64, f64)> {
     let n = n.max(0);
@@ -1161,14 +1259,14 @@ pub fn binomial(n: i64, p: f64) -> Vec<(i64, f64)> {
     while k < n {
         value *= ratio(k);
         k += 1;
-        if value <= f64::EPSILON { break; }
+        if value == 0.0 { break; }
         terms.push((k, value));
     }
     (value, k) = (1.0, mode);
     while k > 0 {
         value /= ratio(k - 1);
         k -= 1;
-        if value <= f64::EPSILON { break; }
+        if value == 0.0 { break; }
         terms.push((k, value));
     }
     terms.sort_unstable_by_key(|term| term.0);
@@ -1207,4 +1305,76 @@ pub fn covered_depth_lots(
         book.asks.get(&price_atoms).copied().unwrap_or(0)
     };
     Some(level / lot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pr(V ≥ n), V ~ Poisson(mean), from the production tail recursion.
+    fn poisson_at_least(mean: f64, n: i64) -> f64 {
+        if n <= 0 {
+            return 1.0;
+        }
+        let mut tails = crate::control::value::PoissonTails::new(mean).unwrap();
+        let mut tail = tails.advance().unwrap();
+        for _ in 1..n {
+            tail = tails.advance().unwrap();
+        }
+        tail.survival
+    }
+
+    /// §8: a queue ahead of 0 or 20 lots with probability ½ each and
+    /// Poisson(5) service fills the first lot with probability
+    /// ½(1 − e⁻⁵) + ½P(V ≥ 21) ≈ .4966; the mean queue 10 gives .0137.
+    #[test]
+    fn mixed_queue_first_lot_is_not_the_mean_queue() {
+        let belief = QueueBelief { atoms: vec![(0, 0.5), (20, 0.5)] };
+        let mixed = belief.lot_probability(1, |a, k| poisson_at_least(5.0, a + k)).unwrap();
+        assert!((mixed - 0.49663).abs() < 5e-6, "{mixed}");
+        let mean = QueueBelief::point(belief.mean() as i64)
+            .lot_probability(1, |a, k| poisson_at_least(5.0, a + k)).unwrap();
+        assert!((mean - 0.013695).abs() < 5e-7, "{mean}");
+    }
+
+    /// The removal reads the others behind per support point, L − a: with
+    /// π = {0: ½, 20: ½}, L = 20 and a fall of 5, a = 0 leaves 0 and a = 20
+    /// (nothing behind) loses all 5, so the posterior is {0: ½, 15: ½}.
+    #[test]
+    fn removal_takes_the_others_behind_per_atom() {
+        let mut belief = QueueBelief { atoms: vec![(0, 0.5), (20, 0.5)] };
+        let (expected, variance) = belief.remove(5, 20, 1.0).unwrap();
+        assert_eq!(belief.atoms(), &[(0, 0.5), (15, 0.5)]);
+        assert!((expected - 2.5).abs() < 1e-15 && variance == 0.0);
+    }
+
+    /// A tail far below binary64 precision of the mode is kept.
+    #[test]
+    fn small_tails_are_kept() {
+        let terms = binomial(60, 0.5);
+        assert_eq!(terms.len(), 61);
+        assert!(terms[0].1 > 0.0 && terms[0].1 < 1e-17);
+    }
+
+    #[test]
+    fn service_outcomes_split_fill_and_queue() {
+        let belief = QueueBelief { atoms: vec![(1, 0.5), (3, 0.5)] };
+        let out = belief.serve_outcomes(&[(2, 1.0)], 2).unwrap();
+        assert_eq!(out[0].0, 0);
+        assert_eq!(out[0].2.atoms(), &[(1, 1.0)]);
+        assert_eq!((out[1].0, out[1].2.atoms()), (1, &[(0, 1.0)][..]));
+        // A truncated service law is refused, not renormalized.
+        assert!(belief.serve_outcomes(&[(2, 0.9)], 2).is_err());
+    }
+
+    /// A ∈ {0, 4}, V ∈ {1, 5}: a fill of 1 of 1 has likelihood ½·1 + ½·½,
+    /// and A = 0 has posterior 2/3 at the match time.
+    #[test]
+    fn a_late_fill_conditions_at_its_match_time() {
+        let belief = QueueBelief { atoms: vec![(0, 0.5), (4, 0.5)] };
+        let (posterior, likelihood) = belief.condition_on_fill(&[(1, 0.5), (5, 0.5)], 1, 1).unwrap();
+        assert!((likelihood - 0.75).abs() < 1e-15);
+        assert!((posterior.atoms()[0].1 - 2.0 / 3.0).abs() < 1e-15);
+        assert!(belief.condition_on_fill(&[(0, 1.0)], 1, 1).is_err());
+    }
 }
