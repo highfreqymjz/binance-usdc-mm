@@ -67,16 +67,16 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         if orders[side].is_some() {
             return Err("joint Core cut has more than one working order on a side".into());
         }
-        let ahead = order
-            .queue_ahead
-            .as_ref()
-            .and_then(|belief| belief.deepest().try_into().ok())
-            .or_else(|| order.same_level_ahead_lots.and_then(|lots| lots.max(0).try_into().ok()))
-            .unwrap_or(0);
         orders[side] = Some(joint_fill::Order {
             key: crate::joint::control::OrderKey { id: order.order_id, generation: order.generation },
             price_ticks: order.price_ticks,
-            ahead,
+            // Not a belief and never read as one: the cut's queue is the
+            // Trader's weighted FIFO belief, which `StageCut::stage` writes
+            // into every staged state from `StageCut::belief`; the other
+            // readers of this state do not read the lots ahead
+            // (`Observable::of` hides them, the fill targets read key,
+            // price and remainder only).
+            ahead: 0,
             remaining: order.remaining_lots as u64,
         });
         let price_atoms = order.price_ticks.checked_mul(cut.tick_atoms)
@@ -584,8 +584,12 @@ impl StageCut {
                 .map(|(phase, mass)| Ok((u8::try_from(phase).map_err(|_| "command phase overflow")?, *mass)))
                 .collect::<Result<_>>()?);
         }
-        // FIFO beliefs of the working orders, normalized point masses.
-        let queue = |side: usize| -> Result<Option<Vec<(u64, f64)>>> {
+        // FIFO beliefs of the working orders, normalized point masses. The
+        // Core's belief is normalized; the floating-point deviation of its
+        // atoms' sum from one is the L1 mass the normalization at the end
+        // of `stage` moves, counted in the probability error.
+        let mut queue_l1 = [0.0_f64; 2];
+        let mut queue = |side: usize| -> Result<Option<Vec<(u64, f64)>>> {
             let Some((order, _)) = queue_orders[side] else { return Ok(None) };
             let belief = order.queue_ahead.as_ref()
                 .ok_or("Unknown: a working order has no FIFO belief at the cut")?;
@@ -594,12 +598,14 @@ impl StageCut {
             if !(total.is_finite() && (total - 1.0).abs() <= 64.0 * f64::EPSILON * atoms.len().max(1) as f64) {
                 return Err("Core FIFO belief is not normalized".into());
             }
+            queue_l1[side] = (total - 1.0).abs();
             atoms.iter().map(|&(ahead, mass)| {
                 Ok((u64::try_from(ahead).map_err(|_| "negative Core FIFO belief")?, mass))
             }).collect::<Result<Vec<_>>>().map(Some)
         };
         let [bid_phases, ask_phases] = phase_laws;
         let sides = [side_law(queue(0)?, bid_phases, work)?, side_law(queue(1)?, ask_phases, work)?];
+        probability_l1 += queue_l1[0] + queue_l1[1];
         let count = sides[0].len().checked_mul(sides[1].len()).ok_or("staged belief count overflow")?;
         work.charge(count)?;
         super::inventory::reserve_solver_items::<([Option<u64>; 2], [u8; 2], f64)>(work, count)?;

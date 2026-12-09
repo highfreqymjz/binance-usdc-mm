@@ -984,6 +984,7 @@ pub(crate) fn optimize_live_quotes(
         let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
         let condition = table.condition_partition.project(&rates)?;
         let lattice = &boundary.inventory_lattice;
+        let venue_sizes = super::release::VenueSizes { contract: inputs.contract, tick_atoms: inputs.tick_atoms };
         let decision_law = super::decide::DecisionLaw {
             phases: &phases,
             condition,
@@ -991,6 +992,7 @@ pub(crate) fn optimize_live_quotes(
                 quote_sides: [inputs.bid_lots.is_some(), inputs.ask_lots.is_some()],
                 maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
                 depth: super::reference::Domain::depth_at_cut(inputs, model.execution.queue_removal.as_ref()),
+                sizes: &venue_sizes,
             },
             constraints: &control.constraints,
         };
@@ -1404,7 +1406,7 @@ mod tests {
         let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None, sizes: &crate::control::reference::LotGrid },
             constraints: &constraints,
         };
         let table = release(cut, &law, &constraints, axis, threshold, value);
@@ -1548,7 +1550,7 @@ mod tests {
         let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
             constraints: &constraints,
         };
         let mut work = usize::MAX;
