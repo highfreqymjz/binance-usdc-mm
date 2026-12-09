@@ -7,7 +7,7 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 44;
+pub const MODEL_SCHEMA_VERSION: u32 = 45;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -1064,10 +1064,8 @@ pub struct ConfirmationLatencyPoint {
     /// for a point that adds no mass.
     pub mean_seconds: f64,
     /// s²: the variance, seconds², of the answer time within that mass, at
-    /// most c·(`seconds` − c) (a law on [0, `seconds`] of mean c). A law
-    /// convolved from published laws (the resend law) carries the sums of
-    /// its factors' means and variances, exactly (independent sums), and
-    /// the merged groups' by the law of total variance.
+    /// most c·(`seconds` − c) (a law on [0, `seconds`] of mean c); merged
+    /// groups' by the law of total variance.
     pub variance: f64,
 }
 
@@ -1175,14 +1173,12 @@ pub enum ShareSource {
 /// samples' law is published in two parts:
 /// - `thinning`: what the thinning skipped, a numerical error of the
 ///   published step law: the largest rise skipped between two retained
-///   points. For a law thinned once (the resolution clock R, its direct
-///   part and every law scaled from them) it is zero at the law's own
-///   retained points: there the published value is the thinned law's.
-///   The resend law is convolved from thinned laws, so its thinning (every
-///   round's, at its weight) holds at every time.
+///   points. Every law here is thinned once (the resolution clock R and
+///   the laws scaled from it), so it is zero at the law's own retained
+///   points: there the published value is the thinned law's.
 /// - `resolution`: the sample sketches' gaps (the local delays, the
 ///   channel's round trips and the own answers, each at its weight) and
-///   the query or resend rounds not unrolled. It is the resolution of the
+///   the query rounds not unrolled. It is the resolution of the
 ///   evidence behind the law, a statistical prediction error of the
 ///   identified model: it belongs to calibration and to how far a ranking
 ///   can be trusted, not to the numerical error, and it stays at a retained
@@ -1204,27 +1200,6 @@ pub struct ConfirmationLatencyLaw {
     /// to one: no command stays unanswered for ever. Empty without a base
     /// law. Each outcome's incidence is its share times R.
     pub answered: [Vec<ConfirmationLatencyPoint>; 3],
-    /// The direct-answer part of `answered`: settled by the venue's answer
-    /// within the request timeout. `answered` less this is the query branch.
-    pub direct_answered: [Vec<ConfirmationLatencyPoint>; 3],
-    /// The two parts of sup |published − full-sample law| of
-    /// `direct_answered`.
-    pub direct_thinning: [f64; 3],
-    pub direct_resolution: [f64; 3],
-    /// The time law, from the first Cancel's cut, of a resting order
-    /// leaving the book under the policy that sends a Cancel again whenever
-    /// the venue refuses it (the reference cycle's policy): applied by a
-    /// direct answer or found gone by the query, after any number of
-    /// resends. It tends to one; `thinning[1]` and `resolution[1]` bound
-    /// its published error (the unrolled remainder in the latter). None
-    /// before the first
-    /// answered Cancel (the shares are Unknown).
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub cancel_gone: Option<Vec<ConfirmationLatencyPoint>>,
-    /// The order-entry client's request timeout, seconds: the direct
-    /// answers end there and the query branch starts.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub request_timeout_seconds: Option<f64>,
     pub basis: [CommandLawBasis; 3],
     /// Amendments the venue terminated instead of amending, built like
     /// `operations`. None (Unknown) before the first answered amendment:
@@ -1268,8 +1243,7 @@ impl ConfirmationLatencyLaw {
     }
 
     fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
-        self.operations.iter().chain(&self.answered).chain(&self.direct_answered).chain(self.amend_terminated.as_ref())
-            .chain(self.cancel_gone.as_ref())
+        self.operations.iter().chain(&self.answered).chain(self.amend_terminated.as_ref())
             .chain(self.rejected.iter().flatten())
     }
 
@@ -1327,10 +1301,7 @@ impl ConfirmationLatencyLaw {
                 return Err("command outcome incidences exceed one".into());
             }
         }
-        if self.request_timeout_seconds.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
-            return Err("command request timeout is not a positive time".into());
-        }
-        if self.thinning.iter().chain(&self.resolution).chain(&self.direct_thinning).chain(&self.direct_resolution)
+        if self.thinning.iter().chain(&self.resolution)
             .any(|error| !(0.0..=1.0).contains(error))
         {
             return Err("confirmation latency discretization outside the unit interval".into());

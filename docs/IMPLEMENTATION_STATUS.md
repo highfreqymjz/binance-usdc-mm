@@ -11,6 +11,7 @@
 
 ## 已删除（#411，`d70c25b1`）
 `control/search.rs`（区域搜索）、`kernel/private.rs`、`kernel/tail_bounds.rs`、`joint_fill` 旧事件树（Event/ConditionalEvent/TerminalLaw/propagate_until/经济复审）与其 Change 变体、旧 select 评分器及 PostRow/Cause/RowCommand、终端退出与 LocalReview 续行路径、`TerminalExitEvidence` 消费、旧 SMDP 后台 `need/short_of_need`、无读者字段。残差叶细分（`ConditionLeaves::split`）无生产消费者，已删除，取证见 `b77da3b0`。
+之后（`e8cba057` 及本次）：`joint/response.rs` 无调用者的 FIFO/跳动/传播辅助函数与 `FifoEventSupport`，`ConfirmationLatencyLaw::answered_point`/`point_cdf`；命令律中无事件律读者的 `direct_answered`/`direct_thinning`/`direct_resolution`、`cancel_gone`（拒撤重发时间律）、`request_timeout_seconds` 及 Learner 的直接应答草图与 `resend_law`（事件律只读完整解决时钟 `answered`、结果份额与尾界，直接/查询两支均已含于 `answered`，拒撤后重发由反应策略产生）。模型 schema 45。
 
 ## 已知缺口（现状，非计划）
 - 未对齐成交份额、新代际起始队列、ω≠1 时前方可见量 L 的演化、非最优档队列移除仍为 Unknown；获批的真实生命周期条件服务分布未实现，未覆盖条件域保留 Unknown。

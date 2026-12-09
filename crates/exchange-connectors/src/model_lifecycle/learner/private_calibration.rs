@@ -371,7 +371,7 @@ impl ClockSketch {
 }
 
 /// An operation's matured decision commands: the settlement times of the
-/// answered ones, the direct-answer times, and the weight of all matured
+/// answered ones, how many were answered directly, and the weight of all matured
 /// ones (an unanswered one, which the Core's construction does not produce
 /// for a sent command, would leave its weight unresolved in R), each
 /// discounted at the operation's answer-clock η.
@@ -379,7 +379,6 @@ impl ClockSketch {
 #[serde(deny_unknown_fields)]
 struct OwnClock {
     resolved: ClockSketch,
-    direct: ClockSketch,
     matured: f64,
     count: u64,
     timed: u64,
@@ -387,19 +386,17 @@ struct OwnClock {
 }
 
 impl OwnClock {
-    fn insert(&mut self, at_ns: u64, forgetting_per_second: f64, resolved: Option<f64>, direct: Option<f64>) {
+    fn insert(&mut self, at_ns: u64, forgetting_per_second: f64, resolved: Option<f64>, direct: bool) {
         let elapsed = at_ns.saturating_sub(self.latest_ns) as f64 / 1e9;
         let rho = if self.count == 0 { 1.0 } else { (-forgetting_per_second * elapsed).exp() };
         self.resolved.discount(rho);
-        self.direct.discount(rho);
         self.matured = self.matured * rho + 1.0;
         self.latest_ns = self.latest_ns.max(at_ns);
         self.count = self.count.saturating_add(1);
         if let Some(seconds) = resolved {
             self.resolved.insert(seconds);
         }
-        if let Some(seconds) = direct {
-            self.direct.insert(seconds);
+        if direct {
             self.timed = self.timed.saturating_add(1);
         }
     }
@@ -577,17 +574,13 @@ fn bernoulli(share: &mut Information, now_ns: u64, outcome: bool) {
     share.consume(now_ns, (0.0, 0.0), score, fisher, 1.0, f64::from(u8::from(outcome)));
 }
 
-/// The resolution clock of one operation, its direct-answer part, their
-/// discretizations and the grid step they were thinned to.
+/// The resolution clock of one operation and its discretization.
 struct AnswerClock {
     resolved: Vec<ConfirmationLatencyPoint>,
     /// `ConfirmationLatencyLaw::answered_tail_seconds`.
     tail_seconds: Option<f64>,
-    direct: Vec<ConfirmationLatencyPoint>,
-    /// (thinning, resolution) of `resolved` and of `direct`
-    /// (`ConfirmationLatencyLaw`).
-    discretization: [(f64, f64); 2],
-    step: f64,
+    /// (thinning, resolution) of `resolved` (`ConfirmationLatencyLaw`).
+    discretization: (f64, f64),
 }
 
 /// A piece of an answer law's mass: `mass` of answers by `seconds`, of
@@ -605,93 +598,6 @@ impl Atom {
     fn sample(seconds: f64, mass: f64) -> Self {
         Self { seconds, mean: seconds, variance: 0.0, mass }
     }
-
-    /// The sum of two independent answer times, one of each piece: by the
-    /// sum of their ends, the means and the variances added.
-    fn plus(&self, other: &Self) -> Self {
-        Self {
-            seconds: self.seconds + other.seconds, mean: self.mean + other.mean,
-            variance: self.variance + other.variance, mass: self.mass * other.mass,
-        }
-    }
-}
-
-/// The pieces of a published step law: each retained point's added mass
-/// with its published mean and variance.
-fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<Atom> {
-    let mut held = 0.0;
-    points.iter().map(|point| {
-        let mass = (point.point - held).max(0.0);
-        held = point.point;
-        Atom { seconds: point.seconds, mean: point.mean_seconds, variance: point.variance, mass }
-    }).collect()
-}
-
-/// The time law of a resting order leaving the book under the policy that
-/// sends a Cancel and sends it again whenever the venue refuses it (final
-/// design §6, the reference cycle: a refused Cancel leaves the order in the
-/// book, and the policy cancels it again). Each Cancel is settled on the
-/// resolution clock R (`resolved`, from its cut) and applied with share
-/// `applied`, refused with `refused`; a resend's cut is the refusal. So
-/// gone = Σ_k applied·refused^k·R^{*(k+1)}, unrolled while refused^(k+1) exceeds
-/// one grid step `step`; each convolution is thinned on the same grid.
-/// A round's pieces are the pairs of the round before's and the clock's:
-/// the sum of two independent answer times, so each pair's mean and
-/// variance are the sums of its two pieces' (`Atom::plus`), and every
-/// thinning merges pieces by the law of total variance (`thin`). The
-/// published means and variances of the resend law are therefore those of
-/// the full samples' resend law within each retained point's mass, exactly,
-/// whatever the thinning skipped.
-/// Before each round its convolution buffer is charged to the solver's
-/// memory (`resource_pressure::check_solver_memory`); a round the host
-/// cannot take is not unrolled, nor one after the published error has
-/// reached the whole unit. Returns the law and the two parts of
-/// sup |published − gone| (`ConfirmationLatencyLaw`): the thinning, each
-/// round's at its weight; and the resolution, the remainder not unrolled
-/// (its whole mass). R's own two parts `error` go through the k-fold
-/// convolution each into its own (a convolution of laws each within d of
-/// its own is within the sum of the d, so round k carries (k + 1)·error).
-/// With no Cancel applied the law is zero everywhere, exactly.
-fn resend_law(
-    resolved: &[ConfirmationLatencyPoint], error: (f64, f64), applied: f64, refused: f64, step: f64,
-) -> (Vec<ConfirmationLatencyPoint>, (f64, f64)) {
-    if !(applied > 0.0) {
-        return (Vec::new(), (0.0, 0.0));
-    }
-    let clock = atoms_of(resolved);
-    let mut current = clock.clone();
-    let mut gone: Vec<Atom> = Vec::new();
-    let (mut weight, mut thinned, mut unresolved, mut rounds) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    loop {
-        rounds += 1.0;
-        gone.extend(current.iter().map(|atom| Atom { mass: applied * weight * atom.mass, ..*atom }));
-        thinned += applied * weight * rounds * error.0;
-        unresolved += applied * weight * rounds * error.1;
-        weight *= refused;
-        // Stop once the remainder is within one grid step, or once the
-        // published error is already the whole unit (further rounds cannot
-        // narrow it), or once the host cannot hold the next round.
-        if !(weight > step) || current.is_empty() || thinned + unresolved + weight >= 1.0 {
-            break;
-        }
-        let atoms = current.len().saturating_mul(clock.len());
-        if crate::model_lifecycle::resource_pressure::check_solver_memory(
-            atoms.saturating_add(current.len()).saturating_mul(std::mem::size_of::<Atom>()),
-        ).is_err() {
-            break;
-        }
-        let mut next: Vec<Atom> = Vec::with_capacity(atoms);
-        for first in &current {
-            for second in &clock {
-                next.push(first.plus(second));
-            }
-        }
-        let (points, thinning) = thin(next, step);
-        thinned += applied * weight * thinning;
-        current = atoms_of(&points);
-    }
-    let (points, thinning) = thin(gone, step);
-    (points, ((thinning + thinned).clamp(0.0, 1.0), (unresolved + weight).clamp(0.0, 1.0)))
 }
 
 /// A step law from its pieces, thinned: a point is kept once the law has
@@ -870,7 +776,7 @@ impl CommandCalibration {
         let local_seconds = seconds(local_ns);
         let forgetting = self.hazard[operation].forgetting_per_second();
         self.own[operation].insert(
-            at_ns, forgetting, answer.then_some(local_seconds + follow_up), direct.map(|delay| local_seconds + delay),
+            at_ns, forgetting, answer.then_some(local_seconds + follow_up), direct.is_some(),
         );
         let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
         if self.channel.is_empty() {
@@ -938,8 +844,7 @@ impl CommandCalibration {
     }
 
     /// The resolution clock R of `operation` from the decision cut (see the
-    /// type's description) and its direct-answer part, each exactly as a
-    /// step function, then thinned to the resolution of the m + n samples
+    /// type's description) exactly as a step function, then thinned to the resolution of the m + n samples
     /// behind it: a point is kept once the law has risen by 1/⌈√(m + n)⌉
     /// since the last kept one, and the last step is always kept. Each
     /// discretization is sup |published − law|: the largest rise skipped
@@ -954,7 +859,7 @@ impl CommandCalibration {
     /// hold is not formed, and the model in force stays.
     fn clock(&self, operation: usize) -> Result<AnswerClock> {
         let empty = || AnswerClock {
-            resolved: Vec::new(), tail_seconds: None, direct: Vec::new(), discretization: [(0.0, 0.0); 2], step: 1.0,
+            resolved: Vec::new(), tail_seconds: None, discretization: (0.0, 0.0),
         };
         let Some(timeout) = self.request_timeout_ns.map(|ns| ns as f64 / 1e9).filter(|seconds| *seconds > 0.0) else {
             return Ok(empty());
@@ -979,18 +884,15 @@ impl CommandCalibration {
         let channel: Vec<(f64, f64)> = self.channel.atoms.iter().copied().filter(|atom| atom.0 <= timeout).collect();
         let total = channel.iter().map(|atom| atom.1).sum::<f64>() + 1.0;
         let survival = |weight: f64, ratio: f64| ((total - weight).max(1.0) / total).powf(ratio);
-        // One pass of local delays × channel round trips, in `direct` and
-        // `resolved` both for the first pass, in `resolved` alone after.
+        // One pass of local delays × channel round trips.
         let pass = local.len().saturating_mul(channel.len()).saturating_mul(std::mem::size_of::<Atom>());
-        crate::model_lifecycle::resource_pressure::check_solver_memory(pass.saturating_mul(2))?;
-        let mut direct: Vec<Atom> = Vec::new();
+        crate::model_lifecycle::resource_pressure::check_solver_memory(pass)?;
         let mut resolved: Vec<Atom> = Vec::new();
         for (delay, share) in &local {
             let mut before = 0.0;
             for (seconds, weight) in &channel {
                 let mass = (survival(before, ratio) - survival(before + weight, ratio)) * base_weight * share;
                 before += weight;
-                direct.push(Atom::sample(delay + seconds, mass));
                 resolved.push(Atom::sample(delay + seconds, mass));
             }
         }
@@ -1027,40 +929,33 @@ impl CommandCalibration {
             remaining = 1.0;
         }
         crate::model_lifecycle::resource_pressure::check_solver_memory(
-            (own.resolved.atoms.len() + own.direct.atoms.len()).saturating_mul(std::mem::size_of::<Atom>()),
+            own.resolved.atoms.len().saturating_mul(std::mem::size_of::<Atom>()),
         )?;
-        direct.extend(own.direct.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
         resolved.extend(own.resolved.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
         // The sketches' gaps: the local delays and the channel's round trips
         // within the base law's weight, the own clocks within their own.
         let base_gap = base_weight * (self.local.gap() + self.channel.gap());
         let own_gap = |sketch: &ClockSketch| base_weight * sketch.total * sketch.gap();
         let (resolved, resolved_thinning) = thin(resolved, step);
-        let (direct, direct_thinning) = thin(direct, step);
         let tail_seconds = tail_seconds.map(|tail| resolved.last().map_or(tail, |last| tail.max(last.seconds)));
         Ok(AnswerClock {
             resolved,
             tail_seconds,
-            direct,
-            discretization: [
-                (resolved_thinning.clamp(0.0, 1.0), (base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0)),
-                (direct_thinning.clamp(0.0, 1.0), (base_gap + own_gap(&own.direct)).clamp(0.0, 1.0)),
-            ],
-            step,
+            discretization: (
+                resolved_thinning.clamp(0.0, 1.0),
+                (base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0),
+            ),
         })
     }
 
     /// The command law of these statistics, its buffers charged to the
-    /// solver's memory as one reservation (`clock`, `resend_law`).
+    /// solver's memory as one reservation (`clock`).
     pub(super) fn law(&self) -> Result<ConfirmationLatencyLaw> {
         crate::model_lifecycle::resource_pressure::with_solver_memory(|| self.law_reserved())
     }
 
     fn law_reserved(&self) -> Result<ConfirmationLatencyLaw> {
-        let mut law = ConfirmationLatencyLaw {
-            request_timeout_seconds: self.request_timeout_ns.map(|ns| ns as f64 / 1e9),
-            ..ConfirmationLatencyLaw::default()
-        };
+        let mut law = ConfirmationLatencyLaw::default();
         let scaled = |points: &[ConfirmationLatencyPoint], share: f64| -> Vec<ConfirmationLatencyPoint> {
             points.iter().map(|point| ConfirmationLatencyPoint { point: share * point.point, ..point.clone() }).collect()
         };
@@ -1073,19 +968,10 @@ impl CommandCalibration {
                 law.rejected[operation] = Some(scaled(&clock.resolved, rejection));
                 if operation == 2 {
                     law.amend_terminated = Some(scaled(&clock.resolved, termination));
-                    (law.thinning[3], law.resolution[3]) = clock.discretization[0];
+                    (law.thinning[3], law.resolution[3]) = clock.discretization;
                 }
             }
-            (law.thinning[operation], law.resolution[operation]) = clock.discretization[0];
-            (law.direct_thinning[operation], law.direct_resolution[operation]) = clock.discretization[1];
-            if operation == 1 && let Some((refused, _)) = known && !clock.resolved.is_empty() {
-                let (gone, error) =
-                    resend_law(&clock.resolved, clock.discretization[0], 1.0 - refused, refused, clock.step);
-                law.cancel_gone = Some(gone);
-                // Each part bounds both the Cancel's own law and the resend law.
-                law.thinning[1] = law.thinning[1].max(error.0);
-                law.resolution[1] = law.resolution[1].max(error.1);
-            }
+            (law.thinning[operation], law.resolution[operation]) = clock.discretization;
             law.basis[operation] = CommandLawBasis {
                 source: self.source(operation),
                 channel_samples: self.channel.count,
@@ -1099,7 +985,6 @@ impl CommandCalibration {
             };
             law.answered[operation] = clock.resolved;
             law.answered_tail_seconds[operation] = clock.tail_seconds;
-            law.direct_answered[operation] = clock.direct;
         }
         law.validate()?;
         Ok(law)
@@ -3170,6 +3055,17 @@ pub(super) struct DecisionLabelStatus<'a> {
 mod moment_thinning_tests {
     use super::*;
 
+    /// The pieces of a published step law: each retained point's added mass
+    /// with its published mean and variance.
+    fn atoms_of(points: &[ConfirmationLatencyPoint]) -> Vec<Atom> {
+        let mut held = 0.0;
+        points.iter().map(|point| {
+            let mass = (point.point - held).max(0.0);
+            held = point.point;
+            Atom { seconds: point.seconds, mean: point.mean_seconds, variance: point.variance, mass }
+        }).collect()
+    }
+
     /// 600 samples of equal weight at scattered times between 3 ms and
     /// about 90 ms.
     fn samples() -> Vec<Atom> {
@@ -3210,43 +3106,6 @@ mod moment_thinning_tests {
         let (published, full) = (moments(atoms_of(&points).iter()), moments(full.iter()));
         assert!((published.1 - full.1).abs() < 1e-13 && (published.2 - full.2).abs() < 1e-14);
     }
-
-    /// The resend law convolved from the thinned clock has, round for
-    /// round, the first two moments of the one convolved from the full
-    /// samples: Σ_k a·r^k·R^{*(k+1)} with R of mean μ and variance σ² has
-    /// mass Σ a r^k, mean Σ a r^k (k + 1) μ and second moment
-    /// Σ a r^k ((k + 1) σ² + (k + 1)² μ²), whatever the thinning skipped.
-    #[test]
-    fn the_resend_law_keeps_the_full_laws_moments() {
-        let full = samples();
-        let (total, first, second) = moments(full.iter());
-        let (mean, variance) = (first / total, second / total - (first / total).powi(2));
-        let step = 1.0 / 25.0;
-        let (clock, _) = thin(full, step);
-        let (applied, refused) = (0.7, 0.3);
-        let (gone, _) = crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
-            resend_law(&clock, (0.0, 0.0), applied, refused, step)
-        });
-        let published = moments(atoms_of(&gone).iter());
-        // The rounds unrolled, from the published mass.
-        let rounds = (1..40).find(|&rounds| {
-            (published.0 - applied * (1.0 - refused.powi(rounds)) / (1.0 - refused)).abs() < 1e-12
-        }).expect("the published mass is that of a whole number of rounds");
-        assert!(rounds >= 2);
-        let (mut first, mut second) = (0.0, 0.0);
-        for round in 0..rounds {
-            let (weight, sends) = (applied * refused.powi(round), f64::from(round + 1));
-            first += weight * sends * mean;
-            second += weight * (sends * variance + (sends * mean).powi(2));
-        }
-        assert!((published.1 - first).abs() < 1e-13, "{} against {first}", published.1);
-        assert!((published.2 - second).abs() < 1e-14, "{} against {second}", published.2);
-        // Each mass lies in [0, its point's time].
-        for point in &gone {
-            assert!(point.mean_seconds >= 0.0 && point.mean_seconds <= point.seconds);
-            assert!(point.variance >= 0.0 && point.variance <= point.mean_seconds * (point.seconds - point.mean_seconds) + 1e-18);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3271,12 +3130,11 @@ mod clock_sketch_tests {
     #[test]
     fn own_clock_discounts_by_the_elapsed_time() {
         let mut own = OwnClock::default();
-        own.insert(0, 1.0, Some(0.1), Some(0.1));
-        own.insert(1_000_000_000, 1.0, Some(0.2), None);
+        own.insert(0, 1.0, Some(0.1), true);
+        own.insert(1_000_000_000, 1.0, Some(0.2), false);
         let rho = (-1.0_f64).exp();
         assert!((own.matured - (1.0 + rho)).abs() < 1e-12);
         assert!((own.resolved.total - (1.0 + rho)).abs() < 1e-12);
-        assert!((own.direct.total - rho).abs() < 1e-12);
         assert_eq!((own.count, own.timed), (2, 1));
     }
 }
