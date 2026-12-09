@@ -3311,10 +3311,10 @@ mod forgetting_member_tests {
         let mut service = super::super::service::ServiceCalibration::default();
         let mut forgetting = Forgetting::default();
         for (at, filled) in [(0, 1), (1, 2), (2, 3)] {
-            service.observe(condition, filled, at, &mut forgetting, usize::MAX, usize::MAX);
+            service.observe(condition, filled, &mm_core::control::execution::QueueBelief::point(0), at, &mut forgetting, usize::MAX, usize::MAX);
         }
         assert!(forgetting.per_second().is_finite());
-        service.observe(condition, 1, 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
+        service.observe(condition, 1, &mm_core::control::execution::QueueBelief::point(0), 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
         assert!(forgetting.per_second() <= 3.0_f64.ln() / 1e-3 + 1e-6, "{}", forgetting.per_second());
         // The three cluster labels kept at least one observation's weight
         // across the gap, plus the new one.

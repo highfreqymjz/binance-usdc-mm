@@ -41,8 +41,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Observation {
-    /// (s, ℓ(s)) with ℓ(s) > 0, s increasing.
-    likelihood: Vec<(u64, f64)>,
+    /// ℓ as runs (lower, upper, ℓ) of equal positive value, increasing and
+    /// disjoint: ℓ changes only where an atom of the belief starts or ends
+    /// a run, so the storage is O(atoms), not O(V).
+    likelihood: Vec<(u64, u64, f64)>,
     /// Observations with this likelihood (evidence, undiscounted).
     count: u64,
     /// F = Q: right-censored.
@@ -110,7 +112,9 @@ impl Cohort {
 
     /// Entries of one pass over the cohort's likelihoods.
     fn pass_cost(&self) -> Option<usize> {
-        self.observations.iter().try_fold(0usize, |total, row| total.checked_add(row.likelihood.len()))
+        self.observations.iter().flat_map(|row| &row.likelihood).try_fold(0usize, |total, &(lower, upper, _)| {
+            total.checked_add(usize::try_from(upper - lower + 1).ok()?)
+        })
     }
 }
 
@@ -142,13 +146,15 @@ fn binomial(n: u64, p: f64) -> Vec<f64> {
 }
 
 /// L = Σ Bin(s)ℓ(s), and the posterior mean and variance of S.
-fn posterior(masses: &[f64], likelihood: &[(u64, f64)]) -> Option<(f64, f64, f64)> {
+fn posterior(masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64, f64)> {
     let (mut total, mut first, mut second) = (0.0, 0.0, 0.0);
-    for &(s, l) in likelihood {
-        let weight = masses[s as usize] * l;
-        total += weight;
-        first += weight * s as f64;
-        second += weight * (s as f64) * (s as f64);
+    for &(lower, upper, l) in likelihood {
+        for s in lower..=upper {
+            let weight = masses[s as usize] * l;
+            total += weight;
+            first += weight * s as f64;
+            second += weight * (s as f64) * (s as f64);
+        }
     }
     if !(total > 0.0 && total.is_finite()) {
         return None;
@@ -159,7 +165,7 @@ fn posterior(masses: &[f64], likelihood: &[(u64, f64)]) -> Option<(f64, f64, f64
 
 /// Score E[S | obs] − np and observed information Var S − Var(S | obs) of
 /// one observation in logit p.
-fn score_information(n: u64, p: f64, masses: &[f64], likelihood: &[(u64, f64)]) -> Option<(f64, f64)> {
+fn score_information(n: u64, p: f64, masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64)> {
     let (_, mean, variance) = posterior(masses, likelihood)?;
     Some((mean - n as f64 * p, n as f64 * p * (1.0 - p) - variance))
 }
@@ -236,8 +242,9 @@ impl TryFrom<StoredServiceCalibration> for ServiceCalibration {
                 if row.count == 0 || row.likelihood.is_empty()
                     || !(row.weight.is_finite() && row.weight >= 0.0 && row.weight <= row.count as f64)
                     || !row.d_weight.is_finite()
-                    || row.likelihood.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-                    || row.likelihood.iter().any(|&(s, l)| s > condition.ordinary_lots || !(l.is_finite() && l > 0.0))
+                    || row.likelihood.windows(2).any(|pair| pair[0].1 >= pair[1].0)
+                    || row.likelihood.iter().any(|&(lower, upper, l)| lower > upper || upper > condition.ordinary_lots
+                        || !(l.is_finite() && l > 0.0))
                     || cohort.observations[..index].iter().any(|held| held.likelihood == row.likelihood && held.censored == row.censored)
                 {
                     return Err("invalid conditional service observation");
@@ -267,11 +274,13 @@ impl TryFrom<StoredServiceCalibration> for ServiceCalibration {
 }
 
 impl ServiceCalibration {
-    /// The identified private rows only: an unidentified cohort leaves its
-    /// condition to the parent law.
+    /// The identified, current private rows only: an unidentified cohort,
+    /// or one frozen by its budget (its fit no longer follows its
+    /// observations), leaves its condition to the parent law.
     pub fn law(&self) -> ConditionalServiceLaw {
         ConditionalServiceLaw {
-            rows: self.cohorts.iter().filter(|cohort| cohort.identified).map(|cohort| cohort.fitted.clone()).collect(),
+            rows: self.cohorts.iter().filter(|cohort| cohort.identified && !cohort.frozen)
+                .map(|cohort| cohort.fitted.clone()).collect(),
         }
     }
 
@@ -320,7 +329,7 @@ impl ServiceCalibration {
             self.resource_omissions = self.resource_omissions.saturating_add(1);
             return;
         }
-        let mut likelihood: Vec<(u64, f64)> = Vec::new();
+        let mut likelihood: Vec<(u64, u64, f64)> = Vec::new();
         if likelihood.try_reserve(n as usize + 1).is_err() {
             self.resource_omissions = self.resource_omissions.saturating_add(1);
             return;
@@ -331,7 +340,10 @@ impl ServiceCalibration {
                 Ok(outcomes) => {
                     let mass: f64 = outcomes.iter().filter(|(fill, ..)| *fill == f_lots).map(|(_, mass, _)| mass).sum();
                     if mass > 0.0 {
-                        likelihood.push((s, mass));
+                        match likelihood.last_mut() {
+                            Some(run) if run.1 + 1 == s && run.2 == mass => run.1 = s,
+                            _ => likelihood.push((s, s, mass)),
+                        }
                     }
                 }
                 Err(_) => {
@@ -345,9 +357,10 @@ impl ServiceCalibration {
             self.inconsistent = self.inconsistent.saturating_add(1);
             return;
         }
-        let first = likelihood[0].1;
-        if likelihood.len() as u64 == n + 1
-            && likelihood.iter().all(|&(_, l)| (l - first).abs() <= 4.0 * f64::EPSILON * first)
+        let first = likelihood[0].2;
+        if likelihood.first().is_some_and(|run| run.0 == 0) && likelihood.last().is_some_and(|run| run.1 == n)
+            && likelihood.windows(2).all(|pair| pair[0].1 + 1 == pair[1].0)
+            && likelihood.iter().all(|&(_, _, l)| (l - first).abs() <= 4.0 * f64::EPSILON * first)
         {
             // ℓ is the same for every s: the step says nothing about p.
             self.uninformative = self.uninformative.saturating_add(1);
@@ -355,10 +368,18 @@ impl ServiceCalibration {
         }
         let censored = filled == q;
         let key = self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition);
+        // Discount and prune before admission: the work admitted is that of
+        // the observations that still count, so a cohort whose old weight
+        // has gone below representation can leave its frozen state.
+        if let Ok(index) = key {
+            self.cohorts[index].discount(now_ns, forgetting);
+        }
         let duplicate = key.ok().and_then(|index| self.cohorts[index].observations.iter()
             .position(|row| row.likelihood == likelihood && row.censored == censored));
         let pass = key.ok().map_or(Some(0), |index| self.cohorts[index].pass_cost())
-            .and_then(|held| held.checked_add(if duplicate.is_some() { 0 } else { likelihood.len() }))
+            .and_then(|held| held.checked_add(if duplicate.is_some() { 0 } else {
+                likelihood.iter().try_fold(0usize, |total, &(lower, upper, _)| total.checked_add(usize::try_from(upper - lower + 1).ok()?))?
+            }))
             .and_then(|entries| entries.checked_add(n as usize + 1));
         // One EM iteration is one pass with the binomial masses; before it,
         // the η pass and the backtracking evaluations of the new
@@ -371,10 +392,10 @@ impl ServiceCalibration {
         let bytes = self.cohorts.iter().try_fold(0usize, |total, cohort| {
             cohort.observations.iter().try_fold(total.checked_add(std::mem::size_of::<Cohort>())?, |total, row| {
                 total.checked_add(std::mem::size_of::<Observation>())?
-                    .checked_add(row.likelihood.len().checked_mul(std::mem::size_of::<(u64, f64)>())?)
+                    .checked_add(row.likelihood.len().checked_mul(std::mem::size_of::<(u64, u64, f64)>())?)
             })
         }).and_then(|size| size.checked_add(std::mem::size_of::<Cohort>() + std::mem::size_of::<Observation>()))
-            .and_then(|size| size.checked_add(likelihood.len().checked_mul(std::mem::size_of::<(u64, f64)>())?))
+            .and_then(|size| size.checked_add(likelihood.len().checked_mul(std::mem::size_of::<(u64, u64, f64)>())?))
             .and_then(|size| size.checked_mul(2));
         let admitted = pass.zip(forward).filter(|&(pass, forward)| pass > 0
             && forward.checked_add(pass).is_some_and(|total| total <= work_limit));
@@ -414,6 +435,7 @@ impl ServiceCalibration {
         };
         let cohort = &mut self.cohorts[index];
         cohort.discount(now_ns, forgetting);
+        cohort.frozen = false;
         // The new observation's forward score at the fit formed before it.
         let p = cohort.fitted.allocation_probability;
         if cohort.identified && p > 0.0 && p < 1.0 {
@@ -508,28 +530,38 @@ pub(super) fn member_key(condition: ServiceCondition) -> u64 {
 
 /// The weighted mixture MLE of p by EM from the previous fit (or ½), for at
 /// most `iterations`: E-step E_i[S] ∝ Bin·ℓ_i, M-step p′ = Σw E_i[S] /
-/// (V Σw). Converged when the step is within the representation of p.
+/// (V Σw) over the observations with mass at p (an observation whose mass
+/// underflowed carries no E-step and leaves the denominator too). EM never
+/// lowers the likelihood; converged when an iteration raises Σ w ln L by no
+/// more than its rounding.
 fn fit(n: u64, cohort: &Cohort, iterations: usize) -> (f64, bool) {
-    let total: f64 = cohort.observations.iter().map(|row| row.weight).sum();
-    if !(total > 0.0) {
-        return (cohort.fitted.allocation_probability, false);
-    }
     let previous = cohort.fitted.allocation_probability;
     let mut p = if previous > 0.0 && previous < 1.0 { previous } else { 0.5 };
+    let mut last: Option<f64> = None;
     for _ in 0..iterations {
         let masses = binomial(n, p);
-        let mut expected = 0.0;
+        let (mut expected, mut weight, mut log_likelihood, mut magnitude) = (0.0, 0.0, 0.0, 0.0);
         for row in &cohort.observations {
-            if let Some((_, mean, _)) = posterior(&masses, &row.likelihood) {
+            if let Some((total, mean, _)) = posterior(&masses, &row.likelihood) {
                 expected += row.weight * mean;
+                weight += row.weight;
+                let term = row.weight * total.ln();
+                log_likelihood += term;
+                magnitude += term.abs();
             }
         }
-        let next = (expected / (n as f64 * total)).clamp(0.0, 1.0);
-        if !next.is_finite() {
+        if !(weight > 0.0) {
             return (p, false);
         }
-        if (next - p).abs() <= 4.0 * f64::EPSILON * p.max(1.0 - p) {
-            return (next, true);
+        if let Some(last) = last
+            && log_likelihood - last <= 8.0 * f64::EPSILON * magnitude.max(f64::MIN_POSITIVE)
+        {
+            return (p, true);
+        }
+        last = Some(log_likelihood);
+        let next = (expected / (n as f64 * weight)).clamp(0.0, 1.0);
+        if !next.is_finite() {
+            return (p, false);
         }
         p = next;
     }
@@ -594,9 +626,11 @@ mod tests {
             calibration.observe(condition(1), filled, &front, at as u64, &mut forgetting, LIMITS.0, LIMITS.1);
         }
         let p = fitted(&calibration, 1);
-        // Censored MLE: P(S ≥ 1) = 1/2, so 1 − (1 − p)⁴ = 1/2.
+        // Censored MLE: P(S ≥ 1) = 1/2, so 1 − (1 − p)⁴ = 1/2. EM stops on
+        // the likelihood's rounding, so p is resolved to O(√ε) of the
+        // likelihood's curvature.
         let censored = 1.0 - 0.5f64.powf(0.25);
-        assert!((p - censored).abs() < 1e-9 && p > 2.0 / 16.0, "{p}");
+        assert!((p - censored).abs() < 1e-6 && p > 2.0 / 16.0, "{p}");
         assert_eq!(calibration.law().rows[0].censored, 2);
     }
 
