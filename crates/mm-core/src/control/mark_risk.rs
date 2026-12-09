@@ -80,6 +80,12 @@ pub struct MarkReceiptPair {
     pub exact_atoms: [i128; 2],
     /// Intercept, primary and reference features, log(1 + bid/ask trade rates).
     pub opening_coordinates: [f64; 5],
+    /// The economic BBO (price atoms) current at the closing receipt: the
+    /// Mark's basis to the BBO mid there, 2M − (bid + ask), anchors the
+    /// forward Mark law of the joint generator. None where no economic
+    /// BBO was current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_bbo_atoms: Option<[i64; 2]>,
 }
 
 impl MarkReceiptPair {
@@ -94,6 +100,7 @@ impl MarkReceiptPair {
                     || pair.receive_ns[1] > latest_ns
                     || pair.exact_atoms.iter().any(|&price| price <= 0)
                     || pair.opening_coordinates.iter().any(|coordinate| !coordinate.is_finite())
+                    || pair.closing_bbo_atoms.is_some_and(|[bid, ask]| bid <= 0 || ask <= bid)
             })
             || pairs.windows(2).any(|window| {
                 let (before, after) = (&window[0], &window[1]);

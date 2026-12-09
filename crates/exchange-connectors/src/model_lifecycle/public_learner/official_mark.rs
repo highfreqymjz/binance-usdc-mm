@@ -1985,6 +1985,8 @@ impl Learning {
                     receive_ns: [previous.receive_ns, current.receive_ns],
                     exact_atoms,
                     opening_coordinates: previous.coordinates,
+                    closing_bbo_atoms: batch.applied_state.economic_bbo_at(current.receive_ns)
+                        .ok().flatten().map(|ticker| [ticker.bid, ticker.ask]),
                 });
                 let observed = [duration as f64 / 1e9, change, change * change];
                 if let Some(frozen) = &mut self.frozen {

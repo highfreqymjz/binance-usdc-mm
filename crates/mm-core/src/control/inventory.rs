@@ -771,9 +771,10 @@ impl InventoryBoundary {
             pending: [None, None],
             deferred: [None, None],
             awaiting_receipt: [None, None],
+            sent_ns: [None, None],
             fills: [0, 0],
             inventory: state.inventory_lots,
-            booked_funding: [None; 2],
+            booked_funding: None,
             trading_cash_change: super::kernel::joint_fill::TradingCashChange::default(),
         };
 
@@ -829,7 +830,7 @@ impl InventoryBoundary {
         &self,
         state: &super::kernel::joint_fill::State,
     ) -> Result<ReferenceState> {
-        if state.market != 0 || state.booked_funding != [None; 2] {
+        if state.market != 0 || state.booked_funding.is_some() {
             return Err("Unknown: reference projection lacks a market or Funding state coordinate".into());
         }
         if state.orders[0].is_some() && state.orders[1].is_some()

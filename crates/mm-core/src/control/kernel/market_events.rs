@@ -1,0 +1,589 @@
+//! Production event law of the joint generator (final design §3; #407 A1
+//! interface, inputs from #409 A6 and the installed model).
+//!
+//! At a model state with public condition leaf c it predicts:
+//!
+//! * the condition chain's trades (rate per channel, total quantity and
+//!   successor leaf). The joint mark of a trade — service at the resting
+//!   side's level and the BBO change of its event node — comes from the
+//!   aligned trade shares of that exact total quantity. Per the
+//!   maintainer's decision (2026-12-09) a share without an aligned quote is
+//!   Unknown: an event with unresolved mass makes the row Unknown, never
+//!   a renormalized or default mark;
+//! * the condition's decay exits (not observed by the Trader);
+//! * touch shifts: the empirical joint law of (Δbid, Δask) frames over the
+//!   covered exposure. A side whose own order rests at its best cannot move
+//!   away (the own lots stay displayed): those marks are structurally
+//!   impossible there and their rate is removed, the rest keep theirs.
+//!   Unresolved frames make the shift law Unknown;
+//! * commands in flight: the finite-phase answer law of the operation at
+//!   the side's phase (answer by outcome → resolution at the receipt,
+//!   ageing → next phase, unobserved).
+//!
+//! Inputs the model state does not carry are Unknown where needed: the
+//! displayed level behind the queue ahead (queue removal), the queue a new
+//! generation joins (an applied Post/Amend), the report clock of an own
+//! fill, and the forward law of the Official Mark for a state whose
+//! capital reads it.
+
+use super::generator::{EventLaw, JointMark, ModelState, PredictedEvent};
+use super::joint_fill::{Change, CommandKind, Effect};
+use super::phases::PhaseLaw;
+use super::{Result, SolverWork};
+use crate::control::condition::ConditionRow;
+use crate::joint::response::PriceResponse;
+
+/// The empirical touch-shift law: frames per second and the joint marks
+/// in ticks with their shares.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShiftLaw {
+    pub rate: f64,
+    pub marks: Vec<([i64; 2], f64)>,
+}
+
+impl ShiftLaw {
+    /// From the published evidence; Unknown with unresolved frames, no
+    /// exposure, or a change that is not a whole number of ticks.
+    pub(crate) fn of(evidence: &crate::control::model::ExecutionEvidence, tick_atoms: i64) -> Result<Self> {
+        if evidence.touch_shift_unresolved > 0 {
+            return Err("Unknown: touch-shift frames without retained marks".into());
+        }
+        if !(evidence.touch_exposure_seconds.is_finite() && evidence.touch_exposure_seconds > 0.0) || tick_atoms <= 0 {
+            return Err("Unknown: no covered touch exposure".into());
+        }
+        let frames: u64 = evidence.touch_shift_marks.iter().map(|(_, count)| count).sum();
+        let mut marks = Vec::with_capacity(evidence.touch_shift_marks.len());
+        for &([bid, ask], count) in &evidence.touch_shift_marks {
+            if bid % tick_atoms != 0 || ask % tick_atoms != 0 || (bid == 0 && ask == 0) {
+                return Err("touch-shift mark is not a nonzero whole-tick change".into());
+            }
+            marks.push(([bid / tick_atoms, ask / tick_atoms], count as f64 / frames as f64));
+        }
+        Ok(Self { rate: frames as f64 / evidence.touch_exposure_seconds, marks })
+    }
+}
+
+/// The forward law of the Official Mark: its update clock and, at an
+/// update, its basis to the economic BBO mid (final design §2–§3: the joint
+/// mark carries M; M only enters margin, accounting and Funding). From the
+/// published receipt pairs: the rate is the pairs over their covered
+/// receipt intervals (the venue's discrete update clock read as an
+/// exponential clock of the same mean: the declared clock approximation),
+/// and each pair's closing basis 2M − (bid + ask) is one atom of an
+/// empirical law of equal weight. A pair without its closing BBO leaves the
+/// law Unknown, never a basis imputed from another receipt.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MarkUpdateLaw {
+    pub rate: f64,
+    /// Doubled basis in units of 10^-MARK_EXACT_SCALE price atoms, with
+    /// its share.
+    pub bases: Vec<(i128, f64)>,
+}
+
+impl MarkUpdateLaw {
+    pub(crate) fn of(pairs: &[crate::control::mark_risk::MarkReceiptPair]) -> Result<Self> {
+        if pairs.is_empty() {
+            return Err("Unknown: no Official Mark receipt pairs".into());
+        }
+        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
+        let mut seconds = 0.0;
+        let mut counts = std::collections::BTreeMap::<i128, u64>::new();
+        for pair in pairs {
+            let [bid, ask] = pair.closing_bbo_atoms.ok_or("Unknown: an Official Mark receipt without its BBO")?;
+            let mid = (i128::from(bid) + i128::from(ask)).checked_mul(scale).ok_or("Official Mark basis overflow")?;
+            let basis = pair.exact_atoms[1].checked_mul(2).and_then(|mark| mark.checked_sub(mid))
+                .ok_or("Official Mark basis overflow")?;
+            *counts.entry(basis).or_default() += 1;
+            seconds += (pair.receive_ns[1] - pair.receive_ns[0]) as f64 / 1e9;
+        }
+        if !(seconds.is_finite() && seconds > 0.0) {
+            return Err("Unknown: Official Mark receipts cover no time".into());
+        }
+        let total = pairs.len() as f64;
+        Ok(Self {
+            rate: total / seconds,
+            bases: counts.into_iter().map(|(basis, count)| (basis, count as f64 / total)).collect(),
+        })
+    }
+
+    /// The Mark update event at a state with BBO `bbo`.
+    fn event(&self, bbo: [i64; 2], condition: usize) -> Result<PredictedEvent> {
+        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
+        let mid = (i128::from(bbo[0]) + i128::from(bbo[1])).checked_mul(scale).ok_or("Official Mark basis overflow")?;
+        let mut marks = Vec::with_capacity(self.bases.len());
+        for &(basis, share) in &self.bases {
+            let doubled = mid.checked_add(basis).ok_or("Official Mark overflow")?;
+            if doubled <= 0 || doubled % 2 != 0 {
+                return Err("Official Mark basis does not give a native Mark at this BBO".into());
+            }
+            marks.push(JointMark {
+                probability: share,
+                changes: vec![Change::OfficialMark { exact_atoms: doubled / 2 }],
+                condition,
+                phase: None,
+                observed: true,
+            });
+        }
+        normalize(&mut marks)?;
+        Ok(PredictedEvent { rate: self.rate, marks })
+    }
+}
+
+pub(crate) struct ProductionLaw<'a> {
+    pub condition: &'a [ConditionRow],
+    pub response: &'a PriceResponse,
+    /// The installed market law: its mark laws split a quantity range.
+    pub market: &'a crate::joint::hawkes::Parameters,
+    /// The aggressor side of each market law channel (+1 buyer, −1 seller).
+    pub aggressor: &'a [i8],
+    pub shift: std::result::Result<ShiftLaw, String>,
+    pub mark: std::result::Result<MarkUpdateLaw, String>,
+    /// Price atoms per tick: the BBO is in atoms, order prices in ticks.
+    pub tick_atoms: i64,
+    /// The removal law of the external queue ahead of an own order.
+    pub queue: Option<&'a crate::control::model::QueueRemovalLaw>,
+    /// Post, Cancel, Amend.
+    pub phases: [std::result::Result<PhaseLaw, String>; 3],
+}
+
+fn unknown(reason: &str) -> String {
+    if reason.starts_with("Unknown") { reason.to_string() } else { format!("Unknown: {reason}") }
+}
+
+impl ProductionLaw<'_> {
+    fn trades(&self, state: &ModelState, row: &ConditionRow, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
+        let ConditionRow::Built { trades, .. } = row else { unreachable!() };
+        let bbo = bbo_ticks(state, self.tick_atoms, "a trade's marks")?;
+        for transition in trades.iter().filter(|transition| transition.rate > 0.0) {
+            let (lower, upper) = transition.quantity;
+            let upper = upper.ok_or("Unknown: unaligned trade share (unbounded total quantity)")?;
+            let resting = match self.aggressor.get(transition.channel) {
+                Some(1) => 1,
+                Some(-1) => 0,
+                _ => return Err("trade channel has no aggressor side".into()),
+            };
+            let marks_law = &self.market.channels.get(transition.channel).ok_or("unknown trade channel")?.marks;
+            let range_mass = marks_law.quantity_interval_mass(transition.offset, lower, Some(upper))?;
+            work.charge(usize::try_from(upper - lower + 1).map_err(|_| "trade range overflow")?)?;
+            for lots in lower..=upper {
+                let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
+                // The shares are outward-rounded enclosures: an unresolved
+                // share within their rounding is the exact zero of a fully
+                // aligned quantity.
+                if shares.unresolved.upper > 64.0 * f64::EPSILON {
+                    return Err("Unknown: unaligned trade share".into());
+                }
+                // Every point behind one transition shares its range and
+                // mark law: the quantity's share of the rate is exact.
+                let share = if lower == upper { 1.0 } else {
+                    marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))? / range_mass
+                };
+                let mut marks = Vec::with_capacity(shares.marks.len());
+                for (mark, probability) in &shares.marks {
+                    if probability.width() > 64.0 * f64::EPSILON {
+                        return Err("aligned trade share is not a point".into());
+                    }
+                    let mut changes = Vec::new();
+                    let print_ticks = bbo[resting] + mark.price_offset_ticks;
+                    if let Some(order) = state.core.orders[resting]
+                        && order.price_ticks == print_ticks
+                    {
+                        let service = mark.ordinary_lots.ok_or("Unknown: no ordinary service lots at the own level")?;
+                        changes.push(Change::Serve {
+                            side: resting,
+                            price_ticks: print_ticks,
+                            lots: u64::try_from(service).map_err(|_| "negative service lots")?,
+                        });
+                    } else if let Some(order) = state.core.orders[resting]
+                        && (if resting == 0 { print_ticks < order.price_ticks } else { print_ticks > order.price_ticks })
+                    {
+                        return Err("Unknown: a print through the own price fills it before its report".into());
+                    }
+                    let next = [bbo[0] + mark.bid_change_ticks, bbo[1] + mark.ask_change_ticks];
+                    if next[0] <= 0 || next[1] <= next[0] {
+                        return Err("aligned trade mark crosses the book at this BBO".into());
+                    }
+                    changes.push(Change::EconomicBbo(Some(next.map(|ticks| ticks * self.tick_atoms))));
+                    marks.push(JointMark {
+                        probability: probability.midpoint(),
+                        changes,
+                        condition: transition.successor,
+                        phase: None,
+                        observed: true,
+                    });
+                }
+                normalize(&mut marks)?;
+                out.push(PredictedEvent { rate: transition.rate * share, marks });
+            }
+        }
+        Ok(())
+    }
+
+    fn shifts(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+        let law = self.shift.as_ref().map_err(|reason| unknown(reason))?;
+        let bbo = bbo_ticks(state, self.tick_atoms, "a touch shift")?;
+        let at_touch = [0, 1].map(|side| state.core.orders[side].is_some_and(|order| order.price_ticks == bbo[side]));
+        let mut kept = 0.0;
+        let mut marks = Vec::new();
+        for &([bid, ask], share) in &law.marks {
+            if (at_touch[0] && bid < 0) || (at_touch[1] && ask > 0) {
+                continue;
+            }
+            let next = [bbo[0] + bid, bbo[1] + ask];
+            if next[0] <= 0 || next[1] <= next[0] {
+                return Err("Unknown: a touch shift mark crosses the book at this BBO".into());
+            }
+            kept += share;
+            marks.push(JointMark {
+                probability: share,
+                changes: vec![Change::EconomicBbo(Some(next.map(|ticks| ticks * self.tick_atoms)))],
+                condition: state.core.market, phase: None, observed: true,
+            });
+        }
+        if kept > 0.0 {
+            for mark in &mut marks {
+                mark.probability /= kept;
+            }
+            normalize(&mut marks)?;
+            out.push(PredictedEvent { rate: law.rate * kept, marks });
+        }
+        Ok(())
+    }
+
+    /// Removal of the external queue ahead of an own order without a trade
+    /// (§3 FIFO): each lot ahead leaves at `ahead_rate`, one lot per event
+    /// (the per-lot exchangeability the base law states; the design's
+    /// declared approximation). The base law is measured at the best level
+    /// only, so an order behind its touch is Unknown. With ω ≠ 1 the rate
+    /// reads the displayed level L, which the model state does not carry:
+    /// Unknown. With ω = 1 the rate is κ for any L, exactly.
+    fn queue_removals(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+        let waiting: Vec<usize> = (0..2).filter(|&side| state.core.orders[side].is_some_and(|order| order.ahead > 0)).collect();
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let law = self.queue.ok_or("Unknown: no queue removal law")?;
+        let bbo = bbo_ticks(state, self.tick_atoms, "the queue ahead")?;
+        for side in waiting {
+            let order = state.core.orders[side].expect("filtered");
+            if order.price_ticks != bbo[side] {
+                return Err("Unknown: the queue removal law is measured at the best level only".into());
+            }
+            if law.ahead_odds != 1.0 {
+                return Err("Unknown: the displayed level behind the queue ahead is not in the model state".into());
+            }
+            let sign = if side == 0 { 1 } else { -1 };
+            let ahead = i64::try_from(order.ahead).map_err(|_| "queue ahead overflow")?;
+            let rate = order.ahead as f64 * law.ahead_rate(sign, ahead, ahead);
+            if !(rate.is_finite() && rate >= 0.0) {
+                return Err("queue removal rate is not a rate".into());
+            }
+            if rate > 0.0 {
+                out.push(PredictedEvent { rate, marks: vec![JointMark {
+                    probability: 1.0,
+                    changes: vec![Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 }],
+                    condition: state.core.market,
+                    phase: None,
+                    observed: true,
+                }] });
+            }
+        }
+        Ok(())
+    }
+
+    fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+        for side in 0..2 {
+            let Some(command) = state.core.pending[side] else { continue };
+            if state.core.awaiting_receipt[side].is_some() {
+                return Err("Unknown: an applied effect awaiting its receipt has no receipt clock".into());
+            }
+            let operation = match command.kind {
+                CommandKind::Post => 0,
+                CommandKind::Cancel => 1,
+                CommandKind::Amend { .. } => 2,
+            };
+            let law = self.phases[operation].as_ref().map_err(|reason| unknown(reason))?;
+            let phase = usize::from(state.phase[side]);
+            let current = law.phases.get(phase).ok_or("command phase outside its law")?;
+            let mut events = Vec::new();
+            for (outcome, &rate) in current.answer.iter().enumerate() {
+                if rate == 0.0 {
+                    continue;
+                }
+                let effect = match (outcome, command.kind) {
+                    (2, _) => Effect::Reject,
+                    (_, CommandKind::Cancel) | (1, _) => Effect::Cancel,
+                    (0, CommandKind::Post | CommandKind::Amend { .. }) => {
+                        return Err("Unknown: the queue a new generation joins is not in the model state".into());
+                    }
+                    _ => unreachable!(),
+                };
+                let mut phases = state.phase;
+                phases[side] = 0;
+                events.push(PredictedEvent { rate, marks: vec![JointMark {
+                    probability: 1.0,
+                    changes: vec![Change::Resolve { side, command: command.id, effect }],
+                    condition: state.core.market,
+                    phase: Some(phases),
+                    observed: true,
+                }] });
+            }
+            if current.advance > 0.0 {
+                let mut phases = state.phase;
+                phases[side] = u8::try_from(phase + 1).map_err(|_| "command phase overflow")?;
+                events.push(PredictedEvent { rate: current.advance, marks: vec![JointMark {
+                    probability: 1.0, changes: Vec::new(), condition: state.core.market, phase: Some(phases), observed: false,
+                }] });
+            }
+            out.extend(events);
+        }
+        Ok(())
+    }
+}
+
+/// The BBO of a state in ticks.
+fn bbo_ticks(state: &ModelState, tick_atoms: i64, what: &str) -> Result<[i64; 2]> {
+    let bbo = state.core.economic_bbo_atoms.ok_or_else(|| format!("Unknown: no identified BBO for {what}"))?;
+    if tick_atoms <= 0 || bbo.iter().any(|atoms| atoms % tick_atoms != 0) {
+        return Err("BBO is not on the tick grid".into());
+    }
+    Ok(bbo.map(|atoms| atoms / tick_atoms))
+}
+
+fn normalize(marks: &mut [JointMark]) -> Result<()> {
+    let total: f64 = marks.iter().map(|mark| mark.probability).sum();
+    if !(total > 0.0) || (total - 1.0).abs() > 64.0 * f64::EPSILON * marks.len().max(1) as f64 {
+        return Err("event marks are not one law".into());
+    }
+    Ok(())
+}
+
+impl EventLaw for ProductionLaw<'_> {
+    fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
+        let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
+        let ConditionRow::Built { decay, .. } = row else {
+            return Err("Unknown: no observed exposure in this public condition".into());
+        };
+        self.queue_removals(state, out)?;
+        // The Mark is a coordinate of every state that carries one: it
+        // evolves by its own law whether or not the state's capital reads
+        // it now. A state whose capital reads the Mark needs one.
+        if state.core.official_mark_exact_atoms.is_none() && (state.core.inventory != 0 || !state.core.settled()) {
+            return Err("Unknown: no Official Mark for a state whose capital reads it".into());
+        }
+        self.trades(state, row, out, work)?;
+        for &(successor, rate) in decay {
+            out.push(PredictedEvent { rate, marks: vec![JointMark {
+                probability: 1.0, changes: Vec::new(), condition: successor, phase: None, observed: false,
+            }] });
+        }
+        self.shifts(state, out)?;
+        if state.core.official_mark_exact_atoms.is_some() {
+            let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;
+            let bbo = state.core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an Official Mark update")?;
+            out.push(law.event(bbo, state.core.market)?);
+        }
+        self.commands(state, out)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::condition::TradeTransition;
+    use crate::control::kernel::generator::{Observable, ReactivePolicy, Representatives, RowStatus, build_rows};
+    use crate::joint::response::{AlignedTradeMark, EventImpact, JointQuantityImpact, QuantityImpact};
+
+    fn response(aligned_weight: f64, unaligned_weight: f64) -> PriceResponse {
+        let impact = EventImpact {
+            weight: 1.0, excitation_strength: 0.5, jump_weight: 1.0, effective_jump_events: 2.0, jump_ticks: 0.5,
+            jump_ticks_squared: 0.5, shared_node_weight: 0.0, class_forecast_weight: 0.0, class_log_likelihood: 0.0,
+            class_frequency_log_likelihood: 0.0,
+        };
+        let class = QuantityImpact {
+            lower_lots: 1, weight: 1.0, tilt: Vec::new(), mean_lots: 1.0, excitation_strength: 0.5, jump_weight: 1.0,
+            effective_jump_events: 2.0, jump_ticks: 0.5, jump_ticks_squared: 0.5, touch_weight: 1.0, touch_changed_weight: 0.5,
+            forecast_weight: 0.0, forecast_error_ticks: 0.0, forecast_error_ticks_squared: 0.0,
+        };
+        let mark = |bid_change| AlignedTradeMark {
+            total_lots: 1, ordinary_lots: Some(1), event_offset_ms: Some(0), price_offset_ticks: 0,
+            bid_change_ticks: bid_change, ask_change_ticks: 0, touch_quantities: None,
+        };
+        let total = aligned_weight + unaligned_weight;
+        let joint = JointQuantityImpact {
+            total_lower_lots: 1, total_upper_lots: Some(1), ordinary_lower_lots: Some(0), ordinary_upper_lots: Some(1),
+            weight: total, tilt: Vec::new(), excitation_strength: 0.5, jump_weight: aligned_weight, jump_ticks: 0.0,
+            jump_ticks_squared: 0.0, touch_weight: aligned_weight, touch_changed_weight: aligned_weight / 2.0,
+            aligned_marks: vec![(mark(-1), aligned_weight / 2.0), (mark(0), aligned_weight / 2.0)],
+            quantity_weights: Vec::new(), unresolved_quantity_weight: None,
+        };
+        PriceResponse::new("a".repeat(64), vec![impact], vec![vec![class]], vec![vec![joint]], 1.0).unwrap()
+    }
+
+    struct Wait;
+    impl ReactivePolicy for Wait {
+        fn react(&self, _: &Observable) -> Result<Vec<Change>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn flat() -> ModelState {
+        let mut state = crate::control::kernel::generator::tests_support::base();
+        state.core.official_mark_exact_atoms = None;
+        state
+    }
+
+    fn law<'a>(rows: &'a [ConditionRow], response: &'a PriceResponse) -> ProductionLaw<'a> {
+        ProductionLaw {
+            condition: rows,
+            response,
+            market: Box::leak(Box::new(market())),
+            aggressor: &[-1],
+            mark: Err("Unknown: test".into()),
+            tick_atoms: 1,
+            queue: None,
+            shift: Ok(ShiftLaw { rate: 0.5, marks: vec![([1, 1], 0.5), ([-1, -1], 0.5)] }),
+            phases: [Err("Unknown: test".into()), Err("Unknown: test".into()), Err("Unknown: test".into())],
+        }
+    }
+
+    fn market() -> crate::joint::hawkes::Parameters {
+        use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
+        let marks = MarkLaw {
+            bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 0.5 }],
+            tail_start: 2, tail_probability: 0.5, tail_success: 0.5, tail_offset: 0,
+        };
+        crate::joint::hawkes::Parameters {
+            beta: vec![1.0],
+            excitation: vec![vec![vec![0.0]]],
+            channels: vec![Channel { kind: EventKind::ConsumeBid, cap: 1.0, weights: vec![0.0], mark_scale: 1.0, marks }],
+        }
+    }
+
+    fn rows() -> Vec<ConditionRow> {
+        vec![ConditionRow::Built {
+            channel_rates: vec![2.0],
+            trades: vec![TradeTransition { channel: 0, offset: 0, quantity: (1, Some(1)), rate: 2.0, successor: 0 }],
+            decay: Vec::new(),
+        }]
+    }
+
+    /// A fully aligned trade class gives its joint marks; one unaligned
+    /// observation makes the row Unknown (maintainer decision), never a
+    /// renormalized mark law.
+    #[test]
+    fn aligned_marks_feed_rows_and_unaligned_mass_is_unknown() {
+        let rows = rows();
+        let aligned = response(2.0, 0.0);
+        let production = law(&rows, &aligned);
+        let mut events = Vec::new();
+        production.predict(&flat(), &mut events, &mut usize::MAX.clone()).unwrap();
+        let trade = &events[0];
+        assert_eq!(trade.rate, 2.0);
+        assert_eq!(trade.marks.len(), 2);
+        assert!(trade.marks.iter().all(|mark| (mark.probability - 0.5).abs() < 1e-15));
+        let partly = response(2.0, 1.0);
+        let production = law(&rows, &partly);
+        let error = production.predict(&flat(), &mut Vec::new(), &mut usize::MAX.clone()).unwrap_err();
+        assert!(error.contains("unaligned"), "{error}");
+    }
+
+    /// Shifts away from an own order resting at its best are impossible;
+    /// the other marks keep their rates.
+    #[test]
+    fn a_side_held_by_an_own_order_does_not_move_away() {
+        let rows = rows();
+        let aligned = response(2.0, 0.0);
+        let production = law(&rows, &aligned);
+        let mut events = Vec::new();
+        production.shifts(&flat(), &mut events).unwrap();
+        assert_eq!(events[0].rate, 0.5);
+        let mut held = flat();
+        held.core.orders[0] = Some(crate::control::kernel::joint_fill::Order {
+            key: crate::joint::control::OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1,
+        });
+        let mut events = Vec::new();
+        production.shifts(&held, &mut events).unwrap();
+        assert_eq!(events[0].rate, 0.25);
+        assert_eq!(events[0].marks.len(), 1);
+        assert!(matches!(events[0].marks[0].changes[0], Change::EconomicBbo(Some([101, 102]))));
+    }
+
+    /// The Mark law: rate over covered receipt time, the closing bases as
+    /// an empirical law, the successor Mark at the state's BBO; a receipt
+    /// without its BBO is Unknown.
+    #[test]
+    fn mark_updates_follow_the_basis_to_the_mid() {
+        use crate::control::mark_risk::MarkReceiptPair;
+        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
+        let pair = |at: u64, mark: i128, bbo| MarkReceiptPair {
+            sequences: [at, at + 1], receive_ns: [at * 1_000_000_000, (at + 2) * 1_000_000_000],
+            exact_atoms: [mark, mark], opening_coordinates: [0.0; 5], closing_bbo_atoms: bbo,
+        };
+        // Mid 100.5: bases +0.5 atom twice, −1 atom once.
+        let pairs = [pair(1, 101 * scale, Some([100, 101])), pair(3, 101 * scale, Some([100, 101])), pair(5, 99 * scale + scale / 2, Some([100, 101]))];
+        let law = MarkUpdateLaw::of(&pairs).unwrap();
+        assert!((law.rate - 0.5).abs() < 1e-15);
+        assert_eq!(law.bases, vec![(-2 * scale, 1.0 / 3.0), (scale, 2.0 / 3.0)]);
+        let event = law.event([200, 202], 0).unwrap();
+        let marks: Vec<i128> = event.marks.iter().map(|mark| match mark.changes[0] {
+            Change::OfficialMark { exact_atoms } => exact_atoms, _ => unreachable!(),
+        }).collect();
+        assert_eq!(marks, vec![200 * scale, 201 * scale + scale / 2]);
+        let missing = [pair(1, 101 * scale, None)];
+        assert!(MarkUpdateLaw::of(&missing).unwrap_err().starts_with("Unknown"));
+    }
+
+    /// With ω = 1 each lot ahead of an order at its touch leaves at κ;
+    /// ω ≠ 1 (needs the level) and an order behind its touch are Unknown.
+    #[test]
+    fn queue_ahead_leaves_at_the_base_rate() {
+        use crate::control::model::{CalibrationInformation, QueueRemovalEvidence, QueueRemovalLaw};
+        let information = CalibrationInformation {
+            prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0, forgetting_per_second: 0.0, labels: 0,
+        };
+        let evidence = QueueRemovalEvidence {
+            entry_cohorts: std::sync::Arc::from(Vec::new()), removed_lots: [0.0; 2], lot_seconds: [0.0; 2],
+            reached_generations: 0, unreached_generations: 0, informative_generations: 0,
+            odds_score: 0.0, odds_information: 0.0, information,
+        };
+        let rows = rows();
+        let aligned = response(2.0, 0.0);
+        let mut removal = QueueRemovalLaw { per_lot_second: [0.25, 0.5], ahead_odds: 1.0, evidence };
+        let mut state = flat();
+        state.core.orders[0] = Some(crate::control::kernel::joint_fill::Order {
+            key: crate::joint::control::OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 4, remaining: 1,
+        });
+        let mut production = law(&rows, &aligned);
+        production.queue = Some(&removal);
+        let mut events = Vec::new();
+        production.queue_removals(&state, &mut events).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!((events[0].rate - 1.0).abs() < 1e-15);
+        assert!(matches!(events[0].marks[0].changes[0], Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 }));
+        let mut behind = state;
+        behind.core.orders[0].as_mut().unwrap().price_ticks = 99;
+        assert!(production.queue_removals(&behind, &mut Vec::new()).unwrap_err().starts_with("Unknown"));
+        removal.ahead_odds = 2.0;
+        let mut production = law(&rows, &aligned);
+        production.queue = Some(&removal);
+        assert!(production.queue_removals(&state, &mut Vec::new()).unwrap_err().starts_with("Unknown"));
+    }
+
+    /// Rows from the production law: a flat state whose trade marks are
+    /// all aligned builds; with unaligned mass the row is Missing.
+    #[test]
+    fn production_rows_follow_the_alignment_decision() {
+        let contract = crate::control::kernel::joint_fill::tests::test_contract();
+        let economics = crate::control::kernel::generator::tests_support::economics(&contract);
+        let rows = rows();
+        for (response, built) in [(response(2.0, 0.0), true), (response(2.0, 1.0), false)] {
+            let production = law(&rows, &response);
+            let mut representatives = Representatives::default();
+            representatives.add_exposure(flat(), 1.0, 1).unwrap();
+            let joint = build_rows(&mut representatives, &production, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
+            assert_eq!(joint.status[0] == RowStatus::Built, built, "{:?}", joint.status[0]);
+        }
+    }
+}

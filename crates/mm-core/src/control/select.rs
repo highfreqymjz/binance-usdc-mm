@@ -2264,6 +2264,7 @@ fn score_live_candidates(
         horizon_seconds: horizon,
         price_response: continuation.price_response(),
         market_support: &model.support,
+        constraints,
     };
     // The public first-arrival law of this cut, shared by every action.
     let review = kernel::InventoryReview::live(

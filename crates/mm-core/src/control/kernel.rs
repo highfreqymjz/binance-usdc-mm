@@ -6,11 +6,13 @@ use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::market::Touch;
 use super::model::{ExecutionLaw, MarketLaw};
-use super::terminal::TerminalFundingKind;
 use crate::Result;
 pub(crate) mod joint_fill;
 pub(crate) mod tail_bounds;
 pub(crate) mod private;
+pub(crate) mod generator;
+pub(crate) mod phases;
+pub(crate) mod market_events;
 
 /// The cut a review is formed at: the committed market state and the laws
 /// in force (final design §4).
@@ -32,6 +34,10 @@ pub struct KernelInput<'a> {
     /// Declared market support of the installed model. Its maximum spread
     /// bounds the economic price support of unread suffixes.
     pub market_support: &'a super::model::MarketSupport,
+    /// Authorized risk and resource prices of the scored reward
+    /// r_X = D − μR − νᵀc: the scale on which refinement ranks the
+    /// unread suffixes' contributions to the value width.
+    pub constraints: &'a super::reward::OperatingConstraints,
 }
 
 /// Shared strata for prediction and prospective execution evidence.
@@ -199,7 +205,7 @@ impl InventoryReview {
         if state.market != 0 && !project_public {
             return Err("joint market continuation lost its fixed private state or Official Mark".into());
         }
-        let booked_regular = state.booked_funding[TerminalFundingKind::Regular.index()];
+        let booked_regular = state.booked_funding;
         let mut outstanding_funding = cut.funding_horizon.into_iter()
             .flat_map(|horizon| horizon.settlements.iter().rev())
             .filter(|payment| booked_regular.is_none_or(|booked| booked.settlement_ms < payment.settlement_ms));
@@ -232,10 +238,17 @@ impl InventoryReview {
                 .ok_or("joint state names no public market node")?.bbo
         };
         // Answer clocks of the commands in flight. Every one must have its
-        // anchored clock for the private state to be projected; an intent
-        // waiting for a predecessor or an owed receipt is read by the tail.
+        // anchored clock for the private state to be projected. An intent
+        // waiting only for commands in flight here is released by their
+        // answers; one waiting for anything else, or an owed receipt, is
+        // read by the tail.
         let mut clocks: [Option<private::CommandClock<'_>>; 2] = [None, None];
-        let mut in_flight_known = state.deferred == [None; 2] && state.awaiting_receipt == [None; 2];
+        let waits_on_flight = state.deferred.iter().flatten().all(|waiting| {
+            waiting.after_ack.iter().filter(|&&id| id != 0).all(|&id| {
+                state.pending.iter().flatten().any(|pending| pending.id == id)
+            })
+        });
+        let mut in_flight_known = waits_on_flight && state.awaiting_receipt == [None; 2];
         for side in 0..2 {
             let Some(command) = state.pending[side] else { continue };
             let operation = match command.kind {
@@ -243,8 +256,10 @@ impl InventoryReview {
                 joint_fill::CommandKind::Cancel => super::model::CommandOperation::Cancel,
                 joint_fill::CommandKind::Amend { .. } => super::model::CommandOperation::Amend,
             };
-            let clock = match (input.execution.confirmation_latency.as_ref(), command_decisions.get(&command.id)) {
-                (Some(latency), Some(&decision)) => private::CommandClock::new(latency, operation, decision)
+            let decision = state.sent_ns[side]
+                .or_else(|| command_decisions.get(&command.id).map(|&decision| [decision; 2]));
+            let clock = match (input.execution.confirmation_latency.as_ref(), decision) {
+                (Some(latency), Some(decision)) => private::CommandClock::new(latency, operation, decision)
                     .and_then(|clock| clock.survival_given(incoming_ns, incoming_ns[1]).map(|_| clock)),
                 _ => Err("Unknown: command in flight has no anchored answer clock".into()),
             };
@@ -331,7 +346,6 @@ impl InventoryReview {
                     reserve_solver_items::<joint_fill::Change>(work, 1)?;
                     changes.push(joint_fill::Change::FundingRateSupport {
                         settlement_ms: payment.settlement_ms,
-                        kind: TerminalFundingKind::Regular,
                         window_ns: [payment.earliest_ns, payment.latest_ns],
                         rate: payment.rate,
                     });
@@ -429,7 +443,8 @@ impl InventoryReview {
                             work.charge(1)?;
                             let projection = project_answer(
                                 state, side, cause, node_bbo_ticks,
-                                input.execution.queue_removal.as_ref(), elapsed, work,
+                                input.execution.queue_removal.as_ref(), elapsed, window_ns,
+                                cut.operating_end_ns, work,
                             )?;
                             let unidentified = |mass: Interval| joint_fill::ConditionalEvent {
                                 event: joint_fill::Event {
@@ -748,6 +763,7 @@ impl InventoryReview {
             maker_fee: super::reward::MakerFee::new(cut.contract, cut.now_ns)?
                 .with_fee_residual_law(&input.execution.fee_residual)?,
             requests_at_cut,
+            constraints: input.constraints,
             unresolved_tail: &unresolved_tail,
         };
         let end = boundary.deadline_ns();
@@ -1104,9 +1120,10 @@ impl InventoryReview {
             pending,
             deferred,
             awaiting_receipt,
+            sent_ns: [None; 2],
             fills: [0; 2],
             inventory: cut.inventory_lots,
-            booked_funding: [None; 2],
+            booked_funding: None,
             trading_cash_change: joint_fill::TradingCashChange::default(),
         };
         let unread = |coverage, work: &mut dyn SolverWork| -> Result<_> {
@@ -1420,7 +1437,7 @@ impl InventoryReview {
             let mut fill_funding = zero;
             for settlement in funding.settlements.iter().rev() {
                 if settlement.earliest_ns > stop_ns || settlement.latest_ns < start_ns
-                    || state.booked_funding[TerminalFundingKind::Regular.index()]
+                    || state.booked_funding
                         .is_some_and(|booked| settlement.settlement_ms <= booked.settlement_ms)
                 {
                     continue;
@@ -1717,8 +1734,8 @@ fn project_private_successors(
             None => None,
         });
     }
-    if (state.pending.iter().any(Option::is_some) && !in_flight_known)
-        || state.deferred.iter().any(Option::is_some)
+    if ((state.pending.iter().any(Option::is_some) || state.deferred.iter().any(Option::is_some))
+        && !in_flight_known)
         || state.awaiting_receipt.iter().any(Option::is_some)
     {
         return Ok(None);
@@ -1727,8 +1744,10 @@ fn project_private_successors(
     // whose venue effect precedes the unanswered command (a live Post or
     // Amend replacement, an old generation already cancelled): the answer
     // clock does not identify the effect time.
+    // A held intent on that side is likewise stated against the generation
+    // a print would change.
     if let Some(trade) = trade
-        && state.pending[trade.resting_side].is_some()
+        && (state.pending[trade.resting_side].is_some() || state.deferred[trade.resting_side].is_some())
     {
         return Ok(None);
     }
@@ -1973,6 +1992,7 @@ fn effective_bbo(others: [i64; 2], orders: [Option<joint_fill::Order>; 2]) -> Op
 /// the answer), while a join at an occupied level has no identified queue
 /// (no addition law) and is left to the tail. The economic BBO afterwards
 /// includes the own resting orders.
+#[allow(clippy::too_many_arguments)]
 fn project_answer(
     state: &joint_fill::State,
     side: usize,
@@ -1980,13 +2000,15 @@ fn project_answer(
     others_bbo_ticks: Option<[i64; 2]>,
     queue_removal: Option<&super::model::QueueRemovalLaw>,
     elapsed: Interval,
+    window_ns: [u64; 2],
+    operating_end_ns: u64,
     work: &mut dyn SolverWork,
 ) -> Result<Option<ProjectedSuccessors>> {
     let command = state.pending[side].ok_or("joint answer names no command in flight")?;
     let Some(others) = others_bbo_ticks else {
         return Ok(None);
     };
-    if state.deferred.iter().any(Option::is_some) || state.awaiting_receipt.iter().any(Option::is_some) {
+    if state.awaiting_receipt.iter().any(Option::is_some) {
         return Ok(None);
     }
     for other in 0..2 {
@@ -2048,8 +2070,30 @@ fn project_answer(
             let resolve = joint_fill::Change::Resolve { side, command: command.id, effect };
             next.apply_change([state.time; 2], resolve)?;
             changes.push(resolve);
-            if next.deferred.iter().any(Option::is_some) {
-                return Ok(None);
+            // An intent whose last predecessor this answer acknowledged is
+            // sent at the answer (Core activates it on the ACK); a refusal
+            // already abandoned its dependants. A Maker intent sent at or
+            // after the operating end cannot become a venue order.
+            for waiting_side in 0..2 {
+                let Some(waiting) = next.deferred[waiting_side] else { continue };
+                if waiting.after_ack != [0; joint_fill::MAX_COMMAND_DEPENDENCIES] {
+                    continue;
+                }
+                let maker = waiting.command.kind != joint_fill::CommandKind::Cancel;
+                if maker && window_ns[0] >= operating_end_ns {
+                    let abandon = joint_fill::Change::Abandon { side: waiting_side, command: waiting.command.id };
+                    next.apply_change(window_ns, abandon)?;
+                    changes.push(abandon);
+                    continue;
+                }
+                if (maker && window_ns[1] >= operating_end_ns) || next.pending[waiting_side].is_some() {
+                    return Ok(None);
+                }
+                let send = joint_fill::Change::Send { side: waiting_side, command: waiting.command };
+                if next.apply_change(window_ns, send).is_err() {
+                    return Ok(None);
+                }
+                changes.push(send);
             }
             let Some(successor) = effective_bbo(others, next.orders) else {
                 return Ok(None);
@@ -2765,9 +2809,10 @@ mod private_projection_tests {
             pending: [None; 2],
             deferred: [None; 2],
             awaiting_receipt: [None; 2],
+            sent_ns: [None; 2],
             fills: [0; 2],
             inventory: 0,
-            booked_funding: [None; 2],
+            booked_funding: None,
             trading_cash_change: joint_fill::TradingCashChange::default(),
         }
     }
@@ -2893,7 +2938,7 @@ mod private_projection_tests {
         state.pending[0] = Some(pending(joint_fill::CommandKind::Post, 1, 101, 2));
         let elapsed = Interval::point(0.0);
         let installed = project_answer(
-            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, elapsed, &mut work,
+            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, elapsed, [1; 2], u64::MAX, &mut work,
         ).unwrap().unwrap();
         assert_eq!(installed.rows.len(), 1);
         let row = &installed.rows[0];
@@ -2907,14 +2952,60 @@ mod private_projection_tests {
         assert!(next.settled() || next.pending == [None; 2]);
         // A refusal leaves the book as it was.
         let refused = project_answer(
-            &state, 0, private::AnswerCause::Rejected, Some([100, 102]), None, elapsed, &mut work,
+            &state, 0, private::AnswerCause::Rejected, Some([100, 102]), None, elapsed, [1; 2], u64::MAX, &mut work,
         ).unwrap().unwrap();
         assert_eq!(refused.rows[0].successor_bbo_ticks, Some([100, 102]));
         // Joining an occupied level has no identified queue.
         state.pending[0] = Some(pending(joint_fill::CommandKind::Post, 1, 100, 2));
         assert!(project_answer(
-            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, elapsed, &mut work,
+            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, elapsed, [1; 2], u64::MAX, &mut work,
         ).unwrap().is_none());
+    }
+
+    #[test]
+    fn acknowledged_cancel_releases_the_waiting_replacement_post() {
+        let mut work = usize::MAX;
+        let mut state = working(0, 1);
+        state.pending[0] = Some(pending(joint_fill::CommandKind::Cancel, 1, 0, 0));
+        let post = joint_fill::PendingCommand {
+            id: 8,
+            kind: joint_fill::CommandKind::Post,
+            key: OrderKey { id: 2, generation: 1 },
+            replacement: Some(joint_fill::RequestedOrder { price_ticks: 101, lots: 2 }),
+        };
+        state.deferred[0] = Some(joint_fill::DeferredCommand { command: post, after_ack: [0, 0, 7] });
+        let window = [10, 20];
+        let answer = |cause, end| project_answer(
+            &state, 0, cause, Some([100, 102]), None, Interval::point(0.0), window, end, &mut usize::MAX.clone(),
+        ).unwrap();
+        // ACK of the Cancel: the Post is sent at the answer, its clock
+        // starting on the answer's support.
+        let applied = answer(private::AnswerCause::Applied, u64::MAX).unwrap();
+        let mut next = state;
+        for &change in &applied.rows[0].changes {
+            next.apply_change(window, change).unwrap();
+        }
+        assert!(next.orders[0].is_none() && next.deferred == [None; 2]);
+        assert_eq!(next.pending[0], Some(post));
+        assert_eq!(next.sent_ns[0], Some(window));
+        assert_eq!(applied.rows[0].successor_bbo_ticks, Some([100, 102]));
+        // A refused Cancel abandons the dependant.
+        let refused = answer(private::AnswerCause::Rejected, u64::MAX).unwrap();
+        let mut next = state;
+        for &change in &refused.rows[0].changes {
+            next.apply_change(window, change).unwrap();
+        }
+        assert!(next.deferred == [None; 2] && next.pending == [None; 2] && next.orders[0].is_some());
+        // An ACK after the operating end cannot activate a Maker intent; one
+        // straddling it has no identified send.
+        let late = answer(private::AnswerCause::Applied, 10).unwrap();
+        let mut next = state;
+        for &change in &late.rows[0].changes {
+            next.apply_change(window, change).unwrap();
+        }
+        assert!(next.deferred == [None; 2] && next.pending == [None; 2]);
+        assert!(answer(private::AnswerCause::Applied, 15).is_none());
+        let _ = &mut work;
     }
 
     #[test]
@@ -2925,7 +3016,7 @@ mod private_projection_tests {
         state.economic_bbo_atoms = Some([101, 102]);
         state.pending[0] = Some(pending(joint_fill::CommandKind::Cancel, 1, 0, 0));
         let cancelled = project_answer(
-            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, Interval::point(0.0), &mut work,
+            &state, 0, private::AnswerCause::Applied, Some([100, 102]), None, Interval::point(0.0), [1; 2], u64::MAX, &mut work,
         ).unwrap().unwrap();
         let row = &cancelled.rows[0];
         assert_eq!(row.successor_bbo_ticks, Some([100, 102]));
@@ -3020,6 +3111,7 @@ mod end_to_end_tests {
             evidence: ExecutionEvidence {
                 attempts: 0, fills: 0, partial_fills: 0, cancels: 0, rejections: 0,
                 exposure_seconds: 0.0, touch_shifts: [10, 10], touch_shift_up: [5, 5],
+                touch_shift_marks: Vec::new(), touch_shift_unresolved: 0,
                 touch_exposure_seconds: 100.0, tracked_orders: 0, through: watermark(),
             },
         }
@@ -3061,6 +3153,7 @@ mod end_to_end_tests {
         law: MarketLaw,
         execution: ExecutionLaw,
         support: MarketSupport,
+        constraints: super::super::reward::OperatingConstraints,
     }
 
     fn facts(own_at_touch: [i64; 2]) -> Facts {
@@ -3108,6 +3201,10 @@ mod end_to_end_tests {
             law: market_law(),
             execution: execution_law(),
             support: support(),
+            constraints: super::super::reward::OperatingConstraints {
+                running_risk: 0.01,
+                resources: vec![0.0; super::super::reward::RESOURCE_DIMENSIONS.len()],
+            },
         }
     }
 
@@ -3168,6 +3265,7 @@ mod end_to_end_tests {
             horizon_seconds: 1.0,
             price_response: None,
             market_support: &facts.support,
+            constraints: &facts.constraints,
         };
         let mut work = 2_000_000_usize;
         let kernel = InventoryReview::live(&input, OPERATING_END, REVIEW, &mut work)?;
@@ -3248,5 +3346,91 @@ mod end_to_end_tests {
         let resolved_empty = law.states.keys().any(|state| state.orders[0].is_none() && state.pending[0].is_none());
         let in_flight = law.states.keys().any(|state| state.pending[0].is_some());
         assert!(installed && resolved_empty && in_flight, "{installed} {resolved_empty} {in_flight}");
+    }
+
+    #[test]
+    fn cancel_in_flight_releases_its_waiting_replacement() {
+        let facts = facts([3, 0]);
+        let mut working = order(1, 1, 100, 3, 2, 0);
+        working.command_pending = true;
+        let cancel = super::super::select::PendingCommand {
+            command_id: 5, order_id: 1, operation: CommandOperation::Cancel, side: 1,
+            booked_filled_lots: 0, fully_filled_generation: None, order_generation: 1, new_generation: None,
+            decision_ns: NOW - 10_000_000, attempted_ns: Some(NOW - 9_000_000), sent_ns: Some(NOW - 8_000_000),
+            waiting_after_ack: None, post: None, amend: None,
+        };
+        let replacement = super::super::select::PendingCommand {
+            command_id: 6, order_id: 3, operation: CommandOperation::Post, side: 1,
+            booked_filled_lots: 0, fully_filled_generation: None, order_generation: 1, new_generation: None,
+            decision_ns: NOW - 10_000_000, attempted_ns: None, sent_ns: None,
+            waiting_after_ack: Some([0, 0, 5]), post: Some((1, 101, 2)), amend: None,
+        };
+        let law = review(&facts, &cut(&facts, 0, vec![working], vec![cancel, replacement])).unwrap();
+        check(&law);
+        // Paths where the ACK released the Post (sent inside the model, now in
+        // flight or installed inside the spread), and paths still waiting.
+        let released = law.states.keys().any(|state| {
+            state.pending[0].is_some_and(|pending| pending.id == 6) && state.sent_ns[0].is_some()
+                || state.orders[0].is_some_and(|order| order.key.id == 3 && order.ahead == 0)
+        });
+        let waiting = law.states.keys().any(|state| state.deferred[0].is_some());
+        assert!(released && waiting, "{released} {waiting}");
+        // The released send is a request on the path.
+        assert!(law.economics().unwrap().resources[super::super::reward::REQUESTS].upper > 0.0);
+    }
+
+    /// The foreground (Live) and background (representative) entries read
+    /// one state with one kernel: at the cut's own condition they agree.
+    #[test]
+    fn foreground_and_background_value_the_same_state_identically() {
+        let scenarios: Vec<(Facts, i64, Vec<super::super::execution::OrderBelief>)> = vec![
+            (facts([0, 0]), 2, Vec::new()),
+            (facts([3, 0]), 0, vec![order(1, 1, 100, 3, 2, 0)]),
+            (facts([3, 2]), -1, vec![order(1, 1, 100, 3, 2, 0), order(2, -1, 102, 2, 1, 1)]),
+        ];
+        for (facts, inventory, orders) in &scenarios {
+            let cut = cut(facts, *inventory, orders.clone(), Vec::new());
+            let foreground = review(facts, &cut).unwrap();
+            let input = KernelInput {
+                now_ns: NOW,
+                law: &facts.law,
+                execution: &facts.execution,
+                memory_h: &cut.memory_h,
+                features: &cut.features,
+                touch: cut.touch.clone(),
+                horizon_seconds: 1.0,
+                price_response: None,
+                market_support: &facts.support,
+                constraints: &facts.constraints,
+            };
+            let mut work = 2_000_000_usize;
+            let kernel = InventoryReview::live(&input, OPERATING_END, REVIEW, &mut work).unwrap();
+            let (initial, _) = InventoryReview::core_initial_joint_states(&cut, None, &mut work).unwrap();
+            assert_eq!(initial.len(), 1);
+            let ticker = facts.ticker.clone();
+            let condition = RepresentativeCondition {
+                economic_bbo_ticks: [ticker.bid, ticker.ask],
+                touch_atoms: Some([ticker.bid_quantity, ticker.ask_quantity]),
+                official_mark_exact_atoms: facts.mark.exact_atoms().unwrap(),
+                memory: cut.memory_h.iter().flatten().copied().map(Interval::point).collect(),
+                features: cut.features.iter().copied().map(Interval::point).collect(),
+            };
+            let background = kernel.economic_reference_review_from(
+                &cut, &input, initial[0].0, &condition, joint_fill::ReviewBoundary { scheduled_ns: REVIEW },
+                &mut EconomicPublicPartitions::default(), &mut work,
+            ).unwrap();
+            // Equal up to outward rounding of the two summation orders.
+            let close = |a: Interval, b: Interval| {
+                let near = |x: f64, y: f64| (x - y).abs() <= 1e-12 * x.abs().max(y.abs()).max(1.0);
+                assert!(near(a.lower, b.lower) && near(a.upper, b.upper), "inventory {inventory}: {a:?} {b:?}");
+            };
+            let (front, back) = (foreground.economics().unwrap(), background.economics().unwrap());
+            close(front.profit, back.profit);
+            close(front.running_risk, back.running_risk);
+            for (a, b) in front.resources.into_iter().zip(back.resources) {
+                close(a, b);
+            }
+            close(foreground.unresolved_probability, background.unresolved_probability);
+        }
     }
 }

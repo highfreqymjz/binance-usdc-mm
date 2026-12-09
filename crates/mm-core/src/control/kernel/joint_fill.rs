@@ -6,7 +6,7 @@ use crate::joint::control::OrderKey;
 use crate::control::{
     fill::FillMoments,
     interval::Interval,
-    terminal::{BookedFunding, TerminalFundingKind, book_funding},
+    terminal::BookedFunding,
     reward::{
         AccountingMark, CAPITAL_SECONDS, EconomicPrice, MakerFee, MixtureScratch,
         OperatingConstraints, REQUESTS, ValueVector, capital_money_seconds, economic_execution,
@@ -43,11 +43,18 @@ pub(crate) struct State {
     pub deferred: [Option<DeferredCommand>; 2],
     /// The known venue outcome and its clock, while the receipt is still owed.
     pub awaiting_receipt: [Option<AwaitingReceipt>; 2],
+    /// Decision-clock support of a command sent inside this propagation
+    /// (a released intent): its answer clock starts there. A command
+    /// already in flight at the opening cut is anchored by the Core cut.
+    pub sent_ns: [Option<[u64; 2]>; 2],
     /// Bid and ask fills since this propagation's initial cut.
     pub fills: [u64; 2],
     pub inventory: i64,
-    /// Latest settlement already included in path reward by venue kind.
-    pub booked_funding: [Option<BookedFunding>; 2],
+    /// Latest Regular Funding settlement already included in path reward.
+    /// Forward valuation models Regular Funding only (final design §2,
+    /// crypto-perpetual scope); realized Special cash stays with the
+    /// terminal and reconciliation boundaries.
+    pub booked_funding: Option<BookedFunding>,
     /// Capital-neutral cash accrued since the propagation's opening cut.
     /// Keeping it on each branch preserves its dependence on the continuing
     /// portfolio. Its interval includes conditional fees and Funding.
@@ -129,22 +136,21 @@ pub(crate) struct Fill {
     pub lots: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Change {
     /// Send one economic command and retain its intent until the receipt.
     Send { side: usize, command: PendingCommand },
+    /// A held intent that can no longer become a venue order (a Maker
+    /// intent released at or after the operating end), with its dependants.
+    Abandon { side: usize, command: u64 },
     /// Economic BBO successor. None retains the absence of identified X.
     EconomicBbo(Option<[i64; 2]>),
     /// Native-precision Official Mark in identified event order.
     OfficialMark { exact_atoms: i128 },
-    /// Settlement with its marked rate and price in venue precision.
-    FundingSettlement {
-        settlement_ms: u64, kind: TerminalFundingKind, rate_atoms: i128, mark_exact_atoms: i128,
-    },
     /// Fixed-inventory, fixed-Mark cash booked by the closing frontier of
     /// the settlement's actual time support.
     FundingRateSupport {
-        settlement_ms: u64, kind: TerminalFundingKind, window_ns: [u64; 2], rate: Interval,
+        settlement_ms: u64, window_ns: [u64; 2], rate: Interval,
     },
     /// Identified removal ahead of the working order at this passive level.
     RemoveAhead {
@@ -186,7 +192,7 @@ pub(crate) enum Change {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Effect {
     Reject,
     Cancel,
@@ -238,6 +244,21 @@ impl PendingCommand {
     }
 }
 
+/// Book one Regular Funding settlement on a path: identities strictly
+/// increase and clock supports do not overlap a prior booking.
+fn book_regular_funding(booked: &mut Option<BookedFunding>, payment: BookedFunding) -> Result<()> {
+    let [earliest_ns, latest_ns] = payment.time_support_ns;
+    if payment.settlement_ms == 0 || earliest_ns > latest_ns
+        || booked.is_some_and(|prior| {
+            prior.settlement_ms >= payment.settlement_ms || prior.time_support_ns[1] > earliest_ns
+        })
+    {
+        return Err("invalid or repeated Funding settlement identity or clock support".into());
+    }
+    *booked = Some(payment);
+    Ok(())
+}
+
 impl State {
     /// Apply one change outside a propagation, for successor producers
     /// that need the private coordinates a change leaves.
@@ -284,6 +305,13 @@ impl State {
         }
     }
 
+    /// Drop a held intent that can no longer be sent, with its dependants.
+    fn abandon_deferred(&mut self, side: usize) {
+        if let Some(waiting) = self.deferred[side].take() {
+            self.resolve_dependencies(waiting.command.id, false);
+        }
+    }
+
     fn resolve_dependencies(&mut self, predecessor: u64, confirmed: bool) {
         for side in 0..self.deferred.len() {
             let Some(deferred) = &mut self.deferred[side] else {
@@ -310,8 +338,9 @@ impl State {
     fn apply(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<Fill>> {
         let side = match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. }
-            | Change::FundingSettlement { .. } | Change::FundingRateSupport { .. } => return Ok(None),
+            | Change::FundingRateSupport { .. } => return Ok(None),
             Change::Send { side, .. }
+            | Change::Abandon { side, .. }
             | Change::RemoveAhead { side, .. }
             | Change::Serve { side, .. }
             | Change::ServeGeneration { side, .. }
@@ -339,7 +368,7 @@ impl State {
         }
         match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. }
-            | Change::FundingSettlement { .. } | Change::FundingRateSupport { .. } => unreachable!(),
+            | Change::FundingRateSupport { .. } => unreachable!(),
             Change::Send { command, .. } => {
                 let deferred = self.deferred[side]
                     .filter(|deferred| deferred.command.id == command.id);
@@ -358,6 +387,13 @@ impl State {
                     self.deferred[side] = None;
                 }
                 self.pending[side] = Some(command);
+                self.sent_ns[side] = Some(time_support);
+            }
+            Change::Abandon { command, .. } => {
+                if !self.deferred[side].is_some_and(|waiting| waiting.command.id == command) {
+                    return Err("joint abandoned intent is not held".into());
+                }
+                self.abandon_deferred(side);
             }
             Change::RemoveAhead { lots, .. } => {
                 if let Some(order) = order {
@@ -478,6 +514,7 @@ impl State {
                 };
                 if matches!(change, Change::Resolve { .. }) {
                     self.pending[side] = None;
+                    self.sent_ns[side] = None;
                     self.resolve_dependencies(command, outcome != CommandOutcome::Rejected);
                 } else {
                     self.awaiting_receipt[side] = Some(AwaitingReceipt {
@@ -496,6 +533,7 @@ impl State {
                     );
                 }
                 self.pending[side] = None;
+                self.sent_ns[side] = None;
                 self.awaiting_receipt[side] = None;
                 self.resolve_dependencies(command, receipt.outcome != CommandOutcome::Rejected);
             }
@@ -674,7 +712,7 @@ struct OpeningCondition {
     inventory: i64,
     economic_bbo_atoms: Option<[i64; 2]>,
     official_mark_exact_atoms: Option<i128>,
-    booked_funding: [Option<BookedFunding>; 2],
+    booked_funding: Option<BookedFunding>,
     trading_cash_change: TradingCashChange,
 }
 
@@ -788,6 +826,9 @@ pub(crate) struct PathEconomics<'a> {
     pub contract: &'a Contract,
     pub maker_fee: MakerFee,
     pub requests_at_cut: u32,
+    /// Prices of the scored reward: refinement expands first the unread
+    /// state whose suffix contributes most to the scored value width.
+    pub constraints: &'a OperatingConstraints,
     /// Conditional interval per unit unresolved probability for path
     /// economics after the current state through the stopping boundary. It
     /// must enclose every admissible Mark, fill, Funding, fee, risk,
@@ -844,13 +885,23 @@ impl UnresolvedPath {
     }
 }
 
-impl PathEconomics<'_> {
-    fn quantity_atoms(&self, lots: impl Into<i128>) -> Result<i64> {
+/// Per-event economic pricing shared by every joint consumer (#410
+/// primitives): the X move of held inventory with its pre-jump risk, a
+/// Maker execution against X at the venue fee, and the capital reserved
+/// by a private state.
+#[derive(Clone, Copy)]
+pub(crate) struct EventPricing<'a> {
+    pub contract: &'a Contract,
+    pub maker_fee: MakerFee,
+}
+
+impl EventPricing<'_> {
+    pub(crate) fn quantity_atoms(&self, lots: impl Into<i128>) -> Result<i64> {
         i64::try_from(lots.into() * i128::from(self.contract.units().lot))
             .map_err(|_| "joint quantity atoms overflow".into())
     }
 
-    fn price_move(
+    pub(crate) fn price_move(
         &self, value: &mut ValueVector, inventory: i64,
         from: Option<EconomicPrice>, to: Option<EconomicPrice>,
     ) -> Result<()> {
@@ -862,7 +913,7 @@ impl PathEconomics<'_> {
         Ok(())
     }
 
-    fn maker_execution(&self, price: Option<EconomicPrice>, fill: Fill) -> Result<(Interval, Interval)> {
+    pub(crate) fn maker_execution(&self, price: Option<EconomicPrice>, fill: Fill) -> Result<(Interval, Interval)> {
         let quantity = self.quantity_atoms(fill.lots)?;
         let limit = fill.price_ticks.checked_mul(self.contract.units().tick)
             .ok_or("joint Maker limit price overflow")?;
@@ -887,43 +938,18 @@ impl PathEconomics<'_> {
         ))
     }
 
-    fn reconcile_edge_profit(
-        &self, opening: &State, closing: &State, direct_x: Interval, net_cash: Interval,
-    ) -> Result<Interval> {
-        if opening.inventory == closing.inventory
-            && opening.economic_bbo_atoms == closing.economic_bbo_atoms
-            && opening.official_mark_exact_atoms == closing.official_mark_exact_atoms
-            && direct_x == Interval::point(0.0) && net_cash == Interval::point(0.0)
-        {
-            return Ok(direct_x);
-        }
-        let cut = |state: &State| -> Result<_> {
-            let position = self.quantity_atoms(state.inventory)?;
-            let mark = AccountingMark::from_exact_atoms(state.official_mark_exact_atoms
-                .ok_or("Unknown: joint path lacks Official Mark for wealth reconciliation")?)?;
-            Ok((
-                mark.inventory_value(self.contract, position)?,
-                inventory_basis(self.contract, position, state.economic_price()?, Some(mark))?,
-            ))
-        };
-        let (opening_marked, opening_basis) = cut(opening)?;
-        let (closing_marked, closing_basis) = cut(closing)?;
-        let marked = wealth_change(opening_marked, closing_marked, net_cash)?;
-        reconcile_wealth_change(direct_x, marked, opening_basis, closing_basis)
-    }
-
-    fn hold(&self, state: &State, margin_mark: i64, seconds: Interval) -> Result<ValueVector> {
+    pub(crate) fn hold(&self, state: &State, margin_mark: i64, seconds: Interval, at_ns: u64) -> Result<ValueVector> {
         // On an identified path, actual working orders reserve economic
         // capital. The effect transition changes that set even while its
         // receipt is pending. Hard admission separately covers all reachable
         // old and replacement generations.
-        let capital = self.capital_atoms(state, margin_mark)?;
+        let capital = self.capital_atoms(state, margin_mark, at_ns)?;
         let mut value = ValueVector::zero();
         value.resources[CAPITAL_SECONDS] = capital_money_seconds(self.contract, capital, seconds)?;
         Ok(value)
     }
 
-    fn capital_atoms(&self, state: &State, margin_mark: i64) -> Result<i128> {
+    pub(crate) fn capital_atoms(&self, state: &State, margin_mark: i64, at_ns: u64) -> Result<i128> {
         let position = self.quantity_atoms(state.inventory)?;
         let mut capital = economic_margin_atoms(
             self.contract,
@@ -942,7 +968,7 @@ impl PathEconomics<'_> {
                     side,
                     self.quantity_atoms(lots)?,
                     price,
-                    state.time,
+                    at_ns,
                 )
             };
             let working = state.orders[side_index]
@@ -971,6 +997,57 @@ impl PathEconomics<'_> {
         Ok(capital)
     }
 
+}
+
+impl PathEconomics<'_> {
+    fn pricing(&self) -> EventPricing<'_> {
+        EventPricing { contract: self.contract, maker_fee: self.maker_fee }
+    }
+
+    fn quantity_atoms(&self, lots: impl Into<i128>) -> Result<i64> {
+        self.pricing().quantity_atoms(lots)
+    }
+
+    fn price_move(
+        &self, value: &mut ValueVector, inventory: i64,
+        from: Option<EconomicPrice>, to: Option<EconomicPrice>,
+    ) -> Result<()> {
+        self.pricing().price_move(value, inventory, from, to)
+    }
+
+    fn maker_execution(&self, price: Option<EconomicPrice>, fill: Fill) -> Result<(Interval, Interval)> {
+        self.pricing().maker_execution(price, fill)
+    }
+
+    fn reconcile_edge_profit(
+        &self, opening: &State, closing: &State, direct_x: Interval, net_cash: Interval,
+    ) -> Result<Interval> {
+        if opening.inventory == closing.inventory
+            && opening.economic_bbo_atoms == closing.economic_bbo_atoms
+            && opening.official_mark_exact_atoms == closing.official_mark_exact_atoms
+            && direct_x == Interval::point(0.0) && net_cash == Interval::point(0.0)
+        {
+            return Ok(direct_x);
+        }
+        let cut = |state: &State| -> Result<_> {
+            let position = self.quantity_atoms(state.inventory)?;
+            let mark = AccountingMark::from_exact_atoms(state.official_mark_exact_atoms
+                .ok_or("Unknown: joint path lacks Official Mark for wealth reconciliation")?)?;
+            Ok((
+                mark.inventory_value(self.contract, position)?,
+                inventory_basis(self.contract, position, state.economic_price()?, Some(mark))?,
+            ))
+        };
+        let (opening_marked, opening_basis) = cut(opening)?;
+        let (closing_marked, closing_basis) = cut(closing)?;
+        let marked = wealth_change(opening_marked, closing_marked, net_cash)?;
+        reconcile_wealth_change(direct_x, marked, opening_basis, closing_basis)
+    }
+
+    fn hold(&self, state: &State, margin_mark: i64, seconds: Interval) -> Result<ValueVector> {
+        self.pricing().hold(state, margin_mark, seconds, state.time)
+    }
+
     fn tail_value(&self, state: &State, path: UnresolvedPath) -> Result<ValueVector> {
         let value = (self.unresolved_tail)(state, path)?;
         value.validate()?;
@@ -986,11 +1063,6 @@ impl PathEconomics<'_> {
     ) -> Result<()> {
         *total = total.add(&self.tail_value(state, path)?.scale(mass)?)?;
         Ok(())
-    }
-
-    fn funding_cash(&self, inventory: i64, rate_atoms: i128, mark_exact_atoms: i128) -> Result<Interval> {
-        AccountingMark::from_exact_atoms(mark_exact_atoms)?
-            .settled_funding_cash(self.contract, self.quantity_atoms(inventory)?, rate_atoms)
     }
 
     fn funding_cash_support(&self, inventory: i64, rate: Interval, mark_exact_atoms: i128) -> Result<Interval> {
@@ -1604,6 +1676,57 @@ pub(crate) fn economic_review_from(
 type FrontierKey = (u64, u64, usize, State, Option<StopReason>);
 type PathMass = (f64, Option<Interval>);
 
+/// Expansion order of the economic frontier (#407 K3 refinement): a state's
+/// share of the value width if it stopped unread now, its probability upper
+/// bound times the width of its scored tail. Stopped states record at once;
+/// a state with no finite tail is expanded before any finite one. Ties keep
+/// the time order. Without economics every state ranks equal, which is the
+/// time order.
+#[derive(Clone, Copy, PartialEq)]
+struct Refinement(f64);
+
+impl Eq for Refinement {}
+
+impl PartialOrd for Refinement {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Refinement {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+type Refinements = std::collections::BinaryHeap<(Refinement, std::cmp::Reverse<FrontierKey>)>;
+
+fn refinement(
+    key: &FrontierKey,
+    bound: Option<Interval>,
+    economics: Option<&PathEconomics<'_>>,
+    stopping: Stopping,
+) -> Refinement {
+    let (last, first, _, state, reason) = key;
+    if reason.is_some() {
+        return Refinement(f64::INFINITY);
+    }
+    let (Some(model), Some(bound)) = (economics, bound) else {
+        return Refinement(0.0);
+    };
+    let width = stopping.unresolved(StopReason::BudgetTail, [*first, *last])
+        .ok_or_else(|| "unread joint path has no budget stop".into())
+        .and_then(|path| model.tail_value(state, path))
+        .and_then(|tail| model.constraints.score(&tail))
+        .map(|score| score.upper - score.lower);
+    match width {
+        // A tail that cannot be priced must not be left unread.
+        Err(_) => Refinement(f64::INFINITY),
+        Ok(width) if !width.is_finite() => Refinement(f64::INFINITY),
+        Ok(width) => Refinement(bound.upper.max(0.0) * width.max(0.0)),
+    }
+}
+
 /// Retain every state that has not yet been expanded after a resource stop.
 /// The tail callback supplies a value enclosure for the unobserved suffix.
 /// No probability is discarded or renormalized.
@@ -1686,11 +1809,16 @@ fn propagate_until(
     work: &mut dyn SolverWork,
 ) -> Result<TerminalLaw> {
     let horizon = stopping.horizon();
-    // Chronological by cell. Successive events within a single cell
-    // use successive layers; all predecessors of a layer are processed
-    // before moving on. This keeps the actual duration continuous even
-    // when two events share one nanosecond panel.
+    // Keys are chronological by cell. Successive events within a single
+    // cell use successive layers, which keeps the actual duration
+    // continuous even when two events share one nanosecond panel. States
+    // are expanded in `Refinement` order: equal keys merge exactly while
+    // both are unread, and a state reached again after its expansion is
+    // expanded again with the new mass. Every recorded quantity is linear
+    // in the incoming mass, so the order changes only which states the
+    // resource stop leaves unread.
     let mut frontier = BTreeMap::<FrontierKey, PathMass>::new();
+    let mut refinements = Refinements::new();
     let add_mass = |held: &mut (f64, Option<Interval>), point, bound: Option<Interval>| -> Result<()> {
         held.0 += point;
         if let Some(bound) = bound {
@@ -1793,7 +1921,8 @@ fn propagate_until(
         value
     });
     let initial_admission = work.charge(initial.len())
-        .and_then(|()| reserve_solver_items::<(FrontierKey, PathMass)>(work, initial.len()));
+        .and_then(|()| reserve_solver_items::<(FrontierKey, PathMass)>(work, initial.len()))
+        .and_then(|()| reserve_solver_items::<(Refinement, std::cmp::Reverse<FrontierKey>)>(work, initial.len()));
     if let Err(error) = initial_admission {
         if economics.is_none() || !solver_resource_exhausted(&error.to_string()) {
             return Err(error);
@@ -1842,10 +1971,17 @@ fn propagate_until(
             continue;
         }
         let reason = stopping.at(&state, true);
-        let entry = frontier.entry((state.time, state.time, 0, state, reason));
-        add_mass(entry.or_default(), mass, bound)?;
+        let key = (state.time, state.time, 0, state, reason);
+        let slot = frontier.entry(key).or_default();
+        add_mass(slot, mass, bound)?;
+        let merged = slot.1;
+        refinements.push((refinement(&key, merged, economics, stopping), std::cmp::Reverse(key)));
     }
-    while let Some((key, path_mass)) = frontier.pop_first() {
+    loop {
+        // A merged state is queued again at its larger mass; a stale entry
+        // finds its state already expanded.
+        let Some((_, std::cmp::Reverse(key))) = refinements.pop() else { break };
+        let Some(path_mass) = frontier.remove(&key) else { continue };
         let ((incoming_last, incoming_first, layer, state, reason), (mass, mass_bound)) =
             (key, path_mass);
         let time_support = [incoming_first, incoming_last];
@@ -1949,6 +2085,7 @@ fn propagate_until(
             })
             .and_then(|()| reserve_tail_mixture(group_count, work))
             .and_then(|()| reserve_solver_items::<(FrontierKey, PathMass)>(work, rows.len()))
+            .and_then(|()| reserve_solver_items::<(Refinement, std::cmp::Reverse<FrontierKey>)>(work, rows.len()))
             .and_then(|()| reserve_solver_items::<(State, f64)>(work, rows.len()))
             .and_then(|()| reserve_solver_items::<((State, StopReason, [u64; 2]), Interval)>(work, rows.len()));
         if let Err(error) = preflight {
@@ -2050,8 +2187,9 @@ fn propagate_until(
                 let tail = model.tail_value(&state, path)?;
                 record_tail(public_parent, probability, tail)?;
                 unresolved_probability = unresolved_probability.add(bound)?.probability()?;
-                let entry = frontier.entry((last, first, 0, next, Some(reason)));
-                add_mass(entry.or_default(), 0.0, Some(bound))?;
+                let key = (last, first, 0, next, Some(reason));
+                add_mass(frontier.entry(key).or_default(), 0.0, Some(bound))?;
+                refinements.push((Refinement(f64::INFINITY), std::cmp::Reverse(key)));
                 continue;
             }
             if has_unresolved {
@@ -2095,7 +2233,7 @@ fn propagate_until(
                     continue;
                 }
                 if let Change::FundingRateSupport {
-                    settlement_ms, kind, window_ns: [earliest_ns, latest_ns], rate,
+                    settlement_ms, window_ns: [earliest_ns, latest_ns], rate,
                 } = change {
                     let (Some(model), Some(edge), Some(mark)) = (economics, &mut edge, next.official_mark_exact_atoms) else {
                         return Err("Funding rate support requires a conditional Official Mark".into());
@@ -2105,27 +2243,11 @@ fn propagate_until(
                     {
                         return Err("invalid joint Funding settlement window".into());
                     }
-                    book_funding(&mut next.booked_funding, kind, BookedFunding {
+                    book_regular_funding(&mut next.booked_funding, BookedFunding {
                         settlement_ms,
                         time_support_ns: [earliest_ns, latest_ns],
                     })?;
                     let cash = model.funding_cash_support(next.inventory, rate, mark)?;
-                    edge.profit = edge.profit.add(cash)?;
-                    edge_cash = edge_cash.add(cash)?;
-                    continue;
-                }
-                if let Change::FundingSettlement { settlement_ms, kind, rate_atoms, mark_exact_atoms } = change {
-                    let (Some(model), Some(edge)) = (economics, &mut edge) else {
-                        return Err("marked Funding settlement requires joint economic accounting".into());
-                    };
-                    if !timed_atom {
-                        return Err("marked Funding settlement requires an identified clock atom".into());
-                    }
-                    book_funding(&mut next.booked_funding, kind, BookedFunding {
-                        settlement_ms,
-                        time_support_ns: [row.time; 2],
-                    })?;
-                    let cash = model.funding_cash(next.inventory, rate_atoms, mark_exact_atoms)?;
                     edge.profit = edge.profit.add(cash)?;
                     edge_cash = edge_cash.add(cash)?;
                     continue;
@@ -2162,8 +2284,11 @@ fn propagate_until(
             } else {
                 0
             };
-            let entry = frontier.entry((last, first, next_layer, next, reason));
-            add_mass(entry.or_default(), weight, weight_bound)?;
+            let key = (last, first, next_layer, next, reason);
+            let slot = frontier.entry(key).or_default();
+            add_mass(slot, weight, weight_bound)?;
+            let merged = slot.1;
+            refinements.push((refinement(&key, merged, economics, stopping), std::cmp::Reverse(key)));
         }
         if has_unresolved {
             let mut suffix = conditional_tail_value(&tail_branches, &mut tail_scratch)?;
@@ -2213,10 +2338,18 @@ pub(super) mod tests {
             pending: [None; 2],
             deferred: [None; 2],
             awaiting_receipt: [None; 2],
+            sent_ns: [None; 2],
             fills: [0; 2],
             inventory: 0,
-            booked_funding: [None; 2],
+            booked_funding: None,
             trading_cash_change: TradingCashChange::default(),
+        }
+    }
+
+    pub(crate) fn test_constraints() -> OperatingConstraints {
+        OperatingConstraints {
+            running_risk: 0.0,
+            resources: vec![0.0; crate::control::reward::RESOURCE_DIMENSIONS.len()],
         }
     }
 
@@ -2270,6 +2403,7 @@ pub(super) mod tests {
             contract: &contract,
             maker_fee: MakerFee::new(&contract, opening_time).unwrap(),
             requests_at_cut: 0,
+            constraints: &test_constraints(),
             unresolved_tail: &|_, _| Err("unexpected unidentified path".into()),
         };
         let initial = State {
@@ -2310,6 +2444,58 @@ pub(super) mod tests {
         assert!(jump_then_fill.profit.contains(1.4));
         assert!(fill_then_jump.running_risk.contains(1.0));
         assert_eq!(jump_then_fill.running_risk, Interval::point(0.0));
+    }
+
+    #[test]
+    fn refinement_expands_the_widest_unread_suffix_first() {
+        let contract = test_contract();
+        let opening_time = 1_000_000;
+        let end_time = opening_time + 1;
+        let mark = crate::facts::OfficialMark::from_venue(100, 0, 0, opening_time).unwrap();
+        // One unread state has a wide suffix, the other a narrow one.
+        let tail = |state: &State, _: UnresolvedPath| -> Result<ValueVector> {
+            let width = if state.economic_bbo_atoms == Some([100, 101]) { 10.0 } else { 0.1 };
+            let mut value = ValueVector::zero();
+            value.profit = Interval::new(-width, width)?;
+            Ok(value)
+        };
+        let economics = PathEconomics {
+            contract: &contract,
+            maker_fee: MakerFee::new(&contract, opening_time).unwrap(),
+            requests_at_cut: 0,
+            constraints: &test_constraints(),
+            unresolved_tail: &tail,
+        };
+        let held = |bid| State {
+            time: opening_time,
+            economic_bbo_atoms: Some([bid, 101]),
+            official_mark_exact_atoms: Some(mark.exact_atoms().unwrap()),
+            orders: [None; 2],
+            inventory: 1,
+            ..start()
+        };
+        let half = || ConditionalMass::from_estimate(0.5, Interval::point(0.5)).unwrap();
+        let mut found = false;
+        for budget in 0..10_000usize {
+            let mut work = budget;
+            let law = economic_review_from(
+                [(held(99), half()), (held(100), half())],
+                end_time,
+                ReviewBoundary { scheduled_ns: end_time },
+                |state, _, _, _| Ok(vec![Event { mass: 1.0, time: state.time + 1, market: 0, changes: Vec::new() }.into()]),
+                &economics,
+                &mut work,
+            ).unwrap();
+            // The first budget that reads one of the two states reads the
+            // wide one and leaves only the narrow suffix unread.
+            if law.unresolved_probability.upper > 0.0 && law.unresolved_probability.upper < 0.75 {
+                let profit = law.economics().unwrap().profit;
+                assert!(profit.upper - profit.lower < 0.2, "{profit:?}");
+                found = true;
+                break;
+            }
+        }
+        assert!(found);
     }
 
     #[test]
@@ -2584,6 +2770,7 @@ pub(super) mod tests {
             contract: &contract,
             maker_fee: MakerFee::new(&contract, opening_time).unwrap(),
             requests_at_cut: 0,
+            constraints: &test_constraints(),
             unresolved_tail: &|_, _| Err("unexpected unidentified path".into()),
         };
         let mut order = start().orders[0].unwrap();

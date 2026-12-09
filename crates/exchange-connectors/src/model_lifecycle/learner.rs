@@ -118,6 +118,19 @@ struct MarketStatistics {
     /// millisecond (`trade_through_ms`), so they span no more than that
     /// connection's delivery of one Mark interval and one publication lag.
     pending_shifts: VecDeque<(u64, [Option<bool>; 2])>,
+    /// The signed best bid and ask changes (price atoms, 0 for an unchanged
+    /// side) of each waiting change, in lockstep with `pending_shifts`.
+    /// Empty for changes recorded by a checkpoint before this field: those
+    /// are counted with an unresolved mark.
+    #[serde(default)]
+    pending_shift_changes: VecDeque<[i64; 2]>,
+    /// The joint law of a touch shift's marks: per observed (bid change,
+    /// ask change) in price atoms, the frames that shifted by it, sorted.
+    #[serde(default)]
+    touch_shift_marks: Vec<([i64; 2], u64)>,
+    /// Shift frames whose changes were not retained.
+    #[serde(default)]
+    touch_shift_unresolved: u64,
     /// Exchange milliseconds of the trades not yet behind the quote stream;
     /// every committed quote passes those before it.
     trade_ms: VecDeque<u64>,
@@ -341,6 +354,7 @@ impl MarketStatistics {
         {
             self.last_ticker = None;
             self.pending_shifts.clear();
+            self.pending_shift_changes.clear();
             self.trade_ms.clear();
             self.trade_connection = None;
             self.trade_event_ms = None;
@@ -393,8 +407,9 @@ impl MarketStatistics {
                     // belong to no trade, those in it to this one.
                     while let Some((shift_ms, sides)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= ms) {
                         self.pending_shifts.pop_front();
+                        let changes = self.pop_shift_changes();
                         if shift_ms < ms {
-                            self.count_shift(sides);
+                            self.count_shift(sides, changes);
                         }
                     }
                     if self.trade_ms.back() != Some(&ms) {
@@ -404,6 +419,7 @@ impl MarketStatistics {
                 // A trade without its exchange time attributes nothing.
                 None => {
                     self.pending_shifts.clear();
+                    self.pending_shift_changes.clear();
                     self.trade_ms.clear();
                 }
             }
@@ -412,7 +428,8 @@ impl MarketStatistics {
         if let Some(through) = self.trade_through_ms() {
             while let Some((_, sides)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= through) {
                 self.pending_shifts.pop_front();
-                self.count_shift(sides);
+                let changes = self.pop_shift_changes();
+                self.count_shift(sides, changes);
             }
         }
         let Some(ticker) = after.last_ticker.as_ref().filter(|ticker| {
@@ -430,6 +447,7 @@ impl MarketStatistics {
                 (ticker.bid != last.bid).then_some(ticker.bid > last.bid),
                 (ticker.ask != last.ask).then_some(ticker.ask < last.ask),
             ];
+            let changes = [ticker.bid - last.bid, ticker.ask - last.ask];
             // The quote stream is at its own exchange time: trades before it
             // can no longer share a later change.
             if let Some(ms) = frame_ms {
@@ -445,8 +463,12 @@ impl MarketStatistics {
                         } else if self.trade_ms.front().is_some_and(|trade| *trade > ms)
                             || self.trade_through_ms().is_some_and(|through| ms <= through)
                         {
-                            self.count_shift(sides);
+                            self.count_shift(sides, Some(changes));
                         } else {
+                            // The change deque is aligned to the back of the
+                            // waiting shifts: a checkpoint before the change
+                            // field leaves only its own older shifts without one.
+                            self.pending_shift_changes.push_back(changes);
                             self.pending_shifts.push_back((ms, sides));
                         }
                     }
@@ -466,12 +488,29 @@ impl MarketStatistics {
         Some(self.trade_event_ms?.saturating_sub(self.trade_lag_ms?).saturating_sub(1))
     }
 
-    fn count_shift(&mut self, sides: [Option<bool>; 2]) {
+    /// The changes of the waiting shift just popped, when retained in
+    /// lockstep: the change deque is aligned to the back of the shifts.
+    fn pop_shift_changes(&mut self) -> Option<[i64; 2]> {
+        if self.pending_shift_changes.len() > self.pending_shifts.len() {
+            self.pending_shift_changes.pop_front()
+        } else {
+            None
+        }
+    }
+
+    fn count_shift(&mut self, sides: [Option<bool>; 2], changes: Option<[i64; 2]>) {
         for (side, improved) in sides.into_iter().enumerate() {
             if let Some(improved) = improved {
                 self.touch_shifts[side] += 1;
                 self.touch_shift_up[side] += u64::from(improved);
             }
+        }
+        match changes {
+            Some(changes) => match self.touch_shift_marks.binary_search_by_key(&changes, |entry| entry.0) {
+                Ok(index) => self.touch_shift_marks[index].1 += 1,
+                Err(index) => self.touch_shift_marks.insert(index, (changes, 1)),
+            },
+            None => self.touch_shift_unresolved += 1,
         }
     }
 }
@@ -546,6 +585,35 @@ impl TouchEvidence {
 #[cfg(test)]
 mod touch_evidence_tests {
     use super::TouchEvidence;
+
+    /// The joint shift-mark table keeps each frame's (bid, ask) change
+    /// once, sorted, beside the per-side counts; a waiting change from a
+    /// checkpoint without the change field is counted unresolved, and the
+    /// lockstep deque stays aligned to the back of the waiting shifts.
+    #[test]
+    fn shift_frames_keep_their_joint_marks() {
+        let mut statistics = super::MarketStatistics::default();
+        statistics.count_shift([Some(true), None], Some([10, 0]));
+        statistics.count_shift([Some(false), Some(false)], Some([-10, 10]));
+        statistics.count_shift([Some(true), None], Some([10, 0]));
+        assert_eq!(statistics.touch_shift_marks, vec![([-10, 10], 1), ([10, 0], 2)]);
+        assert_eq!(statistics.touch_shifts, [3, 1]);
+        assert_eq!(statistics.touch_shift_up, [2, 0]);
+        // An old checkpoint: one waiting shift without its change.
+        statistics.pending_shifts.push_back((5, [None, Some(true)]));
+        statistics.pending_shifts.push_back((6, [Some(true), None]));
+        statistics.pending_shift_changes.push_back([10, 0]);
+        statistics.pending_shifts.pop_front();
+        let first = statistics.pop_shift_changes();
+        assert_eq!(first, None);
+        statistics.count_shift([None, Some(true)], first);
+        statistics.pending_shifts.pop_front();
+        let second = statistics.pop_shift_changes();
+        assert_eq!(second, Some([10, 0]));
+        statistics.count_shift([Some(true), None], second);
+        assert_eq!(statistics.touch_shift_unresolved, 1);
+        assert_eq!(statistics.touch_shift_marks, vec![([-10, 10], 1), ([10, 0], 3)]);
+    }
 
     #[test]
     fn later_counts_refute_touch_laws_only_beyond_their_sampling_error() {
@@ -1491,6 +1559,8 @@ impl ExecutionStatistics {
                 exposure_seconds: self.exposure_seconds,
                 touch_shifts: market.touch_shifts,
                 touch_shift_up: market.touch_shift_up,
+                touch_shift_marks: market.touch_shift_marks.clone(),
+                touch_shift_unresolved: market.touch_shift_unresolved,
                 touch_exposure_seconds: exposure,
                 tracked_orders: self.tracked_orders,
                 through,

@@ -450,6 +450,10 @@ mod memory_tests {
     }
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Own-order lifecycle evidence the execution law rests on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -466,6 +470,14 @@ pub struct ExecutionEvidence {
     /// aggregate trade, per side, and the covered seconds they were counted on.
     pub touch_shifts: [u64; 2],
     pub touch_shift_up: [u64; 2],
+    /// The joint law of a touch shift's marks over the same exposure: per
+    /// (best bid change, best ask change) in price atoms, the shift frames
+    /// with it, sorted; a frame changes at least one side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touch_shift_marks: Vec<([i64; 2], u64)>,
+    /// Shift frames whose changes were not retained (earlier evidence).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub touch_shift_unresolved: u64,
     pub touch_exposure_seconds: f64,
     pub tracked_orders: u64,
     pub through: Watermark,
@@ -1034,6 +1046,8 @@ impl ExecutionLaw {
             && self.same_command_parameters(other)
             && self.evidence.touch_shifts == other.evidence.touch_shifts
             && self.evidence.touch_shift_up == other.evidence.touch_shift_up
+            && self.evidence.touch_shift_marks == other.evidence.touch_shift_marks
+            && self.evidence.touch_shift_unresolved == other.evidence.touch_shift_unresolved
             && self.evidence.touch_exposure_seconds == other.evidence.touch_exposure_seconds
     }
 
