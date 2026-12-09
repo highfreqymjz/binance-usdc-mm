@@ -1641,3 +1641,81 @@ impl Model {
         self.market.model_time(at_ns)
     }
 }
+
+/// Test support only (`cfg(test)` here, the `test-fixtures` feature for the
+/// dev-dependencies of other crates; never a production path): the smallest
+/// model that passes `Model::validate`. Its market law has the two
+/// aggressor channels with no excitation and an intercept baseline, its
+/// execution law no evidence beyond the cut (every learned component
+/// Unknown), and its support every spread and Mark. Callers adjust the
+/// public fields they test. Kept in step with `Model` by its owner (A6).
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Model {
+    pub fn test_minimal(contract_sha256: String, time_origin_ns: u64, expires_ns: u64, through: Watermark) -> Result<Self> {
+        use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
+        let channel = |kind| Channel {
+            kind, cap: 1.0, weights: vec![0.0], mark_scale: 1.0,
+            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0 },
+        };
+        let parameters = Parameters {
+            beta: vec![1.0],
+            excitation: vec![vec![vec![0.0]; 2]; 2],
+            channels: vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)],
+        };
+        let parameters_sha256 = crate::joint::controller::fingerprint(&parameters)?;
+        let market = MarketLaw {
+            time_origin_ns,
+            instrument: "TEST".into(),
+            conditional_exposure: ConditionalExposureEvidence::empty(parameters_sha256.clone(), through.clone()),
+            parameters,
+            parameters_sha256,
+            features: vec![MarketFeature::Intercept],
+            trained_through: through.clone(),
+            qualification: None,
+            memory_initialization: None,
+            memory_initialization_bound: None,
+        };
+        let execution = ExecutionLaw {
+            service: ConditionalServiceLaw::default(),
+            queue_removal: None,
+            price_residual: FillPriceResidualLaw::ZERO,
+            fee_residual: FeeResidualLaw::ZERO,
+            confirmation_latency: None,
+            disposal_depth: None,
+            touch_depth: None,
+            report_delay: None,
+            evidence: ExecutionEvidence {
+                attempts: 0, fills: 0, partial_fills: 0, cancels: 0, rejections: 0,
+                exposure_seconds: 0.0, touch_shifts: [0; 2], touch_shift_up: [0; 2],
+                touch_shift_marks: Vec::new(), touch_shift_unresolved: 0,
+                touch_exposure_seconds: 0.0, tracked_orders: 0, through: through.clone(),
+            },
+        };
+        let support = MarketSupport {
+            minimum_spread_ticks: 1,
+            maximum_spread_ticks: i64::MAX / 2,
+            minimum_mark_ticks: 1,
+            maximum_mark_ticks: i64::MAX / 2,
+            maximum_market_age_ns: u64::MAX,
+            maximum_order_lots: i64::MAX / 2,
+            maximum_inventory_lots: i64::MAX / 2,
+        };
+        let model = Self::new(contract_sha256, market, execution, support, expires_ns, through);
+        model.validate()?;
+        Ok(model)
+    }
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+
+    /// The minimal model validates and has an identity.
+    #[test]
+    fn the_minimal_model_validates() {
+        let through = Watermark { sequence: 1, chain_sha256: "0".repeat(64) };
+        let model = Model::test_minimal("a".repeat(64), 1_000, 2_000_000_000, through).unwrap();
+        model.validate().unwrap();
+        assert!(is_sha256(&model.sha256().unwrap()));
+    }
+}

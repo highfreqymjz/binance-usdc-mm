@@ -11,12 +11,19 @@
 //!   B(a) = A(a) − ε(a),
 //!
 //! E_V the span error of the values read (tails, interpolation), e the
-//! staged phase posteriors' truncation mass, r the half width of the
+//! total-variation bound of the staged law's probability compression (the
+//! phase posteriors' truncation: a probability, e·span = L1·span/2 in
+//! USDC), r the half width of the
 //! immediate reward's enclosure, u the unit roundoff. Among every valued
 //! plan the one of largest positive B is chosen, ties to the first in the
 //! enumeration's stable legal order; with none, a0 (Keep/Wait). ε is
 //! numerical only: the reward enclosures of the model are not an
 //! approximation of it (`publication::ReleasedPiece::enclosure`).
+//!
+//! S_a is the weighted joint support `StageCut` builds from the cut's
+//! FIFO and command-phase beliefs, shared by every plan; the reader merges
+//! equal value leaves into one projection weight, so Q integrates the
+//! Trader's conditional belief before B is maximized over plans.
 //!
 //! `score`, `advantage` and `choose` are pure: the reference policy of the
 //! release (A2) scores its proposals with the same functions.
@@ -102,20 +109,28 @@ impl Valued {
     }
 }
 
-/// a* (§2): among the valued plans after the baseline (index 0), the
-/// first, in the enumeration's stable legal order, of the largest
-/// positive B; None: the baseline. Every plan's B is computed before the
-/// largest is taken: a plan whose error leaves its B nonpositive never
-/// blocks another plan's positive B.
-pub(crate) fn choose(valued: &[Valued]) -> Option<usize> {
+/// The selection rule of §2, shared by the live decision and the
+/// release's reference reactions: given each candidate's (A, ε) against
+/// the same baseline, in a stable legal order, the index of the first
+/// candidate of the largest positive B = A − ε; None: the baseline stands.
+/// Every B is computed before the largest is taken, so a candidate whose
+/// error leaves its B nonpositive never blocks another's positive B; ties
+/// go to the earlier candidate; a NaN B is never positive. Pure.
+pub(crate) fn choose_by_advantage(items: impl IntoIterator<Item = (f64, f64)>) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
-    for (index, plan) in valued.iter().enumerate().skip(1) {
-        let bound = plan.bound();
+    for (index, (advantage, error)) in items.into_iter().enumerate() {
+        let bound = advantage - error;
         if bound > 0.0 && best.is_none_or(|(_, top)| bound > top) {
             best = Some((index, bound));
         }
     }
     best.map(|(index, _)| index)
+}
+
+/// a* (§2) over the valued plans of a decision, the baseline at index 0
+/// (`choose_by_advantage` over the plans after it).
+pub(crate) fn choose(valued: &[Valued]) -> Option<usize> {
+    choose_by_advantage(valued.iter().skip(1).map(|plan| (plan.advantage, plan.error))).map(|index| index + 1)
 }
 
 /// What became of one side's passive prices in the enumeration.
@@ -634,10 +649,12 @@ pub(crate) fn exposure(
 }
 
 /// The least advantage interval over the inventories of an unbooked
-/// support (§2: an unidentified state coordinate, not a parameter
-/// enclosure): its lower end is the least B, its upper end the least
-/// A + ε, returned as (A, ε) whose B never exceeds the least B. One
-/// inventory keeps its own (A, ε).
+/// support: an authoritative interval with no law in the economic model
+/// (the possible fills of independent protective reductions), not a
+/// conditional belief of the Trader, which `stage` integrates instead.
+/// Its lower end is the least B, its upper end the least A + ε, returned
+/// as (A, ε) whose B never exceeds the least B. One inventory keeps its
+/// own (A, ε).
 pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
     match bounds {
         [] => Err("no valuation of the plan".into()),
@@ -944,6 +961,11 @@ mod tests {
         assert_eq!(choose(&plans), Some(1));
         let nan = [valued(baseline(), 0.0, 0.0), valued(joint(vec![bid(99)]), f64::NAN, 0.0)];
         assert_eq!(choose(&nan), None);
+        // The rule alone, with no candidates: the reference reactions'.
+        assert_eq!(choose_by_advantage([(0.0030, 0.0040), (0.0020, 0.0001)]), Some(1));
+        assert_eq!(choose_by_advantage([(0.0020, 0.0001), (0.0020, 0.0001)]), Some(0));
+        assert_eq!(choose_by_advantage([(0.0001, 0.0001), (f64::NAN, 0.0), (-0.001, 0.0)]), None);
+        assert_eq!(choose_by_advantage(std::iter::empty()), None);
     }
 
     /// §8 positive opportunity (X = 100, bid 99.99 / ask 100.01): with

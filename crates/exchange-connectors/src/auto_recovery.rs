@@ -103,7 +103,12 @@ pub struct LightPolicy {
 /// The longest `LightPolicy::full_valid_ms`: account history, fees and
 /// funding are re-read at least every 15 minutes.
 pub const MAXIMUM_FULL_VALID_MS: u64 = 15 * 60_000;
-/// The longest `LightPolicy::commission_refresh_ms`.
+/// The longest `LightPolicy::commission_refresh_ms`. Like
+/// `MAXIMUM_FULL_VALID_MS`, an operations bound on a configured re-read
+/// interval (how stale the booked fee rate may be at most), not a decision,
+/// model or publication number: the actual fee of every fill is booked from
+/// the account's execution reports, so this bounds only the pre-trade
+/// estimate's age.
 pub const MAXIMUM_COMMISSION_REFRESH_MS: u64 = 24 * 3_600_000;
 impl Policy {
     pub fn validate(&self) -> Result<()> {
@@ -162,16 +167,11 @@ impl LightPolicy {
         Ok(())
     }
 }
-/// The fewest `query` requests one recovery cycle sends (`Recovery::step`):
-/// instruments, account and positions before and after, open orders, at
-/// least one history page each of orders, fills and cash, and the mark;
-/// Binance adds the account and symbol configuration, and the commission
-/// rate when a fee schedule is bound. Order lookups and further history
-/// pages come on top.
-pub fn minimum_queries_per_cycle(binding: &Binding) -> u64 {
-    FULL_QUERIES_WITHOUT_COMMISSION + u64::from(reads_commission(binding))
-}
-/// `minimum_queries_per_cycle` without the commission read.
+/// The fewest `query` requests one recovery cycle sends (`Recovery::step`)
+/// without the commission read: instruments, account and positions before
+/// and after, open orders, at least one history page each of orders, fills
+/// and cash, and the mark; Binance adds the account and symbol
+/// configuration. Order lookups and further history pages come on top.
 pub const FULL_QUERIES_WITHOUT_COMMISSION: u64 = 14;
 /// Whether full cycles read the account's commission rate (Binance with a
 /// bound fee schedule).

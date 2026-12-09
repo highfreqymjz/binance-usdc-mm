@@ -114,6 +114,11 @@ pub struct Timings {
     pub consume_maximum_ns: u64,
     pub market_recovery_last_ns: Option<u64>,
     pub market_recovery_maximum_ns: u64,
+    /// Journal encoding of the last and the largest control snapshot
+    /// installed (bytes): what each model/control switch adds to the Core
+    /// WAL besides the model record.
+    pub control_encoded_last_bytes: Option<u64>,
+    pub control_encoded_maximum_bytes: u64,
 }
 
 /// Elapsed time since `started` in ns, saturated.
@@ -284,12 +289,6 @@ impl Lifecycle {
             observed_ns: 0,
             control_encoding: None,
         })
-    }
-    pub fn status(&self) -> &Status {
-        &self.status
-    }
-    pub fn policy(&self) -> &Policy {
-        &self.policy
     }
     /// A resumed service: the installed model and snapshot are in the
     /// journaled state; the session reads its cancel policy from here.
@@ -667,6 +666,7 @@ impl Lifecycle {
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
                             if let Some((encoded, _)) = &control {
+                                self.note_control_bytes(encoded);
                                 self.status.last_control_cut_to_install_ns = now_ns.checked_sub(encoded.value().active_published_at_ns());
                             }
                             self.control_encoding = control.as_ref().map(|(encoded, _)| ControlEncoding::Ready(encoded.clone()));
@@ -759,6 +759,7 @@ impl Lifecycle {
             match engine.install_control(encoded, now_ns) {
                 Ok(_) => {
                     let install_ns = elapsed_ns(install_started);
+                    self.note_control_bytes(encoded);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
                     self.status.control_installs += 1;
                     self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
@@ -778,6 +779,12 @@ impl Lifecycle {
     /// Record why a publication was not installed, and say so once in the
     /// run log (whose writer thread encodes and writes it): the same refusal
     /// repeats every turn while its cause lasts.
+    /// Record the journal size of a control snapshot just installed.
+    fn note_control_bytes(&mut self, encoded: &mm_core::engine::Encoded<mm_core::control::snapshot::ControlSnapshot>) {
+        let bytes = u64::try_from(encoded.json().len()).unwrap_or(u64::MAX);
+        self.status.timings.control_encoded_last_bytes = Some(bytes);
+        self.status.timings.control_encoded_maximum_bytes = self.status.timings.control_encoded_maximum_bytes.max(bytes);
+    }
     fn note_refusal(&mut self, refusal: String, notes: &mut Vec<Note>) {
         if self.status.refusal.as_deref() != Some(refusal.as_str()) {
             notes.push(Note { phase: self.status.phase, detail: refusal.clone(), model_sha256: self.status.model_sha256.clone() });
