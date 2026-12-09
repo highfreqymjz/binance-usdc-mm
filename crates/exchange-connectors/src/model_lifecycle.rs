@@ -164,6 +164,10 @@ pub struct Lifecycle {
     adapter_binding: String,
     learning: Option<host::Host>,
     observed_ns: u64,
+    /// The control solve totals last recorded in the run log (completed and
+    /// stopped units, their wall and CPU time): each newer pass is recorded
+    /// once, by the difference.
+    solves_recorded: Option<(u64, u64, u64, u64)>,
     /// The journal encoding of the control snapshot in force, kept from
     /// its installation or being made on a thread of its own
     /// (`installed_control_encoded`).
@@ -310,6 +314,7 @@ impl Lifecycle {
             adapter_binding: binding.adapter_fingerprint()?,
             learning,
             observed_ns: 0,
+            solves_recorded: None,
             control_encoding: None,
         })
     }
@@ -457,6 +462,30 @@ impl Lifecycle {
                 self.status.timings.host_tick_last_ns = tick_ns;
                 self.status.timings.host_tick_maximum_ns = self.status.timings.host_tick_maximum_ns.max(tick_ns);
                 self.status.learning = Some(learning.status().clone());
+                // One run log record per background control solve that
+                // ended since the last one (#408 measurement list, control
+                // renewal): its wall and CPU time. The totals are cumulative,
+                // so a pass seen a sample late is still counted once.
+                let solve = learning.status().background.kinds.control_solve;
+                let totals = (solve.units, solve.stopped_units, solve.wall_ns, solve.cpu_ns);
+                match self.solves_recorded {
+                    Some(seen) if (totals.0, totals.1) != (seen.0, seen.1) => {
+                        notes.push(Note {
+                            phase: self.status.phase,
+                            detail: "background control solve ended".into(),
+                            model_sha256: None,
+                            values: vec![
+                                ("solves_completed", i128::from(totals.0.saturating_sub(seen.0))),
+                                ("solves_stopped", i128::from(totals.1.saturating_sub(seen.1))),
+                                ("solve_wall_ns", i128::from(totals.2.saturating_sub(seen.2))),
+                                ("solve_cpu_ns", i128::from(totals.3.saturating_sub(seen.3))),
+                            ],
+                        });
+                        self.solves_recorded = Some(totals);
+                    }
+                    Some(_) => {}
+                    None => self.solves_recorded = Some(totals),
+                }
                 // Changes in what background work waits for and in what the
                 // fast path is served by, for the run log.
                 while let Some(detail) = learning.take_background_note() {
