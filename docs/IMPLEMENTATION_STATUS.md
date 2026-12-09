@@ -2,6 +2,10 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本次设计更换算法，未修改 Rust 生产代码，未编译、未部署、未变更授权。源码审计基线 [b1ae6f8c / #704](https://github.com/highfreqymjz/binance-usdc-mm/commit/b1ae6f8cd4f219690e88335fc8994aaf559571fa)；此前工作进展见[旧状态固定证据](https://github.com/highfreqymjz/binance-usdc-mm/blob/ce7c0230de74f371318d5a3024d942ba78e3e299/docs/IMPLEMENTATION_STATUS.md)，不作为执行指令。旧工作树报告 55 项局部测试通过，不是本合同/最新 SHA 的验收。本次独立 Python 算术核对：示例 Bid=.00180、Ask=.00095、Both=.00375；双侧同边际同 E[K_bK_a]=1 的反例截断交叉矩分别 17/36、15/36；两状态 tilted 生成元（含真实自循环价格标记）与有限差分导数最大差约 5.3e−13。仅验证公式/示例，不是 Rust 实现测试或性能证据。当前所有任务按新合同 NotVerified；不能将旧仿射/事件树的实现标为新计算完成。
 
+## 最新数值算法修订证据（设计研究，不是 Rust 验收）
+上一轮独立确定性 Python/SciPy 实验比较稀疏后向 Euler、指数作用、TR-BDF2、中心化增量均匀化：常规混合的410状态120秒例，均匀化约14ms、八小时约25ms；慢混合例 TR-BDF2 更快，不能保证普遍优势。实验模型为合成 Markov Reward 数学链，不是市场回放/模拟成交；未取得目标机真实 L、私有数据或生产延迟。实验容差/预算/状态数不进入策略配置。另已演算两尾界、代表中心冻结、队列信念、正资格与联合搜索反例。现行合同选中心化均匀化；比较算法不纳入生产。A2/A3 必须独立复现实验及真实消费者；A4 实测最坏慢混合、覆盖与刷新，不可宣称必达性能。
+本修订不改变上一版目标、授权、X/M、BBO 风险、真实终端和安全约束。没有新增 Rust 代码或生产测试；所有工作包仍按真实证据记录 NotVerified。实施依赖为 A0→A5/A6→A1→A2→A3→A6/A4→#411→#408。
+
 ## 现有可复用与实际阻塞
 - 保留权威 Core、协议、订单代际、WAL、durable Attempt、Watchdog、真实资本/已用额度、X/M 与已识别路径现金风险原语；现有 terminal 责任、private FIFO/竞争时钟和公共 QR-Hawkes/在线更新是复用起点，按实际消费者核对。
 - #704 已实现部分私有队列转移、竞争风险、经济尾部、T/C 方法；其事件树传播、Mark 固定覆盖门、旧参考表调用和未完成命令后继不是新实现。生产参考发布仍缺、联合评分仍有旧区间门、私有新标签未接通；不能部署普通经营。
@@ -12,10 +16,10 @@
 |---|---|---|---|
 | 1 A0 | #485/#406 | 冻结 stage/project/row/evaluate/score/epochs；唯一集成、workspace 编译、现有真实权威接口 | NotVerified |
 | 2 A5 | #410 | X/M、统一逐事件奖励、真实资本/费用/普通 Funding、处置模式与残余责任；删除 Special 前瞻 | NotVerified |
-| 2 A6 | #409 | 本合约条件事件/联合标记、FIFO、生效/ACK 竞争、在线拟合，提供 A1 输入 | NotVerified |
-| 3 A1 | #407 | 非笛卡尔联合聚合、CSR L/b、完整条件后继、反应式转移，按需 T/C，不再使用事件树 | NotVerified |
-| 4 A2 | #407 | 唯一稀疏后向 Euler、终端及 Funding、中心化/误差、相容 π/V 与实际发布 | NotVerified |
-| 5 A3 | #407 | 真实联合合法 plan→stage→查表 A→Desired/Diff；去全局区间门、固定候选、H；正机会及补单生产 fixture | NotVerified |
+| 2 A6 | #409 | 本合约条件暴露校准、联合标记、FIFO 概率过滤、生效/ACK 相位过滤、在线拟合，提供 A1 输入 | NotVerified |
+| 3 A1 | #407 | 非笛卡尔条件流量聚合、残差细化、CSR L/b、完整条件后继、反应式转移，按需 T/C，不再使用事件树 | NotVerified |
+| 4 A2 | #407 | 中心化增量均匀化、两种尾界、真实日历/终端、时间条带及相容 π/V 发布 | NotVerified |
+| 5 A3 | #407 | 真实联合合法 plan→stage→查表 B=A−ε→有效区域索引/搜索→Desired/Diff；去全局区间门、固定候选、H；正机会及补单生产 fixture | NotVerified |
 | 6 A6/A4 | #409 | 冻结/成熟标签→新发布→下一评分；资源和实际覆盖、热路径 P99、非阻塞发布 | NotVerified |
 | 7 | #411 | 删除被替代代码、配置、生产消费者及旧文档；同版恢复/历史保全 | NotVerified |
 | 8 A7 | #408 | 独立第一阶段资格验收；批准后才有第二阶段真实经营 | NotVerified |
