@@ -3833,6 +3833,32 @@ impl State {
                     amend,
                 }))
             }).collect::<std::result::Result<Vec<_>, _>>()?,
+            // Protective reductions the Core holds unresolved (A3 #PendingReduce):
+            // unanswered Reduce commands and reduce-only orders still working.
+            reductions: {
+                let mut ids: std::collections::BTreeSet<u64> = self.pending_commands()
+                    .filter(|(_, intent)| matches!(intent.command.action, Action::Reduce { .. }))
+                    .map(|(id, _)| id).collect();
+                let unresolved = ids.clone();
+                ids.extend(self.active_orders().filter(|(_, managed)| managed.reduce_only).map(|(id, _)| *id));
+                ids.into_iter().map(|command_id| {
+                    let intent = self.commands.get(&command_id)
+                        .ok_or("a working reduce-only order has no Core Reduce command")?;
+                    let Action::Reduce { side, lots, limit } = intent.command.action else {
+                        return Err("a reduce-only order's command is not a Reduce");
+                    };
+                    let booked = self.orders.get(&command_id).map_or(0, |managed| managed.order.filled);
+                    let unbooked = self.unsettled_terminal_ids().contains(&command_id)
+                        .then(|| self.terminal_reports.get(&command_id)).flatten()
+                        .map(|report| (report.filled - booked) / units.lot);
+                    Ok(crate::control::select::PendingReduce {
+                        command_id, side, lots, limit_ticks: limit,
+                        attempted_ns: intent.attempted_ns, sent_ns: intent.sent_ns,
+                        booked_filled_lots: booked / units.lot, unbooked_filled_lots: unbooked,
+                        resolved: !unresolved.contains(&command_id),
+                    })
+                }).collect::<std::result::Result<Vec<_>, _>>()?
+            },
             reachable_inventory_lots: [low / units.lot, high / units.lot],
             own_price_bounds: account.obligations.values().flat_map(|order| {
                 order.prices.iter().map(|price| (order.side as i8, price / units.tick))
