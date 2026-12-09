@@ -349,37 +349,73 @@ impl ForgettingRate {
         if !(self.curvature > 0.0) {
             return;
         }
-        let proposed = -gradient / self.curvature;
-        let mut step = proposed.clamp(-radius, radius.min(rise)).max(-self.per_second);
-        if proposed > 0.0 && step <= 0.0 {
+        if -gradient / self.curvature > 0.0 && rise.min(radius) <= 0.0 {
             self.held = self.held.saturating_add(1);
         }
-        if !step.is_finite() || step == 0.0 {
-            return;
-        }
-        let current = loss(0.0);
-        if !current.is_finite() {
-            return;
-        }
-        // Rounding of the loss itself: no step is preferred on noise.
-        let rounding = 8.0 * f64::EPSILON * current.abs().max(f64::MIN_POSITIVE);
-        loop {
-            let trial = loss(step);
-            if trial.is_finite() && trial <= current + rounding {
-                let moved = self.per_second + step;
-                if moved.is_finite() {
-                    self.per_second = moved.max(0.0);
-                    self.steps = self.steps.saturating_add(1);
-                }
-                return;
+        let upper = self.per_second + radius.min(rise);
+        match trust_region_step(self.per_second, gradient, self.curvature, radius, (0.0, upper), loss) {
+            Step::Moved(value) => {
+                self.per_second = value;
+                self.steps = self.steps.saturating_add(1);
             }
-            let half = step / 2.0;
-            if half == 0.0 || half == step || (self.per_second + half) == self.per_second {
-                self.rejected = self.rejected.saturating_add(1);
-                return;
-            }
-            step = half;
+            Step::Rejected => self.rejected = self.rejected.saturating_add(1),
+            Step::Kept => {}
         }
+    }
+}
+
+/// The outcome of `trust_region_step`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    /// The accepted new value.
+    Moved(f64),
+    /// Every trial raised the loss: the value is kept.
+    Rejected,
+    /// No step to try (zero or non-finite proposal, or a bound at the
+    /// current value).
+    Kept,
+}
+
+/// One low-dimensional Gauss–Newton step with an analytic gradient, a trust
+/// region and backtracking (final design §6.3), shared by every one-
+/// dimensional hyper-parameter fitted on frozen-forecast forward losses
+/// (block forgetting rates, prior strengths):
+/// * proposal Δ = −g/H on the curvature H > 0;
+/// * |Δ| ≤ `radius`, the region where the caller's first-order path holds;
+/// * the new value inside `bounds` (lower, upper);
+/// * backtracking: Δ is halved until `loss(Δ)` is not above `loss(0)`
+///   (to the loss's own rounding); a step that never improves is rejected.
+///
+/// `loss(Δ)` is the caller's forward loss at the value `current + Δ` on its
+/// first-order path.
+pub fn trust_region_step(
+    current: f64, gradient: f64, curvature: f64, radius: f64, (lower, upper): (f64, f64), loss: impl Fn(f64) -> f64,
+) -> Step {
+    if !(gradient.is_finite() && curvature.is_finite() && curvature > 0.0 && radius >= 0.0 && current.is_finite()) {
+        return Step::Kept;
+    }
+    let mut step = (-gradient / curvature).clamp(-radius, radius);
+    step = (current + step).clamp(lower, upper.max(lower)) - current;
+    if !step.is_finite() || step == 0.0 {
+        return Step::Kept;
+    }
+    let start = loss(0.0);
+    if !start.is_finite() {
+        return Step::Kept;
+    }
+    // Rounding of the loss itself: no step is preferred on noise.
+    let rounding = 8.0 * f64::EPSILON * start.abs().max(f64::MIN_POSITIVE);
+    loop {
+        let trial = loss(step);
+        if trial.is_finite() && trial <= start + rounding {
+            let moved = current + step;
+            return if moved.is_finite() { Step::Moved(moved.clamp(lower, upper.max(lower))) } else { Step::Kept };
+        }
+        let half = step / 2.0;
+        if half == 0.0 || half == step || (current + half) == current {
+            return Step::Rejected;
+        }
+        step = half;
     }
 }
 
@@ -485,6 +521,20 @@ mod forgetting_tests {
         let mut rate = make();
         rate.learn(0, -1.0, 1.0, |step| if step > 0.3 { 10.0 } else { (step - 0.3).abs() });
         assert_eq!(rate.per_second(), 0.25);
+    }
+
+    /// The shared step: radius, bounds, backtracking, and a value left
+    /// untouched when nothing improves.
+    #[test]
+    fn the_trust_region_step_honours_radius_bounds_and_loss() {
+        // Proposal 10, radius 2, upper bound 1.5 from 0.
+        assert_eq!(trust_region_step(0.0, -10.0, 1.0, 2.0, (0.0, 1.5), |step| -step), Step::Moved(1.5));
+        // A lower bound at the current value stops a fall.
+        assert_eq!(trust_region_step(0.0, 10.0, 1.0, 2.0, (0.0, 5.0), |step| step), Step::Kept);
+        // The loss rises everywhere: rejected.
+        assert_eq!(trust_region_step(1.0, -1.0, 1.0, 1.0, (0.0, 5.0), |step| step.abs() + 1.0 - if step == 0.0 { 1.0 } else { 0.0 }), Step::Rejected);
+        // A loss minimised at 0.3: 1 → 0.5 → 0.25 accepted.
+        assert_eq!(trust_region_step(0.0, -1.0, 1.0, 1.0, (0.0, 5.0), |step| if step > 0.3 { 10.0 } else { (step - 0.3).abs() }), Step::Moved(0.25));
     }
 
     /// The curvature is discounted at η: after a long quiet span the next

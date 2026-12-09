@@ -891,29 +891,19 @@ pub(super) mod tests {
     //! small chains or an independent RK4 integration of V' = b + LV.
     use super::*;
     use crate::control::interval::Interval;
-    use crate::control::reward::ValueVector;
 
     pub(crate) fn chain(n: usize, edges: &[(usize, usize, f64)], reward: &[f64]) -> JointRows {
-        let mut rows = JointRows {
-            row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(), reward: Vec::new(),
-            components: Vec::new(), tilt: None, status: Vec::new(),
-        };
+        let (mut row_start, mut column, mut rate) = (vec![0], Vec::new(), Vec::new());
         for i in 0..n {
             let mut out: Vec<(usize, f64)> = edges.iter().filter(|edge| edge.0 == i).map(|edge| (edge.1, edge.2)).collect();
             out.sort_by_key(|edge| edge.0);
-            let departure: f64 = out.iter().map(|edge| edge.1).sum();
-            for (j, rate) in out {
-                rows.column.push(j);
-                rows.rate.push(rate);
+            for (j, value) in out {
+                column.push(j);
+                rate.push(value);
             }
-            rows.row_start.push(rows.column.len());
-            rows.diagonal.push(-departure);
-            rows.reward.push(Interval::point(reward[i]));
-            rows.components.push(ValueVector::zero());
-            rows.status.push(RowStatus::Built);
+            row_start.push(column.len());
         }
-        rows.validate().unwrap();
-        rows
+        JointRows::from_csr(row_start, column, rate, reward.iter().map(|&value| Interval::point(value)).collect()).unwrap()
     }
 
     fn segment<'a>(rows: &'a JointRows, terminal: &'a [f64], nodes: &'a [f64], budget: f64) -> Segment<'a> {

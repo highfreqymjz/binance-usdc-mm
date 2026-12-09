@@ -457,7 +457,7 @@ mod tests {
     fn rows(entries: &[&[(usize, f64)]], reward: &[f64], status: Vec<RowStatus>) -> JointRows {
         let mut rows = JointRows {
             row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(),
-            reward: Vec::new(), components: Vec::new(), tilt: None, status,
+            reward: Vec::new(), components: Vec::new(), price_increment: None, stopped: Vec::new(), status,
         };
         for (row, &value) in entries.iter().zip(reward) {
             let mut departure = 0.0;
