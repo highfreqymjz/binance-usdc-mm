@@ -255,6 +255,9 @@ impl InventoryReview {
                 joint_fill::CommandKind::Post => super::model::CommandOperation::Post,
                 joint_fill::CommandKind::Cancel => super::model::CommandOperation::Cancel,
                 joint_fill::CommandKind::Amend { .. } => super::model::CommandOperation::Amend,
+                joint_fill::CommandKind::Reduce => {
+                    return Err("Unknown: the interval review does not price protective reductions".into());
+                }
             };
             let decision = state.sent_ns[side]
                 .or_else(|| command_decisions.get(&command.id).map(|&decision| [decision; 2]));
@@ -2851,6 +2854,7 @@ mod end_to_end_tests {
                 },
             }),
             fee_residual: FeeResidualLaw::ZERO,
+            disposal_depth: None,
             confirmation_latency: Some(latency),
             evidence: ExecutionEvidence {
                 attempts: 0, fills: 0, partial_fills: 0, cancels: 0, rejections: 0,

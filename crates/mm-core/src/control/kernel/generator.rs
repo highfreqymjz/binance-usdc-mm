@@ -147,6 +147,7 @@ pub(crate) enum CommandShape {
     Post,
     Cancel,
     Amend,
+    Reduce,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -173,6 +174,7 @@ fn shape(kind: joint_fill::CommandKind) -> CommandShape {
         joint_fill::CommandKind::Post => CommandShape::Post,
         joint_fill::CommandKind::Cancel => CommandShape::Cancel,
         joint_fill::CommandKind::Amend { .. } => CommandShape::Amend,
+        joint_fill::CommandKind::Reduce => CommandShape::Reduce,
     }
 }
 
@@ -489,6 +491,13 @@ fn apply_mark(
                 if next.apply_change([0; 2], change)?.is_some() {
                     return Err("Unknown: own fill report latency is not modelled".into());
                 }
+            }
+            Change::Reduction { side, filled_lots, cost_ticks, .. } => {
+                // Priced against X before the position moves.
+                let x = price(next)?;
+                next.apply_change([0; 2], change)?;
+                let (profit, _) = economics.pricing.taker_reduction(x, side, filled_lots, cost_ticks)?;
+                reward.profit = reward.profit.add(profit)?;
             }
             change => {
                 if matches!(change, Change::Send { .. }) {
@@ -1019,7 +1028,9 @@ pub(crate) mod tests {
         let contract: &'static crate::contracts::Contract = Box::leak(Box::new(contract.clone()));
         let constraints: &'static OperatingConstraints = Box::leak(Box::new(constraints.clone()));
         RowEconomics {
-            pricing: EventPricing { contract, maker_fee: crate::control::reward::MakerFee::new(contract, 1_000_000).unwrap() },
+            pricing: EventPricing {
+                contract, maker_fee: crate::control::reward::MakerFee::new(contract, 1_000_000).unwrap(), taker_fee: None,
+            },
             constraints,
             tick_atoms: 1,
             segment_ns: 1_000_000,

@@ -144,6 +144,8 @@ pub(crate) struct ProductionLaw<'a> {
     pub queue: Option<&'a crate::control::model::QueueRemovalLaw>,
     /// Post, Cancel, Amend.
     pub phases: [std::result::Result<PhaseLaw, String>; 3],
+    /// The external depth a protective reduction sweeps (§5.2 disposal).
+    pub disposal: Option<&'a crate::control::model::DisposalDepthLaw>,
 }
 
 pub(crate) struct OwnedProductionLaw<'a> {
@@ -156,6 +158,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub tick_atoms: i64,
     pub queue: Option<&'a crate::control::model::QueueRemovalLaw>,
     pub phases: [std::result::Result<PhaseLaw, String>; 3],
+    pub disposal: Option<&'a crate::control::model::DisposalDepthLaw>,
 }
 
 impl OwnedProductionLaw<'_> {
@@ -170,6 +173,7 @@ impl OwnedProductionLaw<'_> {
             tick_atoms: self.tick_atoms,
             queue: self.queue,
             phases: self.phases.clone(),
+            disposal: self.disposal,
         }
     }
 }
@@ -228,7 +232,50 @@ impl<'a> ProductionLaw<'a> {
             tick_atoms,
             queue,
             phases,
+            disposal: model.execution.disposal_depth.as_ref(),
         }))
+    }
+}
+
+impl ProductionLaw<'_> {
+    /// The answer of an in-flight protective reduction: every accepting
+    /// answer (Post outcomes 0 and 1) executes f = min(lots, D) against
+    /// the disposal depth law, one mark per f with its expected cost; the
+    /// rejecting answer is the ordinary Resolve.
+    fn reduction(
+        &self, state: &ModelState, side: usize, command: super::joint_fill::PendingCommand,
+        current: &super::phases::Phase, events: &mut Vec<PredictedEvent>,
+    ) -> Result<()> {
+        let rate = current.answer[0] + current.answer[1];
+        if rate == 0.0 {
+            return Ok(());
+        }
+        let law = self.disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
+        if law.tick_atoms != self.tick_atoms {
+            return Err("disposal depth law is in another tick basis".into());
+        }
+        let requested = command.replacement.ok_or("joint reduction lacks its size")?;
+        if requested.price_ticks != 0 {
+            // The depth law gives the swept lots and their cost, not the
+            // depth at or better than a limit price.
+            return Err("Unknown: the disposal depth law does not resolve a limited reduction by price".into());
+        }
+        let lots = requested.lots;
+        // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
+        let outcomes = law.sweep(1 - side, lots)?;
+        let mut phases = state.phase;
+        phases[side] = 0;
+        let marks = outcomes.into_iter().map(|outcome| JointMark {
+            probability: outcome.probability,
+            changes: vec![Change::Reduction {
+                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
+            }],
+            condition: state.core.market,
+            phase: Some(phases),
+            observed: true,
+        }).collect();
+        events.push(PredictedEvent { rate, marks });
+        Ok(())
     }
 }
 
@@ -383,8 +430,11 @@ impl ProductionLaw<'_> {
             if state.core.awaiting_receipt[side].is_some() {
                 return Err("Unknown: an applied effect awaiting its receipt has no receipt clock".into());
             }
+            // A reduction is a new order (immediate-or-cancel) on the same
+            // order endpoint as Post: its answer clock is the Post answer
+            // law (declared: the venue answers both new-order kinds alike).
             let operation = match command.kind {
-                CommandKind::Post => 0,
+                CommandKind::Post | CommandKind::Reduce => 0,
                 CommandKind::Cancel => 1,
                 CommandKind::Amend { .. } => 2,
             };
@@ -392,8 +442,11 @@ impl ProductionLaw<'_> {
             let phase = usize::from(state.phase[side]);
             let current = law.phases.get(phase).ok_or("command phase outside its law")?;
             let mut events = Vec::new();
+            if command.kind == CommandKind::Reduce {
+                self.reduction(state, side, command, current, &mut events)?;
+            }
             for (outcome, &rate) in current.answer.iter().enumerate() {
-                if rate == 0.0 {
+                if rate == 0.0 || (command.kind == CommandKind::Reduce && outcome != 2) {
                     continue;
                 }
                 let effect = match (outcome, command.kind) {
@@ -531,6 +584,7 @@ mod tests {
             queue: None,
             shift: Ok(ShiftLaw { rate: 0.5, marks: vec![([1, 1], 0.5), ([-1, -1], 0.5)] }),
             phases: [Err("Unknown: test".into()), Err("Unknown: test".into()), Err("Unknown: test".into())],
+            disposal: None,
         }
     }
 

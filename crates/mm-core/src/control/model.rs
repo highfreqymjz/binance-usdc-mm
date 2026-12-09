@@ -449,6 +449,30 @@ mod memory_tests {
     use super::*;
     use crate::joint::hawkes::{Channel, MarkBin, MarkLaw};
 
+    /// f = min(lots, D): P(D = 0) = 0.2, P(D = 1) = 0.3, P(D ≥ 2) = 0.5;
+    /// a 2-lot sweep fills 0, 1 or 2 lots with the cost given f.
+    #[test]
+    fn disposal_sweep_fills_the_displayed_depth() {
+        let law = DisposalDepthLaw {
+            tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
+            sides: [Some(DisposalDepthSide {
+                probability: vec![0.2, 0.3, 0.5],
+                // covered[m] = E[Σ_{j≤m} dist; D ≥ m]; partial[d] = E[Σ_{j≤d} dist; D = d].
+                covered: vec![0.0, 0.8 * 1.0, 0.5 * 3.0],
+                partial: vec![0.0, 0.3 * 1.0, 0.5 * 3.0],
+            }), None],
+        };
+        law.validate().unwrap();
+        let outcomes = law.sweep(0, 2).unwrap();
+        assert_eq!(outcomes.iter().map(|o| o.filled_lots).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(outcomes.iter().map(|o| o.probability).collect::<Vec<_>>(), vec![0.2, 0.3, 0.5]);
+        assert_eq!((outcomes[1].cost_ticks, outcomes[2].cost_ticks), (1.0, 3.0));
+        let one = law.sweep(0, 1).unwrap();
+        assert_eq!((one[1].filled_lots, one[1].probability, one[1].cost_ticks), (1, 0.8, 1.0));
+        assert!(law.sweep(0, 3).unwrap_err().to_string().starts_with("Unknown"));
+        assert!(law.sweep(1, 1).unwrap_err().to_string().starts_with("Unknown"));
+    }
+
     #[test]
     fn memory_residual_bound_is_formation_cut_scoped() -> Result<()> {
         let origin = 1_000_000_000;
@@ -794,7 +818,93 @@ pub struct ExecutionLaw {
     /// formed any law; an operation with no base law has no points.
     #[serde(deserialize_with = "Option::deserialize")]
     pub confirmation_latency: Option<ConfirmationLatencyLaw>,
+    /// The displayed depth an authorized reduction sweeps (final design
+    /// §5.2 terminal disposal). None (Unknown) before the Learner tracked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposal_depth: Option<DisposalDepthLaw>,
     pub evidence: ExecutionEvidence,
+}
+
+/// The public law of the external displayed depth a reduce-only sweep takes
+/// (final design §5.2, the authorized disposal's executions): per reducing
+/// side (0 sells into the bids, 1 buys from the asks), over d = 0..=K whole
+/// lots (the last cell D ≥ K), the time-weighted, forgetting-discounted
+/// P(D = d) and the sweep costs in ticks from the external mid,
+/// E[Σ_{j≤m} dist_j; D ≥ m] (`covered[m]`) and E[Σ_{j≤d} dist_j; D = d]
+/// (`partial[d]`). It is the law of the book at the disposal's time,
+/// independent of the cut's book (a declared hypothesis the Learner scores
+/// prospectively); a side without coverage is None.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisposalDepthLaw {
+    pub tick_atoms: i64,
+    pub lot_atoms: i64,
+    pub sides: [Option<DisposalDepthSide>; 2],
+    /// κ, 1/s, learned from the prospective error.
+    pub forgetting_per_second: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisposalDepthSide {
+    pub probability: Vec<f64>,
+    pub covered: Vec<f64>,
+    pub partial: Vec<f64>,
+}
+
+/// The outcome law of one reduce-only sweep of `lots`: P(filled = f) and
+/// the expected sweep cost (ticks from the mid, summed over the filled
+/// lots) given f, for every f with mass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SweepOutcome {
+    pub filled_lots: u64,
+    pub probability: f64,
+    pub cost_ticks: f64,
+}
+
+impl DisposalDepthLaw {
+    pub fn validate(&self) -> Result<()> {
+        if self.tick_atoms <= 0 || self.lot_atoms <= 0
+            || !(self.forgetting_per_second.is_finite() && self.forgetting_per_second >= 0.0)
+        {
+            return Err("invalid disposal depth law basis".into());
+        }
+        for side in self.sides.iter().flatten() {
+            let cells = side.probability.len();
+            let total: f64 = side.probability.iter().sum();
+            if cells == 0 || side.covered.len() != cells || side.partial.len() != cells
+                || side.probability.iter().chain(&side.covered).chain(&side.partial).any(|value| !(value.is_finite() && *value >= 0.0))
+                || (total - 1.0).abs() > 1e-9
+            {
+                return Err("invalid disposal depth side".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The sweep of `lots` on `side`: f = min(lots, D). Lots beyond the
+    /// tracked K are Unknown (the law says only D ≥ K there).
+    pub fn sweep(&self, side: usize, lots: u64) -> Result<Vec<SweepOutcome>> {
+        let law = self.sides.get(side).ok_or("invalid sweep side")?.as_ref()
+            .ok_or("Unknown: no disposal depth law on the reducing side")?;
+        let tracked = law.probability.len() - 1;
+        let lots_index = usize::try_from(lots).map_err(|_| "sweep size overflow")?;
+        if lots_index > tracked {
+            return Err("Unknown: the reduction exceeds the tracked disposal depth".into());
+        }
+        let mut outcomes = Vec::with_capacity(lots_index + 1);
+        for d in 0..lots_index {
+            let probability = law.probability[d];
+            if probability > 0.0 {
+                outcomes.push(SweepOutcome { filled_lots: d as u64, probability, cost_ticks: law.partial[d] / probability });
+            }
+        }
+        let full: f64 = law.probability[lots_index..].iter().sum();
+        if full > 0.0 {
+            outcomes.push(SweepOutcome { filled_lots: lots, probability: full, cost_ticks: law.covered[lots_index] / full });
+        }
+        Ok(outcomes)
+    }
 }
 
 /// One retained point of a command's answer-time law: the law at

@@ -112,6 +112,11 @@ pub(crate) enum CommandKind {
     Post,
     Cancel,
     Amend { previous_generation: u64 },
+    /// Reduce-only immediate-or-cancel taker order of the authorized
+    /// disposal (final design §5.2): `replacement.lots` requested on its
+    /// side (0 buys, 1 sells), answered once with its executed lots
+    /// (`Change::Reduction`); it never rests.
+    Reduce,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -190,6 +195,17 @@ pub(crate) enum Change {
         command: u64,
         effect: Effect,
     },
+    /// The answer of an in-flight protective reduction: `filled_lots`
+    /// executed against the external book at `cost_ticks` from the mid
+    /// summed over the filled lots (`DisposalDepthLaw::sweep`); the rest
+    /// expired. The command resolves; dependants whose predecessor it is
+    /// proceed.
+    Reduction {
+        side: usize,
+        command: u64,
+        filled_lots: u64,
+        cost_ticks: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -202,7 +218,7 @@ pub(crate) enum Effect {
 impl PendingCommand {
     fn matches_working(self, order: Option<Order>) -> bool {
         match self.kind {
-            CommandKind::Post => order.is_none(),
+            CommandKind::Post | CommandKind::Reduce => order.is_none(),
             CommandKind::Cancel => order.is_some_and(|working| working.key == self.key),
             CommandKind::Amend { previous_generation } => {
                 previous_generation < self.key.generation && order.is_some_and(|working| {
@@ -214,7 +230,7 @@ impl PendingCommand {
 
     fn matches_observation(self, order: Option<Order>, receipt: Option<AwaitingReceipt>) -> bool {
         let original = match self.kind {
-            CommandKind::Post => None,
+            CommandKind::Post | CommandKind::Reduce => None,
             CommandKind::Cancel => Some(self.key),
             CommandKind::Amend { previous_generation } => {
                 if previous_generation >= self.key.generation {
@@ -227,7 +243,7 @@ impl PendingCommand {
         match receipt.map(|receipt| receipt.outcome) {
             Some(CommandOutcome::Removed) => original.is_some() && working.is_none(),
             Some(CommandOutcome::Installed) => {
-                self.kind != CommandKind::Cancel
+                !matches!(self.kind, CommandKind::Cancel | CommandKind::Reduce)
                     && working.is_none_or(|working| working == self.key)
             }
             None | Some(CommandOutcome::Rejected) => working.is_none() || working == original,
@@ -237,6 +253,8 @@ impl PendingCommand {
     fn has_valid_intent(self) -> bool {
         match self.kind {
             CommandKind::Cancel => self.replacement.is_none(),
+            // A reduction may carry a protective limit; 0 marks none.
+            CommandKind::Reduce => self.replacement.is_some_and(|order| order.price_ticks >= 0 && order.lots > 0),
             CommandKind::Post | CommandKind::Amend { .. } => {
                 self.replacement.is_some_and(|order| order.price_ticks > 0 && (order.lots > 0 || matches!(self.kind, CommandKind::Amend { .. })))
             }
@@ -300,7 +318,8 @@ impl State {
         match command.kind {
             CommandKind::Post => working.checked_add(replacement)
                 .ok_or_else(|| "joint pending Post fill support overflow".into()),
-            CommandKind::Cancel => Ok(working),
+            // An immediate-or-cancel reduction never rests to be served.
+            CommandKind::Cancel | CommandKind::Reduce => Ok(working),
             CommandKind::Amend { .. } => Ok(working.max(replacement)),
         }
     }
@@ -347,7 +366,8 @@ impl State {
             | Change::Execution { side, .. }
             | Change::Apply { side, .. }
             | Change::Receipt { side, .. }
-            | Change::Resolve { side, .. } => side,
+            | Change::Resolve { side, .. }
+            | Change::Reduction { side, .. } => side,
         };
         let order = self
             .orders
@@ -369,6 +389,31 @@ impl State {
         match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. }
             | Change::FundingRateSupport { .. } => unreachable!(),
+            Change::Reduction { command, filled_lots, cost_ticks, .. } => {
+                let pending = self.pending[side]
+                    .filter(|pending| pending.id == command && pending.kind == CommandKind::Reduce)
+                    .ok_or("joint reduction answers no in-flight reduction")?;
+                let requested = pending.replacement.ok_or("joint reduction lacks its size")?.lots;
+                if self.awaiting_receipt[side].is_some() || filled_lots > requested
+                    || !(cost_ticks.is_finite())
+                {
+                    return Err("invalid joint reduction answer".into());
+                }
+                let filled = i128::from(filled_lots);
+                let next = i128::from(self.inventory) + if side == 0 { filled } else { -filled };
+                // Reduce-only: the position moves toward zero, never past it.
+                if next.signum() * i128::from(self.inventory).signum() < 0
+                    || next.abs() > i128::from(self.inventory).abs()
+                {
+                    return Err("joint reduction would increase or reverse the position".into());
+                }
+                self.inventory = next.try_into().map_err(|_| "joint inventory overflow")?;
+                self.pending[side] = None;
+                self.sent_ns[side] = None;
+                // An IOC answer is final: dependants proceed after it.
+                self.resolve_dependencies(command, true);
+                return Ok(None);
+            }
             Change::Send { command, .. } => {
                 let deferred = self.deferred[side]
                     .filter(|deferred| deferred.command.id == command.id);
@@ -477,8 +522,8 @@ impl State {
                         let cancelled_generation = match pending.kind {
                             CommandKind::Cancel => pending.key.generation,
                             CommandKind::Amend { previous_generation } => previous_generation,
-                            CommandKind::Post => {
-                                return Err("joint Post cannot cancel a working generation".into());
+                            CommandKind::Post | CommandKind::Reduce => {
+                                return Err("joint Post or reduction cannot cancel a working generation".into());
                             }
                         };
                         let target = OrderKey { id: pending.key.id, generation: cancelled_generation };
@@ -491,7 +536,7 @@ impl State {
                     Effect::Replace(next) => {
                         let can_replace = match pending.kind {
                             CommandKind::Post => order.is_none(),
-                            CommandKind::Cancel => false,
+                            CommandKind::Cancel | CommandKind::Reduce => false,
                             CommandKind::Amend { previous_generation } => {
                                 previous_generation < next.key.generation && order.is_some_and(|old| {
                                     old.key == OrderKey { id: pending.key.id, generation: previous_generation }
@@ -893,6 +938,9 @@ impl UnresolvedPath {
 pub(crate) struct EventPricing<'a> {
     pub contract: &'a Contract,
     pub maker_fee: MakerFee,
+    /// The official taker schedule of the disposal's reductions; None
+    /// where no reduction is priced (an ordinary segment).
+    pub taker_fee: Option<MakerFee>,
 }
 
 impl EventPricing<'_> {
@@ -911,6 +959,56 @@ impl EventPricing<'_> {
         value.profit = value.profit.add(profit)?;
         value.running_risk = value.running_risk.add(risk)?;
         Ok(())
+    }
+
+    /// Economic reward and net cash of one protective reduce-only sweep
+    /// (final design §5.2, the authorized disposal): `lots` filled on
+    /// order `side` (0 buys from the asks, 1 sells into the bids) at the external
+    /// book's expected cost `cost_ticks` from the mid summed over the
+    /// filled lots (`DisposalDepthLaw::sweep`), taken as the economic mid X
+    /// (own orders are cancelled before the sweep). Average execution price
+    /// X ∓ cost/lots ticks; the fee is the official taker fee at that
+    /// price, enclosing schedule rounding over every lot partition (fee
+    /// linear in price: the expected fee is the fee of the expected
+    /// notional).
+    pub(crate) fn taker_reduction(
+        &self, price: Option<EconomicPrice>, side: usize, lots: u64, cost_ticks: f64,
+    ) -> Result<(Interval, Interval)> {
+        let taker = self.taker_fee.as_ref()
+            .ok_or("Unknown: a protective reduction outside the terminal segment has no taker schedule")?;
+        if side > 1 || !(cost_ticks.is_finite()) {
+            return Err("invalid protective reduction".into());
+        }
+        if lots == 0 {
+            return Ok((Interval::point(0.0), Interval::point(0.0)));
+        }
+        let x = price.ok_or("Unknown: protective reduction lacks its economic BBO")?;
+        let quantity = self.quantity_atoms(lots)?;
+        // Buying from the asks: execution above the mid; selling: below.
+        let direction = if side == 0 { 1.0 } else { -1.0 };
+        let tick = self.contract.units().tick as f64;
+        let average_atoms = x.half_atoms() + direction * cost_ticks * tick / lots as f64;
+        if !(average_atoms.is_finite() && average_atoms >= 1.0) {
+            return Err("protective reduction price leaves the representable range".into());
+        }
+        let fee_at = |atoms: f64| -> Result<Interval> {
+            let atoms = i64::try_from(atoms as i128).map_err(|_| "reduction price overflow")?;
+            taker.execution(atoms, self.contract.units().lot)
+                .and_then(|fee| fee.mul(Interval::from_integer(i128::from(lots))).ok())
+                .ok_or_else(|| "protective reduction fee is not representable".into())
+        };
+        let fee = fee_at(average_atoms.floor())?.hull(fee_at(average_atoms.ceil())?);
+        // Economic reward: s·q·(X − price) − fee = −q·cost·tick − fee.
+        // The cost sums the per-lot distances: one lot's atoms times it.
+        let lot = self.quantity_atoms(1u64)?;
+        let slippage = super::super::reward::tick_offset_value(self.contract, lot, cost_ticks)?;
+        let profit = Interval::point(0.0).sub(slippage)?.sub(fee)?;
+        // Net cash: −signed q × price − fee, signed q = +q (buy) or −q (sell).
+        let signed = if side == 0 { quantity } else { -quantity };
+        let at_mid = x.inventory_value(self.contract, signed)?;
+        let offset = slippage;
+        let cash = Interval::point(0.0).sub(at_mid)?.sub(offset)?.sub(fee)?;
+        Ok((profit, cash))
     }
 
     pub(crate) fn maker_execution(&self, price: Option<EconomicPrice>, fill: Fill) -> Result<(Interval, Interval)> {
@@ -1001,7 +1099,7 @@ impl EventPricing<'_> {
 
 impl PathEconomics<'_> {
     fn pricing(&self) -> EventPricing<'_> {
-        EventPricing { contract: self.contract, maker_fee: self.maker_fee }
+        EventPricing { contract: self.contract, maker_fee: self.maker_fee, taker_fee: None }
     }
 
     fn quantity_atoms(&self, lots: impl Into<i128>) -> Result<i64> {
@@ -2257,6 +2355,9 @@ fn propagate_until(
                     next.official_mark_exact_atoms = Some(exact_atoms);
                     continue;
                 }
+                if matches!(change, Change::Reduction { .. }) {
+                    return Err("Unknown: the path review does not price protective reductions".into());
+                }
                 let fill = next.apply([first, last], change)?;
                 if matches!(change, Change::Send { .. }) && let Some(edge) = &mut edge {
                     edge.resources[REQUESTS] = edge.resources[REQUESTS].add(Interval::point(1.0))?;
@@ -2808,5 +2909,48 @@ pub(super) mod tests {
         let [ef, ef2, efx] = tails.moments(0, 2).unwrap();
         assert!(ef.contains(0.5) && ef2.contains(0.5) && efx.contains(0.5));
         assert_eq!(tails.cross_moment([2, 1]).unwrap(), Interval::point(0.0));
+    }
+
+    /// A protective reduction prices the swept cost and the official taker
+    /// fee at the expected average price, and moves the position toward
+    /// zero only. One price atom times one quantity atom is 1 USDC here.
+    /// X = 101 (BBO 100/102): selling 2 lots at 3 ticks of summed cost
+    /// averages 99.5, slippage 3; the 0.1% taker fee of a lot at 99 or 100
+    /// is 0.099 or 0.100 rounded to the cent, so 2 lots pay [0.18, 0.20].
+    #[test]
+    fn protective_reduction_prices_the_sweep_and_reduces_only() {
+        let contract = test_contract();
+        let pricing = EventPricing {
+            contract: &contract,
+            maker_fee: MakerFee::new(&contract, 1_000_000).unwrap(),
+            taker_fee: Some(MakerFee::taker(&contract, 1_000_000).unwrap()),
+        };
+        let x = Some(EconomicPrice::from_bbo_atoms(100, 102).unwrap());
+        let (profit, cash) = pricing.taker_reduction(x, 1, 2, 3.0).unwrap();
+        assert!((profit.upper + 3.18).abs() < 1e-9 && (profit.lower + 3.20).abs() < 1e-9, "{profit:?}");
+        assert!((cash.upper - 198.82).abs() < 1e-9 && (cash.lower - 198.80).abs() < 1e-9, "{cash:?}");
+        // Buying back 1 lot of a short at 0.5 tick above X: 101.5, fee
+        // 0.101 or 0.102 rounded to [0.10, 0.11].
+        let (profit, cash) = pricing.taker_reduction(x, 0, 1, 0.5).unwrap();
+        assert!((profit.upper + 0.60).abs() < 1e-9 && (profit.lower + 0.61).abs() < 1e-9, "{profit:?}");
+        assert!((cash.upper + 101.60).abs() < 1e-9 && (cash.lower + 101.61).abs() < 1e-9, "{cash:?}");
+        // Nothing swept: no reward. Ordinary segments have no taker schedule.
+        assert_eq!(pricing.taker_reduction(x, 1, 0, 0.0).unwrap().0, Interval::point(0.0));
+        let ordinary = EventPricing { taker_fee: None, ..pricing };
+        assert!(ordinary.taker_reduction(x, 1, 1, 0.0).unwrap_err().to_string().starts_with("Unknown"));
+
+        let reduce = |lots| PendingCommand {
+            id: 9, kind: CommandKind::Reduce, key: OrderKey { id: 9, generation: 0 },
+            replacement: Some(RequestedOrder { price_ticks: 0, lots }),
+        };
+        let mut state = State { inventory: 3, orders: [None; 2], ..start() };
+        state.apply([state.time; 2], Change::Send { side: 1, command: reduce(2) }).unwrap();
+        // More than requested, or past flat, is refused.
+        assert!(state.clone().apply([state.time; 2], Change::Reduction { side: 1, command: 9, filled_lots: 3, cost_ticks: 0.0 }).is_err());
+        state.apply([state.time; 2], Change::Reduction { side: 1, command: 9, filled_lots: 1, cost_ticks: 0.5 }).unwrap();
+        assert_eq!((state.inventory, state.pending[1]), (2, None));
+        // A buy reduction of a long position would increase it.
+        state.apply([state.time; 2], Change::Send { side: 0, command: reduce(1) }).unwrap();
+        assert!(state.apply([state.time; 2], Change::Reduction { side: 0, command: 9, filled_lots: 1, cost_ticks: 0.0 }).is_err());
     }
 }

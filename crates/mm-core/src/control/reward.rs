@@ -53,6 +53,11 @@ impl EconomicPrice {
         Ok(Self(2 * i128::from(atoms)))
     }
 
+    /// The mid in price atoms (half-atom resolution).
+    pub(crate) fn half_atoms(self) -> f64 {
+        self.0 as f64 / 2.0
+    }
+
     /// Value the signed inventory in settlement currency at this exact BBO.
     pub fn inventory_value(self, contract: &Contract, position_atoms: i64) -> Result<Interval> {
         position_value(contract, position_atoms, self.0, 2)
@@ -286,6 +291,17 @@ pub(crate) fn economic_execution(
     position_value(contract, quantity_atoms, x.0 - execution.0, 2)?.sub(fee)
 }
 
+/// Money value of `quantity_atoms` moved by `ticks` price ticks (a real
+/// expected offset), enclosed outward: quantity × ticks × tick × multiplier
+/// / money scale.
+pub(crate) fn tick_offset_value(contract: &Contract, quantity_atoms: i64, ticks: f64) -> Result<Interval> {
+    if !ticks.is_finite() {
+        return Err("invalid tick offset".into());
+    }
+    let atoms = position_value(contract, quantity_atoms, i128::from(contract.units().tick), 1)?;
+    atoms.mul(Interval::point(ticks))
+}
+
 /// Net cash of one execution in the same native units as economic_execution.
 pub(crate) fn execution_cash(
     contract: &Contract, quantity_atoms: i64, execution_atoms: i64, fee: Interval,
@@ -479,6 +495,21 @@ impl MakerFee {
             units_per_money: 10_i128.checked_pow(u32::from(scale)).ok_or("fee scale overflow")?,
             fee_residual_rate: zero_fee_residual(),
         })
+    }
+
+    /// The official taker fee law of the same schedule (final design §5.2:
+    /// the authorized disposal's protective reductions take liquidity).
+    /// Private Maker fee calibration does not apply to taker executions.
+    pub fn taker(contract: &crate::contracts::Contract, now_ns: u64) -> Result<Self> {
+        let fees = contract.fee_schedule.as_ref()
+            .filter(|fees| fees.usable_at(now_ns / 1_000_000))
+            .ok_or("no eligible official fee schedule")?;
+        if fees.taker_fee_millibp < 0 {
+            return Err("terminal protective taker execution cannot receive a fee rebate".into());
+        }
+        let mut law = Self::new(contract, now_ns)?;
+        law.rate_millibp = fees.taker_fee_millibp;
+        Ok(law)
     }
 
     /// Attach the released private calibration to the current official

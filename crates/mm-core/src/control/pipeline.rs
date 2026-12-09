@@ -311,9 +311,18 @@ pub(crate) fn plan_intents(cut: &ControlInputs<'_>, plan: &crate::joint::control
                         },
                     )
                 }
-                crate::joint::control::Action::Reduce { .. } => {
-                    return Err("joint economic kernel does not price protective Reduce commands".into())
-                }
+                crate::joint::control::Action::Reduce { side, lots, limit } => (
+                    usize::from(*side < 0),
+                    joint_fill::PendingCommand {
+                        id: command.id,
+                        kind: joint_fill::CommandKind::Reduce,
+                        key: crate::joint::control::OrderKey { id: command.id, generation: 0 },
+                        replacement: Some(joint_fill::RequestedOrder {
+                            price_ticks: limit.unwrap_or(0),
+                            lots: u64::try_from(*lots).map_err(|_| "joint reduction size is negative")?,
+                        }),
+                    },
+                ),
             };
             if command.after_ack.is_empty() {
                 intents.push(PlanIntent::Send { side, command: pending_command });
@@ -340,7 +349,8 @@ pub(crate) struct CommandPhases<'a> {
 impl CommandPhases<'_> {
     fn of(&self, kind: joint_fill::CommandKind) -> Result<&PhaseLaw> {
         let index = match kind {
-            joint_fill::CommandKind::Post => 0,
+            // A reduction answers on the new-order clock (`market_events`).
+            joint_fill::CommandKind::Post | joint_fill::CommandKind::Reduce => 0,
             joint_fill::CommandKind::Cancel => 1,
             joint_fill::CommandKind::Amend { .. } => 2,
         };
@@ -484,6 +494,11 @@ pub(crate) fn stage(
                 }
                 let effect = match (outcome, command.kind) {
                     (2, _) => joint_fill::Effect::Reject,
+                    // Ordinary decisions never stage a reduction: the
+                    // disposal's reductions are rows of the terminal segment.
+                    (_, joint_fill::CommandKind::Reduce) => {
+                        return Err("Unknown: an immediate reduction answer is priced only in the terminal segment".into());
+                    }
                     (_, joint_fill::CommandKind::Cancel) | (1, _) => joint_fill::Effect::Cancel,
                     _ => return Err("Unknown: the queue a new generation joins is not in the model state".into()),
                 };

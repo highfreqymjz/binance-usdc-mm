@@ -1752,6 +1752,8 @@ impl ExecutionStatistics {
             queue_removal,
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
             confirmation_latency: Some(self.commands.law()?),
+            // Attached by the host from the disposal depth statistics.
+            disposal_depth: None,
             evidence: ExecutionEvidence {
                 attempts: self.outcomes.posts,
                 fills: self.fills,
@@ -5157,6 +5159,10 @@ impl ControlSolver {
                         state.clock_ns,
                     ).ok().map(|fee| fee.schedule_identity());
                     current.execution.law(&current.statistics, through.clone(), fee_schedule)
+                        .map(|mut law| {
+                            law.disposal_depth = current.exit_depth.published();
+                            law
+                        })
                 }
             };
             match execution {

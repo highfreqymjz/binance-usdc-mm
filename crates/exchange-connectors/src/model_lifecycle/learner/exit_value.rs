@@ -115,7 +115,6 @@ struct Truncated {
 struct EffectiveSide {
     seconds: Vec<f64>,
     age: Vec<f64>,
-    #[cfg(test)]
     cost_scale: Vec<f64>,
 }
 
@@ -165,7 +164,6 @@ impl DepthSide {
     /// for d = 0..=K of the effective law, ticks, with its total stored mass.
     /// Every cell at or above the truncated level, the last included,
     /// carries the same spread scale.
-    #[cfg(test)]
     fn costs(&self, effective: &EffectiveSide, total: f64) -> (Vec<f64>, Vec<f64>) {
         let spread = effective.cost_scale[self.seconds.len() - 1];
         let covered = self.covered_exact.iter().zip(&self.covered_spread).zip(&self.covered_last)
@@ -179,7 +177,6 @@ impl DepthSide {
         let tracked = self.seconds.len().saturating_sub(1);
         let mut effective = EffectiveSide {
             seconds: self.seconds.clone(), age: self.age.clone(),
-            #[cfg(test)]
             cost_scale: vec![1.0; self.seconds.len()],
         };
         if let Some(truncated) = &self.truncated {
@@ -190,10 +187,7 @@ impl DepthSide {
                 for d in level..=tracked {
                     effective.age[d] += truncated.age * self.seconds[d] / deeper;
                     effective.seconds[d] += scale * self.seconds[d];
-                    #[cfg(test)]
-                    {
-                        effective.cost_scale[d] = 1.0 + scale;
-                    }
+                    effective.cost_scale[d] = 1.0 + scale;
                 }
             } else {
                 effective.seconds[level] += truncated.seconds;
@@ -297,6 +291,31 @@ impl ExitDepthLaw {
         // Mass-weighted mean age of the side's retained seconds.
         let age = -total_sensitivity / total;
         Some((probability, derivative, total, age))
+    }
+
+    /// The law as the Core reads it (`DisposalDepthLaw`): each covered
+    /// side's P(D = d) and sweep costs over the stored mass (the common
+    /// discount factor cancels in every ratio).
+    pub(super) fn published(&self) -> Option<mm_core::control::model::DisposalDepthLaw> {
+        let (tick_atoms, lot_atoms) = self.basis?;
+        let sides = std::array::from_fn(|index| {
+            let side = &self.sides[index];
+            let effective = side.effective();
+            let total: f64 = effective.seconds.iter().sum();
+            if !(total > 0.0 && total.is_finite()) {
+                return None;
+            }
+            let (covered, partial) = side.costs(&effective, total);
+            Some(mm_core::control::model::DisposalDepthSide {
+                probability: effective.seconds.iter().map(|mass| mass / total).collect(),
+                covered,
+                partial,
+            })
+        });
+        let law = mm_core::control::model::DisposalDepthLaw {
+            tick_atoms, lot_atoms, sides, forgetting_per_second: self.rate,
+        };
+        law.validate().ok().map(|()| law)
     }
 
     pub(super) fn score(&self) -> [DepthScore; 2] {
@@ -579,5 +598,32 @@ mod tests {
         for cells in [&side.seconds, &side.age, &side.covered_exact, &side.covered_spread, &side.covered_last, &side.partial] {
             assert_eq!(cells.len(), 8);
         }
+    }
+
+    /// The published law is the effective law normalized by its mass, with
+    /// the same costs; a side never observed is absent, and a sweep's
+    /// outcome law sums to one with the cost given f = min(lots, D).
+    #[test]
+    fn published_law_is_the_normalized_effective_law() {
+        let mut law = ExitDepthLaw { basis: Some((1, 1)), tracked: 3, needed: Some(3), ..ExitDepthLaw::default() };
+        for side in &mut law.sides {
+            for cells in [&mut side.seconds, &mut side.age, &mut side.covered_exact, &mut side.covered_spread,
+                &mut side.covered_last, &mut side.partial]
+            {
+                *cells = vec![0.0; 4];
+            }
+        }
+        law.sides[0].credit(&[], 3, 1.0, 0.0);
+        law.sides[0].credit(&[1.0], 3, 1.0, 0.0);
+        law.sides[0].credit(&[0.5, 1.5, 3.0], 3, 2.0, 0.0);
+        let published = law.published().unwrap();
+        assert!(published.sides[1].is_none());
+        let side = published.sides[0].as_ref().unwrap();
+        assert_eq!(side.probability, vec![0.25, 0.25, 0.0, 0.5]);
+        // covered[2] = E[Σ_{j≤2} dist; D ≥ 2] = 0.5 × 1.5; partial[1] = 0.25 × 1.
+        assert_eq!((side.covered[2], side.partial[1]), (0.75, 0.25));
+        let outcomes = published.sweep(0, 2).unwrap();
+        assert_eq!(outcomes.iter().map(|o| (o.filled_lots, o.probability)).collect::<Vec<_>>(), vec![(0, 0.25), (1, 0.25), (2, 0.5)]);
+        assert_eq!((outcomes[1].cost_ticks, outcomes[2].cost_ticks), (1.0, 1.5));
     }
 }
