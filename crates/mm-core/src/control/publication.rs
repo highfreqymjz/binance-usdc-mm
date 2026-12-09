@@ -1610,7 +1610,7 @@ mod tests {
         for _ in 0..rows.len() {
             representatives.leaves.push(Leaf {
                 class, lower: [f64::NEG_INFINITY; FEATURES], upper: [f64::INFINITY; FEATURES],
-                exposure: Vec::new(), arrivals: BTreeMap::new(),
+                exposure: Vec::new(), arrivals: BTreeMap::new(), departure: BTreeMap::new(),
             });
         }
         let terminal = vec![0.0; rows.len()];
