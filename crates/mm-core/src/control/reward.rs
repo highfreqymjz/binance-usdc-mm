@@ -631,6 +631,34 @@ mod tests {
         assert!(reconcile_wealth_change(stale, d_m, phi_t, phi_h).is_err());
     }
 
+    /// Overlapping generations of an in-flight Amend are both reachable
+    /// until the venue answers: the old 3 lots at 100 can still fill while
+    /// the new 3 at 101 may already rest. Capital reserves both (300 + 303
+    /// of margin at leverage 1), never the larger one alone; each also
+    /// reserves its positive Maker fee on the remaining quantity, rounded up
+    /// per lot (10 bp of 1.00 → 1 cent per lot), and a partial fill releases
+    /// only the filled lots' share. A rebate is never counted as capital.
+    #[test]
+    fn overlapping_generations_reserve_margin_and_fees_for_every_reachable_order() {
+        let mut contract = test_contract();
+        let old = (1i8, 3i64, 100i64);
+        let new = (1i8, 3i64, 101i64);
+        let both = economic_margin_atoms(&contract, 0, 100, [Ok(old), Ok(new)]).unwrap();
+        let alone = |order| economic_margin_atoms(&contract, 0, 100, [Ok(order)]).unwrap();
+        assert_eq!((alone(old), alone(new), both), (300, 303, 603));
+        assert!(both > alone(old).max(alone(new)));
+        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 100, 1_000_000).unwrap(), 303);
+        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 101, 1_000_000).unwrap(), 306);
+        // 2 of the old 3 filled: 1 lot of margin and fee remains.
+        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 1, 100, 1_000_000).unwrap(), 101);
+        // A sell against a long 2 opens only its third lot.
+        assert_eq!(economic_margin_atoms(&contract, 2, 100, [Ok((-1, 3, 100))]).unwrap(), 200 + 100);
+        // A Maker rebate schedule reserves no fee: a rebate is not capital.
+        contract.fee_schedule.as_mut().unwrap().maker_fee_millibp = -1_000;
+        assert_eq!(economic_opening_order_fee_reserve_atoms(&contract, 3, 100, 1_000_000).unwrap(), 0);
+        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 100, 1_000_000).unwrap(), 300);
+    }
+
     /// The identity without a fee interval: every quantity is an exact
     /// integer ratio, so D_X − D_M equals Φ_H − Φ_t to rounding, with no
     /// room for a one-atom error in either potential (0.01 USDC here).

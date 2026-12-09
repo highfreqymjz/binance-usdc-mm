@@ -1003,10 +1003,15 @@ pub(crate) fn optimize_live_quotes(
             quote_legal(&candidate.plan, review_ns)?;
             check_reachable(&working.propose(inputs, candidate)?)
         };
-        // Executions the ledger has not booked leave the cut's inventory
-        // within a known support and no law over it: every plan is valued
-        // at each inventory of the support, and its B is the least of them
-        // (an unidentified state coordinate, not a parameter enclosure).
+        // The inventory at the cut (`State::unallocated_inventory_lots`):
+        // an unsettled terminal report shifts it by its exact unbooked
+        // quantity (a point: no worst case is taken over it); the possible
+        // fills of protective reduce-only orders and Reduce commands widen
+        // it to an authoritative interval the economic model has no law
+        // over (protection is independent of the model, §2), the one case
+        // where B is the least over the support. Every quantity the Trader
+        // holds a conditional belief over (FIFO position, command phase) is
+        // integrated in the staged law S_a instead (max E[Q], not E[max Q]).
         let support = inputs.unallocated.clone()?;
         let width = support[1].checked_sub(support[0]).and_then(|span| usize::try_from(span).ok())
             .and_then(|span| span.checked_add(1)).ok_or("empty unbooked inventory support")?;
@@ -1172,10 +1177,12 @@ pub struct PostSideCoverage {
     pub covered_depth_ticks: u64,
 }
 
-/// The support of the inventory at the cut when unbooked executions or
-/// protective reduce-only fills leave it undetermined (§2): every plan is
-/// valued at each inventory of it, paired with the baseline there, and
-/// its B is the least over them.
+/// The support of the inventory at the cut when the possible fills of
+/// protective reduce-only orders or Reduce commands leave it in an
+/// authoritative interval without a law in the economic model (§2;
+/// unsettled terminal reports only shift it by their exact quantity):
+/// every plan is valued at each inventory of it, paired with the baseline
+/// there, and its B is the least over them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutcomeSupport {
@@ -1355,8 +1362,8 @@ mod tests {
     /// (`decide::exposure`), each split at `threshold` on feature `axis`;
     /// `value(class, above)` is the continuation of each half.
     fn release(
-        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, constraints: &OperatingConstraints, axis: usize, threshold: f64,
-        value: &dyn Fn(&ClassKey, bool) -> f64,
+        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, laws: &[crate::Result<PhaseLaw>; 3],
+        constraints: &OperatingConstraints, axis: usize, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> ReleasedTable {
         let mut work = usize::MAX;
         let states = decide::exposure(cut, law, &|_| Ok(()), &mut work).unwrap();
@@ -1380,7 +1387,7 @@ mod tests {
             proposal_weights: None,
             reference: Vec::new(),
             condition_partition: ConditionPartition::coarse(0),
-            command_phases: answered(),
+            command_phases: laws.clone(),
             leaves,
             rows_by_class: (0..n).collect(),
             pieces: vec![ReleasedPiece {
@@ -1404,7 +1411,13 @@ mod tests {
         cut: &ControlInputs<'_>, maximum_inventory_lots: u64, axis: usize, threshold: f64,
         value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> Selection {
-        let laws = answered();
+        decide_with(cut, answered(), maximum_inventory_lots, axis, threshold, value)
+    }
+
+    fn decide_with(
+        cut: &ControlInputs<'_>, laws: [crate::Result<PhaseLaw>; 3], maximum_inventory_lots: u64, axis: usize,
+        threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
+    ) -> Selection {
         let phases = CommandPhases { laws: laws.each_ref() };
         let constraints = constraints();
         let law = DecisionLaw {
@@ -1412,7 +1425,7 @@ mod tests {
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None, sizes: &crate::control::reference::LotGrid },
             constraints: &constraints,
         };
-        let table = release(cut, &law, &constraints, axis, threshold, value);
+        let table = release(cut, &law, &laws, &constraints, axis, threshold, value);
         let mut work = usize::MAX;
         let selection = decide::decide(cut, &law, &table, &|_| Ok(()), &mut work).unwrap();
         assert!(selection.search_ended.is_none());
@@ -1539,6 +1552,62 @@ mod tests {
             }).max();
         assert_eq!(largest, Some(2));
         assert_eq!(selection.coverage.sides[1].sizes_beyond_room, 0);
+    }
+
+    /// The decision integrates over the Trader's conditional belief before
+    /// it maximizes (max E[Q], not E[max Q]): a bid at 101 is at the front
+    /// (nothing ahead, continuation .0040) or behind 20 lots (0) with
+    /// probability ½ each. Re-pricing it to 102 puts it at the front
+    /// (.0040, one request). In the front state Keep is better, in the
+    /// back state the amendment; the one common action for the shared
+    /// observation is the amendment, with A = .0039 − E[Q(Keep)] = .0019,
+    /// not the per-state maxima's (.0040 + .0039)/2 − .0020 = .00195.
+    #[test]
+    fn one_common_action_after_conditional_integration() {
+        let venue = venue(101, 104, &[(101, 25), (104, 4)]);
+        let mut order = resting(5, 1, 101, 1, 0);
+        order.queue_ahead = Some(serde_json::from_value(serde_json::json!({ "atoms": [[0, 0.5], [20, 0.5]] })).unwrap());
+        let cut = cut(&venue, 0, vec![order]);
+        // Feature 6: the bid's lots ahead.
+        let selection = decide_at(&cut, 1, 6, 10.0, &|class, behind| match (working(class), behind) {
+            ([true, _], false) => 0.0040,
+            _ => 0.0,
+        });
+        assert_eq!(legs(&selection), vec![JointLeg::Amend { order_id: 5, price_ticks: 102, total_lots: 1 }]);
+        let winner = &selection.valued[selection.choice.unwrap()];
+        assert!((winner.advantage - 0.0019).abs() < 1e-12, "{}", winner.advantage);
+    }
+
+    /// An effect without its report triggers nothing early: a bid Post sent
+    /// at 500 ns has no answer at the cut (its order not seen), so however
+    /// the release values a working bid, no plan cancels, amends or
+    /// re-posts the bid side; only the ask side is enumerated.
+    #[test]
+    fn unreported_effect_triggers_no_early_command() {
+        let venue = venue(101, 104, &[(101, 4), (104, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.pending = vec![PendingCommand {
+            command_id: 300, order_id: 50, operation: CommandOperation::Post, side: 1, booked_filled_lots: 0,
+            fully_filled_generation: None, order_generation: 1, new_generation: None, decision_ns: 400,
+            attempted_ns: Some(450), sent_ns: Some(500), waiting_after_ack: None, post: Some((1, 102, 1)), amend: None,
+        }];
+        // Unanswered commands age in one phase answered at rate 1/s.
+        let laws: [crate::Result<PhaseLaw>; 3] = std::array::from_fn(|_| Ok(PhaseLaw {
+            immediate: [0.0; 3],
+            phases: vec![crate::control::kernel::phases::Phase { answer: [1.0, 0.0, 0.0], advance: 0.0 }],
+            breakpoints: Vec::new(),
+        }));
+        let busy = |class: &ClassKey, side: usize| class.duties[side].working || class.duties[side].in_flight.is_some();
+        let selection = decide_with(&cut, laws, 2, 4, f64::MAX, &|class, _| {
+            0.0050 * f64::from(u8::from(busy(class, 0))) + 0.0010 * f64::from(u8::from(busy(class, 1)))
+        });
+        let bid_leg = |candidate: &Candidate| matches!(&candidate.kind, CandidateKind::Joint { legs }
+            if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, .. } | JointLeg::Cancel { .. } | JointLeg::Amend { .. })));
+        assert!(selection.valued.iter().all(|plan| !bid_leg(&plan.candidate)));
+        assert!(selection.omitted.iter().all(|(candidate, _)| !bid_leg(candidate)));
+        // Coverage counts the bid as side 0: no price enumerated there.
+        assert_eq!(selection.coverage.sides[0].prices, 0);
+        assert!(legs(&selection).iter().all(|leg| matches!(leg, JointLeg::Post { side: -1, .. })));
     }
 
     /// The refinement's comparison points: every staged plan after the

@@ -154,6 +154,35 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 
 报告列出两处 WAL 链与核账身份、期间去重成交、交易所标记的 Maker 名义额、10⁻¹⁸ 结算单位的精确交易现金变化及其重算、已入账成交费用与 Funding、其他交易现金、外部资本流计数和净额、决策数与带命令的决策数。报告生成时核对请求合约和检查点的适配器绑定。费用和 Funding 使用实际入账金额。
 
+## 部署前目标机实测清单（#408 第一阶段第 3 条）
+
+这里只写测量方法和判据。测量本身需要维护者批准后才能进行，批准前不登录目标机、不启动实例。测量只用现有 Trader、运行日志、状态快照和 `mm-report.py` 的读数，不另建采集服务。如果测量需要普通经营在簿，也属于真实经营，必须事先另获授权；没有授权时只能在 Wait/保护状态下测，而这种结果不能作为性能 PASS（最终规范 §8：不得以大量 Wait/Unknown 冒充性能）。每项结果都绑定源码 SHA、构建、配置、Model/Value 发布身份和 WAL 水位；缺任何一项就记 NotVerified。
+
+**采样范围。** 同一实例上连续运行，覆盖以下全部：
+- 至少一个交易所实际 Funding 周期（以合约当前 `fundingIntervalHours` 为准），并包含一次结算；
+- 至少一次后台 Model+Value 发布及其安装；
+- 活跃时段和清淡时段。
+
+延迟分位数只在样本足够时报告：P99 至少要有约 100 个样本（尾部才有 1 个点），报告时同时给出样本数和 `quantiles_are_bucket_upper_bounds` 标记。样本不足时写「样本不足」，不报 PASS。
+
+**perf 约束（2 vCPU 突发型主机）。** 只做短时采样：每次都加 `timeout`，比如 `timeout 30 perf record -F 99 -g -p <pid>`。不在目标机上运行 `perf report`，数据拷回本机分析。每次采样结束后，以及每次 ssh 断开后，都要运行 `pgrep -x perf`，确认没有残留 perf 进程，有就先停掉再继续。perf 会消耗 CPU 积分，采样之间留间隔，并同时观察 `host_cpu_steal_ticks`。
+
+| 测量 | 读数（运行日志 `operating_window` 和 `latency_*` 记录 / 状态快照 `window`、`run`、`segments` / `mm-report.py`） | 判据 |
+|---|---|---|
+| committed cut→Diff P99（含排队） | `latency_decision_cut_to_proposal`（含工作线程排队与编码）；对照 `latency_ingress_to_applied_decision`、`latency_decision_due_to_proposal` | P99 ≤ 5 ms（规范 §7 SLO），同时给出样本数；只统计已估值决策窗口，`decisions_unknown` 占多数的窗口不算 |
+| 纯计算 | `latency_decision_compute`；`scan_elapsed_ns` | 单独报告，不和排队混在一起 |
+| WAL | `latency_attempt_to_durable`、`core_fsyncs`；`mm-report.py` 的 `storage.core_wal_bytes` | 报告 P99 和每窗口 fsync 次数；WAL 增长在磁盘余量与回收之内 |
+| 发送/生效 | `latency_attempt_to_send`、`latency_send_to_ack`、`latency_send_to_first_fill`、`latency_refill_to_send`、`latency_refill_to_resting` | 报告分位数；ACK 不等于 effect，生效时刻不可直接观测，只报 ACK |
+| 资源峰值 | `rss_window_peak_bytes`、`memory_available_bytes`、`psi_memory_*`、`psi_cpu_some_us`、`host_cpu_steal_ticks`/`host_cpu_total_ticks`、`process_cpu_ns`、`event_thread_cpu_ns`；`mm-deploy.sh status` 的 cgroup CPU/内存 | 没有 OOM 或 cgroup 上限事件；报告 steal 份额，steal 持续偏高时停止测量，以免耗尽积分 |
+| 后台发布耗时 | `model_lifecycle.json`：`learning.background.kinds.control_solve`（`last_wall_ns`、`last_cpu_ns`、`stopped_units`、`deferred`）、`learning.reference`（`renewals_started`、`minimum_renewal_lead_ns`、`maximum_renewal_pass_ns`、`handovers_after_end`、`unserved_total_ns`）、`timings`（Trader 线程上读报告、安装、重建记忆的耗时） | `handovers_after_end` 为 0，或者给出原因；报告求解墙钟时间和它占发布期限的比例 |
+| 每次换模型的完整求解成本 | `control_solve.last_cpu_ns`；`timings.control_encoded_last_bytes`/`control_encoded_maximum_bytes`（快照编码大小）；安装前后的 `storage.core_wal_bytes` 差值（WAL 增长）；`timings.consume_last_ns` | 逐次列出 CPU、编码大小、WAL 增长；WAL 增长率乘以运行时长要在磁盘预算之内 |
+| 约化成本与误差 | 价值求解的约化记录（A2）；运行日志读数待 A2 暴露。数值反例见 value.rs 测试 | 只有实测资源有净收益、且原方程误差在预算内时才启用约化；没有读数记 NotVerified |
+| 直接枚举成本 | `scan_plans_domain`、`scan_plans_visited`、`scan_plans_refused`、`scan_budget_ended`、`scan_elapsed_ns`、`scan_quantities_valued`、`scan_prices_uncovered` | 每个计划的成本 = `scan_elapsed_ns / scan_plans_visited`；`scan_budget_ended` 与 `prices_uncovered` 都要报告；只有枚举实测成为瓶颈时才考虑剪枝 |
+| #752 参考策略提案权重退回 | 发布的 `proposal_weights`（`bands`、`fallback_bands`、`occupancy_error`），#752 合并后从快照读取 | 报告退回比例 `fallback_bands / bands` 和 `occupancy_error`；退回比例偏高说明到达流量权重不可用，需交 A2 处理 |
+| 正机会可估覆盖 | `valued_quote_ns`、`valued_quote_observable_ns`、`positive_b_ns`、`positive_b_observable_ns`、`authorized_ns`、`observable_authorized_ns`、`decisions_positive_b`、`decisions_positive_b_proven`；`mm-report.py` 的 `operating_quotes` | 两个分母（授权时间、可观测时间）都报告；只做记录，不设固定在簿率门 |
+| 八类无报价原因分布 | `{ask,bid}_r4_*_ns`（含 `unattributed`）、`{side}_gap_*_ns`；`operating_quotes.sides.*.classes_sum_to_empty` | 各类之和等于空档时间；`unattributed` 占比偏高说明结构化原因字段缺失，需交 A3/A0 补上 |
+| 请求窗口基线（#750：driver 每轮用 `open_exclusive_windows` 补齐基线） | 状态快照 `requests`（`ready`、各维度的 `last_window_used`、`peak_window_used`、`blocked_until_ms`、`throttle_streak`）；运行日志中 `RequestExclusiveWindows` 被拒的故障记录；Unknown 原因 "request windows unavailable" 的次数 | `ready` 一直为真；没有 exclusive 窗口被拒；Unknown 原因里不出现 "request windows unavailable"；`{side}_gap_request_cooldown_ns` 能由真实限频解释 |
+
 ## 新实例一次性部署清单（新实例、新 WAL）
 
 旧生产版本切换到 R4 按 SYSTEM_INVARIANTS §5 一次性执行。旧实例关账留档，新实例用空目录、新 Core WAL 和核对后的实际事实启动。旧 WAL、检查点、学习状态及控制快照独立留存，生产代码退役旧格式兼容读取。同版 R4 重启和 Watchdog 接管/交还从同版检查点及必要 WAL 恢复。实际资金、杠杆/保证金、经营期限及已有亏损责任按当前签署授权核对，责任或额度有任何未核清即停止放行。

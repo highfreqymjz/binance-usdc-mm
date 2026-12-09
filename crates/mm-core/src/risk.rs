@@ -540,4 +540,25 @@ mod tests {
         assert!(relative.constraints(Some(equity)).is_err());
         assert_eq!(relative.constraints(Some(account.operating_equity(70_000_000, 6).unwrap())).unwrap().running_risk, 0.02);
     }
+
+    /// The quote domain is sized on every reachable obligation: with a net
+    /// cap of 5 lots, a buy of 3 whose Amend to a new buy of 3 is in flight
+    /// reaches +6 (both generations can fill), so no further buy is
+    /// authorized; once the old generation is gone it reaches +3 and 2 lots
+    /// remain. A fixed gross cap of 8 counts both generations and the held
+    /// position too.
+    #[test]
+    fn the_quote_domain_counts_every_reachable_generation() {
+        let net = RiskMandate { max_absolute_quantity_atoms: Some(5), ..mandate(CapitalAuthorization::AccountEquity) };
+        assert_eq!(net.quote_capacity_lots(1, (0, 6), 6, 1, 100).unwrap(), Some(0));
+        assert_eq!(net.quote_capacity_lots(1, (0, 3), 3, 1, 100).unwrap(), Some(2));
+        // The sell side still has the net room down to −5.
+        assert_eq!(net.quote_capacity_lots(-1, (0, 6), 6, 1, 100).unwrap(), Some(5));
+        let gross = RiskMandate {
+            max_gross_quantity_atoms: GrossQuantityLimit::Fixed(8), ..mandate(CapitalAuthorization::AccountEquity)
+        };
+        // Held 1 plus both generations (6): gross 7, one lot left on either side.
+        assert_eq!(gross.quote_capacity_lots(-1, (1, 7), 7, 1, 100).unwrap(), Some(1));
+        assert_eq!(gross.quote_capacity_lots(1, (1, 7), 7, 1, 100).unwrap(), Some(1));
+    }
 }

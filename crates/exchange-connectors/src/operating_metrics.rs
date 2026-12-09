@@ -368,6 +368,15 @@ struct Totals {
     scan_prices_valued: u64,
     scan_prices_uncovered: u64,
     scan_quantities_valued: u64,
+    /// Direct enumeration cost (final design §6.1): plans of the covered
+    /// legal domain, plans reached, plans refused by the gates, and the
+    /// enumeration's own time; `scan_elapsed_ns / scan_plans_visited` is
+    /// the measured cost of one stage + project + lookup.
+    scan_plans_domain: u64,
+    scan_plans_visited: u64,
+    scan_plans_refused: u64,
+    scan_budget_ended: u64,
+    scan_elapsed_ns: u64,
     omissions: u64,
     sends: u64,
     sends_without_response: u64,
@@ -583,6 +592,11 @@ impl Totals {
         put("scan_prices_valued", i128::from(self.scan_prices_valued));
         put("scan_prices_uncovered", i128::from(self.scan_prices_uncovered));
         put("scan_quantities_valued", i128::from(self.scan_quantities_valued));
+        put("scan_plans_domain", i128::from(self.scan_plans_domain));
+        put("scan_plans_visited", i128::from(self.scan_plans_visited));
+        put("scan_plans_refused", i128::from(self.scan_plans_refused));
+        put("scan_budget_ended", i128::from(self.scan_budget_ended));
+        put("scan_elapsed_ns", i128::from(self.scan_elapsed_ns));
         put("omissions", i128::from(self.omissions));
         put("sends", i128::from(self.sends));
         put("sends_without_response", i128::from(self.sends_without_response));
@@ -1568,6 +1582,11 @@ impl OperatingMetrics {
             totals.scan_prices_valued += u64::from(scan.prices_valued);
             totals.scan_prices_uncovered += u64::from(scan.prices_uncovered);
             totals.scan_quantities_valued = totals.scan_quantities_valued.saturating_add(scan.quantities_valued);
+            totals.scan_plans_domain = totals.scan_plans_domain.saturating_add(scan.plans_domain);
+            totals.scan_plans_visited = totals.scan_plans_visited.saturating_add(scan.plans_visited);
+            totals.scan_plans_refused = totals.scan_plans_refused.saturating_add(scan.plans_refused);
+            totals.scan_budget_ended += u64::from(scan.budget_ended);
+            totals.scan_elapsed_ns = totals.scan_elapsed_ns.saturating_add(scan.elapsed_ns);
             totals.omissions = totals.omissions.saturating_add(omitted);
             for side in [ASK, BID] {
                 let post = &scan.posts[side];
