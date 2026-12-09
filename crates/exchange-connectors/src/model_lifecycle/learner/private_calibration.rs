@@ -1320,9 +1320,9 @@ struct Closed {
     /// before the ending print (lots, mass): the conditional belief the
     /// service observation is paired with, never a hidden true queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    service_ahead: Option<Vec<(i64, f64)>>,
+    service_ahead: Option<mm_core::control::execution::QueueBelief>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    other_service_ahead: Option<Vec<(i64, f64)>>,
+    other_service_ahead: Option<mm_core::control::execution::QueueBelief>,
     /// The ending frame contained exactly one public print.
     single_service_print: bool,
     /// The order was confirmed resting when the step ended.
@@ -2032,7 +2032,7 @@ impl DecisionLabels {
             && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
             && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
             && let Some(condition) = closed.service_condition
-            && let Some(ahead) = closed.service_ahead.as_deref()
+            && let Some(ahead) = closed.service_ahead.as_ref()
             && let Ok(filled) = u64::try_from(label.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
@@ -2045,7 +2045,7 @@ impl DecisionLabels {
             && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
             && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
             && let Some(condition) = closed.other_service_condition
-            && let Some(ahead) = closed.other_service_ahead.as_deref()
+            && let Some(ahead) = closed.other_service_ahead.as_ref()
             && let Some(other) = &label.other
             && let Ok(filled) = u64::try_from(other.filled_lots)
             && let Some(control) = state.control.as_ref()
@@ -2616,8 +2616,10 @@ impl DecisionLabels {
                     sequence
                 }
             };
-            let endpoint_ns = before.config.mandate.expires_ns
-                .map_or(frozen.endpoint_ns, |operating_end| frozen.endpoint_ns.min(operating_end));
+            // The Core froze the label's endpoint with the forecast
+            // (`State::label_endpoint_ns`: the review node or the
+            // authorization's end): one definition, not repeated here.
+            let endpoint_ns = frozen.endpoint_ns;
             self.labels.push(DecisionLabel {
                 decision_sequence: sequence,
                 core_cut_sequence: Some(before.sequence),
@@ -2859,10 +2861,10 @@ impl DecisionLabels {
                     // The Trader's queue belief of the resting generation
                     // just before the print (`before` is the state the
                     // print is applied to).
-                    let belief = |order_id: u64, generation: Option<u64>| -> Option<Vec<(i64, f64)>> {
+                    let belief = |order_id: u64, generation: Option<u64>| -> Option<mm_core::control::execution::QueueBelief> {
                         let key = mm_core::joint::control::OrderKey { id: order_id, generation: generation? };
                         let order = before.execution.orders.get(&key).filter(|order| order.resting)?;
-                        Some(order.queue_ahead.as_ref()?.atoms().to_vec())
+                        order.queue_ahead.clone()
                     };
                     let main_ahead = (label.action == LabelAction::Keep)
                         .then(|| belief(label.order_id, label.generation)).flatten();
