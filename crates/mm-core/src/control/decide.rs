@@ -276,6 +276,51 @@ pub(crate) fn action_difference_change(before: &Selection, after: &Selection) ->
     }).fold(0.0, f64::max)
 }
 
+/// One solve of the release at the cut on a condition partition: the
+/// decision on it, its leaves, and what it cost.
+pub(crate) type PartitionSolve = (Result<(Selection, crate::control::condition::ConditionLeaves)>, std::time::Duration);
+
+/// §4 step 3, residual refinement of the condition leaves from `coarse`
+/// (the decision, leaves and cost of the first solve). Each round solves
+/// every observed-quantile split of the current leaves with the same
+/// comparison point (the decision accepted so far) and keeps the split
+/// whose action differences move most beyond both numerical errors per
+/// second of compute (`action_difference_change` / cost); a round where
+/// none moves any ends the refinement. A candidate is solved only while
+/// the time left covers three more of the last cost (it, another, and the
+/// final refinement); a candidate whose law or value is Unknown informs
+/// nothing. Returns the accepted partition.
+pub(crate) fn refine_condition_partition(
+    parameters: &crate::joint::hawkes::Parameters,
+    coarse: (Selection, crate::control::condition::ConditionLeaves, std::time::Duration),
+    solve: &mut dyn FnMut(&crate::control::condition::ConditionPartition, &mut dyn SolverWork) -> PartitionSolve,
+    work: &mut dyn SolverWork,
+) -> Result<crate::control::condition::ConditionPartition> {
+    let (mut selection, mut leaves, mut cost) = coarse;
+    loop {
+        let mut best: Option<(f64, Selection, crate::control::condition::ConditionLeaves)> = None;
+        for (leaf, axis, threshold) in leaves.quantile_splits(parameters)? {
+            let Some(left) = work.time_left() else { break };
+            if left < cost.saturating_mul(3) {
+                break;
+            }
+            let mut split = leaves.clone();
+            split.split(parameters, leaf, axis, threshold)?;
+            let (solved, spent) = solve(&split.partition(), work);
+            cost = spent;
+            let Ok((refined, refined_leaves)) = solved else { continue };
+            let gain = action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
+            if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
+                best = Some((gain, refined, refined_leaves));
+            }
+        }
+        let Some((_, refined, refined_leaves)) = best else { break };
+        selection = refined;
+        leaves = refined_leaves;
+    }
+    Ok(leaves.partition())
+}
+
 /// Two selections of the same cut at two inventories of its unbooked
 /// support: a plan valued at both keeps the valuation of least B; a plan
 /// valued at only one is omitted; the choice is the largest positive
@@ -390,5 +435,78 @@ mod tests {
         // Core identities: fresh order and command ids from the cut.
         let ids: Vec<u64> = chosen.candidate.plan.commands.iter().map(|command| command.id).collect();
         assert_eq!(ids, vec![10, 11]);
+    }
+
+    /// Residual refinement on exposure at λ = 0.8 (3 s), 1.7, 2.5: a solve
+    /// whose action difference grows with the leaves accepts the split at
+    /// the weighted median (1.7), then the next (2.5), and stops when no
+    /// split is left; one whose action differences do not leave their
+    /// errors keeps the coarse partition; so do a deadline below three
+    /// solves and a solve that is Unknown.
+    #[test]
+    fn residual_refinement_keeps_splits_that_move_the_action_differences() {
+        use crate::control::condition::{ConditionLeaves, ConditionPartition};
+        use crate::control::model::{ConditionExposurePoint, ConditionalExposureEvidence, Watermark};
+        struct Deadline(Option<std::time::Duration>);
+        impl SolverWork for Deadline {
+            fn remaining(&self) -> usize { usize::MAX }
+            fn charge(&mut self, _: usize) -> Result<()> { Ok(()) }
+            fn reserve(&mut self, _: usize) -> Result<()> { Ok(()) }
+            fn time_left(&self) -> Option<std::time::Duration> { self.0 }
+        }
+        let law = crate::control::condition::tests::law(0.5);
+        let mut evidence = ConditionalExposureEvidence::empty("cd".repeat(32), Watermark { sequence: 1, chain_sha256: "ab".repeat(32) });
+        for (h, seconds) in [(0.6, 3.0), (2.4, 1.0), (4.0, 1.0)] {
+            evidence.points.push(ConditionExposurePoint { memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new() });
+        }
+        evidence.covered_seconds = 5.0;
+        let plan = Candidate {
+            label_style: CandidateLabelStyle::Action, kind: CandidateKind::Cancel { order_id: 1 },
+            plan: crate::joint::control::Plan { commands: Vec::new() }, risk_increasing: false,
+        };
+        let keep = Candidate { label_style: CandidateLabelStyle::Keep, kind: CandidateKind::Keep, plan: Plan::default(), risk_increasing: false };
+        // A(plan) = slope × leaves, error 0.1 each.
+        let solve_with = |slope: f64, unknown: bool| {
+            let (evidence, law, plan, keep) = (evidence.clone(), law.clone(), plan.clone(), keep.clone());
+            move |partition: &ConditionPartition, _: &mut dyn SolverWork| -> PartitionSolve {
+                let solved = (|| {
+                    if unknown {
+                        return Err("Unknown: test".into());
+                    }
+                    let leaves = ConditionLeaves::from_evidence(&law, &evidence, partition)?;
+                    let advantage = slope * partition.boxes.len() as f64;
+                    Ok((Selection {
+                        valued: vec![
+                            Valued { candidate: keep.clone(), advantage: 0.0, error: 0.0 },
+                            Valued { candidate: plan.clone(), advantage, error: 0.1 },
+                        ],
+                        omitted: Vec::new(), choice: None,
+                    }, leaves))
+                })();
+                (solved, std::time::Duration::from_millis(10))
+            }
+        };
+        let coarse_partition = ConditionPartition::coarse(1);
+        let start = |slope: f64| {
+            let (selection, leaves) = solve_with(slope, false)(&coarse_partition, &mut Deadline(None)).0.unwrap();
+            (selection, leaves, std::time::Duration::from_millis(10))
+        };
+        let ample = || Deadline(Some(std::time::Duration::from_secs(10)));
+        let refined = refine_condition_partition(&law, start(1.0), &mut solve_with(1.0, false), &mut ample()).unwrap();
+        assert_eq!(refined.boxes.len(), 3);
+        assert_eq!(ConditionLeaves::from_evidence(&law, &evidence, &refined).unwrap().leaves.len(), 3);
+        // |ΔA| = 0.1 per split does not leave the errors 0.1 + 0.1.
+        let flat = refine_condition_partition(&law, start(0.1), &mut solve_with(0.1, false), &mut ample()).unwrap();
+        assert_eq!(flat, coarse_partition);
+        // 25 ms left is less than three 10 ms solves.
+        let short = refine_condition_partition(
+            &law, start(1.0), &mut solve_with(1.0, false), &mut Deadline(Some(std::time::Duration::from_millis(25))),
+        ).unwrap();
+        assert_eq!(short, coarse_partition);
+        let unknown = refine_condition_partition(&law, start(1.0), &mut solve_with(1.0, true), &mut ample()).unwrap();
+        assert_eq!(unknown, coarse_partition);
+        // Without a deadline there is no time to refine in.
+        let unbounded = refine_condition_partition(&law, start(1.0), &mut solve_with(1.0, false), &mut Deadline(None)).unwrap();
+        assert_eq!(unbounded, coarse_partition);
     }
 }

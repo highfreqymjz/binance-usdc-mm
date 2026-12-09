@@ -536,11 +536,11 @@ impl ConditionLeaves {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
 
-    fn law(excitation: f64) -> Parameters {
+    pub(crate) fn law(excitation: f64) -> Parameters {
         let marks = MarkLaw {
             bins: vec![MarkBin { lower: 1, upper: 2, offset: 0, probability: 0.6 }],
             tail_start: 3,

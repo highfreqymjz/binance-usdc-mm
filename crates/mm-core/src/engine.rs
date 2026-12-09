@@ -2871,43 +2871,19 @@ impl State {
             let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), work)?;
             Ok((table, selection, law.chain.0.clone()))
         };
-        // §4 step 3, residual refinement of the condition leaves: each
-        // observed-quantile split of a leaf is solved with the same
-        // comparison point (the decision at this cut) and the split whose
-        // action differences move most beyond both numerical errors, per
-        // unit of compute, is kept; a split that moves none is worthless
-        // and its siblings are never formed. Candidates run while the time
-        // left covers one more and the final refinement.
-        let mut partition = crate::control::condition::ConditionPartition::coarse(parameters.channels.len());
+        // §4 step 3, residual refinement (`decide::refine_condition_partition`),
+        // each candidate's cost measured by wall time.
         let started = std::time::Instant::now();
-        let (_, mut selection, mut leaves) = solve(&partition, false, work)?;
-        let mut cost = started.elapsed();
-        loop {
-            let mut best: Option<(f64, crate::control::condition::ConditionPartition, decide::Selection,
-                crate::control::condition::ConditionLeaves)> = None;
-            for (leaf, axis, threshold) in leaves.quantile_splits(parameters)? {
-                let Some(left) = work.time_left() else { break };
-                if left < cost.saturating_mul(3) {
-                    break;
-                }
-                let mut split = leaves.clone();
-                split.split(parameters, leaf, axis, threshold)?;
-                let candidate = split.partition();
+        let (_, selection, leaves) = solve(&crate::control::condition::ConditionPartition::coarse(parameters.channels.len()), false, work)?;
+        let partition = decide::refine_condition_partition(
+            parameters, (selection, leaves, started.elapsed()),
+            &mut |candidate, work| {
                 let began = std::time::Instant::now();
-                let solved = solve(&candidate, false, work);
-                cost = began.elapsed();
-                // A candidate whose law or value is Unknown informs nothing.
-                let Ok((_, refined, refined_leaves)) = solved else { continue };
-                let gain = decide::action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
-                if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
-                    best = Some((gain, candidate, refined, refined_leaves));
-                }
-            }
-            let Some((_, accepted, refined, refined_leaves)) = best else { break };
-            partition = accepted;
-            selection = refined;
-            leaves = refined_leaves;
-        }
+                let solved = solve(candidate, false, work).map(|(_, selection, leaves)| (selection, leaves));
+                (solved, began.elapsed())
+            },
+            work,
+        )?;
         let (table, _, _) = solve(&partition, true, work)?;
         Ok(table)
     }
