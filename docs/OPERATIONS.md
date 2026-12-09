@@ -40,6 +40,8 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 值班按 [数学及高频验收](IMPLEMENTATION_STATUS.md#第二阶段授权内真实经营研究) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
 
+读数位置（只读，不是策略门）：运行日志 `operating_window` 与状态快照 `window/run`。空档按最终规范 §6.3 八类汇总为 `{ask,bid}_r4_{no_positive_b,illegal,condition_missing,value_not_applicable,numerically_unresolved,compute_budget,pending_obligation,protection}_ns`，无原因的空档为 `_r4_unattributed_ns`（当前仅 `no_review_due` 与无原因时段），各类之和等于 `{side}_empty_ns`；细分原因仍见 `{side}_gap_*_ns`。决策实时标签计数：`decisions_positive_b`（已选正 B，除以 `decisions` 为正机会可估率）、`decisions_positive_b_proven`（全域已估且排序已证）、`decisions_ranking_unproven`、`decisions_search_incomplete`、`decisions_model_unidentified`、`decisions_numerically_unresolved`、`decisions_no_positive_edge`、`decisions_without_live_status`。延迟分段（含排队）见 `segments` 的 `latency_*`：`latency_decision_cut_to_proposal`、`latency_ingress_to_applied_decision`、`latency_attempt_to_durable`、`latency_attempt_to_send`、`latency_send_to_ack`、`latency_refill_to_send` 等。后台发布在 Trader 线程上的耗时见 `model_lifecycle.json` 的 `timings`（读报告、安装/切换含 WAL 记账、市场记忆重建，最近值与最大值）；求解本身的墙钟/CPU 见 `learning.background.kinds.control_solve`。
+
 主机 CPU 积分/steal、内存及磁盘分别核验；有界后台合并任务，停止非必要 profiler/日志，不能持续耗尽额度。仅在维护者批准且完成源码/数学合同后进行现场；禁止为取证强制发送。保留已有保护授权和独立 Watchdog。
 
 ## 交易限制恢复

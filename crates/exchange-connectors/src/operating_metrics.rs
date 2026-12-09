@@ -50,7 +50,7 @@ use crate::{
     session::DecisionNote,
 };
 use mm_core::{
-    control::select::Choice,
+    control::select::{Choice, OmissionCode},
     engine::{CommandStatus, State},
     joint::control::Action,
     orders::Pending,
@@ -119,13 +119,27 @@ enum Gap {
     /// Every post price of this side in reach had no legal quantity (the
     /// inventory room is below the venue minimum) and none was valued.
     NoLegalQuantity,
+    /// The last decision left a candidate of this side unvalued because a
+    /// model dependency lacks applicable support (`UnvaluedModel`), or, with
+    /// no omission naming a side, its live status reports a model it could
+    /// not identify (`LiveStatus::model_unidentified`).
+    ConditionMissing,
+    /// A published table (value window, held queue continuation, covered
+    /// book) ends before a candidate's reads (`UnvaluedCoverage`): the
+    /// released V does not apply there.
+    ValueUncovered,
+    /// A candidate's sign is not fixed by its numerical error
+    /// (`UnvaluedNumerical`, `NumericalUnresolved`, or the decision's live
+    /// status `numerical_unresolved`): a possible positive B the arithmetic
+    /// cannot resolve, not an absent edge.
+    NumericallyUnresolved,
     /// The last decision generated no post price of this side.
     NoCandidate,
     /// The last decision valued this side's post prices, or excluded them
-    /// by the proven upper bound, and kept the baseline.
+    /// by the proven upper bound, and kept the baseline: no positive B.
     EvaluatedNoAction,
 }
-const GAP_COUNT: usize = 19;
+const GAP_COUNT: usize = 22;
 macro_rules! gap_fields {
     ($($cause:literal),*) => {
         [
@@ -153,9 +167,74 @@ const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = gap_fields!(
     "decision_unknown",
     "candidate_refused",
     "no_legal_quantity",
+    "condition_missing",
+    "value_uncovered",
+    "numerically_unresolved",
     "no_candidate",
     "evaluated_no_action"
 );
+/// The no-quote reasons of the final design §6.3, in its order, plus the
+/// empty time no cause names: 无正 B、真实非法、条件缺失、V 不适用、数值未分辨、
+/// 计算预算、未决责任、保护. Each side's primary gap time is summed into the
+/// class of its cause (`r4_class`); the classes partition the empty time of
+/// the authorized period, so they sum to `{side}_empty_ns`.
+const R4_CLASS_COUNT: usize = 9;
+const R4_CLASS_FIELDS: [[&str; R4_CLASS_COUNT]; 2] = [
+    [
+        "ask_r4_no_positive_b_ns", "ask_r4_illegal_ns", "ask_r4_condition_missing_ns",
+        "ask_r4_value_not_applicable_ns", "ask_r4_numerically_unresolved_ns", "ask_r4_compute_budget_ns",
+        "ask_r4_pending_obligation_ns", "ask_r4_protection_ns", "ask_r4_unattributed_ns",
+    ],
+    [
+        "bid_r4_no_positive_b_ns", "bid_r4_illegal_ns", "bid_r4_condition_missing_ns",
+        "bid_r4_value_not_applicable_ns", "bid_r4_numerically_unresolved_ns", "bid_r4_compute_budget_ns",
+        "bid_r4_pending_obligation_ns", "bid_r4_protection_ns", "bid_r4_unattributed_ns",
+    ],
+];
+/// Index into `R4_CLASS_FIELDS` of the empty time with no cause.
+const R4_UNATTRIBUTED: usize = 8;
+/// The §6.3 class of a gap cause, by index into `R4_CLASS_FIELDS`.
+fn r4_class(gap: usize) -> usize {
+    const NO_POSITIVE_B: usize = 0;
+    const ILLEGAL: usize = 1;
+    const CONDITION_MISSING: usize = 2;
+    const VALUE_NOT_APPLICABLE: usize = 3;
+    const NUMERICALLY_UNRESOLVED: usize = 4;
+    const COMPUTE_BUDGET: usize = 5;
+    const PENDING_OBLIGATION: usize = 6;
+    const PROTECTION: usize = 7;
+    const CLASSES: [usize; GAP_COUNT] = {
+        let mut classes = [R4_UNATTRIBUTED; GAP_COUNT];
+        // The mandate, the operating period, the venue's request window and
+        // the exchange filters make no post of the side legal.
+        classes[Gap::SideNotAuthorized as usize] = ILLEGAL;
+        classes[Gap::PeriodNotOpen as usize] = ILLEGAL;
+        classes[Gap::RequestCooldown as usize] = ILLEGAL;
+        classes[Gap::CandidateRefused as usize] = ILLEGAL;
+        classes[Gap::NoLegalQuantity as usize] = ILLEGAL;
+        classes[Gap::NoCandidate as usize] = ILLEGAL;
+        // A fact, a model or a dependency the valuation needs is missing.
+        classes[Gap::FeedGap as usize] = CONDITION_MISSING;
+        classes[Gap::AccountGap as usize] = CONDITION_MISSING;
+        classes[Gap::ModelUnavailable as usize] = CONDITION_MISSING;
+        classes[Gap::DecisionUnknown as usize] = CONDITION_MISSING;
+        classes[Gap::ConditionMissing as usize] = CONDITION_MISSING;
+        classes[Gap::ControlMissing as usize] = VALUE_NOT_APPLICABLE;
+        classes[Gap::ControlExpired as usize] = VALUE_NOT_APPLICABLE;
+        classes[Gap::ValueUncovered as usize] = VALUE_NOT_APPLICABLE;
+        classes[Gap::NumericallyUnresolved as usize] = NUMERICALLY_UNRESOLVED;
+        classes[Gap::DecisionPending as usize] = COMPUTE_BUDGET;
+        classes[Gap::SearchUncovered as usize] = COMPUTE_BUDGET;
+        classes[Gap::CommandInFlight as usize] = PENDING_OBLIGATION;
+        classes[Gap::Halted as usize] = PROTECTION;
+        classes[Gap::Deadman as usize] = PROTECTION;
+        classes[Gap::EvaluatedNoAction as usize] = NO_POSITIVE_B;
+        // `NoReviewDue`: the engine scheduled nothing to decide; no §6.3
+        // reason describes it, and it stays unattributed.
+        classes
+    };
+    CLASSES.get(gap).copied().unwrap_or(R4_UNATTRIBUTED)
+}
 const QUOTE_FIELDS: [[&str; 5]; 2] = [
     ["ask_empty_ns", "ask_placing_ns", "ask_changing_ns", "ask_unverified_ns", "ask_resting_ns"],
     ["bid_empty_ns", "bid_placing_ns", "bid_changing_ns", "bid_unverified_ns", "bid_resting_ns"],
@@ -173,6 +252,17 @@ const POST_FIELDS: [[&str; 4]; 2] = [
 
 fn bit(gap: Gap) -> u32 {
     1 << gap as usize
+}
+
+/// The gap a side's omitted candidate stands for, by why it was omitted.
+fn omission_gap(code: OmissionCode) -> u32 {
+    bit(match code {
+        OmissionCode::UnvaluedModel => Gap::ConditionMissing,
+        OmissionCode::UnvaluedCoverage => Gap::ValueUncovered,
+        OmissionCode::UnvaluedNumerical | OmissionCode::NumericalUnresolved => Gap::NumericallyUnresolved,
+        OmissionCode::UnvaluedBudget | OmissionCode::SearchBudgetEnded => Gap::SearchUncovered,
+        OmissionCode::CandidateRejected | OmissionCode::UnreachableCandidate => Gap::CandidateRefused,
+    })
 }
 
 /// What held between two observations.
@@ -204,6 +294,8 @@ struct SideTotals {
     posts: [u64; 4],
     primary_ns: [u64; GAP_COUNT],
     concurrent_ns: [u64; GAP_COUNT],
+    /// Empty time inside the authorized period with no cause set.
+    uncaused_ns: u64,
     refills_after_fill: u64,
     refills_after_cancel: u64,
 }
@@ -254,6 +346,22 @@ struct Totals {
     decisions_without_ingress: u64,
     decisions_blocked: u64,
     decisions_uncovered: u64,
+    /// The decisions' live status (`LiveStatus`, final design §2/§6.3): a
+    /// positive B was chosen; the chosen one with the whole legal domain
+    /// valued and its ranking proven; ranking unproven; search incomplete;
+    /// a model dependency unidentified; a sign the error cannot fix; the
+    /// whole domain valued with no possible positive B; and decisions
+    /// recorded without a live status. `decisions_positive_b` over
+    /// `decisions` is the share of decisions with an estimable positive
+    /// opportunity.
+    decisions_positive_b: u64,
+    decisions_positive_b_proven: u64,
+    decisions_ranking_unproven: u64,
+    decisions_search_incomplete: u64,
+    decisions_model_unidentified: u64,
+    decisions_numerically_unresolved: u64,
+    decisions_no_positive_edge: u64,
+    decisions_without_live_status: u64,
     scan_prices_valued: u64,
     scan_prices_uncovered: u64,
     scan_quantities_valued: u64,
@@ -353,6 +461,8 @@ impl Totals {
             let primary = causes.trailing_zeros() as usize;
             if primary < GAP_COUNT {
                 totals.primary_ns[primary] = totals.primary_ns[primary].saturating_add(dt);
+            } else {
+                totals.uncaused_ns = totals.uncaused_ns.saturating_add(dt);
             }
             for cause in 0..GAP_COUNT {
                 if causes & (1 << cause) != 0 {
@@ -384,9 +494,16 @@ impl Totals {
             for (name, ns) in QUOTE_FIELDS[side].iter().zip(totals.quote_ns) {
                 put(name, i128::from(ns));
             }
+            let mut classes = [0u64; R4_CLASS_COUNT];
+            classes[R4_UNATTRIBUTED] = totals.uncaused_ns;
             for (cause, (primary, concurrent)) in GAP_FIELDS[side].iter().enumerate() {
                 put(primary, i128::from(totals.primary_ns[cause]));
                 put(concurrent, i128::from(totals.concurrent_ns[cause]));
+                let class = &mut classes[r4_class(cause)];
+                *class = class.saturating_add(totals.primary_ns[cause]);
+            }
+            for (name, ns) in R4_CLASS_FIELDS[side].iter().zip(classes) {
+                put(name, i128::from(ns));
             }
             put(REFILL_FIELDS[side][0], i128::from(totals.refills_after_fill));
             put(REFILL_FIELDS[side][1], i128::from(totals.refills_after_cancel));
@@ -432,6 +549,14 @@ impl Totals {
         put("decisions_superseded", i128::from(self.decisions_superseded));
         put("decisions_blocked", i128::from(self.decisions_blocked));
         put("decisions_uncovered", i128::from(self.decisions_uncovered));
+        put("decisions_positive_b", i128::from(self.decisions_positive_b));
+        put("decisions_positive_b_proven", i128::from(self.decisions_positive_b_proven));
+        put("decisions_ranking_unproven", i128::from(self.decisions_ranking_unproven));
+        put("decisions_search_incomplete", i128::from(self.decisions_search_incomplete));
+        put("decisions_model_unidentified", i128::from(self.decisions_model_unidentified));
+        put("decisions_numerically_unresolved", i128::from(self.decisions_numerically_unresolved));
+        put("decisions_no_positive_edge", i128::from(self.decisions_no_positive_edge));
+        put("decisions_without_live_status", i128::from(self.decisions_without_live_status));
         put("scan_prices_valued", i128::from(self.scan_prices_valued));
         put("scan_prices_uncovered", i128::from(self.scan_prices_uncovered));
         put("scan_quantities_valued", i128::from(self.scan_quantities_valued));
@@ -1377,6 +1502,20 @@ impl OperatingMetrics {
                 Choice::Unknown(_) => totals.decisions_unknown += 1,
             }
             totals.decisions_uncovered += u64::from(scan.prices_uncovered > 0);
+            match decision.live_status {
+                Some(status) => {
+                    totals.decisions_positive_b += u64::from(status.positive_economic_advantage);
+                    totals.decisions_positive_b_proven += u64::from(
+                        status.positive_economic_advantage && !status.ranking_unproven && !status.search_incomplete,
+                    );
+                    totals.decisions_ranking_unproven += u64::from(status.ranking_unproven);
+                    totals.decisions_search_incomplete += u64::from(status.search_incomplete);
+                    totals.decisions_model_unidentified += u64::from(status.model_unidentified);
+                    totals.decisions_numerically_unresolved += u64::from(status.numerical_unresolved);
+                    totals.decisions_no_positive_edge += u64::from(status.no_positive_edge);
+                }
+                None => totals.decisions_without_live_status += 1,
+            }
             totals.scan_prices_valued += u64::from(scan.prices_valued);
             totals.scan_prices_uncovered += u64::from(scan.prices_uncovered);
             totals.scan_quantities_valued = totals.scan_quantities_valued.saturating_add(scan.quantities_valued);
@@ -1406,10 +1545,10 @@ impl OperatingMetrics {
                     if post.uncovered > 0 || (post.prices == 0 && scan.prices_uncovered > 0) {
                         mask |= bit(Gap::SearchUncovered);
                     }
-                    if decision.omissions.iter().any(|omission| {
-                        omission.is_post_side(if side == BID { 1 } else { -1 })
-                    }) {
-                        mask |= bit(Gap::CandidateRefused);
+                    for omission in &decision.omissions {
+                        if omission.is_post_side(if side == BID { 1 } else { -1 }) {
+                            mask |= omission_gap(omission.code);
+                        }
                     }
                     if post.no_legal_quantity > 0 && post.valued == 0 {
                         mask |= bit(Gap::NoLegalQuantity);
@@ -1417,7 +1556,13 @@ impl OperatingMetrics {
                     if mask != 0 {
                         mask
                     } else if post.valued > 0 {
-                        bit(Gap::EvaluatedNoAction)
+                        // Omissions of candidates name no side: what the
+                        // decision as a whole could not resolve is said of
+                        // each side it valued and kept empty.
+                        let status = decision.live_status.unwrap_or_default();
+                        let unresolved = bit(Gap::ConditionMissing) * u32::from(status.model_unidentified)
+                            | bit(Gap::NumericallyUnresolved) * u32::from(status.numerical_unresolved);
+                        if unresolved != 0 { unresolved } else { bit(Gap::EvaluatedNoAction) }
                     } else {
                         // Omissions beyond the retained ones name no side.
                         bit(Gap::NoCandidate)
@@ -1609,5 +1754,56 @@ impl OperatingMetrics {
             *peak = 0;
         }
         event
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every gap cause has a §6.3 class, and only `NoReviewDue` is left
+    /// unattributed: the classes partition the empty authorized time.
+    #[test]
+    fn every_gap_but_no_review_due_has_a_final_design_class() {
+        for gap in 0..GAP_COUNT {
+            let class = r4_class(gap);
+            assert!(class < R4_CLASS_COUNT);
+            assert_eq!(class == R4_UNATTRIBUTED, gap == Gap::NoReviewDue as usize, "gap {gap}");
+        }
+        assert_eq!(r4_class(Gap::EvaluatedNoAction as usize), 0);
+        assert_eq!(r4_class(Gap::NumericallyUnresolved as usize), 4);
+    }
+
+    /// The class totals of a side add up to its empty time, the uncaused
+    /// part included.
+    #[test]
+    fn class_totals_sum_to_the_empty_time() {
+        let mut totals = Totals::default();
+        let mut held = Held { authorized: true, ..Held::default() };
+        held.causes[ASK] = bit(Gap::NumericallyUnresolved) | bit(Gap::EvaluatedNoAction);
+        held.causes[BID] = 0;
+        totals.accrue(&held, 7);
+        held.causes[ASK] = bit(Gap::CommandInFlight);
+        totals.accrue(&held, 5);
+        let mut out = Vec::new();
+        totals.fields(&mut out);
+        let field = |name: &str| out.iter().find(|(field, _)| *field == name).map_or(0, |(_, value)| *value);
+        assert_eq!(field("ask_r4_numerically_unresolved_ns"), 7);
+        assert_eq!(field("ask_r4_no_positive_b_ns"), 0);
+        assert_eq!(field("ask_r4_pending_obligation_ns"), 5);
+        assert_eq!(field("bid_r4_unattributed_ns"), 12);
+        let sum = |side: usize| R4_CLASS_FIELDS[side].iter().map(|name| field(name)).sum::<i128>();
+        assert_eq!(sum(ASK), field("ask_empty_ns"));
+        assert_eq!(sum(BID), field("bid_empty_ns"));
+    }
+
+    /// Omitted candidates of a side map to the class of their omission.
+    #[test]
+    fn omission_codes_map_to_their_gap() {
+        assert_eq!(omission_gap(OmissionCode::UnvaluedModel), bit(Gap::ConditionMissing));
+        assert_eq!(omission_gap(OmissionCode::UnvaluedCoverage), bit(Gap::ValueUncovered));
+        assert_eq!(omission_gap(OmissionCode::NumericalUnresolved), bit(Gap::NumericallyUnresolved));
+        assert_eq!(omission_gap(OmissionCode::SearchBudgetEnded), bit(Gap::SearchUncovered));
+        assert_eq!(omission_gap(OmissionCode::CandidateRejected), bit(Gap::CandidateRefused));
     }
 }
