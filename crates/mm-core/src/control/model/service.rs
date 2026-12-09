@@ -19,9 +19,9 @@
 //! price-improvement (RPI) orders, so lots matched against them are not
 //! counted as service of the displayed queue. Whether real observations
 //! contradict the rule is measured, not assumed:
-//! `control::execution::PublicServiceEvidence` counts the ordinary lots of
-//! aligned prints at the touch that the displayed touch quantity did not
-//! lose (`PublicServiceBase::unexplained_lots`). The private rows are the
+//! `joint::response::PriceResponse::base_service` gives, from the published
+//! aligned prints at the touch, the ordinary lots the displayed touch
+//! quantity did not lose (`PublicServiceBase::unexplained_lots`). The private rows are the
 //! shrunk residual of that base, learned by the private calibration; the
 //! base is never fitted to them.
 
