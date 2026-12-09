@@ -637,10 +637,18 @@ pub(in crate::model_lifecycle) struct IdentifiedService {
     pub receive_ns: u64,
     /// The resting side served: 0 the bids (a seller), 1 the asks (a buyer).
     pub resting_side: usize,
-    /// Ordinary-order lots of the print (`nq`).
+    /// The resting best, unchanged through the node, in price ticks.
+    pub price_ticks: i64,
+    /// Ordinary-order quantity of the print (`nq`) in whole contract lots
+    /// (venue quantity atoms ÷ lot, the same lots the Hawkes classes use).
     pub ordinary_lots: i64,
-    /// All lots the print executed against the resting touch (`q`).
-    pub served_lots: i64,
+    /// All of the print, RPI included (`q`), in whole contract lots. Not
+    /// the visible queue's depletion: that is the touch quantities below.
+    pub total_lots: i64,
+    /// The resting side's BookTicker quantity before and at the node, in
+    /// quantity atoms as the venue published them.
+    pub touch_before_atoms: i64,
+    pub touch_after_atoms: i64,
 }
 
 /// The first three fields retain the checkpoint's (ms, bid, ask) layout.
@@ -841,7 +849,8 @@ impl TradeImpacts {
         let Some((total_lots, Some(ordinary_lots), price)) = trade.aligned_quantities else { return };
         let side = trade.side;
         let (best_before, best_at) = if side == 0 { (before.1, at.1) } else { (before.2, at.2) };
-        if side > 1 || price != best_before || best_at != best_before || before.3.is_none() || at.3.is_none() {
+        let (Some(quantities_before), Some(quantities_at)) = (before.3, at.3) else { return };
+        if side > 1 || price != best_before || best_at != best_before {
             return;
         }
         if self.identified_services.try_reserve(1).is_err() {
@@ -849,8 +858,9 @@ impl TradeImpacts {
             return;
         }
         self.identified_services.push(IdentifiedService {
-            transaction_ms: trade.ms, receive_ns: trade.receive_ns, resting_side: side,
-            ordinary_lots, served_lots: total_lots,
+            transaction_ms: trade.ms, receive_ns: trade.receive_ns, resting_side: side, price_ticks: best_before,
+            ordinary_lots, total_lots,
+            touch_before_atoms: quantities_before[side], touch_after_atoms: quantities_at[side],
         });
     }
 
@@ -1848,6 +1858,17 @@ impl Learning {
         &self.trade_impacts
     }
 
+    /// The identified touch services since the previous call, in node order
+    /// (`TradeImpacts::drain_identified_services`).
+    pub(in crate::model_lifecycle) fn drain_identified_services(&mut self) -> Vec<IdentifiedService> {
+        self.trade_impacts.drain_identified_services()
+    }
+
+    /// Identified services refused an allocation since the checkpoint load.
+    pub(in crate::model_lifecycle) fn identified_services_refused(&self) -> u64 {
+        self.trade_impacts.identified_services_refused()
+    }
+
     /// The prospective scores of the response under the law
     /// `market_parameters_sha256`, by interval length; empty before its
     /// first scored interval.
@@ -2362,8 +2383,14 @@ mod identified_service_tests {
         // A buyer lifting the unchanged ask 102.
         impacts.record_identified_service(&trade(1, Some((1, Some(1), 102))), before, at);
         assert_eq!(impacts.drain_identified_services(), vec![
-            IdentifiedService { transaction_ms: 7, receive_ns: 9, resting_side: 0, ordinary_lots: 2, served_lots: 3 },
-            IdentifiedService { transaction_ms: 7, receive_ns: 9, resting_side: 1, ordinary_lots: 1, served_lots: 1 },
+            IdentifiedService {
+                transaction_ms: 7, receive_ns: 9, resting_side: 0, price_ticks: 100, ordinary_lots: 2, total_lots: 3,
+                touch_before_atoms: 6, touch_after_atoms: 3,
+            },
+            IdentifiedService {
+                transaction_ms: 7, receive_ns: 9, resting_side: 1, price_ticks: 102, ordinary_lots: 1, total_lots: 1,
+                touch_before_atoms: 4, touch_after_atoms: 4,
+            },
         ]);
         assert!(impacts.drain_identified_services().is_empty());
         assert_eq!(impacts.identified_services_refused(), 0);
