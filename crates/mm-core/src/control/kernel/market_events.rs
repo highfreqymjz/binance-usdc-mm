@@ -608,7 +608,8 @@ impl ProductionLaw<'_> {
     }
 
     /// Removal of the external queue ahead of an own order without a trade
-    /// (§3 FIFO): each lot ahead leaves at `ahead_rate`, one lot per event
+    /// (§3 FIFO): each lot ahead leaves at κ, one lot per event, through the
+    /// shared removal (`joint_fill::lot_removal_split`)
     /// (the per-lot exchangeability the base law states; the design's
     /// declared approximation). The base law is measured at the best level
     /// only, so an order behind its touch is Unknown. With ω ≠ 1 the rate
@@ -634,15 +635,17 @@ impl ProductionLaw<'_> {
             if law.ahead_odds != 1.0 {
                 return Err("Unknown: the displayed level behind the queue ahead is not in the model state".into());
             }
-            let sign = if side == 0 { 1 } else { -1 };
-            let ahead = i64::try_from(order.ahead).map_err(|_| "queue ahead overflow")?;
-            let rate = order.ahead as f64 * law.ahead_rate(sign, ahead, ahead);
+            // With ω = 1 a lot ahead leaves at κ whatever the lots behind:
+            // the removals that move A are those among the a lots ahead, the
+            // population of the shared removal (L = a, nothing behind it).
+            let rate = order.ahead as f64 * law.per_lot_second[side];
             if !(rate.is_finite() && rate >= 0.0) {
                 return Err("queue removal rate is not a rate".into());
             }
             if rate > 0.0 {
+                let (from_ahead, _) = super::joint_fill::lot_removal_split(order.ahead, 0, law.ahead_odds)?;
                 out.push(PredictedEvent { rate, marks: vec![JointMark {
-                    probability: 1.0,
+                    probability: from_ahead,
                     changes: vec![Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 }],
                     condition: state.core.market,
                     phase: None,
