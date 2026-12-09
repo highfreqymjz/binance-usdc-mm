@@ -860,20 +860,6 @@ impl JointRows {
         Ok(())
     }
 }
-
-
-
-
-
-#[cfg(test)]
-pub(crate) mod tests_support {
-    use super::*;
-
-    pub(crate) fn base() -> ModelState {
-        tests::base()
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -959,8 +945,6 @@ pub(crate) mod tests {
         (rows.row_start[from]..rows.row_start[from + 1])
             .find(|&entry| rows.column[entry] == to).map_or(0.0, |entry| rows.rate[entry])
     }
-
-
 
     /// §8: two joint laws of (K_b, K_a) ∈ {0,1,2}² with the same uniform
     /// marginals and E[K_b K_a] = 1 but different E[min(1,K_b) min(1,K_a)]
@@ -1053,9 +1037,6 @@ pub(crate) mod tests {
             rows.validate().unwrap();
         }
     }
-
-
-
 
     fn poisson_at_least(mean: f64, k: u64) -> f64 {
         let mut term = (-mean).exp();

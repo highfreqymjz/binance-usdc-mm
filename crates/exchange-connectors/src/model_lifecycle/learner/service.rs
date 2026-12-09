@@ -108,10 +108,6 @@ impl ServiceCalibration {
         ConditionalServiceLaw { rows: self.cohorts.iter().map(|cohort| cohort.fitted.clone()).collect() }
     }
 
-    pub fn observations(&self) -> u64 {
-        self.cohorts.iter().map(|cohort| cohort.fitted.observations).fold(0, u64::saturating_add)
-    }
-
     pub fn observations_for(&self, condition: ServiceCondition) -> u64 {
         self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition)
             .ok().map_or(0, |index| self.cohorts[index].fitted.observations)

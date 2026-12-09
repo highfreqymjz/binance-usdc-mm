@@ -2043,7 +2043,7 @@ impl ExecutionStatistics {
                 .saturating_add(installed.evidence.unreached_generations);
             if current < held
                 || self.queue_removal.informative_generations < installed.evidence.informative_generations
-                || self.queue_removal.information.labels < installed.evidence.information.labels
+                || self.queue_removal.information.labels() < installed.evidence.information.labels
             {
                 return Some("queue-removal calibration holds fewer matured generations than the law in force".into());
             }

@@ -76,6 +76,11 @@ pub(super) struct Information {
 }
 
 impl Information {
+    /// Matured labels consumed (each once).
+    pub(super) fn labels(&self) -> u64 {
+        self.labels
+    }
+
     fn discount(&mut self, now_ns: u64) {
         if let Some(last) = self.last_ns
             && now_ns > last
@@ -1873,7 +1878,6 @@ fn booked_fee(
 
 impl DecisionLabels {
     pub(super) fn service_revision(&self) -> u64 { self.service.revision }
-    pub(super) fn service_observations(&self) -> u64 { self.service.observations() }
     pub(super) fn service_observations_for(&self, condition: mm_core::control::model::ServiceCondition) -> u64 {
         self.service.observations_for(condition)
     }
