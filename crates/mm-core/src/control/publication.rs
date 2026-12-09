@@ -1400,10 +1400,15 @@ impl PublishedValue {
             if new_successors != old_successors {
                 return Ok(None);
             }
+            // The rows that have a value just before this settlement: those
+            // of the piece ending at it (the ordinary terminal's at T or later).
+            let available = self.pieces.iter().find(|piece| piece.end_ns == new.at_ns)
+                .map_or(&self.switched.available, |piece| &piece.values.available);
             let (mut low, mut high, mut magnitude) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
-            for (a, b) in new_reward.iter().zip(&old_reward) {
+            for ((a, b), _) in new_reward.iter().zip(&old_reward).zip(available).filter(|(_, available)| **available) {
                 if !(a.lower.is_finite() && a.upper.is_finite() && b.lower.is_finite() && b.upper.is_finite()) {
-                    // A jump reward without a value: not bounded here.
+                    // An available row's jump reward without a value: not
+                    // bounded here. Unavailable rows have no value to move.
                     return Ok(None);
                 }
                 let gap = a.midpoint() - b.midpoint();
