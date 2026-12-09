@@ -1,6 +1,7 @@
 use super::interval::Interval;
 use super::kernel::{InventoryReview, KernelInput};
-use super::reward::{OperatingConstraints, ValueVector};
+use super::reward::OperatingConstraints;
+use super::terminal::{TerminalExitEvidence, TerminalOpeningState};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -275,6 +276,9 @@ impl AffineOperator {
                         .add(aik.mul(other.transition[k][j])?)?;
                 }
             }
+            for probability in &mut transition[i] {
+                *probability = probability.probability()?;
+            }
         }
         let mut reward = vec![Interval::point(0.0); n];
         for i in 0..n {
@@ -315,8 +319,9 @@ impl AffineOperator {
         Ok(result)
     }
 
-    /// Apply operator to value vector: r + P v
-    pub fn apply(&self, v: &[Interval], work: &mut dyn SolverWork) -> Result<Vec<Interval>> {
+    /// Apply r + P v. An unavailable continuation matters only on rows
+    /// carrying possible positive mass to its state.
+    pub fn apply(&self, v: &[Option<Interval>], work: &mut dyn SolverWork) -> Result<Vec<Option<Interval>>> {
         self.validate()?;
         if v.len() != self.state_count {
             return Err("value vector length mismatch".into());
@@ -324,16 +329,20 @@ impl AffineOperator {
         let operations = self.state_count.checked_mul(self.state_count)
             .ok_or("affine application work overflow")?;
         work.charge(operations)?;
-        reserve_solver_items::<Interval>(work, self.state_count)?;
-        let mut out = vec![Interval::point(0.0); self.state_count];
-        for i in 0..self.state_count {
-            let mut sum = self.reward[i];
-            for j in 0..self.state_count {
-                sum = sum.add(self.transition[i][j].mul(v[j])?)?;
+        reserve_solver_items::<Option<Interval>>(work, self.state_count)?;
+        self.transition.iter().zip(&self.reward).map(|(row, reward)| {
+            let mut sum = *reward;
+            for (probability, value) in row.iter().zip(v) {
+                if probability.upper == 0.0 {
+                    continue;
+                }
+                let Some(value) = value else {
+                    return Ok(None);
+                };
+                sum = sum.add(probability.mul(*value)?)?;
             }
-            out[i] = sum;
-        }
-        Ok(out)
+            Ok(Some(sum))
+        }).collect()
     }
 }
 
@@ -350,12 +359,12 @@ pub struct ReferenceState {
     pub command_stage: Option<usize>, // 0=resting, 1=sent, 2=awaiting_receipt
 }
 
-/// Complete reference value computation: affine operator chain over time grid
+/// Candidate reference values for finite-horizon affine propagation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReferenceValue {
-    /// Value at each reference state: V = (I - P)^{-1} r for infinite horizon, or finite propagation
-    pub values: Vec<Interval>,
+    /// Finite-horizon value enclosure. None denotes an uncovered dependency.
+    pub values: Vec<Option<Interval>>,
     /// The reference states in the same order as values
     pub states: Vec<ReferenceState>,
     /// Operating end in nanoseconds
@@ -369,6 +378,7 @@ pub struct ReferenceValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryFunding {
+    pub settlement_ms: u64,
     pub earliest_ns: u64,
     pub earliest_remaining_seconds: f64,
     pub settlement_ns: u64,
@@ -379,15 +389,9 @@ pub struct InventoryFunding {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InventoryTerminal {
-    pub lots: i64,
-    pub disposal: ValueVector,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct InventoryBoundary {
-    pub terminal: Vec<InventoryTerminal>,
+    /// Funded signed inventory domain in lots. Terminal values live in the conditional exit evidence.
+    pub inventory_lattice: std::ops::RangeInclusive<i64>,
     pub poisson_tail_tolerance: f64,
     pub maximum_solver_work: usize,
     /// Upper bound on place, amend, cancel and reduce requests through T,
@@ -398,60 +402,53 @@ pub struct InventoryBoundary {
 }
 
 impl InventoryBoundary {
-
     pub(crate) fn same_cash_boundary(&self, other: &Self) -> bool {
-        self.terminal == other.terminal && self.funding == other.funding
+        self.inventory_lattice == other.inventory_lattice && self.funding == other.funding
     }
 
     pub fn lots(&self) -> impl DoubleEndedIterator<Item = i64> + '_ {
-        self.terminal.iter().map(|state| state.lots)
+        self.inventory_lattice.clone()
     }
 
     pub fn covers_inventory(&self, lots: i64) -> bool {
-        self.terminal.binary_search_by_key(&lots, |state| state.lots).is_ok()
+        self.inventory_lattice.contains(&lots)
     }
 
     pub fn require_lattice_coverage(&self, lattice: &std::ops::RangeInclusive<i64>) -> Result<()> {
         if lattice.is_empty() {
             return Err("empty required inventory lattice".into());
         }
-        let index = |lots| self.terminal.binary_search_by_key(&lots, |state| state.lots)
-            .map_err(|_| "authorized terminal disposal does not cover the inventory lattice");
-        let first = index(*lattice.start())?;
-        let last = index(*lattice.end())?;
-        let span = i128::from(*lattice.end()) - i128::from(*lattice.start());
-        if i128::try_from(last - first).ok() != Some(span) {
-            return Err("authorized terminal disposal has a gap in the inventory lattice".into());
+        if !self.covers_inventory(*lattice.start()) || !self.covers_inventory(*lattice.end()) {
+            return Err("funded reference domain does not cover the inventory lattice".into());
         }
         Ok(())
     }
 
     pub(super) fn validate(&self) -> Result<()> {
         validate_solver_settings(self.maximum_solver_work, self.poisson_tail_tolerance)?;
-        if self.terminal.is_empty()
-            || self.terminal.windows(2).any(|pair| pair[0].lots >= pair[1].lots)
-        {
-            return Err("invalid inventory boundary evidence".into());
+        if self.inventory_lattice.is_empty() {
+            return Err("empty inventory boundary".into());
         }
-        for state in &self.terminal {
-            state.disposal.validate()?;
-        }
+        let inventory_count = i128::from(*self.inventory_lattice.end())
+            - i128::from(*self.inventory_lattice.start()) + 1;
         let mut previous: Option<&InventoryFunding> = None;
         for funding in &self.funding {
-            if !funding.remaining_seconds.is_finite() || funding.remaining_seconds < 0.0
+            if funding.settlement_ms == 0
+                || !funding.remaining_seconds.is_finite() || funding.remaining_seconds < 0.0
                 || !funding.earliest_remaining_seconds.is_finite()
                 || funding.earliest_remaining_seconds < funding.remaining_seconds
                 || funding.earliest_ns > funding.settlement_ns
                 || previous.is_some_and(|later| funding.settlement_ns >= later.earliest_ns
-                    || funding.remaining_seconds <= later.earliest_remaining_seconds)
-                || funding.cash_by_state.len() != self.terminal.len()
+                    || funding.remaining_seconds <= later.earliest_remaining_seconds
+                    || funding.settlement_ms >= later.settlement_ms)
+                || i128::try_from(funding.cash_by_state.len()).ok() != Some(inventory_count)
             {
                 return Err("invalid inventory Funding schedule".into());
             }
             funding.cash.validate()?;
-            for (cash, state) in funding.cash_by_state.iter().zip(&self.terminal) {
+            for (cash, lots) in funding.cash_by_state.iter().zip(self.lots()) {
                 cash.validate()?;
-                if !cash.contains(funding.cash.at(state.lots)) {
+                if !cash.contains(funding.cash.at(lots)) {
                     return Err("Funding point cash is outside the inventory support".into());
                 }
             }
@@ -474,9 +471,7 @@ impl InventoryBoundary {
         let mut state_to_index = BTreeMap::new();
 
         // For each inventory in the terminal lattice, create reference states
-        for terminal in &self.terminal {
-            let lots = terminal.lots;
-
+        for lots in self.lots() {
             // State with no working order (Wait/Keep)
             let wait_state = ReferenceState {
                 inventory_lots: lots,
@@ -506,7 +501,8 @@ impl InventoryBoundary {
     ) -> Result<()> {
         let coverage = cut.book.coverage.as_ref()
             .ok_or("Unknown: reference projection requires covered BBO depth")?;
-        let maximum_gross = self.terminal.iter().map(|row| row.lots.unsigned_abs()).max().unwrap_or(0);
+        let maximum_gross = self.inventory_lattice.start().unsigned_abs()
+            .max(self.inventory_lattice.end().unsigned_abs());
         let inventory = i128::from(inventory_lots);
         let maximum_gross = i128::from(maximum_gross);
         let capacities = [maximum_gross - inventory, maximum_gross + inventory];
@@ -588,6 +584,8 @@ impl InventoryBoundary {
         cut: &super::select::ControlInputs<'_>,
         input: &KernelInput<'_>,
         constraints: &OperatingConstraints,
+        terminal: &TerminalExitEvidence,
+        openings_at_t: &BTreeMap<ReferenceState, TerminalOpeningState>,
         work: &mut dyn SolverWork,
     ) -> Result<ReferenceValue> {
         let (states, state_to_index) = self.build_reference_states(review, cut, input, constraints, work)?;
@@ -596,9 +594,6 @@ impl InventoryBoundary {
         if n_states == 0 {
             return Err("no reference states built".into());
         }
-
-        // Build one-step affine operator from the joint economic kernel
-        let one_step = self.build_one_step_operator(&states, &state_to_index, review, cut, input, constraints, work)?;
 
         // Determine number of steps to operating end
         let step_seconds = input.horizon_seconds;
@@ -635,23 +630,29 @@ impl InventoryBoundary {
             return Err("reference horizon contains no positive grid step".into());
         }
 
-        // Terminal value G: disposal values at operating end
-        let mut terminal_values = vec![Interval::point(0.0); n_states];
-        for (i, state) in states.iter().enumerate() {
-            // Find matching terminal disposal
-            let idx = self.terminal.binary_search_by_key(&state.inventory_lots, |t| t.lots)
-                .map_err(|_| "Unknown: terminal disposal is missing for a reference inventory")?;
-            let terminal_score = constraints.score(&self.terminal[idx].disposal)?;
-            terminal_values[i] = terminal_score;
-        }
+        terminal.validate(&self.inventory_lattice, operating_end_ns)?;
+        reserve_solver_items::<Option<Interval>>(work, n_states)?;
+        let terminal_values = states.iter().map(|state| {
+            let Some(opening) = openings_at_t.get(state) else {
+                return Ok(None);
+            };
+            if !opening.matches_reference(state, cut.tick_atoms) {
+                return Err("terminal condition differs from its reference representative".into());
+            }
+            terminal.value_at_opening(opening)?
+                .map(|value| constraints.score(value)).transpose()
+        }).collect::<Result<Vec<_>>>()?;
 
         let affine_pow = if n_steps > 0 {
+            let one_step = self.build_one_step_operator(
+                &states, &state_to_index, review, cut, input, constraints, work,
+            )?;
             one_step.pow(n_steps, work)?
         } else {
             AffineOperator::identity(n_states, work)?
         };
         let affine = if remainder_ns == 0 {
-            affine_pow.clone()
+            affine_pow
         } else {
             let remainder_seconds = remainder_ns as f64 / 1e9;
             let mut remainder_input = input.clone();
@@ -713,10 +714,17 @@ impl InventoryBoundary {
             let review_end_ns = input.now_ns.checked_add(duration_ns)
                 .filter(|&end| end <= cut.operating_end_ns)
                 .ok_or("Unknown: reference row exceeds the operating end")?;
+            // A2 interface (#407): `ReferenceState` has no representative
+            // market-condition axis yet, so every row still starts from the
+            // cut's own condition. The kernel takes the condition explicitly;
+            // replacing this with the published representative conditions
+            // and their projection weights is A2's open work.
+            let condition = cut_market_condition(cut, input)?;
             let terminal_law = review.economic_reference_review_from(
                 cut,
                 input,
                 joint_state,
+                &condition,
                 super::kernel::joint_fill::ReviewBoundary { scheduled_ns: review_end_ns },
                 &mut super::kernel::EconomicPublicPartitions::default(),
                 work,
@@ -731,7 +739,7 @@ impl InventoryBoundary {
 
             for (j, prob) in transitions {
                 if prob.upper > 0.0 {
-                    transition[i][j] = transition[i][j].add(prob)?;
+                    transition[i][j] = transition[i][j].add(prob)?.probability()?;
                 }
             }
             reward[i] = state_reward;
@@ -750,12 +758,14 @@ impl InventoryBoundary {
     fn reference_state_to_joint_state(
         &self,
         state: &ReferenceState,
-        _cut: &super::select::ControlInputs<'_>,
+        cut: &super::select::ControlInputs<'_>,
         input: &KernelInput<'_>,
     ) -> Result<super::kernel::joint_fill::State> {
         // Build a joint state matching the reference state
         let mut joint_state = super::kernel::joint_fill::State {
             market: 0,
+            economic_bbo_atoms: cut.economic_bbo.map(|quote| [quote.bid, quote.ask]),
+            official_mark_exact_atoms: Some(cut.official_mark.exact_atoms()?),
             time: input.now_ns,
             orders: [None, None],
             pending: [None, None],
@@ -763,14 +773,15 @@ impl InventoryBoundary {
             awaiting_receipt: [None, None],
             fills: [0, 0],
             inventory: state.inventory_lots,
-            last_funding_ns: None,
+            booked_funding: [None; 2],
+            trading_cash_change: super::kernel::joint_fill::TradingCashChange::default(),
         };
 
         match (state.side, state.price_ticks, state.remaining_lots, state.queue_ahead_lots, state.command_stage) {
             (None, None, None, None, None) => {}
             (Some(side), Some(price_ticks), Some(remaining), Some(queue_ahead), Some(0)) if side < 2 && remaining > 0 => {
                 joint_state.orders[side] = Some(super::kernel::joint_fill::Order {
-                    generation: 1,
+                    key: crate::joint::control::OrderKey { id: cut.next_order_id, generation: 0 },
                     price_ticks,
                     ahead: queue_ahead,
                     remaining,
@@ -789,10 +800,12 @@ impl InventoryBoundary {
         state_to_index: &BTreeMap<ReferenceState, usize>,
         constraints: &OperatingConstraints,
         review_end_ns: u64,
-        _work: &mut dyn SolverWork,
+        work: &mut dyn SolverWork,
     ) -> Result<(Vec<(usize, Interval)>, Interval)> {
-        let mut transitions = Vec::new();
-        for (state, probability) in terminal_law.reference_successors(review_end_ns)? {
+        let successors = terminal_law.reference_successors(review_end_ns, work)?;
+        reserve_solver_items::<(usize, Interval)>(work, successors.len())?;
+        let mut transitions = Vec::with_capacity(successors.len());
+        for (state, probability) in successors {
             if state.time != review_end_ns || probability.lower < 0.0 || probability.upper > 1.0 {
                 return Err("Unknown: reference kernel returned an invalid boundary successor".into());
             }
@@ -816,7 +829,7 @@ impl InventoryBoundary {
         &self,
         state: &super::kernel::joint_fill::State,
     ) -> Result<ReferenceState> {
-        if state.market != 0 || state.last_funding_ns.is_some() {
+        if state.market != 0 || state.booked_funding != [None; 2] {
             return Err("Unknown: reference projection lacks a market or Funding state coordinate".into());
         }
         if state.orders[0].is_some() && state.orders[1].is_some()
@@ -845,6 +858,25 @@ impl InventoryBoundary {
     }
 }
 
+/// The cut's own market condition in the representative-condition form the
+/// kernel reads (see the A2 note at its use).
+fn cut_market_condition(
+    cut: &super::select::ControlInputs<'_>,
+    input: &KernelInput<'_>,
+) -> Result<super::kernel::RepresentativeCondition> {
+    let quote = cut.economic_bbo.ok_or("Unknown: reference row has no economic BBO")?;
+    if cut.tick_atoms <= 0 || quote.bid % cut.tick_atoms != 0 || quote.ask % cut.tick_atoms != 0 {
+        return Err("Unknown: reference economic BBO is off the tick grid".into());
+    }
+    Ok(super::kernel::RepresentativeCondition {
+        economic_bbo_ticks: [quote.bid / cut.tick_atoms, quote.ask / cut.tick_atoms],
+        touch_atoms: Some([quote.bid_quantity, quote.ask_quantity]),
+        official_mark_exact_atoms: cut.official_mark.exact_atoms()?,
+        memory: input.memory_h.iter().flatten().copied().map(Interval::point).collect(),
+        features: input.features.iter().copied().map(Interval::point).collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,7 +894,7 @@ mod tests {
             state_count: 2,
         };
         let mut work = 10_000usize;
-        let terminal = vec![Interval::point(0.0), Interval::point(10.0)];
+        let terminal = vec![Some(Interval::point(0.0)), Some(Interval::point(10.0))];
         let mut stepwise = terminal.clone();
         for _ in 0..3 {
             stepwise = one_step.apply(&stepwise, &mut work).unwrap();
@@ -871,22 +903,47 @@ mod tests {
         let powered = one_step.pow(3, &mut work).unwrap().apply(&terminal, &mut work).unwrap();
 
         for (actual, expected) in powered.iter().zip([13.0, 16.0]) {
-            assert!(actual.contains(expected));
+            assert!(actual.unwrap().contains(expected));
         }
-        for (actual, repeated) in powered.iter().zip(stepwise) {
-            assert!(actual.lower <= repeated.lower);
-            assert!(actual.upper >= repeated.upper);
+        for (repeated, expected) in stepwise.iter().zip([13.0, 16.0]) {
+            assert!(repeated.unwrap().contains(expected));
         }
     }
 
     #[test]
     fn affine_operator_rejects_unaccounted_transition_mass() {
         let operator = AffineOperator {
-            transition: vec![vec![Interval::point(0.4), Interval::point(0.4)]],
-            reward: vec![Interval::point(0.0)],
-            state_count: 1,
+            transition: vec![
+                vec![Interval::point(0.4), Interval::point(0.4)],
+                vec![Interval::point(0.0), Interval::point(1.0)],
+            ],
+            reward: vec![Interval::point(0.0); 2],
+            state_count: 2,
         };
 
-        assert!(operator.validate().is_err());
+        assert_eq!(operator.validate().unwrap_err().to_string(),
+            "affine transition row does not enclose unit mass");
+    }
+
+    #[test]
+    fn affine_composition_encloses_a_deterministic_successor() {
+        let half = Interval::point(0.5);
+        let to_either = AffineOperator {
+            transition: vec![vec![half, half]; 2],
+            reward: vec![Interval::point(0.0); 2],
+            state_count: 2,
+        };
+        let to_first = AffineOperator {
+            transition: vec![vec![Interval::point(1.0), Interval::point(0.0)]; 2],
+            reward: vec![Interval::point(0.0); 2],
+            state_count: 2,
+        };
+
+        let composed = to_either.compose(&to_first, &mut 100).unwrap();
+        for row in composed.transition {
+            assert_eq!(row[0].upper, 1.0);
+            assert!(row[0].contains(1.0));
+            assert_eq!(row[1], Interval::point(0.0));
+        }
     }
 }

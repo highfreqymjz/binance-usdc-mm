@@ -575,6 +575,8 @@ mod tests {
         };
         state.operating_opening = Some(cut(2, 1_000_000_000, 100, 2));
         state.operating_ledger.closing = Some(cut(4, 2_000_000_000, 112, 4));
+        // A flat close is also its own disposal settlement, as the Core records it.
+        state.operating_ledger.disposal_settlement = state.operating_ledger.closing.clone();
         state.operating_ledger.bookings.insert(3, BookingBatch {
             receive_ns: 1_500_000_000,
             trades: Vec::new(),
@@ -615,6 +617,11 @@ mod tests {
                 serde_json::to_value(run(&later_file, &binding)?)?,
                 serde_json::to_value(&report)?,
             );
+
+            let mut unsettled = state.clone();
+            unsettled.operating_ledger.disposal_settlement = None;
+            assert!(checkpoint::encode(&unsettled, 4, [4; 32], None).err().unwrap().to_string()
+                .contains("checkpoint flat operating close lacks its disposal settlement"));
 
             let batch = state.operating_ledger.bookings.get_mut(&3).unwrap();
             batch.cash[0].amount_18 = 11;

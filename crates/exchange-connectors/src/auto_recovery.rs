@@ -691,9 +691,12 @@ impl Recovery {
                 for chunk in fills.chunks(bound) {
                     session.apply_history(engine, chunk, &trade_history_hash, vec![], now)?;
                 }
+                let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
+                let cash_history_hash = crate::hash(&cash_rows);
+                let cash_trading_rows = extra.iter().filter(|fact| {
+                    matches!(fact, mm_core::input::Fact::Cash { capital: false, .. })
+                }).count();
                 if !extra.is_empty() {
-                    let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
-                    let cash_history_hash = crate::hash(&cash_rows);
                     for group in extra.chunk_by(|left, right| {
                         left.is_funding_cash() == right.is_funding_cash()
                     }) {
@@ -744,6 +747,13 @@ impl Recovery {
                             .filter(|_| !self.incomplete.contains("fills"))
                             .map(|start| [start, self.end_ms]),
                         cash_complete: !self.incomplete.contains("cash"),
+                        cash_history: self.history_start_ms
+                            .filter(|_| !self.incomplete.contains("cash"))
+                            .map(|start| mm_core::recovery::CashHistory {
+                                bounds_ms: [start, self.end_ms],
+                                evidence_sha256: cash_history_hash,
+                                trading_rows: cash_trading_rows,
+                            }),
                         orders_complete: !self.incomplete.contains("orders"),
                         equivalent_cash: after.equivalent_cash,
                         equivalent_cash_tolerance: after.equivalent_cash_tolerance,
@@ -1826,6 +1836,7 @@ impl Refresh {
                         fills_complete: true,
                         fill_history_ms: None,
                         cash_complete: true,
+                        cash_history: None,
                         orders_complete: true,
                         equivalent_cash: observed.equivalent_cash,
                         equivalent_cash_tolerance: observed.equivalent_cash_tolerance,

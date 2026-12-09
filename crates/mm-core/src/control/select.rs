@@ -29,6 +29,7 @@ pub struct ControlInputs<'a> {
     pub mark_domain_ticks: Interval,
     pub inventory_lots: i64,
     pub touch: Touch,
+    pub(crate) economic_bbo: Option<&'a crate::facts::Ticker>,
     pub(crate) venue_passive_touch_atoms: Option<(i64, i64)>,
     pub(crate) venue_quote_bounds_atoms: Option<[i128; 2]>,
     pub book: &'a crate::facts::Book,
@@ -50,6 +51,9 @@ pub struct ControlInputs<'a> {
     /// (`State::unallocated_inventory_lots`). Unknown when an unsettled
     /// report names no order of the Core.
     pub(crate) unallocated: std::result::Result<[i64; 2], String>,
+    /// Whether the Core cut has no unresolved execution or cash responsibility
+    /// outside the Maker orders and commands represented by the joint kernel.
+    pub(crate) terminal_obligations_covered: bool,
     /// Additional Post capacity before checking price-specific rules.
     /// None excludes the direction by mandate. Some(0) still permits Amend.
     pub bid_lots: Option<i64>,
@@ -65,6 +69,7 @@ pub struct ControlInputs<'a> {
     pub(crate) request_windows: std::result::Result<Vec<RequestWindow>, String>,
     /// Next official Funding settlement on the decision clock.
     pub funding_review_limit_ns: u64,
+    pub(crate) next_funding_settlement_ms: u64,
     pub funding_time_support_ns: [u64; 2],
     pub seconds_to_expiry: f64,
     pub next_order_id: u64,
@@ -1541,22 +1546,6 @@ struct SelectedCandidate {
     joint_open: bool,
 }
 
-#[derive(Clone, Copy)]
-struct DisposalRead<'a> {
-    origin: usize,
-    inventory: i64,
-    constraints: &'a super::reward::OperatingConstraints,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct DisposalRange {
-    origin: usize,
-    inventory: i64,
-    slopes: [[u64; 2]; 2],
-    start: usize,
-    len: usize,
-}
-
 /// One Core cut's economic baseline and action comparisons. Every candidate
 /// is evaluated on the same public propagation, stopping boundary and
 /// terminal inventory policy.
@@ -1564,20 +1553,13 @@ struct JointEconomicScorer<'a> {
     cut: ControlInputs<'a>,
     input: KernelInput<'a>,
     review: &'a kernel::InventoryReview,
-    inventory_boundary: &'a super::inventory::InventoryBoundary,
-    terminal_exit: Option<&'a super::terminal::TerminalExitEvidence>,
     constraints: &'a super::reward::OperatingConstraints,
-    fee: super::reward::MakerFee,
     boundary: kernel::joint_fill::ReviewBoundary,
     partitions: kernel::EconomicPublicPartitions,
     baselines: std::collections::BTreeMap<i64, kernel::joint_fill::TerminalLaw>,
     opening_posts: std::collections::BTreeMap<
         (i64, [Option<i64>; 2]), Option<kernel::joint_fill::TerminalLaw>,
     >,
-    disposal_prefixes: std::cell::RefCell<std::collections::BTreeMap<i64, [Vec<Interval>; 2]>>,
-    disposal_ranges: std::cell::RefCell<std::collections::BTreeMap<DisposalRange, [f64; 2]>>,
-    /// Reference values from the published continuation
-    reference_values: Option<&'a super::inventory::ReferenceValue>,
 }
 
 impl<'a> JointEconomicScorer<'a> {
@@ -1585,31 +1567,20 @@ impl<'a> JointEconomicScorer<'a> {
         cut: ControlInputs<'a>,
         input: KernelInput<'a>,
         review: &'a kernel::InventoryReview,
-        inventory_boundary: &'a super::inventory::InventoryBoundary,
-        terminal_exit: Option<&'a super::terminal::TerminalExitEvidence>,
         constraints: &'a super::reward::OperatingConstraints,
-            review_ns: u64,
-        reference_values: Option<&'a super::inventory::ReferenceValue>,
-    ) -> Result<Self> {
-        let fee = super::reward::MakerFee::new(cut.contract, cut.now_ns)?
-            .with_fee_residual_law(&input.execution.fee_residual)?;
+        review_ns: u64,
+    ) -> Self {
         let boundary = kernel::joint_fill::ReviewBoundary { scheduled_ns: review_ns };
-        Ok(Self {
+        Self {
             boundary,
             cut,
             input,
             review,
-            inventory_boundary,
-            terminal_exit,
             constraints,
-            fee,
             partitions: kernel::EconomicPublicPartitions::default(),
             baselines: std::collections::BTreeMap::new(),
             opening_posts: std::collections::BTreeMap::new(),
-            disposal_prefixes: Default::default(),
-            disposal_ranges: Default::default(),
-            reference_values,
-        })
+        }
     }
 
     fn ensure_baseline(&mut self, inventory: i64, work: &mut dyn SolverWork) -> Result<()> {
@@ -1697,12 +1668,8 @@ impl<'a> JointEconomicScorer<'a> {
         candidate.economic_difference(
             baseline,
             constraints,
-            |state, _, remaining, work| {
-                self.continuation_value(state, inventory, remaining, constraints, work)
-            },
-            |state, path, remaining, work| {
-                self.unresolved_value(state, inventory, path, remaining, constraints, work)
-            },
+            |state, reason, remaining, _| self.terminal_value(state, reason, remaining),
+            |state, _, remaining, _| self.unresolved_terminal_value(state, remaining),
             work,
         )
     }
@@ -1724,9 +1691,9 @@ impl<'a> JointEconomicScorer<'a> {
             prices,
             quantities,
             |state, path| {
-                let mut tail = kernel::InventoryReview::core_joint_tail_economics(
-                    &cut, state, path,
-                        )?;
+                let mut tail = self.review.core_joint_tail_economics(
+                    &cut, &self.input, state, path, None,
+                )?;
                 if block {
                     // A smaller order can reserve less capital than the
                     // cap, even with the same rejection receipt and stop.
@@ -1757,511 +1724,37 @@ impl<'a> JointEconomicScorer<'a> {
         Ok(Some(upper))
     }
 
-    fn continuation_value(
+    fn terminal_value(
         &self,
         state: &kernel::joint_fill::State,
-        origin_inventory: i64,
+        reason: kernel::joint_fill::StopReason,
         remaining_ns: [u64; 2],
-        constraints: &super::reward::OperatingConstraints,
-        work: &mut dyn SolverWork,
     ) -> Result<Interval> {
-        self.terminal_support_value(state, origin_inventory, remaining_ns, constraints, work)
-    }
-
-    fn unresolved_value(
-        &self,
-        state: &kernel::joint_fill::State,
-        origin_inventory: i64,
-        path: kernel::joint_fill::UnresolvedPath,
-        remaining_ns: [u64; 2],
-        constraints: &super::reward::OperatingConstraints,
-        work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        if path.operating_end_ns != self.cut.operating_end_ns {
-            return Err("joint terminal continuation requires the Core operating end".into());
+        if remaining_ns != [0; 2] || reason != kernel::joint_fill::StopReason::OperatingEnd
+            || state.time != self.cut.operating_end_ns
+        {
+            return Err("Unknown: no applicable R4 reference value at the common endpoint".into());
         }
-        let low = i64::try_from(i128::from(state.inventory) - i128::from(path.remaining_fill_capacity(state, 1)?))
-            .map_err(|_| "joint terminal inventory lower support overflow")?;
-        let high = i64::try_from(i128::from(state.inventory) + i128::from(path.remaining_fill_capacity(state, 0)?))
-            .map_err(|_| "joint terminal inventory upper support overflow")?;
-        if remaining_ns != [0, 0] {
-            return Err("unread joint obligations lack a terminal continuation".into());
-        }
-        let deferred = path.retained_deferred(state);
-        let exposures = [0, 1].map(|side| [
-            state.orders[side].filter(|_| path.previous_generation_ends_by_ns(side).is_none())
-                .map(|order| (order.price_ticks, order.remaining)),
-            state.pending[side]
-                .filter(|_| state.awaiting_receipt[side].is_none() && !path.replacement_excluded(side))
-                .and_then(|command| command.replacement)
-                .map(|requested| (requested.price_ticks, requested.lots)),
-            deferred[side].and_then(|command| command.command.replacement)
-                .map(|requested| (requested.price_ticks, requested.lots)),
-        ]);
-        self.terminal_fill_and_disposal(
-            state.inventory, origin_inventory, low..=high, exposures, true, constraints, work,
-        )?
-            .add(self.terminal_work_charge(
-                exposures, [low, high], path.has_unread_command_at_boundary(state), constraints,
-            )?)
-    }
-
-    fn terminal_support_value(
-        &self,
-        state: &kernel::joint_fill::State,
-        origin_inventory: i64,
-        remaining_ns: [u64; 2],
-        constraints: &super::reward::OperatingConstraints,
-        work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        // First, try to use published reference values if available
-        if let Some(ref_values) = &self.reference_values {
-            // Build the reference state matching the current terminal state
-            let ref_state = super::inventory::ReferenceState {
-                inventory_lots: state.inventory,
-                side: None, // terminal state has no working order
-                price_ticks: None,
-                remaining_lots: None,
-                queue_ahead_lots: None,
-                command_stage: None,
-            };
-            if let Some(index) = ref_values.states.iter().position(|state| state == &ref_state) {
-                if let Some(value) = ref_values.values.get(index) {
-                    return Ok(*value);
-                }
-            }
-        }
-
-        if remaining_ns != [0; 2] {
-            return Err("Unknown: no R4 reference value for this nonterminal endpoint".into());
-        }
-        let options = [0, 1].map(|side| self.terminal_order_options(state, side));
-        work.charge(options[0].1.saturating_mul(options[1].1))?;
-        let capacity = |side| state.active_fill_capacity(side).map(i128::from);
-        let [bid_cap, ask_cap] = [capacity(0)?, capacity(1)?];
-        let mut total: Option<Interval> = None;
-        for bid in &options[0].0[..options[0].1] {
-            for ask in &options[1].0[..options[1].1] {
-                let lots = |orders: &[Option<kernel::joint_fill::Order>; 3]| {
-                    orders.iter().flatten().map(|order| i128::from(order.remaining)).sum::<i128>()
-                };
-                let bid_lots = lots(bid).min(bid_cap);
-                let ask_lots = lots(ask).min(ask_cap);
-                let low = i64::try_from(i128::from(state.inventory) - ask_lots)
-                    .map_err(|_| "joint terminal inventory lower support overflow")?;
-                let high = i64::try_from(i128::from(state.inventory) + bid_lots)
-                    .map_err(|_| "joint terminal inventory upper support overflow")?;
-                let exposures = [*bid, *ask].map(|side| side.map(|order| {
-                    order.map(|order| (order.price_ticks, order.remaining))
-                }));
-                let branch = self.terminal_fill_and_disposal(
-                    state.inventory, origin_inventory, low..=high, exposures, false, constraints, work,
-                )?.add(self.terminal_work_charge(
-                    exposures, [low, high], state.pending.iter().any(Option::is_some), constraints,
-                )?)?;
-                total = Some(total.map_or(branch, |value| value.hull(branch)));
-            }
-        }
-        total.ok_or_else(|| "joint terminal obligation support is empty".into())
-    }
-
-    /// Flat residual work can carry an order reservation and use protective
-    /// requests through the authorized disposal cutoff. With inventory, a
-    /// delay in settling the work also needs conditional exit cash and risk.
-    fn terminal_work_charge(
-        &self,
-        orders: [[Option<(i64, u64)>; 3]; 2],
-        inventory: [i64; 2],
-        unread_command: bool,
-        constraints: &super::reward::OperatingConstraints,
-    ) -> Result<Interval> {
-        use super::reward::{CAPITAL_SECONDS, REQUESTS, ValueVector};
-        if !unread_command && !orders.iter().flatten().flatten().any(|&(_, lots)| lots > 0) {
+        if self.cut.terminal_obligations_covered && state.inventory == 0 && state.settled() {
             return Ok(Interval::point(0.0));
         }
-        let exit = self.terminal_exit
-            .filter(|evidence| evidence.scope.operating_end_ns == self.cut.operating_end_ns)
-            .ok_or("Unknown: working terminal responsibility lacks an authorized disposal scope")?;
-        if inventory != [0, 0] {
-            return Err("Unknown: residual orders or receipts can delay inventory disposal beyond the evidenced exit path".into());
-        }
-        let duration = exit.scope.disposal_cutoff_ns.checked_sub(self.cut.operating_end_ns)
-            .ok_or("working terminal responsibility cutoff precedes the operating end")?;
-        let contract = self.cut.contract;
-        let quantity_atoms = |lots: u64| {
-            i64::try_from(i128::from(lots) * i128::from(self.cut.lot_atoms))
-                .map_err(|_| "terminal working quantity overflow")
-        };
-        let mut margin = 0_i128;
-        for (price, lots) in orders.into_iter().flatten().flatten() {
-            if lots == 0 { continue; }
-            let price = price.checked_mul(self.cut.tick_atoms).ok_or("terminal working price overflow")?;
-            let quantity = quantity_atoms(lots)?;
-            let required = contract.opening_order_margin_upper(quantity, quantity, price)?;
-            margin = margin.checked_add(required).ok_or("terminal working margin overflow")?;
-        }
-        let money_units = Interval::from_integer(
-            10_i128.checked_pow(u32::from(contract.money_decimals)).ok_or("terminal money scale overflow")?,
-        );
-        let seconds = Interval::from_integer(i128::from(duration))
-            .div_positive(Interval::point(1_000_000_000.0))?;
-        let mut charge = ValueVector::zero();
-        charge.resources[CAPITAL_SECONDS] = Interval::new(
-            0.0, Interval::from_integer(margin).div_positive(money_units)?.mul(seconds)?.upper,
-        )?;
-        let attempts = i128::try_from(self.inventory_boundary.maximum_command_attempts)
-            .map_err(|_| "terminal protective request support overflow")?;
-        charge.resources[REQUESTS] = Interval::new(0.0, Interval::from_integer(attempts).upper)?;
-        constraints.score(&charge)
+        Err("Unknown: terminal state requires an applicable joint economic disposal and liability path".into())
     }
 
-    /// Path cash includes settlements through the operating end. Compare
-    /// the bare disposal value with the published opening-inventory
-    /// reference at that endpoint, whose level also anchors early stops.
-    fn disposal_difference(
+    fn unresolved_terminal_value(
         &self,
-        origin_inventory: i64,
-        targets: std::ops::RangeInclusive<i64>,
-        constraints: &super::reward::OperatingConstraints,
-        work: &mut dyn SolverWork,
+        last_identified_state: &kernel::joint_fill::State,
+        remaining_ns: [u64; 2],
     ) -> Result<Interval> {
-        let (origin, low, high) = self.disposal_coordinates(origin_inventory, targets)?;
-        let difference = |target| self.disposal_at(origin, target, constraints);
-        if low <= origin && origin <= high {
-            let mut prefixes = self.disposal_prefixes.borrow_mut();
-            let key = origin_inventory;
-            if !prefixes.contains_key(&key) {
-                reserve_solver_items::<(i64, [Vec<Interval>; 2])>(work, 1)?;
-            }
-            let prefixes = prefixes.entry(key).or_default();
-            let at_origin = difference(origin)?;
-            let mut support = at_origin;
-            for (side, count) in [origin - low, high - origin].into_iter().enumerate() {
-                let prefix = &mut prefixes[side];
-                let additional = count.saturating_sub(prefix.len());
-                if additional > 0 {
-                    work.charge(additional)?;
-                    if prefix.capacity() < count {
-                        let additional_capacity = additional.max(prefix.capacity());
-                        reserve_solver_items::<Interval>(work, additional_capacity)?;
-                        prefix.try_reserve_exact(additional_capacity)
-                            .map_err(|_| "terminal quantity prefix allocation failed")?;
-                    }
-                    while prefix.len() < count {
-                        let distance = prefix.len() + 1;
-                        let target = if side == 0 { origin - distance } else { origin + distance };
-                        let previous = prefix.last().copied().unwrap_or(at_origin);
-                        prefix.push(previous.hull(difference(target)?));
-                    }
-                }
-                if count > 0 {
-                    support = support.hull(prefix[count - 1]);
-                }
-            }
-            return Ok(support);
-        }
-        work.charge(high - low + 1)?;
-        let mut support: Option<Interval> = None;
-        for target in low..=high {
-            let value = difference(target)?;
-            support = Some(support.map_or(value, |held| held.hull(value)));
-        }
-        support.ok_or_else(|| "joint successor has empty disposal support".into())
-    }
-
-    fn disposal_coordinates(
-        &self,
-        origin_inventory: i64,
-        targets: std::ops::RangeInclusive<i64>,
-    ) -> Result<(usize, usize, usize)> {
-        let terminal = &self.inventory_boundary.terminal;
-        let index = |lots| terminal.binary_search_by_key(&lots, |state| state.lots)
-            .map_err(|_| "Unknown: joint successor leaves the disposal lattice");
-        let origin = index(origin_inventory)?;
-        let low = index(*targets.start())?;
-        let high = index(*targets.end())?;
-        let width = i128::from(*targets.end()) - i128::from(*targets.start());
-        if width < 0 || high.checked_sub(low).map(|slots| slots as u128) != Some(width as u128) {
-            return Err("Unknown: joint successor encounters a gap in the disposal lattice".into());
-        }
-        Ok((origin, low, high))
-    }
-
-    fn disposal_at(
-        &self,
-        origin: usize,
-        target: usize,
-            constraints: &super::reward::OperatingConstraints,
-    ) -> Result<Interval> {
-        let terminal = &self.inventory_boundary.terminal;
-        let origin_row = &terminal[origin];
-        let target_row = &terminal[target];
-        if target == origin {
+        // With no inventory, orders or commands present at the start of
+        // the unread suffix, the fixed continuation cannot create an
+        // execution, carried obligation or nonzero Funding before T.
+        if remaining_ns == [0; 2] && self.cut.terminal_obligations_covered
+            && last_identified_state.inventory == 0 && last_identified_state.settled()
+        {
             return Ok(Interval::point(0.0));
         }
-        constraints.score(&target_row.disposal.sub(&origin_row.disposal)?)
-    }
-
-    /// Read the extrema of a disposal range plus affine Maker cash. Aligned
-    /// binary ranges are reused across quantity candidates and search
-    /// blocks. The intercept may change with quantity without invalidating
-    /// these extrema. The two endpoints may use different slopes.
-    fn affine_disposal_range(
-        &self,
-        read: DisposalRead<'_>,
-        start: usize,
-        end: usize,
-        slopes: [Interval; 2],
-        intercepts: [Interval; 2],
-        work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        let mut ranges = self.disposal_ranges.borrow_mut();
-        let mut least = f64::INFINITY;
-        let mut most = f64::NEG_INFINITY;
-        let mut start = start;
-        while start < end {
-            let length = end - start;
-            let power = (usize::BITS - 1 - length.leading_zeros()).min(start.trailing_zeros());
-            let len = 1_usize << power;
-            let [lower, upper] = self.affine_disposal_cell(read, start, len, slopes, &mut ranges, work)?;
-            least = least.min(lower);
-            most = most.max(upper);
-            start += len;
-        }
-        Interval::new(
-            Interval::point(least).add(intercepts[0])?.lower,
-            Interval::point(most).add(intercepts[1])?.upper,
-        )
-    }
-
-    fn affine_disposal_cell(
-        &self,
-        read: DisposalRead<'_>,
-        start: usize,
-        len: usize,
-        slopes: [Interval; 2],
-        ranges: &mut std::collections::BTreeMap<DisposalRange, [f64; 2]>,
-        work: &mut dyn SolverWork,
-    ) -> Result<[f64; 2]> {
-        work.charge(1)?;
-        let key = DisposalRange {
-            origin: read.origin,
-            inventory: read.inventory,
-            slopes: slopes.map(|slope| [slope.lower.to_bits(), slope.upper.to_bits()]),
-            start,
-            len,
-        };
-        if let Some(&extrema) = ranges.get(&key) {
-            return Ok(extrema);
-        }
-        let extrema = if len == 1 {
-            let disposal = self.disposal_at(read.origin, start, read.constraints)?;
-            let lots = self.inventory_boundary.terminal[start].lots;
-            let net = Interval::from_integer(i128::from(lots) - i128::from(read.inventory));
-            [
-                Interval::point(disposal.lower).add(slopes[0].mul(net)?)?.lower,
-                Interval::point(disposal.upper).add(slopes[1].mul(net)?)?.upper,
-            ]
-        } else {
-            let half = len / 2;
-            let left = self.affine_disposal_cell(read, start, half, slopes, ranges, work)?;
-            let right = self.affine_disposal_cell(read, start + half, half, slopes, ranges, work)?;
-            [left[0].min(right[0]), left[1].max(right[1])]
-        };
-        reserve_solver_items::<(DisposalRange, [f64; 2])>(work, 1)?;
-        ranges.insert(key, extrema);
-        Ok(extrema)
-    }
-
-    /// For a fixed net inventory the residual cash bounds are piecewise
-    /// affine. The knots are where a side reaches its feasible fill cap or
-    /// where an identified net fill changes sign.
-    fn terminal_disposal_range(
-        &self,
-        read: DisposalRead<'_>,
-        first: usize,
-        total_caps: [i128; 2],
-        residual_caps: [i128; 2],
-        cash: [Interval; 3],
-        unread_arrival: bool,
-        work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        let [bid, ask] = total_caps;
-        let bid_residual = residual_caps[0].min(bid);
-        let ask_residual = residual_caps[1].min(ask);
-        let bid_cap_at = bid_residual - ask;
-        let ask_decreases_at = bid - ask_residual + 1;
-        let first_net = -ask;
-        let after_last_net = bid + 1;
-        let knots = if unread_arrival {
-            [bid_cap_at, ask_decreases_at]
-        } else {
-            [0, bid - ask]
-        };
-        let mut cuts = [
-            first_net,
-            knots[0].clamp(first_net, after_last_net),
-            knots[1].clamp(first_net, after_last_net),
-            after_last_net,
-        ];
-        cuts.sort_unstable();
-        let index = |net: i128| {
-            usize::try_from(net - first_net)
-                .ok()
-                .and_then(|delta| first.checked_add(delta))
-                .ok_or("terminal disposal range index overflow")
-        };
-        let mut value: Option<Interval> = None;
-        for (from, to) in cuts.into_iter().zip(cuts.into_iter().skip(1)) {
-            if from == to {
-                continue;
-            }
-            let zero = Interval::point(0.0);
-            let (terms, coefficients) = if unread_arrival {
-                let bid_fill = if from < bid_cap_at {
-                    (ask, 1.0)
-                } else {
-                    (bid_residual, 0.0)
-                };
-                let ask_fill = if from < ask_decreases_at {
-                    (ask_residual, 0.0)
-                } else {
-                    (bid, -1.0)
-                };
-                (
-                    [bid_fill, ask_fill, (0, 0.0)],
-                    [cash[0].hull(zero), cash[1].hull(zero), zero],
-                )
-            } else {
-                let (bid_fill, ask_fill) = if from >= 0 {
-                    ((0, 1.0), (0, 0.0))
-                } else {
-                    ((0, 0.0), (0, -1.0))
-                };
-                // The two sides of a pair cancel their common Mark. At
-                // the knot either expression gives the same pair cap.
-                let pair_cap = match (from >= 0, from < bid - ask) {
-                    (true, true) => (ask, 0.0),
-                    (true, false) => (bid, -1.0),
-                    (false, true) => (ask, 1.0),
-                    (false, false) => (bid, 0.0),
-                };
-                (
-                    [bid_fill, ask_fill, pair_cap],
-                    [cash[0], cash[1], cash[2].hull(zero)],
-                )
-            };
-            let affine = |endpoints: [f64; 3]| -> Result<(Interval, Interval)> {
-                let (mut slope, mut intercept) = (zero, zero);
-                for ((base, increment), endpoint) in terms.into_iter().zip(endpoints) {
-                    let coefficient = Interval::point(endpoint);
-                    slope = slope.add(coefficient.scale(increment)?)?;
-                    intercept = intercept.add(coefficient.mul(Interval::from_integer(base))?)?;
-                }
-                Ok((slope, intercept))
-            };
-            let (lower_slope, lower_offset) = affine(coefficients.map(|term| term.lower))?;
-            let (upper_slope, upper_offset) = affine(coefficients.map(|term| term.upper))?;
-            let scored = self.affine_disposal_range(
-                read, index(from)?, index(to)?, [lower_slope, upper_slope],
-                [lower_offset, upper_offset], work,
-            )?;
-            value = Some(value.map_or(scored, |held| held.hull(scored)));
-        }
-        value.ok_or_else(|| "joint terminal fill and disposal support is empty".into())
-    }
-
-    fn terminal_order_options(
-        &self,
-        state: &kernel::joint_fill::State,
-        side: usize,
-    ) -> ([[Option<kernel::joint_fill::Order>; 3]; 16], usize) {
-        use kernel::joint_fill::{CommandKind, Order, RequestedOrder};
-        let working = state.orders[side];
-        let replacement = |command: kernel::joint_fill::PendingCommand| {
-            command.replacement.map(|RequestedOrder { price_ticks, lots }| Order {
-                generation: command.generation,
-                price_ticks,
-                ahead: 0,
-                remaining: lots,
-            }).filter(|order| order.remaining > 0)
-        };
-        let mut options = ([[None; 3]; 16], 0);
-        let push = |options: &mut ([[Option<Order>; 3]; 16], usize), orders| {
-            if !options.0[..options.1].contains(&orders) {
-                options.0[options.1] = orders;
-                options.1 += 1;
-            }
-        };
-        push(&mut options, [working, None, None]);
-        if let Some(command) = state.pending[side].filter(|_| state.awaiting_receipt[side].is_none()) {
-            match command.kind {
-                CommandKind::Post => push(&mut options, [replacement(command), None, None]),
-                CommandKind::Cancel => push(&mut options, [None, None, None]),
-                CommandKind::Amend { previous_generation } => {
-                    if working.is_some_and(|order| order.generation == previous_generation) {
-                        let requested = replacement(command);
-                        push(&mut options, [requested, None, None]);
-                        push(&mut options, [working, requested, None]);
-                        push(&mut options, [None, None, None]);
-                    }
-                }
-            }
-        }
-        options
-    }
-
-    /// Fold residual Maker cash and disposal over the same net inventory.
-    /// If the path before the operating end is unread, the net inventory
-    /// constrains total fills across the boundary. Only the fraction filled
-    /// after the boundary belongs in this continuation's cash.
-    fn terminal_fill_and_disposal(
-        &self,
-        inventory: i64,
-        origin_inventory: i64,
-        targets: std::ops::RangeInclusive<i64>,
-        exposures: [[Option<(i64, u64)>; 3]; 2],
-        unread_arrival: bool,
-        constraints: &super::reward::OperatingConstraints,
-        work: &mut dyn SolverWork,
-    ) -> Result<Interval> {
-        let bid_cap = i128::from(*targets.end()) - i128::from(inventory);
-        let ask_cap = i128::from(inventory) - i128::from(*targets.start());
-        let residual_caps = exposures.map(|orders| {
-            orders.into_iter().flatten().map(|(_, lots)| i128::from(lots)).sum::<i128>()
-        });
-        if (bid_cap == 0 && ask_cap == 0) || residual_caps == [0, 0] {
-            return self.disposal_difference(origin_inventory, targets, constraints, work);
-        }
-        let (origin, low, _) = self.disposal_coordinates(origin_inventory, targets)?;
-        let money_scale = 10_i128.checked_pow(u32::from(self.cut.contract.money_decimals))
-            .ok_or("joint terminal money scale overflow")?;
-        let tick_money = Interval::from_integer(
-            self.cut.contract.notional(self.cut.tick_atoms, self.cut.lot_atoms)?,
-        ).div_positive(Interval::from_integer(money_scale))?;
-        let mark_money = self.cut.mark_domain_ticks.mul(tick_money)?;
-        let mut excluding_mark = [Interval::point(0.0); 2];
-        for (side, side_orders) in exposures.into_iter().enumerate() {
-            let sign = if side == 0 { 1 } else { -1 };
-            let mut cash: Option<Interval> = None;
-            for (price_ticks, _) in side_orders.into_iter().flatten().filter(|&(_, lots)| lots > 0) {
-                let price = Interval::from_integer(i128::from(price_ticks));
-                let per_lot = price.scale(-1.0)?.mul(tick_money)?.scale(f64::from(sign))?
-                    .sub(self.fee.split_lot(price_ticks)
-                        .ok_or("joint terminal Maker fee is outside its numeric domain")?)?;
-                cash = Some(cash.map_or(per_lot, |value| value.hull(per_lot)));
-            }
-            if let Some(cash) = cash {
-                excluding_mark[side] = cash;
-            }
-        }
-        let paired_cash = excluding_mark[0].add(excluding_mark[1])?;
-        let bid_cash = excluding_mark[0].add(mark_money)?;
-        let ask_cash = excluding_mark[1].sub(mark_money)?;
-        self.terminal_disposal_range(
-            DisposalRead { origin, inventory, constraints }, low,
-            [bid_cap, ask_cap], residual_caps, [bid_cash, ask_cash, paired_cash], unread_arrival, work,
-        )
+        Err("Unknown: unread joint path has no covered continuation at the common endpoint".into())
     }
 }
 
@@ -2770,6 +2263,7 @@ fn score_live_candidates(
         touch: inputs.touch.clone(),
         horizon_seconds: horizon,
         price_response: continuation.price_response(),
+        market_support: &model.support,
     };
     // The public first-arrival law of this cut, shared by every action.
     let review = kernel::InventoryReview::live(
@@ -2780,12 +2274,9 @@ fn score_live_candidates(
         (*inputs).clone(),
         probe.clone(),
         review,
-        boundary,
-        continuation.terminal_exit.as_ref(),
         constraints,
         review_ns,
-        continuation.reference_values.as_ref(),
-    )?;
+    );
     let resting: Vec<&OrderBelief> = inputs
         .orders
         .iter()

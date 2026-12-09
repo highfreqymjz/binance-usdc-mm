@@ -21,6 +21,15 @@ pub struct OrderFact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_observed_by_ms: Option<u64>,
 }
+/// Coverage of the native income query and its normalized trading rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CashHistory {
+    pub bounds_ms: [u64; 2],
+    pub evidence_sha256: String,
+    pub trading_rows: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub identity: crate::joint::controller::Identity,
@@ -34,6 +43,9 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_history_ms: Option<[u64; 2]>,
     pub complete_cash: bool,
+    /// Exhaustively paged venue income history as [start, end) in exchange ms.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub cash_history: Option<CashHistory>,
     pub position: i64,
     /// Account-adapter derived self-financing equivalent cash, with explicit
     /// contract units. This is not the raw derivatives wallet balance.
@@ -116,6 +128,13 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
     }
     if !snapshot.complete_cash {
         issues.push("cash_not_complete".into());
+    }
+    if snapshot.cash_history.as_ref().is_some_and(|history| {
+        let [start, end] = history.bounds_ms;
+        start >= end || !snapshot.complete_cash
+            || !crate::control::model::is_sha256(&history.evidence_sha256)
+    }) {
+        issues.push("invalid_cash_history_range".into());
     }
     for (source, watermark) in &snapshot.private_watermarks {
         // A snapshot cursor is a requirement, not proof that this writer has
