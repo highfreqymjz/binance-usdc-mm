@@ -1136,6 +1136,30 @@ pub(crate) fn build_rows(
 }
 
 impl JointRows {
+    /// Rows from CSR off-diagonal rates and scored rewards: the diagonal is
+    /// minus each row's departure (rows sum to zero), every row is built,
+    /// no components, price increment or stopped rows. The generator
+    /// structure is validated (nonnegative finite off-diagonal entries,
+    /// distinct sorted columns, no stored diagonal).
+    pub(crate) fn from_csr(row_start: Vec<usize>, column: Vec<usize>, rate: Vec<f64>, reward: Vec<Interval>) -> Result<Self> {
+        let n = reward.len();
+        if row_start.len() != n + 1 || row_start.first() != Some(&0) || row_start.windows(2).any(|pair| pair[0] > pair[1])
+            || row_start.last() != Some(&column.len()) || column.len() != rate.len()
+        {
+            return Err("generator CSR shape".into());
+        }
+        let diagonal = (0..n).map(|i| -rate[row_start[i]..row_start[i + 1]].iter().sum::<f64>()).collect();
+        let rows = Self {
+            row_start, column, rate, diagonal, reward,
+            components: vec![ValueVector::zero(); n],
+            price_increment: None,
+            status: vec![RowStatus::Built; n],
+            stopped: Vec::new(),
+        };
+        rows.validate()?;
+        Ok(rows)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.diagonal.len()
     }

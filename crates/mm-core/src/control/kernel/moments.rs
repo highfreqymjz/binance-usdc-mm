@@ -444,12 +444,9 @@ mod tests {
     #[test]
     fn the_companion_of_a_derivative_block_is_the_parameter_derivative() {
         let (lambda, seconds) = (2.0, 0.6);
-        let rows = JointRows {
-            row_start: vec![0, 1, 1], column: vec![1], rate: vec![lambda], diagonal: vec![-lambda, 0.0],
-            reward: vec![crate::control::interval::Interval::point(0.0); 2],
-            components: vec![crate::control::reward::ValueVector::zero(); 2],
-            price_increment: None, status: vec![RowStatus::Built; 2], stopped: Vec::new(),
-        };
+        let rows = JointRows::from_csr(
+            vec![0, 1, 1], vec![1], vec![lambda], vec![crate::control::interval::Interval::point(0.0); 2],
+        ).unwrap();
         let derivative = Coupling { row_start: vec![0, 1, 1], column: vec![1], value: vec![1.0], diagonal: vec![-1.0, 0.0] };
         let solved = signed_block(&SignedBlock {
             rows: &rows, coupling: &derivative, start: &[vec![0.0, 1.0]], start_companion: &[vec![0.0, 0.0]],
