@@ -154,11 +154,16 @@ struct MarketStatistics {
 #[serde(deny_unknown_fields)]
 struct ConditionExposureStatistics {
     parameters_sha256: Option<String>,
-    points: Vec<mm_core::control::model::ConditionExposurePoint>,
+    /// The most recent covered stay-time points under these parameters,
+    /// oldest first. When the calibration memory budget is reached the
+    /// oldest points leave (with their seconds and bytes): the publication
+    /// is the real exposure of the retained recent window, never averaged
+    /// memories (an average memory is not the average intensity, §4.2).
+    points: std::collections::VecDeque<mm_core::control::model::ConditionExposurePoint>,
     covered_seconds: f64,
     retained_bytes: usize,
-    /// Once an eligible covered interval could not be retained, this
-    /// parameter set no longer supports condition-flow row construction.
+    /// False when an eligible interval could not be recorded at all (its
+    /// memory could not be advanced, or one point exceeds the budget).
     complete: bool,
 }
 
@@ -203,29 +208,43 @@ impl ConditionExposureStatistics {
         if !(seconds.is_finite() && seconds > 0.0) {
             return;
         }
-        if let Some(last) = self.points.last_mut()
+        if let Some(last) = self.points.back_mut()
             && last.memory == memory.h && last.features == features
         {
             last.seconds += seconds;
             self.covered_seconds += seconds;
             return;
         }
-        let point_bytes = std::mem::size_of::<mm_core::control::model::ConditionExposurePoint>()
-            .saturating_add(memory.h.iter().map(|row| row.len()).sum::<usize>()
-                .saturating_add(features.len()).saturating_mul(std::mem::size_of::<f64>()));
-        if self.retained_bytes.saturating_add(point_bytes)
-            > after.calibration_index_budget_bytes() as usize
-        {
+        let point = mm_core::control::model::ConditionExposurePoint { memory: memory.h, features, seconds };
+        self.retain(point, after.calibration_index_budget_bytes() as usize);
+    }
+
+    /// Keep `point` as the newest, dropping the oldest points while the
+    /// budget would be exceeded; a point larger than the budget itself
+    /// cannot be recorded and the exposure is incomplete.
+    fn retain(&mut self, point: mm_core::control::model::ConditionExposurePoint, budget: usize) {
+        let bytes = Self::point_bytes(&point);
+        if bytes > budget {
             self.complete = false;
             return;
         }
-        self.points.push(mm_core::control::model::ConditionExposurePoint {
-            memory: memory.h,
-            features,
-            seconds,
-        });
-        self.retained_bytes = self.retained_bytes.saturating_add(point_bytes);
-        self.covered_seconds += seconds;
+        while self.retained_bytes.saturating_add(bytes) > budget {
+            let Some(oldest) = self.points.pop_front() else { break };
+            self.covered_seconds = (self.covered_seconds - oldest.seconds).max(0.0);
+            self.retained_bytes = self.retained_bytes.saturating_sub(Self::point_bytes(&oldest));
+        }
+        if self.points.is_empty() {
+            self.covered_seconds = 0.0;
+        }
+        self.covered_seconds += point.seconds;
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        self.points.push_back(point);
+    }
+
+    fn point_bytes(point: &mm_core::control::model::ConditionExposurePoint) -> usize {
+        std::mem::size_of::<mm_core::control::model::ConditionExposurePoint>()
+            .saturating_add(point.memory.iter().map(|row| row.len()).sum::<usize>()
+                .saturating_add(point.features.len()).saturating_mul(std::mem::size_of::<f64>()))
     }
 
     fn publication(
@@ -239,9 +258,11 @@ impl ConditionExposureStatistics {
         mm_core::control::model::ConditionalExposureEvidence {
             parameters_sha256: parameters_sha256.into(),
             through,
-            covered_seconds: self.covered_seconds,
+            // Recomputed from the retained points: the published total is
+            // their exact sum (`ConditionalExposureEvidence::validate`).
+            covered_seconds: self.points.iter().map(|point| point.seconds).sum(),
             complete: self.complete,
-            points: self.points.clone(),
+            points: self.points.iter().cloned().collect(),
         }
     }
 }
@@ -740,6 +761,33 @@ mod touch_evidence_tests {
         assert_eq!(super::external_net_change([10, 5], 3, [2, 0], 0), 0);
         // External cancellations of 4: negative net, no addition observed.
         assert_eq!(super::external_net_change([10, 6], 0, [0, 0], 0), -4);
+    }
+
+    /// The retained exposure is the most recent window within the budget:
+    /// the oldest points leave with their seconds, the publication's total
+    /// is the retained points' exact sum, and an oversized point marks the
+    /// exposure incomplete.
+    #[test]
+    fn condition_exposure_keeps_the_recent_window() {
+        let point = |seconds: f64, h: f64| mm_core::control::model::ConditionExposurePoint {
+            memory: vec![vec![h]], features: vec![1.0], seconds,
+        };
+        let mut statistics = super::ConditionExposureStatistics {
+            parameters_sha256: Some("a".repeat(64)), complete: true, ..Default::default()
+        };
+        let bytes = super::ConditionExposureStatistics::point_bytes(&point(1.0, 0.0));
+        for (index, seconds) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
+            statistics.retain(point(seconds, index as f64), 3 * bytes);
+        }
+        assert_eq!(statistics.points.len(), 3);
+        assert_eq!(statistics.points.front().unwrap().seconds, 2.0);
+        assert_eq!(statistics.covered_seconds, 9.0);
+        let watermark = mm_core::control::model::Watermark { sequence: 1, chain_sha256: "b".repeat(64) };
+        let published = statistics.publication(&"a".repeat(64), watermark);
+        assert!(published.complete);
+        assert_eq!(published.covered_seconds, 9.0);
+        statistics.retain(point(1.0, 9.0), bytes - 1);
+        assert!(!statistics.complete);
     }
 
     #[test]
