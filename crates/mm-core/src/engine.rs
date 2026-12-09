@@ -3815,6 +3815,39 @@ impl State {
         let intent = self.commands.get(&command_id).ok_or("unknown command")?;
         Ok(!matches!(intent.command.action, Action::Reduce { .. }))
     }
+    /// The fill forecasts of `decision`'s chosen plan (Keep when none was
+    /// chosen), formed at this state, the cut the decision read, off the
+    /// decision path (final design §6.3, §12): the labels' frozen
+    /// forecasts. The decision's model and publication must be this
+    /// state's; the work is the publication's solver bound and half the
+    /// decision's review span (`ResourceLimitedWork::budget`). A failure
+    /// leaves the labels unopened and never reaches the decision.
+    pub fn decision_fill_forecasts(
+        &self,
+        decision: &crate::control::select::Decision,
+        check_solver_resources: fn(usize) -> Result<()>,
+    ) -> Result<(Vec<crate::control::select::OrderFillForecast>, Option<crate::control::select::JointFillForecast>)> {
+        let started = std::time::Instant::now();
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        if model.sha256()? != decision.model_sha256 {
+            return Err("the decision's model is not this cut's".into());
+        }
+        let control = self.economic_control(decision.now_ns)?;
+        if control.sha256()? != decision.basis_sha256 {
+            return Err("the decision's publication is not this cut's".into());
+        }
+        let inputs = self.control_inputs(decision.now_ns)?;
+        let mut work = crate::control::inventory::ResourceLimitedWork::new(
+            control.active_continuation().inventory_boundary.maximum_solver_work,
+            check_solver_resources,
+            started,
+            crate::control::inventory::ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
+        )?;
+        crate::control::select::fill_forecasts_of_decision(
+            &inputs, model, control, &self.condition_cache, decision, &mut work,
+        )
+    }
+
     /// Resolve the current published action at this cut. Without a current
     /// economic control nothing is quoted.
     pub fn decide(&self, now_ns: u64, check_solver_resources: fn(usize) -> Result<()>) -> Result<DecisionRecord> {

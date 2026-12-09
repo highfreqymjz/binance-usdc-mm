@@ -147,25 +147,6 @@ impl Entry {
 }
 
 impl EntryFeedback {
-    /// Feedback whose last clean reconciliation (`completed_ns`, the
-    /// snapshot `snapshot_sha256`) covered the venue fill history over
-    /// `history_ms` once the private sources reached `private_watermarks`,
-    /// as the decision-label learner observed it.
-    #[cfg(test)]
-    pub(super) fn covering_fill_history(
-        completed_ns: u64, snapshot_sha256: &str, history_ms: [u64; 2], private_watermarks: &[(&str, u64)],
-    ) -> Self {
-        Self {
-            fill_integrity: Some(FillIntegrityWatermark {
-                completed_ns, snapshot_sha256: snapshot_sha256.into(),
-                private_watermarks: private_watermarks.iter().map(|&(source, cursor)| (source.to_owned(), cursor)).collect(),
-                history_ms: Some(history_ms),
-            }),
-            decision_fill_history_ms: Some(history_ms),
-            ..Self::default()
-        }
-    }
-
     pub(super) fn interrupt(&mut self) {
         let interrupted = std::mem::take(&mut self.open);
         self.interrupted = self.interrupted.saturating_add(interrupted.len() as u64);

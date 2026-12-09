@@ -330,9 +330,10 @@ impl Omission {
     }
 }
 
-/// One valued plan of a decision: its advantage over the baseline and,
-/// for the chosen plan, the frozen fill forecasts its labels are measured
-/// against (final design §12).
+/// One valued plan of a decision: its advantage over the baseline. The
+/// fill forecasts its labels are measured against are formed off the
+/// decision path from the cut the decision read
+/// (`State::decision_fill_forecasts`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evaluated {
@@ -345,16 +346,6 @@ pub struct Evaluated {
     /// (`Decision::outcome_support`).
     pub score: Interval,
     pub elapsed_seconds: Interval,
-    /// The frozen fill forecasts of the orders the chosen plan leaves
-    /// working (`forecast::step_forecast`), under the production law and
-    /// the base law: what the decision's private-calibration labels are
-    /// measured against (final design §12). Only the chosen plan has them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fill_forecasts: Vec<OrderFillForecast>,
-    /// With two forecast orders: their joint fill in the same step under
-    /// the production law.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub joint_fill_forecast: Option<JointFillForecast>,
 }
 
 /// P(F_b > 0, F_a > 0) and E[F_b F_a] (lots²) of a step's two orders.
@@ -981,6 +972,48 @@ thread_local! {
     pub static EVENT_THREAD_COMPUTE_BUDGET_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
+/// The frozen fill forecasts of a decision's chosen plan (Keep when no
+/// plan was chosen), for its labels (final design §6.3): the plan staged
+/// at the decision's cut, and each order present after it forecast to its
+/// first print or touch shift under the production law and the base law
+/// (ω = 1, δ = 0), the two-sided joint when both sides have one. Computed
+/// off the decision path, by the Learner's thread on the same Core state
+/// the decision read; a forecast that cannot be formed leaves the label
+/// unopened and never touches the decision.
+pub(crate) fn fill_forecasts_of_decision(
+    inputs: &ControlInputs<'_>,
+    model: &Model,
+    control: &super::snapshot::ControlSnapshot,
+    condition_cache: &super::kernel::market_events::ConditionCache,
+    decision: &Decision,
+    work: &mut dyn super::inventory::SolverWork,
+) -> Result<(Vec<OrderFillForecast>, Option<JointFillForecast>)> {
+    let continuation = control.active_continuation();
+    let table = continuation.released.as_ref().ok_or("Unknown: the decision read no released value table")?;
+    let mark = continuation.official_mark_risk.as_ref()
+        .ok_or("Unknown: the release lacks its Official Mark risk evidence")?;
+    let law = super::kernel::market_events::ProductionLaw::from_model(
+        model, mark, inputs.tick_atoms, &table.condition_partition, Some(condition_cache), work,
+    )?;
+    let phases = super::pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
+    let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;
+    let plan = match decision.choice {
+        Choice::Candidate(index) => &decision.evaluated.get(index).ok_or("decision choice outside its plans")?.candidate.plan,
+        _ => &decision.evaluated.get(decision.baseline).ok_or("decision baseline outside its plans")?.candidate.plan,
+    };
+    let staged = super::pipeline::stage(inputs, condition, (!plan.commands.is_empty()).then_some(plan), &phases, work)?;
+    let states: Vec<_> = staged.states.iter()
+        .map(|(state, mass)| (super::kernel::generator::ModelState::normalized(state.core, state.phase, None), *mass))
+        .collect();
+    let corrected = law.as_law();
+    let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
+    let mut base = law.as_law();
+    base.queue = base_queue.as_ref();
+    base.price_residual = [0.0; 2];
+    let seconds = decision.review_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
+    order_fill_forecasts(&states, &corrected, &base, inputs.tick_atoms, seconds, decision.review_ns, work)
+}
+
 /// Optimize one executable command against Wait or Keep using one live review.
 pub(crate) fn optimize_live_quotes(
     inputs: &ControlInputs<'_>,
@@ -1025,8 +1058,6 @@ pub(crate) fn optimize_live_quotes(
         },
         score: Interval::point(0.0),
         elapsed_seconds,
-        fill_forecasts: Vec::new(),
-        joint_fill_forecast: None,
     });
     let mut decision = Decision {
         now_ns: inputs.now_ns,
@@ -1153,8 +1184,6 @@ pub(crate) fn optimize_live_quotes(
                 candidate: valued.candidate.clone(),
                 score: super::decide::advantage_interval(&valued)?,
                 elapsed_seconds,
-                fill_forecasts: Vec::new(),
-                joint_fill_forecast: None,
             });
             if keep {
                 continue;
@@ -1165,34 +1194,6 @@ pub(crate) fn optimize_live_quotes(
             }
         }
         let positive = best.is_some();
-        // The chosen plan's orders, forecast for their labels.
-        let chosen = best.as_ref().map(|(position, ..)| *position)
-            .or_else(|| (!decision.evaluated.is_empty()).then_some(0));
-        if let Some(position) = chosen {
-            let plan = &decision.evaluated[position].candidate.plan;
-            let staged = super::pipeline::stage(
-                inputs, decision_law.condition, (!plan.commands.is_empty()).then_some(plan), &phases, &mut work,
-            );
-            match staged {
-                Ok(staged) => {
-                    let states: Vec<_> = staged.states.iter()
-                        .map(|(state, mass)| (super::kernel::generator::ModelState::normalized(state.core, state.phase, None), *mass))
-                        .collect();
-                    let corrected = law.as_law();
-                    let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
-                    let mut base = law.as_law();
-                    base.queue = base_queue.as_ref();
-                    base.price_residual = [0.0; 2];
-                    let seconds = review_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
-                    let (forecasts, joint) =
-                        order_fill_forecasts(&states, &corrected, &base, inputs.tick_atoms, seconds, review_ns, &mut work)?;
-                    decision.evaluated[position].fill_forecasts = forecasts;
-                    decision.evaluated[position].joint_fill_forecast = joint;
-                }
-                Err(reason) if reason.starts_with("Unknown") => {}
-                Err(reason) => return Err(reason),
-            }
-        }
         if let Some((position, valued, target)) = best {
             decision.choice = Choice::Candidate(position);
             decision.desired_state = Some(target);
