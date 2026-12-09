@@ -412,6 +412,12 @@ impl ProductionLaw<'_> {
             {
                 return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
             }
+            // One event per transition: the quantities are marks of it,
+            // each weighted by its share of the transition's mass, so marks
+            // of different quantities with the same physical successor (a
+            // print through the whole own order and level, the tail of the
+            // range) merge in `predict` instead of being enumerated apart.
+            let mut event_marks: Vec<JointMark> = Vec::new();
             for (_lots, shares, mass) in resolved {
                 let share = mass / resolved_mass;
                 let mut marks = Vec::new();
@@ -530,11 +536,14 @@ impl ProductionLaw<'_> {
                     return Err("Unknown: no identified print of this trade quantity carries a mark".into());
                 }
                 for mark in &mut marks {
-                    mark.probability /= identified;
+                    mark.probability *= share / identified;
                 }
-                normalize(&mut marks)?;
-                out.push(PredictedEvent { rate: transition.rate * share, marks });
+                crate::control::inventory::reserve_solver_items::<JointMark>(work, event_marks.len().saturating_add(marks.len()))?;
+                event_marks.try_reserve(marks.len()).map_err(|_| "solver resource exhausted: trade marks")?;
+                event_marks.append(&mut marks);
             }
+            normalize(&mut event_marks)?;
+            out.push(PredictedEvent { rate: transition.rate, marks: event_marks });
         }
         Ok(())
     }
@@ -835,8 +844,10 @@ impl ProductionLaw<'_> {
     /// Lots added to and removed without a trade from each tracked best
     /// level (§3 FIFO): additions join behind at α; the level loses κ per
     /// displayed lot. With an own order at the best (a lots ahead, L
-    /// external), one lot ahead leaves at ωκL/(ωa + L − a) (`ahead_rate`)
-    /// and one behind at κL/(ωa + L − a): together κL. With no own order
+    /// external) the level loses a lot at κL, taken from ahead with the
+    /// shared FIFO removal probability ωa/(ωa + L − a)
+    /// (`joint_fill::lot_removal_split`, `QueueBelief::remove` with D = 1)
+    /// and from behind otherwise. With no own order
     /// there the level's last lot leaves only with a move of the best (the
     /// shift law counts every move, depletions included), so the level
     /// loses κ(L − 1).
@@ -857,21 +868,21 @@ impl ProductionLaw<'_> {
                     return Err("the queue ahead exceeds the displayed level".into());
                 }
                 let law = self.queue.expect("level_rates read it");
-                let sign = if side == 0 { 1 } else { -1 };
-                let (ahead, total) = (order.ahead as f64, level as f64);
-                let ahead_lot = law.ahead_rate(sign, i64::try_from(order.ahead).map_err(|_| "queue ahead overflow")?,
-                    i64::try_from(level).map_err(|_| "displayed level overflow")?);
-                let denominator = law.ahead_odds * ahead + total - ahead;
-                let behind_lot = if denominator > 0.0 { removal * total / denominator } else { 0.0 };
-                if order.ahead > 0 {
-                    out.push(PredictedEvent { rate: ahead * ahead_lot, marks: vec![mark(vec![
-                        Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 },
-                        Change::LevelRemove { side, lots: 1 },
-                    ])] });
-                }
-                let behind = total - ahead;
-                if behind > 0.0 && behind_lot > 0.0 {
-                    out.push(PredictedEvent { rate: behind * behind_lot, marks: vec![mark(vec![Change::LevelRemove { side, lots: 1 }])] });
+                // The level loses κ per displayed lot; which lot leaves is
+                // the shared FIFO removal (hypergeometric with odds ω).
+                if removal > 0.0 && level > 0 {
+                    let (from_ahead, from_behind) = super::joint_fill::lot_removal_split(order.ahead, level - order.ahead, law.ahead_odds)?;
+                    let mut marks = Vec::with_capacity(2);
+                    if from_ahead > 0.0 {
+                        marks.push(JointMark { probability: from_ahead, ..mark(vec![
+                            Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 },
+                            Change::LevelRemove { side, lots: 1 },
+                        ]) });
+                    }
+                    if from_behind > 0.0 {
+                        marks.push(JointMark { probability: from_behind, ..mark(vec![Change::LevelRemove { side, lots: 1 }]) });
+                    }
+                    out.push(PredictedEvent { rate: removal * level as f64, marks });
                 }
             } else if level >= 2 && removal > 0.0 {
                 out.push(PredictedEvent { rate: removal * (level - 1) as f64, marks: vec![mark(vec![Change::LevelRemove { side, lots: 1 }])] });
@@ -884,8 +895,8 @@ impl ProductionLaw<'_> {
     /// evolves by the depth law of its distance from the best
     /// (`QueueRemovalLaw::depth_rates`): additions join behind at α_d; the
     /// level loses κ_d per external lot. With the own order resting there
-    /// (a lots ahead, L external) one lot ahead leaves at ωκ_dL/(ωa + L − a)
-    /// and one behind at κ_dL/(ωa + L − a), together κ_dL, as at the best.
+    /// (a lots ahead, L external) a lot leaves at κ_dL, from ahead with the
+    /// shared FIFO removal probability, as at the best.
     /// While the own price only awaits an in-flight or held order, the
     /// level is the queue that order will join.
     fn own_levels(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
@@ -915,20 +926,19 @@ impl ProductionLaw<'_> {
                     if order.ahead > level.lots {
                         return Err("the queue ahead exceeds the own displayed level".into());
                     }
-                    let ahead = order.ahead as f64;
-                    let ahead_lot = law.ahead_rate_at(removal, order.ahead, level.lots);
-                    let denominator = law.ahead_odds * ahead + total - ahead;
-                    let behind_lot = if denominator > 0.0 { removal * total / denominator } else { 0.0 };
-                    if order.ahead > 0 && ahead_lot > 0.0 {
-                        out.push(PredictedEvent { rate: ahead * ahead_lot, marks: vec![mark(vec![
+                    let (from_ahead, from_behind) =
+                        super::joint_fill::lot_removal_split(order.ahead, level.lots - order.ahead, law.ahead_odds)?;
+                    let mut marks = Vec::with_capacity(2);
+                    if from_ahead > 0.0 {
+                        marks.push(JointMark { probability: from_ahead, ..mark(vec![
                             Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 },
                             Change::OwnLevelRemove { side, lots: 1 },
-                        ])] });
+                        ]) });
                     }
-                    let behind = total - ahead;
-                    if behind > 0.0 && behind_lot > 0.0 {
-                        out.push(PredictedEvent { rate: behind * behind_lot, marks: vec![mark(vec![Change::OwnLevelRemove { side, lots: 1 }])] });
+                    if from_behind > 0.0 {
+                        marks.push(JointMark { probability: from_behind, ..mark(vec![Change::OwnLevelRemove { side, lots: 1 }]) });
                     }
+                    out.push(PredictedEvent { rate: removal * total, marks });
                 }
                 None => out.push(PredictedEvent { rate: removal * total, marks: vec![mark(vec![Change::OwnLevelRemove { side, lots: 1 }])] }),
             }
@@ -1073,6 +1083,25 @@ fn bbo_ticks(state: &ModelState, tick_atoms: i64, what: &str) -> Result<[i64; 2]
     Ok(bbo.map(|atoms| atoms / tick_atoms))
 }
 
+/// Merge the marks of one event with the same physical successor (the same
+/// changes in the same order, condition leaf, phases and observation):
+/// their probabilities add, no mass is dropped (§4.2 "相同物理后继合并概率").
+fn merge_identical(marks: &mut Vec<JointMark>, work: &mut dyn SolverWork) -> Result<()> {
+    let mut merged: Vec<JointMark> = Vec::with_capacity(marks.len());
+    for mark in marks.drain(..) {
+        work.charge(merged.len().max(1))?;
+        match merged.iter_mut().find(|kept| {
+            kept.changes == mark.changes && kept.condition == mark.condition && kept.phase == mark.phase
+                && kept.observed == mark.observed
+        }) {
+            Some(kept) => kept.probability += mark.probability,
+            None => merged.push(mark),
+        }
+    }
+    *marks = merged;
+    Ok(())
+}
+
 fn normalize(marks: &mut [JointMark]) -> Result<()> {
     let total: f64 = marks.iter().map(|mark| mark.probability).sum();
     if !(total > 0.0) || (total - 1.0).abs() > 64.0 * f64::EPSILON * marks.len().max(1) as f64 {
@@ -1124,8 +1153,30 @@ impl EventLaw for ProductionLaw<'_> {
                 }
             }
             event.marks = std::mem::take(&mut marks);
+            merge_identical(&mut event.marks, work)?;
             normalize(&mut event.marks)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark(probability: f64, lots: u64, observed: bool) -> JointMark {
+        JointMark { probability, changes: vec![Change::LevelRemove { side: 0, lots }], condition: 0, phase: None, observed }
+    }
+
+    /// Marks with the same physical successor merge with their summed
+    /// probability; a different change or observation stays apart and the
+    /// law keeps its mass.
+    #[test]
+    fn marks_with_the_same_successor_merge() {
+        let mut marks = vec![mark(0.25, 1, true), mark(0.25, 2, true), mark(0.125, 1, true), mark(0.375, 1, false)];
+        merge_identical(&mut marks, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(marks.len(), 3);
+        assert_eq!(marks[0].probability, 0.375);
+        normalize(&mut marks).unwrap();
     }
 }

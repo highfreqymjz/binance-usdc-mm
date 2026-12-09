@@ -151,7 +151,7 @@ pub(crate) struct Fill {
     pub lots: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Change {
     /// Send one economic command and retain its intent until the receipt.
     Send { side: usize, command: PendingCommand },
@@ -212,7 +212,7 @@ pub(crate) enum Change {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Effect {
     Reject,
     Cancel,
@@ -245,6 +245,40 @@ impl PendingCommand {
     }
 }
 
+
+/// One service episode of exactly `served` lots against a latent queue of
+/// `ahead` lots and an order of `remaining` lots, by the FIFO primitive the
+/// Trader's belief filter uses (`QueueBelief::serve` on the point belief):
+/// the own fill and the queue ahead after it.
+pub(crate) fn served_point(ahead: u64, served: u64, remaining: u64) -> Result<(u64, u64)> {
+    let outcomes = crate::joint::fifo::QueueBelief::point(ahead).serve(&[(served, 1.0)], remaining)?;
+    let [outcome] = outcomes.as_slice() else {
+        return Err("a point service has one outcome".into());
+    };
+    let [(after, _)] = outcome.ahead.support() else {
+        return Err("a point service leaves a point queue".into());
+    };
+    Ok((outcome.fill, *after))
+}
+
+/// The removal of one displayed lot of a level with `ahead` latent lots
+/// ahead of the own order and `behind` behind it, by the FIFO primitive
+/// (`QueueBelief::remove`, D = 1, removal odds ω): the probabilities that
+/// the lot came from ahead and from behind.
+pub(crate) fn lot_removal_split(ahead: u64, behind: u64, odds: f64) -> Result<(f64, f64)> {
+    let after = crate::joint::fifo::QueueBelief::point(ahead).remove(1, behind, odds)?;
+    let mut split = (0.0, 0.0);
+    for &(lots, probability) in after.support() {
+        if lots + 1 == ahead {
+            split.0 += probability;
+        } else if lots == ahead {
+            split.1 += probability;
+        } else {
+            return Err("one removed lot moves the queue ahead by more than one".into());
+        }
+    }
+    Ok(split)
+}
 
 impl State {
     /// Apply one change outside a propagation, for successor producers
@@ -455,8 +489,10 @@ impl State {
                 let Some(working) = order else {
                     return Ok(None);
                 };
-                let fill = lots.saturating_sub(working.ahead).min(working.remaining);
-                working.ahead = working.ahead.saturating_sub(lots);
+                // The shared FIFO service (§3, `joint::fifo`) on this latent
+                // queue: A' = max(A − V, 0), f = min(Q, max(V − A, 0)).
+                let (fill, ahead) = served_point(working.ahead, lots, working.remaining)?;
+                working.ahead = ahead;
                 let key = working.key;
                 let price_ticks = working.price_ticks;
                 // Service is reported later (`Change::Report`).
@@ -922,5 +958,20 @@ pub(crate) mod tests {
         // A buy reduction of a long position would increase it.
         state.apply([state.time; 2], Change::Send { side: 0, command: reduce(1) }).unwrap();
         assert!(state.apply([state.time; 2], Change::Reduction { side: 0, command: 9, filled_lots: 1, cost_ticks: 0.0 }).is_err());
+    }
+
+    /// The kernel's latent-state FIFO is the shared belief primitive on a
+    /// point: service A' = max(A − V, 0), f = min(Q, max(V − A, 0)); one
+    /// removed lot comes from ahead with ωa/(ωa + B).
+    #[test]
+    fn latent_queue_transitions_are_the_shared_fifo_primitive() {
+        assert_eq!(served_point(2, 5, 2).unwrap(), (2, 0));
+        assert_eq!(served_point(4, 1, 3).unwrap(), (0, 3));
+        assert_eq!(served_point(1, 3, 5).unwrap(), (2, 0));
+        let (ahead, behind) = lot_removal_split(3, 5, 2.0).unwrap();
+        assert!((ahead - 6.0 / 11.0).abs() < 1e-15 && (behind - 5.0 / 11.0).abs() < 1e-15);
+        assert_eq!(lot_removal_split(0, 4, 1.0).unwrap(), (0.0, 1.0));
+        let (all, none) = lot_removal_split(2, 0, 0.5).unwrap();
+        assert!((all - 1.0).abs() < 1e-15 && none == 0.0);
     }
 }
