@@ -128,11 +128,6 @@ pub struct OperatingAuthorization {
     /// limit, not an objective weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating_stress: Option<OperatingStress>,
-    /// Review horizon of one decision step (s). Not an objective weight:
-    /// Core reads it for the decision certificate and send deadline. It
-    /// stays, value unchanged, until A0 replaces those readers with the R4
-    /// next-observable-event / lawful-clock deadline (#485).
-    pub review_seconds: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +158,6 @@ impl OperatingAuthorization {
         if [weight, self.request_price, self.capital_seconds_price]
             .iter()
             .any(|x| !x.is_finite() || *x < 0.0)
-            || !(self.review_seconds.is_finite() && self.review_seconds > 0.0)
             || self.operating_stress.is_some_and(|stress| {
                 !(1..10_000).contains(&stress.price_move_bps)
                     || stress.maximum_incremental_loss_product_atoms <= 0
@@ -441,7 +435,7 @@ mod tests {
 
     fn authorization(risk_preference: RiskPreference) -> OperatingAuthorization {
         OperatingAuthorization {
-            risk_preference, request_price: 0.0001, capital_seconds_price: 2e-9, review_seconds: 5.0,
+            risk_preference, request_price: 0.0001, capital_seconds_price: 2e-9,
             operating_stress: Some(OperatingStress {
                 price_move_bps: 500, maximum_incremental_loss_product_atoms: 5_000_000,
             }),
@@ -483,7 +477,6 @@ mod tests {
                 operating_stress: Some(OperatingStress { price_move_bps: 0, maximum_incremental_loss_product_atoms: 1 }),
                 ..authorization(RiskPreference::Absolute { mu: 0.0 })
             },
-            OperatingAuthorization { review_seconds: 0.0, ..authorization(RiskPreference::Absolute { mu: 0.0 }) },
         ] {
             assert!(bad.validate().is_err());
             assert!(bad.constraints(Some(50.0)).is_err());
@@ -495,7 +488,7 @@ mod tests {
     /// retired field added to an otherwise valid authorization is refused.
     #[test]
     fn the_retired_multiplier_controller_is_rejected() {
-        let current = r#""risk_preference":{"basis":"absolute","mu":0.5},"request_price":0.0,"capital_seconds_price":0.0,"review_seconds":5.0"#;
+        let current = r#""risk_preference":{"basis":"absolute","mu":0.5},"request_price":0.0,"capital_seconds_price":0.0"#;
         let parse = |extra: &str| serde_json::from_str::<OperatingAuthorization>(&format!("{{{current}{extra}}}"));
         assert_eq!(parse("").unwrap().risk_preference, RiskPreference::Absolute { mu: 0.5 });
         // The Core stress loss limit stays an accepted hard limit.

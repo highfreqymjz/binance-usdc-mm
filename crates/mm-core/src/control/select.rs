@@ -846,6 +846,7 @@ pub(crate) fn fill_forecasts_of_decision(
     control: &super::snapshot::ControlSnapshot,
     condition_cache: &super::kernel::market_events::ConditionCache,
     decision: &Decision,
+    endpoint_ns: u64,
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     let continuation = control.active_continuation();
@@ -871,8 +872,10 @@ pub(crate) fn fill_forecasts_of_decision(
     let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
     let mut base = law.as_law();
     base.queue = base_queue.as_ref();
-    let endpoint_ns = decision.review_ns.min(model.expires_ns);
-    let seconds = endpoint_ns.saturating_sub(inputs.now_ns) as f64 / 1e9;
+    // The label's frozen endpoint, chosen by the Core for every label of
+    // the decision (`State::label_endpoint_ns`), not the review time.
+    let seconds = endpoint_ns.checked_sub(inputs.now_ns).filter(|span| *span > 0)
+        .ok_or("the label endpoint does not follow the decision")? as f64 / 1e9;
     order_fill_forecasts(&states, targets, bbo, &corrected, &base, inputs.tick_atoms, seconds, endpoint_ns, work)
 }
 
@@ -1531,5 +1534,39 @@ mod tests {
             }).max();
         assert_eq!(largest, Some(2));
         assert_eq!(selection.coverage.sides[1].sizes_beyond_room, 0);
+    }
+
+    /// The refinement's comparison points: every staged plan after the
+    /// baseline paired with the baseline's law, which is the same for all;
+    /// a budget that ends the enumeration keeps the points before it.
+    #[test]
+    fn comparisons_pair_each_plan_with_the_baseline() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
+            constraints: &constraints,
+        };
+        let mut work = usize::MAX;
+        let all = decide::comparisons(&cut, &law, &|_| Ok(()), &mut work).unwrap();
+        assert!(all.search_ended.is_none() && all.omitted.is_empty());
+        assert_eq!(all.points.len() as u64, all.coverage.plans - 1);
+        let baseline = &all.points[0].baseline;
+        assert!(all.points.iter().all(|point| &point.baseline == baseline && point.action != *baseline));
+        for point in &all.points {
+            let mass: f64 = point.action.iter().map(|(_, mass)| mass).sum();
+            assert!((mass - 1.0).abs() < 1e-12);
+        }
+        // One unit short of the whole enumeration's work: it ends at the
+        // last plan, after the baseline.
+        let mut short = usize::MAX - work - 1;
+        let some = decide::comparisons(&cut, &law, &|_| Ok(()), &mut short).unwrap();
+        assert!(some.search_ended.is_some());
+        assert!(some.points.len() < all.points.len() && !some.points.is_empty());
+        assert!(some.points.iter().zip(&all.points).all(|(a, b)| a.action == b.action));
     }
 }

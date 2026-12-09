@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 187;
+pub const STATE_VERSION: u32 = 189;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -171,8 +171,9 @@ pub(crate) struct AccountMargin {
 
 /// The compatible Model+Value release of one decision (`State::compatible_release`).
 struct CompatibleRelease<'a> {
-    model: &'a Model,
-    model_epoch: u64,
+    model: &'a Arc<Model>,
+    /// The WAL record that installed `model`.
+    model_install: &'a crate::control::model::Watermark,
     control: &'a ControlSnapshot,
 }
 
@@ -340,7 +341,13 @@ pub struct DecisionRecord {
     /// session without send authorization.
     pub plan: Plan,
     pub certificate: Option<DecisionCertificate>,
+    /// When the decision lapses: the end of its cut's market applicability
+    /// or a calendar node (`State::decide`).
     pub review_ns: u64,
+    /// When a new decision is due without a new event: `review_ns`, or
+    /// earlier at a request window reset that may make another plan legal
+    /// (`decision_review_at`). Never later than `review_ns`.
+    pub reevaluate_ns: u64,
     /// The session held send authorization when it decided.
     /// Fingerprint of the order and command facts at the decision.
     pub execution_signature: String,
@@ -1343,6 +1350,13 @@ pub struct State {
     pub protective_cancel_ttl_ns: Option<u64>,
     /// Model epochs installed on this journal (`InstallModel`).
     pub model_epoch: u64,
+    /// The Core WAL record (journal sequence and chain hash) of the
+    /// `InstallModel` or `SwitchModel` that installed the current model:
+    /// the decision's Model epoch (`EpochTrace::model_install`). Bound by
+    /// the writer and by replay once that record joined the chain; cleared
+    /// with the model.
+    #[serde(deserialize_with = "required_option")]
+    pub model_install: Option<crate::control::model::Watermark>,
     pub safety: crate::safety::Safety,
     /// The venue sweep of the current stop (final design §13.2: freeze new
     /// risk, then cancel every ordinary and conditional order of the symbol
@@ -1971,6 +1985,7 @@ impl State {
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
             model_epoch: 0,
+            model_install: None,
             safety,
             venue_sweep: VenueSweep::default(),
             halted: BTreeSet::from(["reconciliation_required".into()]),
@@ -3317,16 +3332,15 @@ impl State {
         if !model.evidence_covered_by(snapshot.active_evidence_through()) {
             return Err("control snapshot does not cover the model evidence cut".into());
         }
-        let operating = self.config.mandate.operating.as_ref()
+        self.config.mandate.operating.as_ref()
             .ok_or("control snapshot without operating authorization")?;
-        if snapshot.review_seconds != operating.review_seconds
-            || !continuation.applies(
+        if !continuation.applies(
                 &model.market.parameters_sha256,
                 model.expires_ns,
                 continuation.valid_from_ns,
             )
         {
-            return Err("control snapshot review horizon or continuation coverage does not match the operating cut".into());
+            return Err("control snapshot continuation coverage does not match the operating cut".into());
         }
         // Cache the identity on installation or recovery, before the first Live decision.
         snapshot.sha256()?;
@@ -3831,12 +3845,24 @@ impl State {
         let intent = self.commands.get(&command_id).ok_or("unknown command")?;
         Ok(!matches!(intent.command.action, Action::Reduce { .. }))
     }
+    /// The frozen exposure endpoint of `decision`'s labels and fill
+    /// forecasts (final design §6.3), the one definition the Trader, the
+    /// forecast and the Learner's frozen labels share: the decision lapses
+    /// at its cut's next legal clock or calendar node (`Decision::review_ns`,
+    /// `State::decide`), and ordinary operation ends at the authorized T,
+    /// so exposure under it ends by the earlier of the two. What ends it
+    /// earlier is a real observed event after the cut (a relevant market,
+    /// Fill, ACK or terminal event that triggers a new decision); the
+    /// Learner applies that at maturity as censoring of this endpoint,
+    /// never by moving it.
+    pub fn label_endpoint_ns(&self, decision: &crate::control::select::Decision) -> u64 {
+        self.config.mandate.expires_ns.map_or(decision.review_ns, |end| decision.review_ns.min(end))
+    }
     /// Identifiable order exposures at the exact decision cut, even when
     /// the background moment solver cannot produce a forecast.
     pub fn decision_fill_exposures(&self, decision: &crate::control::select::Decision) -> Result<Vec<crate::control::select::OrderFillForecast>> {
         let inputs = self.control_inputs(decision.now_ns)?;
-        let endpoint_ns = self.config.mandate.expires_ns.map_or(decision.review_ns, |end| decision.review_ns.min(end));
-        crate::control::select::fill_exposures_of_decision(&inputs, decision, endpoint_ns)
+        crate::control::select::fill_exposures_of_decision(&inputs, decision, self.label_endpoint_ns(decision))
     }
 
     /// The fill forecasts of `decision`'s chosen plan (Keep when none was
@@ -3867,7 +3893,7 @@ impl State {
             crate::control::inventory::ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
         )?;
         crate::control::select::fill_forecasts_of_decision(
-            &inputs, model, control, &self.condition_cache, decision, &mut work,
+            &inputs, model, control, &self.condition_cache, decision, self.label_endpoint_ns(decision), &mut work,
         )
     }
 
@@ -3881,7 +3907,9 @@ impl State {
         check_solver_resources: fn(usize) -> Result<()>,
     ) -> Result<DecisionRecord> {
         let started = std::time::Instant::now();
-        let model = self.model.as_ref().ok_or("no installed model")?;
+        // The one compatible Model+Value release, read once (§6.2).
+        let release = self.compatible_release(now_ns)?;
+        let model = release.model;
         self.check_model_contract(model)?;
         self.check_model_available()?;
         if !self.model_cuts_verified {
@@ -3896,9 +3924,9 @@ impl State {
             return Err("Unknown: installed control requires WAL cut verification".into());
         }
         let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
-        // The one compatible Model+Value release, read once (§6.2).
-        let release = self.compatible_release(now_ns)?;
-        let epochs = crate::control::snapshot::EpochTrace::of(core_cut.clone(), release.model_epoch, release.control)?;
+        let epochs = crate::control::snapshot::EpochTrace::of(
+            core_cut.clone(), release.model_install.clone(), model.sha256()?, release.control,
+        )?;
         let (mut decision, decision_working_cut) = {
             let needs_working_cut = matches!(
                 &release.control.continuation.approximation,
@@ -3912,7 +3940,11 @@ impl State {
                 .transpose()?;
             let control = release.control;
             let deadline = Self::economic_review_deadline(control, model, inputs.funding_review_limit_ns);
-            let review_ns = now_ns.saturating_add((control.review_seconds * 1e9).ceil() as u64).min(deadline);
+            // The decision holds while its cut applies: until the market
+            // facts it read lapse or a calendar node (`deadline`); a new
+            // relevant event supersedes it earlier. Certificate, send limit,
+            // labels and compute budget all use this.
+            let review_ns = self.market_applicable_until_ns(model).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
                 |plan, review_ns| {
@@ -3974,7 +4006,10 @@ impl State {
             None
         };
         let economic_observation = Some(economic_observation);
+        let reevaluate_ns = Self::next_window_reset_ns(&inputs, now_ns)
+            .map_or(review_ns, |reset| reset.min(review_ns));
         Ok(DecisionRecord {
+            reevaluate_ns,
             sequence: self.sequence,
             epochs,
             decision,
@@ -3987,6 +4022,41 @@ impl State {
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
     }
+    /// The end of the cut's market applicability (final design §6.1: there
+    /// is no fixed review span or H). The cut's market facts stand for the
+    /// market only within the model's freshness of the oldest of them, the
+    /// same rule Core applies to every cut (`control_inputs_for_model`:
+    /// book and Official Mark; `current_inventory_funding`: the Funding
+    /// forecast; the reference ticker where the model reads it). A later
+    /// fact that does not renew them (a Fill, say) does not extend it.
+    fn market_applicable_until_ns(&self, model: &Model) -> u64 {
+        let mut oldest = self.book.receive_ns;
+        if let Some(mark) = &self.official_mark {
+            oldest = oldest.min(mark.receive_ns);
+        }
+        if let Some(forecast) = &self.funding_forecast {
+            oldest = oldest.min(forecast.receive_ns);
+        }
+        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
+            && let Some(ticker) = &self.last_reference_ticker
+        {
+            oldest = oldest.min(ticker.receive_ns);
+        }
+        oldest.saturating_add(model.support.maximum_market_age_ns)
+    }
+
+    /// The next reset of a request window in use (`WindowState::to_reset_ms`,
+    /// an upper bound on the true reset). A reset only adds request
+    /// capacity: it never invalidates a decision, but it may make a plan
+    /// legal that was not, so a new decision is due then.
+    fn next_window_reset_ns(inputs: &crate::control::select::ControlInputs<'_>, now_ns: u64) -> Option<u64> {
+        inputs.request_windows.as_ref().ok().into_iter().flatten()
+            .filter(|window| window.state.to_reset_ms > 0
+                && (window.state.remaining < window.state.capacity || window.state.in_flight > 0))
+            .map(|window| now_ns.saturating_add(window.state.to_reset_ms.saturating_mul(1_000_000)))
+            .min()
+    }
+
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
         control.active_valid_until_ns().min(model.expires_ns)
             .min(funding_limit_ns.saturating_sub(1))
@@ -4009,13 +4079,22 @@ impl State {
     /// snapshot published for that model. Both are shared immutable values
     /// of this immutable state, so the hot path reads one compatible pair;
     /// a snapshot of another model is never paired with this one.
+    ///
+    /// The release must also have been solved under the Core's current
+    /// authorization: the trace's authorization is then the Core's, not
+    /// only the one the release was solved under.
     fn compatible_release(&self, now_ns: u64) -> Result<CompatibleRelease<'_>> {
-        let model = self.model.as_deref().ok_or("no installed model")?;
+        let model = self.model.as_ref().ok_or("no installed model")?;
+        let model_install = self.model_install.as_ref()
+            .ok_or("Unknown: the installed model has no bound installation record")?;
         let control = self.economic_control(now_ns)?;
         if control.active_model_sha256() != model.sha256()? {
             return Err("Unknown: the published value release belongs to another model".into());
         }
-        Ok(CompatibleRelease { model, model_epoch: self.model_epoch, control })
+        if control.authorization_sha256 != self.authorization_identity()? {
+            return Err("Unknown: the published value release was solved under another authorization".into());
+        }
+        Ok(CompatibleRelease { model, model_install, control })
     }
 
     fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
@@ -4552,6 +4631,8 @@ impl State {
             Some("review elapsed")
         } else if record.review_ns != record.decision.review_ns.min(model.expires_ns) {
             Some("review")
+        } else if record.reevaluate_ns > record.review_ns || record.reevaluate_ns <= evaluated_ns {
+            Some("reevaluation")
         } else if record.execution_signature != execution_signature {
             Some("execution signature")
         } else if !deferred && record.economic_observation.as_ref().is_some_and(|expected| {
@@ -4571,7 +4652,12 @@ impl State {
         // The writer checked `epochs.core_cut` against its WAL before the
         // commit; the Model and Value epochs are this state's release.
         record.epochs.validate()?;
-        if !record.epochs.binds(self.model_epoch, control) {
+        let model_install = self.model_install.as_ref().ok_or("decision without a bound model installation")?;
+        if record.epochs.model_sha256 != record.decision.model_sha256
+            || record.epochs.value_sha256 != record.decision.basis_sha256
+            || !record.epochs.binds(model_install, &model.sha256()?, control)?
+            || control.authorization_sha256 != self.authorization_identity()?
+        {
             return Err("decision does not bind the current cut: epochs".into());
         }
         if self
@@ -4613,20 +4699,28 @@ impl State {
                     if certificate.risk_increasing != risk_increasing {
                         return Err("economic certificate misclassifies command risk".into());
                     }
-                    if record.plan.commands.len() > 2 || record.plan.commands.iter().any(|command| {
-                        matches!(command.action, Action::Reduce { .. })
-                    }) {
-                        return Err("economic quote plan has an unsupported command set".into());
-                    }
-                    let paired_posts = if let [first, second] = record.plan.commands.as_slice() {
-                        matches!((&first.action, &second.action),
-                            (Action::Post { side: first_side, .. }, Action::Post { side: second_side, .. })
-                                if first_side != second_side)
-                    } else {
-                        false
-                    };
-                    if record.plan.commands.len() == 2 && !paired_posts {
-                        return Err("multi-command economic plan must be a two-sided Post pair".into());
+                    // Any joint plan of the Core's legal domain: at most one
+                    // ordinary command per side (Post, Cancel or Amend, in any
+                    // combination with the other side's, or Keep there). A
+                    // reduction is protective, never an economic quote.
+                    let mut sides = [false; 2];
+                    for command in &record.plan.commands {
+                        let side = match &command.action {
+                            Action::Post { side, .. } => i64::from(*side),
+                            Action::Cancel { key } | Action::Amend { key, .. } => self.orders.get(&key.id)
+                                .ok_or("economic command targets an unknown order")?.order.side.into(),
+                            Action::Reduce { .. } => {
+                                return Err("economic quote plan has a protective reduction".into());
+                            }
+                        };
+                        let slot = match side {
+                            1 => 0,
+                            -1 => 1,
+                            _ => return Err("economic command has an invalid side".into()),
+                        };
+                        if std::mem::replace(&mut sides[slot], true) {
+                            return Err("economic quote plan has more than one command on a side".into());
+                        }
                     }
                     let protective = record.plan.commands.len() == 1
                         && matches!(record.plan.commands[0].action, Action::Cancel { .. })
@@ -5414,7 +5508,7 @@ impl State {
         if last.decision.now_ns == now_ns {
             return now_ns.checked_add(1).ok_or_else(|| "decision review clock exhausted".into());
         }
-        if now_ns >= last.review_ns
+        if now_ns >= last.reevaluate_ns
             || last.execution_signature != self.execution_signature_like(&last.execution_signature)?
         {
             return Ok(now_ns);
@@ -5425,7 +5519,7 @@ impl State {
         {
             return Ok(now_ns);
         }
-        Ok(last.review_ns)
+        Ok(last.reevaluate_ns)
     }
 
     /// Exclusive deadline for a live write: the committed review, absolute T
@@ -5737,6 +5831,14 @@ impl State {
                     equity_residual_18,
                 });
             }
+        }
+    }
+    /// Bind the record that installed the current model (`model_install`).
+    fn bind_model_install(&mut self, event: &Event, sequence: u64, frame_hash: [u8; 32]) {
+        if matches!(event, Event::InstallModel { .. } | Event::SwitchModel { .. }) {
+            self.model_install = Some(crate::control::model::Watermark {
+                sequence, chain_sha256: crate::journal::hex(&frame_hash),
+            });
         }
     }
     fn bind_operating_boundary(&mut self, sequence: u64, frame_hash: [u8; 32]) {
@@ -6735,6 +6837,7 @@ impl State {
                 self.health = None;
                 self.safety.health = None;
                 self.model = None;
+                self.model_install = None;
                 self.model_cuts_verified = false;
                 self.market = None;
                 self.control = None;
@@ -7455,6 +7558,7 @@ impl State {
                     _ => None,
                 };
                 self.model = None;
+                self.model_install = None;
                 self.model_cuts_verified = false;
                 self.market = None;
                 self.control = None;
@@ -7784,6 +7888,7 @@ impl State {
                 }
                 self.healthy(self.clock_ns)?;
                 self.model = None;
+                self.model_install = None;
                 self.replacement_market = None;
                 self.model_cuts_verified = false;
                 self.market = None;
@@ -9489,6 +9594,7 @@ impl Replay {
                     if matches!(event, Event::Reconciliation(_)) {
                         state.bind_operating_boundary(record.sequence, record.frame_hash);
                     }
+                    state.bind_model_install(event, record.sequence, record.frame_hash);
                     if projecting && let Some(before) = observed_before.or(owned_before.as_ref()) {
                         state.record_operating_bookings(record.sequence, before, event);
                     }
@@ -10462,6 +10568,7 @@ impl Engine {
         if matches!(&event, Event::Reconciliation(_)) {
             next.bind_operating_boundary(sequence, self.journal.head().1);
         }
+        next.bind_model_install(&event, sequence, self.journal.head().1);
         if self.state.operating_opening.is_some() && self.state.operating_ledger.closing.is_none() {
             next.record_operating_bookings(sequence, &self.state, &event);
         }

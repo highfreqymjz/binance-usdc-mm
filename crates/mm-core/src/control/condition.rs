@@ -3,14 +3,23 @@
 //!
 //! The Hawkes memory h (channel × decay basis, 1/s) and the baseline
 //! covariates of the installed market law form the public condition. It
-//! is not a Cartesian axis: real observed memory points z (weight ω_z ≥ 0,
-//! the stay time the Trader actually spent there) are grouped into leaves,
+//! is not a Cartesian axis: real observed stays (memory at the stay's start,
+//! covariates, length, the events that ended it) are grouped into leaves,
 //! half-open boxes over the channel intensities λ_e(z) = μ_e(x) + Σ a_ejk h_jk.
-//! Every leaf row is the exposure-weighted mean of its points' rows:
+//! Between events the memory decays deterministically, so a stay can leave
+//! its starting leaf: each stay is cut at the closed-form decay exit times
+//! into segments, one per leaf it passes through (§4.2: ω_z is the stay in
+//! the leaf). A segment z carries its length ω_z, its exact base compensator
+//! B_e(z) = ∫ λ⁰_e ds over it (`calibration::exposure_integral`), and the
+//! stay's events only if it is the stay's last segment (where they
+//! happened). Every leaf row is the stay-weighted mean of its segments:
 //!
-//! * a trade on channel e with total quantity q and offset o at rate
-//!   λ_e(z) P(q, o): the memory jumps to h + β g(q) on row e and the
-//!   successor is projected onto the leaf holding its intensities. Finite
+//! * a trade on channel e with total quantity q and offset o at the
+//!   segment's mean calibrated intensity c_e B_e(z)/ω_z times P(q, o) (so
+//!   the leaf's channel rate is c_e Σ_z B_e(z)/W, the condition flow): the
+//!   memory at the segment's start jumps to h + β g(q) on row e (the
+//!   declared quadrature point of the successor) and the successor is
+//!   projected onto the leaf holding its intensities. Finite
 //!   bins are enumerated per quantity; the geometric tail is cut where its
 //!   successor leaf changes (λ grows monotonically in q, a box is convex,
 //!   so each leaf holds one interval of q) and each piece is integrated in
@@ -27,14 +36,29 @@ use super::inventory::SolverWork;
 use crate::Result;
 use crate::joint::hawkes::Parameters;
 
-/// One observed public condition and its stay time.
+/// One observed stay: memory at its start, covariates, length, and the
+/// events per channel that ended it (empty when not recorded).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ConditionPoint {
+pub(crate) struct ConditionStay {
     pub memory: Vec<Vec<f64>>,
     pub features: Vec<f64>,
-    pub weight: f64,
-    /// Events per channel that ended the stay; empty when not recorded.
+    pub seconds: f64,
     pub events: Vec<u64>,
+}
+
+/// One segment of a stay inside one leaf (module doc).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConditionPoint {
+    /// Memory at the segment's start.
+    pub memory: Vec<Vec<f64>>,
+    pub features: Vec<f64>,
+    /// ω_z: seconds spent in the leaf.
+    pub weight: f64,
+    /// Events per channel that ended the stay, on its last segment; zeros
+    /// on the others; empty when the stay's counts were not recorded.
+    pub events: Vec<u64>,
+    /// B_e(z) = ∫ λ⁰_e ds over the segment, per channel.
+    pub exposure: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +95,8 @@ pub(crate) enum ConditionRow {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConditionLeaves {
     pub leaves: Vec<ConditionLeaf>,
+    /// The stays the leaves' segments are cut from.
+    pub stays: Vec<ConditionStay>,
 }
 
 /// The leaf boxes of a condition chain over the channel intensities, as a
@@ -157,31 +183,83 @@ impl ConditionLeaves {
         law: &Parameters,
         evidence: &crate::control::model::ConditionalExposureEvidence,
         partition: &ConditionPartition,
+        work: &mut dyn SolverWork,
     ) -> Result<Self> {
         if !evidence.complete || evidence.points.is_empty() || evidence.covered_seconds <= 0.0 {
             return Err("Unknown: conditional Hawkes exposure is absent or resource-truncated".into());
         }
         partition.validate(law.channels.len())?;
-        let mut leaves = Self { leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
-            lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
-            upper: leaf.upper.iter().map(|bound| bound.unwrap_or(f64::INFINITY)).collect(),
-            points: Vec::new(),
-        }).collect() };
-        for point in &evidence.points {
-            if !(point.seconds.is_finite() && point.seconds > 0.0) {
-                return Err("condition point weight must be positive".into());
-            }
-            let rates = intensities(law, &point.memory, &point.features)?;
-            let leaf = leaves.project(&rates)?;
-            leaves.leaves[leaf].points.push(ConditionPoint {
-                memory: point.memory.clone(), features: point.features.clone(), weight: point.seconds,
+        crate::control::inventory::reserve_solver_items::<ConditionStay>(work, evidence.points.len())?;
+        let mut leaves = Self {
+            leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
+                lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
+                upper: leaf.upper.iter().map(|bound| bound.unwrap_or(f64::INFINITY)).collect(),
+                points: Vec::new(),
+            }).collect(),
+            stays: evidence.points.iter().map(|point| ConditionStay {
+                memory: point.memory.clone(), features: point.features.clone(), seconds: point.seconds,
                 events: point.events.clone(),
-            });
-        }
+            }).collect(),
+        };
+        leaves.segment(law, work)?;
         if leaves.leaves.iter().any(|leaf| leaf.points.is_empty()) {
             return Err("condition partition has a leaf without exposure".into());
         }
         Ok(leaves)
+    }
+
+    /// Cut every stay into its segments in the current leaves (module
+    /// doc), replacing the leaves' points. Each segment is charged its
+    /// exit search and compensator and its storage reserved first.
+    pub(crate) fn segment(&mut self, law: &Parameters, work: &mut dyn SolverWork) -> Result<()> {
+        let channels = law.channels.len();
+        for leaf in &mut self.leaves {
+            leaf.points.clear();
+        }
+        for stay in &self.stays {
+            if !(stay.seconds.is_finite() && stay.seconds > 0.0) {
+                return Err("condition stay length must be positive".into());
+            }
+            if !stay.events.is_empty() && stay.events.len() != channels {
+                return Err("condition stay events have the wrong channel count".into());
+            }
+            let mut memory = stay.memory.clone();
+            let mut left = stay.seconds;
+            loop {
+                // One projection, the exit search (a doubling and a
+                // bisection to the rounding of the time, at most the
+                // exponent and mantissa widths), one compensator.
+                work.charge(self.leaves.len().saturating_add(2 * (f64::MANTISSA_DIGITS as usize + 11)).saturating_mul(channels.max(1)))?;
+                crate::control::inventory::reserve_solver_buffers(work, &[
+                    (1, std::mem::size_of::<ConditionPoint>()),
+                    (stay.memory.iter().map(Vec::len).sum::<usize>() + stay.features.len() + 2 * channels, std::mem::size_of::<f64>()),
+                ])?;
+                let leaf = self.project(&intensities(law, &memory, &stay.features)?)?;
+                let exit = decay_exit(self, law, leaf, &memory, &stay.features)?.map(|(seconds, _)| seconds);
+                let last = exit.is_none_or(|seconds| seconds >= left);
+                let length = if last { left } else { exit.expect("not last") };
+                let exposure = crate::joint::calibration::exposure_integral(law, &memory, &stay.features, length)?;
+                if exposure.len() != channels {
+                    return Err("base compensator has the wrong channel count".into());
+                }
+                let events = if stay.events.is_empty() {
+                    Vec::new()
+                } else if last {
+                    stay.events.clone()
+                } else {
+                    vec![0; channels]
+                };
+                self.leaves[leaf].points.push(ConditionPoint {
+                    memory: memory.clone(), features: stay.features.clone(), weight: length, events, exposure,
+                });
+                if last {
+                    break;
+                }
+                memory = decayed(law, &memory, length);
+                left -= length;
+            }
+        }
+        Ok(())
     }
 
     /// The published boxes of these leaves.
@@ -194,38 +272,37 @@ impl ConditionLeaves {
     }
 
     /// The observed-quantile splits of every leaf (§4 step 3: "枚举观测分位
-    /// 切分"): for each leaf and channel axis, the exposure-weighted
-    /// median of its points' intensities on that axis, when both parts
-    /// keep exposure. (leaf, axis, threshold), largest leaf exposure first.
-    pub(crate) fn quantile_splits(&self, law: &Parameters) -> Result<Vec<(usize, usize, f64)>> {
+    /// 切分"): for each leaf and channel axis, every observed intensity of
+    /// its segments that leaves exposure on both sides (a split at t puts
+    /// λ < t below). Ranked by the stay of the smaller child,
+    /// min(below, total − below) — the exposure the split can learn from on
+    /// both sides — so a large leaf's balanced split comes before every
+    /// candidate of a small leaf. Each candidate costs one full solve, so
+    /// this orders them by the expected improvement per unit of compute; a
+    /// relative balance |below/total − ½| alone would still put a perfectly
+    /// balanced split of a tiny leaf first. (leaf, axis, threshold).
+    pub(crate) fn quantile_splits(&self, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<(usize, usize, f64)>> {
         let mut splits = Vec::new();
         for (index, leaf) in self.leaves.iter().enumerate() {
+            work.charge(leaf.points.len().saturating_mul(law.channels.len().max(1)))?;
             let rates = leaf.points.iter()
                 .map(|point| Ok((intensities(law, &point.memory, &point.features)?, point.weight)))
                 .collect::<Result<Vec<_>>>()?;
             let total: f64 = rates.iter().map(|(_, weight)| weight).sum();
             for axis in 0..leaf.lower.len() {
+                let count = rates.len().max(1);
+                work.charge(count.saturating_mul(count.ilog2() as usize + 1))?;
+                crate::control::inventory::reserve_solver_items::<(f64, f64)>(work, rates.len())?;
                 let mut values: Vec<(f64, f64)> = rates.iter().map(|(rate, weight)| (rate[axis], *weight)).collect();
                 values.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let mut below = 0.0;
-                let threshold = values.iter().find_map(|&(value, weight)| {
-                    below += weight;
-                    (below >= total / 2.0).then_some(value)
-                });
-                // Half-open boxes: the split at t puts λ < t below. The
-                // median's own value goes above, so take the next distinct
-                // value when the median is the smallest.
-                let threshold = threshold.and_then(|median| {
-                    if values.first().is_some_and(|&(smallest, _)| smallest < median) {
-                        Some(median)
-                    } else {
-                        values.iter().map(|&(value, _)| value).find(|&value| value > median)
+                for pair in values.windows(2) {
+                    below += pair[0].1;
+                    let threshold = pair[1].0;
+                    if pair[0].0 < threshold && leaf.lower[axis] < threshold && threshold < leaf.upper[axis] {
+                        crate::control::inventory::reserve_solver_items::<(usize, usize, f64, f64)>(work, splits.len() + 1)?;
+                        splits.push((index, axis, threshold, below.min(total - below)));
                     }
-                });
-                if let Some(threshold) = threshold
-                    && leaf.lower[axis] < threshold && threshold < leaf.upper[axis]
-                {
-                    splits.push((index, axis, threshold, total));
                 }
             }
         }
@@ -235,11 +312,14 @@ impl ConditionLeaves {
 
     /// One coarse leaf covering every intensity.
     #[cfg(test)]
-    pub(crate) fn coarse(channels: usize, points: Vec<ConditionPoint>) -> Result<Self> {
-        if points.iter().any(|point| !(point.weight.is_finite() && point.weight > 0.0)) {
-            return Err("condition point weight must be positive".into());
-        }
-        Ok(Self { leaves: vec![ConditionLeaf { lower: vec![f64::NEG_INFINITY; channels], upper: vec![f64::INFINITY; channels], points }] })
+    pub(crate) fn coarse(law: &Parameters, stays: Vec<ConditionStay>) -> Result<Self> {
+        let channels = law.channels.len();
+        let mut leaves = Self {
+            leaves: vec![ConditionLeaf { lower: vec![f64::NEG_INFINITY; channels], upper: vec![f64::INFINITY; channels], points: Vec::new() }],
+            stays,
+        };
+        leaves.segment(law, &mut usize::MAX.clone())?;
+        Ok(leaves)
     }
 
     pub(crate) fn project(&self, rates: &[f64]) -> Result<usize> {
@@ -326,14 +406,16 @@ fn trade_pieces(
 
 /// The decay exit of one point from its leaf: (exit time, successor).
 /// None when every intensity's decay limit stays inside the box.
-fn decay_exit(leaves: &ConditionLeaves, law: &Parameters, leaf: usize, point: &ConditionPoint) -> Result<Option<(f64, usize)>> {
+fn decay_exit(
+    leaves: &ConditionLeaves, law: &Parameters, leaf: usize, memory: &[Vec<f64>], features: &[f64],
+) -> Result<Option<(f64, usize)>> {
     let box_ = &leaves.leaves[leaf];
-    let limit = intensities(law, &decayed(law, &point.memory, f64::INFINITY), &point.features)?;
+    let limit = intensities(law, &decayed(law, memory, f64::INFINITY), features)?;
     if box_.contains(&limit) {
         return Ok(None);
     }
     let outside = |seconds: f64| -> Result<bool> {
-        Ok(!box_.contains(&intensities(law, &decayed(law, &point.memory, seconds), &point.features)?))
+        Ok(!box_.contains(&intensities(law, &decayed(law, memory, seconds), features)?))
     };
     if outside(0.0)? {
         return Err("condition point lies outside its leaf".into());
@@ -354,118 +436,60 @@ fn decay_exit(leaves: &ConditionLeaves, law: &Parameters, leaf: usize, point: &C
         }
         if outside(middle)? { high = middle } else { low = middle }
     }
-    let successor = leaves.project(&intensities(law, &decayed(law, &point.memory, high), &point.features)?)?;
+    let successor = leaves.project(&intensities(law, &decayed(law, memory, high), features)?)?;
     Ok(Some((high, successor)))
 }
 
-/// The aggregated rows of every leaf.
-/// ln Γ(β + n) − ln Γ(β), β > 0: the exact log sum for few events, the
-/// asymptotic series where β dwarfs n (lgamma would cancel), else lgamma.
-fn ln_rising(beta: f64, n: u64) -> f64 {
-    let n_f = n as f64;
-    if n < 64 {
-        (0..n).map(|j| (beta + j as f64).ln()).sum()
-    } else if beta > 1e8 * n_f {
-        n_f * beta.ln() + n_f * (n_f - 1.0) / (2.0 * beta) - n_f * (n_f - 1.0) * (2.0 * n_f - 1.0) / (12.0 * beta * beta)
-    } else {
-        libm::lgamma(beta + n_f) - libm::lgamma(beta)
-    }
-}
-
-/// The Gamma–Poisson marginal log likelihood of event counts N_i over
-/// model exposures B_i (expected counts under the base law) with
-/// multiplier c_i ~ Gamma(mean 1, shape β), at τ = 1/β (τ = 0: the base
-/// law, Poisson), less the terms that do not depend on τ.
-fn marginal(counts: &[(u64, f64)], tau: f64) -> f64 {
-    counts.iter().map(|&(n, exposure)| {
-        let n_f = n as f64;
-        if tau == 0.0 {
-            return n_f * exposure.ln() - exposure;
-        }
-        let beta = 1.0 / tau;
-        ln_rising(beta, n) - beta * (exposure / beta).ln_1p() + n_f * (exposure.ln() - (beta + exposure).ln())
-    }).sum()
-}
-
-/// The shared strength β of one channel's leaf multipliers (§4 condition
-/// calibration; §8 "τ²/共享强度只在可辨识时用边际似然"): the maximizer of
-/// the Gamma–Poisson marginal likelihood over the leaves, with the base
-/// law (mean 1) as the prior mean. None when the base law itself (β → ∞,
-/// every c = 1) is at least as likely, or fewer than two leaves carry
-/// exposure: the public law is kept. The search runs over τ = 1/β on the
-/// powers of two 2^−60 … 2^60 and is refined by golden section between
-/// the neighbours of the best.
-fn shared_strength(counts: &[(u64, f64)]) -> Option<f64> {
-    if counts.iter().filter(|(_, exposure)| *exposure > 0.0).count() < 2 {
-        return None;
-    }
-    let base = marginal(counts, 0.0);
-    let grid: Vec<(i32, f64)> = (-60..=60).map(|k| (k, marginal(counts, 2f64.powi(k)))).collect();
-    let (best, _) = grid.iter().copied().filter(|(_, value)| value.is_finite())
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let (mut low, mut high) = (2f64.powi(best - 1).ln(), 2f64.powi(best + 1).ln());
-    let ratio = (5f64.sqrt() - 1.0) / 2.0;
-    let at = |u: f64| marginal(counts, u.exp());
-    for _ in 0..100 {
-        let (left, right) = (high - ratio * (high - low), low + ratio * (high - low));
-        if at(left) >= at(right) { high = right } else { low = left }
-    }
-    let tau = ((low + high) / 2.0).exp();
-    // The gain over the base law must exceed the rounding of both sums
-    // (each term's magnitude, a few ulps per operation and lgamma's own).
-    let magnitude = |tau: f64| -> f64 {
-        counts.iter().map(|&(n, exposure)| {
-            let n_f = n as f64;
-            let beta = if tau == 0.0 { 0.0 } else { 1.0 / tau };
-            let shrink = if beta == 0.0 { 0.0 } else { beta * (exposure / beta).ln_1p() };
-            n_f * exposure.ln().abs() + exposure + ln_rising(beta.max(1.0), n).abs()
-                + shrink + n_f * (beta + exposure).ln().abs()
-        }).sum()
-    };
-    let rounding = 64.0 * f64::EPSILON * (magnitude(0.0) + magnitude(tau));
-    (marginal(counts, tau) - base > rounding).then_some(1.0 / tau)
-}
-
-/// The leaf multipliers c_ie = (β_e + N_ie)/(β_e + B_ie) of each channel
-/// (§4: the Gamma–Poisson mean under the frozen base law; B_ie the
-/// exposure-weighted base intensity integral of the leaf, N_ie its counted
-/// events), or 1 where the channel's strength is not identified
-/// (`shared_strength`) or a point's counts were not recorded.
+/// The leaf multipliers c_ie = (s_e + N_ie)/(s_e + B_ie) of each channel
+/// (§3 "公共条件基础", §4: the Gamma–Poisson mean of the multiplier of the
+/// frozen base law, with the shared strength s_e of the channel's leaves,
+/// `calibration::shared_strength`). B_ie is the exact base compensator of
+/// the leaf's segments, N_ie the events that ended stays in it. The prior
+/// mean is 1, the frozen base law. That law was fitted to the same public
+/// stream, so these events already shaped it: the multiplier calibrates the
+/// dispersion between leaves around a global law that used the same data,
+/// a declared reuse (empirical Bayes), not an independent prior. 1 where
+/// the strength is not identified or a stay's counts were not recorded.
 fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters) -> Result<Vec<Vec<f64>>> {
     let channels = law.channels.len();
     let ones = vec![vec![1.0; channels]; leaves.leaves.len()];
     if leaves.leaves.iter().flat_map(|leaf| &leaf.points).any(|point| point.events.len() != channels) {
         return Ok(ones);
     }
-    let mut counts = vec![vec![(0u64, 0.0f64); leaves.leaves.len()]; channels];
+    let mut counts = vec![vec![(0u64, 0.0f64, 1.0f64); leaves.leaves.len()]; channels];
     for (index, leaf) in leaves.leaves.iter().enumerate() {
         for point in &leaf.points {
-            let rates = intensities(law, &point.memory, &point.features)?;
+            let exposure = &point.exposure;
+            if exposure.len() != channels {
+                return Err("base compensator has the wrong channel count".into());
+            }
             for channel in 0..channels {
                 let entry = &mut counts[channel][index];
                 entry.0 = entry.0.checked_add(point.events[channel]).ok_or("event count overflow")?;
-                entry.1 += rates[channel] * point.weight;
+                entry.1 += exposure[channel];
             }
         }
     }
     let mut multipliers = ones;
     for (channel, counts) in counts.iter().enumerate() {
         // A leaf without base intensity on the channel has no exposure to
-        // calibrate; events there contradict the base law (§4: repair the
+        // calibrate; events there contradict the base law (§3: repair the
         // base law, never a multiplier).
-        if counts.iter().any(|&(n, exposure)| exposure == 0.0 && n > 0) {
+        if counts.iter().any(|&(n, exposure, _)| exposure == 0.0 && n > 0) {
             return Err("Unknown: events observed where the base intensity is zero".into());
         }
-        let Some(beta) = shared_strength(counts) else { continue };
-        for (index, &(n, exposure)) in counts.iter().enumerate() {
+        let Some(strength) = crate::joint::calibration::shared_strength(counts) else { continue };
+        for (index, &(n, exposure, mean)) in counts.iter().enumerate() {
             if exposure > 0.0 {
-                multipliers[index][channel] = (beta + n as f64) / (beta + exposure);
+                multipliers[index][channel] = (strength * mean + n as f64) / (strength + exposure);
             }
         }
     }
     Ok(multipliers)
 }
 
+/// The aggregated rows of every leaf (module doc): channel rates
+/// c_e Σ_z B_e(z)/W, trade flux by segment, decay exits.
 pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<ConditionRow>> {
     let channels = law.channels.len();
     let multipliers = leaf_multipliers(leaves, law)?;
@@ -482,11 +506,12 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
         for point in &leaf.points {
             let share = point.weight / total;
             let rates = intensities(law, &point.memory, &point.features)?;
-            if leaves.project(&rates)? != index {
+            if leaves.project(&rates)? != index || point.exposure.len() != channels {
                 return Err("condition point lies outside its leaf".into());
             }
-            for (channel, &base) in rates.iter().enumerate() {
-                let rate = base * multipliers[index][channel];
+            for channel in 0..channels {
+                // The segment's mean calibrated intensity c B(z)/ω_z.
+                let rate = multipliers[index][channel] * point.exposure[channel] / point.weight;
                 channel_rates[channel] += share * rate;
                 if rate == 0.0 {
                     continue;
@@ -500,7 +525,7 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
                     }
                 }
             }
-            if let Some((seconds, successor)) = decay_exit(leaves, law, index, point)? {
+            if let Some((seconds, successor)) = decay_exit(leaves, law, index, &point.memory, &point.features)? {
                 *decay.entry(successor).or_insert(0.0) += share / seconds;
             }
         }
@@ -518,15 +543,15 @@ pub(crate) fn build_evidence_rows(
     partition: &ConditionPartition,
     work: &mut dyn SolverWork,
 ) -> Result<(ConditionLeaves, Vec<ConditionRow>)> {
-    let leaves = ConditionLeaves::from_evidence(law, evidence, partition)?;
+    let leaves = ConditionLeaves::from_evidence(law, evidence, partition, work)?;
     let rows = condition_rows(&leaves, law, work)?;
     Ok((leaves, rows))
 }
 
 impl ConditionLeaves {
-    /// Split a leaf at `threshold` on channel `axis`; points move with
-    /// their intensities, and both parts keep at least one point.
-    pub(crate) fn split(&mut self, law: &Parameters, leaf: usize, axis: usize, threshold: f64) -> Result<usize> {
+    /// Split a leaf at `threshold` on channel `axis`; every stay is cut
+    /// again at the new boundary, and both parts keep at least one segment.
+    pub(crate) fn split(&mut self, law: &Parameters, leaf: usize, axis: usize, threshold: f64, work: &mut dyn SolverWork) -> Result<usize> {
         let parent = self.leaves.get(leaf).ok_or("unknown condition leaf")?.clone();
         if axis >= parent.lower.len() || !threshold.is_finite()
             || !(parent.lower[axis] < threshold && threshold < parent.upper[axis])
@@ -535,18 +560,17 @@ impl ConditionLeaves {
         }
         let mut lower = ConditionLeaf { points: Vec::new(), ..parent.clone() };
         lower.upper[axis] = threshold;
-        let mut upper = ConditionLeaf { points: Vec::new(), ..parent.clone() };
+        let mut upper = ConditionLeaf { points: Vec::new(), ..parent };
         upper.lower[axis] = threshold;
-        for point in parent.points {
-            let rates = intensities(law, &point.memory, &point.features)?;
-            if rates[axis] < threshold { lower.points.push(point) } else { upper.points.push(point) }
-        }
-        if lower.points.is_empty() || upper.points.is_empty() {
-            return Err("condition split leaves a part without exposure".into());
-        }
         self.leaves[leaf] = lower;
         self.leaves.push(upper);
-        Ok(self.leaves.len() - 1)
+        // Segments are cut at the new boundary too.
+        self.segment(law, work)?;
+        let upper = self.leaves.len() - 1;
+        if self.leaves[leaf].points.is_empty() || self.leaves[upper].points.is_empty() {
+            return Err("condition split leaves a part without exposure".into());
+        }
+        Ok(upper)
     }
 }
 
@@ -570,15 +594,15 @@ pub(crate) mod tests {
         }
     }
 
-    fn point(h: f64, weight: f64) -> ConditionPoint {
-        ConditionPoint { memory: vec![vec![h]], features: vec![1.0], weight, events: Vec::new() }
+    fn point(h: f64, seconds: f64) -> ConditionStay {
+        ConditionStay { memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new() }
     }
 
     /// Baseline μ = sigmoid(0) = 0.5. Leaves split at λ = 1 and 2.
-    fn leaves(law: &Parameters, points: Vec<ConditionPoint>) -> ConditionLeaves {
-        let mut leaves = ConditionLeaves::coarse(1, points).unwrap();
-        let upper = leaves.split(law, 0, 0, 1.0).unwrap();
-        leaves.split(law, upper, 0, 2.0).unwrap();
+    fn leaves(law: &Parameters, stays: Vec<ConditionStay>) -> ConditionLeaves {
+        let mut leaves = ConditionLeaves::coarse(law, stays).unwrap();
+        let upper = leaves.split(law, 0, 0, 1.0, &mut usize::MAX.clone()).unwrap();
+        leaves.split(law, upper, 0, 2.0, &mut usize::MAX.clone()).unwrap();
         leaves
     }
 
@@ -589,12 +613,17 @@ pub(crate) mod tests {
     fn trade_transitions_keep_the_whole_mark_law() {
         let law = law(0.5);
         // λ = 0.5 + 0.5 h: h = 0.6 → 0.8 (leaf 0), h = 2.4 → 1.7 (leaf 1), h = 4 → 2.5 (leaf 2).
-        let leaves = leaves(&law, vec![point(0.6, 1.0), point(2.4, 1.0), point(4.0, 1.0)]);
+        // Stays of 1 ms decay inside their leaves: one segment each.
+        let leaves = leaves(&law, vec![point(0.6, 1e-3), point(2.4, 1e-3), point(4.0, 1e-3)]);
+        assert!(leaves.leaves.iter().all(|leaf| leaf.points.len() == 1));
         let rows = condition_rows(&leaves, &law, &mut usize::MAX.clone()).unwrap();
         let ConditionRow::Built { channel_rates, trades, .. } = &rows[0] else { panic!() };
-        assert!((channel_rates[0] - 0.8).abs() < 1e-15);
+        // The leaf's rate is the condition flow B/ω, just below λ⁰(start) = 0.8.
+        let mean = crate::joint::calibration::exposure_integral(&law, &[vec![0.6]], &[1.0], 1e-3).unwrap()[0] / 1e-3;
+        assert!(mean < 0.8 && mean > 0.799);
+        assert!((channel_rates[0] - mean).abs() < 1e-15);
         let total: f64 = trades.iter().map(|t| t.rate).sum();
-        assert!((total - 0.8).abs() < 1e-12, "{total}");
+        assert!((total - mean).abs() < 1e-12, "{total}");
         // From h = 0.6, gain g(q) = q/(q+4), Δλ = 0.5·2·g = g: λ' = 0.8 + g.
         for t in trades {
             let lots = t.quantity.0;
@@ -606,7 +635,7 @@ pub(crate) mod tests {
         // q = 1 stays in leaf 0, every q ≥ 2 goes to leaf 1, the tail in one piece.
         let tail: Vec<_> = trades.iter().filter(|t| t.quantity.1.is_none_or(|hi| hi > 2)).collect();
         assert_eq!(tail.len(), 1);
-        assert!((tail[0].rate - 0.8 * 0.4).abs() < 1e-12);
+        assert!((tail[0].rate - mean * 0.4).abs() < 1e-12);
         assert_eq!(tail[0].successor, leaves.project(&[1.5]).unwrap());
     }
 
@@ -644,71 +673,91 @@ pub(crate) mod tests {
         }
         evidence.covered_seconds = 5.0;
         let coarse = ConditionPartition::coarse(1);
-        let leaves = ConditionLeaves::from_evidence(&law, &evidence, &coarse).unwrap();
+        let leaves = ConditionLeaves::from_evidence(&law, &evidence, &coarse, &mut usize::MAX.clone()).unwrap();
         assert_eq!(leaves.partition(), coarse);
         assert_eq!(leaves.leaves[0].points.len(), 3);
-        // Weighted median of {0.8×3, 1.7, 2.5} is 0.8, the smallest: the
-        // split goes at the next value so both parts keep exposure.
-        let splits = leaves.quantile_splits(&law).unwrap();
-        assert_eq!(splits.len(), 1);
+        // Every observed intensity above the smallest is a candidate (1.7
+        // and 2.5); 1.7 leaves 2 s on its smaller side, 2.5 only 1 s.
+        let splits = leaves.quantile_splits(&law, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(splits.len(), 2);
         assert_eq!((splits[0].0, splits[0].1), (0, 0));
         assert!((splits[0].2 - 1.7).abs() < 1e-12);
+        assert!((splits[1].2 - 2.5).abs() < 1e-12);
         let mut split = leaves.clone();
-        split.split(&law, 0, 0, splits[0].2).unwrap();
+        split.split(&law, 0, 0, splits[0].2, &mut usize::MAX.clone()).unwrap();
         let refined = split.partition();
         assert_eq!(refined.boxes.len(), 2);
-        let again = ConditionLeaves::from_evidence(&law, &evidence, &refined).unwrap();
-        assert_eq!(again.leaves.iter().map(|leaf| leaf.points.len()).collect::<Vec<_>>(), vec![1, 2]);
+        let again = ConditionLeaves::from_evidence(&law, &evidence, &refined, &mut usize::MAX.clone()).unwrap();
+        // The stays above 1.7 decay below it within their second: each is
+        // cut, its first segment above and the rest below.
+        assert_eq!(again.leaves.iter().map(|leaf| leaf.points.len()).collect::<Vec<_>>(), vec![3, 2]);
+        let total: f64 = again.leaves.iter().flat_map(|leaf| &leaf.points).map(|point| point.weight).sum();
+        assert!((total - 5.0).abs() < 1e-12);
         let serialized: ConditionPartition = serde_json::from_str(&serde_json::to_string(&refined).unwrap()).unwrap();
         assert_eq!(serialized, refined);
         // A box no point lies in is refused.
         let mut empty = refined.clone();
         empty.boxes[1].lower[0] = Some(3.0);
         empty.boxes.push(ConditionBox { lower: vec![Some(1.7)], upper: vec![Some(3.0)] });
-        assert!(ConditionLeaves::from_evidence(&law, &evidence, &empty).is_err());
+        assert!(ConditionLeaves::from_evidence(&law, &evidence, &empty, &mut usize::MAX.clone()).is_err());
     }
 
-    /// Counts no more dispersed than Poisson keep the base law; dispersed
-    /// counts give the marginal-likelihood strength (its score vanishes
-    /// there) and each leaf's posterior mean (β + N)/(β + B); a chain with
-    /// unrecorded counts keeps the base law, and the multiplier scales the
-    /// leaf's trade rates.
+    /// Stays are cut at their decay exits (§4.2 stay in the leaf): the
+    /// 40 s stay from h = 4 (λ⁰ = 2.5) spends τ = ln(2/1.5)/2 in the top
+    /// leaf, ln 2/2 in the middle one and the rest in the bottom one, where
+    /// its events happened; the segments' compensators add up to the whole
+    /// stay's. Each leaf's multiplier is (s + N)/(s + B) over its segments
+    /// (1 when the strength is not identified), and its channel rate is the
+    /// condition flow c B/W, so the rate times the leaf's stay is c B — the
+    /// events the data put there under a weak prior, not c λ⁰(start) W.
     #[test]
-    fn leaf_multipliers_follow_the_marginal_likelihood_strength() {
-        assert_eq!(shared_strength(&[(19, 20.0), (21, 20.0)]), None);
-        assert_eq!(shared_strength(&[(5, 20.0)]), None);
-        let counts = [(2, 20.0), (40, 20.0), (18, 20.0)];
-        let beta = shared_strength(&counts).unwrap();
-        // The score in u = ln τ vanishes at the maximum.
-        let u = (1.0 / beta).ln();
-        let h = 1e-4;
-        let slope = (marginal(&counts, (u + h).exp()) - marginal(&counts, (u - h).exp())) / (2.0 * h);
-        assert!(slope.abs() < 1e-5, "{slope} at β = {beta}");
-        assert!(marginal(&counts, 1.0 / beta) > marginal(&counts, 0.0));
-        // Three leaves on λ = 0.5 + 0.5 h.
+    fn stays_are_cut_at_decay_exits_and_rates_follow_the_compensator() {
         let law_excited = law(0.5);
-        let mut leaves = leaves(&law_excited, vec![point(0.6, 40.0), point(2.4, 40.0), point(4.0, 40.0)]);
-        let rows_public = condition_rows(&leaves, &law_excited, &mut usize::MAX.clone()).unwrap();
-        // λ = 0.8, 1.7, 2.5 over 40 s: B = 32, 68, 100; N = 4, 120, 100.
-        for (leaf, n) in leaves.leaves.iter_mut().zip([4u64, 120, 100]) {
-            leaf.points[0].events = vec![n];
+        let mut stays = vec![point(0.6, 40.0), point(2.4, 40.0), point(4.0, 40.0)];
+        for (stay, n) in stays.iter_mut().zip([4u64, 120, 100]) {
+            stay.events = vec![n];
         }
+        let leaves = leaves(&law_excited, stays.clone());
+        let (bottom, middle, top) = (
+            leaves.project(&[0.8]).unwrap(), leaves.project(&[1.5]).unwrap(), leaves.project(&[2.5]).unwrap(),
+        );
+        let top_stay: Vec<f64> = leaves.leaves[top].points.iter().map(|point| point.weight).collect();
+        assert_eq!(top_stay.len(), 1);
+        assert!((top_stay[0] - (2.0f64 / 1.5).ln() / 2.0).abs() < 1e-12, "{top_stay:?}");
+        // Every event happened in the bottom leaf, where every stay ends.
+        let events = |leaf: usize| -> u64 { leaves.leaves[leaf].points.iter().map(|point| point.events[0]).sum() };
+        assert_eq!((events(bottom), events(middle), events(top)), (224, 0, 0));
+        for stay in &stays {
+            let whole = crate::joint::calibration::exposure_integral(&law_excited, &stay.memory, &stay.features, stay.seconds).unwrap()[0];
+            let start = stay.memory[0][0];
+            assert!(whole > 20.0 && whole < (0.5 + 0.5 * start) * 40.0);
+        }
+        let total_b: f64 = leaves.leaves.iter().flat_map(|leaf| &leaf.points).map(|point| point.exposure[0]).sum();
+        let whole_b: f64 = stays.iter().map(|stay| {
+            crate::joint::calibration::exposure_integral(&law_excited, &stay.memory, &stay.features, stay.seconds).unwrap()[0]
+        }).sum();
+        assert!((total_b - whole_b).abs() < 1e-9 * whole_b, "{total_b} {whole_b}");
         let multipliers = leaf_multipliers(&leaves, &law_excited).unwrap();
-        let beta = shared_strength(&[(4, 32.0), (120, 68.0), (100, 100.0)]).unwrap();
-        for ((row, n), b) in multipliers.iter().zip([4.0, 120.0, 100.0]).zip([32.0, 68.0, 100.0]) {
-            assert!((row[0] - (beta + n) / (beta + b)).abs() < 1e-12);
-        }
-        assert!(multipliers[0][0] < 1.0 && multipliers[1][0] > 1.0);
+        let sums: Vec<(u64, f64, f64)> = leaves.leaves.iter().map(|leaf| (
+            leaf.points.iter().map(|point| point.events[0]).sum::<u64>(),
+            leaf.points.iter().map(|point| point.exposure[0]).sum::<f64>(),
+            leaf.points.iter().map(|point| point.weight).sum::<f64>(),
+        )).collect();
+        let siblings: Vec<(u64, f64, f64)> = sums.iter().map(|&(n, b, _)| (n, b, 1.0)).collect();
+        let strength = crate::joint::calibration::shared_strength(&siblings);
         let rows = condition_rows(&leaves, &law_excited, &mut usize::MAX.clone()).unwrap();
-        for ((row, public), c) in rows.iter().zip(&rows_public).zip(&multipliers) {
-            let (ConditionRow::Built { channel_rates, trades, decay }, ConditionRow::Built { channel_rates: base, trades: base_trades, decay: base_decay }) = (row, public)
-            else { panic!() };
-            assert!((channel_rates[0] - c[0] * base[0]).abs() < 1e-12);
-            assert!(trades.iter().zip(base_trades).all(|(t, u)| (t.rate - c[0] * u.rate).abs() < 1e-12 && t.successor == u.successor));
-            assert_eq!(decay, base_decay);
+        for ((row, &(n, b, w)), c) in rows.iter().zip(&sums).zip(&multipliers) {
+            let expected = strength.map_or(1.0, |s| (s + n as f64) / (s + b));
+            assert!((c[0] - expected).abs() < 1e-12);
+            let ConditionRow::Built { channel_rates, trades, .. } = row else { panic!() };
+            assert!((channel_rates[0] * w - c[0] * b).abs() < 1e-9 * (c[0] * b).max(1.0), "{} {}", channel_rates[0] * w, c[0] * b);
+            let flux: f64 = trades.iter().map(|t| t.rate).sum();
+            assert!((flux - channel_rates[0]).abs() < 1e-9 * channel_rates[0].max(1.0));
         }
-        // One point without counts: the base law.
-        leaves.leaves[2].points[0].events.clear();
+        // A stay without counts: the base law.
+        let mut unrecorded = stays;
+        unrecorded[2].events.clear();
+        let leaves = self::leaves(&law_excited, unrecorded);
         assert!(leaf_multipliers(&leaves, &law_excited).unwrap().iter().all(|row| row == &vec![1.0]));
     }
 

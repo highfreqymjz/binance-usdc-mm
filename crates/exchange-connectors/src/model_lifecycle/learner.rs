@@ -4148,7 +4148,7 @@ impl WindowExposure {
     }
 
     fn native_risk(&mut self, first_inside: u64, first_ambiguous: u64) -> Result<Option<(Interval, i64)>> {
-        use mm_core::control::mark_risk::economic_batch_risk;
+        use mm_core::control::reward::economic_batch_risk;
         if !self.quote_history_complete
             || self.fills.iter().any(|fill| fill.execution_ms < first_inside || fill.execution_ms >= first_ambiguous)
             || self.quotes.first().is_some_and(|&(ms, _)| ms < first_inside)
@@ -4350,8 +4350,8 @@ fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
     state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
-    use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
-    let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
+    use mm_core::control::mark_risk::OfficialMarkRiskEvidence;
+    let law = official_mark.coverage_at_cut(state, &model.market, through)?;
     // The response of the installed law at the learned event marks (#407
     // K1), over the operating horizon, or why none applies. The operator is
     // built here, on the Learner thread, and carried in memory with the
@@ -4399,24 +4399,19 @@ fn local_mark_risk(
         through.sequence, state.clock_ns, state.config.contract.units().tick,
     )?;
     let law = fingerprint(&(
-        "local-conditional-price-response-v6", &law, &price_response,
+        "local-conditional-price-response-v7", &law, &price_response,
         &price_response_unavailable, &receipt_pairs, &depth_transitions,
     ))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
         future_domain_evidence_sha256: fingerprint(&(
-            "local-official-mark-renewal-estimate-v1", state.working_transition_cut()?, end,
+            "local-official-mark-coverage-v2", state.working_transition_cut()?, end,
         ))?,
         market_parameters_sha256: model.market.parameters_sha256.clone(),
         tick_atoms: state.config.contract.units().tick,
         valid_from_ns: state.clock_ns,
         operating_end_ns: end,
-        variation: MarkVariation {
-            clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
-            uncovered_mass: Interval::new(0.0, 1.0)?,
-            uncovered_review_ticks_squared: None,
-        },
         receipt_pairs,
         depth_transitions,
         price_response,
