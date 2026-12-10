@@ -356,8 +356,14 @@ pub struct PublicCursor {
     pub gap: Option<PublicGap>,
     /// Aggregate-trade ids known to be missing, as the gaps the stream
     /// showed (one interval per gap, split by a late fill): its size is the
-    /// number of gaps and fills observed, whatever their width.
+    /// number of gaps and fills observed, whatever their width, and it is
+    /// held in Core state, so the checkpoint's size bound admits it. Ids
+    /// before `origin_sequence` stay as history evidence (a late print of
+    /// one is still that print) but no longer break the current history.
     pub missing_native_sequences: MissingIds,
+    /// The native position at the latest declared history origin
+    /// (`rebase_origin`): the current history is the ids after it.
+    pub origin_sequence: Option<u64>,
     /// The highest native sequence of a current (non-historical) update this
     /// cursor accepted. A snapshot may move `native_sequence` below it; the
     /// updates up to it stay accepted.
@@ -368,15 +374,24 @@ pub struct PublicCursor {
     /// `H(previous || event id || 0 || payload hash)`.
     pub accepted_sha256: String,
 }
-/// Missing native ids as disjoint half-open intervals `start -> end`.
+/// Missing native ids as disjoint half-open intervals `start -> end`; a
+/// persistent map, as Core copies its state for every transaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MissingIds(std::collections::BTreeMap<u64, u64>);
+pub struct MissingIds(imbl::OrdMap<u64, u64>);
 impl MissingIds {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    /// The intervals recorded.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    /// Whether any id at or after `id` is missing.
+    pub fn any_at_or_after(&self, id: u64) -> bool {
+        self.0.get_next(&id).is_some() || self.contains(id)
+    }
     pub fn contains(&self, id: u64) -> bool {
-        self.0.range(..=id).next_back().is_some_and(|(_, &end)| id < end)
+        self.0.get_prev(&id).is_some_and(|(_, &end)| id < end)
     }
     /// Records `start..end` (disjoint from what is recorded: the ids follow
     /// everything accepted so far).
@@ -387,7 +402,7 @@ impl MissingIds {
     }
     /// Removes one filled id, splitting its interval.
     pub fn remove(&mut self, id: u64) {
-        let Some((&start, &end)) = self.0.range(..=id).next_back() else { return };
+        let Some((&start, &end)) = self.0.get_prev(&id) else { return };
         if id >= end {
             return;
         }
@@ -451,6 +466,13 @@ impl PublicCursor {
                         self.native_sequence.is_some_and(|old| old < id) && id <= until
                     }))
     }
+    /// Whether the stream's current history has every print: no identified
+    /// gap, no missing id after the history origin, no depth reconstruction.
+    pub fn prints_continuous(&self) -> bool {
+        !self.identified_gap()
+            && !self.missing_native_sequences.any_at_or_after(self.origin_sequence.map_or(0, |id| id.saturating_add(1)))
+            && self.reconstruction_until.is_none()
+    }
     pub fn identified_gap(&self) -> bool {
         self.gap
             .as_ref()
@@ -465,7 +487,8 @@ impl PublicCursor {
     /// position, the second is repaired by a snapshot and its bridge.
     ///
     /// The missing aggregate-trade ids stay recorded: a late print of one of
-    /// them is still history evidence of that id. No posterior may span this
+    /// them is still history evidence of that id. They precede the new
+    /// origin (`origin_sequence`), so they do not break the history after it. No posterior may span this
     /// call; the kernel retires the model epoch in the same transaction.
     pub fn rebase_origin(&mut self) -> bool {
         if !self.can_rebase_origin() {
@@ -473,6 +496,7 @@ impl PublicCursor {
         }
         self.gap = Some(PublicGap::InitialHistory);
         self.history_incomplete = true;
+        self.origin_sequence = self.native_sequence;
         true
     }
     pub fn can_rebase_origin(&self) -> bool {
@@ -837,4 +861,53 @@ fn a_reconnect_overlap_of_marks_is_dropped() {
     assert!(!cursor.duplicate(&mark(2, 4_000, 4_000)).unwrap());
     cursor.observe(&mark(2, 4_000, 4_000), 10).unwrap();
     assert!(!cursor.duplicate(&mark(2, 5_000, 5_000)).unwrap());
+}
+
+/// After a gap the stream's prints are not continuous; once the origin is
+/// rebased, the ids missing before it no longer break the new history, and
+/// a gap after it does again.
+#[cfg(test)]
+#[test]
+fn a_rebased_origin_restores_continuity_after_a_gap() {
+    let trade = |id| test_observation(PublicStream::AggregateTrade, 1, id, false, id);
+    let mut cursor = PublicCursor::default();
+    cursor.observe(&trade(1), 1).unwrap();
+    cursor.observe(&trade(2), 2).unwrap();
+    assert!(cursor.prints_continuous());
+    cursor.observe(&trade(10), 3).unwrap();
+    assert!(!cursor.prints_continuous());
+    assert!(cursor.rebase_origin());
+    assert_eq!(cursor.origin_sequence, Some(10));
+    cursor.observe(&trade(11), 4).unwrap();
+    assert!(cursor.prints_continuous());
+    assert!(cursor.missing_native_sequences.contains(5));
+    cursor.observe(&trade(20), 5).unwrap();
+    assert!(!cursor.prints_continuous());
+    assert!(cursor.missing_native_sequences.any_at_or_after(11));
+}
+
+/// A REST snapshot behind the updates already accepted: the updates from
+/// it to the accepted position are redeliveries, yet they rebuild the book
+/// (bridge, then the parent chain), and the stream resumes after them.
+#[cfg(test)]
+#[test]
+fn a_snapshot_behind_the_accepted_updates_still_rebuilds() {
+    let delta = |id: u64, first: u64, parent: u64| PublicObservation {
+        native_parent: Some(parent), first_sequence: Some(first),
+        ..test_observation(PublicStream::DepthDelta, 1, id, false, id)
+    };
+    let mut cursor = PublicCursor::default();
+    cursor.observe(&delta(10, 1, 0), 1).unwrap();
+    cursor.observe(&test_observation(PublicStream::DepthSnapshot, 1, 5, false, 5), 2).unwrap();
+    assert_eq!(cursor.reconstruction_until, Some(10));
+    for (step, update) in [delta(7, 4, 3), delta(10, 8, 7)].into_iter().enumerate() {
+        assert!(cursor.duplicate(&update).unwrap() && cursor.reconstructs_depth(&update));
+        cursor.observe(&update, 3 + step as u64).unwrap();
+    }
+    assert_eq!(cursor.reconstruction_until, None);
+    assert_eq!(cursor.gap, None);
+    let next = delta(12, 11, 10);
+    assert!(!cursor.duplicate(&next).unwrap());
+    cursor.observe(&next, 6).unwrap();
+    assert_eq!(cursor.gap, None);
 }

@@ -61,6 +61,8 @@ pub(crate) struct RuntimeStatus {
     /// none: ordinary commands are not admitted, protection runs on REST.
     pub command_connection_unavailable: Option<String>,
     pub economic_candidates: u64,
+    /// Public events dropped as redeliveries by native sequence, per stream.
+    pub public_redeliveries: std::collections::BTreeMap<mm_core::input::PublicStream, crate::market::Redeliveries>,
     /// Quote coverage, gap attribution, latency segments, resources and
     /// booked economics of the current window and of the run (#408).
     /// Rebuilt at most once per `FILE_INTERVAL`.

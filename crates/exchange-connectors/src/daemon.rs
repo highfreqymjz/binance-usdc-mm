@@ -1880,6 +1880,7 @@ pub(crate) fn run_stoppable(
                     decisions_unknown: session.decision_counts().2,
                     decision_refusals: session.decision_counts().3,
                     economic_candidates: session.economic_candidates(),
+                    public_redeliveries: session.public_redeliveries(),
                     trading_sends: driver.as_ref().map_or_else(
                         crate::rest::TradingSendCounts::default,
                         crate::driver::Driver::trading_send_counts,
