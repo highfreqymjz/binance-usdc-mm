@@ -611,6 +611,16 @@ def censoring_summary(control, public):
             block = {name: censored.get(name) for name in ("labels", "filled", "unfilled", "unattributed")}
             block["awaiting_settlement"] = labels.get("truncated_awaiting_settlement")
             block["traces_refused"] = counts.get("traces_refused")
+            # Each score is read at the bound its outcome implies (filled: the
+            # effect's upper bound; unfilled: its lower), so the scores favour
+            # the forecast by as much as the effect's uncertainty allows: its
+            # largest width and the widths per ceil(log2 ns).
+            block["lenient_by_effect_width"] = True
+            block["largest_effect_width_ns"] = censored.get("largest_effect_width_ns")
+            block["effect_width_log2"] = censored.get("effect_width_log2")
+            entries, entry_bytes = labels.get("trace_entries"), labels.get("trace_entry_bytes")
+            block["trace_entries"] = entries
+            block["trace_bytes"] = entries * entry_bytes if isinstance(entries, int) and isinstance(entry_bytes, int) else None
             for name in ("base", "corrected"):
                 scores = censored.get(name)
                 if isinstance(scores, dict):

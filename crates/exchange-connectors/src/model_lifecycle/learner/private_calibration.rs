@@ -690,8 +690,10 @@ const OWN_ACTION_CENSORING: &str = concat!(
     "send (truncated_by_own_action; unordered_command_effect when the effect cannot be ordered against the step, ",
     "awaiting_command_effect while it is pending), and is not scored as a whole step. It is scored on what it showed ",
     "up to the effect (own_action_censored): a fill, F_t > 0 at the effect's upper bound; none, F_t = 0 at its lower ",
-    "bound, P(F_t > 0) from the forecast's traced probability column; an older generation's fills not attributed to ",
-    "the step are not scored (unattributed). The whole-step calibrations rest on the steps the policy left to their endpoint; ",
+    "bound, P(F_t > 0) from the forecast's traced probability column; a fill is in the step when its transaction time ",
+    "lies inside (decision, effect upper bound], and a fill that cannot be placed is not scored (unattributed). Each ",
+    "score is read at the bound its outcome implies, so the scores favour the forecast by as much as the effect's ",
+    "uncertainty allows (reported). The whole-step calibrations rest on the steps the policy left to their endpoint; ",
     "that is unbiased only if, given the frozen forecast state, the own cancellation is ignorable for the ",
     "potential fill. The data cannot identify this: a deterministic cancel leaves no support for the continued ",
     "exposure it ended, so the counterfactual of keeping the order is not estimated",
@@ -2126,11 +2128,17 @@ struct OwnActionCensored {
     labels: u64,
     filled: u64,
     unfilled: u64,
-    /// Steps whose generation filled with none of its fills attributed to
-    /// the step (a generation older than the decision): not scored.
+    /// Steps with a fill whose transaction time cannot be placed inside or
+    /// outside (decision, effect upper bound]: not scored.
     unattributed: u64,
     base: CensoredScores,
     corrected: CensoredScores,
+    /// The effect's uncertainty τU − τL of the scored steps: the largest
+    /// (ns) and their count per ⌈log₂(width ns)⌉. Each score is read at the
+    /// bound its outcome implies, so the pair favours the forecast by as
+    /// much as this width lets it.
+    largest_effect_width_ns: u64,
+    effect_width_log2: BTreeMap<u32, u64>,
 }
 
 /// Scores of P(F_t > 0) against the outcome y (1 filled, 0 not): Σ (P − y),
@@ -2532,15 +2540,54 @@ impl DecisionLabels {
         Ok(())
     }
 
+    /// Whether the step of `label`, ended by an own command taking effect
+    /// by `effect_to_ns`, filled before it: Some(true) for a fill attributed
+    /// to the step, or a fill of a label generation whose transaction time
+    /// lies inside (decision, effect_to_ns]; Some(false) when every fill of
+    /// the settled generations lies outside it (before the decision, or
+    /// after the effect on a generation still resting, the other side of a
+    /// two-sided label); None when a fill cannot be placed (no transaction
+    /// time or clock, or an interval across a boundary).
+    fn truncated_step_filled(label: &DecisionLabel, effect_to_ns: u64, state: &State) -> Option<bool> {
+        if label.filled_lots > 0 {
+            return Some(true);
+        }
+        let clock = label.execution_clock?;
+        let generations = std::iter::once((label.order_id, label.generation))
+            .chain(label.other.as_ref().map(|other| (other.order_id, other.generation)));
+        let mut uncertain = false;
+        for (order_id, generation) in generations {
+            let Some(order) = state.orders.get(&order_id) else { continue };
+            for (trade_id, _) in order.order.trades_in(0, u64::MAX) {
+                let trade = state.ledger.recorded_trade(trade_id)?;
+                if trade.managed_order_generation.is_some_and(|held| Some(held) != generation) {
+                    continue;
+                }
+                let Some([first_ns, last_ns]) = trade.execution_ms.and_then(|ms| clock.transaction_range_ns(ms)) else {
+                    uncertain = true;
+                    continue;
+                };
+                if trade.managed_order_generation.is_none() {
+                    // A fill not yet tied to a generation of the order.
+                    uncertain |= last_ns > label.decided_ns && first_ns <= effect_to_ns;
+                    continue;
+                }
+                if first_ns > label.decided_ns && last_ns <= effect_to_ns {
+                    return Some(true);
+                }
+                if last_ns > label.decided_ns && first_ns <= effect_to_ns {
+                    uncertain = true;
+                }
+            }
+        }
+        (!uncertain).then_some(false)
+    }
+
     /// The truncated steps whose generations have settled, scored on what
-    /// they showed up to the effect. A step with a fill attributed to it, or
-    /// a posted generation with any fill (it rested only from the decision
-    /// on), filled before the effect: each forecast that traced its
-    /// probability scores F_t > 0 at the effect's upper bound (implied by
-    /// the observation). A step whose generations never filled scores
-    /// F_t = 0 at the effect's lower bound. A step whose older generation
-    /// filled with none of its fills attributed to the step cannot place
-    /// them after the decision: not scored, counted.
+    /// they showed up to the effect (`truncated_step_filled`): a fill by the
+    /// effect's upper bound scores F_t > 0 there; none scores F_t = 0 at its
+    /// lower bound (no fill by the upper bound means none by the lower);
+    /// a fill that cannot be placed is not scored (unattributed).
     fn resolve_truncated(&mut self, state: &State) -> mm_core::Result<()> {
         let mut index = 0;
         while index < self.truncated.len() {
@@ -2549,15 +2596,9 @@ impl DecisionLabels {
                 index += 1;
                 continue;
             }
-            let unfilled = Self::label_generations_unfilled(label, state)?;
-            let filled = label.filled_lots > 0 || (label.action == LabelAction::Post && !unfilled);
-            let at_ns = match (filled, unfilled) {
-                (true, _) => Some(*effect_to_ns),
-                (false, true) => Some(*effect_from_ns),
-                (false, false) => None,
-            };
-            match at_ns {
-                Some(at_ns) => {
+            match Self::truncated_step_filled(label, *effect_to_ns, state) {
+                Some(filled) => {
+                    let at_ns = if filled { *effect_to_ns } else { *effect_from_ns };
                     let seconds = at_ns.saturating_sub(label.decided_ns) as f64 / 1e9;
                     let censored = &mut self.own_action_censored;
                     censored.labels = censored.labels.saturating_add(1);
@@ -2566,6 +2607,9 @@ impl DecisionLabels {
                     } else {
                         censored.unfilled = censored.unfilled.saturating_add(1);
                     }
+                    let width = effect_to_ns.saturating_sub(*effect_from_ns);
+                    censored.largest_effect_width_ns = censored.largest_effect_width_ns.max(width);
+                    *censored.effect_width_log2.entry(u64::BITS - width.saturating_sub(1).leading_zeros()).or_default() += 1;
                     for (forecast, scores) in [(&label.base, &mut censored.base), (&label.corrected, &mut censored.corrected)] {
                         if let Some((probability, error)) = forecast.as_ref()
                             .and_then(|forecast| forecast.trace.as_ref()?.probability_within(seconds))
@@ -3472,6 +3516,12 @@ impl DecisionLabels {
             zero_fill: &self.classes[0],
             own_action_censored: &self.own_action_censored,
             truncated_awaiting_settlement: self.truncated.len(),
+            trace_entries: {
+                let forecasts = self.labels.iter().chain(self.truncated.iter().map(|(label, _)| label))
+                    .flat_map(|label| [label.base.as_ref(), label.corrected.as_ref()]).flatten();
+                forecasts.filter_map(|forecast| forecast.trace.as_ref()).map(|trace| trace.levels.len()).sum()
+            },
+            trace_entry_bytes: std::mem::size_of::<(u32, f64)>(),
             partial_fill: &self.classes[1],
             full_fill_right_censored: &self.classes[2],
             fees: &self.fees,
@@ -3593,6 +3643,10 @@ pub(super) struct DecisionLabelStatus<'a> {
     /// awaiting their generations' settlement.
     own_action_censored: &'a OwnActionCensored,
     truncated_awaiting_settlement: usize,
+    /// The forecast traces the open labels hold: their entries, and the
+    /// bytes of one (their memory is the product).
+    trace_entries: usize,
+    trace_entry_bytes: usize,
     partial_fill: &'a ClassScores,
     full_fill_right_censored: &'a ClassScores,
     fees: &'a FeeScores,
