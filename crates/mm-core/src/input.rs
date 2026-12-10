@@ -269,6 +269,7 @@ impl PublicObservation {
             || self.epoch == 0
             || self.event_id.is_empty()
             || self.event_id.len() > 128
+            || self.native_sequence.is_none()
             || !hash(&self.payload_sha256)
             || self.payload_sha256 != frame.evidence_hash
         {
@@ -330,8 +331,18 @@ impl PublicObservation {
         Ok(())
     }
 }
-/// Bounded replay identity for the canonical facts, persisted with Core state.
+/// Replay identity for the canonical facts, persisted with Core state.
 /// A rejected duplicate/conflict never becomes a new model observation.
+///
+/// Every public stream names its events by an exchange sequence that only
+/// grows: `u` of a depth update, `lastUpdateId` of a snapshot, the aggregate
+/// trade id, the book ticker's update id and the mark update's event time
+/// (`PublicObservation::native_sequence`, required by `validate`). So an
+/// event at or below what the cursor has accepted is a redelivery (a
+/// reconnect replays the overlap between the last event accepted before it
+/// and the first one after it), unless it is an id the cursor recorded as
+/// missing; nothing else needs to be remembered, and no window size is
+/// assumed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicCursor {
     pub epoch: u64,
@@ -343,56 +354,70 @@ pub struct PublicCursor {
     pub reconstruction_started_ns: Option<u64>,
     pub last: Option<PublicObservation>,
     pub gap: Option<PublicGap>,
-    /// Exact recent native ids known to be missing. A wider gap cannot be
-    /// certified from the retained identity window and needs external history.
-    pub missing_native_sequences: std::collections::BTreeSet<u64>,
-    /// Persistent collections: Core copies its whole state for every
-    /// transaction, and these two hold the identity window of every source.
-    pub recent: imbl::OrdMap<String, String>,
-    pub order: imbl::Vector<String>,
+    /// Aggregate-trade ids known to be missing, as the gaps the stream
+    /// showed (one interval per gap, split by a late fill): its size is the
+    /// number of gaps and fills observed, whatever their width.
+    pub missing_native_sequences: MissingIds,
+    /// The highest native sequence of a current (non-historical) update this
+    /// cursor accepted. A snapshot may move `native_sequence` below it; the
+    /// updates up to it stay accepted.
+    pub accepted_through: Option<u64>,
+    /// The latest depth snapshot accepted: (ingress epoch, `lastUpdateId`).
+    pub snapshot_through: Option<(u64, u64)>,
     /// SHA-256 chain over every identity this cursor accepted, in order:
-    /// `H(previous || event id || 0 || payload hash)`. It names the window
-    /// above (and the history before it) without serializing 256 entries.
+    /// `H(previous || event id || 0 || payload hash)`.
     pub accepted_sha256: String,
 }
-pub const PUBLIC_IDENTITY_WINDOW: usize = 256;
-impl PublicCursor {
-    /// Everything of each cursor that identifies its state, with the identity
-    /// window named by its chain (`accepted_sha256`) instead of its entries.
-    pub fn identities(
-        sources: &std::collections::BTreeMap<String, PublicCursor>,
-    ) -> Vec<(&String, impl Serialize + '_)> {
-        sources
-            .iter()
-            .map(|(source, cursor)| {
-                (
-                    source,
-                    (
-                        cursor.epoch,
-                        cursor.history_incomplete,
-                        cursor.last_receive_ns,
-                        cursor.native_sequence,
-                        cursor.reconstruction_until,
-                        cursor.reconstruction_started_ns,
-                        &cursor.last,
-                        &cursor.gap,
-                        &cursor.missing_native_sequences,
-                        cursor.order.len(),
-                        &cursor.accepted_sha256,
-                    ),
-                )
-            })
-            .collect()
+/// Missing native ids as disjoint half-open intervals `start -> end`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingIds(std::collections::BTreeMap<u64, u64>);
+impl MissingIds {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
-    pub fn duplicate(&self, observation: &PublicObservation) -> Result<bool> {
-        if let Some(hash) = self.recent.get(&observation.event_id) {
-            return if hash == &observation.payload_sha256 {
-                Ok(true)
-            } else {
-                Err("conflicting payload for an already observed exchange event".into())
-            };
+    pub fn contains(&self, id: u64) -> bool {
+        self.0.range(..=id).next_back().is_some_and(|(_, &end)| id < end)
+    }
+    /// Records `start..end` (disjoint from what is recorded: the ids follow
+    /// everything accepted so far).
+    pub fn insert(&mut self, start: u64, end: u64) {
+        if start < end {
+            self.0.insert(start, end);
         }
-        Ok(false)
+    }
+    /// Removes one filled id, splitting its interval.
+    pub fn remove(&mut self, id: u64) {
+        let Some((&start, &end)) = self.0.range(..=id).next_back() else { return };
+        if id >= end {
+            return;
+        }
+        self.0.remove(&start);
+        self.insert(start, id);
+        self.insert(id + 1, end);
+    }
+}
+impl PublicCursor {
+    /// Whether `observation` was already accepted, by its native sequence. A
+    /// redelivery of the last accepted event with other content is refused.
+    pub fn duplicate(&self, observation: &PublicObservation) -> Result<bool> {
+        let seen = match (observation.stream, observation.native_sequence) {
+            (PublicStream::DepthSnapshot, Some(id)) => {
+                self.snapshot_through.is_some_and(|through| (observation.epoch, id) <= through)
+            }
+            (_, Some(id)) => {
+                self.accepted_through.is_some_and(|through| id <= through)
+                    && !self.missing_native_sequences.contains(id)
+            }
+            (_, None) => false,
+        };
+        if seen
+            && let Some(last) = &self.last
+            && last.event_id == observation.event_id
+            && last.payload_sha256 != observation.payload_sha256
+        {
+            return Err("conflicting payload for an already observed exchange event".into());
+        }
+        Ok(seen)
     }
     /// Reused exchange bytes may certify a newly fetched snapshot bridge.
     /// This is protocol reconstruction, never another model event.
@@ -466,7 +491,7 @@ impl PublicCursor {
         if observation.historical
             && !observation
                 .native_sequence
-                .is_some_and(|id| self.missing_native_sequences.contains(&id))
+                .is_some_and(|id| self.missing_native_sequences.contains(id))
         {
             return Err("historical event is not an identified retained gap".into());
         }
@@ -478,7 +503,7 @@ impl PublicCursor {
                 .is_some_and(|(old, new)| new <= old)
             && !matches!(&self.last, Some(last) if last.stream == PublicStream::DepthSnapshot && observation.stream == PublicStream::DepthDelta && observation.native_sequence == self.native_sequence)
         {
-            return Err("old exchange event outside retained identity window".into());
+            return Err("exchange event before the stream's accepted position".into());
         }
         if observation.stream == PublicStream::AggregateTrade
             && !observation.historical
@@ -486,13 +511,7 @@ impl PublicCursor {
             && old.checked_add(1) != Some(new)
         {
             let first = old.checked_add(1).ok_or("aggregate trade id overflow")?;
-            let missing = new.saturating_sub(first);
-            if missing == 0 || missing as usize >= PUBLIC_IDENTITY_WINDOW {
-                self.missing_native_sequences.clear();
-                self.history_incomplete = true;
-            } else {
-                self.missing_native_sequences.extend(first..new);
-            }
+            self.missing_native_sequences.insert(first, new);
             self.gap = Some(PublicGap::AggregateTradeGap);
         }
         if self.epoch == 0 {
@@ -564,7 +583,7 @@ impl PublicCursor {
             let id = observation
                 .native_sequence
                 .ok_or("historical aggregate trade lacks native id")?;
-            self.missing_native_sequences.remove(&id);
+            self.missing_native_sequences.remove(id);
             // After `rebase_origin` the missing ids precede the declared
             // origin: filling one identifies nothing about the history since.
             if self.gap != Some(PublicGap::InitialHistory) {
@@ -576,6 +595,13 @@ impl PublicCursor {
             }
         } else {
             self.native_sequence = observation.native_sequence.or(self.native_sequence);
+            if let Some(id) = observation.native_sequence {
+                if observation.stream == PublicStream::DepthSnapshot {
+                    self.snapshot_through = self.snapshot_through.max(Some((observation.epoch, id)));
+                } else {
+                    self.accepted_through = self.accepted_through.max(Some(id));
+                }
+            }
             // The stream answered after a process restart: the unobserved
             // interval is now an identified hole at a known position.
             if self.gap == Some(PublicGap::ProcessRestart) {
@@ -594,16 +620,6 @@ impl PublicCursor {
             chain.update([0]);
             chain.update(observation.payload_sha256.as_bytes());
             self.accepted_sha256 = format!("{:x}", chain.finalize());
-        }
-        self.recent.insert(
-            observation.event_id.clone(),
-            observation.payload_sha256.clone(),
-        );
-        self.order.push_back(observation.event_id.clone());
-        if self.order.len() > PUBLIC_IDENTITY_WINDOW {
-            if let Some(old) = self.order.pop_front() {
-                self.recent.remove(&old);
-            }
         }
         Ok(())
     }
@@ -752,12 +768,12 @@ impl Frame {
 fn only_resumed_public_gaps_can_start_a_new_history_origin() {
     for gap in [PublicGap::ConnectionChanged, PublicGap::AggregateTradeGap, PublicGap::LateHistorical] {
         let mut cursor = PublicCursor { gap: Some(gap), ..PublicCursor::default() };
-        cursor.missing_native_sequences.insert(17);
+        cursor.missing_native_sequences.insert(17, 18);
         assert!(cursor.can_rebase_origin());
         assert!(cursor.rebase_origin());
         assert!(!cursor.identified_gap());
         assert!(cursor.history_incomplete);
-        assert!(cursor.missing_native_sequences.contains(&17));
+        assert!(cursor.missing_native_sequences.contains(17));
         assert!(!cursor.rebase_origin());
     }
     for gap in [
@@ -771,4 +787,54 @@ fn only_resumed_public_gaps_can_start_a_new_history_origin() {
         assert!(!cursor.rebase_origin());
         assert_eq!(cursor, original);
     }
+}
+
+#[cfg(test)]
+fn test_observation(stream: PublicStream, epoch: u64, id: u64, historical: bool, content: u64) -> PublicObservation {
+    PublicObservation {
+        stream, epoch, connection: None, sampled_receive_ns: None, environment: None, historical,
+        event_id: format!("{stream:?}:{id}"), native_sequence: Some(id), native_parent: None,
+        first_sequence: None, event_ms: Some(id), transaction_ms: None,
+        payload_sha256: format!("{content:064x}"),
+    }
+}
+
+/// A gap of any width is recorded as one interval and filled id by id.
+#[cfg(test)]
+#[test]
+fn a_wide_aggregate_trade_gap_is_recorded_and_can_be_filled() {
+    let trade = |id, historical| test_observation(PublicStream::AggregateTrade, 1, id, historical, id);
+    let mut cursor = PublicCursor::default();
+    cursor.observe(&trade(1, false), 1).unwrap();
+    cursor.observe(&trade(100_001, false), 2).unwrap();
+    assert_eq!(cursor.gap, Some(PublicGap::AggregateTradeGap));
+    assert!((2..100_001).step_by(9_999).all(|id| cursor.missing_native_sequences.contains(id)));
+    assert!(!cursor.missing_native_sequences.contains(1) && !cursor.missing_native_sequences.contains(100_001));
+    assert!(!cursor.duplicate(&trade(50_000, true)).unwrap());
+    cursor.observe(&trade(50_000, true), 3).unwrap();
+    assert!(!cursor.missing_native_sequences.contains(50_000));
+    assert!(cursor.missing_native_sequences.contains(49_999) && cursor.missing_native_sequences.contains(50_001));
+    assert!(cursor.duplicate(&trade(50_000, true)).unwrap());
+    assert!(cursor.duplicate(&trade(100_001, false)).unwrap());
+    // A live redelivery of a still missing id is not a duplicate: it is refused.
+    assert!(cursor.observe(&trade(7, false), 4).is_err());
+}
+
+/// A reconnect replays the marks since the last accepted one: those are
+/// dropped by their event time, the marks after them are not, and a replay
+/// of the last one with other content is refused.
+#[cfg(test)]
+#[test]
+fn a_reconnect_overlap_of_marks_is_dropped() {
+    let mark = |epoch, ms, content| test_observation(PublicStream::Mark, epoch, ms, false, content);
+    let mut cursor = PublicCursor::default();
+    for (i, ms) in [1_000, 2_000, 3_000].into_iter().enumerate() {
+        cursor.observe(&mark(1, ms, ms), i as u64).unwrap();
+    }
+    assert!(cursor.duplicate(&mark(2, 2_000, 2_000)).unwrap());
+    assert!(cursor.duplicate(&mark(2, 3_000, 3_000)).unwrap());
+    assert!(cursor.duplicate(&mark(2, 3_000, 9)).is_err());
+    assert!(!cursor.duplicate(&mark(2, 4_000, 4_000)).unwrap());
+    cursor.observe(&mark(2, 4_000, 4_000), 10).unwrap();
+    assert!(!cursor.duplicate(&mark(2, 5_000, 5_000)).unwrap());
 }
