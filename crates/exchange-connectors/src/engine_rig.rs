@@ -867,4 +867,39 @@ mod tests {
         Ok(())
     }
 
+
+    /// #410 the authorized stress loss is in the decision's legal domain:
+    /// with an operating stress of a 5% Mark move and at most one money
+    /// product atom of incremental loss, one lot bought at 100 loses
+    /// 100 − (101 − ⌈101·500/10⁴⌉) = 5 ticks at the stressed Mark, so every
+    /// Post or Amend exceeds it. The decision's legal callback
+    /// (`State::check_live_plan`) runs the send boundary's own risk gate on
+    /// the prepared plan (`check_risk_at` → `FundedExposureBase::check`)
+    /// and refuses the plan with the gate's reason, so no Post is chosen.
+    /// Paired control: the same rig without the stress decides Posts.
+    #[test]
+    fn a_plan_over_the_stress_loss_is_refused_by_the_decision() -> RigResult {
+        let decide_with = |stress: Option<mm_core::risk::OperatingStress>, name: &str| -> RigResult<mm_core::engine::DecisionRecord> {
+            let (rig, _, now) = quoting_rig_with(name, |mandate| {
+                if let Some(operating) = mandate.operating.as_mut() {
+                    operating.operating_stress = stress;
+                }
+            })?;
+            let (state, cut) = rig.engine.shared_cut()?;
+            Ok(state.decide(now, cut, |_| Ok(()))?)
+        };
+        let is_post = |command: &mm_core::joint::control::Command| matches!(command.action, mm_core::joint::control::Action::Post { .. });
+        let control = decide_with(None, "unstressed")?;
+        assert!(control.plan.commands.iter().any(is_post), "{:?}", control.plan.commands);
+        let stressed = decide_with(Some(mm_core::risk::OperatingStress {
+            price_move_bps: 500, maximum_incremental_loss_product_atoms: 1,
+        }), "stressed")?;
+        assert!(!stressed.plan.commands.iter().any(is_post), "{:?}", stressed.plan.commands);
+        assert!(stressed.decision.omissions.iter()
+            .any(|omission| omission.reason().contains("contingent loss exceeds authorized resources")),
+            "{:?}", stressed.decision.omissions.iter().map(|omission| omission.reason()).collect::<Vec<_>>());
+        Ok(())
+    }
+
+
 }
