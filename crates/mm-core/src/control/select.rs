@@ -1191,6 +1191,12 @@ pub struct LiveScanCoverage {
     pub plans_quota_refused: u64,
     /// Plans valued after the baseline, one- and two-sided.
     pub quantities_valued: u64,
+    /// Legal plans passed over inside a lots interval proven to share a
+    /// valued plan's B (exact quantity breakpoints, `breakpoints`).
+    pub quantities_proven: u64,
+    /// Work units spent proving those intervals: with
+    /// `quantities_proven`, the measured return of the breakpoints.
+    pub breakpoint_proof_work: u64,
     /// Passive prices of both sides whose every legal size was valued.
     pub prices_valued: u32,
     /// Passive prices of both sides with a legal size not reached.
@@ -1217,6 +1223,8 @@ impl LiveScanCoverage {
             plans_refused: coverage.refused,
             plans_quota_refused: coverage.quota_refused,
             quantities_valued: coverage.valued.saturating_sub(1),
+            quantities_proven: coverage.proven,
+            breakpoint_proof_work: coverage.proof_work,
             prices_valued: coverage.sides[0].valued.saturating_add(coverage.sides[1].valued),
             prices_uncovered: coverage.sides[0].uncovered.saturating_add(coverage.sides[1].uncovered),
             budget_ended,
@@ -1622,6 +1630,104 @@ mod tests {
         assert!(winner.bound() > 0.0037);
         // Every legal plan was reached: one-sided and the non-crossing pairs.
         assert!(selection.coverage.pairs_valued > 0);
+    }
+
+    /// R4 A3 exact quantity breakpoints against the lot-by-lot enumeration
+    /// on the same chain: bid and ask capacity 6 lots, a release whose
+    /// value splits at 3.5 bid lots (a leaf boundary). Every one-sided
+    /// plan is below its request cost (negative B); a pair is positive
+    /// only with 4 or more bid lots. The breakpoint search passes over the
+    /// lots proven to share a valued plan's B and chooses the same plan
+    /// with the same A and ε as valuing every lots; together they account
+    /// for the same plans.
+    #[test]
+    fn quantity_breakpoints_choose_what_lot_by_lot_chooses() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.bid_lots = Some(6);
+        cut.ask_lots = Some(6);
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let bid_lots = crate::control::kernel::generator::axis::REMAINING[0];
+        let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| match (working(class), above) {
+            ([true, true], true) => 0.00040,
+            ([true, true], false) => 0.00010,
+            ([true, false], true) => 0.00008,
+            ([true, false], false) | ([false, true], _) => 0.00005,
+            _ => 0.0,
+        });
+        let mut work = usize::MAX;
+        let proven = decide::decide(&cut, &law, &table, None, &|_, _| Ok(()), true, &mut work).unwrap();
+        let mut work = usize::MAX;
+        let every = decide::decide_lot_by_lot(&cut, &law, &table, &|_, _| Ok(()), &mut work).unwrap();
+        assert!(proven.search_ended.is_none() && every.search_ended.is_none());
+        let (chosen, reference) = (&proven.valued[proven.choice.unwrap()], &every.valued[every.choice.unwrap()]);
+        assert_eq!(chosen.candidate, reference.candidate);
+        assert_eq!((chosen.advantage.to_bits(), chosen.error.to_bits()), (reference.advantage.to_bits(), reference.error.to_bits()));
+        let legs = legs(&proven);
+        assert_eq!(legs.len(), 2);
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, lots, .. } if *lots >= 4)));
+        // The interior lots were passed over, not lost: valued + proven +
+        // refused is the lot-by-lot count, every plan visited.
+        assert!(proven.coverage.proven > 0 && every.coverage.proven == 0);
+        assert!(proven.coverage.valued < every.coverage.valued);
+        assert_eq!(proven.coverage.valued + proven.coverage.proven + proven.coverage.refused, every.coverage.valued + every.coverage.refused);
+        assert_eq!((proven.coverage.visited, every.coverage.visited), (proven.coverage.plans, every.coverage.plans));
+        // Every plan's B the lot-by-lot search valued is one the breakpoint
+        // search valued for a plan of the same shape.
+        let bound = |selection: &Selection| selection.valued.iter().map(|valued| valued.bound().to_bits()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(bound(&proven), bound(&every));
+    }
+
+    /// The breakpoint invariant at interior points (`breakpoints` module
+    /// doc): a bid Post staged at every legal lots is the 4-lot staged law
+    /// resized, bit for bit — not only at the interval's ends — and the
+    /// proven interval around 4 lots is the leaf's [4, 6], around 2 lots
+    /// [1, 3].
+    #[test]
+    fn a_staged_law_is_its_resized_law_at_every_lots() {
+        use crate::control::breakpoints::{Sized, same_law, same_rows};
+        use crate::control::pipeline::StageCut;
+        use crate::joint::control::{Action, Command, OrderKey, Plan};
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.bid_lots = Some(6);
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let bid_lots = crate::control::kernel::generator::axis::REMAINING[0];
+        let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| {
+            if working(class)[0] && above { 0.0003 } else { 0.0001 }
+        });
+        let mut work = usize::MAX;
+        let stage_cut = StageCut::new(&cut, 0, &phases, &mut work).unwrap();
+        let key = OrderKey { id: 100, generation: 0 };
+        let sized = Sized { side: 0, command: 200, key };
+        let staged = |lots: i64| {
+            let plan = Plan { commands: vec![Command { id: 200, action: Action::Post { key, side: 1, price: 101, lots } }] };
+            let mut staged = stage_cut.stage(&cut, Some(&plan), &phases, &mut usize::MAX.clone()).unwrap();
+            for (state, _) in &mut staged.states {
+                *state = crate::control::kernel::generator::ModelState::normalized(state.core, state.phase, None);
+            }
+            staged
+        };
+        let at_four = [staged(4)];
+        for lots in 1..=6 {
+            assert!(same_law(&[staged(lots)], &at_four, sized, lots as u64), "{lots}");
+        }
+        assert_eq!(same_rows(&table, &at_four, sized, 4, 1, 6, &mut work).unwrap(), Some((4, 6)));
+        assert_eq!(same_rows(&table, &[staged(2)], sized, 2, 1, 6, &mut work).unwrap(), Some((1, 3)));
     }
 
     /// A negative opportunity waits: every quote's continuation is below
