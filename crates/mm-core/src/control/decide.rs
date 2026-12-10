@@ -877,6 +877,150 @@ pub(crate) fn refine_condition_partition(
     Ok(leaves.partition())
 }
 
+/// One plan's value on the published table split as the refresh reads
+/// it: j (its request reward), Σ w V (the value read) and the score.
+struct SplitValue {
+    j: f64,
+    read: f64,
+    value: PlanValue,
+}
+
+fn split_value(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<SplitValue> {
+    let read_value = read.value;
+    let value = score(constraints, staged, read)?;
+    let j = constraints.score(&staged.immediate)?.midpoint();
+    Ok(SplitValue { j, read: read_value, value })
+}
+
+/// ‖a − b‖₁ of two sparse laws on the table's rows (ascending rows).
+fn weight_distance(a: &[(usize, f64)], b: &[(usize, f64)]) -> f64 {
+    let (mut i, mut k, mut total) = (0, 0, 0.0);
+    while i < a.len() || k < b.len() {
+        match (a.get(i), b.get(k)) {
+            (Some(&(row_a, w_a)), Some(&(row_b, w_b))) if row_a == row_b => {
+                total += (w_a - w_b).abs();
+                i += 1;
+                k += 1;
+            }
+            (Some(&(row_a, w_a)), Some(&(row_b, _))) if row_a < row_b => {
+                total += w_a.abs();
+                i += 1;
+            }
+            (Some(_), Some(&(_, w_b))) | (None, Some(&(_, w_b))) => {
+                total += w_b.abs();
+                k += 1;
+            }
+            (Some(&(_, w_a)), None) => {
+                total += w_a.abs();
+                i += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    total
+}
+
+/// The decision side of the §6.2 evidence-driven refresh
+/// (`publication::RefreshEvidence::may_change`): every plan valued at the
+/// cut under the published release, staged once under the published law
+/// (`old`) and once under the new frozen model (`new`), both read on the
+/// published table (`table`, its constraint prices), against the baseline
+/// staged the same two ways:
+///
+///   b = A − ε (old stage),  weight_distance = ‖w'_a − w'_0‖₁ (new stage),
+///   other_change = |Δj_a − Δj_0| + |(Δw_a − Δw_0)ᵀV|,  error_change = |ε' − ε|,
+///
+/// Δ new minus old, A and ε by `advantage` (USDC), plus the roundoff of
+/// the differences. The release's momentary quota bounds nothing here.
+/// Every staging, read and retained candidate is charged to `work`.
+/// None: the change cannot be bounded on these candidates — the
+/// resources ended the enumeration, or a plan valued under the published
+/// law is Unknown under the new one (its stage, or a state outside the
+/// published rows) — and the release must be recomputed (§6.2); never a
+/// partial set. A plan not valued under the published law is no
+/// candidate of the published decision. The baseline's Unknown under the
+/// published law is an error (no published decision); under the new law
+/// it is unbounded (None).
+pub(crate) fn refresh_candidates(
+    cut: &ControlInputs<'_>, old: &DecisionLaw<'_>, new: &DecisionLaw<'_>, table: &ReleasedTable,
+    legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
+) -> Result<Option<Vec<super::publication::RefreshCandidate>>> {
+    if table.tick_atoms != cut.tick_atoms {
+        return Err("Unknown: the released value table uses another tick".into());
+    }
+    let reader = table.reader(cut.now_ns)?;
+    let constraints = old.constraints;
+    let new_cut = match StageCut::new(cut, new.condition, new.phases, work) {
+        Ok(stage_cut) => stage_cut,
+        Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => return Ok(None),
+        Err(reason) => return Err(reason),
+    };
+    let mut candidates: Vec<super::publication::RefreshCandidate> = Vec::new();
+    let mut baseline: Option<(SplitValue, SplitValue)> = None;
+    let mut unbounded = false;
+    const UNBOUNDED: &str = "refresh: a plan valued under the published law is Unknown under the new one";
+    let visited = visit_staged(std::slice::from_ref(cut), old, None, legal, false, work, &mut |plan, work| {
+        let StagedPlan::Staged(candidate, staged) = plan else { return Ok(false) };
+        let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a refresh stages one cut")?;
+        let keep = candidate.plan.commands.is_empty();
+        let published = match reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)) {
+            Ok(value) => value,
+            Err(reason) if reason.starts_with("Unknown") && !keep => return Ok(false),
+            Err(reason) => return Err(reason),
+        };
+        let renewed = new_cut.stage(cut, (!keep).then_some(&candidate.plan), new.phases, work)
+            .map(|mut staged| {
+                for (state, _) in &mut staged.states {
+                    *state = ModelState::normalized(state.core, state.phase, None);
+                }
+                staged
+            })
+            .and_then(|staged| reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)));
+        let renewed = match renewed {
+            Ok(value) => value,
+            Err(reason) if reason.starts_with("Unknown") => {
+                unbounded = true;
+                return Err(UNBOUNDED.into());
+            }
+            Err(reason) => return Err(reason),
+        };
+        let Some((base_old, base_new)) = &baseline else {
+            if !keep {
+                return Err("the first candidate is not the baseline".into());
+            }
+            baseline = Some((published, renewed));
+            return Ok(true);
+        };
+        let (a_old, e_old) = advantage(&published.value, &base_old.value)?;
+        let (_, e_new) = advantage(&renewed.value, &base_new.value)?;
+        let dj = (renewed.j - published.j) - (base_new.j - base_old.j);
+        let dv = (renewed.read - published.read) - (base_new.read - base_old.read);
+        let magnitudes = renewed.j.abs() + published.j.abs() + base_new.j.abs() + base_old.j.abs()
+            + renewed.read.abs() + published.read.abs() + base_new.read.abs() + base_old.read.abs();
+        let candidate_value = super::publication::RefreshCandidate {
+            b: a_old - e_old,
+            weight_distance: weight_distance(&renewed.value.weights, &base_new.value.weights),
+            other_change: dj.abs() + dv.abs() + 8.0 * EPS * magnitudes,
+            error_change: (e_new - e_old).abs() * (1.0 + 4.0 * EPS),
+        };
+        if !(candidate_value.b.is_finite() && candidate_value.other_change.is_finite() && candidate_value.error_change.is_finite()) {
+            unbounded = true;
+            return Err(UNBOUNDED.into());
+        }
+        reserve_selection_entry(&mut candidates, 0, work)?;
+        candidates.push(candidate_value);
+        Ok(true)
+    });
+    match visited {
+        Err(_) if unbounded => Ok(None),
+        Err(reason) if super::inventory::solver_resource_exhausted(&reason) => Ok(None),
+        Err(reason) => Err(reason),
+        Ok((Some(_), _)) => Ok(None),
+        Ok((None, _)) if baseline.is_none() => Err("the refresh reached no baseline".into()),
+        Ok((None, _)) => Ok(Some(candidates)),
+    }
+}
+
 /// The advantage interval of a valued plan as the decision records it.
 pub(crate) fn advantage_interval(valued: &Valued) -> Result<Interval> {
     Interval::new(valued.advantage - valued.error, valued.advantage + valued.error)

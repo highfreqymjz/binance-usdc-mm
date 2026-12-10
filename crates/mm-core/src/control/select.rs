@@ -1369,9 +1369,20 @@ mod tests {
         cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, laws: &[crate::Result<PhaseLaw>; 3],
         constraints: &OperatingConstraints, axis: usize, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> ReleasedTable {
-        let mut work = usize::MAX;
-        let states = decide::exposure(cut, law, &|_| Ok(()), &mut work).unwrap();
-        let classes: std::collections::BTreeSet<ClassKey> = states.iter().map(|(state, _)| ClassKey::of(state)).collect();
+        release_over(cut, &[law], laws, constraints, axis, threshold, value)
+    }
+
+    /// `release` on the classes the plans reach under each of `exposed`.
+    fn release_over(
+        cut: &ControlInputs<'_>, exposed: &[&DecisionLaw<'_>], laws: &[crate::Result<PhaseLaw>; 3],
+        constraints: &OperatingConstraints, axis: usize, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
+    ) -> ReleasedTable {
+        let mut classes = std::collections::BTreeSet::<ClassKey>::new();
+        for law in exposed {
+            let mut work = usize::MAX;
+            let states = decide::exposure(cut, law, &|_| Ok(()), &mut work).unwrap();
+            classes.extend(states.iter().map(|(state, _)| ClassKey::of(state)));
+        }
         let (mut leaves, mut values) = (Vec::new(), Vec::new());
         for class in classes {
             for above in [false, true] {
@@ -1700,5 +1711,64 @@ mod tests {
         let release_cut = decide::decide(&cut, &law, &table, &|_| Ok(()), false, &mut work).unwrap();
         assert_eq!(release_cut.coverage.quota_refused, 0);
         assert!(release_cut.valued.iter().any(|plan| plan.candidate.plan.commands.len() == 2));
+    }
+
+    /// §6.2 refresh evidence on the decision side: under an unchanged law
+    /// every candidate's B is the decision's and nothing moves; under a law
+    /// where commands stay in flight (no answer on sending) a bid Post's
+    /// continuation moves from .0019 (working) to .0010 (in flight), so
+    /// other_change = |(.0010 − .0019) − 0| = .0009 and the weight distance
+    /// is the new stage's; a new law reaching states outside the published
+    /// rows, or a budget that ends the enumeration, gives None.
+    #[test]
+    fn refresh_candidates_bound_the_change() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let constraints = constraints();
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid };
+        let answered_laws = answered();
+        let answered_phases = CommandPhases { laws: answered_laws.each_ref() };
+        let old = DecisionLaw { phases: &answered_phases, condition: 0, domain, constraints: &constraints };
+        let flight_laws: [crate::Result<PhaseLaw>; 3] = std::array::from_fn(|_| Ok(PhaseLaw {
+            immediate: [0.0; 3],
+            phases: vec![crate::control::kernel::phases::Phase { answer: [1.0, 0.0, 0.0], advance: 0.0 }],
+            breakpoints: Vec::new(),
+        }));
+        let flight_phases = CommandPhases { laws: flight_laws.each_ref() };
+        let new = DecisionLaw { phases: &flight_phases, condition: 0, domain, constraints: &constraints };
+        // Continuation per side: a working bid .0019, a bid Post in flight
+        // .0010; an ask working or in flight .00105.
+        let value = |class: &ClassKey, _: bool| {
+            let bid = if class.duties[0].working { 0.0019 } else if class.duties[0].in_flight.is_some() { 0.0010 } else { 0.0 };
+            let ask = if class.duties[1].working || class.duties[1].in_flight.is_some() { 0.00105 } else { 0.0 };
+            bid + ask
+        };
+        let table = release_over(&cut, &[&old, &new], &answered_laws, &constraints, 4, f64::MAX, &value);
+        // Unchanged law: B as decided, nothing moves.
+        let mut work = usize::MAX;
+        let same = decide::refresh_candidates(&cut, &old, &old, &table, &|_| Ok(()), &mut work).unwrap().unwrap();
+        let mut work = usize::MAX;
+        let decided = decide::decide(&cut, &old, &table, &|_| Ok(()), false, &mut work).unwrap();
+        assert_eq!(same.len(), decided.valued.len() - 1);
+        for (candidate, plan) in same.iter().zip(&decided.valued[1..]) {
+            assert!((candidate.b - plan.bound()).abs() < 1e-15);
+            assert!(candidate.other_change < 1e-15 && candidate.error_change < 1e-15);
+        }
+        // Commands left in flight: the bid alone moves by .0009.
+        let mut work = usize::MAX;
+        let moved = decide::refresh_candidates(&cut, &old, &new, &table, &|_| Ok(()), &mut work).unwrap().unwrap();
+        let bid = decided.valued[1..].iter().position(|plan| matches!(&plan.candidate.kind,
+            CandidateKind::Joint { legs } if matches!(legs.as_slice(), [JointLeg::Post { side: 1, .. }]))).unwrap();
+        assert!((moved[bid].other_change - 0.0009).abs() < 1e-12, "{}", moved[bid].other_change);
+        assert!((moved[bid].weight_distance - 2.0).abs() < 1e-12);
+        // Rows the published table lacks: unbounded.
+        let narrow = release(&cut, &old, &answered_laws, &constraints, 4, f64::MAX, &value);
+        let mut work = usize::MAX;
+        assert!(decide::refresh_candidates(&cut, &old, &new, &narrow, &|_| Ok(()), &mut work).unwrap().is_none());
+        // A budget one unit short of the whole: unbounded, never partial.
+        let mut probe = usize::MAX;
+        decide::refresh_candidates(&cut, &old, &new, &table, &|_| Ok(()), &mut probe).unwrap().unwrap();
+        let mut short = usize::MAX - probe - 1;
+        assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_| Ok(()), &mut short).unwrap().is_none());
     }
 }
