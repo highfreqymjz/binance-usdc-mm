@@ -198,7 +198,18 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 | ws-fapi 命令往返（#821、#829） | `latency_send_to_ack`（`mm-report.py` 的 `runtime.latency.latency_send_to_ack`）；普通命令（Post、Amend、经济撤单）走 ws-fapi，保护撤单和处置单走 REST，这一分段两种协议混在一起 | 报告 P99 和样本数。按协议分开的往返分段目前没有，无法单独给出 ws 往返；需要时交 A0 在运行日志按协议拆分 |
 
 
-**#408 测量索引**见 `docs/R4_RETIREMENT_AUDIT.md`：负责人列的八项，各对应一个 `mm-report.py` 字段和上表的一行。
+**#408 测量索引。** 负责人要求的八项，对应上表的行和 `mm-report.py` 字段：
+
+| 测量 | `mm-report.py` 字段 | 上表行 |
+|---|---|---|
+| RSS | `runtime.peak_rss_bytes`（另见状态快照 `rss_window_peak_bytes`） | 资源峰值 |
+| 单事件延迟 | `runtime.latency.latency_session_apply`、`latency_receive_to_commit`；`runlog.ingress_lag` | committed cut→Diff P99、队列过滤预算与拒绝 |
+| 决策延迟 P99 | `runtime.latency.latency_decision_cut_to_proposal`（含排队）、`latency_decision_compute`（纯计算） | committed cut→Diff P99、纯计算 |
+| 刷新沿用率 | `runtime.control_renewals.release_refreshes` | 刷新沿用率 |
+| 队列过滤拒绝率 | （#828 合并后）`learning.trader.queue_filter_refusals`、`queue_filter_refusing_orders`、`queue_filter_states_binding`、`queue_filter_ns_per_entry` | 队列过滤预算与拒绝 |
+| 删失比例 | `learning.censoring` | 自有/外部量不可分的删失 |
+| WS 往返 | `runtime.latency.latency_send_to_ack`（与 REST 混合） | ws-fapi 命令往返 |
+| enclosure 来源 | `runtime.release_reduction.readings[].enclosure` | 奖励区间包络来源 |
 
 ## 新实例一次性部署清单（新实例、新 WAL）
 
