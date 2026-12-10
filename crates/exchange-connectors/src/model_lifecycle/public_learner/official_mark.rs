@@ -723,10 +723,16 @@ const ERROR_SQUARED: usize = 10;
 const TOUCHED: usize = 11;
 const CHANGED: usize = 12;
 const SHARED: usize = 13;
-// Bound unresolved cross-stream attribution when either stream lags.
-const MAX_ATTRIBUTION_RECORDS: usize = 4096;
-const MAX_ALIGNED_MARKS_PER_CLASS: usize = 32;
-const MAX_TRACKED_QUANTITIES_PER_CLASS: usize = 32;
+/// Whether the host's memory admission refuses growth now (the observer
+/// reads a memory shortage, or no current reading): the supports below and
+/// the open attribution window then do not grow, the rule the public
+/// window follows. No count of entries is fixed in advance.
+fn memory_short() -> bool {
+    matches!(
+        super::super::resource_pressure::host_shortage(),
+        Some(super::super::background::Shortage::Memory | super::super::background::Shortage::Unobserved)
+    )
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -747,10 +753,10 @@ impl JointTradeSum {
         let unresolved = self.unresolved_quantity_weight.get_or_insert(self.sums[WEIGHT]);
         match self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0) {
             Ok(index) => self.quantity_weights[index].1 += weight,
-            Err(index) if self.quantity_weights.len() < MAX_TRACKED_QUANTITIES_PER_CLASS => {
-                self.quantity_weights.insert(index, (lots, weight));
-            }
-            Err(_) => *unresolved += weight,
+            // Under a memory shortage a new quantity is not tracked: its
+            // weight stays unresolved, never renormalized away.
+            Err(_) if memory_short() => *unresolved += weight,
+            Err(index) => self.quantity_weights.insert(index, (lots, weight)),
         }
     }
 
@@ -762,7 +768,9 @@ impl JointTradeSum {
             Ok(index) => self.aligned_marks[index].1 += weight,
             Err(index) => {
                 let mut index = index;
-                if self.aligned_marks.len() >= MAX_ALIGNED_MARKS_PER_CLASS {
+                // Under a memory shortage the support does not grow: the
+                // weakest mark leaves for a heavier one.
+                if !self.aligned_marks.is_empty() && memory_short() {
                     let (weakest, &(_, held)) = self.aligned_marks.iter().enumerate()
                         .min_by(|a, b| a.1.1.total_cmp(&b.1.1)).expect("full mark support");
                     if weight < held {
@@ -1374,7 +1382,7 @@ impl TradeImpacts {
         while self.quotes.len() > 1 && needed.is_none_or(|needed| self.quotes[1].0 < needed) {
             self.quotes.pop_front();
         }
-        if self.open.len() > MAX_ATTRIBUTION_RECORDS || self.quotes.len() > MAX_ATTRIBUTION_RECORDS {
+        if (!self.open.is_empty() || self.quotes.len() > 1) && memory_short() {
             // The trades already contributed to their frequencies. Drop the
             // incomplete association window without assigning it an outcome.
             self.break_identification();
@@ -1402,10 +1410,8 @@ impl TradeImpacts {
                     (pair[0].total, pair[0].ordinary) < (pair[1].total, pair[1].ordinary)
                 }) && classes.iter().all(|class| {
                     class.sums.iter().all(|value| value.is_finite())
-                        && class.aligned_marks.len() <= MAX_ALIGNED_MARKS_PER_CLASS
                         && class.aligned_marks.windows(2).all(|pair| pair[0].0 < pair[1].0)
                         && class.aligned_marks.iter().all(|(_, weight)| weight.is_finite() && *weight >= 0.0)
-                        && class.quantity_weights.len() <= MAX_TRACKED_QUANTITIES_PER_CLASS
                         && class.quantity_weights.windows(2).all(|pair| pair[0].0 < pair[1].0)
                         && class.quantity_weights.iter().all(|&(lots, weight)| {
                             lots > 0 && weight.is_finite() && weight >= 0.0
