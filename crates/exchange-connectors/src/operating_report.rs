@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn closed_checkpoint_reports_without_wal_and_rejects_incomplete_bookings() -> TestResult {
         let mut state = State::new(test_config()?)?;
-        state.sequence = 4;
+        state.sequence = 6;
         let binding = crate::execution::Binding {
             venue: crate::Venue::Binance,
             environment: crate::Environment::Live,
@@ -634,15 +634,15 @@ mod tests {
             assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 6));
             use mm_core::engine::VenueEquity;
             use mm_core::operating_ledger::CapitalBoundary;
-            let receipt = |margin_balance_18| VenueEquity {
-                observed_ns: 0, margin_balance_18, venue_mark_price: 101,
+            let receipt = |observed_ns, margin_balance_18| VenueEquity {
+                observed_ns, margin_balance_18, venue_mark_price: 101,
                 position_value_residual_18: 0, equity_residual_18: 0,
             };
-            state.operating_opening.as_mut().unwrap().venue.equity = Some(receipt(100));
+            state.operating_opening.as_mut().unwrap().venue.equity = Some(receipt(1_000_000_000, 100));
             let closing = state.operating_ledger.closing.as_mut().unwrap();
             closing.venue.ledger_cash_18 = 212;
             closing.venue.venue_cash_18 = 212;
-            closing.venue.equity = Some(receipt(212));
+            closing.venue.equity = Some(receipt(2_000_000_000, 212));
             for (sequence, identity, amount_18, capital, capital_boundary) in [
                 (3, "before-capital", 10, false, None),
                 (4, "deposit", 100, true, Some(CapitalBoundary { before_18: 110, after_18: 210 })),
@@ -665,11 +665,11 @@ mod tests {
             assert!(run(&file, &other).is_err());
 
             let mut later_state = state.clone();
-            later_state.sequence = 5;
+            later_state.sequence = 7;
             let later_file = checkpoint::path(&wal, later_state.sequence);
             std::fs::write(
                 &later_file,
-                checkpoint::encode(&later_state, later_state.sequence, [5; 32], None)?,
+                checkpoint::encode(&later_state, later_state.sequence, [7; 32], None)?,
             )?;
             std::fs::remove_file(&file)?;
             assert_eq!(
@@ -679,7 +679,7 @@ mod tests {
 
             let mut unsettled = state.clone();
             unsettled.operating_ledger.disposal_settlement = None;
-            assert!(checkpoint::encode(&unsettled, 4, [4; 32], None).err().unwrap().to_string()
+            assert!(checkpoint::encode(&unsettled, 6, [6; 32], None).err().unwrap().to_string()
                 .contains("checkpoint flat operating close lacks its disposal settlement"));
 
             let batch = state.operating_ledger.bookings.get_mut(&3).unwrap();
