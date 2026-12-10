@@ -194,8 +194,11 @@ def release_reduction_summary(events):
         releases.append(item)
     spans = [item.get("node_span_error_max") for item in releases
              if isinstance(item.get("node_span_error_max"), (int, float))]
+    interpolation = [item.get("interpolation_error_max") for item in releases
+                     if isinstance(item.get("interpolation_error_max"), (int, float))]
     return {"releases": len(releases), "readings": releases,
-            "node_span_error_max": max(spans) if spans else None}
+            "node_span_error_max": max(spans) if spans else None,
+            "interpolation_error_max": max(interpolation) if interpolation else None}
 
 
 def control_renewal_summary(events):
@@ -300,7 +303,11 @@ def request_window_summary(events):
             if not isinstance(item, dict):
                 continue
             row = out.setdefault(name, {"capacity": item.get("capacity"), "window_ms": item.get("window_ms"),
-                                        "peak_window_used": 0, "peak_window_venue_count": 0})
+                                        "peak_window_used": 0, "peak_window_venue_count": 0,
+                                        "last_window_venue_count": None})
+            # The latest window's venue count at the last operating window.
+            if isinstance(item.get("last_window_venue_count"), int):
+                row["last_window_venue_count"] = item["last_window_venue_count"]
             for field in ("peak_window_used", "peak_window_venue_count"):
                 value = item.get(field)
                 if isinstance(value, int):

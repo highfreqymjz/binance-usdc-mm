@@ -4066,7 +4066,6 @@ impl WindowExposure {
             if self.opening_position != 0 {
                 self.constant_risk = None;
                 self.constant_mtm = None;
-            self.constant_mtm = None;
             }
             return Ok(());
         };
