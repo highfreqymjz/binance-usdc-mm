@@ -73,7 +73,7 @@ fn shape(kind: CommandKind) -> CommandShape {
 }
 
 /// The own-side best in ticks.
-fn best_ticks(observed: &Observable, tick_atoms: i64) -> Result<[i64; 2]> {
+pub(crate) fn best_ticks(observed: &Observable, tick_atoms: i64) -> Result<[i64; 2]> {
     let bbo = observed.economic_bbo_atoms.ok_or("Unknown: no identified BBO at a decision")?;
     if tick_atoms <= 0 || bbo[0] <= 0 || bbo[0] >= bbo[1] || bbo.iter().any(|atoms| atoms % tick_atoms != 0) {
         return Err("BBO is not on the tick grid".into());
@@ -264,9 +264,9 @@ impl Level {
 pub(crate) struct SideDomain {
     pub cancel: bool,
     pub amend: bool,
-    /// In enumeration order: the own tracked level, the covered deep
-    /// levels from the deepest, then the best and the prices inside the
-    /// spread.
+    /// The own tracked level, the covered deep levels from the deepest,
+    /// then the best and the prices inside the spread (the search visits
+    /// them in `SideDomain::priority`).
     pub levels: Vec<Level>,
     /// Outside the covered domain (§6.1 "覆盖外候选明确记录"): legal
     /// prices behind the best inside the covered book whose depth has no
@@ -288,17 +288,100 @@ impl SideDomain {
         }
     }
 
-    /// The side's one-sided commands in order, each with its price.
-    pub(crate) fn options(&self, side: usize) -> impl Iterator<Item = (RelativeCommand, Option<i64>)> + '_ {
-        let cancel = self.cancel.then_some((RelativeCommand::Cancel { side }, None));
-        cancel.into_iter().chain(self.levels.iter().flat_map(move |level| {
-            (level.minimum..=level.maximum).map(move |lots| (self.command(side, level, lots), Some(level.price_ticks)))
-        }))
+    /// The side's one-sided commands in search priority (final design,
+    /// R4 A3 "盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域"):
+    /// the Cancel of the seen order; then each priced level's
+    /// representatives, the two ends of its legal size interval (the least
+    /// and the greatest legal quantity: the venue/mandate and inventory
+    /// bounds), levels by their distance from the best — the best first,
+    /// then a tick inside before a tick behind at each distance; then the
+    /// sizes strictly between the ends, levels in the same order. A
+    /// permutation of the side's commands: the order changes, never the
+    /// domain. Its runs are admitted against `work`.
+    fn priority(&self, work: &mut dyn SolverWork) -> Result<SideOrder> {
+        let mut levels: Vec<usize> = Vec::new();
+        super::inventory::reserve_solver_items::<usize>(work, self.levels.len())?;
+        levels.try_reserve_exact(self.levels.len())
+            .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: search order"))?;
+        levels.extend((0..self.levels.len()).filter(|&index| self.levels[index].sizes() > 0));
+        levels.sort_by_key(|&index| {
+            let improve = self.levels[index].improve_ticks;
+            (improve.unsigned_abs(), improve < 0)
+        });
+        let capacity = usize::from(self.cancel) + 3 * levels.len();
+        super::inventory::reserve_solver_items::<(Run, u128)>(work, capacity)?;
+        let mut order = SideOrder { runs: Vec::new(), ends: Vec::new() };
+        order.runs.try_reserve_exact(capacity)
+            .and_then(|()| order.ends.try_reserve_exact(capacity))
+            .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: search order"))?;
+        if self.cancel {
+            order.push(Run { level: None, first: 0, last: 0 });
+        }
+        for &index in &levels {
+            let level = &self.levels[index];
+            order.push(Run { level: Some(index), first: level.minimum, last: level.minimum });
+            if level.maximum > level.minimum {
+                order.push(Run { level: Some(index), first: level.maximum, last: level.maximum });
+            }
+        }
+        for &index in &levels {
+            let level = &self.levels[index];
+            if level.maximum - level.minimum >= 2 {
+                order.push(Run { level: Some(index), first: level.minimum + 1, last: level.maximum - 1 });
+            }
+        }
+        Ok(order)
+    }
+
+    /// The `index`-th one-sided command of `order` (`priority`) with its
+    /// price (None: the Cancel).
+    fn option(&self, side: usize, order: &SideOrder, index: u128) -> (RelativeCommand, Option<i64>) {
+        let run = order.ends.partition_point(|&end| end <= index);
+        let before = if run == 0 { 0 } else { order.ends[run - 1] };
+        let Run { level, first, .. } = order.runs[run];
+        match level {
+            None => (RelativeCommand::Cancel { side }, None),
+            Some(level) => {
+                let level = &self.levels[level];
+                // `index − before` is below the run's length, a u64.
+                let lots = first + (index - before) as u64;
+                (self.command(side, level, lots), Some(level.price_ticks))
+            }
+        }
     }
 
     /// The number of one-sided commands.
     pub(crate) fn count(&self) -> u128 {
         u128::from(self.cancel) + self.levels.iter().map(|level| u128::from(level.sizes())).sum::<u128>()
+    }
+}
+
+/// A run of one side's one-sided commands in search priority: the Cancel
+/// (`level` None), or the sizes `first..=last` of one level (an index of
+/// `SideDomain::levels`).
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    level: Option<usize>,
+    first: u64,
+    last: u64,
+}
+
+/// One side's commands in search priority (`SideDomain::priority`): its
+/// runs and, per run, the number of commands through it.
+struct SideOrder {
+    runs: Vec<Run>,
+    ends: Vec<u128>,
+}
+
+impl SideOrder {
+    fn push(&mut self, run: Run) {
+        let end = self.count() + u128::from(run.last - run.first) + 1;
+        self.runs.push(run);
+        self.ends.push(end);
+    }
+
+    fn count(&self) -> u128 {
+        self.ends.last().copied().unwrap_or(0)
     }
 }
 
@@ -398,12 +481,8 @@ impl CandidateDomain {
         1 + bid.count() + ask.count() + pairs
     }
 
-    /// Every joint plan streamed to `visit` without forming the product:
-    /// Keep first, then each side's one-sided plans, then the pairs; each
-    /// plan (and each crossing pair passed over) is charged one unit of
-    /// `work` before it is visited, so the search ends where the resources
-    /// do (the error of the charge, with every plan visited before it
-    /// valid).
+    /// Every joint plan streamed to `visit` without forming the product,
+    /// in the search priority of `for_each_from` with no prior plan.
     pub(crate) fn for_each(
         &self, work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
@@ -411,56 +490,95 @@ impl CandidateDomain {
         self.for_each_from(&[], work, visit)
     }
 
-    /// `for_each` visiting `known` (a known opportunity: the reference
-    /// policy's plan at this observation) right after the baseline, when
-    /// the domain holds it, and skipping it in its own place (§6.1
-    /// "incumbent/known opportunity first"): the order changes, never the
-    /// domain.
+    /// Whether a plan is a priced pair whose bid is not below its ask.
+    fn crosses(&self, plan: &[RelativeCommand]) -> bool {
+        let level = |command: RelativeCommand| match command {
+            RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => {
+                self.sides[side].levels.iter().find(|level| level.improve_ticks == improve_ticks).map(|level| level.price_ticks)
+            }
+            RelativeCommand::Cancel { .. } => None,
+        };
+        match plan {
+            [bid, ask] => matches!((level(*bid), level(*ask)), (Some(bid), Some(ask)) if bid >= ask),
+            _ => false,
+        }
+    }
+
+    /// Every joint plan of the domain streamed to `visit` once, without
+    /// forming the product, in the search priority of the final design
+    /// (R4 A3 "基准 Keep/Wait，仍相容上一赢家与参考计划优先，盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域…避免先遍历全单侧数量才开始双侧"):
+    ///
+    /// 1. the baseline (Keep/Wait);
+    /// 2. each plan of `prior` in its order (the decision passes the
+    ///    previous winner, then the reference policy's plan at this
+    ///    observation) that the domain holds — at most one command per
+    ///    side, bid first, legal prices and sizes, not crossing — and that
+    ///    was not visited already;
+    /// 3. everything else in shells over the two sides' priority orders
+    ///    (`SideDomain::priority`: Cancel, the representatives at the best,
+    ///    then those of the spread improvements and deeper levels, then the
+    ///    sizes between them): shell k holds the bid's k-th and the ask's
+    ///    k-th one-sided plans and every pair whose later leg is the k-th
+    ///    of its side. One-sided and two-sided plans therefore interleave
+    ///    from the first shell (the best's least sizes on each side, then
+    ///    their pair), and a search the resources end has reached the same
+    ///    leading part of both sides alone and paired.
+    ///
+    /// The order is a proposal priority only: the domain, and the plan
+    /// counts of `count`, are unchanged. Each plan (and each crossing pair
+    /// passed over) is charged one unit of `work` before it is visited, so
+    /// the search ends where the resources do (the error of the charge,
+    /// with every plan visited before it valid).
     pub(crate) fn for_each_from(
-        &self, known: &[RelativeCommand], work: &mut dyn SolverWork,
+        &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
         work.charge(1)?;
         visit(&[], work)?;
-        let crosses = |plan: &[RelativeCommand]| match plan {
-            [RelativeCommand::Post { side: 0, .. } | RelativeCommand::Amend { side: 0, .. },
-             RelativeCommand::Post { side: 1, .. } | RelativeCommand::Amend { side: 1, .. }] => {
-                let level = |command: RelativeCommand| match command {
-                    RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => {
-                        self.sides[side].levels.iter().find(|level| level.improve_ticks == improve_ticks).map(|level| level.price_ticks)
-                    }
-                    RelativeCommand::Cancel { .. } => None,
-                };
-                matches!((level(plan[0]), level(plan[1])), (Some(bid), Some(ask)) if bid >= ask)
-            }
-            _ => false,
-        };
-        let first = !known.is_empty() && known.len() <= 2 && self.admits(known) && !crosses(known)
-            && known.iter().map(|command| command.side()).collect::<Vec<_>>().windows(2).all(|pair| pair[0] < pair[1]);
-        if first {
-            work.charge(1)?;
-            visit(known, work)?;
-        }
-        let skip = |plan: &[RelativeCommand]| first && plan == known;
-        for (command, _) in self.sides[0].options(0).chain(self.sides[1].options(1)) {
-            if skip(std::slice::from_ref(&command)) {
+        let mut first: [&[RelativeCommand]; 2] = [&[]; 2];
+        let mut firsts = 0;
+        for &plan in prior.iter() {
+            let holds = !plan.is_empty() && plan.len() <= 2 && self.admits(plan) && !self.crosses(plan)
+                && plan.windows(2).all(|pair| pair[0].side() < pair[1].side());
+            if !holds || first[..firsts].contains(&plan) || firsts == first.len() {
                 continue;
             }
             work.charge(1)?;
-            visit(std::slice::from_ref(&command), work)?;
+            visit(plan, work)?;
+            first[firsts] = plan;
+            firsts += 1;
         }
-        for (bid, bid_price) in self.sides[0].options(0) {
-            for (ask, ask_price) in self.sides[1].options(1) {
-                work.charge(1)?;
-                if let (Some(bid_price), Some(ask_price)) = (bid_price, ask_price)
-                    && bid_price >= ask_price
-                {
-                    continue;
+        let first = &first[..firsts];
+        let mut step = |plan: &[RelativeCommand], work: &mut dyn SolverWork| -> Result<()> {
+            if first.contains(&plan) {
+                return Ok(());
+            }
+            work.charge(1)?;
+            if self.crosses(plan) {
+                return Ok(());
+            }
+            visit(plan, work)
+        };
+        let orders = [self.sides[0].priority(work)?, self.sides[1].priority(work)?];
+        let counts = [orders[0].count(), orders[1].count()];
+        let option = |side: usize, index: u128| self.sides[side].option(side, &orders[side], index);
+        for shell in 0..counts[0].max(counts[1]) {
+            for side in 0..2 {
+                if shell < counts[side] {
+                    step(&[option(side, shell).0], work)?;
                 }
-                if skip(&[bid, ask]) {
-                    continue;
+            }
+            // The pairs whose later leg is the shell's: (bid k, ask t) for
+            // t ≤ k and (bid t, ask k) for t < k, alternating.
+            let bid_led = if shell < counts[0] { (shell + 1).min(counts[1]) } else { 0 };
+            let ask_led = if shell < counts[1] { shell.min(counts[0]) } else { 0 };
+            for other in 0..bid_led.max(ask_led) {
+                if other < bid_led {
+                    step(&[option(0, shell).0, option(1, other).0], work)?;
                 }
-                visit(&[bid, ask], work)?;
+                if other < ask_led {
+                    step(&[option(0, other).0, option(1, shell).0], work)?;
+                }
             }
         }
         Ok(())
