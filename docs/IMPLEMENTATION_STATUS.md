@@ -2,12 +2,12 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以下面「当前交接」为准：main 上的代码均已合并并通过 `cargo check --workspace --all-features --all-targets`；按维护者要求未运行测试，数学验收、协议验收与目标机性能仍为 NotVerified。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
-## 当前交接（2026-12-09，main `6c3141f7`）
+## 当前交接（2026-12-09，main `9cea4122`）
 - R4 最终审计（r4-reviews/r4-final-audit.md）列出的缺口已全部以 PR 关闭并合并：跨市场参考流删除（#850）、搜索顺序与上一赢家（#852/#853）、参考策略深档（#857/#867/#868）、数量精确断点（#861）、无界成交量尾部 Bin(V,p(V))（#851）、相位断点 k=1..n（#854）、REST 审计与账户/持仓读走 WS（#856）、报告 markout/盯市对照/私有延迟（#859）、无来源常数（#858/#862/#863/#864/#866）、数据驱动标记分桶与 trade_lots（#872）、Jeffreys 尾部成功率（#873）、得分增益按遗忘衰减（#874）、深度不平衡档数 L 数据驱动并删除 imbalance_levels（#875/#876）、撤单删失按交易时间归属（#869）、Mark 基差量化到价格原子（#860，支撑只取决于原子范围，保证金逐位不变）。
-- 版本：STATE 197、MODEL 54、SNAPSHOT 112、CANDIDATE 29、control-learner-v69、public-market-learner-v14、trader-learning-v18。部署必须新实例、新 WAL。
+- 版本：STATE 198、MODEL 54、SNAPSHOT 113、CANDIDATE 30、control-learner-v70、public-market-learner-v15、trader-learning-v18。部署必须新实例、新 WAL。
 - 开放 PR：无。每次合并后 `cargo check --workspace --all-features --all-targets` exit 0、无警告；按维护者要求未运行测试。
-- 最终复审（r4-reviews/r4-final-audit-2.md）：代码无阻塞；runbook 的 mkpolicy 命令补 `--command-key`（已修）；background_allowance=0 单独报错（已修）。跟进（A6 公共）：QR-Hawkes `cap_multiple=10` 与优化器常数来源、`MOMENT_RESOLUTION=1e-9` 固定目标、标记先验强度与在线计数是否重复计数、`event_offset_ms=None` 旧检查点分支删除。七类断点反例测试与 58 处 R3 节号注释未做（按维护者要求不写/不跑测试）。
-- 下一步：上述跟进合并后，部署方案报维护者（不部署、不发单，等批准）。
+- 最终复审（r4-reviews/r4-final-audit-2.md）：代码无阻塞；runbook 的 mkpolicy 命令补 `--command-key`（已修）；background_allowance=0 单独报错（已修）。跟进已由 #877 合并：QR-Hawkes 上限改为拟合参数（只接受超过舍入的下降，记忆界读协变量域上确界 cap·σ(w₀+Σ|w_k|)），批量拟合截止 min(到 T 剩余一半, 窗口时长) 并报告求值次数/CPU/终止原因；删除 MOMENT_RESOLUTION（求到舍入水平、报告误差）；标记先验不重复计数已核实并写入文档；`event_offset_ms` 删除。七类断点反例测试与 58 处 R3 节号注释未做（按维护者要求不写/不跑测试）。
+- 下一步：部署方案报维护者（不部署、不发单，等批准）。
 - 待维护者决定：`exit_reserve_numerator/denominator`（A0 建议删除，属授权/风险字段）；Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 默认 3000 ms；statistical_confidence 0.99；background_allowance=0 的启动检查。
 
 ## 最终收尾交接（未验收）
