@@ -130,6 +130,22 @@ pub struct ExecutionBelief {
     /// already holds updates after it. Bounded by the published budget's
     /// live entries; the oldest leaves first.
     best_by_depth: std::collections::VecDeque<(u64, [Option<i64>; 2])>,
+    /// Work units (`QueueFilterBudget::work`'s unit) the filter has formed
+    /// since this belief was built: a runtime count, not state. A replay
+    /// forms the same expansions and counts them again.
+    #[serde(skip)]
+    units_total: RuntimeCount,
+}
+
+/// A runtime counter carried with a state that compares equal whatever its
+/// value: it is not part of what the state is.
+#[derive(Debug, Clone, Copy, Default)]
+struct RuntimeCount(u64);
+
+impl PartialEq for RuntimeCount {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 mod order_beliefs {
@@ -476,7 +492,14 @@ impl ExecutionBelief {
         self.reached_generations.retain(|key| seen.contains(key) || facts.iter().any(|fact|
             fact.order_id == key.id && fact.generation <= key.generation));
         self.depth_rebased = false;
+        self.units_total.0 = self.units_total.0.saturating_add(work.charged);
         Ok(())
+    }
+
+    /// The work units formed so far (`units_total`): read before and after
+    /// an event, their difference is the event's.
+    pub fn queue_filter_units_total(&self) -> u64 {
+        self.units_total.0
     }
 
     /// One committed aggregate trade print (final design §6): of its
@@ -543,6 +566,7 @@ impl ExecutionBelief {
             }
         }
         if !self.orders.values().any(touched) {
+            self.units_total.0 = self.units_total.0.saturating_add(work.charged);
             return Ok(());
         }
         for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| touched(order)) {
@@ -602,6 +626,7 @@ impl ExecutionBelief {
             }
             order.queue_ahead = track.view(track.others_level_lots, &mut work);
         }
+        self.units_total.0 = self.units_total.0.saturating_add(work.charged);
         Ok(())
     }
 

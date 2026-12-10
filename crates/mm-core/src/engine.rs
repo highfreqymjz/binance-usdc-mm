@@ -3878,6 +3878,14 @@ impl State {
         self.generation_receipt(id, generation).and_then(|r| r.effective_ms.or(r.placed_ms))
     }
 
+    /// The FIFO filter's work units formed so far (runtime count, not
+    /// persisted): read around an applied event, the difference is its work
+    /// (`QueueFilterBudget::work`'s unit), for the published budget's
+    /// throughput measurement.
+    pub fn queue_filter_units_total(&self) -> u64 {
+        self.execution.queue_filter_units_total()
+    }
+
     fn refresh_execution(&mut self) -> Result<()> {
         let units = *self.config.contract.units();
         if self.execution_inputs.as_ref().is_some_and(|inputs| {
