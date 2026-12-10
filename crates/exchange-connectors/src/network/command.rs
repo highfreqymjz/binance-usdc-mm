@@ -984,6 +984,12 @@ fn io_loop(
             let shared = lock();
             (!shared.channel.connected() || shared.channel.rotation_due(now_ns), shared.halted.is_some())
         };
+        // A retry no connection needs any more (the rotation stopped being
+        // due once its requests were answered) is dropped: a retry time
+        // already past would otherwise keep the poll timeout at zero.
+        if !want {
+            retry_at = None;
+        }
         if want && !halted && connecting.is_none() && retry_at.is_none_or(|at| now_ns >= at) {
             retry_at = None;
             // The handshake costs WS IP weight: the budget admits it first,
