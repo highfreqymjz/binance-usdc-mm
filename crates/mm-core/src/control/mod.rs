@@ -19,7 +19,7 @@
 //! | `project(post_decision_belief, release) → sparse weights + applicability` | `kernel::generator::Representatives::project` → `Projection`; read by `publication::ReleasedReader::read` | A1 / A2 |
 //! | `build_rows(exposure_weighted_leaves, policy, model) → sparse L, reward b` | `kernel::generator::build_rows` → `JointRows` (CSR) | A1 |
 //! | `evaluate(L, b, calendar, terminal) → centered V + span_error + time-strip` | `value::evaluate(&Segment)` → `CenteredValues`; terminal `release::settle_until_flat`, calendar `value::CalendarJump`; publication `publication::refine` → `ReleasedTable` | A2 / A5 |
-//! | `enumerate(legal_domain, coverage) → joint plans` | `reference::for_each_candidate`; exact quantity breakpoints `breakpoints` (lots intervals of equal B, proven on the released leaves) | A3 |
+//! | `enumerate(legal_domain, coverage) → joint plans` | `reference::for_each_candidate`; every legal lots valued (canonical rows: no leaf-box quantity proof) | A3 |
 //! | `score(plan, cut, release) → advantage + numerical error + coverage` | `decide::decide` → `Selection` of `Valued { advantage, error }` (B = A − ε_num); rewards scored by `reward::OperatingConstraints::score` | A3 / A5 |
 //! | `freeze_prediction(exposure, release) → labels; mature(real_facts) → update` | `forecast::step_forecast` (through `engine::State::decision_fill_forecasts`); labels opened and matured by the Learner's `DecisionLabels::decision` (`exchange-connectors` `model_lifecycle/learner/private_calibration.rs`, fed each committed `DecisionRecord` with its decision cut) | A6 |
 //!
@@ -63,7 +63,6 @@
 //! every command the decision prepares. A decision reads one compatible
 //! Model+Value release (`engine::State::compatible_release`) of one
 //! immutable state, once.
-pub(crate) mod breakpoints;
 pub mod condition;
 pub(crate) mod decide;
 pub(crate) mod forecast;
