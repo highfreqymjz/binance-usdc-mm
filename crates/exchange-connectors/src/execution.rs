@@ -491,6 +491,9 @@ pub struct SendTrace {
     pub send_ns: Option<u64>,
     /// The response read; None without a response.
     pub response_ns: Option<u64>,
+    /// The write went over the ordinary command connection (ws-fapi), not
+    /// REST: its send-to-answer time is the WebSocket round trip.
+    pub ws: bool,
 }
 
 /// Holds back the order write its driver has released, if it has not yet
@@ -533,6 +536,8 @@ pub struct AsyncDispatch {
     sent_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The ws-fapi transport refused the write (`NotSent`): nothing was sent.
     not_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The write goes over the ordinary command connection (`Wire::Ws`).
+    ws: bool,
     sent_recorded: bool,
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
     receiver: std::sync::mpsc::Receiver<Result<(Response, Option<u64>)>>,
@@ -650,6 +655,7 @@ impl AsyncDispatch {
             )),
             Wire::Rest(_) => None,
         };
+        let ws = matches!(wire, Wire::Ws { .. });
         let increasing = matches!(command.action, Action::Post { .. } | Action::Amend { .. });
         let cancel = matches!(command.action, Action::Cancel { .. });
         if increasing && watchdog.is_none() {
@@ -871,6 +877,7 @@ impl AsyncDispatch {
             worker: worker.thread().clone(),
             sent_ns,
             not_sent,
+            ws,
             sent_recorded: false,
             deadline: live_deadline,
             receiver,
@@ -896,6 +903,7 @@ impl AsyncDispatch {
             durable_wait_ns: self.durable_wait_ns,
             send_ns: (send_ns != 0).then_some(send_ns),
             response_ns: self.response_ns,
+            ws: self.ws,
         }
     }
 

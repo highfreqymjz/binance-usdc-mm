@@ -1680,7 +1680,12 @@ impl OperatingMetrics {
             }
         }
         match trace.response_ns {
-            Some(response_ns) => latency.record(Stage::SendToAck, response_ns.saturating_sub(send_ns)),
+            // The answer's round trip, by protocol: the ordinary command
+            // connection (ws-fapi) or a REST write (protection).
+            Some(response_ns) => latency.record(
+                if trace.ws { Stage::SendToAckWs } else { Stage::SendToAckRest },
+                response_ns.saturating_sub(send_ns),
+            ),
             None => self.each(|totals| totals.sends_without_response += 1),
         }
         self.each(|totals| totals.sends += 1);
