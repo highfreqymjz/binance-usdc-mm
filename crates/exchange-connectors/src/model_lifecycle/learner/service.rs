@@ -140,17 +140,30 @@ impl Cohort {
     }
 
     /// The larger of the retained weights of the two copies the cohort can
-    /// publish — the shared one and its group's — each aged to `now_ns` at
-    /// its candidate's η (the lazily discounted weight of a cohort not seen
-    /// since): a copy the split has decayed is not all the cohort holds,
-    /// since a merge back publishes the shared one. The other group's copy
-    /// is not published for this member (a group without members keeps η
-    /// at zero, and would hold every cohort forever).
+    /// publish — the shared one and its group's — each aged to `now_ns`
+    /// (the lazily discounted weight of a cohort not seen since): a copy the
+    /// split has decayed is not all the cohort holds, since a merge back
+    /// publishes the shared one. A copy ages at its candidate's η; a group
+    /// that has never learned has no η of its own (it holds the zero it
+    /// began at, which would keep every cohort forever), so its copy ages
+    /// at the shared η. The other group's copy is not published for this
+    /// member.
     fn aged(&self, now_ns: u64, forgetting: &Forgetting) -> f64 {
         let seconds = now_ns.saturating_sub(self.last_ns) as f64 / 1e9;
         [SHARED, forgetting.group(member_key(self.condition))].into_iter()
-            .map(|candidate| self.retained(candidate).value * forgetting.rho(candidate, seconds))
+            .map(|candidate| {
+                let rate = if forgetting.learned(candidate) { candidate } else { SHARED };
+                self.retained(candidate).value * forgetting.rho(rate, seconds)
+            })
             .fold(0.0, f64::max)
+    }
+
+    /// Whether the cohort's aged weight cannot fall: its shared η and the η
+    /// its group's copy ages at are both zero.
+    fn undecaying(&self, forgetting: &Forgetting) -> bool {
+        let group = forgetting.group(member_key(self.condition));
+        let rate = if forgetting.learned(group) { group } else { SHARED };
+        forgetting.per_second(SHARED) == 0.0 && forgetting.per_second(rate) == 0.0
     }
 
     /// Heap bytes this cohort holds behind its slot in the cohorts vector,
@@ -427,6 +440,7 @@ impl ServiceCalibration {
             single_pass: self.single_pass,
             evicted: self.evicted,
             evicted_observations: self.evicted_observations,
+            undecaying: self.cohorts.iter().filter(|cohort| cohort.undecaying(forgetting)).count(),
             largest_resolution: self.cohorts.iter().map(|cohort| Self::published(cohort, forgetting))
                 .filter(|fit| fit.identified).filter_map(|fit| fit.resolution).fold(0.0, f64::max),
         }
@@ -533,9 +547,13 @@ impl ServiceCalibration {
         // halvings binary64 allows. Each copy of the queue block does both,
         // and at least one EM pass.
         const HALVINGS: usize = f64::MANTISSA_DIGITS as usize + 1023;
-        let forward = pass.zip(build).and_then(|(pass, build)| {
+        // The block's boundary is chosen on the label (`ForgettingRate`):
+        // its members sorted and scanned, m(⌈log₂ m⌉ + 1) for m members.
+        let members = forgetting.members().len().saturating_add(usize::from(key.is_err()));
+        let boundary = members.checked_mul(members.checked_next_power_of_two().map_or(usize::BITS, |power| power.trailing_zeros()) as usize + 1);
+        let forward = pass.zip(build).zip(boundary).and_then(|((pass, build), boundary)| {
             pass.checked_add((n as usize + 1 + likelihood.len()).checked_mul(HALVINGS)?)?
-                .checked_mul(CANDIDATES)?.checked_add(build)
+                .checked_mul(CANDIDATES)?.checked_add(build)?.checked_add(boundary)
         });
         let admitted = pass.zip(forward).filter(|&(pass, forward)| pass > 0
             && pass.checked_mul(CANDIDATES).and_then(|passes| forward.checked_add(passes)).is_some_and(|total| total <= work_limit));
@@ -767,6 +785,9 @@ pub(super) struct ServiceStatus {
     single_pass: u64,
     evicted: u64,
     evicted_observations: u64,
+    /// Cohorts whose aged weight cannot fall (shared η and their copy's
+    /// η both zero): the memory budget cannot evict them for a newcomer.
+    undecaying: usize,
     /// The largest EM stop resolution among published rows, in p.
     largest_resolution: f64,
 }
@@ -1063,28 +1084,53 @@ mod tests {
         assert_eq!(calibration.law(&forgetting).rows[0].condition, a);
     }
 
-    /// A cohort is judged by every copy it can publish: with the shared η
-    /// at 1/s and its group's at zero, a cohort of 50 observations unseen
-    /// for 60 s has decayed in the shared copy (50e^{−60}) but holds 50 in
-    /// its group's, so a new condition's single observation that would need
-    /// its room is refused.
+    /// A cohort is judged by every copy it can publish: with its group's η
+    /// learned at 1/s and the shared η at zero, a cohort of 50 observations
+    /// unseen for 60 s has decayed in its group's copy (50e^{−60}) but
+    /// holds 50 in the shared one a merge back publishes, so a new
+    /// condition's single observation that would need its room is refused.
     #[test]
     fn a_cohort_decayed_in_one_copy_is_kept_for_the_other() {
         let mut forgetting = Forgetting::default();
-        forgetting.register(SHARED, 0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
-        forgetting.learn(0, 0, [Some(CandidateLabel { gradient: -1.0, information: 1.0, loss: &|step| -step }), None, None]);
-        assert_eq!((forgetting.per_second(SHARED), forgetting.per_second(FAST)), (1.0, 0.0));
+        forgetting.register(FAST, 0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
+        forgetting.learn(0, 0, [None, Some(CandidateLabel { gradient: -1.0, information: 1.0, loss: &|step| -step }), None]);
+        assert_eq!((forgetting.per_second(SHARED), forgetting.per_second(FAST)), (0.0, 1.0));
         forgetting.retire(0);
-        let front = QueueBelief::point(0);
-        let (a, c) = (at(4), at(6));
-        let mut calibration = ServiceCalibration::default();
-        // All at one instant: no elapsed time, so no η moves.
-        for k in 0..50u64 {
-            calibration.observe(a, 1 + k % 2, &front, 0, &mut forgetting, LIMITS.0, LIMITS.1);
-        }
-        let held = 2 * (calibration.cohorts.capacity() * SLOT + calibration.cohorts[0].heap_bytes().unwrap() + MEMBER);
-        calibration.observe(c, 1, &front, 60_000_000_000, &mut forgetting, LIMITS.0, held);
+        let (calibration, ..) = crowd(&mut forgetting);
         assert_eq!((calibration.evicted, calibration.resource_omissions), (0, 1));
         assert_eq!(calibration.cohorts.len(), 1);
     }
+
+    /// A group that never learned has no η of its own: its copy ages at the
+    /// shared η (1/s here), so the cohort of 50 observations unseen for 60 s
+    /// holds 50e^{−60} and gives its room to the new condition.
+    #[test]
+    fn a_group_that_never_learned_ages_at_the_shared_eta() {
+        let mut forgetting = Forgetting::default();
+        forgetting.register(SHARED, 0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
+        forgetting.learn(0, 0, [Some(CandidateLabel { gradient: -1.0, information: 1.0, loss: &|step| -step }), None, None]);
+        assert!(!forgetting.learned(FAST));
+        forgetting.retire(0);
+        let (calibration, a, c) = crowd(&mut forgetting);
+        assert_eq!(calibration.evicted, 1);
+        let conditions: Vec<ServiceCondition> = calibration.cohorts.iter().map(|cohort| cohort.condition).collect();
+        assert_eq!(conditions, vec![c]);
+        assert!(!forgetting.members().contains_key(&member_key(a)));
+    }
+
+    /// Condition A with 50 observations at 0 s (no elapsed time, so no η
+    /// moves), then condition C once at 60 s with the budget A alone fills.
+    fn crowd(forgetting: &mut Forgetting) -> (ServiceCalibration, ServiceCondition, ServiceCondition) {
+        let front = QueueBelief::point(0);
+        let (a, c) = (at(4), at(6));
+        let mut calibration = ServiceCalibration::default();
+        for k in 0..50u64 {
+            calibration.observe(a, 1 + k % 2, &front, 0, forgetting, LIMITS.0, LIMITS.1);
+        }
+        let held = 2 * (calibration.cohorts.capacity() * SLOT + calibration.cohorts[0].heap_bytes().unwrap() + MEMBER);
+        // C's slot, member and row on top of what A holds: room only if A goes.
+        calibration.observe(c, 1, &front, 60_000_000_000, forgetting, LIMITS.0, held + 2 * (SLOT + MEMBER));
+        (calibration, a, c)
+    }
+
 }
