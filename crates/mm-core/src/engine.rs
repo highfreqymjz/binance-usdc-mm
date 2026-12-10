@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 191;
+pub const STATE_VERSION: u32 = 192;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3241,7 +3241,7 @@ impl State {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                 funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-                domain, reference: self.previous_reference(model, tick, partition)?,
+                domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
                 comparisons: &comparisons.points,
             };
             let published = if finest {
@@ -3306,7 +3306,7 @@ impl State {
                     law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                     exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                     funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-                    domain, reference: incumbent.table.reference_policy(),
+                    domain, depth_law: law.queue, reference: incumbent.table.reference_policy(),
                     comparisons: &[],
                 };
                 let Some(evidence) = incumbent.solve.published.refresh_evidence(&inputs, now_ns, work)? else {
@@ -6483,8 +6483,9 @@ impl State {
         {
             return;
         }
-        // A cut with a position is valued at the Official Mark (§17
-        // 信息与账务); a flat cut is the case without a position value.
+        // A cut with a position is valued at the Official Mark (final
+        // design §2: M 仅账务、保证金、Funding); a flat cut is the case
+        // without a position value.
         let Some(wealth) = self.marked_trading_wealth(snapshot.completed_ns) else { return };
         let Some(cut_wealth) = wealth.trading_wealth_18() else { return };
         let Ok((ledger_cash_18, factor)) = self.ledger.exact_cash_ratio(snapshot.money_decimals) else { return };
@@ -6957,8 +6958,8 @@ impl State {
     /// The single entry of a committed record (live commit and journal
     /// replay alike, so a restart rebuilds the same state): the event's own
     /// transitions, with every fact and nested event it carries, then the
-    /// state derived from the committed facts, once (final design §4 K0,
-    /// §16.3: each real event updates the state once).
+    /// state derived from the committed facts, once (final design §6.1
+    /// `core.update_once`, §7: 事件解码/事实只处理一次).
     fn apply_committed(&mut self, event: &Event) -> Result<()> {
         self.settled_native_terminals.clear();
         if let Event::CalibrationIndexBudget { bytes_per_index } = event {

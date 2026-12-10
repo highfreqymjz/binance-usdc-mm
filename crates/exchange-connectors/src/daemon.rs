@@ -593,12 +593,14 @@ pub fn validate_execution_freshness(
 ///   refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
 ///   most once per `refresh_ms`, a full cycle (without the commission read)
 ///   at most once per `full_spacing_ms` and the commission read at most
-///   once per `commission_refresh_ms`. With the deadman renewals they may
-///   take at most three quarters of every configured budget dimension they
-///   are charged to, leaving the rest to orders and cancels; a cycle that
-///   waits for budget runs past `maximum_cycle_ms` and is abandoned.
-/// - The same load, at the venue's documented per-endpoint costs, fits in
-///   three quarters of the Binance USD-M request-weight pool (`binance_request_load::check`):
+///   once per `commission_refresh_ms`. With the deadman renewals they must
+///   leave every configured budget dimension they are charged to its
+///   standing reserve (`binance_request_load::standing_reserve`: the
+///   bounded protective continuation and the command connection's cancels,
+///   identity checks and setup); a cycle that waits for budget runs past
+///   `maximum_cycle_ms` and is abandoned.
+/// - The same load, at the venue's documented per-endpoint costs, leaves the
+///   Binance USD-M request-weight pool the same reserve (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
 pub fn validate_execution_timing(
@@ -680,9 +682,10 @@ pub fn validate_execution_timing(
         }
     }
     let interval = Some(core.safety_policy.renewal_interval_ms());
-    let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits)?;
+    let reserve = crate::binance_request_load::standing_reserve(core, &core.requests)?;
+    let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits, &reserve)?;
     crate::binance_request_load::check_scheduler(&config.binding, recovery, interval, &pools)?;
-    crate::binance_request_load::check_ws_light(recovery, &core.requests.budget.limits)?;
+    crate::binance_request_load::check_ws_light(recovery, &core.requests.budget.limits, &reserve)?;
     // (what, queries each, period): the cycles that start at most once per
     // period.
     let binding = &config.binding;
@@ -763,11 +766,13 @@ pub fn validate_execution_timing(
             .checked_mul(renewals)
             .ok_or("deadman cost overflow")?;
         let load = reads.saturating_add(deadman);
-        if load > limit.capacity / 4 * 3 {
+        let reserved = reserve.get(dimension).copied().unwrap_or(0);
+        let allowed = crate::binance_request_load::background_allowance(limit.capacity, reserved);
+        if load > allowed {
             return Err(format!(
                 "execution.recovery.refresh_ms ({}) against budget {dimension} ({} per {} ms): \
-                 {} and {renewals} deadman renewals ({deadman}) take {load}, more than three \
-                 quarters",
+                 {} and {renewals} deadman renewals ({deadman}) take {load}, more than the \
+                 {allowed} left after the standing reserve ({reserved})",
                 recovery.refresh_ms,
                 limit.capacity,
                 limit.window_ms,
@@ -776,6 +781,21 @@ pub fn validate_execution_timing(
         }
     }
     Ok(())
+}
+/// A private user-data event's exchange event time → its local receipt
+/// (#408 私有回报延迟), as [lower, upper] ns: the exchange time is placed on
+/// the local monotonic clock by the server clock proof in force
+/// (`AuthorityObservation::exchange_transaction_time_range`, which also
+/// caps it at the receipt). None without a valid, unfaulted proof covering
+/// the receipt: the two clocks are never mixed without one.
+fn private_report_delay_ns(state: &mm_core::engine::State, event_ms: u64, receive_ns: u64) -> Option<[u64; 2]> {
+    const ENDPOINT: &str = "/fapi/v1/time";
+    if state.authority_faults.contains_key(ENDPOINT) {
+        return None;
+    }
+    let (lower, upper) = state.authority_sources.get(ENDPOINT)?
+        .exchange_transaction_time_range(event_ms, receive_ns)?;
+    Some([receive_ns.checked_sub(upper)?, receive_ns.checked_sub(lower)?])
 }
 /// Binance closes a connection that sends no ping for a minute.
 const BINANCE_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
@@ -1236,7 +1256,8 @@ pub(crate) fn run_stoppable(
     engine.set_checkpoint_policy(CheckpointConfig::default().policy())?;
     engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
-    // What this run is, before anything it decides or books (R3 §17).
+    // What this run is, before anything it decides or books (final design
+    // §6.2 身份与发布: traceable to the source, build and configuration).
     engine.apply(Event::ServiceIdentity {
         source_commit: crate::SOURCE_COMMIT.to_owned(),
         source_clean: crate::SOURCE_CLEAN,
@@ -2104,16 +2125,24 @@ pub(crate) fn run_stoppable(
                                     record.sampled_receive_ns,
                                 )
                                 .map(|_| ()),
-                            stream::Body::Private(evidence) => session
-                                .private_decoded_at(
-                                    &mut engine,
-                                    *evidence,
-                                    record.receive_ns,
-                                    now,
-                                    record.wall_time_ns,
-                                    Some(record.connection),
-                                )
-                                .map(|_| ()),
+                            stream::Body::Private(evidence) => {
+                                if let Some([lower, upper]) = (*evidence).as_ref().ok().and_then(|evidence| evidence.event_ms).and_then(|event_ms| {
+                                    private_report_delay_ns(engine.state(), event_ms, record.receive_ns)
+                                }) {
+                                    latency.record(Stage::PrivateEventToReceiveLower, lower);
+                                    latency.record(Stage::PrivateEventToReceiveUpper, upper);
+                                }
+                                session
+                                    .private_decoded_at(
+                                        &mut engine,
+                                        *evidence,
+                                        record.receive_ns,
+                                        now,
+                                        record.wall_time_ns,
+                                        Some(record.connection),
+                                    )
+                                    .map(|_| ())
+                            }
                         };
                         let apply_ns = u64::try_from(applying.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         latency.record(Stage::SessionApply, apply_ns);
