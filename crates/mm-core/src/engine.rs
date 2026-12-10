@@ -1137,11 +1137,76 @@ impl PendingCommandIndex {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OwnDisplay {
     side: i64,
-    prices: Vec<i64>,
+    prices: OwnPrices,
     size: i128,
+}
+
+/// The distinct prices (atoms) one own obligation may execute at, ascending:
+/// its own and, while an amendment is unresolved, the amendment's new and
+/// previous prices (`State::own_displayed_contribution`). An order has at
+/// most one command pending, so at most three; held inline (no allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OwnPrices {
+    len: u8,
+    prices: [i64; 3],
+}
+
+impl OwnPrices {
+    fn one(price: i64) -> Self {
+        Self { len: 1, prices: [price, 0, 0] }
+    }
+
+    fn insert(&mut self, price: i64) -> Result<()> {
+        let len = usize::from(self.len);
+        let at = match self.prices[..len].binary_search(&price) {
+            Ok(_) => return Ok(()),
+            Err(at) => at,
+        };
+        if len == self.prices.len() {
+            return Err("own obligation has more than three prices".into());
+        }
+        self.prices.copy_within(at..len, at + 1);
+        self.prices[at] = price;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn iter(&self) -> impl Iterator<Item = i64> + '_ {
+        self.prices[..usize::from(self.len)].iter().copied()
+    }
+}
+
+/// The own executable obligations a risk or quote check reads: the state's
+/// (`base`, `State::execution_obligations`) with a candidate plan's prepared
+/// commands over them (`overlay`: the obligation of each order the plan
+/// posts or amends once its command is prepared; one entry per order). The
+/// legal domain of a live decision reads the state as preparing the plan
+/// would leave it without copying the state (`State::check_live_plan`).
+#[derive(Clone, Copy)]
+struct Obligations<'a> {
+    base: &'a BTreeMap<u64, OwnDisplay>,
+    overlay: &'a [(u64, OwnDisplay)],
+}
+
+impl<'a> Obligations<'a> {
+    fn of(base: &'a BTreeMap<u64, OwnDisplay>) -> Self {
+        Self { base, overlay: &[] }
+    }
+
+    fn iter(self) -> impl Iterator<Item = (u64, &'a OwnDisplay)> {
+        let overlay = self.overlay;
+        self.base.iter()
+            .filter(move |(id, _)| !overlay.iter().any(|(touched, _)| touched == *id))
+            .map(|(&id, display)| (id, display))
+            .chain(overlay.iter().map(|(id, display)| (*id, display)))
+    }
+
+    fn len(self) -> usize {
+        self.iter().count()
+    }
 }
 
 /// What the market covariates were last observed on (`State::refresh_market`):
@@ -1182,7 +1247,7 @@ impl OwnDisplayedIndex {
         let totals = Arc::make_mut(&mut self.totals);
         if let Some(previous) = self.orders.remove(&id) {
             self.remaining_by_side[usize::from(previous.side < 0)] -= previous.size;
-            for price in previous.prices {
+            for price in previous.prices.iter() {
                 let key = (previous.side, price);
                 let size = totals.get_mut(&key).ok_or("missing own displayed level")?;
                 *size = size.checked_sub(previous.size).ok_or("own displayed size overflow")?;
@@ -1194,7 +1259,7 @@ impl OwnDisplayedIndex {
         if let Some(next) = next {
             let remaining = &mut self.remaining_by_side[usize::from(next.side < 0)];
             *remaining = remaining.checked_add(next.size).ok_or("own remaining quantity overflow")?;
-            for &price in &next.prices {
+            for price in next.prices.iter() {
                 let size = totals.entry((next.side, price)).or_default();
                 *size = size.saturating_add(next.size);
             }
@@ -2301,16 +2366,34 @@ impl State {
             .map_err(Clone::clone)
     }
 
+    /// The obligation an own order holds: its remaining bound at its price
+    /// and, while an amendment is unresolved, also at the amendment's new
+    /// and previous prices (`amend`, atoms). None when nothing of it can
+    /// execute. The one rule of the Core's index and of a prepared plan's
+    /// orders (`check_live_plan`).
+    fn display_of(managed: &ManagedOrder, amend: Option<(i64, i64)>) -> Result<Option<OwnDisplay>> {
+        let order = &managed.order;
+        let size = i128::from(order.remaining_bound());
+        if order.terminal || size == 0 {
+            return Ok(None);
+        }
+        let mut prices = OwnPrices::one(managed.price);
+        if let Some((new, previous)) = amend {
+            prices.insert(new)?;
+            prices.insert(previous)?;
+        }
+        Ok(Some(OwnDisplay { side: order.side, prices, size }))
+    }
+
     fn own_displayed_contribution(&self, id: u64) -> Result<Option<OwnDisplay>> {
         let Some(managed) = self.orders.get(&id).filter(|managed| !managed.order.terminal) else {
             return Ok(None);
         };
         let order = &managed.order;
-        let size = i128::from(order.remaining_bound());
-        if size == 0 {
+        if order.remaining_bound() == 0 {
             return Ok(None);
         }
-        let mut prices = BTreeSet::from([managed.price]);
+        let mut amend = None;
         if matches!(order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. }) {
             let (_, intent) = self
                 .pending_commands_for_order(id)
@@ -2324,17 +2407,15 @@ impl State {
                 })
                 .ok_or("unresolved amend lacks price evidence")?;
             if let Action::Amend { price, .. } = &intent.command.action {
-                prices.insert(
+                amend = Some((
                     price
                         .checked_mul(self.config.contract.units().tick)
                         .ok_or("amend price overflow")?,
-                );
-                prices.insert(
                     intent.previous_price.ok_or("unresolved amend lacks previous price")?,
-                );
+                ));
             }
         }
-        Ok(Some(OwnDisplay { side: order.side, prices: prices.into_iter().collect(), size }))
+        Self::display_of(managed, amend)
     }
 
     pub(crate) fn check_risk_horizon(&self, now: u64) -> Result<()> {
@@ -2352,10 +2433,9 @@ impl State {
     }
     /// Prefix exposure and visible exit liquidity need no private balance.
     /// They do not establish margin, reconciliation or whole-path safety.
-    fn check_prefix_exposure(&self, obligations: &BTreeMap<u64, OwnDisplay>) -> Result<((i64, i64), i64)> {
+    fn check_prefix_exposure(&self, obligations: Obligations<'_>, active: usize) -> Result<((i64, i64), i64)> {
         let mandate = &self.config.mandate;
-        let active = self.active_orders();
-        if active.len().max(obligations.len()) > self.config.maximum_orders {
+        if active.max(obligations.len()) > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
         }
         let (low, high) = self.reachable_inventory_from(obligations)?;
@@ -2388,7 +2468,7 @@ impl State {
                 Action::Post { key, side, price, lots } if !self.orders.contains_key(&key.id) => {
                     let (price, quantity) = self.units(*price, *lots)?;
                     obligations.insert(key.id, OwnDisplay {
-                        side: i64::from(*side), prices: vec![price], size: i128::from(quantity),
+                        side: i64::from(*side), prices: OwnPrices::one(price), size: i128::from(quantity),
                     });
                 }
                 Action::Amend { key, price, total_lots, .. } => {
@@ -2397,12 +2477,12 @@ impl State {
                     let (price, total) = self.units(*price, *total_lots)?;
                     let residual = total.checked_sub(managed.order.filled).ok_or("pending residual overflow")?.max(0);
                     let display = obligations.entry(key.id).or_insert_with(|| OwnDisplay {
-                        side: managed.order.side, prices: vec![managed.price], size: 0,
+                        side: managed.order.side, prices: OwnPrices::one(managed.price), size: 0,
                     });
                     display.size = display.size.max(i128::from(residual));
-                    if !display.prices.contains(&price) { display.prices.push(price); }
+                    display.prices.insert(price)?;
                     if let Some(previous) = intent.previous_price {
-                        if !display.prices.contains(&previous) { display.prices.push(previous); }
+                        display.prices.insert(previous)?;
                     }
                 }
                 _ => {}
@@ -2411,10 +2491,10 @@ impl State {
         Ok(obligations)
     }
 
-    fn reachable_inventory_from(&self, obligations: &BTreeMap<u64, OwnDisplay>) -> Result<(i64, i64)> {
+    fn reachable_inventory_from(&self, obligations: Obligations<'_>) -> Result<(i64, i64)> {
         let mut buy = 0i128;
         let mut sell = 0i128;
-        for display in obligations.values() {
+        for (_, display) in obligations.iter() {
             let total = if display.side > 0 { &mut buy } else { &mut sell };
             *total = total.checked_add(display.size).ok_or("exposure overflow")?;
         }
@@ -2975,17 +3055,17 @@ impl State {
         &self,
         health: &AccountHealth,
         now: u64,
-        obligations: &BTreeMap<u64, OwnDisplay>,
+        obligations: Obligations<'_>,
     ) -> Result<(AccountMargin, i64)> {
         let contract = &self.config.contract;
         let mut margin =
             AccountMargin::at_position(health, self.ledger.position, &self.config.mandate);
         let mut worst_price = health.mark_price;
-        for (&id, display) in obligations {
+        for (id, display) in obligations.iter() {
             let reduce_only = self.orders.get(&id).is_some_and(|order| order.reduce_only);
             let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
             let mut fee = 0;
-            for &open_price in &display.prices {
+            for open_price in display.prices.iter() {
                 worst_price = worst_price.max(open_price);
                 let mut price = open_price;
                 if reduce_only && !matches!(self.commands.get(&id).map(|intent| &intent.command.action),
@@ -3000,10 +3080,10 @@ impl State {
 
     fn control_account_cut(&self, now_ns: u64) -> Result<ControlAccountCut> {
         let obligations = self.execution_obligations()?;
-        let reachable = self.reachable_inventory_from(&obligations)?;
+        let reachable = self.reachable_inventory_from(Obligations::of(&obligations))?;
         let funded_account = if self.health.is_some() {
             let health = self.marked(self.reconciled(now_ns)?)?;
-            let (margin, price) = self.funded_margin_and_price_from(&health, now_ns, &obligations)?;
+            let (margin, price) = self.funded_margin_and_price_from(&health, now_ns, Obligations::of(&obligations))?;
             Some((health, margin, price))
         } else {
             None
@@ -3013,41 +3093,44 @@ impl State {
 
     pub fn check_risk(&self, now: u64) -> Result<()> {
         let obligations = self.execution_obligations()?;
-        self.check_risk_from(now, &obligations)
+        self.check_risk_from(now, Obligations::of(&obligations), self.active_orders().len())
     }
 
-    fn check_risk_from(&self, now: u64, obligations: &BTreeMap<u64, OwnDisplay>) -> Result<()> {
+    /// The risk gate (§6.1) on `obligations` with `active` own orders.
+    fn check_risk_from(&self, now: u64, obligations: Obligations<'_>, active: usize) -> Result<()> {
+        self.check_risk_at(&self.risk_cut(now)?, now, obligations, active)
+    }
+
+    /// The candidate-independent part of the risk gate at `now`: the
+    /// mandate and horizon, the marked account and the funded-exposure base
+    /// at the held position. Built once per decision; a candidate adds only
+    /// its obligations (`check_risk_at`).
+    fn risk_cut(&self, now: u64) -> Result<RiskCut> {
         self.check_risk_horizon(now)?;
-        let h = self.marked(self.healthy(now)?)?;
-        let (reachable, gross) = self.check_prefix_exposure(obligations)?;
-        let (funding, price) = self.funded_margin_and_price_from(&h, now, obligations)?;
-        self.check_funded_exposure(now, &h, self.ledger.position, reachable, gross, funding, price,
-            obligations.iter().map(|(&id, order)| (id, order)))
+        let health = self.marked(self.healthy(now)?)?;
+        let base = self.funded_exposure_base(now, &health, self.ledger.position)?;
+        Ok(RiskCut { health, base })
+    }
+
+    /// The risk gate on `obligations` with `active` own orders, from its
+    /// cut: prefix exposure, funded margin, and the funded-exposure base
+    /// with every obligation added (margin, fee reserve, the authorized
+    /// stress loss). Reads the obligations in place; allocates nothing.
+    fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<()> {
+        let (reachable, gross) = self.check_prefix_exposure(obligations, active)?;
+        let (funding, price) = self.funded_margin_and_price_from(&cut.health, now, obligations)?;
+        let mut base = cut.base;
+        for (id, display) in obligations.iter() {
+            base.add_obligation(self, now, id, display)?;
+        }
+        base.check(self, now, &cut.health, reachable, gross, funding, price)
     }
 
     fn check_maker_send_risk(&self, action: &Action, now_ns: u64) -> Result<()> {
         let obligations = self.execution_obligations()?;
-        self.check_risk_from(now_ns, &obligations)?;
-        self.quote_gate_for_model(action, now_ns, self.model.as_deref(), Some(&obligations))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn check_funded_exposure<'a>(
-        &self,
-        now: u64,
-        health: &AccountHealth,
-        position: i64,
-        bounds: (i64, i64),
-        gross: i64,
-        funding: AccountMargin,
-        price: i64,
-        obligations: impl Iterator<Item = (u64, &'a OwnDisplay)>,
-    ) -> Result<()> {
-        let mut base = self.funded_exposure_base(now, health, position)?;
-        for (id, display) in obligations {
-            base.add_obligation(self, now, id, display)?;
-        }
-        base.check(self, now, health, bounds, gross, funding, price)
+        let obligations = Obligations::of(&obligations);
+        self.check_risk_from(now_ns, obligations, self.active_orders().len())?;
+        self.quote_gate_for_model(action, now_ns, self.model.as_deref(), Some(obligations))
     }
 
     /// The candidate-independent part of the funded-exposure gate at one
@@ -3589,7 +3672,7 @@ impl State {
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
-    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64) -> Result<()> {
+    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64, overlay: &[(u64, OwnDisplay)]) -> Result<()> {
         let support = &model.support;
         let (kind, lots) = match action {
             Action::Post { lots, .. } => ("post", *lots),
@@ -3606,7 +3689,7 @@ impl State {
         {
             return Err("reference market ticker outside the model freshness".into());
         }
-        let touch = self.external_touch()?;
+        let touch = self.external_touch_with(overlay)?;
         let spread = touch.spread_ticks();
         if spread < support.minimum_spread_ticks || spread > support.maximum_spread_ticks {
             return Err("OutOfDomain: spread outside the model support".into());
@@ -3638,13 +3721,32 @@ impl State {
 
     /// The external touch of the canonical book at the latest official mark.
     pub fn external_touch(&self) -> Result<Touch> {
+        self.external_touch_with(&[])
+    }
+
+    /// The external touch with the obligations of a prepared plan's orders
+    /// (`overlay`, by order id) displayed in place of the index's: the
+    /// touch the send boundary reads once the plan is prepared.
+    fn external_touch_with(&self, overlay: &[(u64, OwnDisplay)]) -> Result<Touch> {
         let units = self.config.contract.units();
         let mark = self
             .official_mark
             .as_ref()
             .ok_or("official mark evidence missing")?;
-        let own = self.own_displayed_bounds()?;
-        Touch::of_book(&self.book, own, mark, units.tick, units.lot)
+        let index = self.own_displayed_index()?;
+        let at = |display: &OwnDisplay, side: i64, price: i64| -> i128 {
+            if display.side == side && display.prices.iter().any(|own| own == price) { display.size } else { 0 }
+        };
+        Touch::of_book_with(&self.book, |side, price| {
+            let mut own = index.totals.get(&(side, price)).copied().unwrap_or(0);
+            for (id, display) in overlay {
+                if let Some(displayed) = index.orders.get(id) {
+                    own -= at(displayed, side, price);
+                }
+                own += at(display, side, price);
+            }
+            own
+        }, mark, units.tick, units.lot)
     }
     /// Everything the controller reads at `now_ns`, from committed facts.
     pub fn control_inputs(&self, now_ns: u64) -> Result<ControlInputs<'_>> {
@@ -4068,33 +4170,15 @@ impl State {
             // relevant event supersedes it earlier. Certificate, send limit,
             // labels and compute budget all use this.
             let review_ns = self.market_applicable_until_ns(model).min(deadline);
+            // The legal domain's candidate-independent parts, once per
+            // decision (`check_live_plan`).
+            let risk = self.risk_cut(now_ns);
+            let overlay = std::cell::RefCell::new(Vec::with_capacity(self.config.maximum_commands));
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
-                |plan, review_ns, _work| {
-                    if plan.commands.is_empty() {
-                        return Err("live plan has no executable command".into());
-                    }
-                    for command in &plan.commands {
-                        if matches!(command.action, Action::Post { .. } | Action::Amend { .. })
-                            && self.config.mandate.operating.is_none()
-                        {
-                            return Err("ordinary risk requires operating authorization".into());
-                        }
-                        self.quote_gate_for_model(
-                            &command.action,
-                            now_ns,
-                            Some(model),
-                            Some(&account.obligations),
-                        )?;
-                    }
-                    let preview = self.preview_plan(plan, now_ns, review_ns)?;
-                    if plan.commands.iter().any(|command| preview.commands.get(&command.id)
-                        .is_none_or(|intent| intent.status != CommandStatus::Prepared))
-                    {
-                        return Err("candidate command could not activate under current order obligations".into());
-                    }
-                    Ok(())
-                },
+                |plan, review_ns, work| self.check_live_plan(
+                    plan, now_ns, review_ns, model, &account.obligations, &risk, &mut overlay.borrow_mut(), work,
+                ),
             )?;
             (decision, working_cut)
         };
@@ -4830,29 +4914,7 @@ impl State {
                     if certificate.risk_increasing != risk_increasing {
                         return Err("economic certificate misclassifies command risk".into());
                     }
-                    // Any joint plan of the Core's legal domain: at most one
-                    // ordinary command per side (Post, Cancel or Amend, in any
-                    // combination with the other side's, or Keep there). A
-                    // reduction is protective, never an economic quote.
-                    let mut sides = [false; 2];
-                    for command in &record.plan.commands {
-                        let side = match &command.action {
-                            Action::Post { side, .. } => i64::from(*side),
-                            Action::Cancel { key } | Action::Amend { key, .. } => self.orders.get(&key.id)
-                                .ok_or("economic command targets an unknown order")?.order.side.into(),
-                            Action::Reduce { .. } => {
-                                return Err("economic quote plan has a protective reduction".into());
-                            }
-                        };
-                        let slot = match side {
-                            1 => 0,
-                            -1 => 1,
-                            _ => return Err("economic command has an invalid side".into()),
-                        };
-                        if std::mem::replace(&mut sides[slot], true) {
-                            return Err("economic quote plan has more than one command on a side".into());
-                        }
-                    }
+                    self.check_economic_sides(&record.plan)?;
                     let protective = record.plan.commands.len() == 1
                         && matches!(record.plan.commands[0].action, Action::Cancel { .. })
                         && record.decision.protective_cancel_matches(chosen);
@@ -4927,12 +4989,12 @@ impl State {
         action: &Action,
         now_ns: u64,
         model: Option<&Model>,
-        obligations: Option<&BTreeMap<u64, OwnDisplay>>,
+        obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
             let model = model.ok_or("OutOfDomain: no model declares a support")?;
-            self.support_gate(model, action, now_ns)?;
+            self.support_gate(model, action, now_ns, obligations.map_or(&[][..], |obligations| obligations.overlay))?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
@@ -4949,7 +5011,9 @@ impl State {
     /// Exchange capacities are upper bounds on the configured local budget.
     /// Refresh cannot grant a larger mandate or silently remove a dimension.
     pub(crate) fn authority_rate_gate(&self, now_ns: u64) -> Result<()> {
-        let mut kinds = vec![
+        let reduce = self.config.contract.capabilities.reduce_only_limit
+            || self.config.contract.capabilities.reduce_only_market;
+        let kinds = [
             "cancel",
             "query",
             "deadman",
@@ -4958,18 +5022,13 @@ impl State {
             "listen_key",
             "ws_connect",
             "ws_message",
-        ];
-        if self.config.contract.capabilities.reduce_only_limit
-            || self.config.contract.capabilities.reduce_only_market
-        {
-            kinds.push("reduce");
-        }
+        ].into_iter().chain(reduce.then_some("reduce"));
         let needed = |key: &String| {
             key.starts_with("x-mbx-used-weight-")
-                || kinds.iter().any(|kind| {
+                || kinds.clone().any(|kind| {
                     self.requests
                         .command_costs
-                        .get(*kind)
+                        .get(kind)
                         .and_then(|costs| costs.get(key))
                         .is_some_and(|cost| *cost > 0)
                 })
@@ -5100,7 +5159,7 @@ impl State {
         &self,
         action: &Action,
         now_ns: u64,
-        obligations: Option<&BTreeMap<u64, OwnDisplay>>,
+        obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
         let Some((side, price_ticks)) = self.quote_side_price(action)? else {
             return Ok(());
@@ -5122,11 +5181,11 @@ impl State {
             Some(obligations) => obligations,
             None => {
                 current_obligations = self.execution_obligations()?;
-                &current_obligations
+                Obligations::of(&current_obligations)
             }
         };
-        if obligations.values().any(|order| order.side != side
-            && order.prices.iter().any(|&own| if side > 0 { price >= own } else { price <= own }))
+        if obligations.iter().any(|(_, order)| order.side != side
+            && order.prices.iter().any(|own| if side > 0 { price >= own } else { price <= own }))
         { return Err("quote crosses a reachable opposite own order".into()); }
         let (bid, ask) = self.passive_touch_atoms(now_ns)?;
         if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
@@ -5184,12 +5243,139 @@ impl State {
     }
 
     /// Activate after `activate_ready` has checked current quote gates.
-    fn activate_prechecked(&mut self, intent: &Intent, now: u64) -> Result<()> {
-        if now >= intent.expires_ns {
+    /// Any joint plan of the Core's legal domain: at most one ordinary
+    /// command per side (Post, Cancel or Amend, in any combination with the
+    /// other side's, or Keep there). A reduction is protective, never an
+    /// economic quote. Checked at commit and in the live decision's legal
+    /// domain (`check_live_plan`).
+    fn check_economic_sides(&self, plan: &Plan) -> Result<()> {
+        let mut sides = [false; 2];
+        for command in &plan.commands {
+            let side = match &command.action {
+                Action::Post { side, .. } => i64::from(*side),
+                Action::Cancel { key } | Action::Amend { key, .. } => self.orders.get(&key.id)
+                    .ok_or("economic command targets an unknown order")?.order.side,
+                Action::Reduce { .. } => {
+                    return Err("economic quote plan has a protective reduction".into());
+                }
+            };
+            let slot = match side {
+                1 => 0,
+                -1 => 1,
+                _ => return Err("economic command has an invalid side".into()),
+            };
+            if std::mem::replace(&mut sides[slot], true) {
+                return Err("economic quote plan has more than one command on a side".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The live decision's legal domain for `plan` (final design §6.1):
+    /// prepared at `now` until `expires_ns`, every command activates at
+    /// once (`Prepared`), and the plan passes what the Core checks before
+    /// it sends (`check_maker_send_risk`): each Post/Amend's quote gate
+    /// (with the decision's model and the installed one) and the risk gate
+    /// (margin, fee reserve, the authorized stress loss) on the state the
+    /// whole prepared plan leaves. Read without copying the state: the
+    /// account's obligations at the cut (`base`, built once per decision)
+    /// with each prepared order's obligation over them (`overlay`, a buffer
+    /// reused by every candidate) and the cut's risk base (`risk`,
+    /// `State::risk_cut`). Allocates nothing for a legal plan. Its work is
+    /// charged to the search (`work`): one unit per obligation read, per
+    /// Post/Amend checked; exhaustion ends the search, never a refusal.
+    ///
+    /// Preparing a plan inserts all its commands before activating any, so
+    /// the activation of each already reads every plan command's
+    /// obligation (`execution_obligations` counts the pending ones at the
+    /// same prices and sizes as their activated orders): the risk gate of
+    /// the last maker activation, on the whole plan, is the strictest and
+    /// is the one checked here. A command waiting on another's
+    /// acknowledgement is not prepared at once and is refused. Commands
+    /// already waiting in the Core are left as they are: their gates only
+    /// lapse with time, so none of them activates at this cut that did not
+    /// at the Core's last event.
+    #[allow(clippy::too_many_arguments)]
+    fn check_live_plan(
+        &self, plan: &Plan, now: u64, expires_ns: u64, model: &Model,
+        base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>, overlay: &mut Vec<(u64, OwnDisplay)>,
+        work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<()> {
+        if plan.commands.is_empty() {
+            return Err("live plan has no executable command".into());
+        }
+        self.check_economic_sides(plan)?;
+        self.validate_plan_prefix(plan, now, expires_ns)?;
+        overlay.clear();
+        let mut active = self.active_orders().len();
+        let mut maker = false;
+        for command in &plan.commands {
+            if self.commands.contains_key(&command.id) {
+                return Err("duplicate core command identity".into());
+            }
+            if !command.after_ack.iter().all(|id| self.commands.get(id)
+                .is_some_and(|intent| intent.status == CommandStatus::Confirmed))
+            {
+                return Err("candidate command could not activate under current order obligations".into());
+            }
+            let order = self.activation(command, expires_ns, now, active)?;
+            let (id, amend) = match &command.action {
+                Action::Post { key, .. } => {
+                    active += 1;
+                    (key.id, None)
+                }
+                Action::Amend { key, price, .. } => {
+                    let previous = self.orders.get(&key.id).ok_or("unknown amend order")?.price;
+                    let price = price.checked_mul(self.config.contract.units().tick).ok_or("amend price overflow")?;
+                    (key.id, Some((price, previous)))
+                }
+                // A cancel leaves its order's obligation as it is until
+                // the venue answers.
+                Action::Cancel { .. } => continue,
+                Action::Reduce { .. } => return Err("economic quote plan has a protective reduction".into()),
+            };
+            if self.config.mandate.operating.is_none() {
+                return Err("ordinary risk requires operating authorization".into());
+            }
+            maker = true;
+            let display = Self::display_of(&order, amend)?.ok_or("an activated order holds no obligation")?;
+            overlay.push((id, display));
+        }
+        if !maker {
+            return Ok(());
+        }
+        let risk = risk.as_ref().map_err(Clone::clone)?;
+        let obligations = Obligations { base, overlay };
+        let makers = plan.commands.iter()
+            .filter(|command| matches!(command.action, Action::Post { .. } | Action::Amend { .. }))
+            .count();
+        work.charge(obligations.len().max(1).saturating_mul(makers))?;
+        let installed = self.model.as_deref().filter(|installed| !std::ptr::eq(*installed, model));
+        for command in &plan.commands {
+            if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+                self.quote_gate_for_model(&command.action, now, Some(model), Some(obligations))?;
+                if let Some(installed) = installed {
+                    self.quote_gate_for_model(&command.action, now, Some(installed), Some(obligations))?;
+                }
+            }
+        }
+        self.check_risk_at(risk, now, obligations, active)
+    }
+
+    /// The order activating `command` (an intent expiring at `expires_ns`)
+    /// leaves, checked at `now` against this state with `active` own
+    /// orders (the state's and the posts a plan activates before it),
+    /// without changing the state: the venue's capabilities, identities and
+    /// generations, the order's command transition and the contract limits.
+    /// A maker order's risk gate follows on the obligations it leaves. The
+    /// one activation check of `activate_prechecked` and of the live
+    /// decision's legal domain (`check_live_plan`).
+    fn activation(&self, command: &Command, expires_ns: u64, now: u64, active: usize) -> Result<ManagedOrder> {
+        if now >= expires_ns {
             return Err("unsent command expired".into());
         }
         let caps = &self.config.contract.capabilities;
-        match &intent.command.action {
+        match &command.action {
             Action::Post {
                 key,
                 side,
@@ -5197,34 +5383,30 @@ impl State {
                 lots,
             } => {
                 if !caps.post_only
-                    || self.active_orders().len() >= self.config.maximum_orders
+                    || active >= self.config.maximum_orders
                     || self.orders.contains_key(&key.id)
                 {
                     return Err("unsupported post or reused order identity".into());
                 }
                 let (price, quantity) = self.units(*price, *lots)?;
                 self.config.contract.limits.check(price, quantity, false)?;
-                self.activate_maker_order(
-                    key.id,
-                    ManagedOrder {
-                        order: Order::new(i64::from(*side), quantity)?,
-                        generation: key.generation,
-                        price,
-                        reduce_only: false,
-                    },
-                    None,
-                    now,
-                )?;
+                Ok(ManagedOrder {
+                    order: Order::new(i64::from(*side), quantity)?,
+                    generation: key.generation,
+                    price,
+                    reduce_only: false,
+                })
             }
             Action::Cancel { key } => {
                 if !caps.cancel {
                     return Err("cancel capability absent".into());
                 }
-                let order = self.orders.get_mut(&key.id).ok_or("unknown cancel order")?;
+                let mut order = self.orders.get(&key.id).ok_or("unknown cancel order")?.clone();
                 if order.generation != key.generation {
                     return Err("stale cancel generation".into());
                 }
                 order.order.begin(Pending::Cancel)?;
+                Ok(order)
             }
             Action::Amend {
                 key,
@@ -5241,22 +5423,21 @@ impl State {
                 if order.generation != key.generation || *new_generation <= key.generation {
                     return Err("stale amend generation".into());
                 }
-                let previous_price = order.price;
                 order.order.begin(Pending::Amend {
                     new_total: quantity,
                 })?;
                 // Reserve both old and prospective price until definitive outcome.
                 order.price = order.price.max(price);
-                self.activate_maker_order(key.id, order, Some((intent.command.id, previous_price)), now)?;
+                Ok(order)
             }
             Action::Reduce { side, lots, limit } => {
-                if self.orders.contains_key(&intent.command.id) {
+                if self.orders.contains_key(&command.id) {
                     return Err("reduce identity reused".into());
                 }
                 let quantity = lots
                     .checked_mul(self.config.contract.units().lot)
                     .ok_or("reduce quantity overflow")?;
-                self.check_reduce(intent.command.id, *side, quantity)?;
+                self.check_reduce(command.id, *side, quantity)?;
                 // Bookkeeping price of a market order; never sent to the venue.
                 let mark = self.latest_mark().unwrap_or(0);
                 let price = if let Some(limit) = limit {
@@ -5286,15 +5467,29 @@ impl State {
                     }
                     mark
                 };
-                self.orders.insert(
-                    intent.command.id,
-                    ManagedOrder {
-                        order: Order::new(i64::from(*side), quantity)?,
-                        generation: 0,
-                        price,
-                        reduce_only: true,
-                    },
-                );
+                Ok(ManagedOrder {
+                    order: Order::new(i64::from(*side), quantity)?,
+                    generation: 0,
+                    price,
+                    reduce_only: true,
+                })
+            }
+        }
+    }
+
+    fn activate_prechecked(&mut self, intent: &Intent, now: u64) -> Result<()> {
+        let order = self.activation(&intent.command, intent.expires_ns, now, self.active_orders().len())?;
+        match &intent.command.action {
+            Action::Post { key, .. } => self.activate_maker_order(key.id, order, None, now)?,
+            Action::Amend { key, .. } => {
+                let previous_price = self.orders.get(&key.id).ok_or("unknown amend order")?.price;
+                self.activate_maker_order(key.id, order, Some((intent.command.id, previous_price)), now)?;
+            }
+            Action::Cancel { key } => {
+                *self.orders.get_mut(&key.id).ok_or("unknown cancel order")? = order;
+            }
+            Action::Reduce { .. } => {
+                self.orders.insert(intent.command.id, order);
                 self.refresh_order_indexes(intent.command.id);
             }
         }
@@ -9271,6 +9466,56 @@ impl DecodedWalEvents {
 
 
 #[cfg(test)]
+mod obligation_view_tests {
+    use super::*;
+
+    /// An obligation's prices are a set, ascending, of at most three: its
+    /// own and an unresolved amendment's new and previous.
+    #[test]
+    fn own_prices_are_an_ascending_set_of_at_most_three() {
+        let mut prices = OwnPrices::one(101);
+        prices.insert(99).unwrap();
+        prices.insert(101).unwrap();
+        prices.insert(103).unwrap();
+        assert_eq!(prices.iter().collect::<Vec<_>>(), vec![99, 101, 103]);
+        assert!(prices.insert(100).is_err());
+        assert_eq!(prices, { let mut other = OwnPrices::one(103); other.insert(99).unwrap(); other.insert(101).unwrap(); other });
+    }
+
+    /// The view reads the base with the overlay's orders in place of
+    /// theirs and its new orders added, each once.
+    #[test]
+    fn the_overlay_replaces_and_adds_obligations() {
+        let display = |side, price, size| OwnDisplay { side, prices: OwnPrices::one(price), size };
+        let base = BTreeMap::from([(1, display(1, 100, 2)), (2, display(-1, 102, 1))]);
+        let overlay = [(2, display(-1, 103, 3)), (7, display(1, 99, 1))];
+        let view = Obligations { base: &base, overlay: &overlay };
+        let read: Vec<_> = view.iter().map(|(id, display)| (id, *display)).collect();
+        assert_eq!(read, vec![(1, display(1, 100, 2)), (2, display(-1, 103, 3)), (7, display(1, 99, 1))]);
+        assert_eq!(view.len(), 3);
+        assert_eq!(Obligations::of(&base).len(), 2);
+    }
+
+    /// A plan's DAG check: dependencies on earlier commands or known
+    /// identities only, no duplicate identity or dependency.
+    #[test]
+    fn plan_order_is_checked_in_place() {
+        let command = |id, after_ack: Vec<u64>| Command {
+            id, after_ack, action: Action::Cancel { key: OrderKey { id: 1, generation: 0 } },
+        };
+        let plan = |commands| Plan { commands };
+        let none = BTreeSet::new();
+        assert!(plan(vec![command(5, vec![]), command(6, vec![5])]).validate_after(&none).is_ok());
+        assert!(plan(vec![command(6, vec![5]), command(5, vec![])]).validate_after(&none).is_err());
+        assert!(plan(vec![command(5, vec![]), command(5, vec![])]).validate_after(&none).is_err());
+        assert!(plan(vec![command(5, vec![]), command(6, vec![5, 5])]).validate_after(&none).is_err());
+        let known = BTreeSet::from([4]);
+        assert!(plan(vec![command(6, vec![4])]).validate_after(&known).is_ok());
+        assert!(plan(vec![command(4, vec![])]).validate_after(&known).is_err());
+    }
+}
+
+#[cfg(test)]
 mod decoded_wal_tests {
     use super::*;
 
@@ -11836,8 +12081,14 @@ impl Engine {
     }
 }
 
+/// See `State::risk_cut`.
+struct RiskCut {
+    health: AccountHealth,
+    base: FundedExposureBase,
+}
+
 /// See `State::funded_exposure_base`.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct FundedExposureBase {
     wealth: i128,
     current_loss: i128,
@@ -11864,7 +12115,7 @@ impl FundedExposureBase {
         {
             let mut order_loss = 0;
             let mut order_price_loss = 0;
-            for &order_price in &display.prices {
+            for order_price in display.prices.iter() {
                 let adverse = if display.side > 0 {
                     order_price.saturating_sub(stressed_mark)
                 } else {
