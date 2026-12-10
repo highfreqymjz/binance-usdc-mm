@@ -284,6 +284,7 @@ pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
                 ("ws_command_handshake", WS_HANDSHAKE.ip_weight),
                 ("ws_command_logon", WS_SESSION_LOGON.ip_weight),
                 ("ws_order_status", WS_ORDER_STATUS.ip_weight),
+                ("ws_account_read", WS_ACCOUNT_READ),
             ]
         } else {
             continue;
@@ -722,6 +723,52 @@ pub const WS_HANDSHAKE: WsCost = WsCost { method: "handshake", ip_weight: 5 };
 /// read 2026-12-10).
 pub const WS_ORDER_STATUS: WsCost = WsCost { method: "order.status", ip_weight: 1 };
 
+/// `v2/account.status` (Account Information V2) "Weight: 5"
+/// (https://developers.binance.com/docs/derivatives/usds-margined-futures/account/websocket-api/Account-Information-V2,
+/// read 2026-12-09): the light refresh's account read, the same snapshot
+/// as REST `GET /fapi/v3/account` (`ACCOUNT`, 5 in the REST pool).
+pub const WS_ACCOUNT_STATUS: WsCost = WsCost { method: "v2/account.status", ip_weight: 5 };
+/// `v2/account.position` (Position Information V2) "Weight: 5"
+/// (https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/Position-Info-V2,
+/// read 2026-12-09): the light refresh's position read, the same rows as
+/// REST `GET /fapi/v3/positionRisk` (`POSITIONS`, 5 in the REST pool).
+pub const WS_ACCOUNT_POSITION: WsCost = WsCost { method: "v2/account.position", ip_weight: 5 };
+/// The cost of one `Kind::WsAccountRead` (`ws_account_read`): either read.
+pub const WS_ACCOUNT_READ: u64 = if WS_ACCOUNT_STATUS.ip_weight > WS_ACCOUNT_POSITION.ip_weight {
+    WS_ACCOUNT_STATUS.ip_weight
+} else {
+    WS_ACCOUNT_POSITION.ip_weight
+};
+/// The light refresh's two account reads on the command connection in
+/// every WebSocket API weight window (`WS_WEIGHT_PREFIX`) of `limits`, at
+/// most three quarters of the window as for the REST pool (`Load::allowed`):
+/// the rest is left to ordinary cancels, identity checks and connection
+/// setup. The REST load check (`check_scheduler`) keeps the same two reads
+/// in `Work::Light`: without a sending command connection the light
+/// refresh reads them over REST (`auto_recovery::Io::account_read`).
+pub fn check_ws_light(policy: &Policy, limits: &BTreeMap<String, Limit>) -> Result<()> {
+    if policy.light.is_none() {
+        return Ok(());
+    }
+    let each = WS_ACCOUNT_STATUS.ip_weight.saturating_add(WS_ACCOUNT_POSITION.ip_weight);
+    for (dimension, limit) in limits {
+        if !dimension.starts_with(WS_WEIGHT_PREFIX) {
+            continue;
+        }
+        let refreshes = per_window(limit.window_ms, policy.refresh_ms);
+        let total = refreshes.saturating_mul(each);
+        let allowed = limit.capacity / 4 * 3;
+        if total > allowed {
+            return Err(format!(
+                "execution.recovery light refreshes against the WebSocket API weight {dimension} \
+                 ({} per {} ms): {refreshes} refreshes × {each} = {total}, allowed {allowed}; \
+                 lengthen recovery.refresh_ms",
+                limit.capacity, limit.window_ms
+            ));
+        }
+    }
+    Ok(())
+}
 /// The counter dimension of one rate-limit row: REQUEST_WEIGHT rows of the
 /// WebSocket API in its own pool, ORDERS rows in the shared UID counters.
 fn ws_dimension(rate_limit_type: &str, interval: &str, interval_num: u64) -> Result<(String, u64)> {
