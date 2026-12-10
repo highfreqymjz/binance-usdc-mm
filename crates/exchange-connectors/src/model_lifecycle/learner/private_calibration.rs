@@ -1825,12 +1825,56 @@ struct ClassScores {
     corrected: ForecastErrors,
 }
 
+/// Fill forecasts of decision orders (#754): the orders whose corrected
+/// forecast was solved, those that came out Unknown by cause
+/// (`select::ForecastRefusal`: solver work or deadline, memory admission,
+/// the law), and both per ⌈log₂ L⌉ of the exact leaves L =
+/// Π (ahead + 1)(remaining + 1) of the counted orders' queue axes. The bins
+/// are a diagnostic only: nothing decides on them. Forecasts that never
+/// reached the solve (`forecast_setup_failures`) are counted apart.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForecastCounts {
+    pub(crate) orders: u64,
+    pub(crate) unknown_work: u64,
+    pub(crate) unknown_memory: u64,
+    pub(crate) unknown_law: u64,
+    /// ⌈log₂ L⌉ → [orders, Unknown].
+    pub(crate) by_leaves: BTreeMap<u32, [u64; 2]>,
+}
+
+impl ForecastCounts {
+    fn record(&mut self, outcome: &mm_core::control::select::FillForecastOutcome) {
+        use mm_core::control::select::ForecastRefusal;
+        let orders = outcome.orders.len() as u64;
+        if orders == 0 {
+            return;
+        }
+        self.orders = self.orders.saturating_add(orders);
+        let bin = u64::BITS - outcome.exact_leaves.saturating_sub(1).leading_zeros();
+        let entry = self.by_leaves.entry(bin).or_default();
+        entry[0] = entry[0].saturating_add(orders);
+        if let Some(refusal) = outcome.corrected_refusal {
+            let count = match refusal {
+                ForecastRefusal::Work => &mut self.unknown_work,
+                ForecastRefusal::Memory => &mut self.unknown_memory,
+                ForecastRefusal::Law => &mut self.unknown_law,
+            };
+            *count = count.saturating_add(orders);
+            entry[1] = entry[1].saturating_add(orders);
+        }
+    }
+}
+
 /// Every opened label ends in exactly one of `matured` (by class) or the
 /// unscored counts; `immature` is what is still open.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LabelCounts {
     opened: u64,
+    /// The decision orders whose fill forecast was solved, and the Unknown
+    /// ones by cause and by size of the exact queue leaves.
+    forecast: ForecastCounts,
     /// Decisions that chose to keep an order whose step label was still
     /// open: the same exposure, not a further independent label.
     overlapping_decisions: u64,
@@ -2604,6 +2648,7 @@ impl DecisionLabels {
             before.decision_fill_forecasts(decision, crate::model_lifecycle::resource_pressure::check_solver_memory)
         }) {
             Ok(formed) => {
+                self.counts.forecast.record(&formed);
                 if let Some(error) = formed.corrected_error {
                     self.counts.corrected_forecast_failures = self.counts.corrected_forecast_failures.saturating_add(1);
                     self.counts.last_corrected_forecast_error = Some(error);
@@ -3555,5 +3600,37 @@ mod forgetting_member_tests {
         }
         assert!(!forgetting.status().split);
         assert_eq!(forgetting.publishing(0), SHARED);
+    }
+}
+
+#[cfg(test)]
+mod forecast_count_tests {
+    use super::*;
+    use mm_core::control::select::{FillForecastOutcome, ForecastRefusal, OrderFillForecast};
+
+    fn outcome(orders: usize, leaves: u64, refusal: Option<ForecastRefusal>) -> FillForecastOutcome {
+        let order = OrderFillForecast {
+            side: 1, order_id: 1, generation: 1, price_ticks: 100, lots: 1, reference_ticks: 100.5,
+            endpoint_ns: 10, corrected: None, base: None,
+        };
+        FillForecastOutcome {
+            orders: vec![order; orders], joint: None, corrected_error: refusal.map(|_| "Unknown".to_string()),
+            base_error: None, corrected_refusal: refusal, base_refusal: None, exact_leaves: leaves,
+        }
+    }
+
+    /// Orders are counted per solve, Unknown ones by cause, both per
+    /// ⌈log₂ L⌉; a solve without orders counts nothing.
+    #[test]
+    fn forecasts_are_counted_by_cause_and_leaves() {
+        let mut counts = ForecastCounts::default();
+        counts.record(&outcome(2, 1, None));
+        counts.record(&outcome(1, 4, Some(ForecastRefusal::Memory)));
+        counts.record(&outcome(2, 5, Some(ForecastRefusal::Work)));
+        counts.record(&outcome(1, 3, Some(ForecastRefusal::Law)));
+        counts.record(&outcome(0, 9, Some(ForecastRefusal::Law)));
+        assert_eq!(counts.orders, 6);
+        assert_eq!((counts.unknown_work, counts.unknown_memory, counts.unknown_law), (2, 1, 1));
+        assert_eq!(counts.by_leaves, BTreeMap::from([(0, [2, 0]), (2, [2, 2]), (3, [2, 2])]));
     }
 }

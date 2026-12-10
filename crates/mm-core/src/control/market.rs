@@ -243,6 +243,19 @@ impl Touch {
         tick: i64,
         lot: i64,
     ) -> Result<Self> {
+        Self::of_book_with(book, |side, price| own_displayed.get(&(side, price)).copied().unwrap_or(0), mark, tick, lot)
+    }
+
+    /// `of_book` with the own displayed quantity at (side, price atoms)
+    /// read through `own` (the Core's index with a prepared plan's orders
+    /// over it, `State::external_touch_with`).
+    pub(crate) fn of_book_with(
+        book: &Book,
+        own: impl Fn(i64, i64) -> i128,
+        mark: &crate::facts::OfficialMark,
+        tick: i64,
+        lot: i64,
+    ) -> Result<Self> {
         use super::interval::Interval;
         if book.invalid.is_some() {
             return Err("canonical book invalid".into());
@@ -254,9 +267,6 @@ impl Touch {
         let (mark_numerator, mark_denominator) = mark.exact_ticks(tick)?;
         let mark_ticks = Interval::from_integer(mark_numerator)
             .div_positive(Interval::from_integer(mark_denominator))?;
-        let own = |side: i64, price: i64| -> i128 {
-            own_displayed.get(&(side, price)).copied().unwrap_or(0)
-        };
         let external = |side: i64, price: i64, quantity: i64| -> i64 {
             ((i128::from(quantity) - own(side, price)).max(0) / i128::from(lot)) as i64
         };
