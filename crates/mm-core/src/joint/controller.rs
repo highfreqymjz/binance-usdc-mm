@@ -26,18 +26,10 @@ pub fn fingerprint(value: &impl Serialize) -> Result<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReferenceMarket {
-    pub symbol: String,
-    pub units: crate::rules::Units,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub venue: String,
     pub account: String,
     pub instrument: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reference_market: Option<ReferenceMarket>,
     pub settlement_currency: String,
     pub rules_version: u64,
     pub model_version: u64,
@@ -49,18 +41,11 @@ impl Identity {
         self.venue == other.venue
             && self.account == other.account
             && self.instrument == other.instrument
-            && self.reference_market == other.reference_market
             && self.settlement_currency == other.settlement_currency
             && self.rules_version == other.rules_version
             && self.mandate_version == other.mandate_version
     }
     pub fn validate(&self) -> Result<()> {
-        if let Some(reference) = &self.reference_market {
-            reference.units.validate()?;
-            if reference.symbol.is_empty() || reference.symbol == self.instrument {
-                return Err("invalid reference market identity".into());
-            }
-        }
         if [
             &self.venue,
             &self.account,

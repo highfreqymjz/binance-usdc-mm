@@ -1,5 +1,5 @@
 //! Official Mark evidence for margin, Funding and the forward Mark law of the
-//! joint generator (receipt pairs, price response).
+//! joint generator (the discounted receipt statistics, price response).
 //!
 //! The operating exposure is integrated against BBO midpoint changes in
 //! `reward` (final design §2: R_X only). No Mark variation is priced or
@@ -9,9 +9,15 @@ use super::model::{Watermark, is_sha256};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-/// A consecutive, source-qualified Official Mark receipt pair. Retained
-/// pairs are empirical evidence for the joint increment and interarrival
-/// law. Their extent does not certify future coverage or omitted tails.
+/// The Official-Mark conditioning coordinates: the market law's features
+/// (the intercept and `MARKET_COVARIATES`) and the two aggressor rates.
+pub const MARK_COORDINATES: usize = crate::control::model::MARKET_COVARIATES + 3;
+
+/// A consecutive, source-qualified Official Mark receipt pair: one
+/// observation of the Mark update clock and of the closing basis. The
+/// Learner takes it into the discounted statistics it publishes
+/// (`MarkUpdateStatistics`); the pairs themselves are not published.
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarkReceiptPair {
@@ -19,8 +25,6 @@ pub struct MarkReceiptPair {
     pub receive_ns: [u64; 2],
     /// Native Mark prices in units of 10^-MARK_EXACT_SCALE price atoms.
     pub exact_atoms: [i128; 2],
-    /// Intercept, primary and reference features, log(1 + bid/ask trade rates).
-    pub opening_coordinates: [f64; 5],
     /// The economic BBO (price atoms) current at the closing receipt: the
     /// Mark's basis to the BBO mid there, 2M − (bid + ask), anchors the
     /// forward Mark law of the joint generator. None where no economic
@@ -44,34 +48,43 @@ impl MarkReceiptPair {
     pub fn seconds(&self) -> f64 {
         self.receive_ns[1].saturating_sub(self.receive_ns[0]) as f64 / 1e9
     }
+}
 
-    /// The weight of each of `pairs` at forgetting rate `per_second`:
-    /// exp(−η·age), the age counted from the latest closing receipt.
-    pub fn weights(pairs: &[Self], per_second: f64) -> Vec<f64> {
-        let latest = pairs.iter().map(|pair| pair.receive_ns[1]).max().unwrap_or(0);
-        pairs.iter().map(|pair| (-per_second * latest.saturating_sub(pair.receive_ns[1]) as f64 / 1e9).exp()).collect()
-    }
+/// The Mark update law's sufficient statistics (`kernel::market_events::
+/// MarkUpdateLaw`), each pair weighted exp(−η·age) at the published
+/// forgetting rate η: the weight of the pairs, their weighted duration, the
+/// weight of each closing basis 2M − (bid + ask) (10^-MARK_EXACT_SCALE
+/// atoms), and the weight of pairs that closed without an economic BBO. A
+/// basis whose weight falls below the rounding of the pairs' weight leaves,
+/// so its size is the number of bases the retained weight holds, whatever
+/// the number of pairs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkUpdateStatistics {
+    pub weight: f64,
+    pub seconds: f64,
+    pub bases: Vec<(i128, f64)>,
+    pub without_basis: f64,
+    /// η (1/s) the weights are discounted at, learned by the Learner from
+    /// the forward log score of the law on each new pair
+    /// (`learning::ForgettingRate`).
+    pub forgetting_per_second: f64,
+    /// The record of the latest pair taken.
+    pub through_sequence: u64,
+}
 
-    pub fn validate_history(pairs: &[Self], through: u64, latest_ns: u64) -> Result<()> {
-        if pairs.iter().any(|pair| {
-                let [before, after] = pair.sequences;
-                before == 0 || before >= after || after > through
-                    || pair.receive_ns[0] > pair.receive_ns[1]
-                    || pair.receive_ns[1] > latest_ns
-                    || pair.exact_atoms.iter().any(|&price| price <= 0)
-                    || pair.opening_coordinates.iter().any(|coordinate| !coordinate.is_finite())
-                    || pair.closing_bbo_atoms.is_some_and(|[bid, ask]| bid <= 0 || ask <= bid)
-            })
-            || pairs.windows(2).any(|window| {
-                let (before, after) = (&window[0], &window[1]);
-                before.sequences[1] > after.sequences[0]
-                    || before.receive_ns[1] > after.receive_ns[0]
-                    || (before.sequences[1] == after.sequences[0]
-                        && (before.receive_ns[1] != after.receive_ns[0]
-                            || before.exact_atoms[1] != after.exact_atoms[0]))
-            })
+impl MarkUpdateStatistics {
+    pub fn validate(&self, through: u64) -> Result<()> {
+        let finite = |value: f64| value.is_finite() && value >= 0.0;
+        let based: f64 = self.bases.iter().map(|(_, weight)| weight).sum();
+        if !(finite(self.weight) && self.weight > 0.0 && finite(self.seconds) && finite(self.without_basis)
+            && finite(self.forgetting_per_second))
+            || self.bases.iter().any(|(_, weight)| !(weight.is_finite() && *weight > 0.0))
+            || self.bases.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || based + self.without_basis > self.weight * (1.0 + 64.0 * f64::EPSILON * (self.bases.len() as f64 + 2.0))
+            || self.through_sequence == 0 || self.through_sequence > through
         {
-            return Err("invalid Official Mark receipt pair history".into());
+            return Err("invalid Official Mark update statistics".into());
         }
         Ok(())
     }
@@ -89,19 +102,10 @@ pub struct OfficialMarkRiskEvidence {
     pub tick_atoms: i64,
     pub valid_from_ns: u64,
     pub operating_end_ns: u64,
-    /// Bounded observed sample at this exact publication cut.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub receipt_pairs: Vec<MarkReceiptPair>,
-    /// The forgetting rate η (1/s) the pairs are weighted at, exp(−η·age)
-    /// from the latest closing receipt (`MarkReceiptPair::weights`): learned
-    /// by the Learner from the forward log score of the Mark update law on
-    /// each new pair (`learning::ForgettingRate`), never a fixed window.
-    pub receipt_forgetting_per_second: f64,
-    /// Exact canonical depth changes observed on the public stream. These
-    /// constrain support and event ordering; they do not identify a future
-    /// transition probability or allocate a depth decrease to FIFO service.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub depth_transitions: Vec<crate::joint::response::DepthTransition>,
+    /// The Mark update law's discounted statistics at this cut; None before
+    /// the first receipt pair.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub mark_updates: Option<MarkUpdateStatistics>,
     /// Conditional price response of the market law at this cut's learned
     /// event marks (#407 K1). It applies to valuation only when
     /// `price_response_unavailable` is None; a response its prospective
@@ -137,12 +141,9 @@ impl OfficialMarkRiskEvidence {
                 return Err("Unknown: conditional price response does not cover this market or operating horizon".into());
             }
         }
-        if !(self.receipt_forgetting_per_second.is_finite() && self.receipt_forgetting_per_second >= 0.0) {
-            return Err("Official Mark receipt forgetting rate is not a rate".into());
+        if let Some(updates) = &self.mark_updates {
+            updates.validate(self.through.sequence)?;
         }
-        MarkReceiptPair::validate_history(&self.receipt_pairs, self.through.sequence, self.valid_from_ns)?;
-        crate::joint::response::DepthTransition::validate_history(
-            &self.depth_transitions, self.through.sequence, self.valid_from_ns, self.tick_atoms,
-        )
+        Ok(())
     }
 }

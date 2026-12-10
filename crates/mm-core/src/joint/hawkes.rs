@@ -26,6 +26,13 @@ pub struct MarkLaw {
     pub tail_probability: f64,
     pub tail_success: f64,
     pub tail_offset: i64,
+    /// The effective events the fitted law was estimated from: the
+    /// categories' smoothed counts sum to it (each category's probability
+    /// times it is its count), and the tail's smoothed successes. The
+    /// online estimator's prior holds exactly this evidence
+    /// (`online::ProjectedNaturalGradient::new`).
+    pub fit_events: f64,
+    pub fit_tail_events: f64,
 }
 impl MarkLaw {
     /// Compare the declared mark categories independently of fitted probabilities.
@@ -39,6 +46,8 @@ impl MarkLaw {
     }
     pub fn validate(&self) -> Result<()> {
         if self.tail_start <= 0
+            || !(self.fit_events.is_finite() && self.fit_events > 0.0)
+            || !(self.fit_tail_events.is_finite() && self.fit_tail_events > 0.0)
             || !self.tail_success.is_finite()
             || self.tail_success <= 0.0
             || self.tail_success >= 1.0
@@ -723,6 +732,8 @@ mod conditional_mark_tests {
                 tail_probability: 1.0,
                 tail_success: 0.5,
                 tail_offset: 0,
+                fit_events: 2.0,
+                fit_tail_events: 1.0,
             },
         };
         let law = Parameters {

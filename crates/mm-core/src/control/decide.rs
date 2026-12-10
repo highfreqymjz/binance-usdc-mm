@@ -25,6 +25,14 @@
 //! equal value leaves into one projection weight, so Q integrates the
 //! Trader's conditional belief before B is maximized over plans.
 //!
+//! Exact quantity breakpoints (R4 A3, `breakpoints`): once a plan is
+//! valued, the lots of each of its sides over which its staged law,
+//! resized, reads the same released rows share its B exactly (confirmed
+//! by staging the interval's ends); a legal plan visited later inside
+//! such an interval is passed over (`Coverage::proven`). Where nothing is
+//! proven, every legal lots is valued (the direct enumeration is the
+//! reference).
+//!
 //! `score`, `advantage` and `choose` are pure: the reference policy of the
 //! release (A2) scores its proposals with the same functions.
 
@@ -149,7 +157,8 @@ pub(crate) struct SideCoverage {
     /// Prices with no legal size (venue minimum, mandate capacity or
     /// inventory room).
     pub no_legal_quantity: u32,
-    /// Prices whose every legal size was valued as a one-sided plan.
+    /// Prices whose every legal size was valued as a one-sided plan, or
+    /// passed over inside a proven quantity interval (`breakpoints`).
     pub valued: u32,
     /// Prices with a legal size the enumeration did not reach.
     pub uncovered: u32,
@@ -182,6 +191,14 @@ pub(crate) struct Coverage {
     /// refused; of them, those the request windows refused at the cut.
     pub refused: u64,
     pub quota_refused: u64,
+    /// Legal plans passed over inside a proven quantity interval of a
+    /// valued plan (`breakpoints`): their B is that plan's, exactly, and a
+    /// tie never moves the choice; neither valued nor refused.
+    pub proven: u64,
+    /// Work units the breakpoint proofs took (`quantity_intervals`: leaf
+    /// reads and confirming stages): against `proven`, what the passing
+    /// over cost.
+    pub proof_work: u64,
     /// Bid (0) and ask (1), as every side index of the decision.
     pub sides: [SideCoverage; 2],
 }
@@ -207,7 +224,6 @@ fn candidate_heap_bytes(candidate: &Candidate) -> usize {
         _ => 0,
     };
     legs + candidate.plan.commands.capacity() * std::mem::size_of::<Command>()
-        + candidate.plan.commands.iter().map(|command| command.after_ack.capacity() * std::mem::size_of::<u64>()).sum::<usize>()
 }
 
 /// Admit the next growth of a retained search result and the heap it
@@ -274,7 +290,7 @@ fn core_plan(cut: &ControlInputs<'_>, changes: &[Change], work: &mut dyn SolverW
             }
             CommandKind::Reduce => return Err("a protective reduction is not an economic decision".into()),
         };
-        commands.push(Command { id: command_id, after_ack: Vec::new(), action });
+        commands.push(Command { id: command_id, action });
         command_id = command_id.checked_add(1).ok_or("command identity overflow")?;
         legs.push(leg);
     }
@@ -395,12 +411,14 @@ fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn Sol
 }
 
 /// Per side, per level of the domain: legal sizes, and the one-sided plans
-/// reached, valued and refused.
+/// reached, valued, proven equal to a valued one (`breakpoints`) and
+/// refused.
 #[derive(Clone, Copy, Default)]
 struct LevelCount {
     sizes: u64,
     reached: u64,
     valued: u64,
+    proven: u64,
     refused: u64,
 }
 
@@ -441,7 +459,7 @@ impl LevelTally {
                 out.prices += 1;
                 if count.sizes == 0 {
                     out.no_legal_quantity += 1;
-                } else if count.valued == count.sizes {
+                } else if count.valued + count.proven == count.sizes {
                     out.valued += 1;
                 }
                 if count.reached < count.sizes {
@@ -515,7 +533,7 @@ pub(crate) fn previous_plan(
 /// neither bounded by this instant's quota nor need its windows readable.
 fn visit_staged(
     cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, previous: Option<&Candidate>,
-    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    breakpoints: Option<&ReleasedTable>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
@@ -559,6 +577,10 @@ fn visit_staged(
     let mut keep_visited = false;
     let mut ended = None;
     let search_refused = work.refusals();
+    // The lots intervals proven to share a valued plan's B (R4 A3 exact
+    // quantity breakpoints, `breakpoints` module doc): read on the table
+    // the plans are valued on.
+    let mut regions = breakpoints.map(|_| super::breakpoints::QuantityRegions::default());
     let prior: [&[RelativeCommand]; 2] = [previous.as_deref().unwrap_or(&[]), known];
     let result = domain.for_each_from(&prior, work, &mut |plan, work| {
         coverage.visited = coverage.visited.saturating_add(1);
@@ -602,6 +624,14 @@ fn visit_staged(
                 level.refused += 1;
             }
         }
+        // A legal plan inside a proven interval: its B is a valued plan's.
+        if omitted.is_none() && !keep && regions.as_ref().is_some_and(|regions| regions.covers(plan)) {
+            coverage.proven = coverage.proven.saturating_add(1);
+            if let Some(level) = tally.level(&domain, plan) {
+                level.proven += 1;
+            }
+            return Ok(());
+        }
         let staged = match omitted {
             Some(reason) => StagedPlan::Refused(candidate, reason),
             None => {
@@ -634,6 +664,19 @@ fn visit_staged(
                 }
             }
         };
+        // The staged plan, kept (admitted) for the breakpoint proof that
+        // follows its valuation: a proof the resources stop never costs the
+        // plan its value.
+        let kept = match (breakpoints, &staged) {
+            (Some(_), StagedPlan::Staged(candidate, all)) if !keep => {
+                let states: usize = all.iter().map(|staged| staged.states.len()).sum();
+                super::inventory::reserve_solver_items::<(ModelState, f64)>(work, states)?;
+                super::inventory::reserve_solver_items::<Staged>(work, all.len())?;
+                work.reserve(candidate_heap_bytes(candidate))?;
+                Some((candidate.clone(), all.clone()))
+            }
+            _ => None,
+        };
         let was_valued = visit(staged, work)?;
         keep_visited |= keep;
         if was_valued {
@@ -643,6 +686,18 @@ fn visit_staged(
             }
             if let Some(level) = tally.level(&domain, plan) {
                 level.valued += 1;
+            }
+        }
+        if was_valued
+            && let (Some(table), Some((candidate, all)), Some(regions)) = (breakpoints, kept.as_ref(), regions.as_mut())
+        {
+            let before = work.remaining();
+            let intervals = quantity_intervals(&BreakpointCut {
+                table, plan, candidate, staged: all, domain: &domain, observed: &observed, cuts, stage_cuts: &stage_cuts, law,
+            }, work);
+            coverage.proof_work = coverage.proof_work.saturating_add(before.saturating_sub(work.remaining()) as u64);
+            for (side, interval) in intervals? {
+                regions.record(plan, side, interval, work)?;
             }
         }
         Ok(())
@@ -687,7 +742,7 @@ pub(crate) fn comparisons(
 ) -> Result<Comparisons> {
     let mut out = Comparisons::default();
     let mut baseline: Option<Vec<(ModelState, f64)>> = None;
-    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, None, legal, false, work, &mut |plan, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 let extra = candidate_heap_bytes(&candidate) + reason.capacity();
@@ -725,7 +780,7 @@ pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
+    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, None, None, legal, false, work, &mut |plan, work| {
         if let StagedPlan::Staged(_, staged) = plan {
             for staged in staged {
                 let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
@@ -870,7 +925,12 @@ pub(crate) fn decide(
 /// `decide` at a cut whose inventory is known only within the support
 /// the `cuts` enumerate (one cut per inventory, all else equal): each
 /// plan is legal and valued at every one, against the baseline at the
-/// same inventory, and keeps the least B (`least`).
+/// same inventory, and keeps the least B (`least`). In the live decision
+/// (`send_now`) legal plans inside a lots interval proven to share a
+/// valued plan's B are passed over (`breakpoints`; `Coverage::proven`); a
+/// release's own-cut decision values every lots, its selections being
+/// compared plan by plan across condition partitions
+/// (`action_difference_change`).
 pub(crate) fn decide_over_support(
     cuts: &[ControlInputs<'_>],
     law: &DecisionLaw<'_>,
@@ -878,6 +938,112 @@ pub(crate) fn decide_over_support(
     previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool,
+    work: &mut dyn SolverWork,
+) -> Result<Selection> {
+    select_over_support(cuts, law, table, previous, legal, send_now, send_now, work)
+}
+
+/// `decide` valuing every legal lots one by one (no breakpoint): the
+/// direct enumeration the breakpoints are checked against (§6.1, R4 A3
+/// "测试断点与独立小域穷举一致").
+#[cfg(test)]
+pub(crate) fn decide_lot_by_lot(
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, table: &ReleasedTable,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
+) -> Result<Selection> {
+    select_over_support(std::slice::from_ref(cut), law, table, None, legal, true, false, work)
+}
+
+/// What `quantity_intervals` reads of one staged plan of a search.
+struct BreakpointCut<'a, 'b> {
+    table: &'a ReleasedTable,
+    plan: &'a [RelativeCommand],
+    candidate: &'a Candidate,
+    /// S_a at each cut of the support.
+    staged: &'a [Staged],
+    domain: &'a CandidateDomain,
+    observed: &'a Observable,
+    cuts: &'a [ControlInputs<'b>],
+    stage_cuts: &'a [StageCut],
+    law: &'a DecisionLaw<'a>,
+}
+
+/// The exact quantity breakpoints of a staged plan (R4 A3; `breakpoints`
+/// module doc): per side with a Post or Amend, the lots interval of its
+/// level's legal sizes on which the staged law, resized, reads the same
+/// released rows (`breakpoints::same_rows`), confirmed by staging the
+/// plan at the interval's far ends and finding the resized law exactly
+/// (`breakpoints::same_law`). A side whose interval is not proven (or is
+/// the plan's lots alone) has none: its lots are enumerated one by one.
+/// A staging the resources refuse ends the search (the error); another
+/// failure of a confirming stage only leaves the interval unproven. Every
+/// staging and state read is charged to `work`.
+fn quantity_intervals(at: &BreakpointCut<'_, '_>, work: &mut dyn SolverWork) -> Result<Vec<(usize, (u64, u64))>> {
+    let cut = at.cuts.first().ok_or("a decision needs a cut")?;
+    let mut out = Vec::new();
+    for (index, &command) in at.plan.iter().enumerate() {
+        let (side, improve_ticks, lots) = match command {
+            RelativeCommand::Post { side, improve_ticks, lots } | RelativeCommand::Amend { side, improve_ticks, lots } => (side, improve_ticks, lots),
+            RelativeCommand::Cancel { .. } => continue,
+        };
+        let Some(level) = at.domain.sides[side].levels.iter().find(|level| level.improve_ticks == improve_ticks) else { continue };
+        // The Core command of this leg (`core_plan` keeps the plan's order).
+        let sized = match at.candidate.plan.commands.get(index).map(|command| (command.id, &command.action)) {
+            Some((id, Action::Post { key, .. })) => super::breakpoints::Sized { side, command: id, key: *key },
+            Some((id, Action::Amend { key, new_generation, .. })) => super::breakpoints::Sized {
+                side, command: id, key: OrderKey { id: key.id, generation: *new_generation },
+            },
+            _ => continue,
+        };
+        let Some((low, high)) = super::breakpoints::same_rows(at.table, at.staged, sized, lots, level.minimum, level.maximum, work)? else {
+            continue;
+        };
+        if low == high {
+            continue;
+        }
+        let mut confirmed = true;
+        for end in [low, high].into_iter().filter(|&end| end != lots) {
+            super::inventory::reserve_solver_items::<Change>(work, at.plan.len())?;
+            let resized_plan = super::breakpoints::with_lots(at.plan, side, end);
+            let changes = materialize(at.observed, &resized_plan, cut.tick_atoms)?;
+            let resized = core_plan(cut, &changes, work)?;
+            super::inventory::reserve_solver_items::<Staged>(work, at.cuts.len())?;
+            let mut laws = Vec::with_capacity(at.cuts.len());
+            for (stage_cut, cut) in at.stage_cuts.iter().zip(at.cuts) {
+                let refused = work.refusals();
+                match stage_cut.stage(cut, Some(&resized.plan), at.law.phases, work) {
+                    Ok(mut staged) => {
+                        for (state, _) in &mut staged.states {
+                            *state = ModelState::normalized(state.core, state.phase, None);
+                        }
+                        laws.push(staged);
+                    }
+                    Err(reason) if exhausted(work) || work.refused_since(refused) => return Err(reason),
+                    Err(_) => break,
+                }
+            }
+            if laws.len() != at.cuts.len() || !super::breakpoints::same_law(&laws, at.staged, sized, end) {
+                confirmed = false;
+                break;
+            }
+        }
+        if confirmed {
+            super::inventory::reserve_solver_items::<(usize, (u64, u64))>(work, 1)?;
+            out.push((side, (low, high)));
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_over_support(
+    cuts: &[ControlInputs<'_>],
+    law: &DecisionLaw<'_>,
+    table: &ReleasedTable,
+    previous: Option<&Candidate>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    send_now: bool,
+    breakpoints: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
@@ -889,7 +1055,7 @@ pub(crate) fn decide_over_support(
     }
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, breakpoints.then_some(table), legal, send_now, work, &mut |plan, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
@@ -1127,7 +1293,7 @@ pub(crate) fn refresh_candidates(
     let mut unbounded = false;
     const UNBOUNDED: &str = "refresh: the change is not bounded on the published candidates";
     let visit_refused = work.refusals();
-    let visited = visit_staged(std::slice::from_ref(cut), old, None, None, legal, false, work, &mut |plan, work| {
+    let visited = visit_staged(std::slice::from_ref(cut), old, None, None, None, legal, false, work, &mut |plan, work| {
         let (candidate, published) = match plan {
             StagedPlan::Refused(..) => return Ok(false),
             StagedPlan::Unvalued(candidate, _) => (candidate, None),
@@ -1228,7 +1394,6 @@ mod tests {
     fn joint(legs: Vec<JointLeg>) -> Candidate {
         let commands = legs.iter().enumerate().map(|(index, leg)| Command {
             id: index as u64 + 1,
-            after_ack: Vec::new(),
             action: match *leg {
                 JointLeg::Post { side, price_ticks, lots } => {
                     Action::Post { key: OrderKey { id: index as u64 + 1, generation: 0 }, side, price: price_ticks, lots }

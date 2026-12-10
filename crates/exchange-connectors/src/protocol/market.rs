@@ -352,7 +352,6 @@ fn identity(event: &Event) -> String {
         PublicStream::DepthDelta => 2,
         PublicStream::AggregateTrade => 3,
         PublicStream::BookTicker => 4,
-        PublicStream::ReferenceBookTicker => 5,
         PublicStream::Mark => 6,
     }]);
     hash.u64(source.native_sequence);
@@ -387,7 +386,7 @@ fn identity(event: &Event) -> String {
         Content::Facts(facts) => {
             for fact in facts {
                 match fact {
-                    Fact::Ticker(ticker) | Fact::ReferenceTicker(ticker) => {
+                    Fact::Ticker(ticker) => {
                         hash.i64(ticker.bid);
                         hash.i64(ticker.bid_quantity);
                         hash.i64(ticker.ask);
@@ -416,18 +415,12 @@ fn identity(event: &Event) -> String {
 pub struct Scope {
     instrument: String,
     units: Units,
-    /// Symbol and grid of the reference market's book ticker.
-    reference: Option<(String, Units)>,
 }
 impl Scope {
     pub fn new(identity: &Identity, units: Units) -> Self {
         Self {
             instrument: identity.instrument.clone(),
             units,
-            reference: identity
-                .reference_market
-                .as_ref()
-                .map(|reference| (reference.symbol.clone(), reference.units)),
         }
     }
     /// The typed frame of one combined-stream frame. `Err`: not JSON.
@@ -614,15 +607,10 @@ impl Scope {
         if ticker.event != "bookTicker" {
             return Err(Reject::Frame("field `e`: not a book ticker".into()));
         }
-        // Reference atoms use the reference instrument grid. They never
-        // enter the order book, quantity grid or execution ledger.
-        let (stream, units) = match &self.reference {
-            Some((symbol, units)) if ticker.symbol == symbol => {
-                (PublicStream::ReferenceBookTicker, units)
-            }
-            _ if ticker.symbol == self.instrument => (PublicStream::BookTicker, &self.units),
-            _ => return Err(Reject::Book("foreign Binance book ticker".into())),
-        };
+        if ticker.symbol != self.instrument {
+            return Err(Reject::Book("foreign Binance book ticker".into()));
+        }
+        let units = &self.units;
         let amount = |key: &str, text: &str, decimals: u8| {
             atoms(text, decimals).map_err(|e| Reject::Frame(format!("field `{key}`: {e}")))
         };
@@ -635,16 +623,12 @@ impl Scope {
         };
         Ok(Event {
             source: Source {
-                stream,
+                stream: PublicStream::BookTicker,
                 native_sequence: ticker.update_id,
                 event_ms: Some(ticker.event_ms),
                 transaction_ms: Some(ticker.transaction_ms),
             },
-            content: Content::Facts(vec![if stream == PublicStream::ReferenceBookTicker {
-                Fact::ReferenceTicker(touch)
-            } else {
-                Fact::Ticker(touch)
-            }]),
+            content: Content::Facts(vec![Fact::Ticker(touch)]),
         })
     }
 }

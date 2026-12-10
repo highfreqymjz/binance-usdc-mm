@@ -3,7 +3,6 @@
 //! legality are revalidated by the Core before anything is sent.
 use super::execution::OrderBelief;
 use super::interval::Interval;
-use super::kernel::{self};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
 use crate::Result;
@@ -105,8 +104,9 @@ pub(crate) struct PendingCommand {
     pub decision_ns: u64,
     pub attempted_ns: Option<u64>,
     pub sent_ns: Option<u64>,
-    /// Waiting commands have not acquired a venue obligation.
-    pub waiting_after_ack: Option<[u64; kernel::joint_fill::MAX_COMMAND_DEPENDENCIES]>,
+    /// A Waiting command (held unsent by the Core) has not acquired a venue
+    /// obligation.
+    pub waiting: bool,
     pub post: Option<(i8, i64, i64)>,
     /// The requested price (ticks) and total lots of an Amend.
     pub amend: Option<(i64, i64)>,
@@ -347,6 +347,8 @@ pub struct Evaluated {
 pub struct JointFillForecast {
     pub probability: f64,
     pub lots: f64,
+    /// The solve's error bound of both (`FillForecastMoments::error`).
+    pub error: f64,
 }
 
 /// One order's frozen fill forecast at a decision.
@@ -402,6 +404,10 @@ pub struct FillForecastMoments {
     /// production-law (corrected) forecast only.
     pub lot_mark_sensitivity: Option<[f64; 2]>,
     pub applied_tilt: Option<[f64; 2]>,
+    /// The sup-norm error bound the solve reports for the probability, the
+    /// lots and the lots² (at most `order_fill_forecasts`' resolution): the
+    /// Learner's realizability check admits exactly this, besides rounding.
+    pub error: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -707,6 +713,12 @@ pub struct LiveStatus {
     /// empirical estimate and no certificate, or a valuation whose
     /// arithmetic failed.
     pub numerical_unresolved: bool,
+    /// Of `numerical_unresolved`, per side (ask 0, bid 1, as the operating
+    /// report indexes sides): a valued plan posting on that side whose sign
+    /// is not known. Read before the decision keeps only its chosen plan
+    /// (`retain_execution_evidence`), so the per-side no-quote time of §6.3
+    /// 数值未分辨 has a structured source.
+    pub numerical_unresolved_posts: [bool; 2],
     /// Every legal plan of the covered domain was reached and identified,
     /// and none has a possible positive advantage.
     pub no_positive_edge: bool,
@@ -858,10 +870,7 @@ fn decision_fill_targets(inputs: &ControlInputs<'_>, decision: &Decision) -> Res
     }
     if !plan.commands.is_empty() {
         for intent in super::pipeline::plan_intents(inputs, plan)? {
-            let (side, command) = match intent {
-                super::pipeline::PlanIntent::Send { side, command } => (side, command),
-                super::pipeline::PlanIntent::Wait { side, command } => (side, command.command),
-            };
+            let super::pipeline::PlanIntent::Send { side, command } = intent;
             if let Some(replacement) = command.replacement
                 && !matches!(command.kind, super::kernel::joint_fill::CommandKind::Reduce)
             {
@@ -1111,8 +1120,11 @@ pub(crate) fn optimize_live_quotes(
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
             .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
-        let numerical_unresolved = selection.valued.iter().skip(1)
-            .any(|valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0);
+        let unresolved = |valued: &&super::decide::Valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
+        let numerical_unresolved = selection.valued.iter().skip(1).any(|valued| unresolved(&valued));
+        let numerical_unresolved_posts = [-1i8, 1].map(|side| selection.valued.iter().skip(1).filter(unresolved)
+            .any(|valued| matches!(&valued.candidate.kind, CandidateKind::Joint { legs }
+                if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)))));
         for valued in &selection.valued {
             decision.evaluated.push(Evaluated {
                 candidate: valued.candidate.clone(),
@@ -1146,6 +1158,7 @@ pub(crate) fn optimize_live_quotes(
             search_incomplete,
             model_unidentified,
             numerical_unresolved,
+            numerical_unresolved_posts,
             no_positive_edge: !positive && !search_incomplete && !model_unidentified && !numerical_unresolved,
         });
         Ok(())
@@ -1178,6 +1191,12 @@ pub struct LiveScanCoverage {
     pub plans_quota_refused: u64,
     /// Plans valued after the baseline, one- and two-sided.
     pub quantities_valued: u64,
+    /// Legal plans passed over inside a lots interval proven to share a
+    /// valued plan's B (exact quantity breakpoints, `breakpoints`).
+    pub quantities_proven: u64,
+    /// Work units spent proving those intervals: with
+    /// `quantities_proven`, the measured return of the breakpoints.
+    pub breakpoint_proof_work: u64,
     /// Passive prices of both sides whose every legal size was valued.
     pub prices_valued: u32,
     /// Passive prices of both sides with a legal size not reached.
@@ -1204,6 +1223,8 @@ impl LiveScanCoverage {
             plans_refused: coverage.refused,
             plans_quota_refused: coverage.quota_refused,
             quantities_valued: coverage.valued.saturating_sub(1),
+            quantities_proven: coverage.proven,
+            breakpoint_proof_work: coverage.proof_work,
             prices_valued: coverage.sides[0].valued.saturating_add(coverage.sides[1].valued),
             prices_uncovered: coverage.sides[0].uncovered.saturating_add(coverage.sides[1].uncovered),
             budget_ended,
@@ -1278,11 +1299,12 @@ fn order_fill_forecasts(
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     let tick_atoms = economics.tick_atoms;
-    // The value columns' resolution (probabilities, lots, lots²): the
-    // Learner's realizability checks admit 1e-9·(1 + q²) per moment
-    // (`private_calibration::Forecast::realizable`); 1e-9, the q = 0 end of
-    // it, is the strictest, so a realizable forecast is never rejected for
-    // solver error. One bound for the three columns: the strictest.
+    // The resolution the solve works to for the value columns
+    // (probabilities, lots, lots²), one bound for the three. It is a work
+    // target: a solve that cannot meet it is Unknown, and the bound the
+    // solve actually reaches is reported with the moments
+    // (`FillForecastMoments::error`), which is what the Learner's
+    // realizability check admits — never this target.
     const MOMENT_RESOLUTION: f64 = 1e-9;
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
     let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
@@ -1318,6 +1340,7 @@ fn order_fill_forecasts(
         FillForecastMoments {
             probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
             lot_mark_sensitivity: f.lot_mark_sensitivity, applied_tilt: forecast.applied_tilt,
+            error: f.error,
         }
     };
     let mut forecasts = Vec::with_capacity(working.len());
@@ -1332,8 +1355,10 @@ fn order_fill_forecasts(
         });
     }
     let response_refusal = corrected.as_ref().and_then(|forecast| forecast.response_refusal);
-    let joint = corrected.and_then(|forecast| forecast.joint)
-        .map(|(probability, lots)| JointFillForecast { probability, lots });
+    let joint = corrected.and_then(|forecast| {
+        let error = forecast.orders.iter().map(|order| order.error).fold(0.0, f64::max);
+        forecast.joint.map(|(probability, lots)| JointFillForecast { probability, lots, error })
+    });
     Ok(FillForecastOutcome {
         orders: forecasts, joint,
         corrected_refusal: corrected_failure.as_ref().map(|failure| failure.refusal),
@@ -1504,6 +1529,7 @@ mod tests {
                 reward: crate::control::EnclosureTerm { row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 },
                 reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
                 solve_work: 0,
+                mixing: crate::control::value::Mixing::EXACT,
             }],
         };
         table.validate().unwrap();
@@ -1604,6 +1630,104 @@ mod tests {
         assert!(winner.bound() > 0.0037);
         // Every legal plan was reached: one-sided and the non-crossing pairs.
         assert!(selection.coverage.pairs_valued > 0);
+    }
+
+    /// R4 A3 exact quantity breakpoints against the lot-by-lot enumeration
+    /// on the same chain: bid and ask capacity 6 lots, a release whose
+    /// value splits at 3.5 bid lots (a leaf boundary). Every one-sided
+    /// plan is below its request cost (negative B); a pair is positive
+    /// only with 4 or more bid lots. The breakpoint search passes over the
+    /// lots proven to share a valued plan's B and chooses the same plan
+    /// with the same A and ε as valuing every lots; together they account
+    /// for the same plans.
+    #[test]
+    fn quantity_breakpoints_choose_what_lot_by_lot_chooses() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.bid_lots = Some(6);
+        cut.ask_lots = Some(6);
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let bid_lots = crate::control::kernel::generator::axis::REMAINING[0];
+        let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| match (working(class), above) {
+            ([true, true], true) => 0.00040,
+            ([true, true], false) => 0.00010,
+            ([true, false], true) => 0.00008,
+            ([true, false], false) | ([false, true], _) => 0.00005,
+            _ => 0.0,
+        });
+        let mut work = usize::MAX;
+        let proven = decide::decide(&cut, &law, &table, None, &|_, _| Ok(()), true, &mut work).unwrap();
+        let mut work = usize::MAX;
+        let every = decide::decide_lot_by_lot(&cut, &law, &table, &|_, _| Ok(()), &mut work).unwrap();
+        assert!(proven.search_ended.is_none() && every.search_ended.is_none());
+        let (chosen, reference) = (&proven.valued[proven.choice.unwrap()], &every.valued[every.choice.unwrap()]);
+        assert_eq!(chosen.candidate, reference.candidate);
+        assert_eq!((chosen.advantage.to_bits(), chosen.error.to_bits()), (reference.advantage.to_bits(), reference.error.to_bits()));
+        let legs = legs(&proven);
+        assert_eq!(legs.len(), 2);
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, lots, .. } if *lots >= 4)));
+        // The interior lots were passed over, not lost: valued + proven +
+        // refused is the lot-by-lot count, every plan visited.
+        assert!(proven.coverage.proven > 0 && every.coverage.proven == 0);
+        assert!(proven.coverage.valued < every.coverage.valued);
+        assert_eq!(proven.coverage.valued + proven.coverage.proven + proven.coverage.refused, every.coverage.valued + every.coverage.refused);
+        assert_eq!((proven.coverage.visited, every.coverage.visited), (proven.coverage.plans, every.coverage.plans));
+        // Every plan's B the lot-by-lot search valued is one the breakpoint
+        // search valued for a plan of the same shape.
+        let bound = |selection: &Selection| selection.valued.iter().map(|valued| valued.bound().to_bits()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(bound(&proven), bound(&every));
+    }
+
+    /// The breakpoint invariant at interior points (`breakpoints` module
+    /// doc): a bid Post staged at every legal lots is the 4-lot staged law
+    /// resized, bit for bit — not only at the interval's ends — and the
+    /// proven interval around 4 lots is the leaf's [4, 6], around 2 lots
+    /// [1, 3].
+    #[test]
+    fn a_staged_law_is_its_resized_law_at_every_lots() {
+        use crate::control::breakpoints::{Sized, same_law, same_rows};
+        use crate::control::pipeline::StageCut;
+        use crate::joint::control::{Action, Command, OrderKey, Plan};
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.bid_lots = Some(6);
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let bid_lots = crate::control::kernel::generator::axis::REMAINING[0];
+        let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| {
+            if working(class)[0] && above { 0.0003 } else { 0.0001 }
+        });
+        let mut work = usize::MAX;
+        let stage_cut = StageCut::new(&cut, 0, &phases, &mut work).unwrap();
+        let key = OrderKey { id: 100, generation: 0 };
+        let sized = Sized { side: 0, command: 200, key };
+        let staged = |lots: i64| {
+            let plan = Plan { commands: vec![Command { id: 200, action: Action::Post { key, side: 1, price: 101, lots } }] };
+            let mut staged = stage_cut.stage(&cut, Some(&plan), &phases, &mut usize::MAX.clone()).unwrap();
+            for (state, _) in &mut staged.states {
+                *state = crate::control::kernel::generator::ModelState::normalized(state.core, state.phase, None);
+            }
+            staged
+        };
+        let at_four = [staged(4)];
+        for lots in 1..=6 {
+            assert!(same_law(&[staged(lots)], &at_four, sized, lots as u64), "{lots}");
+        }
+        assert_eq!(same_rows(&table, &at_four, sized, 4, 1, 6, &mut work).unwrap(), Some((4, 6)));
+        assert_eq!(same_rows(&table, &[staged(2)], sized, 2, 1, 6, &mut work).unwrap(), Some((1, 3)));
     }
 
     /// A negative opportunity waits: every quote's continuation is below
@@ -1723,7 +1847,7 @@ mod tests {
         cut.pending = vec![PendingCommand {
             command_id: 300, order_id: 50, operation: CommandOperation::Post, side: 1, booked_filled_lots: 0,
             fully_filled_generation: None, order_generation: 1, new_generation: None, decision_ns: 400,
-            attempted_ns: Some(450), sent_ns: Some(500), waiting_after_ack: None, post: Some((1, 102, 1)), amend: None,
+            attempted_ns: Some(450), sent_ns: Some(500), waiting: false, post: Some((1, 102, 1)), amend: None,
         }];
         // Unanswered commands age in one phase answered at rate 1/s.
         let laws: [crate::Result<PhaseLaw>; 3] = std::array::from_fn(|_| Ok(PhaseLaw {

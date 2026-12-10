@@ -68,14 +68,14 @@ impl ShiftLaw {
 /// The forward law of the Official Mark: its update clock and, at an
 /// update, its basis to the economic BBO mid (final design §2–§3: the joint
 /// mark carries M; M only enters margin, accounting and Funding). From the
-/// published receipt pairs, each weighted exp(−η·age) at the published
-/// forgetting rate η (`MarkReceiptPair::weights`): the rate is the weighted
-/// pairs over their weighted covered receipt intervals (the venue's
-/// discrete update clock read as an exponential clock of the same mean:
-/// the declared clock approximation), and each pair's closing basis
-/// 2M − (bid + ask) is one atom of the weighted empirical law. A pair
-/// without its closing BBO leaves the law Unknown, never a basis imputed
-/// from another receipt.
+/// published receipt statistics (`mark_risk::MarkUpdateStatistics`, each
+/// pair weighted exp(−η·age) at the published forgetting rate): the rate is
+/// the weighted pairs over their weighted covered receipt intervals (the
+/// venue's discrete update clock read as an exponential clock of the same
+/// mean: the declared clock approximation), and each closing basis
+/// 2M − (bid + ask) has its weighted share. While pairs without a closing
+/// BBO weigh more than the rounding of the weighted sum, the law is Unknown,
+/// never a basis imputed from another receipt.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MarkUpdateLaw {
     pub rate: f64,
@@ -85,25 +85,18 @@ pub(crate) struct MarkUpdateLaw {
 }
 
 impl MarkUpdateLaw {
-    pub(crate) fn of(pairs: &[crate::control::mark_risk::MarkReceiptPair], per_second: f64) -> Result<Self> {
-        if pairs.is_empty() {
-            return Err("Unknown: no Official Mark receipt pairs".into());
+    pub(crate) fn of(statistics: Option<&crate::control::mark_risk::MarkUpdateStatistics>) -> Result<Self> {
+        let statistics = statistics.ok_or("Unknown: no Official Mark receipt pairs")?;
+        let based: f64 = statistics.bases.iter().map(|(_, weight)| weight).sum();
+        if statistics.without_basis > 64.0 * f64::EPSILON * statistics.weight * (statistics.bases.len() as f64 + 2.0) {
+            return Err("Unknown: an Official Mark receipt without its BBO".into());
         }
-        let weights = crate::control::mark_risk::MarkReceiptPair::weights(pairs, per_second);
-        let (mut total, mut seconds) = (0.0, 0.0);
-        let mut masses = std::collections::BTreeMap::<i128, f64>::new();
-        for (pair, &weight) in pairs.iter().zip(&weights) {
-            let basis = pair.basis()?.ok_or("Unknown: an Official Mark receipt without its BBO")?;
-            *masses.entry(basis).or_default() += weight;
-            total += weight;
-            seconds += weight * pair.seconds();
-        }
-        if !(seconds.is_finite() && seconds > 0.0 && total > 0.0) {
+        if !(statistics.seconds.is_finite() && statistics.seconds > 0.0 && based > 0.0) {
             return Err("Unknown: Official Mark receipts cover no time".into());
         }
         Ok(Self {
-            rate: total / seconds,
-            bases: masses.into_iter().map(|(basis, mass)| (basis, mass / total)).collect(),
+            rate: statistics.weight / statistics.seconds,
+            bases: statistics.bases.iter().map(|&(basis, weight)| (basis, weight / based)).collect(),
         })
     }
 
@@ -158,6 +151,11 @@ pub(crate) struct ProductionLaw<'a> {
     /// §3 price: the private residual updates the same joint mark law);
     /// zero, the public law, until the Learner's window fit is identified.
     pub fill_tilt: [f64; 2],
+    /// The most atoms an installation's level law took under this law
+    /// (`untracked_level`; 1 for a followed level): the scale of the deep
+    /// reactions' branching, for the run log (`OwnedProductionLaw::
+    /// level_law_atoms`). None: not recorded.
+    pub level_law_atoms: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
 /// The condition chain of one frozen market law and its exposure evidence
@@ -217,6 +215,9 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
     pub report: Option<&'a crate::control::model::ReportDelayLaw>,
     pub fill_tilt: [f64; 2],
+    /// The most atoms an installation's level law took under every law
+    /// this one lent (`ProductionLaw::level_law_atoms`).
+    pub level_law_atoms: std::sync::atomic::AtomicUsize,
 }
 
 impl OwnedProductionLaw<'_> {
@@ -236,6 +237,7 @@ impl OwnedProductionLaw<'_> {
             touch: self.touch,
             report: self.report,
             fill_tilt: self.fill_tilt,
+            level_law_atoms: Some(&self.level_law_atoms),
         }
     }
 }
@@ -285,10 +287,10 @@ impl<'a> ProductionLaw<'a> {
         ].map(|operation| {
             model.execution.confirmation_latency.as_ref()
                 .ok_or_else(|| "Unknown: no command resolution law".to_string())
-                .and_then(|latency| PhaseLaw::of(latency, operation, None).map_err(|reason| unknown(&reason)))
+                .and_then(|latency| PhaseLaw::of(latency, operation, latency.phase_breakpoints(operation)).map_err(|reason| unknown(&reason)))
         });
         let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
-        let mark = MarkUpdateLaw::of(&mark.receipt_pairs, mark.receipt_forgetting_per_second).map_err(|reason| unknown(&reason));
+        let mark = MarkUpdateLaw::of(mark.mark_updates.as_ref()).map_err(|reason| unknown(&reason));
         Ok(OwnedProductionLaw {
             chain,
             response,
@@ -304,6 +306,7 @@ impl<'a> ProductionLaw<'a> {
             touch: model.execution.touch_depth.as_ref(),
             report: model.execution.report_delay.as_ref(),
             fill_tilt: if model.execution.price_residual.identified { model.execution.price_residual.tilt } else { [0.0; 2] },
+            level_law_atoms: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 }
@@ -503,6 +506,107 @@ pub(crate) fn reduction_settlement(
     }] }))
 }
 
+/// The joint marks that carry an unbounded trade range beyond its largest
+/// observed print (final design: the unbounded volume tail aggregates by the
+/// real FIFO-saturated successor and the joint tail of price, risk and
+/// obligations it has evidence for). A print whose ordinary lots reach
+/// `ordinary_cap` (the own order's remainder and the external lots of the
+/// level it can take, those ahead of it among them) serves, wherever it
+/// prints, everything a larger one would at the resting side when all its
+/// lots go to the queue; where the allocation law gives a share below one
+/// the tail's service is taken exactly (`tail_service`). The tail's joint law
+/// of price offset, BBO change and ordinary lots is the observed one of
+/// those saturating prints, each weighted by its quantity's fitted mass and
+/// its share among that quantity's prints (declared: beyond the observed
+/// support, the marks of a saturating print do not depend on its exact
+/// quantity). None without one such print: no evidence for the tail.
+fn saturated_tail(
+    state: &ModelState, resting: usize,
+    resolved: &[(i64, crate::joint::response::AlignedTradeShares, f64)],
+) -> Option<crate::joint::response::AlignedTradeShares> {
+    let core = &state.core;
+    // The external lots of the level a print can take (the own order's
+    // level behind the best, or the best; the lots ahead are among them),
+    // and the own order behind them.
+    let level = core.own_level[resting].map_or(0, |level| level.lots)
+        .max(core.touch_lots[resting].unwrap_or(0))
+        .max(core.orders[resting].map_or(0, |order| order.ahead));
+    let ordinary_cap = core.orders[resting].map_or(0, |order| order.remaining).saturating_add(level);
+    let mut marks = Vec::new();
+    let mut total = 0.0;
+    for (_, shares, mass) in resolved {
+        for (mark, probability) in &shares.marks {
+            if mark.ordinary_lots.and_then(|lots| u64::try_from(lots).ok()).is_some_and(|lots| lots >= ordinary_cap) {
+                let weight = mass * probability.midpoint();
+                if weight > 0.0 {
+                    total += weight;
+                    marks.push((*mark, weight));
+                }
+            }
+        }
+    }
+    if !(total > 0.0) || !total.is_finite() {
+        return None;
+    }
+    Some(crate::joint::response::AlignedTradeShares {
+        marks: marks.into_iter().map(|(mark, weight)| (mark, Interval::point(weight / total))).collect(),
+        unresolved: Interval::point(0.0),
+    })
+}
+
+/// The service law of a print of the unbounded tail (quantities from
+/// `from`, fitted mass `tail_mass`) carried by the saturating observed
+/// `mark` at the own order's price (`condition`, its ordinary lots
+/// aside). A tail print of quantity Q keeps the mark's unordinary part,
+/// so its ordinary lots are V = Q − (total − ordinary) (declared: the
+/// lots beyond the observed support are ordinary). Its served lots are
+/// Binomial(V, p(V)) under the production allocation law, as the Core
+/// serves a real print; p(V) departs from the structural prior 1 only at
+/// the finitely many quantities with a private row or a public cell
+/// (`ConditionalServiceLaw::allocated_quantities`), each taken exactly
+/// with its fitted point mass. At every other tail quantity p = 1: the
+/// print serves V ≥ the mark's ordinary lots, which already saturate
+/// the side (`saturated_tail`), so that mass is the mark's saturated
+/// successor. No tail mass is dropped or renormalized.
+#[allow(clippy::too_many_arguments)]
+fn tail_service(
+    service: &crate::control::model::ConditionalServiceLaw, marks_law: &crate::joint::hawkes::MarkLaw, offset: i64, from: i64, tail_mass: f64,
+    mark: &crate::joint::response::AlignedTradeMark, condition: crate::control::model::ServiceCondition,
+    work: &mut dyn SolverWork,
+) -> Result<Vec<(u64, f64)>> {
+    let ordinary = condition.ordinary_lots;
+    let unordinary = u64::try_from(mark.total_lots).ok().and_then(|total| total.checked_sub(ordinary))
+        .ok_or("a print's ordinary lots exceed its quantity")?;
+    let mut served = std::collections::BTreeMap::<u64, f64>::new();
+    let mut assigned = 0.0;
+    for lots in service.allocated_quantities(condition.side, condition.distance_ticks, condition.order_lots) {
+        let Some(quantity) = lots.checked_add(unordinary).and_then(|quantity| i64::try_from(quantity).ok()) else { continue };
+        if quantity < from {
+            continue;
+        }
+        let weight = marks_law.quantity_interval_mass(offset, quantity, Some(quantity))?;
+        if !(weight > 0.0) {
+            continue;
+        }
+        let p = service.allocation_probability(crate::control::model::ServiceCondition { ordinary_lots: lots, ..condition });
+        let count = usize::try_from(lots).ok().and_then(|count| count.checked_add(1)).ok_or("service support size overflow")?;
+        work.charge(count)?;
+        crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, count.checked_mul(2).ok_or("service distribution size overflow")?)?;
+        for (lots, probability) in crate::control::model::service_distribution(lots, p, work)? {
+            *served.entry(lots).or_default() += weight / tail_mass * probability;
+        }
+        assigned += weight;
+    }
+    let saturated = (tail_mass - assigned) / tail_mass;
+    if saturated < -64.0 * f64::EPSILON {
+        return Err("tail service mass exceeds the tail".into());
+    }
+    if saturated > 0.0 {
+        *served.entry(ordinary).or_default() += saturated;
+    }
+    Ok(served.into_iter().collect())
+}
+
 fn unknown(reason: &str) -> String {
     if reason.starts_with("Unknown") { reason.to_string() } else { format!("Unknown: {reason}") }
 }
@@ -561,24 +665,47 @@ impl ProductionLaw<'_> {
                 return Err("Unknown: no identified print of this trade range carries a mark".into());
             }
             let total_mass = marks_law.quantity_interval_mass(transition.offset, lower, upper)?;
+            // An unbounded range beyond its largest observed print: the
+            // fitted law's own mass of the quantities above it (never the
+            // observed mass renormalized), carried by the FIFO-saturated
+            // successor (`saturated_tail`).
+            let unobserved = match (upper, resolved.last()) {
+                (None, Some(&(largest, _, _))) => {
+                    let from = largest.checked_add(1).ok_or("trade range overflow")?;
+                    let mass = marks_law.quantity_interval_mass(transition.offset, from, None)?;
+                    (mass > 0.0).then_some((from, mass))
+                }
+                _ => None,
+            };
+            let covered = resolved_mass + unobserved.map_or(0.0, |(_, mass)| mass);
             // Permit only accumulated floating-point rounding, not missing
-            // physical mass. In particular, normalizing observed tail values
-            // would silently replace an unobserved geometric tail by zero.
-            let rounding = 64.0 * f64::EPSILON * total_mass.max(resolved_mass)
-                * (resolved.len() as f64 + 1.0);
+            // physical mass: a quantity within the observed range without an
+            // identified print stays uncovered.
+            let rounding = 64.0 * f64::EPSILON * total_mass.max(covered)
+                * (resolved.len() as f64 + 2.0);
             if !total_mass.is_finite() || total_mass <= 0.0
-                || (total_mass - resolved_mass).abs() > rounding
+                || (total_mass - covered).abs() > rounding
             {
                 return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
             }
+            if let Some((from, mass)) = unobserved {
+                let tail = saturated_tail(state, resting, &resolved)
+                    .ok_or("Unknown: no observed print of this range saturates the FIFO successor to carry its unbounded tail")?;
+                crate::control::inventory::reserve_solver_items::<(i64, crate::joint::response::AlignedTradeShares, f64)>(work, resolved.len().saturating_add(1))?;
+                resolved.try_reserve(1).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
+                resolved.push((from, tail, mass));
+            }
+            let resolved_mass = covered;
+            let tail_entry = unobserved.map(|(from, mass)| (resolved.len() - 1, from, mass));
             // One event per transition: the quantities are marks of it,
             // each weighted by its share of the transition's mass, so marks
             // of different quantities with the same physical successor (a
             // print through the whole own order and level, the tail of the
             // range) merge in `predict` instead of being enumerated apart.
             let mut event_marks: Vec<JointMark> = Vec::new();
-            for (_lots, shares, mass) in resolved {
+            for (entry, (_lots, shares, mass)) in resolved.into_iter().enumerate() {
                 let share = mass / resolved_mass;
+                let tail = tail_entry.filter(|(index, ..)| *index == entry).map(|(_, from, mass)| (from, mass));
                 let mut marks = Vec::new();
                 for (mark, probability) in &shares.marks {
                     if probability.width() > 64.0 * f64::EPSILON {
@@ -598,6 +725,9 @@ impl ProductionLaw<'_> {
                                 order_lots: order.remaining,
                                 ordinary_lots: ordinary,
                             };
+                            if let Some((from, tail_mass)) = tail {
+                                tail_service(self.service, marks_law, transition.offset, from, tail_mass, mark, condition, work)?
+                            } else {
                             let p = self.service.allocation_probability(condition);
                             let count = if p == 0.0 || p == 1.0 {
                                 1
@@ -609,6 +739,7 @@ impl ProductionLaw<'_> {
                             crate::control::inventory::reserve_solver_items::<(u64, f64)>(work,
                                 count.checked_mul(2).ok_or("service distribution size overflow")?)?;
                             crate::control::model::service_distribution(ordinary, p, work)?
+                            }
                         }
                         None => vec![(ordinary, 1.0)],
                     }};
@@ -787,7 +918,7 @@ impl ProductionLaw<'_> {
         Ok(())
     }
 
-    fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+    fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
         for side in 0..2 {
             let Some(command) = state.core.pending[side] else { continue };
             // A reduction lives in its own slot (`reduction`).
@@ -840,13 +971,16 @@ impl ProductionLaw<'_> {
                     (0, CommandKind::Post | CommandKind::Amend { .. }) => {
                         let mut phases = state.phase;
                         phases[side] = 0;
-                        events.push(PredictedEvent { rate, marks: vec![JointMark {
-                            probability: 1.0,
-                            changes: installation(&state.core, side, command, self.tick_atoms)?,
-                            condition: state.core.market,
-                            phase: Some(phases),
-                            observed: true,
-                        }] });
+                        // The level the generation joins behind the best is
+                        // a law where the model state does not follow it.
+                        let law = installation(&state.core, side, command, self.tick_atoms, self.queue, work)?;
+                        if let Some(largest) = self.level_law_atoms {
+                            largest.fetch_max(law.len(), std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let marks = law.into_iter().map(|(changes, probability)| JointMark {
+                            probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
+                        }).collect();
+                        events.push(PredictedEvent { rate, marks });
                         continue;
                     }
                     _ => unreachable!(),
@@ -875,15 +1009,23 @@ impl ProductionLaw<'_> {
 }
 
 /// The changes of a new generation's installation (an applied Post or
-/// Amend, final design §3: "新单真正生效时由条件可见同价队列…确定起始信念"):
-/// at the side's best price it joins behind every external lot displayed
-/// there (FIFO, the amended generation loses priority); strictly better
-/// than the best it becomes the best with nothing ahead (the public best
-/// moves to it, its external level is empty); behind the best the level it
-/// joins is not a coordinate of the model state: Unknown.
+/// Amend, final design §3: "新单真正生效时由条件可见同价队列…确定起始信念"),
+/// as a law of change lists (probabilities summing to one): at the side's
+/// best price it joins behind every external lot displayed there (FIFO,
+/// the amended generation loses priority); strictly better than the best
+/// it becomes the best with nothing ahead (the public best moves to it,
+/// its external level is empty); behind the best it joins behind the
+/// external lots of the level at its price: the level the model state
+/// follows there (`own_level`, evolved while the order was in flight),
+/// else, under `depth` (the depth queue law), the invariant law of that
+/// distance's level (`untracked_level`), each atom setting the followed
+/// level. Without either the level is not a coordinate of the model
+/// state: Unknown. The live stage passes no depth law: a plan's level
+/// there is read from the cut's covered book (`pipeline::track_own_levels`).
 pub(crate) fn installation(
     core: &super::joint_fill::State, side: usize, command: super::joint_fill::PendingCommand, tick_atoms: i64,
-) -> Result<Vec<Change>> {
+    depth: Option<&crate::control::model::QueueRemovalLaw>, work: &mut dyn SolverWork,
+) -> Result<Vec<(Vec<Change>, f64)>> {
     let requested = command.replacement.ok_or("installation lacks its requested order")?;
     let bbo = core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an installation")?;
     if tick_atoms <= 0 || bbo.iter().any(|atoms| atoms % tick_atoms != 0) {
@@ -896,7 +1038,7 @@ pub(crate) fn installation(
     let better = if side == 0 { price > best[0] } else { price < best[1] };
     if price == best[side] {
         let ahead = core.touch_lots[side].ok_or("Unknown: the displayed best level is not tracked")?;
-        Ok(vec![resolve(ahead)])
+        Ok(vec![(vec![resolve(ahead)], 1.0)])
     } else if better {
         let crosses = if side == 0 { price >= best[1] } else { price <= best[0] };
         if crosses {
@@ -904,20 +1046,108 @@ pub(crate) fn installation(
         }
         let mut next = best;
         next[side] = price;
-        Ok(vec![
+        Ok(vec![(vec![
             Change::EconomicBbo(Some(next.map(|ticks| ticks * tick_atoms))),
             Change::LevelSet { side, lots: 0 },
             resolve(0),
-        ])
-    } else {
+        ], 1.0)])
+    } else if let Some(level) = core.own_level[side].filter(|level| level.price_ticks == price) {
         // Behind the best: the new generation joins behind the external
         // lots the own level has come to display while the order was in
         // flight (§3: the start belief from the visible same-price queue
         // and its evolution in flight, not the cut's depth).
-        let level = core.own_level[side].filter(|level| level.price_ticks == price)
-            .ok_or("Unknown: the displayed level behind the best is not in the model state")?;
-        Ok(vec![resolve(level.lots)])
+        Ok(vec![(vec![resolve(level.lots)], 1.0)])
+    } else {
+        let queue = depth.ok_or("Unknown: the displayed level behind the best is not in the model state")?;
+        let distance = u64::try_from(if side == 0 { best[0] - price } else { price - best[1] })
+            .map_err(|_| "an installation behind the best has no distance")?;
+        let law = untracked_level(queue, side, distance, work)?;
+        crate::control::inventory::reserve_solver_items::<(Vec<Change>, f64)>(work, law.len())?;
+        crate::control::inventory::reserve_solver_items::<Change>(work, 2 * law.len())?;
+        // The generation's Resolve makes its price the own price; the level
+        // it joins is followed from then on.
+        Ok(law.into_iter().map(|(lots, probability)| (vec![
+            resolve(lots),
+            Change::OwnLevelSet { side, level: Some(super::joint_fill::OwnLevel { price_ticks: price, lots }) },
+        ], probability)).collect())
     }
+}
+
+/// The law of the external lots displayed at the level `distance` ticks
+/// behind the best on `side` where the model state does not follow it
+/// (final design A0/A1/A2/A6: the deep levels' conditional support of a
+/// future reference; A2 reference reactions at depth). The level's own
+/// law is the depth law of its distance (`QueueRemovalLaw::depth_rates`,
+/// the one `own_levels` evolves a followed level by): external lots join at
+/// α_d per second and each leaves at κ_d per second, an immigration–death
+/// chain whose invariant law is Poisson(α_d/κ_d) (a point at 0 without
+/// additions; `QueueRemovalLaw::invariant_level_mean`). With nothing of
+/// the level observed, it is taken at that invariant law. Two declared
+/// hypotheses, the Learner scores the first against the covered book at
+/// real deep entries (`queue_entry::DepthLevelFit`):
+/// - the invariant law holds at a frozen distance only: the best moves,
+///   the level's distance with it, and each distance has its own α_d, κ_d
+///   (`own_levels` reads the current one), so in the full model the
+///   level's stationary law is in general not Poisson(α_d/κ_d); it is the
+///   law of the level's own evolution at the distance of the order's
+///   effect, invariant over the flight only while that distance holds;
+/// - the unobserved level is independent of the followed state (as the
+///   disposal depth law's independence of the cut's book): the real depth
+///   may correlate with recent moves and the best's depth, with no general
+///   sign, so the gap is no one-sided bound.
+/// Unknown at a distance without depth exposure (`depth_rates`) or whose
+/// lots join and never leave (no invariant law): no depth is made up.
+///
+/// The atoms cover the Poisson law from its mode down and up until the
+/// mass left on each side is at most the unit roundoff u of the law's unit
+/// total (rigorous geometric tail bounds: below k ≤ x, P(N < k) ≤
+/// p_{k−1}/(1 − (k−1)/x); above k ≥ x, P(N > k) ≤ p_{k+1}/(1 − x/(k+2))),
+/// then normalized: the law moves by at most 2u in total variation, the
+/// numerical precision of a normalized mark law (the generator's
+/// normalization check), not a truncation of modelled mass.
+pub(crate) fn untracked_level(
+    queue: &crate::control::model::QueueRemovalLaw, side: usize, distance: u64, work: &mut dyn SolverWork,
+) -> Result<Vec<(u64, f64)>> {
+    let mean = queue.invariant_level_mean(side, distance)?;
+    if mean == 0.0 {
+        return Ok(vec![(0, 1.0)]);
+    }
+    let pmf = |k: u64| crate::control::value::poisson_pmf(k, mean).0;
+    let mode = mean.floor() as u64;
+    let mut low = mode;
+    while low > 0 {
+        work.charge(1)?;
+        let below = low - 1;
+        // P(N ≤ below) ≤ p_below / (1 − below/x), below < x.
+        if pmf(below) / (1.0 - below as f64 / mean) <= f64::EPSILON {
+            break;
+        }
+        low = below;
+    }
+    let mut high = mode;
+    loop {
+        work.charge(1)?;
+        let above = high.checked_add(1).ok_or("depth level law index overflow")?;
+        // P(N ≥ above) ≤ p_above / (1 − x/(above + 1)), above + 1 > x.
+        if pmf(above) / (1.0 - mean / (above + 1) as f64) <= f64::EPSILON {
+            break;
+        }
+        high = above;
+    }
+    let count = usize::try_from(high - low + 1).map_err(|_| "depth level law size overflow")?;
+    crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, count)?;
+    let mut law = Vec::new();
+    law.try_reserve_exact(count)
+        .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: depth level law"))?;
+    law.extend((low..=high).map(|lots| (lots, pmf(lots))).filter(|(_, probability)| *probability > 0.0));
+    let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+    if !(total > 0.0) {
+        return Err("Unknown: the invariant depth level law has no representable mass".into());
+    }
+    for (_, probability) in &mut law {
+        *probability /= total;
+    }
+    Ok(law)
 }
 
 impl ProductionLaw<'_> {
@@ -1314,7 +1544,7 @@ impl EventLaw for ProductionLaw<'_> {
             let bbo = state.core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an Official Mark update")?;
             out.push(law.event(bbo, state.core.market)?);
         }
-        self.commands(state, out)?;
+        self.commands(state, out, work)?;
         self.reduction(state, out, work)?;
         self.reports(state, out)?;
         // Every mark's displayed levels and fill reports, completed in place.
@@ -1339,34 +1569,95 @@ impl EventLaw for ProductionLaw<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn mark(probability: f64, lots: u64, observed: bool) -> JointMark {
         JointMark { probability, changes: vec![Change::LevelRemove { side: 0, lots }], condition: 0, phase: None, observed }
     }
 
-    /// The Mark update law weights its pairs exp(−η·age): at η = 0 every
-    /// pair counts the same; a positive η leans the rate and the basis
-    /// shares towards the latest pairs.
+    /// The Mark update law reads the published statistics: the rate is
+    /// the weight over the weighted seconds and each basis its share; pairs
+    /// without a BBO beyond rounding leave it Unknown.
     #[test]
-    fn the_mark_update_law_forgets_older_pairs() {
-        use crate::control::mark_risk::MarkReceiptPair;
-        let pair = |index: u64, seconds: u64, mark: i128| MarkReceiptPair {
-            sequences: [2 * index + 1, 2 * index + 2],
-            receive_ns: [index * 10_000_000_000, index * 10_000_000_000 + seconds * 1_000_000_000],
-            exact_atoms: [mark, mark],
-            opening_coordinates: [0.0; 5],
-            closing_bbo_atoms: Some([99, 101]),
+    fn the_mark_update_law_reads_its_statistics() {
+        use crate::control::mark_risk::MarkUpdateStatistics;
+        let statistics = MarkUpdateStatistics {
+            weight: 1.5, seconds: 3.0, bases: vec![(0, 0.5), (2, 1.0)], without_basis: 0.0,
+            forgetting_per_second: 0.1, through_sequence: 4,
         };
-        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
-        let pairs = [pair(0, 1, 100 * scale), pair(1, 3, 101 * scale)];
-        let flat = MarkUpdateLaw::of(&pairs, 0.0).unwrap();
-        assert!((flat.rate - 0.5).abs() < 1e-12);
-        assert!(flat.bases.iter().all(|(_, share)| (share - 0.5).abs() < 1e-12));
-        let leaning = MarkUpdateLaw::of(&pairs, 0.1).unwrap();
-        let latest = leaning.bases.iter().find(|(basis, _)| *basis == 2 * scale).unwrap().1;
-        assert!(latest > 0.5 && leaning.rate < flat.rate);
+        let law = MarkUpdateLaw::of(Some(&statistics)).unwrap();
+        assert!((law.rate - 0.5).abs() < 1e-12);
+        assert_eq!(law.bases.len(), 2);
+        assert!((law.bases[1].1 - 2.0 / 3.0).abs() < 1e-12);
+        let unbased = MarkUpdateStatistics { without_basis: 0.25, weight: 1.75, ..statistics };
+        assert!(MarkUpdateLaw::of(Some(&unbased)).unwrap_err().starts_with("Unknown"));
+        assert!(MarkUpdateLaw::of(None).is_err());
+    }
+
+    /// The unbounded tail is carried by the observed prints whose ordinary
+    /// lots saturate the resting side (own 2 + the best's 4 external lots,
+    /// the 3 ahead among them = 6), weighted by their quantity's mass and
+    /// share; with none, no evidence.
+    #[test]
+    fn the_unbounded_tail_takes_the_saturating_prints() {
+        use crate::joint::response::{AlignedTradeMark, AlignedTradeShares};
+        let mut state = super::super::generator::tests::base();
+        state.core.orders[0] = Some(super::super::joint_fill::Order { ahead: 3, ..super::super::generator::tests::order(1, 100, 2) });
+        state.core.touch_lots = [Some(4), None];
+        let print = |total, ordinary, bid| AlignedTradeMark {
+            total_lots: total, ordinary_lots: Some(ordinary), event_offset_ms: Some(0),
+            price_offset_ticks: 0, bid_change_ticks: bid, ask_change_ticks: 0, touch_quantities: None,
+        };
+        let shares = |marks: Vec<(AlignedTradeMark, f64)>| AlignedTradeShares {
+            marks: marks.into_iter().map(|(mark, p)| (mark, Interval::point(p))).collect(),
+            unresolved: Interval::point(0.0),
+        };
+        let resolved = vec![
+            (5, shares(vec![(print(5, 5, 0), 1.0)]), 0.6),
+            (12, shares(vec![(print(12, 10, -1), 0.5), (print(12, 8, 0), 0.5)]), 0.1),
+            (20, shares(vec![(print(20, 9, -2), 1.0)]), 0.1),
+        ];
+        let tail = saturated_tail(&state, 0, &resolved).unwrap();
+        let weights: Vec<(i64, f64)> = tail.marks.iter().map(|(mark, p)| (mark.bid_change_ticks, p.midpoint())).collect();
+        assert_eq!(weights.len(), 3);
+        for ((bid, weight), (expected_bid, expected)) in weights.into_iter().zip([(-1, 0.25), (0, 0.25), (-2, 0.5)]) {
+            assert!(bid == expected_bid && (weight - expected).abs() < 1e-12);
+        }
+        assert!(saturated_tail(&state, 0, &resolved[..1]).is_none());
+    }
+
+    /// A tail print serves Binomial(V, p(V)) at the quantities the
+    /// allocation law gives a share of their own (here V = 12 at p = ½,
+    /// quantity 13 with the mark's one unordinary lot), with the fitted point
+    /// mass of that quantity; the rest of the tail is the saturating mark's
+    /// own service. The law keeps the whole tail mass.
+    #[test]
+    fn the_tail_service_follows_the_allocation_law() {
+        use crate::control::model::{ConditionalServiceLaw, ServiceCondition, ServiceRow};
+        use crate::joint::hawkes::MarkLaw;
+        let marks = MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.25, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 };
+        let condition = ServiceCondition { side: 0, distance_ticks: 0, order_lots: 2, ordinary_lots: 10 };
+        let service = ConditionalServiceLaw {
+            rows: vec![ServiceRow {
+                condition: ServiceCondition { ordinary_lots: 12, ..condition },
+                allocation_probability: 0.5, observations: 4, censored: 0,
+            }],
+            ..ConditionalServiceLaw::default()
+        };
+        let mark = crate::joint::response::AlignedTradeMark {
+            total_lots: 11, ordinary_lots: Some(10), event_offset_ms: Some(0),
+            price_offset_ticks: 0, bid_change_ticks: 0, ask_change_ticks: 0, touch_quantities: None,
+        };
+        let tail = marks.quantity_interval_mass(0, 12, None).unwrap();
+        let law = tail_service(&service, &marks, 0, 12, tail, &mark, condition, &mut usize::MAX.clone()).unwrap();
+        let total: f64 = law.iter().map(|(_, p)| p).sum();
+        assert!((total - 1.0).abs() < 1e-12);
+        let point = marks.quantity_interval_mass(0, 13, Some(13)).unwrap() / tail;
+        let at = |lots: u64| law.iter().find(|(served, _)| *served == lots).map_or(0.0, |(_, p)| *p);
+        // Binomial(12, ½) at 3 lots: C(12, 3)/2¹².
+        assert!((at(3) - point * 220.0 / 4096.0).abs() < 1e-12);
+        assert!((at(10) - (1.0 - point) - point * 66.0 / 4096.0).abs() < 1e-12);
     }
 
     /// Marks with the same physical successor merge with their summed
@@ -1687,5 +1978,100 @@ mod tests {
         assert!(error.starts_with("Unknown"), "{error}");
         let error = reduction_marks(&state, Some(&depth_law()), None, 1, Some(&report()), &mut usize::MAX.clone()).err();
         assert!(error.is_none_or(|error| error.starts_with("Unknown")));
+    }
+
+    /// A queue law whose depth evidence is `depth` (entry d − 1: d ticks
+    /// behind the best, both sides alike).
+    pub(crate) fn queue_with_depth(depth: Vec<crate::control::model::DepthLevelEvidence>) -> crate::control::model::QueueRemovalLaw {
+        use crate::control::model::{CalibrationInformation, QueueRemovalEvidence, QueueRemovalLaw};
+        QueueRemovalLaw {
+            per_lot_second: [0.01; 2],
+            ahead_odds: 1.0,
+            evidence: QueueRemovalEvidence {
+                entry_cohorts: std::sync::Arc::from(Vec::new()),
+                removed_lots: [10.0; 2], lot_seconds: [1000.0; 2], added_lots: [10.0; 2], level_seconds: [1000.0; 2],
+                depth,
+                reached_generations: 0, unreached_generations: 0, informative_generations: 0,
+                odds_score: 0.0, odds_information: 0.0,
+                information: CalibrationInformation {
+                    prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0, forgetting_per_second: 0.0, labels: 0,
+                },
+            },
+        }
+    }
+
+    /// 1 tick behind the best: lots join at 4/s and each leaves at 2/s, the
+    /// invariant law Poisson(2); 2 ticks behind: never followed.
+    pub(crate) fn poisson_two_at_one_tick() -> crate::control::model::QueueRemovalLaw {
+        use crate::control::model::DepthLevelEvidence;
+        queue_with_depth(vec![
+            DepthLevelEvidence { removed_lots: [200.0; 2], lot_seconds: [100.0; 2], added_lots: [400.0; 2], level_seconds: [100.0; 2] },
+            DepthLevelEvidence::default(),
+        ])
+    }
+
+    /// A2 reference reactions at depth: an order a model reaction sent
+    /// behind the best, to a level the model state does not follow, joins
+    /// that distance's invariant level law at its effect — every atom
+    /// installs the generation behind the level's lots and follows the
+    /// level — so the reaction's successor rows are built and valued. A
+    /// distance without depth exposure, or the live stage (no depth law:
+    /// the cut's covered book is read instead), stays Unknown: no depth is
+    /// made up.
+    #[test]
+    fn an_unfollowed_deep_installation_joins_the_invariant_level_law() {
+        let queue = poisson_two_at_one_tick();
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let post = |price_ticks| PendingCommand {
+            id: 7, kind: CommandKind::Post, key: crate::joint::control::OrderKey { id: 9, generation: 0 },
+            replacement: Some(RequestedOrder { price_ticks, lots: 3 }),
+        };
+        let work = &mut usize::MAX.clone();
+        let law = installation(&state.core, 0, post(99), 1, Some(&queue), work).unwrap();
+        let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+        assert!((total - 1.0).abs() < 1e-15);
+        let mean: f64 = law.iter().map(|(changes, probability)| match changes[..] {
+            [Change::Resolve { effect: Effect::Replace(order), .. }, Change::OwnLevelSet { level: Some(level), .. }] => {
+                assert_eq!((order.ahead, level.price_ticks), (level.lots, 99));
+                order.ahead as f64 * probability
+            }
+            _ => panic!("not an installation behind a followed level: {changes:?}"),
+        }).sum();
+        assert!((mean - 2.0).abs() < 1e-12, "{mean}");
+        // Poisson(2): P(0) = e^−2.
+        assert!(law.iter().any(|(changes, probability)| {
+            matches!(changes[0], Change::Resolve { effect: Effect::Replace(order), .. } if order.ahead == 0)
+                && (probability - (-2.0_f64).exp()).abs() < 1e-15
+        }));
+        // The atoms apply in order: the generation rests behind the lots,
+        // which the state now follows at its price.
+        for (changes, _) in &law {
+            let mut core = state.core;
+            core.apply_change([0; 2], Change::Send { side: 0, command: post(99) }).unwrap();
+            for &change in changes {
+                core.apply_change([0; 2], change).unwrap();
+            }
+            let order = core.orders[0].unwrap();
+            assert_eq!(core.own_level[0].map(|level| (level.price_ticks, level.lots)), Some((99, order.ahead)));
+        }
+        // Two ticks behind: no depth exposure there.
+        let error = installation(&state.core, 0, post(98), 1, Some(&queue), work).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
+        // The live stage passes no depth law.
+        let error = installation(&state.core, 0, post(99), 1, None, work).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
+        // A followed level is read as it is: one certain atom.
+        state.core.own_level[0] = Some(joint_fill::OwnLevel { price_ticks: 99, lots: 6 });
+        let law = installation(&state.core, 0, post(99), 1, Some(&queue), work).unwrap();
+        assert_eq!(law.len(), 1);
+        assert!(matches!(law[0].0[..], [Change::Resolve { effect: Effect::Replace(order), .. }] if order.ahead == 6));
+        // Lots that join and never leave have no invariant law.
+        let stuck = queue_with_depth(vec![crate::control::model::DepthLevelEvidence {
+            removed_lots: [0.0; 2], lot_seconds: [100.0; 2], added_lots: [400.0; 2], level_seconds: [100.0; 2],
+        }]);
+        state.core.own_level[0] = None;
+        let error = installation(&state.core, 0, post(99), 1, Some(&stuck), work).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
     }
 }

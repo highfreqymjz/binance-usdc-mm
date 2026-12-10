@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 110;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 112;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -463,7 +463,7 @@ impl PartialEq for ControlSnapshot {
 impl ControlSnapshot {
     pub fn market_scope(model: &Model) -> Result<String> {
         model.market_scope_sha256(|| crate::joint::controller::fingerprint(&(
-            "control-reference-market-scope-v1", model.market_basis_sha256()?, &model.support,
+            "control-market-scope-v2", model.market_basis_sha256()?, &model.support,
         )))
     }
 

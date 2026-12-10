@@ -37,8 +37,6 @@ use crate::Result;
 pub(crate) enum PlanIntent {
     /// Sent at the decision: a model Send event.
     Send { side: usize, command: joint_fill::PendingCommand },
-    /// Held until its predecessors' receipts.
-    Wait { side: usize, command: joint_fill::DeferredCommand },
 }
 
 pub(crate) type QueueOrder<'a> = Option<&'a super::execution::OrderBelief>;
@@ -100,7 +98,7 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
             return Err("joint Core command has an invalid physical side".into());
         }
         let side = usize::from(command.side < 0);
-        if command.waiting_after_ack.is_none() && pending[side].is_some() {
+        if !command.waiting && pending[side].is_some() {
             return Err("joint Core cut has more than one command on a side".into());
         }
         if command.command_id == 0 {
@@ -215,13 +213,13 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
             key: crate::joint::control::OrderKey { id: command.order_id, generation },
             replacement,
         };
-        if let Some(after_ack) = command.waiting_after_ack {
+        if command.waiting {
             if observed_outcome.is_some() || deferred[side].is_some()
                 || command.attempted_ns.is_some() || command.sent_ns.is_some()
             {
                 return Err("joint waiting command contradicts the Core cut".into());
             }
-            deferred[side] = Some(joint_fill::DeferredCommand { command: intent, after_ack });
+            deferred[side] = Some(joint_fill::DeferredCommand { command: intent });
             continue;
         }
         pending[side] = Some(intent);
@@ -454,17 +452,7 @@ pub(crate) fn plan_intents(cut: &ControlInputs<'_>, plan: &crate::joint::control
                     },
                 ),
             };
-            if command.after_ack.is_empty() {
-                intents.push(PlanIntent::Send { side, command: pending_command });
-            } else {
-                if command.after_ack.len() > joint_fill::MAX_COMMAND_DEPENDENCIES {
-                    return Err("joint candidate exceeds the waiting command support on its side".into());
-                }
-                let mut after_ack = [0; joint_fill::MAX_COMMAND_DEPENDENCIES];
-                after_ack[..command.after_ack.len()].copy_from_slice(&command.after_ack);
-                after_ack.sort_unstable();
-                intents.push(PlanIntent::Wait { side, command: joint_fill::DeferredCommand { command: pending_command, after_ack } });
-            }
+            intents.push(PlanIntent::Send { side, command: pending_command });
         }
     }
 
@@ -707,15 +695,8 @@ impl StageCut {
         let mut sends = Vec::new();
         if let Some(plan) = plan {
             for intent in plan_intents(cut, plan)? {
-                match intent {
-                    PlanIntent::Wait { side, command } => {
-                        if base.deferred[side].is_some() {
-                            return Err("joint candidate exceeds the waiting command support on its side".into());
-                        }
-                        base.deferred[side] = Some(command);
-                    }
-                    PlanIntent::Send { side, command } => sends.push((side, command)),
-                }
+                let PlanIntent::Send { side, command } = intent;
+                sends.push((side, command));
             }
         }
         let send_ns = [cut.now_ns; 2];
@@ -813,17 +794,22 @@ pub(crate) fn immediate_answers(
                     }
                     (_, joint_fill::CommandKind::Cancel) | (1, _) => joint_fill::Effect::Cancel,
                     (0, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }) => {
-                        // The generation joins the visible queue at its price.
+                        // The generation joins the visible queue at its price:
+                        // behind the best, the level the cut's covered book
+                        // shows there (`track_own_levels`), never a model law.
+                        let pending = state.core.pending[side].ok_or("staged command is not in flight")?;
+                        let law = super::kernel::market_events::installation(&state.core, side, pending, tick_atoms, None, work)?;
+                        let [(changes, certain)] = <[_; 1]>::try_from(law)
+                            .map_err(|_| "a staged installation is not one certain change list")?;
                         let mut answered_state = state;
-                        let pending = answered_state.core.pending[side].ok_or("staged command is not in flight")?;
-                        for change in super::kernel::market_events::installation(&answered_state.core, side, pending, tick_atoms)? {
+                        for change in changes {
                             if let joint_fill::Change::EconomicBbo(bbo) = change {
                                 answered_state.core.economic_bbo_atoms = bbo;
                             } else {
                                 answered_state.core.apply_change(send_ns, change)?;
                             }
                         }
-                        next.push((answered_state, mass * probability));
+                        next.push((answered_state, mass * probability * certain));
                         continue;
                     }
                     _ => unreachable!(),

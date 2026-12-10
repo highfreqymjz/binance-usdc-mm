@@ -203,6 +203,17 @@ pub trait Io {
         pager: &mut FundingPager,
     ) -> Result<()>;
     fn now_ns(&mut self) -> Result<u64>;
+    /// A light refresh's account (`Query::Account`) or position
+    /// (`Query::Positions`) read. Final design R4 closing line 12: a
+    /// frequent query with a semantically equivalent WebSocket API method
+    /// goes by the WebSocket API (`v2/account.status`,
+    /// `v2/account.position`, docs/OPERATIONS.md REST audit). Without a
+    /// sending command connection it is the REST read (`query`): a read
+    /// changes no venue state, and health is not given up for a missing
+    /// connection. Full reconciliations keep REST.
+    fn account_read(&mut self, engine: &mut Engine, binding: &Binding, query: Query) -> Result<Response> {
+        self.query(engine, binding, query, None)
+    }
 }
 /// The answers of one wave of reads, by position; a tolerated refusal is
 /// an answer too.
@@ -222,6 +233,19 @@ fn read_wave(
     answers: &mut Answers,
     tolerate: impl Fn(&str) -> bool,
 ) -> Result<bool> {
+    read_wave_routed(engine, binding, io, queries, answers, tolerate, false)
+}
+/// `read_wave`; with `light`, the account and position reads go by
+/// `Io::account_read` (a light refresh).
+fn read_wave_routed(
+    engine: &mut Engine,
+    binding: &Binding,
+    io: &mut impl Io,
+    queries: &[(Query, Option<String>)],
+    answers: &mut Answers,
+    tolerate: impl Fn(&str) -> bool,
+    light: bool,
+) -> Result<bool> {
     if answers.len() != queries.len() {
         *answers = vec![None; queries.len()];
     }
@@ -231,7 +255,12 @@ fn read_wave(
         if answer.is_some() || refused.is_some() {
             continue;
         }
-        match io.query(engine, binding, *query, client_id.as_deref()) {
+        let read = if light && client_id.is_none() && matches!(query, Query::Account | Query::Positions) {
+            io.account_read(engine, binding, *query)
+        } else {
+            io.query(engine, binding, *query, client_id.as_deref())
+        };
+        match read {
             Ok(response) => *answer = Some(Ok(response)),
             Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
             Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
@@ -955,7 +984,11 @@ impl Recovery {
                             limits,
                             &engine.state().requests,
                         )?;
-                        let pools = crate::binance_request_load::pools_from_limits(limits)?;
+                        let reserve = crate::binance_request_load::standing_reserve(
+                            &engine.state().config,
+                            &engine.state().requests,
+                        )?;
+                        let pools = crate::binance_request_load::pools_from_limits(limits, &reserve)?;
                         let renewal = Some(engine.state().safety.policy.renewal_interval_ms());
                         crate::binance_request_load::check_scheduler(binding, &self.policy, renewal, &pools)?;
                         // Start validity before any request in this cycle. A slow
@@ -1584,7 +1617,7 @@ impl Refresh {
         // a missing read says nothing about the account, the next light
         // refresh retries it, and the grant still lapses on its own expiry.
         // Anything else invalidates the grant and requires full recovery.
-        // The account and position reads are two REST snapshots taken a few
+        // The account and position reads are two snapshots (ws-fapi or REST, `Io::account_read`) taken a few
         // milliseconds apart: a fill booked between them makes them
         // disagree. Nothing is wrong with the account and nothing was
         // renewed; fresh reads are taken at the usual cadence. A quoting
@@ -1652,7 +1685,7 @@ impl Refresh {
                     (Query::SymbolConfig, None),
                     (Query::ApiTradingStatus, None),
                 ];
-                let done = read_wave(engine, binding, io, &queries, &mut self.answers, |_| false)?;
+                let done = read_wave_routed(engine, binding, io, &queries, &mut self.answers, |_| false, true)?;
                 if self.answers[1].is_some() {
                     binance_account::position_mode(binding, &answered(&self.answers, 1)?.body)?;
                 }

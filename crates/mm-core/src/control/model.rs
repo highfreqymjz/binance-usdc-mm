@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 52;
+pub const MODEL_SCHEMA_VERSION: u32 = 54;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -39,6 +39,12 @@ pub(crate) fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The baseline covariates of the queue-reactive Hawkes law besides the
+/// intercept: the depth imbalance of the traded contract's own book (final
+/// design §2: only its own public streams). The one count the learning
+/// window, the fit and the Official-Mark coordinates are built from.
+pub const MARKET_COVARIATES: usize = 1;
+
 /// A baseline covariate of the queue-reactive Hawkes law, in the order the
 /// fitted `Channel::weights` multiply them. The first is the intercept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,8 +54,6 @@ pub enum MarketFeature {
     /// Signed depth imbalance of the canonical book over `levels` price
     /// levels per side, without own orders: (bid − ask) / (bid + ask).
     DepthImbalance { levels: usize },
-    ReferenceImbalance,
-    DisabledReference,
 }
 
 /// Prospective evidence of the market law on real observations after it was
@@ -358,17 +362,13 @@ impl MarketLaw {
                 return Err("initial memory bound does not match the market law".into());
             }
         }
-        if self.parameters.channels[0].weights.len() != self.features.len() {
+        if self.parameters.channels[0].weights.len() != self.features.len()
+            || self.features.len() != MARKET_COVARIATES + 1
+        {
             return Err("market law weights do not match its covariates".into());
         }
         if self.channel_for_aggressor(1).is_err() || self.channel_for_aggressor(-1).is_err() {
             return Err("market law lacks an aggressor channel".into());
-        }
-        for (index, feature) in self.features.iter().enumerate() {
-            if *feature == MarketFeature::DisabledReference
-                && self.parameters.channels.iter().any(|channel| channel.weights.get(index) != Some(&0.0)) {
-                return Err("disabled reference has a nonzero weight".into());
-            }
         }
         self.trained_through.validate()?;
         if let Some(q) = &self.qualification {
@@ -504,7 +504,7 @@ mod memory_tests {
                             tail_start: 2,
                             tail_probability: 0.0,
                             tail_success: 0.5,
-                            tail_offset: 0,
+                            tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
                         },
                     })
                     .to_vec(),
@@ -840,6 +840,34 @@ impl QueueRemovalLaw {
             return Err("Unknown: the displayed level this far behind the best lacks exposure".into());
         }
         Ok((evidence.removed_lots[side] / lot_seconds, evidence.added_lots[side] / seconds))
+    }
+
+    /// The mean α_d/κ_d of the invariant law Poisson(α_d/κ_d) of the level
+    /// `distance` ticks behind the best on `side`, under its depth law at
+    /// that frozen distance (`depth_rates`: lots join at α_d, each leaves at
+    /// κ_d, an immigration–death chain); 0 without additions. Unknown where
+    /// the distance has no depth law, its lots join and never leave (no
+    /// invariant law), or the mean is beyond the exact lot range of f64.
+    /// The one criterion of the model's deep levels: the release's
+    /// reaction domain (`reference::Domain::depth_in_model`), the level an
+    /// unfollowed order joins (`market_events::untracked_level`) and the
+    /// Learner's check of it against the covered book.
+    pub fn invariant_level_mean(&self, side: usize, distance: u64) -> Result<f64> {
+        let (removal, addition) = self.depth_rates(side, distance)?;
+        if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
+            return Err("depth level rates are not rates".into());
+        }
+        if addition == 0.0 {
+            return Ok(0.0);
+        }
+        if removal == 0.0 {
+            return Err("Unknown: lots join the level this far behind the best and none leaves: no invariant law".into());
+        }
+        let mean = addition / removal;
+        if !(mean.is_finite() && mean < (1u64 << 52) as f64) {
+            return Err("Unknown: the invariant depth level law is beyond the lot range".into());
+        }
+        Ok(mean)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1201,7 +1229,8 @@ pub enum ShareSource {
 /// resolution clock (`answered`) and p_c the outcome's share.
 ///
 /// A command is settled by the venue's answer within the request timeout
-/// or, past it, by a query of the order by its identity (§11, §16.3), so R
+/// or, past it, by a query of the order by its identity (final design §3
+/// 命令, R4 最终收尾 A0/A4), so R
 /// tends to one. Its base law is the observed response clock of real
 /// requests on the same order-entry channel on [0, timeout], calibrated by
 /// proportional hazards on the operation's own matured commands, with the
@@ -1272,23 +1301,85 @@ pub struct ConfirmationLatencyLaw {
     /// the remainder plus one timeout. None without a base law, or when no
     /// round trip of the channel came within the timeout (no bound).
     pub answered_tail_seconds: [Option<f64>; 3],
+    /// Post, Cancel, Amend: the phase breakpoints the production law reads
+    /// (`kernel::phases::PhaseLaw::of`); None is every retained point of
+    /// `answered`. The law's own nested breakpoints (`phase_family`) at the
+    /// phase count chosen by prospective evidence and resource
+    /// (`select_phase_count`), never a fixed count (final design §2).
+    pub phase_breakpoints: [Option<Vec<f64>>; 3],
+    /// Post, Cancel, Amend: the evidence of that choice, None before a
+    /// selection scored any sample.
+    pub phase_selection: [Option<PhaseSelection>; 3],
+    /// The command clock (ns) of the latest matured command the law was
+    /// formed from: commands matured after it are prospective for this law.
+    pub formed_through_ns: u64,
+}
+
+/// The evidence of one phase-count choice (`select_phase_count`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseSelection {
+    /// The breakpoint count chosen.
+    pub phases: usize,
+    /// The prospective commands scored.
+    pub samples: u64,
+    /// The log score gain of the last change over the count it replaced,
+    /// and its standard error (0, 0 when the count in force stood).
+    pub gain: f64,
+    pub standard_error: f64,
 }
 
 impl ConfirmationLatencyLaw {
-    /// The phase breakpoints of `operation` chosen by prospective evidence
-    /// and resource (`kernel::phases::PhaseLaw::select`): among
-    /// `candidates` (increasing retained times ending at the last; None is
-    /// every retained point), the one whose phase law gives the highest log
-    /// score to `samples` matured after this law was formed — (age in s of
-    /// the observed answer, outcome 0 applied / 1 terminated / 2 rejected)
-    /// or (age reached, None) for a command censored unanswered — within
-    /// `work`. Returns the chosen breakpoints and their score.
-    pub fn select_phase_breakpoints(
-        &self, operation: CommandOperation, candidates: &[Option<Vec<f64>>], samples: &[(f64, Option<usize>)],
+    /// The production phase breakpoints of `operation` (None: every
+    /// retained point).
+    pub fn phase_breakpoints(&self, operation: CommandOperation) -> Option<&[f64]> {
+        self.phase_breakpoints[Self::index(operation)].as_deref()
+    }
+
+    /// The breakpoints of `operation` for every phase count, nested and
+    /// decided by the law's own formation data
+    /// (`kernel::phases::PhaseLaw::nested_breakpoints`): element k − 1 holds
+    /// k breakpoints.
+    pub fn phase_family(
+        &self, operation: CommandOperation, work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<Vec<Vec<f64>>> {
+        crate::control::kernel::phases::PhaseLaw::nested_breakpoints(self, operation, work)
+    }
+
+    /// The published breakpoints of `operation` at `phases` breakpoints (at
+    /// most every retained point, which is None).
+    pub fn breakpoints_at(
+        &self, operation: CommandOperation, phases: usize, work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<Option<Vec<f64>>> {
+        let retained = self.answered[Self::index(operation)].len();
+        if phases == 0 || phases >= retained {
+            return Ok(None);
+        }
+        Ok(self.phase_family(operation, work)?.get(phases - 1).cloned())
+    }
+
+    /// The breakpoint count this law publishes for `operation`.
+    pub fn phase_count(&self, operation: CommandOperation) -> usize {
+        self.phase_breakpoints(operation).map_or(self.answered[Self::index(operation)].len(), <[f64]>::len)
+    }
+
+    /// The phase count of `operation` that predicts `samples` — (age in s
+    /// of the observed answer, outcome 0 applied / 1 terminated / 2
+    /// rejected) or (age reached, None) for a censored command, matured
+    /// after this law was formed — best among the law's nested family
+    /// (`phase_family`), against the count it publishes: another count
+    /// replaces it only by a log score gain beyond its standard error
+    /// (`kernel::phases::PhaseLaw::select`), within `work`. Returns the
+    /// chosen count, the gain and its standard error.
+    pub fn select_phase_count(
+        &self, operation: CommandOperation, samples: &[(f64, Option<usize>)],
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(Vec<f64>, f64)> {
-        let (law, score) = crate::control::kernel::phases::PhaseLaw::select(self, operation, candidates, samples, work)?;
-        Ok((law.breakpoints, score))
+    ) -> Result<(usize, f64, f64)> {
+        let family = self.phase_family(operation, work)?;
+        let candidates: Vec<Option<Vec<f64>>> = family.into_iter().map(Some).collect();
+        let incumbent = self.phase_count(operation).clamp(1, candidates.len()) - 1;
+        let (chosen, gain, error) = crate::control::kernel::phases::PhaseLaw::select(self, operation, &candidates, incumbent, samples, work)?;
+        Ok((chosen + 1, gain, error))
     }
 
     /// sup |published − full-sample law| of Post, Cancel, Amend and the
@@ -1371,6 +1462,21 @@ impl ConfirmationLatencyLaw {
         }
         if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {
             return Err("command settlement tail is not a time".into());
+        }
+        if self.phase_selection.iter().flatten().any(|selection| !(selection.phases > 0
+            && selection.gain.is_finite() && selection.gain >= 0.0
+            && selection.standard_error.is_finite() && selection.standard_error >= 0.0))
+        {
+            return Err("phase selection evidence is not a count and a score gain".into());
+        }
+                for (breakpoints, points) in self.phase_breakpoints.iter().zip(&self.answered) {
+            if let Some(times) = breakpoints
+                && (times.windows(2).any(|pair| pair[0] >= pair[1])
+                    || times.iter().any(|time| !points.iter().any(|point| point.seconds == *time))
+                    || times.last() != points.last().map(|point| &point.seconds))
+            {
+                return Err("phase breakpoints must be increasing retained times ending at the last".into());
+            }
         }
         Ok(())
     }
@@ -1689,7 +1795,7 @@ impl Model {
         use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
         let channel = |kind| Channel {
             kind, cap: 1.0, weights: vec![0.0], mark_scale: 1.0,
-            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0 },
+            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let parameters = Parameters {
             beta: vec![1.0],
@@ -1815,7 +1921,7 @@ impl Model {
             kind, cap: 2.0, weights: vec![0.0], mark_scale: 1.0,
             marks: MarkLaw {
                 bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 1.0 }],
-                tail_start: 2, tail_probability: 0.0, tail_success: 0.5, tail_offset: 0,
+                tail_start: 2, tail_probability: 0.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
             },
         };
         model.market.parameters.channels = vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)];

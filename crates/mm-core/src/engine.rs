@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 190;
+pub const STATE_VERSION: u32 = 197;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -210,6 +210,17 @@ pub struct ReleaseSolve {
     /// the final solve, `SolverWork::remaining` before less after): what a
     /// refresh of it may cost at most.
     pub(crate) solve_work: usize,
+    /// The most atoms a deep installation's level law took in the solve's
+    /// passes (`market_events::untracked_level`; 1 for followed levels, 0
+    /// without an installation): the branching scale of deep reactions.
+    pub(crate) level_law_atoms: usize,
+}
+
+impl ReleaseSolve {
+    /// `level_law_atoms`, for the run log.
+    pub fn level_law_atoms(&self) -> usize {
+        self.level_law_atoms
+    }
 }
 
 /// How the release in force was refreshed (§6.2), for the run log (A4).
@@ -802,7 +813,6 @@ pub enum EventOf<C, M, D, R, F> {
     /// Full late public trade evidence for statistical reconstruction only.
     HistoricalPublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
-    ReferenceTicker(crate::facts::Ticker),
     ServiceRenewed {
         id: u64,
         now_ns: u64,
@@ -1333,14 +1343,13 @@ impl<'a> Obligations<'a> {
 
 /// What the market covariates were last observed on (`State::refresh_market`):
 /// the installed law, the canonical depth inside coverage, the own displayed
-/// quantities, the reference imbalance and the public coverage. Equal inputs
+/// quantities and the public coverage. Equal inputs
 /// give equal covariates, so they are not recomputed.
 #[derive(Debug, Clone)]
 struct MarketInputs {
     model: Arc<Model>,
     book: crate::facts::Book,
     own_displayed: Arc<BTreeMap<(i64, i64), i128>>,
-    reference_imbalance: Option<f64>,
     gap: bool,
 }
 
@@ -1349,7 +1358,6 @@ impl MarketInputs {
         Arc::ptr_eq(&self.model, &other.model)
             && self.book.shares_queue_depth(&other.book)
             && Arc::ptr_eq(&self.own_displayed, &other.own_displayed)
-            && self.reference_imbalance.map(f64::to_bits) == other.reference_imbalance.map(f64::to_bits)
             && self.gap == other.gap
     }
 }
@@ -1635,8 +1643,6 @@ pub struct State {
     pub last_public_trade: Option<crate::facts::PublicTrade>,
     #[serde(deserialize_with = "required_option")]
     pub last_ticker: Option<crate::facts::Ticker>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub last_reference_ticker: Option<crate::facts::Ticker>,
     /// The ledger position agreed with a complete account snapshot and no
     /// trip, timeout, restart or rule change has cast doubt on it since.
     /// Own fills keep it true: they move ledger and account together.
@@ -2255,7 +2261,6 @@ impl State {
             requests,
             last_public_trade: None,
             last_ticker: None,
-            last_reference_ticker: None,
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
             reduce_refusals: 0,
@@ -3228,6 +3233,9 @@ impl State {
         // decision exposure and the reference on those leaves, the value
         // (one build at the action resolution, or refined to the finest
         // span the resources reach), and the decision at the cut on it.
+        // The most atoms a deep installation's level law took in any solve
+        // of this pass (`ProductionLaw::level_law_atoms`), for the run log.
+        let level_law_atoms = std::sync::atomic::AtomicUsize::new(0);
         let solve = |partition: &crate::control::condition::ConditionPartition, finest: bool,
                      work: &mut dyn crate::control::inventory::SolverWork|
             -> Result<(publication::ReleasedTable, decide::Selection, crate::control::condition::ConditionLeaves, publication::PublishedValue)>
@@ -3247,7 +3255,7 @@ impl State {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                 funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-                domain, reference: self.previous_reference(model, tick, partition)?,
+                domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
                 comparisons: &comparisons.points,
             };
             let published = if finest {
@@ -3259,6 +3267,7 @@ impl State {
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
             let selection = decide::decide(&cut, &decision_law, &table, None, &|_, _| Ok(()), false, work)?;
+            level_law_atoms.fetch_max(law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             Ok((table, selection, law.chain.0.clone(), published))
         };
         // The release in force, reused when the new law provably changes no
@@ -3312,7 +3321,7 @@ impl State {
                     law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                     exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                     funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-                    domain, reference: incumbent.table.reference_policy(),
+                    domain, depth_law: law.queue, reference: incumbent.table.reference_policy(),
                     comparisons: &[],
                 };
                 let Some(evidence) = incumbent.solve.published.refresh_evidence(&inputs, now_ns, work)? else {
@@ -3360,7 +3369,8 @@ impl State {
         // Learner replaces it.
         work.reserve_memory(usize::try_from(published.heap_bytes()).unwrap_or(usize::MAX))?;
         let solve_work = work_before.saturating_sub(work.remaining());
-        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition, solve_work }, refresh))
+        let level_law_atoms = level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
+        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition, solve_work, level_law_atoms }, refresh))
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved
@@ -3630,13 +3640,6 @@ impl State {
             } else {
                 self.healthy(now)?.facts_version
             };
-            if command.after_ack.iter().any(|id| {
-                self.commands.get(id).is_some_and(|i| {
-                    matches!(i.status, CommandStatus::Rejected | CommandStatus::Abandoned)
-                })
-            }) {
-                return Err("dependency definitively failed".into());
-            }
             if let Some(index) = self.pending_command_index.get_mut() {
                 let order_id = Self::command_order_id(command);
                 index.note_command(command);
@@ -3687,23 +3690,6 @@ impl State {
         for id in ids {
             let intent = self.commands[&id].clone();
             if intent.status != CommandStatus::Waiting {
-                continue;
-            }
-            if intent.command.after_ack.iter().any(|d| {
-                self.commands.get(d).is_some_and(|i| {
-                    matches!(i.status, CommandStatus::Rejected | CommandStatus::Abandoned)
-                })
-            }) {
-                self.commands.get_mut(&id).ok_or("missing intent")?.status =
-                    CommandStatus::Abandoned;
-                self.remove_pending_command(id);
-                continue;
-            }
-            if !intent.command.after_ack.iter().all(|d| {
-                self.commands
-                    .get(d)
-                    .is_some_and(|i| i.status == CommandStatus::Confirmed)
-            }) {
                 continue;
             }
             let maker = matches!(
@@ -3874,11 +3860,7 @@ impl State {
     }
 
     fn has_model_input_gap(&self) -> bool {
-        let needs_reference = self.model.as_ref().is_some_and(|model| {
-            model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-        });
-        self.public_sources.iter().any(|(source, cursor)| cursor.identified_gap()
-            && (needs_reference || source != crate::input::PublicStream::ReferenceBookTicker.source()))
+        self.public_sources.values().any(crate::input::PublicCursor::identified_gap)
     }
 
     /// Official eligibility and execution safety for a quote, rechecked at
@@ -3917,7 +3899,6 @@ impl State {
             return Ok(());
         }
         let inputs = MarketInputs {
-            reference_imbalance: self.reference_imbalance(self.clock_ns, model.support.maximum_market_age_ns),
             own_displayed: self.own_displayed_index()?.totals.clone(),
             book: self.book.clone(),
             gap: self.has_model_input_gap(),
@@ -3935,7 +3916,7 @@ impl State {
         } else if inputs.gap {
             market.degrade("identified public history gap");
         } else {
-            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, inputs.reference_imbalance)?;
+            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed)?;
         }
         self.market_inputs = Some(inputs);
         Ok(())
@@ -4052,7 +4033,7 @@ impl State {
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
-    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
+    fn support_gate(&self, model: &Model, action: &Action, obligations: Option<Obligations<'_>>) -> Result<()> {
         let support = &model.support;
         let (kind, lots) = match action {
             Action::Post { lots, .. } => ("post", *lots),
@@ -4063,11 +4044,6 @@ impl State {
             return Err(format!(
                 "OutOfDomain: {kind} of {lots} lots outside the model support"
             ));
-        }
-        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-            && self.reference_imbalance(now_ns, support.maximum_market_age_ns).is_none()
-        {
-            return Err("reference market ticker outside the model freshness".into());
         }
         // Both bounds of the own part of the book (§4.3): the market is in
         // the support only if it is whichever way the unconfirmed own
@@ -4084,26 +4060,6 @@ impl State {
         }
         Ok(())
     }
-    /// Fresh reference futures top-of-book quantity imbalance.
-    pub fn reference_imbalance(&self, now_ns: u64, maximum_age_ns: u64) -> Option<f64> {
-        use crate::input::PublicStream;
-        self.config.contract.identity.reference_market.as_ref()?;
-        let ticker = self.last_reference_ticker.as_ref()?;
-        let stream = PublicStream::ReferenceBookTicker;
-        let cursor = self.public_sources.get(stream.source())?;
-        if cursor.identified_gap() || cursor.last_receive_ns != ticker.receive_ns {
-            return None;
-        }
-        if now_ns.checked_sub(ticker.receive_ns)? > maximum_age_ns
-            || ticker.bid_quantity <= 0 || ticker.ask_quantity <= 0
-        {
-            return None;
-        }
-        let bid = ticker.bid_quantity as f64;
-        let ask = ticker.ask_quantity as f64;
-        Some((bid - ask) / (bid + ask))
-    }
-
     /// The external touch of the canonical book at the latest official mark,
     /// with every own order that may show removed (the upper bound of
     /// `OwnDisplayedIndex`).
@@ -4202,11 +4158,6 @@ impl State {
             if received > now_ns || now_ns - received > age {
                 return Err(format!("canonical {name} outside the model freshness"));
             }
-        }
-        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-            && self.reference_imbalance(now_ns, age).is_none()
-        {
-            return Err("reference market ticker outside the model freshness".into());
         }
         let support = &model.support;
         let touch = self.external_touch()?;
@@ -4320,28 +4271,6 @@ impl State {
                 let Some(side @ (-1 | 1)) = side else {
                     return Some(Err("pending economic command has no Core order side"));
                 };
-                let waiting_after_ack = if intent.status == CommandStatus::Waiting {
-                    use crate::control::kernel::joint_fill::MAX_COMMAND_DEPENDENCIES;
-                    let mut outstanding = [0; MAX_COMMAND_DEPENDENCIES];
-                    let mut count = 0;
-                    for dependency in &intent.command.after_ack {
-                        match self.commands.get(dependency).map(|prior| prior.status) {
-                            Some(CommandStatus::Confirmed) => continue,
-                            Some(CommandStatus::Rejected | CommandStatus::Abandoned) => return None,
-                            Some(_) => {}
-                            None => return Some(Err("waiting economic command has no Core predecessor")),
-                        }
-                        let Some(slot) = outstanding.get_mut(count) else {
-                            return Some(Err("waiting economic command exceeds the joint dependency support"));
-                        };
-                        *slot = *dependency;
-                        count += 1;
-                    }
-                    outstanding.sort_unstable();
-                    Some(outstanding)
-                } else {
-                    None
-                };
                 Some(Ok(crate::control::select::PendingCommand {
                     command_id,
                     order_id: key.id,
@@ -4357,7 +4286,7 @@ impl State {
                         .map_or(intent.created_ns, |decision| decision.checked_ns),
                     attempted_ns: intent.attempted_ns,
                     sent_ns: intent.sent_ns,
-                    waiting_after_ack,
+                    waiting: intent.status == CommandStatus::Waiting,
                     post,
                     amend,
                 }))
@@ -4663,7 +4592,7 @@ impl State {
     /// market only within the model's freshness of the oldest of them, the
     /// same rule Core applies to every cut (`control_inputs_for_model`:
     /// book and Official Mark; `current_inventory_funding`: the Funding
-    /// forecast; the reference ticker where the model reads it). A later
+    /// forecast). A later
     /// fact that does not renew them (a Fill, say) does not extend it.
     pub fn market_applicable_until_ns(&self, model: &Model) -> u64 {
         let mut oldest = self.book.receive_ns;
@@ -4672,11 +4601,6 @@ impl State {
         }
         if let Some(forecast) = &self.funding_forecast {
             oldest = oldest.min(forecast.receive_ns);
-        }
-        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-            && let Some(ticker) = &self.last_reference_ticker
-        {
-            oldest = oldest.min(ticker.receive_ns);
         }
         // Core keeps a fact fresh while now − received ≤ age, so the cut
         // applies through received + age inclusive: it lapses one
@@ -5423,7 +5347,7 @@ impl State {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
             let model = model.ok_or("OutOfDomain: no model declares a support")?;
-            self.support_gate(model, action, now_ns, obligations)?;
+            self.support_gate(model, action, obligations)?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
@@ -5747,11 +5671,6 @@ impl State {
         for command in &plan.commands {
             if self.commands.contains_key(&command.id) {
                 return Err("duplicate core command identity".into());
-            }
-            if !command.after_ack.iter().all(|id| self.commands.get(id)
-                .is_some_and(|intent| intent.status == CommandStatus::Confirmed))
-            {
-                return Err("candidate command could not activate under current order obligations".into());
             }
             let order = self.activation(command, expires_ns, now, active)?;
             let (id, amend) = match &command.action {
@@ -6196,7 +6115,7 @@ impl State {
         }
         let result = crate::joint::controller::fingerprint(&(
             (self.book.epoch, self.book.sequence, self.book.receive_ns, &self.book.invalid),
-            (&self.last_ticker, &self.last_public_trade, &self.last_reference_ticker),
+            (&self.last_ticker, &self.last_public_trade),
             (&self.official_mark, &self.reference_price, &self.funding_forecast),
             (&self.health, self.position_confirmed, self.ledger.position, self.ledger.cash_product_atoms),
             pending_command_headroom,
@@ -6529,8 +6448,9 @@ impl State {
         {
             return;
         }
-        // A cut with a position is valued at the Official Mark (§17
-        // 信息与账务); a flat cut is the case without a position value.
+        // A cut with a position is valued at the Official Mark (final
+        // design §2: M 仅账务、保证金、Funding); a flat cut is the case
+        // without a position value.
         let Some(wealth) = self.marked_trading_wealth(snapshot.completed_ns) else { return };
         let Some(cut_wealth) = wealth.trading_wealth_18() else { return };
         let Ok((ledger_cash_18, factor)) = self.ledger.exact_cash_ratio(snapshot.money_decimals) else { return };
@@ -6729,8 +6649,7 @@ impl State {
             }
             commands.push(Command {
                 id,
-                after_ack: Vec::new(),
-                action: Action::Cancel {
+                    action: Action::Cancel {
                     key: OrderKey {
                         id: *order_id,
                         generation: managed.generation,
@@ -6812,8 +6731,7 @@ impl State {
                 Ok((action, quantity)) => {
                     commands.push(Command {
                         id,
-                        after_ack: Vec::new(),
-                        action,
+                                    action,
                     });
                     exit.residual_position = position - position.signum() * quantity;
                     if exit.residual_position != 0 {
@@ -7003,8 +6921,8 @@ impl State {
     /// The single entry of a committed record (live commit and journal
     /// replay alike, so a restart rebuilds the same state): the event's own
     /// transitions, with every fact and nested event it carries, then the
-    /// state derived from the committed facts, once (final design §4 K0,
-    /// §16.3: each real event updates the state once).
+    /// state derived from the committed facts, once (final design §6.1
+    /// `core.update_once`, §7: 事件解码/事实只处理一次).
     fn apply_committed(&mut self, event: &Event) -> Result<()> {
         self.settled_native_terminals.clear();
         if let Event::CalibrationIndexBudget { bytes_per_index } = event {
@@ -7275,7 +7193,6 @@ impl State {
                     }
                     Event::Ticker(ticker.clone())
                 }
-                Fact::ReferenceTicker(ticker) => Event::ReferenceTicker(ticker.clone()),
                 Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
                 Fact::BookDelta(d) => Event::BookDelta(d.clone()),
                 Fact::BookInvalid(reason) => Event::BookInvalid {
@@ -8044,16 +7961,6 @@ impl State {
                 }
                 // Kept in the WAL for conditional reconstruction; never
                 // replace the latest causally available market trade.
-            }
-            Event::ReferenceTicker(ticker) => {
-                if ticker.bid <= 0 || ticker.ask <= ticker.bid
-                    || ticker.bid_quantity <= 0 || ticker.ask_quantity <= 0
-                    || self.last_reference_ticker.as_ref().is_some_and(|old| old.receive_ns > ticker.receive_ns)
-                {
-                    return Err("invalid or backward reference market ticker".into());
-                }
-                self.clock(ticker.receive_ns)?;
-                self.last_reference_ticker = Some(ticker.clone());
             }
             Event::Ticker(ticker) => {
                 self.clock(ticker.receive_ns)?;
@@ -9991,22 +9898,16 @@ mod obligation_view_tests {
         assert_eq!(Obligations::of(&base).len(), 2);
     }
 
-    /// A plan's DAG check: dependencies on earlier commands or known
-    /// identities only, no duplicate identity or dependency.
+    /// A plan's identities are new to the Core and to the plan.
     #[test]
-    fn plan_order_is_checked_in_place() {
-        let command = |id, after_ack: Vec<u64>| Command {
-            id, after_ack, action: Action::Cancel { key: OrderKey { id: 1, generation: 0 } },
-        };
+    fn plan_identities_are_checked_in_place() {
+        let command = |id| Command { id, action: Action::Cancel { key: OrderKey { id: 1, generation: 0 } } };
         let plan = |commands| Plan { commands };
         let none = |_: u64| false;
-        assert!(plan(vec![command(5, vec![]), command(6, vec![5])]).validate_after(none).is_ok());
-        assert!(plan(vec![command(6, vec![5]), command(5, vec![])]).validate_after(none).is_err());
-        assert!(plan(vec![command(5, vec![]), command(5, vec![])]).validate_after(none).is_err());
-        assert!(plan(vec![command(5, vec![]), command(6, vec![5, 5])]).validate_after(none).is_err());
+        assert!(plan(vec![command(5), command(6)]).validate_after(none).is_ok());
+        assert!(plan(vec![command(5), command(5)]).validate_after(none).is_err());
         let known = |id: u64| id == 4;
-        assert!(plan(vec![command(6, vec![4])]).validate_after(known).is_ok());
-        assert!(plan(vec![command(4, vec![])]).validate_after(known).is_err());
+        assert!(plan(vec![command(4)]).validate_after(known).is_err());
     }
 }
 
@@ -11104,7 +11005,6 @@ impl Engine {
                 | Event::PublicTrade(_)
                 | Event::HistoricalPublicTrade(_)
                 | Event::Ticker(_)
-                | Event::ReferenceTicker(_)
                 | Event::BookSnapshot(_)
                 | Event::BookDelta(_)
                 | Event::HealthSystem { .. }
@@ -11147,7 +11047,6 @@ impl Engine {
                             | Fact::PublicTrade(_)
                             | Fact::HistoricalPublicTrade(_)
                             | Fact::Ticker(_)
-                            | Fact::ReferenceTicker(_)
                             | Fact::BookSnapshot(_)
                             | Fact::BookDelta(_)
                     )
@@ -11190,7 +11089,6 @@ impl Engine {
             | Event::PublicTrade(_)
             | Event::HistoricalPublicTrade(_)
             | Event::Ticker(_)
-                | Event::ReferenceTicker(_)
             | Event::BookSnapshot(_)
             | Event::BookDelta(_) => Class::Routine,
             _ => Class::Safety,
