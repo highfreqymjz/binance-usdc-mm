@@ -3948,9 +3948,9 @@ impl State {
 
     /// The cold-start throughput probe (`ExecutionBelief::queue_filter_probe`):
     /// the real book and the real prints received since its last depth
-    /// update (the most recent print alone when none), at `allocation`.
-    /// Reads the state only.
-    pub fn queue_filter_probe(&self, allocation: f64) -> Result<u64> {
+    /// update (the most recent print alone when none), at `allocation`,
+    /// bounded by the caller's `states` and `stop`. Reads the state only.
+    pub fn queue_filter_probe(&self, allocation: f64, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
         let units = *self.config.contract.units();
         let print = |trade: &crate::facts::PublicTrade| {
             let lots = trade.normal_quantity.map_or(0, |quantity| quantity / units.lot);
@@ -3964,7 +3964,7 @@ impl State {
         {
             prints.push(print(trade));
         }
-        crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, allocation)
+        crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, allocation, states, stop)
     }
 
     fn refresh_execution(&mut self) -> Result<()> {
