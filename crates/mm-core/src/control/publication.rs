@@ -604,7 +604,7 @@ impl ReleasedTable {
 
     /// The leaf a state projects on: its class and the leaf box holding its
     /// features. None: no leaf of the table holds it.
-    fn project(&self, state: &ModelState) -> Result<Option<usize>> {
+    pub(crate) fn project(&self, state: &ModelState) -> Result<Option<usize>> {
         let class = super::kernel::generator::ClassKey::of(state);
         let point = super::kernel::generator::features(state, self.tick_atoms)?;
         let first = self.rows_by_class.partition_point(|&row| self.leaves[row].class < class);
