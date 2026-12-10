@@ -26,6 +26,11 @@
 //!   `order.place`, `order.modify`, `order.cancel`, `order.status`; every
 //!   one requires `timestamp` (the documentation never lets a logged-on
 //!   session omit it, so every command keeps `timestamp` and `recvWindow`).
+//! - <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/websocket-api/Account-Information-V2>,
+//!   <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/Position-Info-V2>
+//!   (read 2026-12-09): `v2/account.status` and `v2/account.position`,
+//!   USER_DATA, IP weight 5 each, the light refresh's account reads
+//!   (`service::AsyncReads::poll_ws`); they change no venue state.
 //! - <https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/error-code>:
 //!   -1007 "Send status unknown; execution status unknown", -1006
 //!   "Execution status unknown"; -1003, -1015 and -1008 are rate limits or
@@ -65,6 +70,16 @@ pub enum WsMethod {
     Cancel,
     /// `order.status`: verification of a command whose outcome is unknown.
     Status,
+    /// `v2/account.status`, the WebSocket API's Account Information V2:
+    /// the same snapshot as REST `GET /fapi/v3/account` (top-level totals,
+    /// `assets` with `walletBalance`/`marginBalance`/`availableBalance`,
+    /// `positions` with `symbol`/`positionSide`/`positionAmt`), IP weight 5.
+    /// A light refresh's account read (`auto_recovery::Refresh`).
+    AccountStatus,
+    /// `v2/account.position`, Position Information V2: the same rows as
+    /// REST `GET /fapi/v3/positionRisk` (only symbols with a position or
+    /// open orders), IP weight 5. A light refresh's position read.
+    AccountPosition,
 }
 
 impl WsMethod {
@@ -74,6 +89,8 @@ impl WsMethod {
             Self::Modify => "order.modify",
             Self::Cancel => "order.cancel",
             Self::Status => "order.status",
+            Self::AccountStatus => "v2/account.status",
+            Self::AccountPosition => "v2/account.position",
         }
     }
 }

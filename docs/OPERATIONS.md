@@ -37,6 +37,50 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 公共行情：单合约实时 bookTicker（/public），最快正式支持且可桥接的 diff depth（当前公开 100ms）及 /market aggTrade、markPrice，私有 listenKey 流优先 TRADE_LITE 早期成交证据、ORDER_TRADE_UPDATE/ACCOUNT_UPDATE 补全订单/费用/账务。raw trade 仅当官方稳定支持该合约、身份/方向/时间/普通成交与 RPI 区分、缺口恢复及实测优势均核验后接管相应消费者；否则保留 aggTrade.nq，不将 q 或未知普通量当 FIFO 服务。两个流共存必须按原生 ID/区间统一归属、去重、晚到补证，不重复 Hawkes 计数、队列服务或价格标记，不跨不同 epoch 伪造全序，不把聚合接收时刻当撮合时刻；历史统计按流/聚合语义和执行协议身份隔离，重用有依据的父层不直接迁移 REST 延迟或减固定毫秒数。BBO 不等完整 L2；保持快盘口和深度桥接、缺口覆盖及恢复。无需独立 recorder 或研究任务。用户只读 RTT 数据（100次/方法）：ping WS/REST p50 0.79/2.28ms，time 0.81/2.22，ticker.book 1.06/1.97；不是订单单程或生效延迟。报告接收/提交/排队/决策/WAL/发送/ACK/可辨 effect/私有回报时间，分开本地与交易所时钟，禁止伪造 effect；目标机验收与授权后真实命令校准分开，不发试探单。官方依据：https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-api/trade ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market 。
 部署前检查普通交易无 REST 发送消费者、WS 连接/鉴权/心跳/轮换与未决核账；测试只读及确定性协议 fixture，真实命令需另获授权。记录实际端点/操作、权重池、选择原因及替代/保留 REST 列表。
 
+### Binance REST 逐端点审计（查阅日期 2026-12-09）
+
+范围：`crates/exchange-connectors` 中全部 Binance USDⓈ-M REST 调用（`rest.rs` 的 `Query`、`service.rs` 保护写、`execution.rs` 保护撤单/处置单、`stream.rs` 深度快照与 listenKey、`clock_check.rs`、`binance_history.rs`）。权重为官方文档值（REST 见 `binance_request_load.rs` 顶部所列 REST 页面；WS 见下列页面），均未经实盘核验；运行时以每个应答的 `X-MBX-USED-WEIGHT-*` / `rateLimits` 记账。频率按 `mm-mkconfig.py` 生成的配置：`recovery.refresh_ms=2000`（轻刷新），`light.full_spacing_ms=60000`（完整核账最短间隔），`commission_refresh_ms=300000`，`clock_check_interval_ms` 默认 300000，listenKey 续期 30 分钟，deadman 续期按 `safety_policy.renewal_interval_ms`。
+
+规则（最终设计 R4 收尾第 12 行）：实时事实优先订阅流；有语义等价 WS API 方法的频繁查询优先 WS API；REST 只保留无等价 WS 的规则、历史账务、核账、初始化/恢复必要资源和独立保护；不为消灭 REST 牺牲证据、权限或可靠性。WS API 与 REST 的 IP 权重是两个池（REST 单/批下单、改单、撤单同时计入 WS 池），ORDERS 按 UID 共用。
+
+WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`order.place`/`order.modify`/`order.cancel`/`order.status`、`algoOrder.place`/`algoOrder.cancel`、`account.status`/`v2/account.status`、`account.balance`/`v2/account.balance`、`account.position`/`v2/account.position`、`depth`、`ticker.book`、`ticker.price`、`userDataStream.start/ping/stop`、`session.logon/status/logout`。文档没有 `time`、`ping`、`exchangeInfo`、`openOrders`、`accountConfig`、`symbolConfig`、`commissionRate`、`premiumIndex`、历史成交/订单/收入、`countdownCancelAll` 或批量撤单的 WS 方法。
+
+| REST 端点（权重） | 用途 | 频率 | WS 等价（权重） | 决定与理由 |
+|---|---|---|---|---|
+| `GET /fapi/v3/account`（5） | 轻刷新账户快照：钱包、权益、可用保证金、外部仓位检查 | 每 2 s（轻刷新）；完整核账前后各 1 次 | `v2/account.status`（5，WS 池）：字段同 V3（顶层合计、`assets` 含 `walletBalance`/`marginBalance`/`availableBalance`、`positions` 含 `symbol`/`positionSide`/`positionAmt`） | **轻刷新迁移到 WS**：频繁且语义等价。走普通命令连接 `CommandIo`，`Kind::WsAccountRead` 经 Core 预算准入（`ws_account_read`=WS 池 5，`validate_capability_costs` 校验下限），授权围栏与记账窗口检查同 `order.status` 查证；应答 `result` 作为证据体入 WAL，`rateLimits` 记到 WS 池。无发送中的命令连接时轻刷新仍读 REST（读请求不改变交易所状态，不因连接缺失放弃健康续期；REST 负载检查按此最坏情况保留这两项）。完整核账保持 REST，不依赖交易连接。 |
+| `GET /fapi/v3/positionRisk`（5，带 symbol） | 轻刷新仓位、持仓模式核验 | 同上 | `v2/account.position`（5）：字段同 V3 positionRisk，同样只返回有仓位或挂单的合约 | **同上迁移**（带同一 `symbol`）。 |
+| `GET /fapi/v1/openOrders`（1，带 symbol） | 轻刷新/完整核账的挂单快照 | 每 2 s + 完整核账 | 无（WS 只有按单 `order.status`） | 保留：无等价方法；实时订单事实来自 `ORDER_TRADE_UPDATE`。 |
+| `GET /fapi/v1/openAlgoOrders`（1） | 外部条件单核验 | 每 2 s + 完整核账 | 无 | 保留：无等价方法。 |
+| `GET /fapi/v1/accountConfig`（5） | 单资产/单向模式与交易权限 | 每 2 s + 完整核账 | 无（`account.status` 有 `canTrade`/`multiAssetsMargin`，但无 `dualSidePosition`，`v2` 都没有） | 保留：无语义等价方法，不拼凑证据。 |
+| `GET /fapi/v1/symbolConfig`（5） | 逐仓、杠杆、自动追加保证金 | 每 2 s + 完整核账 | 无（`account.position` 有 `marginType`/`isAutoAddMargin`/`leverage`，但这是另一组仓位快照，模式证明依赖 symbolConfig 的独立来源） | 保留。 |
+| `GET /fapi/v1/apiTradingStatus`（10；带 symbol 为 1） | 量化交易限制 | 每 2 s + 完整核账 | 无 | 保留。 |
+| `GET /fapi/v1/premiumIndex`（1，带 symbol） | 核账估值用的标记价格 | 每 2 s + 完整核账 | 无 WS API 方法；实时标记价来自 `markPrice` 订阅流 | 保留：与账户读同一切面的核账证据，与行情流独立。 |
+| `GET /fapi/v1/exchangeInfo`（1） | 合约规则与 `rateLimits` | 启动、规则到期的完整核账、生成配置 | 无 | 保留：规则/限额权威来源。 |
+| `GET /fapi/v1/time`（1） | 服务器时钟证明 | 启动，之后每 300 s（失败后 2 s 重试） | USDⓈ-M WS API 文档无 `time` | 保留。 |
+| `GET /fapi/v1/depth`（limit=1000，20） | 深度快照，diff depth 桥接 | 行情流启动及缺口恢复 | `depth`（limit=1000 同为 20） | 保留：初始化/恢复资源，频率按缺口；行情恢复不依赖带签名会话的交易连接，WS 无权重节省。 |
+| `GET /fapi/v1/order`（1） | 完整核账按 clientOrderId 补查窗口前订单；保护预算中的逐单查询 | 完整核账中按需 | `order.status`（1） | 保留：恢复/核账必须在交易连接不可用时可用。未知普通命令的身份查证已走 WS `order.status`（#829）。 |
+| `GET /fapi/v1/commissionRate`（20） | 费率 | 完整核账中每 300 s 至多 1 次 | 无 | 保留。 |
+| `GET /fapi/v1/leverageBracket`（1） | 维持保证金分档 | 完整核账 | 无 | 保留。 |
+| `GET /fapi/v1/rateLimit/order`（1） | 账户 ORDERS 限额 | 完整核账 | 无 | 保留。 |
+| `GET /fapi/v1/fundingInfo`（1）、`GET /fapi/v1/fundingRate`（1–20） | 资金费参数与历史 | 完整核账 | 无 | 保留：历史账务。 |
+| `GET /fapi/v1/allOrders`（5）、`GET /fapi/v1/userTrades`（5）、`GET /fapi/v1/income`（30） | 断流窗口的订单、成交、收入核账 | 完整核账（≥60 s 一次） | 无 | 保留：历史账务与核账。 |
+| `POST`/`PUT /fapi/v1/listenKey`（1） | 私有流创建与续期 | 连接时 + 每 30 分钟 | `userDataStream.start`/`ping` | 保留：低频；私有流生命周期不绑定交易连接。 |
+| `POST /fapi/v1/countdownCancelAll`（10） | deadman 续期 | 每个续期间隔 | 无 | 保留：独立保护。 |
+| `DELETE /fapi/v1/allOpenOrders`（1）、`DELETE /fapi/v1/algoOpenOrders`（1） | 停止时清扫 | 停止/保护 | 无 | 保留：独立保护。 |
+| `DELETE /fapi/v1/order`（1，另计 WS 池 1）、`POST /fapi/v1/order` reduceOnly（ORDERS 1） | 保护撤单、处置减仓 | 保护/处置时 | `order.cancel`/`order.place` | 保留：独立保护路径，交易 WS 故障时仍须可用；普通 Post/Amend/Cancel 已只走 ws-fapi。 |
+| `main.rs query …`、`mm-mkconfig.py` 证据读取 | 运维/生成配置的一次性只读 | 人工 | — | 保留：非运行期。 |
+
+`order.modify` 的 `modifyId`：官方 Modify-Order 页（WS 与参数表）列出可选参数 `modifyId`（INT64，“User-defined modification identifier, returned as-is”，不校验唯一性），故普通改单继续发送 `modifyId`=命令 id。
+
+Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`（权重 2），之后命令不再带 `apiKey`/`signature`，仍带 `timestamp`/`recvWindow`；选择规则写在 `mm-mkpolicy.py --command-key` 与 `mm-mkconfig.py`：已有获授权的 Ed25519 密钥则优先，没有才用 `hmac`，工具不新建、不变更、不读取密钥。
+
+文档 URL（2026-12-09 查阅）：
+- 通用信息、限额池、`session.logon`：https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-api-general-info
+- `v2/account.status`、`account.status`、`account.balance`：https://developers.binance.com/docs/derivatives/usds-margined-futures/account/websocket-api/Account-Information-V2 ，https://developers.binance.com/docs/derivatives/usds-margined-futures/account/websocket-api
+- `v2/account.position`、`account.position`、`order.*`、`algoOrder.*`：https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/Position-Info-V2 ，https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/Modify-Order
+- `depth`、`ticker.book`、`ticker.price`：https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/websocket-api
+- WS API 目录（含 user-data-streams）：https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-api
+
 ## 连续做市运行与放行
 
 按 [实施与验收](IMPLEMENTATION_STATUS.md) 先完成生产闭环；取消独立统计及容量前置任务。实际数据、经济与资源测量复用生产消费者和已授权事实；不启动额外 Real、探测写权限或恢复回测/Shadow。普通经营放行仍以第一阶段资格与明确批准为准，不以历史私有样本数作为发送门。

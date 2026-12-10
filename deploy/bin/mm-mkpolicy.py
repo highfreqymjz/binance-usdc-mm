@@ -6,7 +6,12 @@ usage: mm-mkpolicy.py --from-config OLD_INSTANCE/config.json
                       --operating-start-not-before-ns START
                       --expires-ns T --disposal-cutoff-ns T_G
                       --account-product-access-confirmed
+                      --command-key ed25519|hmac
                       --out POLICY.json
+
+--command-key: ed25519 when the account already has an authorized Ed25519
+API key (preferred: the ws-fapi command connection logs on once with
+session.logon); hmac only without one. No key is created, changed or read.
 
 A fresh instance starts with an empty Core WAL; the capital, loss anchor,
 leverage, margin, exit and operating authorization stay exactly as reviewed.
@@ -36,6 +41,11 @@ import sys
 import time
 
 U64 = 2 ** 64 - 1
+# Review note of an hmac command key: an authorized Ed25519 key, if the
+# account already has one, is preferred (session.logon).
+COMMAND_KEY_HMAC_NOTE = ("command_key hmac: confirm this account has no already authorized Ed25519 API key; "
+                         "an existing authorized Ed25519 key is preferred (--command-key ed25519, one "
+                         "session.logon per ws-fapi connection). No key is created or changed for this.")
 
 
 class Refused(Exception):
@@ -182,7 +192,16 @@ def main(argv=None):
     ap.add_argument("--account-product-access-confirmed", action="store_true")
     # The key type the ws-fapi command connection signs with (a type only;
     # the key itself is provisioned in the instance environment).
-    ap.add_argument("--command-key", required=True, choices=("hmac", "ed25519"))
+    # Selection (final design R4 closing line 12): an already authorized
+    # Ed25519 key of this account is preferred (ed25519: one session.logon
+    # per connection, later commands unsigned, timestamp/recvWindow kept);
+    # hmac only when the account has no authorized Ed25519 key. The approver
+    # declares which: this tool never creates, changes or reads a key, and
+    # never opens a key file or the instance environment to find out.
+    ap.add_argument("--command-key", required=True, choices=("hmac", "ed25519"),
+                    help="ed25519 when an authorized Ed25519 key of this account already exists "
+                         "(preferred: session.logon); hmac only without one. No key is created, "
+                         "changed or read.")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     try:
@@ -196,6 +215,8 @@ def main(argv=None):
             raise Refused("source config is too large")
         config = json.loads(raw, object_pairs_hook=unique_object)
         notes = []
+        if a.command_key == "hmac":
+            notes.append(COMMAND_KEY_HMAC_NOTE)
         policy = policy_from(config, a.deployment, a.operating_start_not_before_ns,
                              a.expires_ns, a.disposal_cutoff_ns, a.command_key, notes)
         fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)

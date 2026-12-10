@@ -890,6 +890,8 @@ mod protocol_counterexamples {
             ("ws_command_handshake".to_string(), costs(&[(WS, 5)])),
             ("ws_command_logon".to_string(), costs(&[(WS, 2)])),
             ("ws_order_status".to_string(), costs(&[(WS, 1)])),
+            // A light refresh's v2/account.status or v2/account.position.
+            ("ws_account_read".to_string(), costs(&[(WS, 5)])),
         ]);
         let requests = ManagedRequests::new(1, limits.clone(), configured.clone(), 64, 8)?;
         crate::binance_request_load::validate_capability_costs(&requests)?;

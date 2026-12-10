@@ -682,6 +682,7 @@ pub fn validate_execution_timing(
     let interval = Some(core.safety_policy.renewal_interval_ms());
     let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits)?;
     crate::binance_request_load::check_scheduler(&config.binding, recovery, interval, &pools)?;
+    crate::binance_request_load::check_ws_light(recovery, &core.requests.budget.limits)?;
     // (what, queries each, period): the cycles that start at most once per
     // period.
     let binding = &config.binding;
