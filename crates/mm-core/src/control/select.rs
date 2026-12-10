@@ -732,7 +732,7 @@ pub struct Decision {
     /// The winner's full action-advantage interval under the shared model.
     #[serde(deserialize_with = "Option::deserialize")]
     pub advantage: Option<AdvantageBound>,
-    /// The live selection's state labels (R3 §11, `LiveStatus`); None
+    /// The live selection's state labels (final design §6.1, `LiveStatus`); None
     /// where no live scan ran.
     #[serde(deserialize_with = "Option::deserialize")]
     pub live_status: Option<LiveStatus>,
@@ -749,7 +749,7 @@ pub struct AdvantageBound {
     pub upper_bound: f64,
 }
 
-/// The state labels of one live selection (R3 §11). A positive advantage
+/// The state labels of one live selection (final design §6.1). A positive advantage
 /// can stand with an unproven global ranking and with an incomplete
 /// search; uncovered candidates or an advantage whose sign the error
 /// cannot fix are never reported as no positive edge.

@@ -25,8 +25,8 @@ use std::{
 /// worker ended (`private`, reason) after its last record.
 type Handed = std::result::Result<stream::Record, (bool, String)>;
 
-/// The two streams' ingress queues, taken in receive order (R3 §1: the
-/// local receive sequence defines the processing order). Each queue is
+/// The two streams' ingress queues, taken in receive order (SYSTEM_INVARIANTS:
+/// the local receive sequence defines the processing order). Each queue is
 /// bounded on its own, so a full public queue never refuses a private
 /// record; each keeps its stream's order (one worker per queue). The record
 /// taken next is the earlier received of the two queue heads, the private

@@ -1,14 +1,29 @@
 # R4 实施交接、顺序与验收（2026-12-09 UTC）
 
-唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以下面「当前交接」为准：main 上的代码均已合并并通过 `cargo check --workspace --all-features --all-targets`；按维护者要求未运行测试，数学验收、协议验收与目标机性能仍为 NotVerified。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
+唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以下面「最终收尾」为准（每条写明实际做过的验证）；数学验收、协议验收与目标机性能仍为 NotVerified。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
-## 当前交接（2026-12-09，main `9cea4122`）
+## 最终收尾（2026-12-10，分支 `claude/r4-final-closeout`，基于 main `62f0c58d`，未推送、无 PR）
+提交（按顺序）与实际验证，没有一项是生产验收：
+- `3575edf7` 恢复 main 的 Linux 构建：`background::note_stopped` 恢复原职责（后台线程上停止中的单元计数、记 STOPS/LAST_STOP，供 `Unit::record` 与 `BackgroundStatus::stopped`），`resource_pressure::check_solver_memory` 调用者保持；市场律测试夹具的维度统一来自 `MarketFeature::law`/`test_values`/`test_weights` 与 `Model::test_minimal/test_quoting`。验证：`cargo zigbuild --target x86_64-unknown-linux-gnu --workspace --all-targets` 通过；macOS `cargo build --workspace --all-targets --locked` 通过；新增单测通过。
+- `840fc8c2` 安全退出责任替代所有者 `exit_reserve` 比率：`State::exit_liability` = 减仓侧覆盖簿扫价滑点（不含自有挂单，×名义乘数）+ taker 费储备；保证金义务、隔离维持+退出、FundedExposureBase、清算停机、健康 `maintenance_and_exit`（未知为 None，`valid()` 要求 Some）全部改读它；期望退出成本仍在 V 的处置终端。`Contract` 删字段并 `deny_unknown_fields`；mkconfig/mkpolicy/README 删除。验证：macOS 构建通过；mm-core 过滤测试 6 过 2 败（两败在 origin/main 已存在）。
+- `5c5a35a8` 删除固定 3000 ms Official-Mark 年龄门（`PriceBandGate`、`Config.price_band_gate`）：`State::current_official_mark()` = Mark 流无已识别缺口且最新接收即该 Mark；报价边界、财富、终端处置深度改读它；可能生效前失效的订单由命令结果律（-4016/-4024 已归为确定未下单）与相位模型计价。验证：macOS 构建通过。
+- `1382a24a` 拆分 `statistical_confidence`：模型选择（公共 Hawkes 试用对 Poisson 约化、Official-Mark 条件价格响应对零预测）用前瞻得分的符号；再估/重发布（Hawkes Wald 距离、触价律、公共服务层、Official-Mark 偏离、队列过滤资源参考）用 `statistics::departure_identified`（DerSimonian–Laird 矩估计：标准化偏离平方和超过自由度）；未观测前史记忆界用确定性平稳期望（`StationarySubcriticalHawkesExpectation`）。`chi_squared_quantile`、`comparison_bound`、`PublicLearning.statistical_confidence` 删除，mkconfig 拒绝旧字段。注：提交说明写的 model schema 56 有误，实际为 55。验证：macOS 构建通过；mm-core `statistics/service/response` 过滤测试 9 过 1 败（`moments::the_tilt_response_is_the_derivative_of_the_tilted_chain`，未调查是否为既有失败）。
+- `b5a85646` 发布求解终止：剖析（release 构建，`engine_rig` 正双侧机会测试）发现 `build_rows` 让一个叶在「已建行」与 Missing 之间无限交替直到发布期限；Missing 在一次构建内吸收，`band_rows` 在冻结不再增加点时停止；穿越盘口的触价位移标记按不可能事件条件化。验证：release `engine_rig::` 7 过 8 败——6 个仍为 `publication deadline`（剩余耗时来源未定位），1 个 `health cannot bypass complete account reconciliation`，1 个其他；**正双侧机会 → Desired/Attempt 尚未在真实决策链上证明**。
+- `a35a57fd` 线程放置：按目标机允许 CPU、`/sys` 物理核/SMT 拓扑与 `/proc/interrupts` 决定是否给事件线程独占物理核（≥2 个完整物理核才绑，选中断最少者，兄弟线程空置，其余线程在其余 CPU），源码不指定 CPU 号；状态 `learning.background.placement`。已核实后台阻塞等待（`wait_for_slot`、`wait_for_replay`）只在学习/观察线程上。未编译、未测试。
+- `6c42f5ce` 一次性兼容学习证据导入（`learning_import`、`evidence_import`）：同标的前提；按块语义（公共律/执行/授权相关）、策略与执行协议身份、块内是否引用前任账本记录（非零序号/链哈希）、本构建类型能否解码、时间先后判断；导入记录随统计保存防止重复计数；mkconfig 沿用前任时钟原点。未编译、未测试。
+- `bd431ad2` FIFO 资源拒绝率 = 拒绝 ÷ 过滤评估（`queue_filter_evaluations`、`queue_filter_refusal_rate`）。未在目标机测量，因此未实现任何状态合并或近似（收尾 §9 要求先有实测瓶颈）。未编译、未测试。
+- 本提交：`STATE_VERSION` 198→199（合约、健康与 Mark 门的持久格式已变）；R3 节号注释改指现行规范；本状态页。
+- 基线：origin/main `62f0c58d` 的测试本身约 61 个失败（exchange-connectors 36/111），原因含夹具标的不一致、请求计时策略、命令窗口成本缺失、发布期限等；按维护者「不需要修复测试」指示，此后未继续修测试。
+- 版本：STATE 199、MODEL 55、SNAPSHOT 113、control-learner-v70、trader-learning-v18。部署必须新实例、新 WAL。
+- 未完成：正双侧机会的真实决策链证明与剩余发布耗时；精确数量断点与独立小域穷举对照测试；完整测试与生产 release build；东京只读验收（需维护者授权，不发普通单）。Relative γ/W* 与 maximum_loss、Hawkes 稳定性证书、联合报价、私有反馈按收尾要求保留未改。
+
+## 历史交接（2026-12-09，main `9cea4122`）
 - R4 最终审计（r4-reviews/r4-final-audit.md）列出的缺口已全部以 PR 关闭并合并：跨市场参考流删除（#850）、搜索顺序与上一赢家（#852/#853）、参考策略深档（#857/#867/#868）、数量精确断点（#861）、无界成交量尾部 Bin(V,p(V))（#851）、相位断点 k=1..n（#854）、REST 审计与账户/持仓读走 WS（#856）、报告 markout/盯市对照/私有延迟（#859）、无来源常数（#858/#862/#863/#864/#866）、数据驱动标记分桶与 trade_lots（#872）、Jeffreys 尾部成功率（#873）、得分增益按遗忘衰减（#874）、深度不平衡档数 L 数据驱动并删除 imbalance_levels（#875/#876）、撤单删失按交易时间归属（#869）、Mark 基差量化到价格原子（#860，支撑只取决于原子范围，保证金逐位不变）。
 - 版本：STATE 198、MODEL 54、SNAPSHOT 113、CANDIDATE 30、control-learner-v70、public-market-learner-v15、trader-learning-v18。部署必须新实例、新 WAL。
 - 开放 PR：无。每次合并后 `cargo check --workspace --all-features --all-targets` exit 0、无警告；按维护者要求未运行测试。
 - 最终复审（r4-reviews/r4-final-audit-2.md）：代码无阻塞；runbook 的 mkpolicy 命令补 `--command-key`（已修）；background_allowance=0 单独报错（已修）。跟进已由 #877 合并：QR-Hawkes 上限改为拟合参数（只接受超过舍入的下降，记忆界读协变量域上确界 cap·σ(w₀+Σ|w_k|)），批量拟合截止 min(到 T 剩余一半, 窗口时长) 并报告求值次数/CPU/终止原因；删除 MOMENT_RESOLUTION（求到舍入水平、报告误差）；标记先验不重复计数已核实并写入文档；`event_offset_ms` 删除。七类断点反例测试与 58 处 R3 节号注释未做（按维护者要求不写/不跑测试）。
 - 下一步：部署方案报维护者（不部署、不发单，等批准）。
-- 待维护者决定：`exit_reserve_numerator/denominator`（A0 建议删除，属授权/风险字段）；Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 默认 3000 ms；statistical_confidence 0.99；background_allowance=0 的启动检查。
+- 当时待决定的 exit_reserve、Mark 年龄门、statistical_confidence 已在「最终收尾」处理。
 
 ## 最终收尾交接（未验收）
 执行 [最终规范收尾](FINAL_SYSTEM_DESIGN.md#r4-最终收尾最快相容通信与机会覆盖)，保留当前 PR 工作，A0/A7 先确保完整 check/test 及已知正 B 真实端到端；A0/A4 并行 ws-fapi 普通命令接管、REST 调用清单及流核验，A3 精确断点/优先搜索，A1/A6 联合信念/尾部/服务和价格校准，A2 完成参考/Schur/兼容增量价值，A5/A0 终端与授权责任。按依赖合并，#411 清理旧普通 REST 发送与无消费者代码，#408 运行完整测试和目标机测量；不设独立统计任务、不未经批准实际发单。新增要求均 NotVerified，用户只读 RTT 不是下单性能证据。历史状态记录不覆盖本段。
@@ -19,7 +34,7 @@
 - R4 最终验收核对（/Users/beluga/Projects/mm-r3-work/r4-reviews/r4-final-audit.md）发现的缺口，正在补：跨市场参考流仍是生产特征（A6 公共，按 R4 §1/§3 核实后删除）；实时搜索顺序先单侧后双侧、未优先上一赢家（收尾第 16 行）；参考策略在模型状态上无深档支持；数量精确断点仅逐 lot 穷举；无界成交量尾部整行 Unknown；相位断点选择无调用者；REST 逐端点审计清单；报告缺 markout、盯市 vs 风险代理对照、按侧未分辨计时、#408 若干测量行；mkconfig 的 trade_lots/imbalance_levels/0.99 与 3/4 份额来源；official_mark 的 32/32/4096 等上限来源；注释中 R3 §16/§17 引用。
 - 已决定：#791 撤回——stress 上限已在 decide 合法域内（现为 check_live_plan → check_risk_at → FundedExposureBase::check，#803），改为只加反例测试，并把 Abandoned 命令的具体原因带入 omissions 文本（A0）。η 稀有成员问题选 (c) 证据驱动拆块，单独 PR（A6 私有）。 自有挂单两界（#816）：Core 维护上界（含未确认/在途）与下界（只含确定在簿）；合法域与发送边界的支持域门两界都要过；决策侧市场协变量与控制切面只扣已确认上簿的量、不因两界不一致降级——在途命令的效应由内核相位律表示；只有 Learner（learning_window、touch_depth、exit_value）对两界不一致的档位删失（A6 私有）。
 - 后续：#411 退役对照见 #411 评论；剩余无消费者代码（moments CountMoments/JointFills、generator from_csr/Horizon、forecast tilt_fill_marks 等）由 A0 逐项接线或删除；A6 公共核 input.rs 公共源去重窗口 256 的来源；#408 目标机测量按 OPERATIONS“#408 测量索引”。
-- 待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；`contracts.rs` 的 `exit_reserve_numerator/denominator` 只来自所有者策略文件（mm-mkconfig.py:390、mm-mkpolicy.py:169），无交易所或推导来源，用于 required_margin、isolated maintenance_and_exit 与 FundedExposureBase::check——A0 判断其退出成本已由 `execution_fee_reserve(reduce_only)`、`operating_stress` 与处置深度律覆盖，建议删除，但它是授权/风险字段，未经维护者决定不改；部署前目标机实测按 OPERATIONS 清单。
+- （历史，exit_reserve 与 Mark 年龄门已由「最终收尾」`840fc8c2`/`5c5a35a8` 处理）当时待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；`contracts.rs` 的 `exit_reserve_numerator/denominator` 只来自所有者策略文件（mm-mkconfig.py:390、mm-mkpolicy.py:169），无交易所或推导来源，用于 required_margin、isolated maintenance_and_exit 与 FundedExposureBase::check——A0 判断其退出成本已由 `execution_fee_reserve(reduce_only)`、`operating_stress` 与处置深度律覆盖，建议删除，但它是授权/风险字段，未经维护者决定不改；部署前目标机实测按 OPERATIONS 清单。
 
 ## 本轮源码更新（历史取证，已合并；后续变化见「当前交接」）
 - `select::optimize_live_quotes` 直接读取 `ReleasedTable.command_phases` 和发布条件分区，不再调用 `ProductionLaw::from_model`。发布后台产生并持久化相位律，快照 schema 97。按责任类排序的 `rows_by_class` 用二分定位同类叶；`ReleasedReader` 在每次搜索前确定时间节点和价值跨度，每个候选共用。
