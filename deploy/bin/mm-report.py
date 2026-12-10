@@ -603,18 +603,22 @@ def censoring_summary(control, public):
         out["own_action_censoring"] = labels.get("own_action_censoring")
         censored = labels.get("own_action_censored")
         if isinstance(censored, dict):
-            # Truncated steps that never filled, scored as right-censored by
-            # each forecast: mean P(F_tau > 0) and mean log loss -ln(1 - P).
-            block = {"labels": censored.get("labels"), "with_fills": censored.get("with_fills"),
-                     "awaiting_settlement": labels.get("truncated_awaiting_settlement")}
+            # Steps own commands ended, scored on what they showed up to the
+            # effect: F_t > 0 at its upper bound for a step that filled, F_t = 0
+            # at its lower bound for one that did not (both together); older
+            # generations' unattributed fills are not scored. Per forecast:
+            # mean P - y, mean squared error, mean log loss.
+            block = {name: censored.get(name) for name in ("labels", "filled", "unfilled", "unattributed")}
+            block["awaiting_settlement"] = labels.get("truncated_awaiting_settlement")
+            block["traces_refused"] = counts.get("traces_refused")
             for name in ("base", "corrected"):
                 scores = censored.get(name)
                 if isinstance(scores, dict):
                     count = scores.get("forecasts")
                     mean = lambda key: (scores.get(key) / count) if isinstance(count, int) and count > 0 else None
-                    block[name] = {"forecasts": count, "mean_probability": mean("probability"),
-                                   "mean_log_loss": mean("log_loss"), "impossible": scores.get("impossible"),
-                                   "largest_omitted": scores.get("largest_omitted")}
+                    block[name] = {"forecasts": count, "mean_error": mean("error"),
+                                   "mean_squared_error": mean("squared_error"), "mean_log_loss": mean("log_loss"),
+                                   "impossible": scores.get("impossible"), "largest_error": scores.get("largest_error")}
             out["own_action_censored"] = block
     breaks = _find(public, "window_breaks")
     if isinstance(breaks, dict):

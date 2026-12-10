@@ -478,9 +478,9 @@ fn solve(
             lot_mark_ticks: read(&companion, 3 * k + 1),
             lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
             error,
-            trace: traced.as_ref().and_then(|traced| Some(super::select::FillTrace {
-                rate: traced.rate, steps: traced.steps.get(k)?.clone(),
-            })),
+            trace: traced.as_ref().and_then(|traced| super::select::FillTrace::compressed(
+                traced.rate, traced.steps.get(k)?, error,
+            )),
         }).collect(),
         joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
         applied_tilt: companion_response.is_some().then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta)),

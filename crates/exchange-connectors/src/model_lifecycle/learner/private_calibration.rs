@@ -688,10 +688,10 @@ const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
 const OWN_ACTION_CENSORING: &str = concat!(
     "a step whose exposure an own command ended before its endpoint is cut at that command's effect, not its ",
     "send (truncated_by_own_action; unordered_command_effect when the effect cannot be ordered against the step, ",
-    "awaiting_command_effect while it is pending), and is not scored as a whole step. One whose generations never ",
-    "filled is scored as right-censored (own_action_censored): no fill up to the effect's lower bound, P(F_t > 0) ",
-    "from the forecast's traced probability column; one with a fill is excluded (with_fills), as is one the effect ",
-    "cannot be ordered against. The whole-step calibrations rest on the steps the policy left to their endpoint; ",
+    "awaiting_command_effect while it is pending), and is not scored as a whole step. It is scored on what it showed ",
+    "up to the effect (own_action_censored): a fill, F_t > 0 at the effect's upper bound; none, F_t = 0 at its lower ",
+    "bound, P(F_t > 0) from the forecast's traced probability column; an older generation's fills not attributed to ",
+    "the step are not scored (unattributed). The whole-step calibrations rest on the steps the policy left to their endpoint; ",
     "that is unbiased only if, given the frozen forecast state, the own cancellation is ignorable for the ",
     "potential fill. The data cannot identify this: a deterministic cancel leaves no support for the continued ",
     "exposure it ended, so the counterfactual of keeping the order is not estimated",
@@ -1816,9 +1816,9 @@ impl DecisionLabel {
 enum CompetingWrite {
     Clear,
     Pending(Vec<u64>),
-    /// An own command took effect within the step, not before the local
-    /// instant given (the lower bound of its effect).
-    Effective(u64),
+    /// An own command took effect within the step, within the local
+    /// instants given (the lower and the upper bound of its effect).
+    Effective([u64; 2]),
     Unordered,
 }
 
@@ -1864,7 +1864,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
                 });
                 if let Some([lower, upper]) = bounds {
                     if upper <= through_ns {
-                        return CompetingWrite::Effective(lower.max(attempt_ns));
+                        return CompetingWrite::Effective([lower.max(attempt_ns), upper]);
                     }
                     if lower > through_ns {
                         continue;
@@ -1879,7 +1879,8 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
                 {
                     // The effect follows the attempt; the answer bounds it
                     // from above only.
-                    return CompetingWrite::Effective(bounds.map_or(attempt_ns, |[lower, _]| lower.max(attempt_ns)));
+                    let received = command_result_receive_ns(event, id).unwrap_or(through_ns);
+                    return CompetingWrite::Effective([bounds.map_or(attempt_ns, |[lower, _]| lower.max(attempt_ns)), received]);
                 }
                 unordered = true;
             }
@@ -2048,6 +2049,8 @@ pub(super) struct LabelCounts {
     /// executed outcome is real, the forecast's exposure was cut short.
     truncated_by_own_action: u64,
     unordered_command_effect: u64,
+    /// Forecast traces not kept with their label under a memory shortage.
+    traces_refused: u64,
     unexecuted_labels: u64,
     /// The Post was rejected; its venue answer is unknown (abandoned).
     rejected: u64,
@@ -2105,44 +2108,52 @@ struct FeeScheduleScore {
 
 const FEE_RESIDUAL_PRIOR: (f64, f64) = (0.0, 0.0);
 
-/// The steps an own command ended that never filled, scored as
-/// right-censored by the base and the corrected forecast: no fill up to the
-/// effect's lower bound (`DecisionLabels::resolve_truncated`).
+/// The steps an own command ended, scored by the base and the corrected
+/// forecast on what the step showed up to the effect
+/// (`DecisionLabels::resolve_truncated`): a step with a fill, F_t > 0 at the
+/// effect's upper bound; one that never filled, F_t = 0 at its lower bound
+/// (each a weaker event than the observation, implied by it).
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnActionCensored {
+    /// Steps scored, those with a fill and those without.
     labels: u64,
-    /// Truncated steps whose generations filled: not scored.
-    with_fills: u64,
+    filled: u64,
+    unfilled: u64,
+    /// Steps whose generation filled with none of its fills attributed to
+    /// the step (a generation older than the decision): not scored.
+    unattributed: u64,
     base: CensoredScores,
     corrected: CensoredScores,
 }
 
-/// Σ P, Σ P² and Σ −ln(1 − P) of P(F_τ > 0) on censored zero-fill steps,
-/// with the Poisson mass the traces omitted at the largest.
+/// Scores of P(F_t > 0) against the outcome y (1 filled, 0 not): Σ (P − y),
+/// Σ (P − y)², Σ −ln P(y), and the largest error of a P read from a trace.
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CensoredScores {
     forecasts: u64,
-    probability: f64,
-    probability_squared: f64,
+    error: f64,
+    squared_error: f64,
     log_loss: f64,
-    /// Forecasts that gave the observed survival no mass (P = 1).
+    /// Forecasts that gave the observed outcome no mass.
     impossible: u64,
-    largest_omitted: f64,
+    largest_error: f64,
 }
 
 impl CensoredScores {
-    fn observe(&mut self, probability: f64, omitted: f64) {
+    fn observe(&mut self, probability: f64, filled: bool, error: f64) {
         self.forecasts = self.forecasts.saturating_add(1);
-        self.probability += probability;
-        self.probability_squared += probability * probability;
-        if probability < 1.0 {
-            self.log_loss -= (1.0 - probability).ln();
+        let outcome = f64::from(u8::from(filled));
+        self.error += probability - outcome;
+        self.squared_error += (probability - outcome) * (probability - outcome);
+        let mass = if filled { probability } else { 1.0 - probability };
+        if mass > 0.0 {
+            self.log_loss -= mass.ln();
         } else {
             self.impossible = self.impossible.saturating_add(1);
         }
-        self.largest_omitted = self.largest_omitted.max(omitted);
+        self.largest_error = self.largest_error.max(error);
     }
 }
 
@@ -2160,7 +2171,7 @@ pub(super) struct DecisionLabels {
     classes: [ClassScores; 3],
     /// Steps an own command ended, with the lower bound of its effect,
     /// awaiting the settlement of their generations (`truncate`).
-    truncated: Vec<(DecisionLabel, u64)>,
+    truncated: Vec<(DecisionLabel, [u64; 2])>,
     /// Those of them scored as right-censored (`OwnActionCensored`).
     own_action_censored: OwnActionCensored,
     fees: FeeScores,
@@ -2504,46 +2515,60 @@ impl DecisionLabels {
     /// scored as a whole step. It waits for its generations to settle: a
     /// step whose generations never filled saw no fill up to the effect,
     /// the right-censored observation `resolve_truncated` scores.
-    fn truncate(&mut self, index: usize, effect_from_ns: u64, state: &State) -> mm_core::Result<()> {
+    fn truncate(&mut self, index: usize, effect_ns: [u64; 2], state: &State) -> mm_core::Result<()> {
         self.settle_label_fees(index, state)?;
         let label = self.drop_label(index);
         // A generation the label does not name never settles for it: such a
         // step stays excluded, as before.
         if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some()) {
-            self.truncated.push((label, effect_from_ns));
+            self.truncated.push((label, effect_ns));
         }
         Ok(())
     }
 
-    /// The truncated steps whose generations have settled: with no fill at
-    /// all, each forecast that traced its probability scores
-    /// "no fill until the effect" at the effect's lower bound τ (a weaker
-    /// event than the observation, implied by it): P(F_τ > 0) from the
-    /// trace, its log survival ln(1 − P). A generation with any fill
-    /// cannot tell a fill before the effect from one earlier: excluded.
+    /// The truncated steps whose generations have settled, scored on what
+    /// they showed up to the effect. A step with a fill attributed to it, or
+    /// a posted generation with any fill (it rested only from the decision
+    /// on), filled before the effect: each forecast that traced its
+    /// probability scores F_t > 0 at the effect's upper bound (implied by
+    /// the observation). A step whose generations never filled scores
+    /// F_t = 0 at the effect's lower bound. A step whose older generation
+    /// filled with none of its fills attributed to the step cannot place
+    /// them after the decision: not scored, counted.
     fn resolve_truncated(&mut self, state: &State) -> mm_core::Result<()> {
         let mut index = 0;
         while index < self.truncated.len() {
-            let (label, effect_from_ns) = &self.truncated[index];
+            let (label, [effect_from_ns, effect_to_ns]) = &self.truncated[index];
             if !Self::label_generations_settled(label, state)? {
                 index += 1;
                 continue;
             }
-            if Self::label_generations_unfilled(label, state)? {
-                let seconds = effect_from_ns.saturating_sub(label.decided_ns) as f64 / 1e9;
-                self.own_action_censored.labels = self.own_action_censored.labels.saturating_add(1);
-                for (forecast, scores) in [
-                    (&label.base, &mut self.own_action_censored.base),
-                    (&label.corrected, &mut self.own_action_censored.corrected),
-                ] {
-                    if let Some((probability, omitted)) = forecast.as_ref()
-                        .and_then(|forecast| forecast.trace.as_ref()?.probability_within(seconds))
-                    {
-                        scores.observe(probability, omitted);
+            let unfilled = Self::label_generations_unfilled(label, state)?;
+            let filled = label.filled_lots > 0 || (label.action == LabelAction::Post && !unfilled);
+            let at_ns = match (filled, unfilled) {
+                (true, _) => Some(*effect_to_ns),
+                (false, true) => Some(*effect_from_ns),
+                (false, false) => None,
+            };
+            match at_ns {
+                Some(at_ns) => {
+                    let seconds = at_ns.saturating_sub(label.decided_ns) as f64 / 1e9;
+                    let censored = &mut self.own_action_censored;
+                    censored.labels = censored.labels.saturating_add(1);
+                    if filled {
+                        censored.filled = censored.filled.saturating_add(1);
+                    } else {
+                        censored.unfilled = censored.unfilled.saturating_add(1);
+                    }
+                    for (forecast, scores) in [(&label.base, &mut censored.base), (&label.corrected, &mut censored.corrected)] {
+                        if let Some((probability, error)) = forecast.as_ref()
+                            .and_then(|forecast| forecast.trace.as_ref()?.probability_within(seconds))
+                        {
+                            scores.observe(probability, filled, error);
+                        }
                     }
                 }
-            } else {
-                self.own_action_censored.with_fills = self.own_action_censored.with_fills.saturating_add(1);
+                None => self.own_action_censored.unattributed = self.own_action_censored.unattributed.saturating_add(1),
             }
             self.truncated.remove(index);
         }
@@ -2645,8 +2670,8 @@ impl DecisionLabels {
         };
         if let Some(count) = unscored {
             *count = count.saturating_add(1);
-            if let CompetingWrite::Effective(effect_from_ns) = competing {
-                self.truncate(index, effect_from_ns, after)?;
+            if let CompetingWrite::Effective(effect_ns) = competing {
+                self.truncate(index, effect_ns, after)?;
             } else {
                 self.censor(index, after)?;
             }
@@ -2989,7 +3014,19 @@ impl DecisionLabels {
                 self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
                 continue;
             }
-            let (corrected, base) = (frozen.corrected.as_ref().map(Forecast::frozen), frozen.base.as_ref().map(Forecast::frozen));
+            let (mut corrected, mut base) = (frozen.corrected.as_ref().map(Forecast::frozen), frozen.base.as_ref().map(Forecast::frozen));
+            // The traces stay with the label until it matures: admitted only
+            // while the host's memory admits growth.
+            if matches!(
+                crate::model_lifecycle::resource_pressure::host_shortage(),
+                Some(crate::model_lifecycle::background::Shortage::Memory | crate::model_lifecycle::background::Shortage::Unobserved)
+            ) {
+                for forecast in [&mut corrected, &mut base].into_iter().flatten() {
+                    if forecast.trace.take().is_some() {
+                        self.counts.traces_refused = self.counts.traces_refused.saturating_add(1);
+                    }
+                }
+            }
             let other = other_index.zip(joint_fill_forecast).and_then(|(index, joint)| {
                 let theirs = &forecasts[index];
                 let their_probability = theirs.corrected.as_ref()?.probability;
@@ -3217,9 +3254,9 @@ impl DecisionLabels {
             let competing_commands = match competing_write(&self.labels[index], before, after, event, observed_ns) {
                 CompetingWrite::Clear => Vec::new(),
                 CompetingWrite::Pending(ids) => ids,
-                CompetingWrite::Effective(effect_from_ns) => {
+                CompetingWrite::Effective(effect_ns) => {
                     self.counts.truncated_by_own_action = self.counts.truncated_by_own_action.saturating_add(1);
-                    self.truncate(index, effect_from_ns, after)?;
+                    self.truncate(index, effect_ns, after)?;
                     continue;
                 }
                 CompetingWrite::Unordered => {
