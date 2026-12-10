@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 52;
+pub const MODEL_SCHEMA_VERSION: u32 = 53;
 
 /// Minimum resting age certified by the timed Post outcome.
 
