@@ -315,7 +315,8 @@ impl ProjectedNaturalGradient {
             channel.marks.fit_tail_events
         }).collect();
         // The geometric tail's maximum-likelihood success s = S/(S + F) of
-        // S successes and F failures (the excess lots): F = S(1 − s)/s.
+        // S successes and F failures (the fit's excess lots and the Jeffreys
+        // half): F = S(1 − s)/s.
         let mark_tail_failure_mass = parameters.channels.iter().map(|channel| {
             channel.marks.fit_tail_events * (1.0 - channel.marks.tail_success) / channel.marks.tail_success
         }).collect();
