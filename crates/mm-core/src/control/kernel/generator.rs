@@ -302,12 +302,20 @@ pub(crate) struct PredictedEvent {
 /// unavailable; it does not stop the other rows.
 pub(crate) trait EventLaw {
     fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()>;
-    /// The private fill price tilt θ⁰ (own bids, own asks; 1/(lot·tick))
-    /// this law's marks already carry (`forecast::tilt_fill_marks`): the
-    /// point a tilt response is taken at. Zero: the public law.
-    fn fill_tilt(&self) -> [f64; 2] {
-        [0.0; 2]
+    /// The private fill price tilt this law's marks already carry
+    /// (`forecast::tilt_fill_marks`): the point a tilt response is taken
+    /// at. None: the marks carry none (θ⁰ = 0).
+    fn fill_tilt(&self) -> Option<FillTilt> {
+        None
     }
+}
+
+/// A law's private fill price tilt θ⁰ (own bids, own asks; 1/(lot·tick))
+/// and the tick (atoms) its statistic S = f·ΔM is counted in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FillTilt {
+    pub theta: [f64; 2],
+    pub tick_atoms: i64,
 }
 
 /// The frozen reference policy: after an observed event, the command
@@ -551,6 +559,11 @@ pub(crate) struct Leaf {
     /// Q_p of each parent the arrivals come from (its row's departure; the
     /// leaf itself at its own).
     pub parent_departure: BTreeMap<usize, f64>,
+    /// ∂φ/∂θ_s of the arrivals (a build with `Counting::tilt_response`),
+    /// with the rounding scale they were compared at (`TiltSlope`).
+    pub arrival_tilt: BTreeMap<ModelState, BTreeMap<usize, TiltSlope>>,
+    /// ∂Q_p/∂θ_s of the parents.
+    pub parent_departure_tilt: BTreeMap<usize, TiltSlope>,
     /// The horizon their stay weights were taken over.
     pub horizon_seconds: Option<f64>,
 }
@@ -560,8 +573,35 @@ pub(crate) struct Leaf {
 #[derive(Clone, Debug)]
 pub(crate) enum Integration {
     Stay(Vec<(ModelState, f64)>),
-    /// Per point, its arrivals (φ, Q of the parent).
-    Arrival(Vec<(ModelState, Vec<(f64, f64)>)>),
+    /// Per point, its arrivals by parent.
+    Arrival(Vec<(ModelState, Vec<ArrivalFlux>)>),
+}
+
+/// One parent's arrivals into one point: φ, the parent's departure Q, and
+/// their slopes in the fill price tilt (zero unless the build carries the
+/// tilt response).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ArrivalFlux {
+    pub flux: f64,
+    pub departure: f64,
+    pub flux_tilt: [f64; 2],
+    pub departure_tilt: [f64; 2],
+}
+
+/// The slope of one quantity in the fill price tilt, per side, and the
+/// rounding scale of its sum (Σ |terms|): two slopes are the same when
+/// they differ by no more than the rounding of the larger scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TiltSlope {
+    pub slope: [f64; 2],
+    pub scale: f64,
+}
+
+impl TiltSlope {
+    fn same(&self, other: &Self) -> bool {
+        let bound = 16.0 * f64::EPSILON * self.scale.max(other.scale);
+        (0..2).all(|side| (self.slope[side] - other.slope[side]).abs() <= bound)
+    }
 }
 
 impl Integration {
@@ -644,7 +684,133 @@ fn stay_weights(arrivals: &[Vec<(f64, f64)>], departure: &[f64], horizon: Option
     Ok(leading.into_iter().map(|(order, weight)| if order == top { weight } else { 0.0 }).collect())
 }
 
+/// The divided difference f[x₀, …, x_n] of f(x) = e^{s x} (nodes ≤ 0,
+/// n ≤ 3): the integral of e^{Σ x_i t_i} over the simplex Σ t_i = s. The
+/// entered stay (`entered_stay`) is f[0, −Q, −q], and repeating a node
+/// differentiates in it: ∂/∂Q = −f[0, −Q, −Q, −q], ∂/∂q = −f[0, −Q, −q, −q].
+/// Nodes spread over more than one unit of 1/s split at the outer pair
+/// (both parts positive and at least a factor e apart, so the difference
+/// loses at most a few bits); closer nodes sum the Taylor series about
+/// their center c, f[x] = e^{sc} Σ_{m≥0} s^{n+m} h_m(x − c)/(n+m)!, h_m
+/// the complete homogeneous polynomials, |x_i − c| ≤ 1/(2s), so the tail
+/// past m is at most s^n/n! · 2/((m+1)! 2^{m+1}).
+fn exp_divided_difference(seconds: f64, nodes: &[f64]) -> Result<f64> {
+    if !(seconds.is_finite() && seconds > 0.0) || nodes.is_empty() || nodes.len() > 4
+        || nodes.iter().any(|node| !(node.is_finite() && *node <= 0.0))
+    {
+        return Err("invalid divided difference".into());
+    }
+    let mut sorted = [0.0; 4];
+    sorted[..nodes.len()].copy_from_slice(nodes);
+    let sorted = &mut sorted[..nodes.len()];
+    sorted.sort_unstable_by(f64::total_cmp);
+    fn divided(s: f64, nodes: &[f64]) -> f64 {
+        let n = nodes.len() - 1;
+        let spread = nodes[n] - nodes[0];
+        if spread * s > 1.0 {
+            return (divided(s, &nodes[1..]) - divided(s, &nodes[..n])) / spread;
+        }
+        let center = (nodes[0] + nodes[n]) / 2.0;
+        // s^{n}/n!, then s^{n+m}/(n+m)! along m.
+        let mut coefficient = (1..=n).fold(1.0, |product, k| product * s / k as f64);
+        let leading = coefficient;
+        // h_m over the prefixes x_0..x_j, updated in place along m.
+        let mut prefix = [1.0_f64; 4];
+        let mut sum = coefficient;
+        let mut tail = 2.0 * leading / 2.0;
+        let mut m = 0usize;
+        while tail > f64::EPSILON * sum.abs() {
+            m += 1;
+            let mut previous = 0.0;
+            for j in 0..=n {
+                prefix[j] = previous + (nodes[j] - center) * prefix[j];
+                previous = prefix[j];
+            }
+            coefficient *= s / (n + m) as f64;
+            sum += coefficient * prefix[n];
+            // s^n/n! · 2/((m+1)! 2^{m+1}).
+            tail *= 1.0 / (2.0 * (m + 1) as f64);
+        }
+        (s * center).exp() * sum
+    }
+    let value = divided(seconds, sorted);
+    if !(value.is_finite() && value >= 0.0) {
+        return Err("divided difference is not finite".into());
+    }
+    Ok(value)
+}
+
+/// ∂/∂q and ∂/∂Q of the entered stay per unit flux (`entered_stay`).
+fn entered_stay_slopes(q: f64, parent: f64, seconds: f64) -> Result<(f64, f64)> {
+    if !(q.is_finite() && q >= 0.0 && parent.is_finite() && parent >= 0.0) {
+        return Err("invalid entered-stay rates".into());
+    }
+    Ok((
+        -exp_divided_difference(seconds, &[0.0, -parent, -q, -q])?,
+        -exp_divided_difference(seconds, &[0.0, -parent, -parent, -q])?,
+    ))
+}
+
+/// ∂ω_z/∂θ_s of the stay weights of arrival points (`stay_weights`), from
+/// the slopes of the arrivals φ, of the parents' departures Q and of the
+/// points' own departures q: ω_z = Σ_p φ_p g(q_z, Q_p) is differentiated
+/// term by term; without a horizon, the leading term of the highest order
+/// present (the order does not move under a small tilt).
+fn stay_weight_slopes(
+    arrivals: &[Vec<ArrivalFlux>], departure: &[f64], departure_tilt: &[[f64; 2]], horizon: Option<f64>,
+) -> Result<Vec<[f64; 2]>> {
+    if let Some(seconds) = horizon {
+        return arrivals.iter().zip(departure).zip(departure_tilt).map(|((parents, &q), dq)| {
+            let mut slope = [0.0; 2];
+            for arrival in parents {
+                let stay = entered_stay(q, arrival.departure, seconds)?;
+                let (by_q, by_parent) = entered_stay_slopes(q, arrival.departure, seconds)?;
+                for side in 0..2 {
+                    slope[side] += arrival.flux_tilt[side] * stay
+                        + arrival.flux * (by_q * dq[side] + by_parent * arrival.departure_tilt[side]);
+                }
+            }
+            Ok(slope)
+        }).collect();
+    }
+    // (order, coefficient, slope) of each point's leading term.
+    let leading: Vec<(u8, f64, [f64; 2])> = arrivals.iter().zip(departure).zip(departure_tilt).map(|((parents, &q), dq)| {
+        let mut best = (0u8, 0.0, [0.0; 2]);
+        for arrival in parents {
+            let (phi, parent, dphi, dparent) = (arrival.flux, arrival.departure, arrival.flux_tilt, arrival.departure_tilt);
+            let term = match (parent > 0.0, q > 0.0) {
+                (false, false) => (2, phi / 2.0, dphi.map(|value| value / 2.0)),
+                (false, true) => (1, phi / q, [0, 1].map(|side| dphi[side] / q - phi * dq[side] / (q * q))),
+                (true, false) => (1, phi / parent, [0, 1].map(|side| dphi[side] / parent - phi * dparent[side] / (parent * parent))),
+                (true, true) => (0, phi / (parent * q), [0, 1].map(|side| {
+                    dphi[side] / (parent * q) - phi * dparent[side] / (parent * parent * q) - phi * dq[side] / (parent * q * q)
+                })),
+            };
+            if term.0 > best.0 {
+                best = term;
+            } else if term.0 == best.0 {
+                best.1 += term.1;
+                for side in 0..2 {
+                    best.2[side] += term.2[side];
+                }
+            }
+        }
+        best
+    }).collect();
+    let top = leading.iter().filter(|(_, weight, _)| *weight > 0.0).map(|(order, _, _)| *order).max().unwrap_or(0);
+    Ok(leading.into_iter().map(|(order, _, slope)| if order == top { slope } else { [0.0; 2] }).collect())
+}
+
 impl Leaf {
+    /// Drop the reached points' arrivals, departures and their tilt slopes.
+    pub(crate) fn forget_arrivals(&mut self) {
+        self.arrivals.clear();
+        self.departure.clear();
+        self.parent_departure.clear();
+        self.arrival_tilt.clear();
+        self.parent_departure_tilt.clear();
+    }
+
     fn contains(&self, point: &[f64; FEATURES]) -> bool {
         (0..FEATURES).all(|axis| self.lower[axis] <= point[axis] && point[axis] < self.upper[axis])
     }
@@ -659,7 +825,8 @@ impl Leaf {
                 else {
                     return Vec::new();
                 };
-                let arrivals: Vec<Vec<(f64, f64)>> = points.iter().map(|(_, parents)| parents.clone()).collect();
+                let arrivals: Vec<Vec<(f64, f64)>> = points.iter()
+                    .map(|(_, parents)| parents.iter().map(|arrival| (arrival.flux, arrival.departure)).collect()).collect();
                 // Validated when the row was built; a failure here reads as
                 // no stay weights (the row would not have been built).
                 let Ok(weights) = stay_weights(&arrivals, &departure, self.horizon_seconds) else { return Vec::new() };
@@ -680,7 +847,12 @@ impl Leaf {
         Integration::Arrival(self.arrivals.iter()
             .map(|(state, by_parent)| (*state, by_parent.iter()
                 .filter(|(_, flux)| **flux > 0.0)
-                .filter_map(|(&parent, &flux)| self.parent_departure.get(&parent).map(|&departure| (flux, departure)))
+                .filter_map(|(&parent, &flux)| self.parent_departure.get(&parent).map(|&departure| ArrivalFlux {
+                    flux,
+                    departure,
+                    flux_tilt: self.arrival_tilt.get(state).and_then(|by_parent| by_parent.get(&parent)).map_or([0.0; 2], |tilt| tilt.slope),
+                    departure_tilt: self.parent_departure_tilt.get(&parent).map_or([0.0; 2], |tilt| tilt.slope),
+                }))
                 .collect::<Vec<_>>()))
             .filter(|(_, parents)| !parents.is_empty())
             .collect())
@@ -696,6 +868,8 @@ impl Leaf {
             arrivals: BTreeMap::new(),
             departure: BTreeMap::new(),
             parent_departure: BTreeMap::new(),
+            arrival_tilt: BTreeMap::new(),
+            parent_departure_tilt: BTreeMap::new(),
             horizon_seconds: None,
         }
     }
@@ -728,8 +902,12 @@ impl Representatives {
         }
         for leaf in &self.leaves {
             bytes = bytes.saturating_add(vec_heap(&leaf.exposure)).saturating_add(btree_heap(&leaf.arrivals))
-                .saturating_add(btree_heap(&leaf.departure)).saturating_add(btree_heap(&leaf.parent_departure));
+                .saturating_add(btree_heap(&leaf.departure)).saturating_add(btree_heap(&leaf.parent_departure))
+                .saturating_add(btree_heap(&leaf.arrival_tilt)).saturating_add(btree_heap(&leaf.parent_departure_tilt));
             for parents in leaf.arrivals.values() {
+                bytes = bytes.saturating_add(btree_heap(parents));
+            }
+            for parents in leaf.arrival_tilt.values() {
                 bytes = bytes.saturating_add(btree_heap(parents));
             }
         }
@@ -855,9 +1033,7 @@ impl Representatives {
         let leaf = &mut self.leaves[index];
         leaf.upper[axis] = boundary;
         leaf.exposure = left_points;
-        leaf.arrivals.clear();
-        leaf.departure.clear();
-        leaf.parent_departure.clear();
+        leaf.forget_arrivals();
         let right_index = self.leaves.len();
         let key = self.key_of(&right);
         self.by_class.get_mut(&key).ok_or("missing refinement class")?.push(right_index);
@@ -915,9 +1091,7 @@ impl Representatives {
         self.leaves.remove(absorbed);
         self.by_class.clear();
         for index in 0..self.leaves.len() {
-            self.leaves[index].arrivals.clear();
-            self.leaves[index].departure.clear();
-            self.leaves[index].parent_departure.clear();
+            self.leaves[index].forget_arrivals();
             let key = self.key_of(&self.leaves[index]);
             self.by_class.entry(key).or_default().push(index);
         }
@@ -1336,6 +1510,16 @@ impl LeafRow {
             for side in 0..2 {
                 tilt.self_increment[side] += share * point_tilt.self_increment[side];
             }
+            for (&target, successors) in &point_tilt.outflow {
+                let into = tilt.outflow.entry(target).or_default();
+                for (state, flux) in successors {
+                    let entry = into.entry(*state).or_default();
+                    for side in 0..2 {
+                        entry.slope[side] += share * flux.slope[side];
+                    }
+                    entry.scale += share * flux.scale;
+                }
+            }
         }
         self.components = self.components.add(&point.components.scale(Interval::point(share))?)?;
         self.reward = self.reward.add(point.reward.scale(share)?)?;
@@ -1350,11 +1534,48 @@ impl LeafRow {
     }
 }
 
+impl LeafRow {
+    /// self.tilt += ∂share · point: the response of the row through the
+    /// slope of a point's integration weight (its rates, increments and
+    /// recorded flux at unit weight).
+    fn add_share_slope(&mut self, point: &LeafRow, slope: [f64; 2]) {
+        if slope == [0.0; 2] {
+            return;
+        }
+        let tilt = self.tilt.get_or_insert_with(Box::default);
+        for (&target, &(rate, increment)) in &point.entries {
+            let entry = tilt.entries.entry(target).or_default();
+            for side in 0..2 {
+                entry[side].0 += slope[side] * rate;
+                entry[side].1 += slope[side] * increment;
+            }
+        }
+        for side in 0..2 {
+            tilt.self_increment[side] += slope[side] * point.self_increment;
+        }
+        let magnitude = slope[0].abs().max(slope[1].abs());
+        for (&target, successors) in &point.outflow {
+            let into = tilt.outflow.entry(target).or_default();
+            for (state, flux) in successors {
+                let entry = into.entry(*state).or_default();
+                for side in 0..2 {
+                    entry.slope[side] += slope[side] * flux;
+                }
+                entry.scale += magnitude * flux;
+            }
+        }
+    }
+}
+
 /// The tilt response of one leaf row (`LeafRow::tilt`).
 #[derive(Clone, Debug, Default)]
 struct TiltRow {
     entries: BTreeMap<usize, [(f64, f64); 2]>,
     self_increment: [f64; 2],
+    /// ∂ of the recorded flux into successor points, by target leaf.
+    outflow: BTreeMap<usize, BTreeMap<ModelState, TiltSlope>>,
+    /// ∂q_z of a point row (not aggregated over the leaf's points).
+    departure: [f64; 2],
 }
 
 /// The row of one integration point with unit weight, and its departure
@@ -1371,6 +1592,7 @@ fn point_row(
     work: &mut dyn SolverWork,
     reach: Reach,
     events: &mut Vec<PredictedEvent>,
+    scratch: &mut crate::control::forecast::TiltScratch,
 ) -> Result<(LeafRow, f64)> {
     let mut row = LeafRow::empty();
     let mut departure = 0.0;
@@ -1386,8 +1608,16 @@ fn point_row(
         return Err("Unknown: a state with exposure has no Official Mark for its capital".into());
     }
     let respond = counting.is_some_and(|counting| counting.tilt_response);
-    let theta = law.fill_tilt();
-    let mut slopes: Vec<[f64; 2]> = Vec::new();
+    if respond {
+        // The statistic is counted in the tick the law tilted with.
+        if let Some(tilt) = law.fill_tilt()
+            && tilt.tick_atoms != economics.tick_atoms
+        {
+            return Err("the law's fill price tilt is in another tick".into());
+        }
+        scratch.admit(events.iter().map(|event| event.marks.len()).max().unwrap_or(0), work)?;
+        row.tilt = Some(Box::default());
+    }
     for event in events.iter() {
         if !(event.rate.is_finite() && event.rate >= 0.0) {
             return Err("invalid predicted event rate".into());
@@ -1403,7 +1633,7 @@ fn point_row(
         if respond {
             // ∂p_θ(m)/∂θ_s of the event's (already tilted) marks: the same
             // grouping and statistic the tilt applies.
-            crate::control::forecast::tilt_slopes(state, &event.marks, theta, economics.tick_atoms, &mut slopes, work)?;
+            crate::control::forecast::tilt_slopes(state, &event.marks, economics.tick_atoms, scratch)?;
         }
         for (position, mark) in event.marks.iter().enumerate() {
             let flux = event.rate * mark.probability;
@@ -1440,7 +1670,8 @@ fn point_row(
                     Projection::NewClass => return Err("Unknown: residual point reaches an unpublished class".into()),
                 }
             };
-            if stopped.is_some() || successor.state != *state {
+            let departs = stopped.is_some() || successor.state != *state;
+            if departs {
                 departure += flux;
             }
             if target == index {
@@ -1450,11 +1681,13 @@ fn point_row(
                 entry.0 += flux;
                 entry.1 += flux * successor.x_increment;
             }
-            if respond {
-                let slope = slopes[position];
-                let tilt = row.tilt.get_or_insert_with(Box::default);
+            let slope = if respond { scratch.slopes[position] } else { [0.0; 2] };
+            if let Some(tilt) = row.tilt.as_deref_mut() {
                 for side in 0..2 {
                     let response = event.rate * slope[side];
+                    if departs {
+                        tilt.departure[side] += response;
+                    }
                     if target == index {
                         tilt.self_increment[side] += response * successor.x_increment;
                     } else {
@@ -1473,6 +1706,14 @@ fn point_row(
             if record {
                 reserve_solver_items::<(ModelState, f64)>(work, 1)?;
                 *row.outflow.entry(target).or_default().entry(successor.state).or_insert(0.0) += flux;
+                if let Some(tilt) = row.tilt.as_deref_mut() {
+                    reserve_solver_items::<(ModelState, TiltSlope)>(work, 1)?;
+                    let entry = tilt.outflow.entry(target).or_default().entry(successor.state).or_default();
+                    for side in 0..2 {
+                        entry.slope[side] += event.rate * slope[side];
+                    }
+                    entry.scale += event.rate * slope[0].abs().max(slope[1].abs());
+                }
             }
         }
     }
@@ -1496,16 +1737,17 @@ pub(crate) fn leaf_row(
     work: &mut dyn SolverWork,
     reach: Reach,
 ) -> Result<LeafRow> {
-    let (states, given, arrivals): (Vec<ModelState>, Vec<f64>, Option<Vec<Vec<(f64, f64)>>>) = match points {
+    let (states, given, arrivals): (Vec<ModelState>, Vec<f64>, Option<Vec<Vec<ArrivalFlux>>>) = match points {
         Integration::Stay(points) => (points.iter().map(|(state, _)| *state).collect(), points.iter().map(|(_, weight)| *weight).collect(), None),
         Integration::Arrival(points) => (
             points.iter().map(|(state, _)| *state).collect(), Vec::new(),
             Some(points.iter().map(|(_, parents)| parents.clone()).collect()),
         ),
     };
-    if given.iter().chain(arrivals.iter().flatten().flatten().map(|(phi, _)| phi))
-        .chain(arrivals.iter().flatten().flatten().map(|(_, parent)| parent))
+    if given.iter().chain(arrivals.iter().flatten().flatten().flat_map(|arrival| [&arrival.flux, &arrival.departure]))
         .any(|value| !(value.is_finite() && *value >= 0.0))
+        || arrivals.iter().flatten().flatten().flat_map(|arrival| arrival.flux_tilt.iter().chain(&arrival.departure_tilt))
+            .any(|value| !value.is_finite())
     {
         return Err("invalid integration weight".into());
     }
@@ -1513,23 +1755,51 @@ pub(crate) fn leaf_row(
     let mut rows = Vec::with_capacity(states.len());
     let mut departure = Vec::with_capacity(states.len());
     let mut events = Vec::new();
+    let mut scratch = crate::control::forecast::TiltScratch::default();
     for state in &states {
-        let (row, q) = point_row(representatives, index, state, law, policy, economics, counting, work, reach, &mut events)?;
+        let (row, q) = point_row(representatives, index, state, law, policy, economics, counting, work, reach, &mut events, &mut scratch)?;
         rows.push(row);
         departure.push(q);
     }
-    let weights = match &arrivals {
-        Some(arrivals) => stay_weights(arrivals, &departure, representatives.horizon_seconds)?,
-        None => given,
+    let respond = counting.is_some_and(|counting| counting.tilt_response);
+    let (weights, weight_slopes) = match &arrivals {
+        Some(arrivals) => {
+            let pairs: Vec<Vec<(f64, f64)>> = arrivals.iter()
+                .map(|parents| parents.iter().map(|arrival| (arrival.flux, arrival.departure)).collect()).collect();
+            let weights = stay_weights(&pairs, &departure, representatives.horizon_seconds)?;
+            // ∂ω_z through the arrivals, the parents' departures and the
+            // points' own departures.
+            let slopes = if respond {
+                let departure_tilt: Vec<[f64; 2]> = rows.iter().map(|row| row.tilt.as_ref().map_or([0.0; 2], |tilt| tilt.departure)).collect();
+                stay_weight_slopes(arrivals, &departure, &departure_tilt, representatives.horizon_seconds)?
+            } else {
+                Vec::new()
+            };
+            (weights, slopes)
+        }
+        // Given stay weights do not move with the tilt.
+        None => (given, Vec::new()),
     };
     let total: f64 = weights.iter().sum();
     if !(total.is_finite() && total > 0.0) {
         return Err("Unknown: no conditional exposure reaches this leaf".into());
     }
+    // ∂(ω_z/W) = (∂ω_z − (ω_z/W) ∂W)/W.
+    let total_slope: [f64; 2] = [0, 1].map(|side| weight_slopes.iter().map(|slope| slope[side]).sum::<f64>());
+    if total_slope.iter().chain(weight_slopes.iter().flatten()).any(|value| !value.is_finite()) {
+        return Err("stay weight slope is not finite".into());
+    }
     let mut row = LeafRow::empty();
-    for (point, weight) in rows.iter().zip(&weights) {
+    if respond {
+        row.tilt = Some(Box::default());
+    }
+    for (position, (point, weight)) in rows.iter().zip(&weights).enumerate() {
         if *weight > 0.0 {
-            row.add_scaled(point, weight / total)?;
+            let share = weight / total;
+            row.add_scaled(point, share)?;
+            if let Some(slope) = weight_slopes.get(position) {
+                row.add_share_slope(point, [0, 1].map(|side| (slope[side] - share * total_slope[side]) / total));
+            }
         } else {
             row.marks = row.marks.saturating_add(point.marks);
         }
@@ -1538,22 +1808,49 @@ pub(crate) fn leaf_row(
     Ok(row)
 }
 
+/// What one parent sends into one reached leaf: the flux per successor
+/// point, the parent's departure, and (a build with the tilt response)
+/// their slopes.
+struct ParentArrivals<'a> {
+    flux: &'a BTreeMap<ModelState, f64>,
+    flux_tilt: Option<&'a BTreeMap<ModelState, TiltSlope>>,
+    departure: f64,
+    departure_tilt: Option<TiltSlope>,
+}
+
 /// Replace the arrivals one parent sends into one reached leaf; true when
-/// they changed beyond rounding.
-fn replace_arrivals(leaf: &mut Leaf, parent: usize, flux: &BTreeMap<ModelState, f64>, departure: f64) -> bool {
+/// they, or their tilt slopes, changed beyond rounding.
+fn replace_arrivals(leaf: &mut Leaf, parent: usize, sent: &ParentArrivals<'_>) -> bool {
+    let (flux, departure) = (sent.flux, sent.departure);
+    let departure_tilt = sent.departure_tilt.filter(|_| !flux.is_empty());
     let departure_changed = !flux.is_empty() && leaf.parent_departure.get(&parent)
-        .is_none_or(|old| (old - departure).abs() > 16.0 * f64::EPSILON * old.abs().max(departure.abs()));
+        .is_none_or(|old| (old - departure).abs() > 16.0 * f64::EPSILON * old.abs().max(departure.abs()))
+        || match (leaf.parent_departure_tilt.get(&parent), &departure_tilt) {
+            (None, None) => false,
+            (Some(old), Some(new)) => !old.same(new),
+            _ => true,
+        };
     if flux.is_empty() {
         leaf.parent_departure.remove(&parent);
     } else {
         leaf.parent_departure.insert(parent, departure);
     }
+    match departure_tilt {
+        Some(tilt) => leaf.parent_departure_tilt.insert(parent, tilt),
+        None => leaf.parent_departure_tilt.remove(&parent),
+    };
     let old: BTreeMap<ModelState, f64> = leaf.arrivals.iter()
         .filter_map(|(state, by_parent)| by_parent.get(&parent).map(|value| (*state, *value)))
         .collect();
+    let old_tilt: BTreeMap<ModelState, TiltSlope> = leaf.arrival_tilt.iter()
+        .filter_map(|(state, by_parent)| by_parent.get(&parent).map(|value| (*state, *value)))
+        .collect();
+    let new_tilt: BTreeMap<ModelState, TiltSlope> = sent.flux_tilt.map(|tilt| {
+        tilt.iter().filter(|(state, _)| flux.contains_key(state)).map(|(state, value)| (*state, *value)).collect()
+    }).unwrap_or_default();
     let same = old.len() == flux.len() && old.iter().zip(flux).all(|((a, x), (b, y))| {
         a == b && (x - y).abs() <= 16.0 * f64::EPSILON * x.abs().max(y.abs())
-    });
+    }) && old_tilt.len() == new_tilt.len() && old_tilt.iter().zip(&new_tilt).all(|((a, x), (b, y))| a == b && x.same(y));
     if same {
         return departure_changed;
     }
@@ -1561,8 +1858,15 @@ fn replace_arrivals(leaf: &mut Leaf, parent: usize, flux: &BTreeMap<ModelState, 
         by_parent.remove(&parent);
     }
     leaf.arrivals.retain(|_, by_parent| !by_parent.is_empty());
+    for by_parent in leaf.arrival_tilt.values_mut() {
+        by_parent.remove(&parent);
+    }
+    leaf.arrival_tilt.retain(|_, by_parent| !by_parent.is_empty());
     for (state, value) in flux {
         leaf.arrivals.entry(*state).or_default().insert(parent, *value);
+    }
+    for (state, value) in new_tilt {
+        leaf.arrival_tilt.entry(state).or_default().insert(parent, value);
     }
     true
 }
@@ -1591,9 +1895,7 @@ pub(crate) fn build_rows(
         if counting.is_none() && leaf.exposure.iter().any(|(state, _)| state.core.fills != [0; 2]) {
             return Err("generator exposure carries cumulative fills without a counting extension".into());
         }
-        leaf.arrivals.clear();
-        leaf.departure.clear();
-        leaf.parent_departure.clear();
+        leaf.forget_arrivals();
     }
     let mut built: Vec<Option<std::result::Result<LeafRow, RowStatus>>> = Vec::new();
     let mut dirty: std::collections::BTreeSet<usize> = (0..representatives.leaves.len()).collect();
@@ -1626,15 +1928,26 @@ pub(crate) fn build_rows(
         }
         let (no_outflow, no_flux) = (BTreeMap::new(), BTreeMap::new());
         let outflow = row.as_ref().map_or(&no_outflow, |row| &row.outflow);
+        let tilt = row.as_ref().ok().and_then(|row| row.tilt.as_deref());
+        // The parent's departure Q, its row's rate of leaving the leaf;
+        // the leaf itself is a parent like any other. Its slope: the sum
+        // of the rate slopes off the diagonal.
+        let parent_departure = row.as_ref().map_or(0.0, |row| row.entries.values().map(|(rate, _)| rate).sum::<f64>());
+        let departure_tilt = tilt.map(|tilt| TiltSlope {
+            slope: [0, 1].map(|side| tilt.entries.values().map(|by_side| by_side[side].0).sum::<f64>()),
+            scale: tilt.entries.values().map(|by_side| by_side[0].0.abs().max(by_side[1].0.abs())).sum::<f64>(),
+        });
         for target in 0..representatives.leaves.len() {
             if !representatives.leaves[target].exposure.is_empty() {
                 continue;
             }
-            let flux = outflow.get(&target).unwrap_or(&no_flux);
-            // The parent's departure Q, its row's rate of leaving the leaf;
-            // the leaf itself is a parent like any other.
-            let parent_departure = row.as_ref().map_or(0.0, |row| row.entries.values().map(|(rate, _)| rate).sum::<f64>());
-            if replace_arrivals(&mut representatives.leaves[target], index, flux, parent_departure) {
+            let sent = ParentArrivals {
+                flux: outflow.get(&target).unwrap_or(&no_flux),
+                flux_tilt: tilt.and_then(|tilt| tilt.outflow.get(&target)),
+                departure: parent_departure,
+                departure_tilt,
+            };
+            if replace_arrivals(&mut representatives.leaves[target], index, &sent) {
                 dirty.insert(target);
             }
         }
