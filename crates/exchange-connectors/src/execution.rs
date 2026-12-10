@@ -142,8 +142,9 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
 
 /// The REST form of a durable command: the protective path's request, and
 /// the parameters an ordinary command's ws-fapi request carries (the same
-/// names on both transports).
-fn prepare_rest(binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
+/// names on both transports). Crate-visible for the protocol
+/// counterexamples (the same command on both transports).
+pub(crate) fn prepare_rest(binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
     binding.check_state(state)?;
     let intent = state
         .commands
