@@ -103,6 +103,19 @@ pub(crate) struct Handoff {
     pub sent_ns: u64,
 }
 
+/// A request the channel makes on its own: the WebSocket handshake (5
+/// weight) and `session.logon` (2 weight), both on the WS IP weight
+/// (general info). The caller's budget hook prices and admits them before
+/// they leave (A5: protection footprint, never IncreaseRisk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupRequest {
+    Handshake,
+    SessionLogon,
+}
+
+/// Admits a setup request before it leaves; Err refuses it.
+pub(crate) type SetupBudget = std::sync::Arc<dyn Fn(SetupRequest) -> std::result::Result<(), String> + Send + Sync>;
+
 /// Why a write was not sent. Nothing left the process for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotSent {
@@ -118,6 +131,8 @@ pub(crate) enum NotSent {
     /// The socket took no byte of the frame (its write buffer was full or
     /// the connection was already closed).
     Transport(String),
+    /// The budget hook refused a setup request (`SetupRequest`).
+    Budget(String),
 }
 
 /// One rate limit the venue reported with a response, verbatim.
@@ -160,6 +175,11 @@ pub(crate) enum CommandEvent {
     /// A connection became the sending one (after its logon, if any), with
     /// the time its handshake and logon took.
     EpochStarted { epoch: u64, receive_ns: u64, setup_ns: u64 },
+    /// The answer to the channel's own `session.logon`, with the rate
+    /// limits the venue reported, for the caller's budget reconciliation.
+    SessionAnswered { receive_ns: u64, status: u16, rate_limits: Vec<RateLimit> },
+    /// A setup request the budget hook refused: nothing left for it.
+    SetupRefused { request: SetupRequest, reason: String },
     /// A connection ended; its unanswered requests were reported Unknown.
     /// `epoch` is None for a successor that never became ready (its logon
     /// was refused or it closed first): it had no epoch and sent nothing.
@@ -345,6 +365,8 @@ pub(crate) struct CommandChannel<T> {
     /// The largest ORDERS limit the venue reported: no more requests than
     /// that can be legitimately unanswered on one connection.
     orders_limit: Option<u64>,
+    /// Admits the channel's own setup requests (`SetupRequest`).
+    setup_budget: Option<SetupBudget>,
     /// The sending connection.
     current: Option<Connection<T>>,
     /// A successor between its handshake and its readiness (logon).
@@ -373,6 +395,7 @@ impl<T: Transport> CommandChannel<T> {
             signing,
             run: run.to_owned(),
             orders_limit: None,
+            setup_budget: None,
             current: None,
             pending: None,
             draining: Vec::new(),
@@ -387,6 +410,20 @@ impl<T: Transport> CommandChannel<T> {
     /// Requests in flight on every connection, for the run log.
     pub(crate) fn in_flight(&self) -> usize {
         self.current.iter().chain(&self.draining).map(|connection| connection.in_flight.len()).sum()
+    }
+
+    /// The hook that prices and admits the channel's own setup requests.
+    pub(crate) fn set_setup_budget(&mut self, budget: SetupBudget) {
+        self.setup_budget = Some(budget);
+    }
+
+    /// Admit one setup request through the budget hook.
+    fn admit(&mut self, request: SetupRequest) -> std::result::Result<(), NotSent> {
+        let Some(budget) = &self.setup_budget else { return Ok(()) };
+        budget(request).map_err(|reason| {
+            self.events.push_back(CommandEvent::SetupRefused { request, reason: reason.clone() });
+            NotSent::Budget(reason)
+        })
     }
 
     /// The epoch of the sending connection.
@@ -408,6 +445,12 @@ impl<T: Transport> CommandChannel<T> {
             earlier.transport.close();
         }
         let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, refused: None, last_ping_ns: started_ns };
+        if self.signing.session()
+            && let Err(refused) = self.admit(SetupRequest::SessionLogon)
+        {
+            connection.transport.close();
+            return Err(refused);
+        }
         match &self.signing {
             Signing::Ed25519 { api_key, signer } => {
                 let mut params = BTreeMap::from([
@@ -621,6 +664,7 @@ impl<T: Transport> CommandChannel<T> {
         let Some(id) = response.get("id").and_then(Value::as_str).map(str::to_owned) else { return };
         if connection.logon.as_deref() == Some(id.as_str()) {
             connection.logon = None;
+            self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, rate_limits: rate_limits.clone() });
             if status != 200 {
                 // A refused logon leaves nothing to send on: `poll` ends it.
                 connection.refused = Some(format!("logon refused: {code:?} {msg}"));
@@ -757,8 +801,10 @@ impl CommandIo {
         policy: ConnectPolicy,
         clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
         waker: crate::wake::Waker,
+        setup_budget: SetupBudget,
     ) -> std::result::Result<Self, String> {
-        let channel = CommandChannel::new(signing, run)?;
+        let mut channel = CommandChannel::new(signing, run)?;
+        channel.set_setup_budget(std::sync::Arc::clone(&setup_budget));
         let poll = mio::Poll::new().map_err(|error| error.to_string())?;
         let interrupt = std::sync::Arc::new(mio::Waker::new(poll.registry(), INTERRUPT).map_err(|error| error.to_string())?);
         let shared = std::sync::Arc::new((
@@ -769,7 +815,7 @@ impl CommandIo {
         let (thread_shared, thread_stop, thread_clock) = (std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop), std::sync::Arc::clone(&clock));
         std::thread::Builder::new()
             .name("ws-fapi-commands".into())
-            .spawn(move || io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker))
+            .spawn(move || io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, setup_budget))
             .map_err(|error| format!("command IO thread: {error}"))?;
         Ok(Self { shared, stop, interrupt, clock })
     }
@@ -848,6 +894,7 @@ fn io_loop(
     clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
     policy: ConnectPolicy,
     waker: crate::wake::Waker,
+    setup_budget: SetupBudget,
 ) {
     let (lock, arrived) = &*shared;
     let lock = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -861,6 +908,17 @@ fn io_loop(
             (!shared.channel.connected() || shared.channel.rotation_due(now_ns), shared.halted.is_some())
         };
         if connect && !halted {
+            // The handshake costs WS IP weight: the budget admits it first,
+            // and a refusal waits like a failed connection.
+            if let Err(reason) = setup_budget(SetupRequest::Handshake) {
+                lock().session.push_back(CommandEvent::SetupRefused { request: SetupRequest::Handshake, reason });
+                waker.wake();
+                if let Some(delay) = super::reconnect_delay(None, failures) {
+                    failures = failures.saturating_add(1);
+                    std::thread::sleep(delay);
+                }
+                continue;
+            }
             // The handshake blocks this thread only; writers keep sending
             // on the connection in force.
             let started_ns = clock();
