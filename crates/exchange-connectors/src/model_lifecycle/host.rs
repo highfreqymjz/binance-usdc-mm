@@ -480,7 +480,7 @@ fn import_offered(config: &ConfigFile) -> Result<Option<(LearnerState, PublicSta
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     let source_policy = source.model_lifecycle.as_ref().ok_or("the predecessor had no model lifecycle")?;
     let source_public = source.public_learning.as_ref().ok_or("the predecessor had no public learning")?;
-    let fingerprint = mm_core::joint::controller::fingerprint;
+    use mm_core::joint::controller::fingerprint;
     let facts = super::evidence_import::Compatibility {
         same_instrument: fingerprint(&source.binding.contract.identity)? == fingerprint(&config.binding.contract.identity)?,
         same_public_policy: public_learner::identity(source_public, &config.binding)?

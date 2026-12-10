@@ -64,6 +64,7 @@ impl Placement {
 }
 
 /// One physical core: its allowed hardware threads, ascending.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Core {
     package: u32,
@@ -74,6 +75,7 @@ struct Core {
     outside: usize,
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// The decision from read values, a pure function: `allowed` CPU numbers,
 /// `topology(cpu)` = (package, core id, siblings), `interrupts(cpu)`.
 fn decide(
@@ -123,6 +125,7 @@ fn decide(
 /// the CPUs every other thread runs on.
 struct Plan {
     placement: Placement,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     sets: Option<(u32, Vec<u32>)>,
 }
 
