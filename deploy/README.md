@@ -170,3 +170,7 @@ mm-mkconfig.py --venue binance --symbol "$SYMBOL" --out "$INSTANCE_DIR" \
 ```
 
 策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`quantity_decimals`、`fee_rounding_scale`、`exit_reserve_numerator` 和 `exit_reserve_denominator`。资金、期限、处置时限及普通经营授权由账户负责人填写。旧版切换到 R4 使用新实例、新目录、新 WAL，`mm-mkpolicy.py --from-config 旧实例/config.json` 提供已审配置的起点。放行须核清旧义务及已用亏损，证明当前授权的剩余额度得到延续，或取得所有者明确批准的替代授权。旧 WAL 独立留证。同版重启及 Watchdog 接管/交还恢复当前检查点和必要 WAL。生成器核对实际杠杆、逐仓、单向模式、费率及分档保证金。Trader 再核对账户、仓位和订单。部署步骤见[新实例一次性部署清单](../docs/OPERATIONS.md#新实例一次性部署清单新实例新-wal)。
+
+
+## 最终交易连接验收
+普通 Post/Amend/Cancel 只走长期 ws-fapi；核对账户实际密钥支持、权限、唯一发送者、连接轮换、共享 ORDERS 与实际 IP 权重池、未知命令核账、独立 Watchdog。禁止普通 REST 自动回退重发。支持等价且更快的查询/流优先迁移，其余必要 REST 明列原因。目标机按 OPERATIONS 与最终规范实测；没有发单授权不做真实命令实验。
