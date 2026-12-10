@@ -11,7 +11,7 @@
 - 返修中：#787（A2 边界层交接：测试预算改 1e-4、Refused 统一字段、schema）；#725（A6 私有，淘汰逻辑三处）；#783 #798 #799 #795（A0：rig 合约 reduce_only、终端测试补公共帧、发布断言有判别力、沿用现任表前做覆盖检查与内存准入）；#754（A6 公共，冲突；删除 `value::evaluate_moments`）；#793（A3，legal 接收 SolverWork，需覆盖 #785 新函数）；#779（A0 每状态字节，冲突）；#786（A5 资本反例，等 #783）。
 - 已决定：#791 撤回——stress 上限已在 decide 合法域内（preview_plan → activate_maker_order → check_risk_from → FundedExposureBase::check），改为只加反例测试，并把 Abandoned 命令的具体原因带入 omissions 文本（A0）。η 稀有成员问题选 (c) 证据驱动拆块，单独 PR（A6 私有）。
 - 后续：A0 零分配合法检查重构（preview_plan 不克隆 State，候选无关部分每切面算一次）；A6 公共 F1 p_c 过滤；A4 的 d_mem 与 forecast Unknown 比例指标；A2 约化一侧改用实测口径。
-- 待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；部署前目标机实测按 OPERATIONS 清单。
+- 待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；`contracts.rs` 的 `exit_reserve_numerator/denominator` 只来自所有者策略文件（mm-mkconfig.py:390、mm-mkpolicy.py:169），无交易所或推导来源，用于 required_margin、isolated maintenance_and_exit 与 FundedExposureBase::check——A0 判断其退出成本已由 `execution_fee_reserve(reduce_only)`、`operating_stress` 与处置深度律覆盖，建议删除，但它是授权/风险字段，未经维护者决定不改；部署前目标机实测按 OPERATIONS 清单。
 
 ## 本轮源码更新（2026-12-09，未提交）
 - `select::optimize_live_quotes` 直接读取 `ReleasedTable.command_phases` 和发布条件分区，不再调用 `ProductionLaw::from_model`。发布后台产生并持久化相位律，快照 schema 97。按责任类排序的 `rows_by_class` 用二分定位同类叶；`ReleasedReader` 在每次搜索前确定时间节点和价值跨度，每个候选共用。
