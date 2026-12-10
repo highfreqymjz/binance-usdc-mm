@@ -6,7 +6,6 @@ use crate::Result;
 use mm_core::{
     control::{market::depth_imbalance, model::{MarketSupport, model_time}},
     joint::hawkes::EventKind,
-    observation::Schema,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -21,7 +20,6 @@ pub struct Spec {
     pub imbalance_levels: usize,
     pub support: MarketSupport,
     pub maximum_market_age_ns: u64,
-    pub schema: Schema,
 }
 impl Spec {
     pub fn validate(&self) -> Result<()> {
@@ -29,7 +27,6 @@ impl Spec {
             return Err("learning window needs imbalance levels and a market age bound".into());
         }
         self.support.validate()?;
-        self.schema.validate()?;
         Ok(())
     }
 }

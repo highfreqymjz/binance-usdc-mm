@@ -101,7 +101,9 @@ pub struct HawkesFit {
 fn logit(p: f64) -> f64 {
     (p / (1.0 - p)).ln()
 }
-fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
+/// The mark law of `quantities` on the bins `edges` define: Jeffreys
+/// smoothed bin frequencies and a geometric tail from the last edge.
+pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
     if edges.is_empty() || edges[0] < 2 || edges.windows(2).any(|w| w[0] >= w[1]) {
         return Err("mark edges must be ascending and start at 2 or more".into());
     }
@@ -145,6 +147,82 @@ fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
     };
     law.validate()?;
     Ok(law)
+}
+/// The bin edges of a mark law for every bin count the quantities allow,
+/// nested and decided by the data (final design §3, §7: no fixed bins).
+/// The finest has a bin at every observed quantity, its tail at the
+/// largest; each next removes the one edge whose merge of two adjacent
+/// bins (or of the last bin into the tail) loses the least log likelihood
+/// of the quantities under `mark_law` — the bins' smoothed counts per lot
+/// and the tail's geometric law. Every merge shares the change of the
+/// smoothing's denominator, so the bins' terms decide among bin merges.
+/// Element k − 1 holds k edges; the last element is the finest.
+pub fn mark_edges_family(quantities: &[i64]) -> Result<Vec<Vec<i64>>> {
+    let mut counts = std::collections::BTreeMap::<i64, f64>::new();
+    for &quantity in quantities {
+        if quantity < 1 {
+            return Err("a mark quantity below one lot".into());
+        }
+        *counts.entry(quantity).or_default() += 1.0;
+    }
+    let distinct: Vec<i64> = counts.keys().copied().collect();
+    let Some(&largest) = distinct.last() else { return Err("no mark quantity".into()) };
+    // The finest edges: every observed quantity above the smallest, the
+    // tail at the largest (at least 2, the smallest edge a law takes).
+    let mut edges: Vec<i64> = distinct.iter().copied().skip(1).collect();
+    if edges.is_empty() {
+        edges.push(largest.max(2));
+    }
+    // A bin [lower, upper] and the data in it: (lower, width, count).
+    let bins_of = |edges: &[i64]| -> Vec<(i64, f64, f64)> {
+        let mut lower = 1;
+        edges.iter().map(|&edge| {
+            let count = counts.range(lower..edge).map(|(_, count)| count).sum();
+            let bin = (lower, (edge - lower) as f64, count);
+            lower = edge;
+            bin
+        }).collect()
+    };
+    let bin_term = |width: f64, count: f64| if count > 0.0 { count * ((count + 0.5).ln() - width.ln()) } else { 0.0 };
+    // The tail from `start`: its count's term and the geometric law of the
+    // excess over `start`, as `mark_law` smooths it.
+    let tail_term = |start: i64| -> f64 {
+        let (mut n, mut excess) = (0.0, 0.0);
+        for (&quantity, &count) in counts.range(start..) {
+            n += count;
+            excess += count * (quantity - start) as f64;
+        }
+        let success = ((n + 0.5) / (n + 0.5 + excess)).clamp(1e-6, 1.0 - 1e-9);
+        let geometric = if n > 0.0 { n * success.ln() + excess * (-success).ln_1p() } else { 0.0 };
+        if n > 0.0 { n * (n + 0.5).ln() + geometric } else { geometric }
+    };
+    let mut family = vec![edges.clone()];
+    while edges.len() > 1 {
+        let bins = bins_of(&edges);
+        let mut best: Option<(f64, usize)> = None;
+        for removed in 0..edges.len() {
+            let change = if removed + 1 < edges.len() {
+                // Merge bin `removed` with the next one.
+                let (a, b) = (bins[removed], bins[removed + 1]);
+                bin_term(a.1 + b.1, a.2 + b.2) - bin_term(a.1, a.2) - bin_term(b.1, b.2)
+            } else {
+                // The last bin joins the tail, which starts at its lower end.
+                let last = bins[removed];
+                if last.0 < 2 {
+                    continue;
+                }
+                tail_term(last.0) - tail_term(edges[removed]) - bin_term(last.1, last.2)
+            };
+            if best.is_none_or(|(top, _)| change > top) {
+                best = Some((change, removed));
+            }
+        }
+        let Some((_, removed)) = best else { break };
+        edges.remove(removed);
+        family.push(edges.clone());
+    }
+    family.reverse();
+    Ok(family)
 }
 fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
     events
@@ -410,6 +488,25 @@ fn fit_hawkes_observations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The family runs from one edge to the finest (a bin at every observed
+    /// quantity, the tail at the largest), each a subset of the next, and
+    /// every element is a valid mark law of the data.
+    #[test]
+    fn the_mark_bins_are_nested_and_decided_by_the_data() {
+        let quantities = [1, 1, 2, 3, 5, 9, 4, 1, 2];
+        let family = mark_edges_family(&quantities).unwrap();
+        assert_eq!(family.last().unwrap(), &vec![2, 3, 4, 5, 9]);
+        assert_eq!(family.len(), 5);
+        for (k, edges) in family.iter().enumerate() {
+            assert_eq!(edges.len(), k + 1);
+            assert!(mark_law(&quantities, edges).is_ok());
+            if let Some(finer) = family.get(k + 1) {
+                assert!(edges.iter().all(|edge| finer.contains(edge)));
+            }
+        }
+        assert_eq!(mark_edges_family(&[1, 1]).unwrap(), vec![vec![2]]);
+    }
 
     /// The fitted mark law states the evidence it rests on: its category
     /// probabilities times `fit_events` are the smoothed counts, and the
