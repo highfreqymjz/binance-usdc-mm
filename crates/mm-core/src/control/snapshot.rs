@@ -382,6 +382,39 @@ impl EpochTrace {
     }
 }
 
+/// What a publication pass does to the operating status's refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefusalUpdate {
+    /// Unchanged: nothing was built.
+    Keep,
+    /// A fresh release was published: no refusal stands.
+    Clear,
+    /// The construction was refused for this reason.
+    Set(String),
+}
+
+/// The Learner's Value-release decision at one operating cut (A0 #485,
+/// final design §6.2), apart from its solve: build a new release when the
+/// one in force no longer applies or its renewal is due
+/// (`ControlSnapshot::renewal_due`); a built release replaces it and clears
+/// the refusal; a refused construction keeps the incumbent only while it
+/// still applies (a release that no longer applies is never published) and
+/// records why. `build` is called only when a release is to be built.
+pub fn next_publication<T>(
+    incumbent: Option<T>, incumbent_usable: bool, renewal_due: bool, build: impl FnOnce() -> Result<T>,
+) -> (Option<T>, RefusalUpdate) {
+    if incumbent_usable && !renewal_due {
+        return (incumbent, RefusalUpdate::Keep);
+    }
+    match build() {
+        Ok(fresh) => (Some(fresh), RefusalUpdate::Clear),
+        Err(reason) => (
+            incumbent.filter(|_| incumbent_usable),
+            RefusalUpdate::Set(format!("control publication: {reason}")),
+        ),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlSnapshot {
@@ -531,5 +564,30 @@ mod tests {
         let mut missing = trace(watermark(9, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization);
         missing.value_sha256 = String::new();
         assert!(missing.validate().is_err());
+    }
+
+    /// Every branch of the publication decision: in force and not due keeps
+    /// it without building; due or no longer applicable builds; a built one
+    /// replaces and clears; a refused one keeps the incumbent only while it
+    /// applies, and records why.
+    #[test]
+    fn publication_decision_builds_when_due_and_never_keeps_a_stale_release() {
+        let unbuilt = || -> Result<u32> { panic!("built a release that was not due") };
+        assert_eq!(next_publication(Some(1), true, false, unbuilt), (Some(1), RefusalUpdate::Keep));
+        assert_eq!(next_publication(Some(1), true, true, || Ok(2)), (Some(2), RefusalUpdate::Clear));
+        assert_eq!(next_publication(Some(1), false, false, || Ok(2)), (Some(2), RefusalUpdate::Clear));
+        assert_eq!(next_publication(None::<u32>, false, false, || Ok(2)), (Some(2), RefusalUpdate::Clear));
+        assert_eq!(
+            next_publication(Some(1), true, true, || Err("refused".into())),
+            (Some(1), RefusalUpdate::Set("control publication: refused".into())),
+        );
+        assert_eq!(
+            next_publication(Some(1), false, true, || Err("refused".into())),
+            (None, RefusalUpdate::Set("control publication: refused".into())),
+        );
+        assert_eq!(
+            next_publication(Some(1), false, false, || Err("refused".into())),
+            (None, RefusalUpdate::Set("control publication: refused".into())),
+        );
     }
 }

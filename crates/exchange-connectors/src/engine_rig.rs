@@ -475,15 +475,17 @@ mod tests {
         let refused = state.control_snapshot(
             &model, std::sync::Arc::new(other), constraints, mm_core::control::model::Watermark { sequence, chain_sha256 },
         );
-        assert!(refused.is_err());
+        let reason = refused.err().ok_or("a release with another operating end was published")?;
+        assert_eq!(reason.to_string(), "Unknown: the continuation values another authorized end than its model");
         Ok(())
     }
 
     /// Renewal: a release built at a later cut is published later and
-    /// replaces the incumbent; a refused construction leaves the incumbent
-    /// installed and applicable.
+    /// replaces the incumbent on install. (Whether to build, and whether a
+    /// refused build keeps the incumbent, is the Learner's decision,
+    /// `snapshot::next_publication`, tested on its own.)
     #[test]
-    fn a_renewed_release_replaces_the_incumbent_and_a_refused_one_keeps_it() -> RigResult {
+    fn a_renewed_release_is_published_later_and_replaces_the_incumbent() -> RigResult {
         let (mut rig, now) = flat_release_rig("renewal")?;
         let model = install_test_model(&mut rig, now)?;
         let (_, first) = release_at(&rig, &model)?;
@@ -492,16 +494,8 @@ mod tests {
         // A later cut: a fresh account read.
         let later = now + 1_000_000_000;
         rig.account_health(later, 10_000_000_000, 101, 0, 0, None)?;
-        let (continuation, renewed) = release_at(&rig, &model)?;
+        let (_, renewed) = release_at(&rig, &model)?;
         assert!(renewed.published_at_ns > first.value().published_at_ns);
-        // A refused construction publishes nothing: the incumbent stays.
-        let mut other = (*continuation).clone();
-        other.operating_end_ns -= 1;
-        let (sequence, chain_sha256) = rig.engine.committed_watermark();
-        let constraints = renewed.constraints.clone();
-        assert!(rig.engine.state().control_snapshot(
-            &model, std::sync::Arc::new(other), constraints, mm_core::control::model::Watermark { sequence, chain_sha256 },
-        ).is_err());
         assert_eq!(rig.engine.state().applicable_installed_control(later)?.sha256()?, first.value().sha256()?);
         let renewed = mm_core::engine::Encoded::of(std::sync::Arc::new(renewed))?;
         rig.engine.install_control(&renewed, later)?;
@@ -524,7 +518,7 @@ mod tests {
         oldest = oldest.min(state.funding_forecast.as_ref().ok_or("no Funding forecast")?.receive_ns);
         let until = state.market_applicable_until_ns(&model);
         assert_eq!(until, oldest + age + 1);
-        assert!(state.control_inputs(until - 1).err().is_none_or(|reason| !reason.to_string().contains("freshness")));
+        assert!(state.control_inputs(until - 1).is_ok());
         let stale = state.control_inputs(until).err().ok_or("a stale market was read")?;
         assert!(stale.to_string().contains("freshness"), "{stale}");
         Ok(())
@@ -542,7 +536,10 @@ mod tests {
         let (_, snapshot) = release_at(&rig, &model)?;
         rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, now)?;
         let (state, cut) = rig.engine.shared_cut()?;
-        let refused = state.decide(state.clock_ns, cut, |_| Ok(())).err().ok_or("a decision ignored its request windows")?;
+        // The search's first memory admission fails: were the window check
+        // after the search, this decision would end there instead.
+        let refused = state.decide(state.clock_ns, cut, |_| Err("the search ran before the window check".into()))
+            .err().ok_or("a decision ignored its request windows")?;
         assert!(refused.to_string().starts_with("Unknown: request windows unavailable"), "{refused}");
         Ok(())
     }

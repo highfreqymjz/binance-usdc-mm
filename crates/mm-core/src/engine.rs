@@ -190,6 +190,14 @@ pub(crate) fn disposal_available(
     Ok(available)
 }
 
+/// A committed record: its journal sequence and the bytes it appended to
+/// the WAL (frame and payload), for the release's WAL growth (A4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCommit {
+    pub sequence: u64,
+    pub wal_bytes: u64,
+}
+
 /// The compatible Model+Value release of one decision (`State::compatible_release`).
 struct CompatibleRelease<'a> {
     model: &'a Arc<Model>,
@@ -2778,13 +2786,20 @@ impl State {
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
             };
+            let (released, fee_schedule_until_ns) = self.release_from_facts(
+                model, &mark, &funding_scope, &constraints, &lattice, now_ns, end, &mut work,
+            )?;
+            // The release's rows are priced on the official fee schedule
+            // usable at this cut: it is not reused past that schedule's end
+            // (`RowEconomics::ordinary`; None: no expiry).
+            let valid_until_ns = fee_schedule_until_ns.map_or(valid_until_ns, |until| valid_until_ns.min(until));
+            if valid_until_ns <= now_ns {
+                return Err("Unknown: the official fee schedule ends at the continuation's cut".into());
+            }
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
                 "continuation-facts-v8", through, &cut_sha, &mark, &constraints,
                 &funding_scope, &boundary, now_ns, valid_until_ns,
             ))?;
-            let released = self.release_from_facts(
-                model, &mark, &funding_scope, &constraints, &lattice, now_ns, end, &mut work,
-            )?;
             let continuation = LocalContinuation {
                 evidence_sha256, market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
@@ -2840,8 +2855,8 @@ impl State {
         constraints: &crate::control::reward::OperatingConstraints,
         lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64,
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<crate::control::publication::ReleasedTable> {
-        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference, release, reward};
+    ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>)> {
+        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference, release};
         let contract = &self.config.contract;
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
             .ok_or("Unknown: the release lacks covered market memory")?;
@@ -2858,21 +2873,14 @@ impl State {
             sizes: &venue_sizes,
         };
         // The official Maker schedule with the private booked-fee residual
-        // measured under it (final design §12); a residual measured under
-        // another schedule is not applied (`with_fee_residual_law`).
-        let maker_fee = reward::MakerFee::new(contract, now_ns)?.with_fee_residual_law(&model.execution.fee_residual)?;
-        let economics = kernel::generator::RowEconomics {
-            pricing: kernel::joint_fill::EventPricing {
-                contract, maker_fee: maker_fee.clone(), taker_fee: None,
-            },
-            constraints, tick_atoms: tick, segment_ns: now_ns,
-        };
-        let disposal_economics = kernel::generator::RowEconomics {
-            pricing: kernel::joint_fill::EventPricing {
-                contract, maker_fee,
-                taker_fee: Some(reward::MakerFee::taker(contract, now_ns)?),
-            },
-            constraints, tick_atoms: tick, segment_ns: now_ns,
+        // measured under it (final design §12), and the disposal's taker
+        // schedule (`RowEconomics::ordinary` / `disposal`). The schedule's
+        // usable-until instant bounds the release's validity (A0 wiring).
+        let (economics, ordinary_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, constraints, tick, now_ns)?;
+        let (disposal_economics, disposal_until_ns) = kernel::generator::RowEconomics::disposal(contract, model, constraints, tick, now_ns)?;
+        let fee_schedule_until_ns = match (ordinary_until_ns, disposal_until_ns) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         let mut settlements: Vec<publication::FundingSettlement> = funding.settlements.iter().chain(&funding.disposal)
             .map(|settlement| publication::FundingSettlement {
@@ -2924,7 +2932,9 @@ impl State {
                 publication::build(&inputs, work)?
             };
             let table = published.table(tick, constraints, partition, law.phases.clone())?;
-            let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), work)?;
+            // The release's own-cut decision sends nothing: not bounded by
+            // the cut's momentary request quota (A3 #759).
+            let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), false, work)?;
             Ok((table, selection, law.chain.0.clone()))
         };
         // §4 step 3, residual refinement (`decide::refine_condition_partition`),
@@ -2941,7 +2951,7 @@ impl State {
             work,
         )?;
         let (table, _, _) = solve(&partition, true, work)?;
-        Ok(table)
+        Ok((table, fee_schedule_until_ns))
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved
@@ -10854,27 +10864,33 @@ impl Engine {
         })
     }
     /// Install the control snapshot its publisher encoded.
-    pub fn install_control(&mut self, snapshot: &Encoded<ControlSnapshot>, now_ns: u64) -> Result<u64> {
-        self.apply_embedding(
+    pub fn install_control(&mut self, snapshot: &Encoded<ControlSnapshot>, now_ns: u64) -> Result<WalCommit> {
+        self.committing(|engine| engine.apply_embedding(
             Event::InstallControl { snapshot: Arc::clone(snapshot.value()), cuts_verified: false, now_ns },
             &[snapshot.json()],
-        )
+        ))
     }
     /// Switch to a model on the same memory basis, with its control
     /// snapshot if any, each encoded by its publisher.
     pub fn switch_model(
         &mut self, model: &Encoded<Model>, snapshot: Option<&Encoded<ControlSnapshot>>, now_ns: u64,
-    ) -> Result<u64> {
+    ) -> Result<WalCommit> {
         let event = Event::SwitchModel {
             model: Arc::clone(model.value()),
             snapshot: snapshot.map(|snapshot| Arc::clone(snapshot.value())),
             cuts_verified: false,
             now_ns,
         };
-        match snapshot {
-            Some(snapshot) => self.apply_embedding(event, &[model.json(), snapshot.json()]),
-            None => self.apply_embedding(event, &[model.json()]),
-        }
+        self.committing(|engine| match snapshot {
+            Some(snapshot) => engine.apply_embedding(event, &[model.json(), snapshot.json()]),
+            None => engine.apply_embedding(event, &[model.json()]),
+        })
+    }
+    /// One commit with the WAL bytes it appended (frame and payload).
+    fn committing(&mut self, commit: impl FnOnce(&mut Self) -> Result<u64>) -> Result<WalCommit> {
+        let before = self.journal.appended_bytes();
+        let sequence = commit(self)?;
+        Ok(WalCommit { sequence, wal_bytes: self.journal.appended_bytes().saturating_sub(before) })
     }
     /// Commit the decision record its evaluator encoded.
     pub fn commit_decision(&mut self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<u64> {

@@ -377,6 +377,24 @@ pub(crate) fn reduction_marks(
     let mark = |probability: f64, changes: Vec<Change>| JointMark {
         probability, changes, condition: state.core.market, phase: None, observed: true,
     };
+    // Core never sends a reduction with an own order working on the other
+    // side (exit_reduce: own_order_on_opposite_side); one found there could
+    // trade against it, and the venue's self-trade handling is not
+    // modelled: Unknown, not a guess.
+    if lots > 0 && state.core.orders[1 - side].is_some() {
+        return Err("Unknown: a reduction with an own order resting on the side it trades into".into());
+    }
+    // The filled lots leave the tracked opposite best; a best they empty
+    // drops to zero external lots and the completion of the event's levels
+    // moves it away by the shift law and sets the new level
+    // (`Levels::complete`), so no lots remain at a price that holds none.
+    let take_touch = |filled: u64, changes: &mut Vec<Change>| {
+        if let Some(available) = state.core.touch_lots[1 - side]
+            && filled > 0
+        {
+            changes.push(Change::LevelRemove { side: 1 - side, lots: filled.min(available) });
+        }
+    };
     let executed: Vec<JointMark> = if requested.price_ticks != 0 {
         let mut changes = Vec::with_capacity(2);
         if lots > 0 {
@@ -384,14 +402,7 @@ pub(crate) fn reduction_marks(
                 side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots, tick_atoms,
             )?;
             changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
-            // The filled lots leave the tracked opposite best. A level the
-            // IOC empties drops to zero external lots: the completion of the
-            // event's levels moves that best away by the shift law and sets
-            // the new level (`Levels::complete`), so no lots remain at a
-            // price that no longer holds any.
-            if state.core.touch_lots[1 - side].is_some() && fill.filled_lots > 0 {
-                changes.push(Change::LevelRemove { side: 1 - side, lots: fill.filled_lots });
-            }
+            take_touch(fill.filled_lots, &mut changes);
         } else {
             changes.push(Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: 0.0 });
         }
@@ -401,10 +412,20 @@ pub(crate) fn reduction_marks(
         if law.tick_atoms != tick_atoms {
             return Err("disposal depth law is in another tick basis".into());
         }
-        // Order side 0 buys from the asks (law side 1); 1 sells into the bids (law side 0).
-        law.sweep(1 - side, lots)?.into_iter().map(|outcome| mark(outcome.probability, vec![Change::Reduction {
-            side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
-        }])).collect()
+        // Order side 0 buys from the asks (law side 1); 1 sells into the bids
+        // (law side 0). A sweep through the tracked best empties it, and the
+        // best moves away one observed step with the new level drawn from
+        // the touch depth law: the lots a deeper sweep took beyond the best
+        // are not removed from that drawn level (declared: the levels beyond
+        // the best are not state coordinates; the sweep's price is in its
+        // cost).
+        law.sweep(1 - side, lots)?.into_iter().map(|outcome| {
+            let mut changes = vec![Change::Reduction {
+                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
+            }];
+            take_touch(outcome.filled_lots, &mut changes);
+            mark(outcome.probability, changes)
+        }).collect()
     };
     let mut marks = Vec::with_capacity(executed.len() * 2);
     for executed in executed {
@@ -1347,7 +1368,7 @@ mod tests {
     /// keeps the rest; the report splits ¼ now (Receipt) and ¾ later.
     #[test]
     fn a_touch_limit_reduction_at_the_limit_fills_from_the_touch() {
-        let (state, command) = selling(3, 5, 3, 100);
+        let (state, _) = selling(3, 5, 3, 100);
         let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
         assert_eq!(marks.len(), 2);
         assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
@@ -1368,7 +1389,7 @@ mod tests {
     /// overstate Core's by less than one lot.
     #[test]
     fn a_short_touch_fills_partly_and_the_emptied_best_moves_away() {
-        let (state, command) = selling(3, 2, 3, 100);
+        let (state, _) = selling(3, 2, 3, 100);
         let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
         for mark in &marks {
             assert_eq!(reduction_of(mark).0, 2);
@@ -1394,9 +1415,10 @@ mod tests {
         assert!(fill <= state.core.touch_lots[0].unwrap() && state.core.touch_lots[0].unwrap() - fill < 1);
     }
 
-    /// A market reduction sweeps the disposal depth law; its unreported
-    /// executions change no public level, so the Trader does not observe
-    /// them (no reaction) until the report; the reported ones are observed.
+    /// A market reduction sweeps the disposal depth law; with the bids not
+    /// tracked its unreported executions change no public level, so the
+    /// Trader does not observe them (no reaction) until the report; the
+    /// reported ones are observed.
     #[test]
     fn an_unreported_market_execution_is_not_observed() {
         let law = crate::control::model::DisposalDepthLaw {
@@ -1405,7 +1427,8 @@ mod tests {
                 probability: vec![0.2, 0.3, 0.5], covered: vec![0.0, 0.8, 1.5], partial: vec![0.0, 0.3, 1.5],
             }), None],
         };
-        let (state, command) = selling(2, 9, 2, 0);
+        let (mut state, _) = selling(2, 9, 2, 0);
+        state.core.touch_lots[0] = None;
         let marks = reduction_marks(&state, Some(&law), 1, Some(&report())).unwrap();
         assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
         for mark in &marks {
@@ -1419,7 +1442,7 @@ mod tests {
     /// its answer (one mark, no report to wait for).
     #[test]
     fn a_touch_past_the_limit_fills_nothing() {
-        let (state, command) = selling(3, 5, 3, 101);
+        let (state, _) = selling(3, 5, 3, 101);
         let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].probability, 1.0);
@@ -1435,7 +1458,7 @@ mod tests {
     /// before the touch rule (which takes no inventory) sees it.
     #[test]
     fn the_reduction_is_capped_at_the_actual_position() {
-        let (state, command) = selling(2, 9, 5, 100);
+        let (state, _) = selling(2, 9, 5, 100);
         let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
         assert!(marks.iter().all(|mark| reduction_of(mark).0 == 2));
     }
@@ -1532,5 +1555,59 @@ mod tests {
         assert_eq!(aged.reduce.map(|slot| slot.phase), Some(1));
         aged.apply_change([0; 2], Change::Resolve { side: 1, command: 6, effect: Effect::Reject }).unwrap();
         assert!(aged.reduce.is_none() && aged.inventory == 15);
+    }
+
+    fn depth_law() -> crate::control::model::DisposalDepthLaw {
+        crate::control::model::DisposalDepthLaw {
+            tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
+            sides: [Some(crate::control::model::DisposalDepthSide {
+                probability: vec![0.2, 0.3, 0.5], covered: vec![0.0, 0.8, 1.5], partial: vec![0.0, 0.3, 1.5],
+            }), None],
+        }
+    }
+
+    /// A market sweep through a tracked best of 1 lot: filling 1 or 2 lots
+    /// empties it (the excess came from deeper levels), the completion moves
+    /// the bid away one observed step and sets the new level; filling 0
+    /// leaves the book. Mass is kept.
+    #[test]
+    fn a_market_sweep_through_the_best_moves_it_away() {
+        let law = depth_law();
+        let (state, _) = selling(2, 1, 2, 0);
+        let marks = reduction_marks(&state, Some(&law), 1, Some(&report())).unwrap();
+        let touch = crate::control::model::TouchDepthLaw {
+            lot_atoms: 1, after_shift: [[Vec::new(), vec![(3, 1.0)]], [Vec::new(), Vec::new()]], observations: [[0, 1], [0, 0]],
+        };
+        let shift = Ok(ShiftLaw { rate: 1.0, marks: vec![([-1, 0], 1.0)] });
+        let levels = Levels { touch: Some(&touch), shift: &shift, tick_atoms: 1 };
+        let mut completed = Vec::new();
+        for mark in marks {
+            levels.complete(&state, mark, &mut completed, 0).unwrap();
+        }
+        assert!((completed.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
+        for mark in &completed {
+            let filled = reduction_of(mark).0;
+            let moved = mark.changes.contains(&Change::EconomicBbo(Some([99, 101])));
+            assert_eq!(moved, filled > 0, "{mark:?}");
+            if filled > 0 {
+                assert!(mark.changes.contains(&Change::LevelRemove { side: 0, lots: 1 }));
+                assert!(mark.changes.contains(&Change::LevelSet { side: 0, lots: 3 }));
+            }
+        }
+    }
+
+    /// An own bid working while a long position's reduction sells into the
+    /// bids could trade against it; Core never sends that reduction and the
+    /// venue's self-trade handling is not modelled: Unknown.
+    #[test]
+    fn a_reduction_into_an_own_resting_order_is_unknown() {
+        let (mut state, _) = selling(2, 5, 2, 100);
+        state.core.orders[0] = Some(joint_fill::Order {
+            key: crate::joint::control::OrderKey { id: 9, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1,
+        });
+        let error = reduction_marks(&state, None, 1, Some(&report())).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
+        let error = reduction_marks(&state, Some(&depth_law()), 1, Some(&report())).err();
+        assert!(error.is_none_or(|error| error.starts_with("Unknown")));
     }
 }

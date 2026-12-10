@@ -170,8 +170,10 @@ pub(crate) struct Coverage {
     /// Two-sided plans of the domain, and of them valued.
     pub pairs: u64,
     pub pairs_valued: u64,
-    /// Plans the quote gate, request quota or reachable lattice refused.
+    /// Plans the quote gate, request quota, mandate or reachable lattice
+    /// refused; of them, those the request windows refused at the cut.
     pub refused: u64,
+    pub quota_refused: u64,
     /// Bid (0) and ask (1), as every side index of the decision.
     pub sides: [SideCoverage; 2],
 }
@@ -317,22 +319,31 @@ impl SizeRule for CutSizes<'_, '_> {
     }
 }
 
-/// Whether the cut's request windows admit a plan's commands: their
+/// Whether the cut's request windows admit a plan sent now: their
 /// remaining admissions per operation (§6.1 request quota;
-/// `ControlInputs::admitted`) and the Amend and Cancel permissions. Sizes
-/// and capacities are the enumeration's (`CutSizes`); the engine's quote
-/// gate checks the rest through `legal`.
-fn mandate_admits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
+/// `ControlInputs::admitted`, Unknown when the windows cannot be read).
+fn quota_admits(cut: &ControlInputs<'_>, plan: &Plan) -> Result<bool> {
     use super::model::CommandOperation;
-    let count = |operation: CommandOperation| plan.commands.iter().filter(|command| match (&command.action, operation) {
-        (Action::Post { .. }, CommandOperation::Post) => true,
-        (Action::Cancel { .. }, CommandOperation::Cancel) => true,
-        (Action::Amend { .. }, CommandOperation::Amend) => true,
-        _ => false,
-    }).count() as u64;
-    let windows = [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend].into_iter()
-        .all(|operation| cut.admitted(operation).is_none_or(|admitted| count(operation) <= admitted));
-    windows && plan.commands.iter().all(|command| match &command.action {
+    for operation in [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend] {
+        let count = plan.commands.iter().filter(|command| matches!(
+            (&command.action, operation),
+            (Action::Post { .. }, CommandOperation::Post)
+                | (Action::Cancel { .. }, CommandOperation::Cancel)
+                | (Action::Amend { .. }, CommandOperation::Amend)
+        )).count() as u64;
+        if count > cut.admitted(operation)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the mandate permits a plan's commands: the Amend and Cancel
+/// permissions (no economic Reduce). Sizes and capacities are the
+/// enumeration's (`CutSizes`); the engine's quote gate checks the rest
+/// through `legal`.
+fn mandate_permits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
+    plan.commands.iter().all(|command| match &command.action {
         Action::Post { .. } => true,
         Action::Amend { .. } => cut.amend_allowed,
         Action::Cancel { .. } => cut.cancel_allowed,
@@ -416,12 +427,23 @@ impl LevelTally {
 /// whether the plan was valued. Returns the resource that ended the
 /// enumeration early, if one did (the plans visited before it stand), and
 /// the coverage. The baseline must be visited.
+///
+/// `send_now`: the plans are commands sent at this cut (the live
+/// decision), so the cut's request windows bound them and must be
+/// readable (else the decision is Unknown). The release's exposure,
+/// comparison points and its own-cut decision describe states later cuts
+/// read, whose windows are not this cut's: R4 §4.1 makes the quota a
+/// resource state, a coordinate the state does not carry yet, so they are
+/// neither bounded by this instant's quota nor need its windows readable.
 fn visit_staged(
     cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, legal: &dyn Fn(&Candidate) -> Result<()>,
-    work: &mut dyn SolverWork,
+    send_now: bool, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
+    if send_now && let Err(reason) = &cut.request_windows {
+        return Err(format!("Unknown: request windows unavailable at the decision cut: {reason}"));
+    }
     let tick = cut.tick_atoms;
     let observed_at = |cut: &ControlInputs<'_>| -> Result<Observable> {
         let (mut core, _) = core_cut_state(cut)?;
@@ -482,8 +504,11 @@ fn visit_staged(
             None
         } else if !others.iter().all(|other| other.admits(plan)) {
             Some("not legal at every inventory of the unbooked support".to_string())
-        } else if !mandate_admits(cut, &candidate.plan) {
-            Some("the request quota or mandate does not admit the plan".to_string())
+        } else if send_now && !quota_admits(cut, &candidate.plan)? {
+            coverage.quota_refused = coverage.quota_refused.saturating_add(1);
+            Some("the request windows do not admit the plan now".to_string())
+        } else if !mandate_permits(cut, &candidate.plan) {
+            Some("the mandate does not permit the plan's commands".to_string())
         } else {
             legal(&candidate).err()
         };
@@ -554,7 +579,8 @@ pub(crate) struct Comparisons {
     /// One per staged plan after the baseline, in the enumeration's order.
     pub points: Vec<super::kernel::refine::Comparison>,
     /// Plans not staged, with the reason: Unknown dependencies, and plans
-    /// the quota or `legal` refuse.
+    /// the mandate or `legal` refuse (not the cut's momentary request
+    /// quota: the points describe states later cuts read).
     pub omitted: Vec<(Candidate, String)>,
     /// The resource that ended the enumeration before every plan was
     /// visited: the points before it stand.
@@ -572,7 +598,7 @@ pub(crate) fn comparisons(
 ) -> Result<Comparisons> {
     let mut out = Comparisons::default();
     let mut baseline: Option<Vec<(ModelState, f64)>> = None;
-    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, legal, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, legal, false, work, &mut |plan, work| {
         match plan {
             StagedPlan::Omitted(candidate, reason) => {
                 let extra = candidate_heap_bytes(&candidate) + reason.capacity();
@@ -610,7 +636,7 @@ pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, legal, work, &mut |plan, work| {
+    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, legal, false, work, &mut |plan, work| {
         if let StagedPlan::Staged(_, staged) = plan {
             for staged in staged {
                 let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
@@ -729,14 +755,19 @@ impl Selector {
 }
 
 /// Value every legal joint plan at the cut and select (module doc).
+/// `send_now`: the winner is sent at this cut (the live decision), so the
+/// cut's request windows must be readable and bound the plans; a decision
+/// on a release's own cut (its refinement comparison) sends nothing and
+/// is not bounded by that instant's quota (`visit_staged`).
 pub(crate) fn decide(
     cut: &ControlInputs<'_>,
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
     legal: &dyn Fn(&Candidate) -> Result<()>,
+    send_now: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
-    decide_over_support(std::slice::from_ref(cut), law, table, legal, work)
+    decide_over_support(std::slice::from_ref(cut), law, table, legal, send_now, work)
 }
 
 /// `decide` at a cut whose inventory is known only within the support
@@ -748,6 +779,7 @@ pub(crate) fn decide_over_support(
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
     legal: &dyn Fn(&Candidate) -> Result<()>,
+    send_now: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
@@ -759,7 +791,7 @@ pub(crate) fn decide_over_support(
     }
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), legal, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), legal, send_now, work, &mut |plan, work| {
         match plan {
             StagedPlan::Omitted(candidate, reason) => {
                 selector.omit(candidate, reason, work)?;
