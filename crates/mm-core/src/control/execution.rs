@@ -724,17 +724,24 @@ impl ExecutionBelief {
     /// The throughput probe of the published budget (A4 times it on the
     /// Learner thread at a real cut): the entries the hot path's expansions
     /// form for every tracked order — serving its pending prints and
-    /// settling its last window again — without a bound.
-    pub fn queue_filter_work(&self) -> Result<u64> {
-        let mut work = FilterWork::unlimited();
+    /// settling its last window again — bounded like `queue_filter_probe`
+    /// by the caller's `states` and `stop` (a track formed under a larger
+    /// earlier budget is not replayed without a bound). Returns the entries
+    /// formed and whether every expansion completed.
+    pub fn queue_filter_work(&self, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
+        let mut work = FilterWork { states, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
         for order in self.orders.values() {
             let Some(track) = &order.queue_track else { continue };
-            track.view(track.others_level_lots, &mut work);
-            if let Some(window) = &track.last_window {
-                window.settle(window.frozen_odds.unwrap_or(1.0), None, &mut work)?;
+            if track.view(track.others_level_lots, &mut work).is_none() {
+                return Ok((work.charged, false));
+            }
+            if let Some(window) = &track.last_window
+                && window.settle(window.frozen_odds.unwrap_or(1.0), None, &mut work)?.is_none()
+            {
+                return Ok((work.charged, false));
             }
         }
-        Ok(work.charged)
+        Ok((work.charged, work.refusals == 0))
     }
 }
 
@@ -1640,6 +1647,7 @@ impl<'a> FilterWork<'a> {
         Self { states, work, charged: 0, refusals: 0, stop: None, next_stop_check: 0 }
     }
 
+    #[cfg(test)]
     fn unlimited() -> Self {
         Self { states: u64::MAX, work: u64::MAX, charged: 0, refusals: 0, stop: None, next_stop_check: 0 }
     }
