@@ -219,7 +219,13 @@ impl PhaseLaw {
                 return Ok(Posterior {
                     phases: posterior,
                     survival: mass,
-                    error: (2.0 * omitted / mass + rounding).min(2.0),
+                    // Total variation. With q the kept terms (mass m) and u
+                    // the omitted ones (u ≥ 0, mass U ≤ `omitted`), the true
+                    // posterior is (q + u)/(m + U) and
+                    //   ‖q/m − (q + u)/(m + U)‖₁ ≤ 2U/(m + U),
+                    // so TV = ½‖·‖₁ ≤ U/(m + U) ≤ omitted/m; the rounding of
+                    // the sums adds half its L1 bound.
+                    error: (omitted / mass + rounding / 2.0).min(1.0),
                 });
             }
             // current ← current P.

@@ -3961,6 +3961,35 @@ impl State {
         self.generation_receipt(id, generation).and_then(|r| r.effective_ms.or(r.placed_ms))
     }
 
+    /// The FIFO filter's work units formed so far (runtime count, not
+    /// persisted): read around an applied event, the difference is its work
+    /// (`QueueFilterBudget::work`'s unit), for the published budget's
+    /// throughput measurement.
+    pub fn queue_filter_units_total(&self) -> u64 {
+        self.execution.queue_filter_units_total()
+    }
+
+    /// The cold-start throughput probe (`ExecutionBelief::queue_filter_probe`):
+    /// the real book and the real prints received since its last depth
+    /// update (the most recent print alone when none), at `allocation`,
+    /// bounded by the caller's `states` and `stop`. Reads the state only.
+    pub fn queue_filter_probe(&self, allocation: f64, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
+        let units = *self.config.contract.units();
+        let print = |trade: &crate::facts::PublicTrade| {
+            let lots = trade.normal_quantity.map_or(0, |quantity| quantity / units.lot);
+            (trade.receive_ns / 1_000_000, lots, usize::from(trade.side > 0))
+        };
+        let mut prints: Vec<(u64, i64, usize)> = self.public_trade_bridge.trades.iter()
+            .filter(|(_, trade)| trade.receive_ns > self.book.receive_ns)
+            .map(|(_, trade)| print(trade)).collect();
+        if prints.is_empty()
+            && let Some(trade) = &self.last_public_trade
+        {
+            prints.push(print(trade));
+        }
+        crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, allocation, states, stop)
+    }
+
     fn refresh_execution(&mut self) -> Result<()> {
         let units = *self.config.contract.units();
         if self.execution_inputs.as_ref().is_some_and(|inputs| {
@@ -4005,8 +4034,11 @@ impl State {
         // uniform base allocation without a released law (final design §6).
         let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
             .map_or(1.0, |law| law.ahead_odds);
+        // The installed model's admission of the FIFO expansions (none
+        // before a measured one: queue laws Unknown).
+        let budget = self.model.as_ref().and_then(|model| model.queue_filter_budget);
         self.execution
-            .condition(facts, &self.book, units.tick, units.lot, removal_odds)?;
+            .condition(facts, &self.book, units.tick, units.lot, removal_odds, budget)?;
         self.execution_inputs = Some(ExecutionInputs {
             continuous_prints: self.execution.continuous_prints,
             depth_ms: self.execution.depth_ms,
@@ -7973,9 +8005,20 @@ impl State {
                     let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
                         .map_or(1.0, |law| law.ahead_odds);
                     if trade.price % units.tick == 0 {
+                        // The allocation law in force at the print and the
+                        // resting side's best then (`ExecutionBelief::observe_trade`).
+                        let structural = crate::control::model::ConditionalServiceLaw::default();
+                        let service = self.model.as_ref().map_or(&structural, |model| &model.execution.service);
+                        let resting_best = if trade.side > 0 {
+                            self.book.asks.first_key_value().map(|(price, _)| *price)
+                        } else {
+                            self.book.bids.last_key_value().map(|(price, _)| *price)
+                        }.filter(|price| price % units.tick == 0).map(|price| price / units.tick);
                         self.execution.observe_trade(
                             trade.side, trade.price / units.tick,
                             trade.normal_quantity.map(|quantity| quantity / units.lot), removal_odds,
+                            service, resting_best,
+                            self.model.as_ref().and_then(|model| model.queue_filter_budget),
                         )?;
                     }
                 }
