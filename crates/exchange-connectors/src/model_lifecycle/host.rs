@@ -748,6 +748,14 @@ struct Dependencies {
     /// The touch counts since those behind the solver's model refute its
     /// touch laws; this holds the evidence they were refuted against.
     touch_due: Option<super::learner::TouchEvidence>,
+    /// The installed model has no queue filter budget (#819: every queue
+    /// law Unknown, no quote), no publication waiting to install carries
+    /// one, and this host can measure one now (memory headroom observed, a
+    /// time share left): a pass forms it. While no probe has formed an entry
+    /// yet, this holds the time of the Core's last public trade (the cold
+    /// probe's input), so a pass that formed none is retried once a new
+    /// trade arrives; once a probe has, it holds None.
+    queue_filter_budget_due: Option<Option<u64>>,
     /// The operating constraint prices (multipliers).
     constraints: Option<mm_core::control::reward::OperatingConstraints>,
 }
@@ -755,6 +763,7 @@ struct Dependencies {
 impl Dependencies {
     fn at(
         state: &State, learning: &Learning, confidence: f64, touch_evaluated: Option<super::learner::TouchEvidence>,
+        pending: Option<&Publication>,
     ) -> Result<Self> {
         let current = learning.control.touch_evidence();
         let touch_due = match touch_evaluated {
@@ -769,6 +778,12 @@ impl Dependencies {
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
             execution: learning.control.execution_inputs(state),
             touch_due,
+            queue_filter_budget_due: (state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
+                && pending.is_none_or(|publication| publication.model.queue_filter_budget.is_none())
+                && super::resource_pressure::memory_for_queue_filter().is_some()
+                && super::resource_pressure::queue_filter_share_ns(crate::runlog::apply_besides_queue_filter_p99_ns()).is_some())
+                .then(|| (super::resource_pressure::queue_filter_probes() == 0)
+                    .then(|| state.last_public_trade.as_ref().map(|trade| trade.receive_ns)).flatten()),
             constraints: learning.control.constraints().cloned(),
         })
     }
@@ -781,6 +796,11 @@ impl Dependencies {
             (self.model_available != later.model_available, "model_availability"),
             (self.execution != later.execution, "execution_statistics"),
             (self.touch_due != later.touch_due, "touch_law_refuted"),
+            // Becoming due, or a new trade for a cold probe that formed no
+            // entry, asks for a pass; no longer due (the budget published
+            // or installed) changes nothing the pass would rebuild.
+            (later.queue_filter_budget_due.is_some() && self.queue_filter_budget_due != later.queue_filter_budget_due,
+             "queue_filter_budget"),
             (self.constraints != later.constraints, "constraint_prices"),
         ].into_iter().find_map(|(differs, name)| differs.then_some(name))
     }
@@ -1598,7 +1618,9 @@ impl Driver {
         {
             let judging = Instant::now();
             let now_ns = state.clock_ns;
-            let dependencies = Dependencies::at(&state, &self.learning, policy.statistical_confidence, self.touch_evaluated)?;
+            let dependencies = Dependencies::at(
+                &state, &self.learning, policy.statistical_confidence, self.touch_evaluated, self.latest.as_deref(),
+            )?;
             let installed = state.applicable_installed_control(now_ns);
             let reference = Reference::at(&state, &installed, self.latest.as_deref());
             Self::watch(

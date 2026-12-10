@@ -110,6 +110,19 @@ pub struct Status {
     /// bands, bands that fell back to the conditional point law, largest
     /// occupancy error (seconds × probability). None: not computed.
     pub release_proposal_weights: Option<mm_core::control::ProposalWeights>,
+    /// Queue filter budget evaluations at which the memory bound the work
+    /// of one event (states < work; work clamped to states, #828).
+    pub queue_filter_states_binding: u64,
+    /// CPU ns per queue filter entry the budget in force divides by (the
+    /// probe's batch mean); None before a probe measured it.
+    pub queue_filter_ns_per_entry: Option<f64>,
+    /// Events whose queue filter budget refused an order's expansion
+    /// (`ExecutionBelief::filter_refusals`): every one since this process
+    /// started, counted per order as it rose at the Learner's budget
+    /// evaluations (orders that left included); and how many of the orders
+    /// the Core tracks now had any.
+    pub queue_filter_refusals: u64,
+    pub queue_filter_refusing_orders: u64,
     /// The reward terms of the installed release's enclosures (A5
     /// diagnostic): each piece's own row of largest reward half-width, and
     /// the disposal's, with their contributions.
@@ -333,6 +346,10 @@ impl Lifecycle {
                 timings: Timings::default(),
                 release_reduction: None,
                 release_proposal_weights: None,
+                queue_filter_states_binding: 0,
+                queue_filter_ns_per_entry: None,
+                queue_filter_refusals: 0,
+                queue_filter_refusing_orders: 0,
                 release_enclosure: Vec::new(),
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
@@ -979,6 +996,12 @@ impl Lifecycle {
             self.status.phase = phase;
         }
         self.status.epoch = state.model_epoch;
+        self.status.queue_filter_states_binding = resource_pressure::queue_filter_states_binding();
+        self.status.queue_filter_ns_per_entry = resource_pressure::queue_filter_ns_per_unit();
+        // At most a few orders are tracked: one pass, no allocation.
+        self.status.queue_filter_refusals = resource_pressure::queue_filter_refusals();
+        self.status.queue_filter_refusing_orders = state.execution.filter_refusals()
+            .fold(0u64, |orders, (_, count)| orders + u64::from(count > 0));
         // Read once per installed snapshot: the summary walks the release's
         // pieces, and its identity is cached on the snapshot.
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());

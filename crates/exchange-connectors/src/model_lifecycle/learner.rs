@@ -5343,6 +5343,56 @@ fn public_base<'a>(
     published.or(installed).and_then(|law| law.service.public.as_ref())
 }
 
+/// Measure the queue filter's CPU time per entry with the Core's probe on
+/// this real cut (thread CPU time, A4), then the budget from the measured
+/// quantities (`resource_pressure::queue_filter_budget`). None while any is
+/// missing (cold start): the Core then rejects every expansion and the
+/// queue law is Unknown.
+fn queue_filter_budget_at(
+    state: &State, published: Option<mm_core::control::model::QueueFilterBudget>, confidence: f64,
+) -> Option<mm_core::control::model::QueueFilterBudget> {
+    use mm_core::control::inventory::thread_cpu_ns;
+    use super::resource_pressure;
+    let other_apply_p99_ns = crate::runlog::apply_besides_queue_filter_p99_ns();
+    // Both probes are bounded alike: by the live entries the memory admits
+    // and by one event's share of the 5 ms SLO (the SLO itself before that
+    // share is measured). The Core reads `stop` each time the entries formed
+    // double, so the clock's own cost stays out of the cost per entry.
+    let states = resource_pressure::memory_for_queue_filter().and_then(|memory| {
+        u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok()
+            .filter(|bytes| *bytes > 0).map(|bytes| memory / bytes)
+    });
+    let slice_ns = resource_pressure::queue_filter_share_ns(other_apply_p99_ns);
+    // Each probe times itself on this thread's CPU clock: entries formed
+    // over the time spent, complete or not.
+    let timed = |probe: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> mm_core::Result<(u64, bool)>| -> Option<(u64, u64)> {
+        let (slice_ns, started) = (slice_ns?, thread_cpu_ns()?);
+        let mut stop = || thread_cpu_ns().is_none_or(|now| now.saturating_sub(started) >= slice_ns);
+        let (units, _) = probe(&mut stop).ok()?;
+        Some((units, thread_cpu_ns()?.saturating_sub(started)))
+    };
+    // The tracked orders' own expansions; with none (cold start: no
+    // budget, no track) the Core's order-free probe at the book's best
+    // prices, at the published public layer's p̃ at the best price for one
+    // lot, as the hot path uses it now.
+    let measured = states.and_then(|states| {
+        timed(&mut |stop| state.execution.queue_filter_work(states, stop)).filter(|(units, _)| *units > 0).or_else(|| {
+            let allocation = state.model.as_ref()
+                .and_then(|model| model.execution.service.public.as_ref())
+                .and_then(|law| law.probability(mm_core::control::model::ServiceCondition {
+                    side: 0, distance_ticks: 0, order_lots: 1, ordinary_lots: 1,
+                }))
+                .unwrap_or(mm_core::control::model::PUBLIC_FIFO_ALLOCATION);
+            timed(&mut |stop| state.queue_filter_probe(allocation, states, stop))
+        })
+    });
+    if let Some((units, cpu_ns)) = measured {
+        resource_pressure::record_queue_filter_probe(units, cpu_ns);
+    }
+    let refusals = state.execution.filter_refusals().map(|(key, count)| (*key, count));
+    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, refusals, confidence)
+}
+
 /// The public service layer to publish (#801 C1): the installed layer while
 /// `later`, the accumulated evidence, does not refute it at `confidence`
 /// (`PublicServiceLaw::refuted_by`), else `later`. The evidence keeps
@@ -5713,9 +5763,20 @@ impl ControlSolver {
                     // the touch laws, which move with every ticker, are
                     // re-estimated when the counts since refute the ones in
                     // force (`TouchEvidence::refuted_by`).
+                    // The Core's queue filter budget (#819), from what this
+                    // host measures now (A4): the probe's CPU time per entry
+                    // at this cut, the memory headroom and the rest of an
+                    // event's application within the 5 ms SLO.
+                    let queue_filter_budget = queue_filter_budget_at(
+                        state, previous_model.and_then(|previous| previous.queue_filter_budget), public.statistical_confidence,
+                    );
                     let unchanged = revised_market.is_none() && match previous_model {
                         Some(previous) => {
                             let prior = &previous.execution;
+                            // The budget is kept until the measurements since
+                            // its publication refute it (`queue_filter_budget`):
+                            // only a refuted or first budget rebuilds.
+                            previous.queue_filter_budget == queue_filter_budget &&
                             // Publish the observation watermark even when the
                             // new observations leave the mean rate unchanged.
                             previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
@@ -5735,7 +5796,8 @@ impl ControlSolver {
                     if unchanged {
                         execution_evaluated_cut = Some((*seq, *hash));
                     } else {
-                        let rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, public.support.clone(), expires_ns, through);
+                        let mut rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, public.support.clone(), expires_ns, through);
+                        rebuilt.queue_filter_budget = queue_filter_budget;
                         match rebuilt.validate() {
                             Ok(()) => {
                                 let encoded = Arc::new(rebuilt).encoded()?;
