@@ -381,15 +381,6 @@ pub(crate) fn quoting_rig(name: &str) -> RigResult<(Rig, std::sync::Arc<mm_core:
 pub(crate) fn quoting_rig_with(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate),
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
-    quoting_rig_configured(name, edit, |_| {})
-}
-
-/// `quoting_rig_with` whose Core configuration is also adjusted (`config`
-/// runs on the configuration built from the edited mandate: the
-/// contract's capabilities, …).
-pub(crate) fn quoting_rig_configured(
-    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), config: impl FnOnce(&mut Config),
-) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
     mandate.expires_ns = Some(600_000_000_000);
     mandate.disposal_cutoff_ns = Some(900_000_000_000);
@@ -401,9 +392,7 @@ pub(crate) fn quoting_rig_configured(
         request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
     });
     edit(&mut mandate);
-    let mut configuration = config_with(mandate)?;
-    config(&mut configuration);
-    let mut rig = Rig::with_config(name, configuration)?;
+    let mut rig = Rig::with_mandate(name, mandate)?;
     let now = rig.standard_market()?;
     // Where this chain can turn Unknown, by the code (not run):
     // - `funding_horizon_from_facts` needs the settled Funding history
@@ -900,9 +889,7 @@ mod tests {
     /// The reduce-only capability is the venue's limit reduce-only order.
     #[test]
     fn after_t_only_disposal_is_sent_and_cut_by_own_obligations() -> RigResult {
-        let (mut rig, _, now) = quoting_rig_configured("terminal", |_| {}, |config| {
-            config.contract.capabilities.reduce_only_limit = true;
-        })?;
+        let (mut rig, _, now) = quoting_rig("terminal")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let &(_, buy, _, buy_price, buy_lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
         let &(_, sell, _, sell_price, sell_lots) = posts.iter().find(|post| post.2 == "SELL").ok_or("no sell Post")?;
@@ -918,14 +905,18 @@ mod tests {
 
         let end = rig.engine.state().config.mandate.expires_ns.ok_or("no T")?;
         let admission_ns = 1_000_000;
-        // No ordinary command after T (or the decision is refused).
+        // The book usable through the rounds below: a book ticker within
+        // the health TTL (1 s) before them.
+        rig.stream("testusdc@bookTicker", json!({
+            "e": "bookTicker", "u": 103, "s": SYMBOL, "b": "100", "B": "6", "a": "102", "A": "4",
+            "T": ms + 4, "E": ms + 4
+        }), end - 500_000_000)?;
+        // No ordinary command after T: the Value release ends at T, so the
+        // decision has no release to read (`State::current_publication`).
         let after = end + 1_000_000;
         let (state, cut) = rig.engine.shared_cut()?;
-        if let Ok(record) = state.decide(after, cut, |_| Ok(())) {
-            assert!(record.plan.commands.iter().all(|command| !matches!(command.action,
-                mm_core::joint::control::Action::Post { .. } | mm_core::joint::control::Action::Amend { .. })),
-                "{:?}", record.plan.commands);
-        }
+        let refused = state.decide(after, cut, |_| Ok(())).err().ok_or("a decision was made after T")?;
+        assert!(refused.contains("local operating publication expired"), "{refused}");
 
         // Round 1: cancels first, nothing reduced, the position kept.
         let first = rig.engine.state().next_command_id()?;
@@ -966,6 +957,8 @@ mod tests {
         rig.reconcile_private(later + 2_000_000, later + 3_000_000, position, cash)?;
         let last = later + 4_000_000;
         let first = rig.engine.state().next_command_id()?;
+        let (exit, plan) = rig.engine.state().exit_plan(last, first)?.ok_or("no exit plan after the cancel")?;
+        assert_eq!(plan.commands.len(), 1, "{exit:?}");
         let step = crate::driver::journal_exit_step(&mut rig.engine, last, admission_ns)?.ok_or("no disposal step")?;
         assert_eq!(step.commands, 1);
         assert_eq!(step.exit.residual_position, 0);

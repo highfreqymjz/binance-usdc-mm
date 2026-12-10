@@ -760,6 +760,10 @@ impl Driver {
     /// for recovery to unblock; it must not stop the service mid-exit.
     fn plan_exit(&mut self, engine: &mut Engine, now: u64, bound_only: bool) -> Result<bool> {
         if bound_only {
+            // At T the exit plan is derived (its errors surface) but not
+            // journaled: the protection round journals it.
+            let id = engine.state().next_command_id()?;
+            engine.state().exit_plan(now, id)?;
             return Ok(false);
         }
         let admission_ns = self.config.maximum_admission_ms
