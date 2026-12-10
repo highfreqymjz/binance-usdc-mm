@@ -233,6 +233,9 @@ pub enum RefreshOutcome {
 struct CappedWork<'a> {
     inner: &'a mut dyn crate::control::inventory::SolverWork,
     left: usize,
+    /// Refusals this share gave itself (its cap, an allocation in it),
+    /// apart from the pass's.
+    refused: crate::control::inventory::Refusals,
 }
 
 impl crate::control::inventory::SolverWork for CappedWork<'_> {
@@ -240,8 +243,11 @@ impl crate::control::inventory::SolverWork for CappedWork<'_> {
         self.left.min(self.inner.remaining())
     }
     fn charge(&mut self, amount: usize) -> Result<()> {
-        self.left = self.left.checked_sub(amount)
-            .ok_or("solver resource exhausted: the refresh would cost more than the solve it refreshes")?;
+        let Some(left) = self.left.checked_sub(amount) else {
+            self.refuse(crate::control::inventory::ResourceRefusal::Work);
+            return Err("solver resource exhausted: the refresh would cost more than the solve it refreshes".into());
+        };
+        self.left = left;
         self.inner.charge(amount)
     }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
@@ -252,6 +258,25 @@ impl crate::control::inventory::SolverWork for CappedWork<'_> {
     }
     fn time_left(&self) -> Option<std::time::Duration> {
         self.inner.time_left()
+    }
+    /// The share's own refusals and the pass's together; the last cause
+    /// is the share's own when the share refused last (its cap is checked
+    /// before the pass is charged).
+    fn refusals(&self) -> crate::control::inventory::Refusals {
+        let inner = self.inner.refusals();
+        crate::control::inventory::Refusals {
+            count: self.refused.count.saturating_add(inner.count),
+            handled: self.refused.handled.saturating_add(inner.handled),
+            last: self.refused.last.or(inner.last),
+        }
+    }
+    fn refuse(&mut self, refusal: crate::control::inventory::ResourceRefusal) {
+        self.refused.count = self.refused.count.saturating_add(1);
+        self.refused.last = Some(refusal);
+    }
+    fn recovered(&mut self) {
+        self.refused.handled = self.refused.count;
+        self.inner.recovered();
     }
 }
 
@@ -3222,8 +3247,9 @@ impl State {
             // The refresh may cost at most what the whole solve it refreshes
             // took (`ReleaseSolve::solve_work`), so a failed refresh leaves
             // a new solve at least the rest of the pass's budget.
-            let mut refresh_work = CappedWork { inner: &mut *work, left: incumbent.solve.solve_work };
+            let mut refresh_work = CappedWork { inner: &mut *work, left: incumbent.solve.solve_work, refused: Default::default() };
             let work: &mut dyn crate::control::inventory::SolverWork = &mut refresh_work;
+            let refused = work.refusals();
             let outcome = (|| -> Result<RefreshOutcome> {
                 let partition = &incumbent.solve.partition;
                 let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
@@ -3279,7 +3305,10 @@ impl State {
             // other refusal leaves the change Unbounded.
             let outcome = match outcome {
                 Ok(outcome) => outcome,
-                Err(reason) if crate::control::inventory::solver_resource_exhausted(&reason) => RefreshOutcome::Capped,
+                Err(_) if work.refused_since(refused) => {
+                    work.recovered();
+                    RefreshOutcome::Capped
+                }
                 Err(_) => RefreshOutcome::Unbounded,
             };
             if outcome == RefreshOutcome::Reused {
