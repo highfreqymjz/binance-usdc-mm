@@ -426,18 +426,27 @@ fn generator_apply(sub: &Available, v: &[f64]) -> (Vec<f64>, f64) {
 }
 
 /// The fast–slow reduction of one segment, or None (F = ∅).
+/// A refusal, with the unreduced values when the attempt already solved
+/// the whole segment with the full generator (a boundary layer whose
+/// handoff never found room: that solve is the unreduced solve).
+pub(super) struct Refused {
+    pub refusal: ReductionRefusal,
+    pub unreduced: Option<CenteredValues>,
+}
+
 pub(super) fn evaluate_reduced(
     segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
-) -> Result<std::result::Result<CenteredValues, ReductionRefusal>> {
+) -> Result<std::result::Result<CenteredValues, Refused>> {
     let mut refusal = ReductionRefusal::NotApplicable;
-    match attempt(segment, checked, &mut refusal, work) {
+    let mut unreduced = None;
+    match attempt(segment, checked, &mut refusal, &mut unreduced, work) {
         Ok(Some((mut values, report))) => {
             values.reduction = ReductionOutcome::Used(report);
             Ok(Ok(values))
         }
-        Ok(None) => Ok(Err(refusal)),
-        Err(reason) if solver_resource_exhausted(&reason) => Ok(Err(ReductionRefusal::Resources)),
-        Err(reason) if reason.starts_with("Unknown") => Ok(Err(ReductionRefusal::Unknown)),
+        Ok(None) => Ok(Err(Refused { refusal, unreduced })),
+        Err(reason) if solver_resource_exhausted(&reason) => Ok(Err(Refused { refusal: ReductionRefusal::Resources, unreduced: None })),
+        Err(reason) if reason.starts_with("Unknown") => Ok(Err(Refused { refusal: ReductionRefusal::Unknown, unreduced: None })),
         Err(reason) => Err(reason),
     }
 }
@@ -446,11 +455,12 @@ pub(super) fn evaluate_reduced(
 pub(super) fn try_reduce(
     segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
-    attempt(segment, checked, &mut ReductionRefusal::NotApplicable, work)
+    attempt(segment, checked, &mut ReductionRefusal::NotApplicable, &mut None, work)
 }
 
 fn attempt(
-    segment: &Segment<'_>, checked: &Checked, refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
+    segment: &Segment<'_>, checked: &Checked, refusal: &mut ReductionRefusal, unreduced_values: &mut Option<CenteredValues>,
+    work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
     let rows = segment.rows;
     let n = rows.len();
@@ -518,18 +528,24 @@ fn attempt(
             continue;
         }
         let exit_law = elimination.exit_law(d, &mut spent, work)?;
+        let mut this = ReductionRefusal::NotApplicable;
         if let Some(found) = verified(
-            segment, &sub, &elimination, &exit_law, &reward, half, &terminal, checked, unreduced, &mut spent, refusal, work,
+            segment, &sub, &elimination, &exit_law, &reward, half, &terminal, checked, unreduced, &mut spent, &mut this, work,
         )? {
             return Ok(Some(found));
         }
-        if *refusal == ReductionRefusal::BoundOverBudget
-            && let Some(found) = handoff(
-                segment, &sub, &elimination, &exit_law, &reward, half, threshold, checked, unreduced, &mut spent,
-                refusal, work,
-            )?
-        {
-            return Ok(Some(found));
+        *refusal = (*refusal).max(this);
+        // Only this candidate's own bound, at the terminal, calls for the
+        // boundary layer (not a stage another candidate reached).
+        if this == ReductionRefusal::BoundOverBudget {
+            match handoff(segment, &sub, &elimination, &exit_law, &reward, half, threshold, checked, unreduced, &mut spent, work)? {
+                Handoff::Handed(values, report) => return Ok(Some((values, report))),
+                Handoff::Unreduced(values) => {
+                    *unreduced_values = Some(values);
+                    return Ok(None);
+                }
+                Handoff::None => {}
+            }
         }
         if spent >= unreduced {
             break;
@@ -689,6 +705,7 @@ fn verified(
     }
     let strip = Strip {
         nodes: segment.nodes, budget: numeric_budget, terminal_span_error: segment.terminal_span_error, rows: segment.rows.len(),
+        to_rounding: false,
     };
     // From here the reduced solve runs: its result is kept, complete or
     // partial with its valid bound (module doc), whatever the resources.
@@ -725,94 +742,126 @@ fn verified(
     Ok(Some((CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) }, report)))
 }
 
+enum Handoff {
+    Handed(CenteredValues, ReductionReport),
+    /// No candidate found room: the full solve went on to the segment's
+    /// end and is the unreduced solve.
+    Unreduced(CenteredValues),
+    None,
+}
+
 /// The boundary layer of §5.0 ("在实际边界附近用完整生成元同一算法
 /// 传播，兼容交接需计入误差"): at a terminal (T, T_g, a Funding jump) the
 /// static recovery's e(0) = G_F − X̂G_S − ŷ does not decay in the bound,
-/// so the reduction fails. The full generator is solved near the boundary
-/// (the same uniformization) at the candidate handoff times t_j = 2^j/q_F,
-/// q_F the slowest exit rate of the fast set (its own time unit; a
-/// doubling search keeps the candidates, and so the full part's nodes, to
-/// the logarithm of the horizon), up to where the full part would cost the
-/// unreduced solve. The handoff time
-/// s_b is the first t_j at which the measured decay leaves room: the
-/// reduced chain, started from the solved V(t_j) — its e(t_j) computed
-/// from that data — meets the budget left after the full part's own error
-/// E_full(t_j), which it carries once as its terminal error. No decay rate
-/// is assumed: each candidate is judged on the solved values. The budget
-/// after the structural bound is shared by the two numerical solves of
-/// the same algorithm: the full part is solved to half the budget. Used
-/// only when full + reduced work stays below the unreduced estimate.
+/// so the reduction fails. The full generator is solved forward from the
+/// terminal (the same uniformization), one candidate handoff time at a
+/// time, t_j = 2^j/q_F (q_F the slowest exit rate of the fast set: its own
+/// time unit; doubling keeps the candidates to the logarithm of the
+/// horizon), each piece to the arithmetic's own level (`Strip::to_rounding`)
+/// so its error leaves the budget to the reduced chain, the error carried
+/// from piece to piece. At each t_j the reduced chain is tried from the
+/// solved V(t_j) — its e(t_j) computed from that data, the full part's
+/// error carried once as its terminal error inside the same budget. The
+/// handoff time is the first t_j that fits: no decay rate is assumed. The
+/// full part's work is counted once (in `spent`, which the reduced report
+/// includes). When no candidate fits, or the full part would no longer
+/// leave work to save, the full solve is carried on to the segment's end
+/// to the budget: that is the unreduced solve, returned as such (no work
+/// is repeated).
 #[allow(clippy::too_many_arguments)]
 fn handoff(
     segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
     reward: &[f64], half: f64, threshold: f64, checked: &Checked, unreduced: f64, spent: &mut f64,
-    refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
-) -> Result<Option<(CenteredValues, ReductionReport)>> {
+    work: &mut dyn SolverWork,
+) -> Result<Handoff> {
     let d = sub.index.len();
+    let rows = segment.rows.len();
     let seconds = segment.nodes[segment.nodes.len() - 1];
     if !(threshold > 0.0) {
-        return Ok(None);
+        return Ok(Handoff::None);
     }
     let unit = 1.0 / threshold;
     let departure = sub.diagonal.iter().map(|value| -value).fold(0.0_f64, f64::max);
     let rate = super::minimal_safe_rate(departure)?;
-    // Candidates while the full part still leaves work to save.
-    let mut candidates = Vec::new();
+    let mask: Vec<bool> = (0..rows).map(|row| sub.position.get(row).is_some_and(Option::is_some)).collect();
+    // The full solve so far: its nodes at the segment's original times,
+    // the time reached, the compact values there and their error.
+    let mut collected: Vec<NodeValue> = Vec::new();
+    let mut at = 0.0_f64;
+    let mut current: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
+    let mut carried = segment.terminal_span_error;
+    let advance = |until: f64, to_rounding: bool, collected: &mut Vec<NodeValue>, at: &mut f64, current: &mut Vec<f64>,
+                       carried: &mut f64, spent: &mut f64, work: &mut dyn SolverWork| -> Result<Option<NodeValue>> {
+        let original: Vec<usize> = (0..segment.nodes.len()).filter(|&k| segment.nodes[k] > *at && segment.nodes[k] <= until).collect();
+        let mut local: Vec<f64> = original.iter().map(|&k| segment.nodes[k] - *at).collect();
+        if local.last().is_none_or(|&last| last < until - *at) {
+            local.push(until - *at);
+        }
+        if *at == 0.0 && segment.nodes[0] == 0.0 {
+            local.insert(0, 0.0);
+        }
+        reserve_solver_items::<f64>(work, local.len().saturating_mul(rows))?;
+        let strip = Strip { nodes: &local, budget: segment.budget, terminal_span_error: *carried, rows, to_rounding };
+        let mut solved = propagate_compact(sub, &strip, current, vec![(reward.to_vec(), half)], checked.items, work)?;
+        let solved = solved.pop().ok_or("missing boundary-layer column")?;
+        *spent += solve_work(rate, until - *at, sub.column.len(), d, local.len());
+        let start = usize::from(*at == 0.0 && segment.nodes[0] == 0.0);
+        if start == 1 {
+            collected.push(solved.nodes[0].clone());
+        }
+        for (node, &k) in solved.nodes.iter().skip(start).zip(&original) {
+            collected.push(NodeValue { seconds: segment.nodes[k], ..node.clone() });
+        }
+        let last = solved.nodes.last().ok_or("missing boundary node")?.clone();
+        *current = sub.index.iter().map(|&row| last.values[row]).collect();
+        *carried = last.span_error;
+        *at = until;
+        Ok(Some(last))
+    };
     let mut j = 1.0;
     while j * unit < seconds {
         let t = j * unit;
-        let early = segment.nodes.iter().filter(|&&s| s < t).count() + candidates.len() + 1;
-        if !(*spent + solve_work(rate, t, sub.column.len(), d, early) < unreduced) {
+        j *= 2.0;
+        // Stop trying once the full part alone would leave no work to save.
+        if !(*spent + solve_work(rate, t - at, sub.column.len(), d, 2) < unreduced) {
             break;
         }
-        candidates.push(t);
-        j *= 2.0;
-    }
-    let Some(&last) = candidates.last() else { return Ok(None) };
-    let mut early: Vec<f64> = segment.nodes.iter().copied().filter(|&s| s < last).chain(candidates.iter().copied()).collect();
-    early.sort_by(f64::total_cmp);
-    early.dedup();
-    let full_cost = solve_work(rate, last, sub.column.len(), d, early.len());
-    let rows = segment.rows.len();
-    let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
-    let strip = Strip { nodes: &early, budget: segment.budget / 2.0, terminal_span_error: segment.terminal_span_error, rows };
-    let mut solved = propagate_compact(sub, &strip, &terminal, vec![(reward.to_vec(), half)], checked.items, work)?;
-    let solved = solved.pop().ok_or("missing boundary-layer column")?;
-    *spent += full_cost;
-    let mask: Vec<bool> = (0..rows).map(|row| sub.position.get(row).is_some_and(Option::is_some)).collect();
-    for &boundary in &candidates {
-        let Some(at) = solved.nodes.iter().find(|node| node.seconds == boundary) else { continue };
-        let left = segment.budget - at.span_error;
-        if !(left > 0.0) {
-            continue;
+        let Some(boundary) = advance(t, true, &mut collected, &mut at, &mut current, &mut carried, spent, work)? else { break };
+        if !(boundary.span_error < segment.budget) {
+            break;
         }
-        let handed: Vec<f64> = sub.index.iter().map(|&row| at.values[row]).collect();
-        let later_index: Vec<usize> = (0..segment.nodes.len()).filter(|&k| segment.nodes[k] > boundary).collect();
-        let later: Vec<f64> = later_index.iter().map(|&k| segment.nodes[k] - boundary).collect();
+        let later_index: Vec<usize> = (0..segment.nodes.len()).filter(|&k| segment.nodes[k] > t).collect();
+        let later: Vec<f64> = later_index.iter().map(|&k| segment.nodes[k] - t).collect();
         if later.is_empty() {
-            continue;
+            break;
         }
         let reduced_segment = Segment {
-            rows: segment.rows, terminal: &at.values, terminal_span_error: at.span_error,
-            terminal_available: Some(&mask), nodes: &later, budget: left,
+            rows: segment.rows, terminal: &boundary.values, terminal_span_error: boundary.span_error,
+            terminal_available: Some(&mask), nodes: &later, budget: segment.budget,
         };
-        let Some((tail, mut report)) = verified(
-            &reduced_segment, sub, elimination, exit_law, reward, half, &handed, checked, unreduced, spent, refusal, work,
-        )? else {
-            continue;
-        };
-        // A node exactly at s_b is the full solve's; later ones the reduced.
-        let mut nodes: Vec<NodeValue> = solved.nodes.iter()
-            .filter(|node| node.seconds <= boundary && segment.nodes.contains(&node.seconds)).cloned().collect();
-        for (node, &k) in tail.nodes.into_iter().zip(&later_index) {
-            nodes.push(NodeValue { seconds: segment.nodes[k], ..node });
+        let mut this = ReductionRefusal::NotApplicable;
+        if let Some((tail, mut report)) = verified(
+            &reduced_segment, sub, elimination, exit_law, reward, half, &current, checked, unreduced, spent, &mut this, work,
+        )? {
+            let mut nodes = collected;
+            for (node, &k) in tail.nodes.into_iter().zip(&later_index) {
+                nodes.push(NodeValue { seconds: segment.nodes[k], ..node });
+            }
+            report.handoff_seconds = t;
+            report.handoff_error = boundary.span_error;
+            return Ok(Handoff::Handed(CenteredValues { available: tail.available, nodes, reduction: tail.reduction }, report));
         }
-        report.handoff_seconds = boundary;
-        report.handoff_error = at.span_error;
-        report.reduced_work += full_cost;
-        return Ok(Some((CenteredValues { available: tail.available, nodes, reduction: tail.reduction }, report)));
     }
-    Ok(None)
+    if at == 0.0 {
+        return Ok(Handoff::None);
+    }
+    // No handoff: carry the full solve on to the end, to the budget.
+    if at < seconds {
+        advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work)?;
+    }
+    Ok(Handoff::Unreduced(CenteredValues {
+        available: mask, nodes: collected, reduction: ReductionOutcome::Refused(ReductionRefusal::BoundOverBudget),
+    }))
 }
 
 /// Ṽ_F = X̂ Ṽ_S + ŷ, Ṽ_S kept, in compact order.

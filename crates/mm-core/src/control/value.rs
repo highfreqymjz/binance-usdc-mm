@@ -360,6 +360,12 @@ pub(super) struct Strip<'a> {
     pub budget: f64,
     pub terminal_span_error: f64,
     pub rows: usize,
+    /// Solve each node to the arithmetic's own level instead of `budget`:
+    /// a node is done once its tail is no larger than the rounding this
+    /// propagation has accumulated for it (more steps would not lower its
+    /// error), `budget` still bounding the total. Used where a solve's
+    /// error is carried into another (the §5.0 boundary layer).
+    pub to_rounding: bool,
 }
 
 /// Every reward column shares the CSR traversal and each time node's
@@ -469,11 +475,13 @@ impl Propagation {
                 // Include outward rounding in the actual stopping condition.
                 let drop_error = (drop + accumulated) * (1.0 + 4.0 * EPS);
                 let hold_error = (hold + hold_rounding + accumulated) * (1.0 + 4.0 * EPS);
-                if drop_error <= segment.budget {
+                let rounding = (2.0 * state.accumulation + state.carried).max(EPS * sup(&state.value));
+                let fits = |tail: f64, error: f64| error <= segment.budget && (!segment.to_rounding || tail <= rounding);
+                if fits(drop, drop_error) {
                     state.done = Some(NodeValue {
                         seconds: segment.nodes[node_index], values: std::mem::take(&mut state.value), span_error: drop_error,
                     });
-                } else if hold_error <= segment.budget {
+                } else if fits(hold + hold_rounding, hold_error) {
                     for (value, increment) in state.value.iter_mut().zip(&column.increment) {
                         *value += tail.m1 * increment;
                     }
@@ -532,12 +540,17 @@ impl Propagation {
 /// uniformization runs on every available row.
 pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Result<CenteredValues> {
     let checked = check_segment(segment, None)?;
-    let refusal = match reduction::evaluate_reduced(segment, &checked, work)? {
+    let refused = match reduction::evaluate_reduced(segment, &checked, work)? {
         Ok(reduced) => return Ok(reduced),
-        Err(refusal) => refusal,
+        Err(refused) => refused,
     };
-    let mut values = evaluate_columns(segment, checked, None, work)?.pop().ok_or("missing value column")?;
-    values.reduction = ReductionOutcome::Refused(refusal);
+    // A boundary-layer attempt that solved the whole segment already holds
+    // the unreduced values.
+    let mut values = match refused.unreduced {
+        Some(values) => values,
+        None => evaluate_columns(segment, checked, None, work)?.pop().ok_or("missing value column")?,
+    };
+    values.reduction = ReductionOutcome::Refused(refused.refusal);
     Ok(values)
 }
 
@@ -608,7 +621,7 @@ fn evaluate_columns(
         };
         (reward, half)
     }).collect();
-    let strip = Strip { nodes: segment.nodes, budget: segment.budget, terminal_span_error: segment.terminal_span_error, rows: n };
+    let strip = Strip { nodes: segment.nodes, budget: segment.budget, terminal_span_error: segment.terminal_span_error, rows: n, to_rounding: false };
     propagate_compact(&sub, &strip, &terminal, columns, checked.items, work)
 }
 
@@ -1432,10 +1445,12 @@ pub(super) mod tests {
 
     /// §5.0 boundary layer: a fast phase whose terminal disagrees with
     /// its exit (G_F = 1, G_B = 0: e(0) = 1) fails the static recovery at a
-    /// 0.01 budget. The handoff solves the full generator at 2^j·0.1 ms and
-    /// hands over at the first time the solved values leave room (about
-    /// e^{−8} of the layer at 0.8 ms); it agrees with the unreduced solve
-    /// within both bounds, and reports the carried handoff error.
+    /// 0.01 budget. The full generator is solved forward to the arithmetic's
+    /// level at 2^j·0.1 ms and hands over at the first time the solved
+    /// values leave room (about e^{−8} of the layer at 0.8 ms). The full
+    /// part's work is counted once (the reduced report stays below the
+    /// unreduced estimate), its carried error is the rounding level, and
+    /// the values agree with the unreduced solve within both bounds.
     #[test]
     fn boundary_layer_is_solved_full_and_handed_to_the_reduction() {
         let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
@@ -1445,7 +1460,7 @@ pub(super) mod tests {
         let checked = check_segment(&seg, None).unwrap();
         let (reduced, report) = reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
         assert!(report.handoff_seconds > 0.0 && report.handoff_seconds < 1e-3, "{}", report.handoff_seconds);
-        assert!(report.handoff_error > 0.0 && report.handoff_error <= 1e-2 / 2.0);
+        assert!(report.handoff_error > 0.0 && report.handoff_error < 1e-6, "{}", report.handoff_error);
         assert!(report.reduced_work < report.unreduced_work);
         let checked = check_segment(&seg, None).unwrap();
         let full = evaluate_columns(&seg, checked, None, &mut usize::MAX.clone()).unwrap().pop().unwrap();
@@ -1527,6 +1542,37 @@ pub(super) mod tests {
         let mixture = 0.3 * node.values[2] + 0.7 * node.values[3];
         assert!((node.values[1] - mixture).abs() <= 1e-12 * (1.0 + mixture.abs()));
         within(node, &rk4(&rows, &terminal, 4.0, 2_000_000), 1e-9);
+    }
+
+    /// Review of #787 B2: when no handoff time leaves room (the structural
+    /// bound alone, 2·s·κ·sup|k| ≈ 10⁻³, exceeds a 10⁻³ budget), the full
+    /// solve begun near the boundary is carried to the end and returned as
+    /// the unreduced solve: no second solve, its values those of the
+    /// unreduced solve within both errors.
+    #[test]
+    fn a_failed_handoff_returns_its_full_solve_as_the_unreduced_one() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let terminal = [0.0, 1.0, 0.0];
+        let nodes = [0.0, 2.5, 5.0];
+        let seg = segment(&rows, &terminal, &nodes, 1e-3);
+        let start = usize::MAX / 2;
+        let mut work = start;
+        let values = evaluate(&seg, &mut work).unwrap();
+        let used = start - work;
+        assert_eq!(values.reduction, ReductionOutcome::Refused(ReductionRefusal::BoundOverBudget));
+        let checked = check_segment(&seg, None).unwrap();
+        let mut alone = start;
+        let full = evaluate_columns(&seg, checked, None, &mut alone).unwrap().pop().unwrap();
+        let unreduced_alone = start - alone;
+        assert!((used as f64) < 1.5 * unreduced_alone as f64, "{used} vs {unreduced_alone}");
+        assert_eq!(values.nodes.len(), nodes.len());
+        for (a, b) in values.nodes.iter().zip(&full.nodes) {
+            assert_eq!(a.seconds, b.seconds);
+            for i in 0..3 {
+                let gap = (a.values[i] - a.values[0]) - (b.values[i] - b.values[0]);
+                assert!(gap.abs() <= a.span_error + b.span_error);
+            }
+        }
     }
 
     /// A closed class inside the fast candidate set (two fast states that
