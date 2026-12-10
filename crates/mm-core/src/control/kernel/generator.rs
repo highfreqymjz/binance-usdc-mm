@@ -53,16 +53,33 @@ pub(crate) struct ModelState {
 impl ModelState {
     /// Strip the coordinates that are not state axes. With a counting
     /// extension the counted fills of the target generation stay.
-    pub(crate) fn normalized(mut core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
-        core.time = 0;
-        core.fills = [0; 2];
+    pub(crate) fn normalized(core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
+        let mut counts = [None; 2];
         if let Some((side, count)) = counted {
-            core.fills[side] = count;
+            counts[side] = Some(count);
         }
+        Self::normalized_counts(core, phase, counts)
+    }
+
+    /// `normalized` with the counted fills of each side (`Counting`): a
+    /// count carries the `COUNT_FROZEN` bit once a freezing stop happened.
+    pub(crate) fn normalized_counts(mut core: State, phase: [u8; 2], counts: [Option<u64>; 2]) -> Self {
+        core.time = 0;
+        core.fills = counts.map(|count| count.unwrap_or(0));
         core.sent_ns = [None; 2];
         Self { core, phase }
     }
+
+    /// The counted fills of each side without the frozen bit, and whether
+    /// the count is frozen.
+    pub(crate) fn counts(&self) -> ([u64; 2], bool) {
+        (self.core.fills.map(|count| count & !COUNT_FROZEN), self.core.fills.iter().any(|count| count & COUNT_FROZEN != 0))
+    }
 }
+
+/// The bit of a counted-fills coordinate that marks the count frozen by a
+/// `StopRule::FreezeCountAtFirstPrintOrShift` stop (counts stay far below it).
+pub(crate) const COUNT_FROZEN: u64 = 1 << 63;
 
 /// What the Trader can observe of a model state: the reference policy
 /// reads only this. A side with a command in flight shows its order as
@@ -301,6 +318,9 @@ pub(crate) struct SideDuty {
 pub(crate) struct ReduceDuty {
     pub side: usize,
     pub executed: bool,
+    /// A market reduction (swept through the depth law), not a touch-limit
+    /// IOC: the two execute by different laws.
+    pub market: bool,
 }
 
 /// A class of states that never mix: the order/command structure of both
@@ -338,7 +358,11 @@ impl ClassKey {
         };
         Self {
             duties: [duty(0), duty(1)],
-            reduce: core.reduce.map(|reduce| ReduceDuty { side: reduce.side, executed: reduce.executed.is_some() }),
+            reduce: core.reduce.map(|reduce| ReduceDuty {
+                side: reduce.side,
+                executed: reduce.executed.is_some(),
+                market: reduce.command.replacement.is_some_and(|order| order.price_ticks == 0),
+            }),
             condition: core.market,
             inventory: core.inventory,
             counted: core.fills,
@@ -353,7 +377,7 @@ impl ClassKey {
 /// each own price behind it, per side the in-flight or waiting
 /// replacement's distance and lots, the unreported lots, and the phase of
 /// an in-flight reduction's answer clock.
-pub(crate) const FEATURES: usize = 21;
+pub(crate) const FEATURES: usize = 23;
 
 /// The feature axes (`features`).
 pub(crate) mod axis {
@@ -370,15 +394,21 @@ pub(crate) mod axis {
     pub(crate) const REPLACEMENT_LOTS: [usize; 2] = [16, 18];
     pub(crate) const UNREPORTED: usize = 19;
     pub(crate) const REDUCE_PHASE: usize = 20;
+    /// The in-flight reduction's requested lots, and its limit's distance
+    /// inside the opposite best in ticks (a sell's limit below the bid, a
+    /// buy's above the ask; 0 at the touch and for a market reduction).
+    pub(crate) const REDUCE_LOTS: usize = 21;
+    pub(crate) const REDUCE_LIMIT: usize = 22;
 
     /// The axes that order orders economically: what decides an order's
     /// price, size or place in its queue (distance behind the touch,
     /// remaining lots, lots ahead, the spread, the displayed lots at the
     /// best and at the own price, the replacement's distance and lots).
-    pub(crate) const ORDERING: [usize; 15] = [
+    pub(crate) const ORDERING: [usize; 17] = [
         BEHIND[0], BEHIND[1], REMAINING[0], REMAINING[1], AHEAD[0], AHEAD[1], SPREAD,
         TOUCH_LOTS[0], TOUCH_LOTS[1], OWN_LEVEL_LOTS[0], OWN_LEVEL_LOTS[1],
         REPLACEMENT_BEHIND[0], REPLACEMENT_BEHIND[1], REPLACEMENT_LOTS[0], REPLACEMENT_LOTS[1],
+        REDUCE_LOTS, REDUCE_LIMIT,
     ];
 }
 
@@ -425,6 +455,21 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
     out[axis::SPREAD] = touch[1] - touch[0];
     out[axis::UNREPORTED] = core.unreported.iter().flatten().map(|report| report.lots as f64).sum();
     out[axis::REDUCE_PHASE] = core.reduce.map_or(0.0, |reduce| f64::from(reduce.phase));
+    if let Some(reduce) = core.reduce
+        && let Some(requested) = reduce.command.replacement
+    {
+        out[axis::REDUCE_LOTS] = requested.lots as f64;
+        if requested.price_ticks != 0 {
+            // Order side 1 sells into the bids, 0 buys from the asks.
+            out[axis::REDUCE_LIMIT] = if reduce.side == 1 {
+                touch[0] - requested.price_ticks as f64
+            } else {
+                requested.price_ticks as f64 - touch[1]
+            };
+        }
+        // Executed lots whose report has not come are unreported lots.
+        out[axis::UNREPORTED] += reduce.executed.unwrap_or(0) as f64;
+    }
     if out.iter().any(|value| !value.is_finite()) {
         return Err("generator feature overflow".into());
     }
@@ -437,11 +482,23 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
 /// conditional stay exposure or structural model) is defined by them alone.
 /// A leaf reached only through successors weights each reached point by
 /// its first-order conditional stay: the arrival flux into it,
-/// φ_z' = Σ_parents Σ_{z∈parent} (ω_z/W_parent) κ(z → z'), times its mean
-/// stay 1/q_z', q the point's rate of leaving its state (§4.2: stay time,
-/// not event counts). A point that never leaves (q = 0) holds the leaf's
-/// mass in the long run: when the leaf has such points they alone carry
-/// weight, by their arrival flux (the declared limit of φ/q).
+/// φ_{p,z'} = Σ_{z∈p} (ω_z/W_p) κ(z → z') per parent leaf p (per unit
+/// occupation of p), weighted by its expected occupation (§4.2: stay time,
+/// not event counts). One pass through a parent of departure Q enters z'
+/// with probability φ/Q at an Exp(Q) time; the point then stays at its own
+/// departure q until the horizon s (`Representatives::horizon_seconds`):
+///
+///   w = φ ∫_0^s e^{−Qt}(1 − e^{−q(s−t)})/q dt
+///     = φ [(1 − e^{−Qs})/Q − (e^{−qs} − e^{−Qs})/(Q − q)]/q,
+///
+/// with its limits at q = Q (the difference quotient → s e^{−Qs}), q = 0
+/// ((Qs − 1 + e^{−Qs})/Q²) and Q = 0 (a parent that never leaves: entries
+/// spread evenly over the horizon). The leaf itself is a parent like any
+/// other, at its own departure; a real self-loop that leaves the state
+/// unchanged is no arrival. Without a horizon the weights are the leading
+/// term as s → ∞ by growth order (`stay_weights`). The parent is taken at
+/// its own departure, once per pass (a first-order weighting, §4.2), not
+/// times its occupation.
 #[derive(Clone, Debug)]
 pub(crate) struct Leaf {
     pub class: ClassKey,
@@ -451,6 +508,11 @@ pub(crate) struct Leaf {
     pub arrivals: BTreeMap<ModelState, BTreeMap<usize, f64>>,
     /// q_z of the reached points, set when the leaf's row is built.
     pub departure: BTreeMap<ModelState, f64>,
+    /// Q_p of each parent the arrivals come from (its row's departure; the
+    /// leaf itself at its own).
+    pub parent_departure: BTreeMap<usize, f64>,
+    /// The horizon their stay weights were taken over.
+    pub horizon_seconds: Option<f64>,
 }
 
 /// The integration points of a row: stay weights given, or arrival flux
@@ -458,23 +520,88 @@ pub(crate) struct Leaf {
 #[derive(Clone, Debug)]
 pub(crate) enum Integration {
     Stay(Vec<(ModelState, f64)>),
-    Arrival(Vec<(ModelState, f64)>),
+    /// Per point, its arrivals (φ, Q of the parent).
+    Arrival(Vec<(ModelState, Vec<(f64, f64)>)>),
 }
 
 impl Integration {
     fn is_empty(&self) -> bool {
         match self {
-            Self::Stay(points) | Self::Arrival(points) => points.is_empty(),
+            Self::Stay(points) => points.is_empty(),
+            Self::Arrival(points) => points.is_empty(),
         }
     }
 }
 
-/// Stay weights φ_z/q_z of arrival points (the q = 0 limit in `Leaf`).
-fn stay_weights(flux: &[f64], departure: &[f64]) -> Vec<f64> {
-    if departure.iter().zip(flux).any(|(q, phi)| *q == 0.0 && *phi > 0.0) {
-        return flux.iter().zip(departure).map(|(phi, q)| if *q == 0.0 { *phi } else { 0.0 }).collect();
+/// The occupation (seconds) over `seconds` of a point of departure q
+/// (1/s) entered from a parent of departure Q (1/s), per unit flux φ
+/// (`Leaf`): ∫_0^s e^{−Qt}(1 − e^{−q(s−t)})/q dt, continuous in Q down to
+/// a parent that never leaves (Q = 0: entries spread evenly over the
+/// horizon). The leaf itself is a parent like any other, at its own
+/// departure. Below √ε of the dimensionless rates the first-order limits
+/// are used (their truncation is below the rounding of the closed forms).
+pub(crate) fn entered_stay(q: f64, parent: f64, seconds: f64) -> Result<f64> {
+    if !(q.is_finite() && q >= 0.0 && parent.is_finite() && parent >= 0.0 && seconds.is_finite() && seconds > 0.0) {
+        return Err("invalid entered-stay rates or horizon".into());
     }
-    flux.iter().zip(departure).map(|(phi, q)| phi / q).collect()
+    let small = f64::EPSILON.sqrt();
+    let (qs, bigs) = (q * seconds, parent * seconds);
+    // ∫_0^s e^{−Qt} dt.
+    let entry = if bigs < small { seconds } else { -(-bigs).exp_m1() / parent };
+    if qs < small {
+        // ∫_0^s e^{−Qt}(s − t) dt = (Qs − 1 + e^{−Qs})/Q².
+        return Ok(if bigs < small { seconds * seconds / 2.0 } else { (bigs + (-bigs).exp_m1()) / (parent * parent) });
+    }
+    // ∫_0^s e^{−Qt}e^{−q(s−t)} dt = (e^{−qs} − e^{−Qs})/(Q − q)
+    //   = e^{−min(q,Q)s}(1 − e^{−|Q−q|s})/|Q − q|:
+    // the exponent of the smaller rate, so nothing overflows.
+    let (gap, low) = ((parent - q).abs(), q.min(parent));
+    let quotient = if gap * seconds < small {
+        seconds * (-low * seconds).exp()
+    } else {
+        (-low * seconds).exp() * -(-gap * seconds).exp_m1() / gap
+    };
+    let stay = (entry - quotient) / q;
+    if !stay.is_finite() {
+        return Err("entered stay is not finite".into());
+    }
+    // The integrand is nonnegative: only rounding goes below zero.
+    Ok(stay.max(0.0))
+}
+
+/// Stay weights of arrival points (`Leaf`). Without a horizon the weights
+/// are the leading term of the occupation as s → ∞, by growth order: s²/2
+/// per flux for a point that never leaves entered from a parent that never
+/// leaves, s/q (parent never leaves) or s/Q (point never leaves), and
+/// 1/(Qq) otherwise; only the points of the highest order present carry
+/// weight. Every coefficient is in the units of the finite-horizon
+/// weights, so no rate is assumed.
+fn stay_weights(arrivals: &[Vec<(f64, f64)>], departure: &[f64], horizon: Option<f64>) -> Result<Vec<f64>> {
+    if let Some(seconds) = horizon {
+        return arrivals.iter().zip(departure).map(|(parents, q)| {
+            parents.iter().try_fold(0.0, |sum, &(phi, parent)| Ok(sum + phi * entered_stay(*q, parent, seconds)?))
+        }).collect();
+    }
+    // (order, coefficient) of each point's leading term.
+    let leading: Vec<(u8, f64)> = arrivals.iter().zip(departure).map(|(parents, &q)| {
+        let mut best = (0u8, 0.0);
+        for &(phi, parent) in parents {
+            let term = match (parent > 0.0, q > 0.0) {
+                (false, false) => (2, phi / 2.0),
+                (false, true) => (1, phi / q),
+                (true, false) => (1, phi / parent),
+                (true, true) => (0, phi / (parent * q)),
+            };
+            if term.0 > best.0 {
+                best = term;
+            } else if term.0 == best.0 {
+                best.1 += term.1;
+            }
+        }
+        best
+    }).collect();
+    let top = leading.iter().filter(|(_, weight)| *weight > 0.0).map(|(order, _)| *order).max().unwrap_or(0);
+    Ok(leading.into_iter().map(|(order, weight)| if order == top { weight } else { 0.0 }).collect())
 }
 
 impl Leaf {
@@ -492,8 +619,11 @@ impl Leaf {
                 else {
                     return Vec::new();
                 };
-                let flux: Vec<f64> = points.iter().map(|(_, phi)| *phi).collect();
-                points.iter().zip(stay_weights(&flux, &departure))
+                let arrivals: Vec<Vec<(f64, f64)>> = points.iter().map(|(_, parents)| parents.clone()).collect();
+                // Validated when the row was built; a failure here reads as
+                // no stay weights (the row would not have been built).
+                let Ok(weights) = stay_weights(&arrivals, &departure, self.horizon_seconds) else { return Vec::new() };
+                points.iter().zip(weights)
                     .map(|((state, _), weight)| (*state, weight))
                     .filter(|(_, weight)| *weight > 0.0)
                     .collect()
@@ -501,18 +631,23 @@ impl Leaf {
         }
     }
 
-    /// The row's integration: the exposure points, or the arrival flux.
+    /// The row's integration: the exposure points, or the arrival flux by
+    /// parent with the parent's departure (the leaf itself: None).
     pub(crate) fn integration(&self) -> Integration {
         if !self.exposure.is_empty() {
             return Integration::Stay(self.exposure.clone());
         }
         Integration::Arrival(self.arrivals.iter()
-            .map(|(state, flux)| (*state, flux.values().sum::<f64>()))
-            .filter(|(_, weight)| *weight > 0.0)
+            .map(|(state, by_parent)| (*state, by_parent.iter()
+                .filter(|(_, flux)| **flux > 0.0)
+                .filter_map(|(&parent, &flux)| self.parent_departure.get(&parent).map(|&departure| (flux, departure)))
+                .collect::<Vec<_>>()))
+            .filter(|(_, parents)| !parents.is_empty())
             .collect())
     }
 
-    fn whole(class: ClassKey) -> Self {
+    /// The coarse leaf of a class: its whole feature space, no points.
+    pub(crate) fn whole(class: ClassKey) -> Self {
         Self {
             class,
             lower: [f64::NEG_INFINITY; FEATURES],
@@ -520,6 +655,8 @@ impl Leaf {
             exposure: Vec::new(),
             arrivals: BTreeMap::new(),
             departure: BTreeMap::new(),
+            parent_departure: BTreeMap::new(),
+            horizon_seconds: None,
         }
     }
 }
@@ -529,7 +666,14 @@ impl Leaf {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Representatives {
     pub leaves: Vec<Leaf>,
-    by_class: BTreeMap<ClassKey, Vec<usize>>,
+    /// Leaves by class and by the integer values of the exact axes.
+    by_class: BTreeMap<(ClassKey, Vec<i64>), Vec<usize>>,
+    /// Feature axes resolved exactly (`with_exact_axes`).
+    exact_axes: Vec<usize>,
+    /// The remaining time the rows serve (seconds, positive and finite;
+    /// `build_rows` refuses any other): the horizon of the reached points'
+    /// stay weights (`Leaf`). None: the long-run weights.
+    pub horizon_seconds: Option<f64>,
 }
 
 pub(crate) enum Projection {
@@ -539,11 +683,39 @@ pub(crate) enum Projection {
 }
 
 impl Representatives {
+    /// A representation that resolves the given feature axes exactly
+    /// (e.g. a counted order's `axis::AHEAD` and `axis::REMAINING`): each
+    /// integer value on them opens its own leaf, [v, v + 1) on that axis
+    /// within the class, as if part of the class; the other axes aggregate
+    /// as usual. A queue that moves (ahead − 1) then reaches another leaf
+    /// instead of folding back into its own as a self-loop. Every leaf this
+    /// opens during a build is admitted against the resources first; past
+    /// them the row is Unknown, never truncated. Only on an empty
+    /// representation.
+    pub(crate) fn with_exact_axes(mut self, axes: &[usize]) -> Result<Self> {
+        if !self.leaves.is_empty() || axes.iter().any(|&axis| axis >= FEATURES) || axes.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("exact axes are set on an empty representation, ascending and within the features".into());
+        }
+        self.exact_axes = axes.to_vec();
+        Ok(self)
+    }
+
+    /// The exact axes' integer values of a feature point.
+    fn exact_key(&self, point: &[f64; FEATURES]) -> Result<Vec<i64>> {
+        self.exact_axes.iter().map(|&axis| {
+            let value = point[axis];
+            if !(value.is_finite() && value.fract() == 0.0 && value.abs() < 2f64.powi(53)) {
+                return Err("an exact axis holds a value that is not an integer".into());
+            }
+            Ok(value as i64)
+        }).collect()
+    }
+
     pub(crate) fn project(&self, state: &ModelState, tick_atoms: i64) -> Result<Projection> {
-        let Some(leaves) = self.by_class.get(&ClassKey::of(state)) else {
+        let point = features(state, tick_atoms)?;
+        let Some(leaves) = self.by_class.get(&(ClassKey::of(state), self.exact_key(&point)?)) else {
             return Ok(Projection::NewClass);
         };
-        let point = features(state, tick_atoms)?;
         let mut found = leaves.iter().copied().filter(|&leaf| self.leaves[leaf].contains(&point));
         let leaf = found.next().ok_or("generator class leaves do not cover a successor")?;
         if found.next().is_some() {
@@ -553,15 +725,27 @@ impl Representatives {
     }
 
     /// The coarse leaf of a new class, covering its whole feature space.
-    fn add_class(&mut self, state: &ModelState) -> Result<usize> {
+    fn add_class(&mut self, state: &ModelState, tick_atoms: i64) -> Result<usize> {
         let class = ClassKey::of(state);
-        if self.by_class.contains_key(&class) {
+        let exact = self.exact_key(&features(state, tick_atoms)?)?;
+        let key = (class, exact);
+        if self.by_class.contains_key(&key) {
             return Err("generator class already has leaves".into());
         }
         let index = self.leaves.len();
-        self.leaves.push(Leaf::whole(class));
-        self.by_class.insert(class, vec![index]);
+        let mut leaf = Leaf::whole(class);
+        for (&axis, &value) in self.exact_axes.iter().zip(&key.1) {
+            leaf.lower[axis] = value as f64;
+            leaf.upper[axis] = (value + 1) as f64;
+        }
+        self.leaves.push(leaf);
+        self.by_class.insert(key, vec![index]);
         Ok(index)
+    }
+
+    /// The key of a leaf: its class and the exact axes' values of its box.
+    fn key_of(&self, leaf: &Leaf) -> (ClassKey, Vec<i64>) {
+        (leaf.class, self.exact_axes.iter().map(|&axis| leaf.lower[axis] as i64).collect())
     }
 
     /// Add one conditional exposure point with weight ω_z > 0 (stay time
@@ -572,14 +756,12 @@ impl Representatives {
         if !(weight.is_finite() && weight > 0.0) {
             return Err("generator exposure weight must be positive and finite".into());
         }
-        if state != ModelState::normalized(state.core, state.phase, Some((0, state.core.fills[0])))
-            && state != ModelState::normalized(state.core, state.phase, Some((1, state.core.fills[1])))
-        {
+        if state != ModelState::normalized_counts(state.core, state.phase, state.core.fills.map(Some)) {
             return Err("generator exposure point carries coordinates that are not state axes".into());
         }
         let leaf = match self.project(&state, tick_atoms)? {
             Projection::Leaf(leaf) => leaf,
-            Projection::NewClass => self.add_class(&state)?,
+            Projection::NewClass => self.add_class(&state, tick_atoms)?,
         };
         let points = &mut self.leaves[leaf].exposure;
         match points.iter_mut().find(|(point, _)| *point == state) {
@@ -614,15 +796,18 @@ impl Representatives {
         leaf.exposure = left_points;
         leaf.arrivals.clear();
         leaf.departure.clear();
+        leaf.parent_departure.clear();
         let right_index = self.leaves.len();
-        self.by_class.get_mut(&right.class).ok_or("missing refinement class")?.push(right_index);
+        let key = self.key_of(&right);
+        self.by_class.get_mut(&key).ok_or("missing refinement class")?.push(right_index);
         self.leaves.push(right);
         Ok(())
     }
 
-    /// The leaves of one responsibility class.
-    pub(crate) fn class_leaves(&self, class: &ClassKey) -> &[usize] {
-        self.by_class.get(class).map_or(&[], Vec::as_slice)
+    /// The leaves that share a leaf's class and exact values: the leaves
+    /// it can be a sibling of.
+    pub(crate) fn siblings_of(&self, leaf: usize) -> &[usize] {
+        self.leaves.get(leaf).and_then(|leaf| self.by_class.get(&self.key_of(leaf))).map_or(&[], Vec::as_slice)
     }
 
     /// The axis on which two leaves of one class are adjacent siblings:
@@ -668,27 +853,48 @@ impl Representatives {
         }
         self.leaves.remove(absorbed);
         self.by_class.clear();
-        for (index, leaf) in self.leaves.iter_mut().enumerate() {
-            leaf.arrivals.clear();
-            leaf.departure.clear();
-            self.by_class.entry(leaf.class).or_default().push(index);
+        for index in 0..self.leaves.len() {
+            self.leaves[index].arrivals.clear();
+            self.leaves[index].departure.clear();
+            self.leaves[index].parent_departure.clear();
+            let key = self.key_of(&self.leaves[index]);
+            self.by_class.entry(key).or_default().push(index);
         }
         Ok(())
     }
 }
 
-/// Counting extension for T/C: fills of one generation on one side,
-/// capped at the largest k a consumer reads. Fills of any later
-/// generation are not counted (the target's count freezes when it ends).
-/// With a stopping rule, a mark of the stopping set ends the count: its
-/// successor is an absorbing row per counted value (the count, and the X
-/// increment of the stopping mark itself, are kept; nothing moves after).
+/// Counting extension for T/C (§5.4): the fills of one target generation
+/// per side — one side, or both for the joint law of (F_b, F_a) — each
+/// capped at the largest count its consumer reads (the order's real lots
+/// for a joint product). Fills of any other generation are not counted
+/// (a target's count stops when it ends). The stopping rule says what the
+/// first public print or touch move does to the count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Counting {
-    pub side: usize,
+    pub targets: [Option<CountTarget>; 2],
+    pub stop: StopRule,
+}
+
+/// One side's counted generation and its cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CountTarget {
     pub generation: OrderKey,
     pub cap: u64,
-    pub stop: StopRule,
+}
+
+impl Counting {
+    /// One side's count.
+    pub(crate) fn one(side: usize, generation: OrderKey, cap: u64, stop: StopRule) -> Self {
+        let mut targets = [None; 2];
+        targets[side] = Some(CountTarget { generation, cap });
+        Self { targets, stop }
+    }
+
+    /// Both sides' counts (the joint law): only for two real exposures.
+    pub(crate) fn both(bid: CountTarget, ask: CountTarget, stop: StopRule) -> Self {
+        Self { targets: [Some(bid), Some(ask)], stop }
+    }
 }
 
 /// The stopping set of a counting extension.
@@ -696,23 +902,50 @@ pub(crate) struct Counting {
 pub(crate) enum StopRule {
     /// Only the horizon ends the count.
     Horizon,
-    /// The first mark that carries an economic BBO change (a print or a
-    /// touch shift) ends it, or the horizon if earlier.
+    /// The first public print or public touch move ends it, or the horizon
+    /// if earlier. A public event carries its economic BBO (a print always
+    /// does, unchanged or not; a shift moves it); a mark that resolves an
+    /// own command (its effect, receipt or reduction) is not a public event
+    /// even when the own order improves or vacates the best. The chain
+    /// stops there: the successor is an absorbing row per count (the count
+    /// and the X increment of the stopping mark itself are kept).
     FirstPrintOrShift,
+    /// The same first public event freezes the count (the fills of that
+    /// event's mark included) but not the chain: the market, the position
+    /// and X keep evolving to the fixed horizon, so the companion reads
+    /// E[ΔX(cut → horizon) · f(F)] with F the frozen count.
+    FreezeCountAtFirstPrintOrShift,
 }
 
 impl StopRule {
     fn stops(self, mark: &JointMark) -> bool {
         match self {
             Self::Horizon => false,
-            Self::FirstPrintOrShift => mark.changes.iter().any(|change| matches!(change, Change::EconomicBbo(_))),
+            Self::FirstPrintOrShift | Self::FreezeCountAtFirstPrintOrShift => {
+                let own = mark.changes.iter().any(|change| matches!(change,
+                    Change::Resolve { .. } | Change::Receipt { .. } | Change::Reduction { .. }));
+                !own && mark.changes.iter().any(|change| matches!(change, Change::EconomicBbo(_)))
+            }
         }
     }
 }
 
-/// Targets at or above this index name the absorbing stopped row of
-/// counted value (target − STOPPED) during a build.
+/// Targets at or above this index name the absorbing stopped row of the
+/// counted pair during a build: STOPPED + bid·(ask cap + 1) + ask.
 const STOPPED: usize = usize::MAX / 2;
+
+fn stopped_index(counts: [u64; 2], counting: &Counting) -> Result<usize> {
+    let span = counting.targets[1].map_or(1, |target| target.cap.saturating_add(1));
+    let code = counts[0].checked_mul(span).and_then(|code| code.checked_add(counts[1]))
+        .and_then(|code| usize::try_from(code).ok()).ok_or("stopped count overflow")?;
+    STOPPED.checked_add(code).ok_or_else(|| "stopped count overflow".into())
+}
+
+fn stopped_counts(target: usize, counting: &Counting) -> [u64; 2] {
+    let code = (target - STOPPED) as u64;
+    let span = counting.targets[1].map_or(1, |target| target.cap.saturating_add(1));
+    [code / span, code % span]
+}
 
 /// Economic inputs of the rows: the event pricing, the authorized prices
 /// of the scored reward, the price tick, and the calendar segment start
@@ -794,9 +1027,9 @@ pub(crate) struct JointRows {
     /// diagonal of real self-loops. Built with a counting extension.
     pub price_increment: Option<Coupling>,
     pub status: Vec<RowStatus>,
-    /// The counted value of each absorbing stopped row, appended after the
-    /// leaf rows (a counting extension with a stopping rule).
-    pub stopped: Vec<u64>,
+    /// The counted pair (bid, ask) of each absorbing stopped row, appended
+    /// after the leaf rows (a counting extension with an absorbing stop).
+    pub stopped: Vec<[u64; 2]>,
 }
 
 /// A coupling block K of a signed block system [[L, 0], [K, L]]: CSR
@@ -843,9 +1076,10 @@ fn apply_mark(
 ) -> Result<Successor> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
-    let mut counted = counting.map(|counting| from.core.fills[counting.side]);
+    let (start_counts, frozen) = from.counts();
+    let mut counted = counting.map(|_| start_counts);
     let x_before = x_ticks(&from.core, economics.tick_atoms);
-    let apply = |next: &mut State, change: Change, reward: &mut ValueVector, counted: &mut Option<u64>| -> Result<()> {
+    let apply = |next: &mut State, change: Change, reward: &mut ValueVector, counted: &mut Option<[u64; 2]>| -> Result<()> {
         match change {
             Change::EconomicBbo(bbo) => {
                 let before = price(next)?;
@@ -870,10 +1104,12 @@ fn apply_mark(
                 if let Some(fill) = next.apply_change([0; 2], change)? {
                     let (profit, _) = economics.pricing.maker_execution(price(next)?, fill)?;
                     reward.profit = reward.profit.add(profit)?;
-                    if let (Some(counting), Some(count)) = (counting, counted.as_mut())
-                        && fill.side == counting.side && fill.key == counting.generation
+                    if let (Some(counting), Some(counts)) = (counting, counted.as_mut())
+                        && !frozen
+                        && let Some(target) = counting.targets[fill.side]
+                        && fill.key == target.generation
                     {
-                        *count = count.saturating_add(fill.lots).min(counting.cap);
+                        counts[fill.side] = counts[fill.side].saturating_add(fill.lots).min(target.cap);
                     }
                 }
             }
@@ -901,8 +1137,14 @@ fn apply_mark(
         (None, None) => 0.0,
         _ => return Err("Unknown: a mark changes whether X is identified".into()),
     };
-    let counted = counting.zip(counted).map(|(counting, count)| (counting.side, count));
-    Ok(Successor { state: ModelState::normalized(next, phase, counted), reward, x_increment })
+    let freezes = counting.is_some_and(|counting| counting.stop == StopRule::FreezeCountAtFirstPrintOrShift && counting.stop.stops(mark));
+    let counts = match (counting, counted) {
+        (Some(counting), Some(counts)) => [0, 1].map(|side| counting.targets[side].map(|_| {
+            counts[side] | if frozen || freezes { COUNT_FROZEN } else { 0 }
+        })),
+        _ => [None; 2],
+    };
+    Ok(Successor { state: ModelState::normalized_counts(next, phase, counts), reward, x_increment })
 }
 
 /// The successor of one mark under a reaction policy and its reward, as
@@ -1053,17 +1295,22 @@ fn point_row(
             let scored = economics.constraints.score(&successor.reward)?;
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
-            let stopped = counting.filter(|counting| counting.stop.stops(mark));
+            let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
             let target = if let Some(counting) = stopped {
-                let count = successor.state.core.fills[counting.side];
-                STOPPED.checked_add(usize::try_from(count).map_err(|_| "stopped count overflow")?)
-                    .ok_or("stopped count overflow")?
+                stopped_index(successor.state.counts().0, &counting)?
             } else {
                 match representatives.project(&successor.state, economics.tick_atoms)? {
                     Projection::Leaf(target) => target,
                     Projection::NewClass if reach == Reach::Expand => {
-                        reserve_solver_items::<Leaf>(work, 1)?;
-                        let added = representatives.add_class(&successor.state)?;
+                        if let Err(reason) = reserve_solver_items::<Leaf>(work, 1) {
+                            // Exact leaves are not truncated: past the
+                            // resources the row is Unknown.
+                            if !representatives.exact_axes.is_empty() && crate::control::inventory::solver_resource_exhausted(&reason) {
+                                return Err(format!("Unknown: exact leaves exceed the resources ({reason})").into());
+                            }
+                            return Err(reason);
+                        }
+                        let added = representatives.add_class(&successor.state, economics.tick_atoms)?;
                         if added >= STOPPED {
                             return Err("generator leaf count overflow".into());
                         }
@@ -1082,7 +1329,8 @@ fn point_row(
                 entry.0 += flux;
                 entry.1 += flux * successor.x_increment;
             }
-            let record = target < STOPPED && match reach {
+            // A real self-loop that leaves the state unchanged is no arrival.
+            let record = target < STOPPED && successor.state != *state && match reach {
                 Reach::Expand => representatives.leaves[target].exposure.is_empty(),
                 Reach::Closed => false,
                 Reach::Record => true,
@@ -1097,7 +1345,8 @@ fn point_row(
 }
 
 /// L̄_ij, b̄_i of one leaf: every integration point z with its stay weight
-/// ω_z/W (given, or φ_z/q_z for arrival points), every predicted event and
+/// ω_z/W (given, or the entered occupation of arrival points,
+/// `stay_weights`), every predicted event and
 /// joint mark at z, applied in real order with the reaction on observed
 /// events, projected to its leaf.
 #[allow(clippy::too_many_arguments)]
@@ -1112,23 +1361,32 @@ pub(crate) fn leaf_row(
     work: &mut dyn SolverWork,
     reach: Reach,
 ) -> Result<LeafRow> {
-    let (states, given, arrival) = match points {
-        Integration::Stay(points) => (points, points.iter().map(|(_, weight)| *weight).collect::<Vec<f64>>(), false),
-        Integration::Arrival(points) => (points, points.iter().map(|(_, flux)| *flux).collect::<Vec<f64>>(), true),
+    let (states, given, arrivals): (Vec<ModelState>, Vec<f64>, Option<Vec<Vec<(f64, f64)>>>) = match points {
+        Integration::Stay(points) => (points.iter().map(|(state, _)| *state).collect(), points.iter().map(|(_, weight)| *weight).collect(), None),
+        Integration::Arrival(points) => (
+            points.iter().map(|(state, _)| *state).collect(), Vec::new(),
+            Some(points.iter().map(|(_, parents)| parents.clone()).collect()),
+        ),
     };
-    if given.iter().any(|weight| !(weight.is_finite() && *weight >= 0.0)) {
+    if given.iter().chain(arrivals.iter().flatten().flatten().map(|(phi, _)| phi))
+        .chain(arrivals.iter().flatten().flatten().map(|(_, parent)| parent))
+        .any(|value| !(value.is_finite() && *value >= 0.0))
+    {
         return Err("invalid integration weight".into());
     }
     reserve_solver_items::<LeafRow>(work, states.len())?;
     let mut rows = Vec::with_capacity(states.len());
     let mut departure = Vec::with_capacity(states.len());
     let mut events = Vec::new();
-    for (state, _) in states {
+    for state in &states {
         let (row, q) = point_row(representatives, index, state, law, policy, economics, counting, work, reach, &mut events)?;
         rows.push(row);
         departure.push(q);
     }
-    let weights = if arrival { stay_weights(&given, &departure) } else { given };
+    let weights = match &arrivals {
+        Some(arrivals) => stay_weights(arrivals, &departure, representatives.horizon_seconds)?,
+        None => given,
+    };
     let total: f64 = weights.iter().sum();
     if !(total.is_finite() && total > 0.0) {
         return Err("Unknown: no conditional exposure reaches this leaf".into());
@@ -1141,24 +1399,20 @@ pub(crate) fn leaf_row(
             row.marks = row.marks.saturating_add(point.marks);
         }
     }
-    row.departure = states.iter().map(|(state, _)| *state).zip(departure).collect();
+    row.departure = states.iter().copied().zip(departure).collect();
     Ok(row)
-}
-
-/// Pointwise b and L on the published projection. No new classes or
-/// arrival weights are introduced by the residual diagnostic.
-pub(crate) fn residual_row(
-    representatives: &mut Representatives, index: usize, state: ModelState,
-    law: &dyn EventLaw, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
-    work: &mut dyn SolverWork,
-) -> Result<(f64, Vec<(usize, f64)>)> {
-    let row = leaf_row(representatives, index, &Integration::Stay(vec![(state, 1.0)]), law, policy, economics, None, work, Reach::Closed)?;
-    Ok((row.reward.midpoint(), row.entries.into_iter().map(|(target, (rate, _))| (target, rate)).collect()))
 }
 
 /// Replace the arrivals one parent sends into one reached leaf; true when
 /// they changed beyond rounding.
-fn replace_arrivals(leaf: &mut Leaf, parent: usize, flux: &BTreeMap<ModelState, f64>) -> bool {
+fn replace_arrivals(leaf: &mut Leaf, parent: usize, flux: &BTreeMap<ModelState, f64>, departure: f64) -> bool {
+    let departure_changed = !flux.is_empty() && leaf.parent_departure.get(&parent)
+        .is_none_or(|old| (old - departure).abs() > 16.0 * f64::EPSILON * old.abs().max(departure.abs()));
+    if flux.is_empty() {
+        leaf.parent_departure.remove(&parent);
+    } else {
+        leaf.parent_departure.insert(parent, departure);
+    }
     let old: BTreeMap<ModelState, f64> = leaf.arrivals.iter()
         .filter_map(|(state, by_parent)| by_parent.get(&parent).map(|value| (*state, *value)))
         .collect();
@@ -1166,7 +1420,7 @@ fn replace_arrivals(leaf: &mut Leaf, parent: usize, flux: &BTreeMap<ModelState, 
         a == b && (x - y).abs() <= 16.0 * f64::EPSILON * x.abs().max(y.abs())
     });
     if same {
-        return false;
+        return departure_changed;
     }
     for by_parent in leaf.arrivals.values_mut() {
         by_parent.remove(&parent);
@@ -1195,12 +1449,16 @@ pub(crate) fn build_rows(
     if representatives.leaves.iter().all(|leaf| leaf.exposure.is_empty()) {
         return Err("generator build needs conditional exposure points".into());
     }
+    if representatives.horizon_seconds.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
+        return Err("the stay-weight horizon must be positive and finite".into());
+    }
     for leaf in &mut representatives.leaves {
         if counting.is_none() && leaf.exposure.iter().any(|(state, _)| state.core.fills != [0; 2]) {
             return Err("generator exposure carries cumulative fills without a counting extension".into());
         }
         leaf.arrivals.clear();
         leaf.departure.clear();
+        leaf.parent_departure.clear();
     }
     let mut built: Vec<Option<std::result::Result<LeafRow, RowStatus>>> = Vec::new();
     let mut dirty: std::collections::BTreeSet<usize> = (0..representatives.leaves.len()).collect();
@@ -1227,6 +1485,7 @@ pub(crate) fn build_rows(
             && representatives.leaves[index].exposure.is_empty()
         {
             representatives.leaves[index].departure = row.departure.iter().copied().collect();
+            representatives.leaves[index].horizon_seconds = representatives.horizon_seconds;
         }
         let (no_outflow, no_flux) = (BTreeMap::new(), BTreeMap::new());
         let outflow = row.as_ref().map_or(&no_outflow, |row| &row.outflow);
@@ -1235,7 +1494,10 @@ pub(crate) fn build_rows(
                 continue;
             }
             let flux = outflow.get(&target).unwrap_or(&no_flux);
-            if replace_arrivals(&mut representatives.leaves[target], index, flux) {
+            // The parent's departure Q, its row's rate of leaving the leaf;
+            // the leaf itself is a parent like any other.
+            let parent_departure = row.as_ref().map_or(0.0, |row| row.entries.values().map(|(rate, _)| rate).sum::<f64>());
+            if replace_arrivals(&mut representatives.leaves[target], index, flux, parent_departure) {
                 dirty.insert(target);
             }
         }
@@ -1250,14 +1512,16 @@ pub(crate) fn build_rows(
     }
     let leaves = representatives.leaves.len();
     // Absorbing stopped rows, by counted value.
-    let stopped: Vec<u64> = built.iter().flatten().flatten()
+    let codes: Vec<usize> = built.iter().flatten().flatten()
         .flat_map(|row| row.entries.keys().copied().filter(|&target| target >= STOPPED))
-        .map(|target| (target - STOPPED) as u64)
-        .collect::<std::collections::BTreeSet<u64>>().into_iter().collect();
+        .collect::<std::collections::BTreeSet<usize>>().into_iter().collect();
+    let stopped: Vec<[u64; 2]> = match &counting {
+        Some(counting) => codes.iter().map(|&code| stopped_counts(code, counting)).collect(),
+        None => Vec::new(),
+    };
     let place = |target: usize| -> usize {
         if target >= STOPPED {
-            let count = (target - STOPPED) as u64;
-            leaves + stopped.binary_search(&count).expect("collected above")
+            leaves + codes.binary_search(&target).expect("collected above")
         } else {
             target
         }
@@ -1368,6 +1632,8 @@ impl JointRows {
         {
             return Err("generator price increment does not share the generator pattern".into());
         }
+        // Stopped pairs are in the order of their codes (bid, then ask):
+        // strictly increasing, so distinct.
         if self.stopped.len() > n || self.stopped.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err("generator stopped rows are not distinct counts".into());
         }
@@ -1596,13 +1862,15 @@ pub(crate) mod tests {
         assert!((rate - exact).abs() < 1e-15, "{rate} {exact}");
         assert!((rate - 0.4966).abs() < 5e-5);
         assert!((poisson_at_least(5.0, 11) - 0.0137).abs() < 5e-5);
-        // The filled leaf is reached only: its point weight is the arrival flux.
         assert_eq!(representatives.leaves[filled].points().len(), 1);
-        assert!((representatives.leaves[filled].points()[0].1 - exact).abs() < 1e-15);
+        // Its one point never leaves: the long-run weight is its entry flux
+        // over the start leaf's departure, φ/Q = 1.
+        assert!((representatives.leaves[filled].points()[0].1 - 1.0).abs() < 1e-15);
     }
 
-    /// A reached leaf's row weights its points by their stay, arrival flux
-    /// times mean stay φ/q (§4.2: stay time, not event counts). Arrivals 1
+    /// A reached leaf's row weights its points by their stay, entry
+    /// probability φ/Q times mean stay 1/q in the long run (§4.2: stay
+    /// time, not event counts). Arrivals 1
     /// and 3 into points leaving at 2 and 6 stay ½ and ½: the aggregated
     /// exit is (½·2 + ½·6)/1 = 4 (= total inflow over total occupation), not
     /// the flux-weighted (1·2 + 3·6)/4 = 5. With arrivals 1 and 1 leaving at
@@ -1639,7 +1907,10 @@ pub(crate) mod tests {
                 .position(|leaf| leaf.exposure.is_empty() && leaf.class.condition == 0).unwrap();
             let after = representatives.leaves.iter().position(|leaf| leaf.class.condition == 1).unwrap();
             let weights: Vec<f64> = representatives.leaves[reached].points().iter().map(|(_, weight)| *weight).collect();
-            let stays: Vec<f64> = arrivals.iter().zip(exits).map(|(phi, q)| phi / q).collect();
+            // Long run: φ/(Q q), Q the start leaf's departure (both arrivals
+            // come from it), so the weights keep the ratio of φ/q.
+            let parent = arrivals[0] + arrivals[1];
+            let stays: Vec<f64> = arrivals.iter().zip(exits).map(|(phi, q)| phi / parent / q).collect();
             assert_eq!(weights, stays);
             assert_eq!(successor_mass(&rows, 0, reached), arrivals[0] + arrivals[1]);
             assert!((successor_mass(&rows, reached, after) - expected).abs() < 1e-12, "{}", successor_mass(&rows, reached, after));
@@ -1764,7 +2035,7 @@ pub(crate) mod tests {
                 PredictedEvent { rate: fill_rate, marks: vec![mark(1.0, execution(0, 99, 1).to_vec(), true)] },
             ])
         }));
-        let counting = Counting { side: 0, generation: key, cap: 1, stop: StopRule::Horizon };
+        let counting = Counting::one(0, key, 1, StopRule::Horizon);
         let mut representatives = Representatives::default();
         representatives.add_exposure(low, 3.0, 1).unwrap();
         representatives.add_exposure(high, 1.0, 1).unwrap();
@@ -1938,5 +2209,193 @@ pub(crate) mod tests {
         let (_, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();
         assert_eq!(until, Some(5_000_000));
         assert!(RowEconomics::ordinary(&contract, &model, &constraints, 1, 5_000_000).is_err());
+    }
+
+    /// The reduction's size, limit and unreported execution are features:
+    /// long 15 with a sell of 10 whose Cancel is in flight and a Reduce of 5,
+    /// against long 15 with a sell of 5 and a Reduce of 10, both after the
+    /// old sell filled 5 (position 10), differ on the reduction's lots; a
+    /// market and a touch-limit reduction are different classes; an
+    /// executed reduction's lots count as unreported.
+    #[test]
+    fn the_reduction_slot_is_resolved_by_size_limit_and_execution() {
+        let reducing = |order_lots: u64, reduce_lots: u64, price_ticks: i64| -> ModelState {
+            let mut state = base();
+            state.core.inventory = 10;
+            let key = OrderKey { id: 4, generation: 1 };
+            state.core.orders[1] = (order_lots > 5).then_some(joint_fill::Order { key, price_ticks: 101, ahead: 0, remaining: order_lots - 5 });
+            state.core.pending[1] = Some(joint_fill::PendingCommand { id: 5, kind: joint_fill::CommandKind::Cancel, key, replacement: None });
+            state.core.reduce = Some(joint_fill::InFlightReduce {
+                side: 1,
+                command: joint_fill::PendingCommand {
+                    id: 6, kind: joint_fill::CommandKind::Reduce, key: OrderKey { id: 6, generation: 0 },
+                    replacement: Some(joint_fill::RequestedOrder { price_ticks, lots: reduce_lots }),
+                },
+                phase: 0,
+                executed: None,
+            });
+            state
+        };
+        let (small, large) = (reducing(10, 5, 100), reducing(5, 10, 100));
+        let (a, b) = (features(&small, 1).unwrap(), features(&large, 1).unwrap());
+        assert_eq!((a[axis::REDUCE_LOTS], b[axis::REDUCE_LOTS]), (5.0, 10.0));
+        assert_eq!(a[axis::REDUCE_LIMIT], 0.0);
+        let market = reducing(5, 10, 0);
+        assert_ne!(ClassKey::of(&market), ClassKey::of(&large));
+        let mut executed = large;
+        executed.core.reduce = executed.core.reduce.map(|reduce| joint_fill::InFlightReduce { executed: Some(7), ..reduce });
+        assert_eq!(features(&executed, 1).unwrap()[axis::UNREPORTED], 7.0);
+        assert_ne!(ClassKey::of(&executed), ClassKey::of(&large));
+    }
+
+    /// Over a horizon s a reached point weighs its occupation entered from
+    /// its parent (departure Q = 2): arrivals 1 and 1 into points leaving at
+    /// 10 and never give the exit 10·w₀/(w₀ + w₁) with the closed forms
+    /// below, both points kept. Without a horizon the long-run limit leaves
+    /// only the point that never leaves: exit 0.
+    #[test]
+    fn a_horizon_keeps_every_reached_point_in_the_stay_weights() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let law = Law(Box::new(|state: &ModelState| {
+            let bid = state.core.economic_bbo_atoms.unwrap()[0];
+            Ok(match (state.core.market, state.core.inventory, bid) {
+                (0, 0, _) => vec![
+                    PredictedEvent { rate: 1.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
+                    PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![
+                        Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::Report { side: 0 },
+                        Change::EconomicBbo(Some([101, 102])),
+                    ], true)] },
+                ],
+                (0, 1, 100) => vec![PredictedEvent { rate: 10.0, marks: vec![JointMark {
+                    probability: 1.0, changes: Vec::new(), condition: 1, phase: None, observed: true,
+                }] }],
+                _ => Vec::new(),
+            })
+        }));
+        for horizon in [Some(0.5), None] {
+            let mut representatives = Representatives { horizon_seconds: horizon, ..Representatives::default() };
+            let mut start = base();
+            start.core.orders[0] = Some(order(1, 100, 1));
+            representatives.add_exposure(start, 1.0, 1).unwrap();
+            let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
+            let reached = representatives.leaves.iter()
+                .position(|leaf| leaf.exposure.is_empty() && leaf.class.condition == 0).unwrap();
+            let after = representatives.leaves.iter().position(|leaf| leaf.class.condition == 1).unwrap();
+            let exit = successor_mass(&rows, reached, after);
+            match horizon {
+                Some(s) => {
+                    // Entered from the start leaf (Q = 2) at an Exp(Q) time:
+                    // w = [(1 − e^{−Qs})/Q − (e^{−qs} − e^{−Qs})/(Q − q)]/q,
+                    // and (Qs − 1 + e^{−Qs})/Q² for the point that never leaves.
+                    let big = 2.0_f64;
+                    let entry = (1.0 - (-big * s).exp()) / big;
+                    let w0 = (entry - ((-10.0 * s).exp() - (-big * s).exp()) / (big - 10.0)) / 10.0;
+                    let w1 = (big * s - 1.0 + (-big * s).exp()) / (big * big);
+                    assert!((exit - 10.0 * w0 / (w0 + w1)).abs() < 1e-12, "{exit}");
+                    assert_eq!(representatives.leaves[reached].points().len(), 2);
+                }
+                None => assert_eq!(exit, 0.0),
+            }
+        }
+    }
+
+    /// The stopping set is public: a print or a touch shift stops the
+    /// count; an own order's effect that moves the best does not.
+    #[test]
+    fn an_own_effect_is_not_a_public_touch_move() {
+        let stop = StopRule::FirstPrintOrShift;
+        assert!(stop.stops(&mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)));
+        assert!(stop.stops(&mark(1.0, vec![
+            Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::EconomicBbo(Some([100, 101])),
+        ], true)));
+        assert!(!stop.stops(&mark(1.0, vec![
+            Change::EconomicBbo(Some([100, 101])),
+            Change::Resolve { side: 0, command: 9, effect: joint_fill::Effect::Cancel },
+        ], true)));
+        assert!(!StopRule::Horizon.stops(&mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)));
+    }
+
+    /// The entered occupation against a direct quadrature of
+    /// ∫_0^s e^{−Qt}(1 − e^{−q(s−t)})/q dt, at q ≠ Q, q = Q, q = 0 and a
+    /// parent that never leaves (Q = 0).
+    #[test]
+    fn entered_stay_is_the_occupation_integral() {
+        let s = 0.5;
+        let quadrature = |q: f64, big: f64| -> f64 {
+            let steps = 20_000;
+            let h = s / steps as f64;
+            (0..=steps).map(|k| {
+                let t = k as f64 * h;
+                let weight = if k == 0 || k == steps { 1.0 } else if k % 2 == 1 { 4.0 } else { 2.0 };
+                let stay = if q == 0.0 { s - t } else { (1.0 - (-q * (s - t)).exp()) / q };
+                weight * (-big * t).exp() * stay
+            }).sum::<f64>() * h / 3.0
+        };
+        for (q, big) in [(10.0, 2.0), (2.0, 2.0), (0.0, 2.0), (0.7, 3.0), (0.7, 0.0), (0.0, 0.0)] {
+            let closed = entered_stay(q, big, s).unwrap();
+            assert!((closed - quadrature(q, big)).abs() < 1e-10, "{q} {big} {closed} {}", quadrature(q, big));
+        }
+        // A parent that never leaves: entries spread evenly over the horizon.
+        assert!((entered_stay(4.0, 0.0, s).unwrap() - (s - (1.0 - (-2.0f64).exp()) / 4.0) / 4.0).abs() < 1e-15);
+        // A fast point entered from a slow parent over a long horizon:
+        // (q − Q)s far past the exponent range. The quotient uses the
+        // smaller rate's exponent, so the weight is 1/(Qq) and never a
+        // swallowed overflow.
+        for (q, big, horizon) in [(10.0, 2.0, 89.0), (10.0, 2.0, 3600.0)] {
+            assert!((entered_stay(q, big, horizon).unwrap() - 0.05).abs() < 1e-12);
+        }
+        let fast = entered_stay(1000.0, 1.0, 1.0).unwrap();
+        let exact = ((1.0 - (-1.0f64).exp()) - ((-1000.0f64).exp() - (-1.0f64).exp()) / (1.0 - 1000.0)) / 1000.0;
+        assert!((fast - exact).abs() < 1e-15 && (fast - 6.3175e-4).abs() < 1e-8, "{fast}");
+        assert!(entered_stay(f64::NAN, 1.0, 1.0).is_err() && entered_stay(1.0, 1.0, 0.0).is_err());
+    }
+
+    /// The stay weights do not depend on the time unit: the reached leaf of
+    /// two points (leaving at 10/s and never, the first with an extra 5/s
+    /// self-loop that leaves its state unchanged) has the same exit whether
+    /// rates are per second over a 0.5 s horizon or per millisecond over
+    /// 500 ms. The unchanged self-loop is neither a departure nor an arrival.
+    #[test]
+    fn stay_weights_do_not_depend_on_the_time_unit() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let exit = |unit: f64, horizon: f64| -> (f64, usize) {
+            let law = Law(Box::new(move |state: &ModelState| {
+                let bid = state.core.economic_bbo_atoms.unwrap()[0];
+                Ok(match (state.core.market, state.core.inventory, bid) {
+                    (0, 0, _) => vec![
+                        PredictedEvent { rate: unit, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
+                        PredictedEvent { rate: unit, marks: vec![mark(1.0, vec![
+                            Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::Report { side: 0 },
+                            Change::EconomicBbo(Some([101, 102])),
+                        ], true)] },
+                    ],
+                    (0, 1, 100) => vec![
+                        PredictedEvent { rate: 10.0 * unit, marks: vec![JointMark {
+                            probability: 1.0, changes: Vec::new(), condition: 1, phase: None, observed: true,
+                        }] },
+                        PredictedEvent { rate: 5.0 * unit, marks: vec![mark(1.0, Vec::new(), false)] },
+                    ],
+                    _ => Vec::new(),
+                })
+            }));
+            let mut representatives = Representatives { horizon_seconds: Some(horizon), ..Representatives::default() };
+            let mut start = base();
+            start.core.orders[0] = Some(order(1, 100, 1));
+            representatives.add_exposure(start, 1.0, 1).unwrap();
+            let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
+            let reached = representatives.leaves.iter()
+                .position(|leaf| leaf.exposure.is_empty() && leaf.class.condition == 0).unwrap();
+            let after = representatives.leaves.iter().position(|leaf| leaf.class.condition == 1).unwrap();
+            (successor_mass(&rows, reached, after), representatives.leaves[reached].arrivals.len())
+        };
+        let (per_second, points) = exit(1.0, 0.5);
+        let (per_millisecond, _) = exit(1e-3, 500.0);
+        assert_eq!(points, 2);
+        assert!((per_millisecond * 1e3 - per_second).abs() < 1e-9 * per_second, "{per_second} {per_millisecond}");
+        // The absolute exit: an unchanged self-loop counted as an arrival
+        // would move it (independently computed 2.27544/s).
+        assert!((per_second - 2.27544).abs() < 1e-5, "{per_second}");
     }
 }
