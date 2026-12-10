@@ -11,7 +11,7 @@
 - 返修中：#787（A2 边界层交接：测试预算改 1e-4、Refused 统一字段、schema）；#725（A6 私有，淘汰逻辑三处）；#783 #798 #799 #795（A0：rig 合约 reduce_only、终端测试补公共帧、发布断言有判别力、沿用现任表前做覆盖检查与内存准入）；#754（A6 公共，冲突；删除 `value::evaluate_moments`）；#793（A3，legal 接收 SolverWork，需覆盖 #785 新函数）；#779（A0 每状态字节，冲突）；#786（A5 资本反例，等 #783）。
 - 已决定：#791 撤回——stress 上限已在 decide 合法域内（preview_plan → activate_maker_order → check_risk_from → FundedExposureBase::check），改为只加反例测试，并把 Abandoned 命令的具体原因带入 omissions 文本（A0）。η 稀有成员问题选 (c) 证据驱动拆块，单独 PR（A6 私有）。
 - 后续：A0 零分配合法检查重构（preview_plan 不克隆 State，候选无关部分每切面算一次）；A6 公共 F1 p_c 过滤；A4 的 d_mem 与 forecast Unknown 比例指标；A2 约化一侧改用实测口径。
-- 待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；部署前目标机实测按 OPERATIONS 清单。
+- 待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；`contracts.rs` 的 `exit_reserve_numerator/denominator` 只来自所有者策略文件（mm-mkconfig.py:390、mm-mkpolicy.py:169），无交易所或推导来源，用于 required_margin、isolated maintenance_and_exit 与 FundedExposureBase::check——A0 判断其退出成本已由 `execution_fee_reserve(reduce_only)`、`operating_stress` 与处置深度律覆盖，建议删除，但它是授权/风险字段，未经维护者决定不改；部署前目标机实测按 OPERATIONS 清单。
 
 ## 本轮源码更新（2026-12-09，未提交）
 - `select::optimize_live_quotes` 直接读取 `ReleasedTable.command_phases` 和发布条件分区，不再调用 `ProductionLaw::from_model`。发布后台产生并持久化相位律，快照 schema 97。按责任类排序的 `rows_by_class` 用二分定位同类叶；`ReleasedReader` 在每次搜索前确定时间节点和价值跨度，每个候选共用。
@@ -22,7 +22,7 @@
 - `pipeline::StageCut` 在搜索开始时构造真实 cut 的 FIFO 与命令未应答相位后验，所有候选共用。展开后继前进行 checked count、资源计数及内存申请检查。即时应答不再保留零质量的未应答分支。完整单侧提交后状态转换缓存仍待实现。
 - `forecast::step_forecast` 每套律只建立一次 CSR 与可估子结构，各经济矩复用，只替换奖励向量。数值误差超过解析分辨率时返回预测缺失，由 Learner 记录。目标订单由实际 cut 和所选计划确定，不再从 stage 的第一个潜在分支取订单，避免即时拒单分支导致漏标签。各矩使用共享稀疏结构与 Poisson 尾矩的多列递推。预测失败时保留真实曝光并记录预测缺失。
 - 经济切分已改由 `refine::propose` 提出、按同一求解器完整评价后接受（`publication::economic_split` 已删除）。完整原方程残差界、同一动作比较、资源收益选择及兄弟叶合并仍以 R4 §5 为准逐项核对。
-- `value::choose_uniform_rate` 从严格正保持概率的最小可表示 Λ 起步，检测交替增量后，对比最小核与 Λ=2·max 离开率的完整递推工作量并选核；正式递推独立计算两种尾界及舍入界。快慢约化（Schur）已接入生产：边界层交接（#787）、按（可用掩码, 段长）的实测成本与拒绝缓存（#789/#802/#805）、误差界数值检验。待做：兼容增量价值 δV（A2，FINAL_SYSTEM_DESIGN 第 26 行）与目标机性能测量。
+- `value::choose_uniform_rate` 从严格正保持概率的最小可表示 Λ 起步，检测交替增量后，对比最小核与 Λ=2·max 离开率的完整递推工作量并选核；正式递推独立计算两种尾界及舍入界。快慢约化（Schur）已接入生产：边界层交接（#787）、按（可用掩码, 段长）的实测成本与拒绝缓存（#789/#802/#805）、误差界数值检验。兼容增量价值 δV（FINAL_SYSTEM_DESIGN 第 26 行）经推导无净收益，未加入生产（#808 关闭：单区间精确仿射强迫等价于完整求解从该点重启；一次传播内仿射强迫需第二个 Krylov 列，每步成本翻倍而收益仅为 tail 早停的对数项；常值强迫在 T 附近和跳跃后证书超预算）；刷新用完整同一求解器加 #813 的按决策沿用判据。待做：目标机性能测量。
 - 私有成交条件价格残差仍按冻结曝光窗口成熟并保存为诊断。跨窗口残差不能直接作为单事件跳价目标，已移除该生产倾斜及其实现。生产价格标记暂用公共联合规律，窗口级倾斜参数拟合和反馈尚未实现。已接入真实队首 Keep 生命周期的条件服务校准，采用删失二项似然，并在对应条件下展开 FIFO 服务量。无条件覆盖仍为 Unknown，推广到其他队列位置采用独立于队列位置的结构假设。服务条件使用侧、相对距离及数量，并假设给定这些条件后服务分配独立于公共价格标记。成交与盘口来自不同数据流，本地接收帧的前后盘口不能作为同一交易所毫秒价格变化的证据，同毫秒联合校准仍待接入。成交量范围缺少联合标记质量时返回 Unknown，包含尚未覆盖的几何尾部，不能把已观测质量归一化为完整分布。实际覆盖率仍待核对。
 - 成交量枚举在构造有限区间、无界尾部已观测支持和已解析标记数组前检查工作量与内存，区间长度使用溢出检查。普通成交量为零时服务量确定为零，无须查找条件服务校准。无界尾部缺失质量仍会导致该转移行 Unknown。
 - 资源不足分类覆盖 `try_reserve` 的 `solver resource exhausted`，成交标记展开在增长前检查预算并处理分配失败。
