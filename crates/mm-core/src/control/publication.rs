@@ -1800,27 +1800,71 @@ impl PublishedValue {
     }
 }
 
+/// Whether a release's Funding calendar still holds: the same settlement
+/// set with the same windows (rates may differ: their cash enters the
+/// jump; a different set or window changes the calendar mapping).
+fn same_calendar(published: &[FundingSettlement], calendar: &[FundingSettlement]) -> bool {
+    published.len() == calendar.len()
+        && published.iter().zip(calendar).all(|(old, new)| (old.at_ns, old.window_ns) == (new.at_ns, new.window_ns))
+}
+
+/// The full-equation residual of a published piecewise-linear strip on
+/// `rows` (midpoint rewards), §5.0's certificate: with e = V − V̂ and
+/// R = b + L V̂ − ∂V̂ (affine on each interval, so its span is at most the
+/// larger of its endpoint spans), span(e(s)) ≤ span(e(start)) + ∫ span(R).
+/// Returns the bound at every node, starting from `start_error`.
+fn residual_bounds(rows: &JointRows, nodes: &[NodeValue], available: &[bool], start_error: f64) -> Vec<f64> {
+    let n = rows.len();
+    let residual_span = |values: &[f64], slope: &[f64]| -> f64 {
+        let (mut low, mut high, mut rounding) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+        for i in (0..n).filter(|&i| available[i]) {
+            let mut sum = rows.reward[i].midpoint() - slope[i];
+            let mut magnitude = sum.abs();
+            for entry in rows.row_start[i]..rows.row_start[i + 1] {
+                let term = rows.rate[entry] * (values[rows.column[entry]] - values[i]);
+                sum += term;
+                magnitude += term.abs();
+            }
+            low = low.min(sum);
+            high = high.max(sum);
+            rounding = rounding.max(gamma(rows.row_start[i + 1] - rows.row_start[i] + 4) * magnitude);
+        }
+        if low <= high { high - low + 2.0 * rounding } else { 0.0 }
+    };
+    let mut out = vec![start_error];
+    let mut total = start_error;
+    for pair in nodes.windows(2) {
+        let width = pair[1].seconds - pair[0].seconds;
+        let slope: Vec<f64> = pair[0].values.iter().zip(&pair[1].values).map(|(a, b)| (b - a) / width).collect();
+        let span = residual_span(&pair[0].values, &slope).max(residual_span(&pair[1].values, &slope));
+        total = (total + width * span) * (1.0 + 4.0 * EPS);
+        out.push(total);
+    }
+    out
+}
+
 impl PublishedValue {
     /// The compatible incremental release (final design "R4 最终收尾 / A2
-    /// 参考策略与增量发布"): on the same frozen states, the same band
-    /// references, units and calendar (the checks of `refresh_evidence`),
-    /// the new model's value is V_new = V̂_old + δV with
+    /// 参考策略与增量发布"): on the same frozen states, band references,
+    /// units and calendar mapping (a published release that fails these
+    /// checks is not extended: None, the full release), the new model's
+    /// value is V_new = Ṽ + δV, Ṽ the old published strip (piecewise linear
+    /// in time), and δV solves the new equation's defect of Ṽ:
     ///
-    ///   δV' = L_new δV + f(s),  f = (b_new − b_old) + (L_new − L_old) V̂_old(s),
-    ///   δV(0) = G_new − G_old,
+    ///   δV' = L_new δV + R_new(s),  R_new = b_new + L_new Ṽ − ∂Ṽ,
+    ///   δV(0) = G_new − Ṽ(0) (each piece's start: the new terminal or the
+    ///   new Funding jump of V_new, minus Ṽ there).
     ///
-    /// the old approximation's own defect carried in its node errors. The
-    /// forcing varies with s; on each interval of the published strip it is
-    /// held at its value at the interval's start and the same sparse
-    /// propagation (`value::evaluate_with`) solves δV over the interval. Its
-    /// variation is charged: span(f(u) − f_k) ≤ span(f_{k+1} − f_k) +
-    /// 2‖ΔL‖₁(E_old + interpolation), ‖ΔL‖₁ the largest row ℓ¹ norm of the
-    /// off-diagonal change (a constant in V cancels). A Funding jump of the
-    /// same law carries δV non-expansively with the cash change Δr. Each
-    /// node's error is the old node's plus δV's. Used only when every node
-    /// meets the budget and the work actually spent is below what the old
-    /// pieces' solves actually took; otherwise None (the full release).
-    /// The references are kept (improvement waits for a full release).
+    /// So the increment corrects the old approximation, not the old exact
+    /// solution. R_new is affine on each strip interval; it is held at the
+    /// interval's start and the same sparse propagation
+    /// (`value::evaluate_with`) solves δV over it, its variation span
+    /// charged. The certificate is the same as a full release's: the
+    /// full-equation residual of the result V̂_new (`residual_bounds`) from
+    /// the new terminal's error, carried through the jumps. Used only when
+    /// every node's certificate meets the budget and the work actually
+    /// spent is below the old pieces' measured solve work. References are
+    /// kept (improvement waits for a full release).
     pub(crate) fn incremental(&self, inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<Option<PublishedValue>> {
         let Some(first) = self.bands.first() else { return Ok(None) };
         if inputs.operating_end_ns != self.operating_end_ns || inputs.now_ns < first.start_ns {
@@ -1829,8 +1873,7 @@ impl PublishedValue {
         let calendar: Vec<FundingSettlement> = inputs.funding.iter().copied()
             .filter(|settlement| settlement.at_ns > first.start_ns && settlement.at_ns <= inputs.cutoff_ns).collect();
         let published: Vec<FundingSettlement> = self.funding.iter().copied().filter(|settlement| settlement.at_ns > first.start_ns).collect();
-        if calendar.len() != published.len()
-            || calendar.iter().zip(&published).any(|(new, old)| (new.at_ns, new.window_ns) != (old.at_ns, old.window_ns))
+        if !same_calendar(&published, &calendar)
             || *inputs.economics.constraints != self.constraints
             || crate::joint::controller::fingerprint(inputs.contract)? != self.contract_sha256
         {
@@ -1840,19 +1883,17 @@ impl PublishedValue {
         let full_work: usize = self.pieces.iter().map(|piece| piece.solve_work).fold(0, usize::saturating_add);
         let representatives = frozen(&self.representatives);
         let n = representatives.leaves.len();
-        // δG at T: the new disposal and switch on the same switched points.
         let new_disposal = disposal(inputs, &representatives, inputs.budget / 4.0, work)?;
         let (switched, _, _) = switch_terminal(inputs, &representatives, &new_disposal, work)?;
-        let old = &self.switched;
-        if switched.values.len() != n || (0..n).any(|i| old.available[i] && !switched.available[i]) {
+        if switched.values.len() != n || (0..n).any(|i| self.switched.available[i] && !switched.available[i]) {
             return Ok(None);
         }
-        let mut delta = Terminal {
-            values: (0..n).map(|i| if old.available[i] { switched.values[i] - old.values[i] } else { 0.0 }).collect(),
-            available: old.available.clone(),
-            span_error: switched.span_error + old.span_error,
-            enclosure: switched.enclosure,
-        };
+        // V_new just after the time being processed (backward): the new
+        // terminal at T, then each piece's start.
+        let mut after = Terminal { values: switched.values.clone(), available: switched.available.clone(), span_error: 0.0, enclosure: switched.enclosure };
+        // The certificate carried from piece to piece: the new terminal's
+        // own error, then the residual integral, through the jumps.
+        let mut certificate = switched.span_error;
         let rows_points = points(&representatives);
         let mut bands = Vec::with_capacity(self.bands.len());
         let mut pieces = Vec::with_capacity(self.pieces.len());
@@ -1862,102 +1903,75 @@ impl PublishedValue {
             if scratch.leaves.len() != n || new_rows.len() != n {
                 return Ok(None);
             }
-            let (old_rows, mid) = (midpoint(&band.rows), midpoint(&new_rows));
-            // ‖ΔL‖₁: the largest row ℓ¹ norm of the off-diagonal change.
-            let mut change_norm = 0.0_f64;
-            for i in 0..n {
-                let mut row: BTreeMap<usize, f64> = BTreeMap::new();
-                for entry in mid.row_start[i]..mid.row_start[i + 1] {
-                    *row.entry(mid.column[entry]).or_insert(0.0) += mid.rate[entry];
-                }
-                for entry in old_rows.row_start[i]..old_rows.row_start[i + 1] {
-                    *row.entry(old_rows.column[entry]).or_insert(0.0) -= old_rows.rate[entry];
-                }
-                change_norm = change_norm.max(row.values().map(|value| value.abs()).sum::<f64>());
-            }
-            let forcing = |values: &[f64], available: &[bool]| -> Vec<f64> {
-                (0..n).map(|i| {
-                    if !available[i] || mid.status[i] != RowStatus::Built {
-                        return 0.0;
-                    }
-                    let mut sum = mid.reward[i].midpoint() - old_rows.reward[i].midpoint();
-                    for entry in mid.row_start[i]..mid.row_start[i + 1] {
-                        sum += mid.rate[entry] * (values[mid.column[entry]] - values[i]);
-                    }
-                    for entry in old_rows.row_start[i]..old_rows.row_start[i + 1] {
-                        sum -= old_rows.rate[entry] * (values[old_rows.column[entry]] - values[i]);
-                    }
-                    sum
-                }).collect()
-            };
+            let mid = midpoint(&new_rows);
             let mut memo = super::value::ReductionMemo::default();
             for piece in self.pieces.iter().filter(|piece| piece.start_ns >= band.start_ns && piece.end_ns <= band.end_ns) {
                 let before = work.remaining();
-                // A settlement at the piece's end (in the band's (start, end]):
-                // δV(t⁻) = J δV(t⁺) + Δr, J the same normalized law.
-                for (new, old) in calendar.iter().zip(&published)
-                    .filter(|(new, _)| new.at_ns == piece.end_ns && new.at_ns > band.start_ns && new.at_ns <= band.end_ns)
+                // The new Funding jump at the piece's end, on V_new.
+                for settlement in calendar.iter()
+                    .filter(|settlement| settlement.at_ns == piece.end_ns && settlement.at_ns > band.start_ns && settlement.at_ns <= band.end_ns)
                 {
-                    let jump = |rate: f64| funding_jump(&rows_points, inputs.contract, Interval::point(rate), inputs.economics.constraints);
-                    let ((new_cash, successors), (old_cash, _)) = (jump(new.point_rate)?, jump(old.point_rate)?);
-                    let change: Vec<Interval> = new_cash.iter().zip(&old_cash).map(|(a, b)| {
-                        if a.lower.is_finite() && a.upper.is_finite() && b.lower.is_finite() && b.upper.is_finite() {
-                            Interval::point(a.midpoint() - b.midpoint())
-                        } else {
-                            Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY }
-                        }
-                    }).collect();
-                    let jumped = calendar_jump(&delta.centered(), 0, &CalendarJump { reward: &change, successors: &successors })?;
-                    delta = Terminal { values: jumped.values, available: jumped.available, span_error: jumped.span_error, enclosure: delta.enclosure };
+                    let (cash, successors) = funding_jump(&rows_points, inputs.contract, Interval::point(settlement.point_rate), inputs.economics.constraints)?;
+                    let jumped = calendar_jump(&after.centered(), 0, &CalendarJump { reward: &cash, successors: &successors })?;
+                    // Its arithmetic beyond the carried error (non-expansive).
+                    certificate += (jumped.span_error - after.span_error).max(0.0);
+                    after = Terminal { values: jumped.values, available: jumped.available, span_error: 0.0, enclosure: after.enclosure };
                 }
                 let old_nodes = &piece.values.nodes;
-                let available: Vec<bool> = (0..n).map(|i| piece.values.available[i] && delta.available[i]).collect();
+                let available: Vec<bool> = (0..n).map(|i| piece.values.available[i] && after.available[i]).collect();
                 if available.iter().all(|a| !a) {
                     return Ok(None);
                 }
+                // δ at the piece's start (remaining 0): V_new there minus Ṽ.
+                let mut delta: Vec<f64> = (0..n).map(|i| if available[i] { after.values[i] - old_nodes[0].values[i] } else { 0.0 }).collect();
                 let mut nodes = Vec::with_capacity(old_nodes.len());
-                let combine = |old: &NodeValue, delta: &Terminal| NodeValue {
-                    seconds: old.seconds,
-                    values: old.values.iter().zip(&delta.values).map(|(a, b)| a + b).collect(),
-                    span_error: (old.span_error + delta.span_error) * (1.0 + 4.0 * EPS),
-                };
-                nodes.push(combine(&old_nodes[0], &delta));
+                let combine = |old: &NodeValue, delta: &[f64]| -> Vec<f64> { old.values.iter().zip(delta).map(|(a, b)| a + b).collect() };
+                nodes.push(NodeValue { seconds: old_nodes[0].seconds, values: combine(&old_nodes[0], &delta), span_error: 0.0 });
                 for k in 0..old_nodes.len() - 1 {
                     let (from, to) = (&old_nodes[k], &old_nodes[k + 1]);
                     let width = to.seconds - from.seconds;
-                    let start_forcing = forcing(&from.values, &available);
-                    let end_forcing = forcing(&to.values, &available);
-                    let variation = super::value::span_of(
-                        &end_forcing.iter().zip(&start_forcing).map(|(a, b)| a - b).collect::<Vec<_>>(), &available,
-                    ) + 2.0 * change_norm * (from.span_error.max(to.span_error) + piece.interpolation_error);
+                    // R_new on the interval, held at its start.
+                    let slope: Vec<f64> = from.values.iter().zip(&to.values).map(|(a, b)| (b - a) / width).collect();
+                    let forcing: Vec<f64> = (0..n).map(|i| {
+                        if !available[i] {
+                            return 0.0;
+                        }
+                        let mut sum = mid.reward[i].midpoint() - slope[i];
+                        for entry in mid.row_start[i]..mid.row_start[i + 1] {
+                            sum += mid.rate[entry] * (from.values[mid.column[entry]] - from.values[i]);
+                        }
+                        sum
+                    }).collect();
                     let mut rows = mid.clone();
-                    rows.reward = start_forcing.iter().map(|&value| Interval::point(value)).collect();
+                    rows.reward = forcing.iter().map(|&value| Interval::point(value)).collect();
                     let step = [0.0, width];
                     let solved = super::value::evaluate_with(&Segment {
-                        rows: &rows, terminal: &delta.values, terminal_span_error: delta.span_error,
+                        rows: &rows, terminal: &delta, terminal_span_error: 0.0,
                         terminal_available: Some(&available), nodes: &step, budget: inputs.budget,
                     }, &mut memo, work)?;
-                    let end = solved.nodes.last().ok_or("missing increment node")?;
-                    delta = Terminal {
-                        values: end.values.clone(), available: solved.available.clone(),
-                        span_error: (end.span_error + width * variation) * (1.0 + 4.0 * EPS), enclosure: delta.enclosure,
-                    };
-                    let node = combine(to, &delta);
+                    delta = solved.nodes.last().ok_or("missing increment node")?.values.clone();
+                    nodes.push(NodeValue { seconds: to.seconds, values: combine(to, &delta), span_error: 0.0 });
+                }
+                // The certificate: the full-equation residual of V̂_new.
+                let bounds = residual_bounds(&mid, &nodes, &available, certificate);
+                for (node, bound) in nodes.iter_mut().zip(&bounds) {
+                    node.span_error = *bound;
                     if !(node.span_error <= inputs.budget) {
                         return Ok(None);
                     }
-                    nodes.push(node);
                 }
+                certificate = *bounds.last().ok_or("missing certificate")?;
+                let last = nodes.last().ok_or("missing piece start")?;
+                after = Terminal { values: last.values.clone(), available: available.clone(), span_error: 0.0, enclosure: after.enclosure };
                 let values = CenteredValues {
-                    available: (0..n).map(|i| available[i] && delta.available[i]).collect(), nodes,
+                    available, nodes,
                     reduction: super::value::ReductionOutcome::Refused(super::value::ReductionRefusal::NotApplicable),
                 };
-                let terminal_values: Vec<f64> = values.nodes[0].values.clone();
                 let spacing = values.nodes.windows(2).map(|pair| pair[1].seconds - pair[0].seconds).fold(0.0, f64::max);
-                let interpolation_error = interpolation_span_error(&mid, &terminal_values, spacing, &closed(&mid, &values.available))?;
+                let interpolation_error = interpolation_span_error(&mid, &values.nodes[0].values, spacing, &closed(&mid, &values.available))?;
                 pieces.push(PublishedPiece {
                     start_ns: piece.start_ns, end_ns: piece.end_ns, values, interpolation_error,
-                    enclosure: piece.enclosure + delta.enclosure, solve_work: before.saturating_sub(work.remaining()),
+                    enclosure: piece.enclosure + switched.enclosure, solve_work: before.saturating_sub(work.remaining()),
                 });
             }
             bands.push(Band { rows: new_rows, ..band.clone() });
@@ -2331,6 +2345,66 @@ mod tests {
     use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
     use crate::control::value::tests::chain;
+
+    /// The compatible increment corrects the old approximation Ṽ: δV solves
+    /// δV' = L_new δV + R_new with R_new = b_new + L_new Ṽ − ∂Ṽ (held at each
+    /// strip interval's start), and V̂_new = Ṽ + δV carries the certificate
+    /// of a full release, the full-equation residual bound on the new rows.
+    /// It agrees with a direct solve of the new chain within that bound
+    /// (plus the direct solve's own error) at every node.
+    #[test]
+    fn incremental_value_matches_the_full_new_solve_within_its_residual_certificate() {
+        let old = chain(3, &[(0, 1, 1.0), (1, 2, 0.5), (2, 0, 2.0), (0, 2, 0.3)], &[0.2, 1.0, -0.4]);
+        let new = chain(3, &[(0, 1, 1.1), (1, 2, 0.5), (2, 0, 1.9), (0, 2, 0.3)], &[0.21, 1.0, -0.38]);
+        let terminal = [0.0, 1.0, 0.0];
+        let grid: Vec<f64> = (0..=40).map(|k| f64::from(k) * 0.25).collect();
+        let solve = |rows: &JointRows, terminal: &[f64], nodes: &[f64]| evaluate(&Segment {
+            rows, terminal, terminal_span_error: 0.0, terminal_available: None, nodes, budget: 1e-9,
+        }, &mut usize::MAX.clone()).unwrap();
+        let approximation = solve(&old, &terminal, &grid);
+        let direct = solve(&new, &terminal, &grid);
+        let mut delta = vec![0.0; 3];
+        let mut nodes = vec![NodeValue { seconds: 0.0, values: approximation.nodes[0].values.clone(), span_error: 0.0 }];
+        for pair in approximation.nodes.windows(2) {
+            let width = pair[1].seconds - pair[0].seconds;
+            let mut rows = new.clone();
+            rows.reward = (0..3).map(|i| {
+                let mut sum = new.reward[i].midpoint() - (pair[1].values[i] - pair[0].values[i]) / width;
+                for e in new.row_start[i]..new.row_start[i + 1] {
+                    sum += new.rate[e] * (pair[0].values[new.column[e]] - pair[0].values[i]);
+                }
+                Interval::point(sum)
+            }).collect();
+            delta = solve(&rows, &delta, &[0.0, width]).nodes[1].values.clone();
+            nodes.push(NodeValue {
+                seconds: pair[1].seconds, values: pair[1].values.iter().zip(&delta).map(|(a, b)| a + b).collect(), span_error: 0.0,
+            });
+        }
+        let certificate = residual_bounds(&new, &nodes, &[true; 3], 0.0);
+        for ((node, bound), truth) in nodes.iter().zip(&certificate).zip(&direct.nodes) {
+            for i in 0..3 {
+                let gap = (node.values[i] - node.values[0]) - (truth.values[i] - truth.values[0]);
+                assert!(gap.abs() <= bound + truth.span_error, "s={} row {i}: {gap} > {bound}", node.seconds);
+            }
+        }
+    }
+
+    /// A calendar that no longer maps onto the release (a settlement added
+    /// or dropped, a window moved) is not extended: the incremental path
+    /// refuses and the full release runs. A different forecast rate alone
+    /// keeps the mapping (its cash enters the jump).
+    #[test]
+    fn an_incremental_release_refuses_a_changed_calendar() {
+        let settlement = |at_ns: u64, window_ns: u64, rate: f64| FundingSettlement {
+            at_ns, window_ns, rate: Interval::point(rate), point_rate: rate,
+        };
+        let published = [settlement(8, 8, 1e-4), settlement(16, 8, 1e-4)];
+        assert!(same_calendar(&published, &[settlement(8, 8, 2e-4), settlement(16, 8, -1e-4)]));
+        assert!(!same_calendar(&published, &[settlement(8, 8, 1e-4)]));
+        assert!(!same_calendar(&published, &[settlement(8, 8, 1e-4), settlement(16, 4, 1e-4)]));
+        assert!(!same_calendar(&published, &[settlement(8, 8, 1e-4), settlement(12, 8, 1e-4)]));
+        assert!(!same_calendar(&published, &[settlement(8, 8, 1e-4), settlement(16, 8, 1e-4), settlement(24, 8, 1e-4)]));
+    }
 
     /// One band [0, 10 s) on two rows (0 flat, 1 holding inventory) with
     /// G = 0 at its end, published on a 1 s node grid.
