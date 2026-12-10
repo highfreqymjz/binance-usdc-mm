@@ -5008,9 +5008,6 @@ pub(super) struct LearnerState {
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_zero_time_observation: Option<ZeroTimeObservation>,
     constraints: Option<OperatingConstraints>,
-    /// The authorization `constraints` was derived from.
-    #[serde(skip)]
-    constraints_of: Option<mm_core::risk::OperatingAuthorization>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
     /// The predecessor's evidence these statistics began from, once
@@ -5028,7 +5025,6 @@ impl LearnerState {
         self.position = None;
         self.previous = None;
         self.constraints = None;
-        self.constraints_of = None;
         self.terminal_disposal = None;
         self.last_refusal = None;
         self.imported = Some(record);
@@ -5326,19 +5322,13 @@ impl LearnerState {
         self.previous = Some((sequence, hash));
         self.statistics.observe(before, after, event);
         if let Some(authorization) = authorization {
-            // The owner's approved weights, never moved here: derived once
-            // per loaded authorization. A relative preference has no W*
-            // wired yet, so it stays Unknown.
-            if self.constraints_of.as_ref() != Some(authorization) {
-                self.constraints_of = Some(*authorization);
-                self.constraints = match authorization.constraints(None) {
-                    Ok(constraints) => Some(constraints),
-                    Err(reason) => {
-                        self.last_refusal = Some(reason);
-                        None
-                    }
-                };
-            }
+            self.constraints = match after.operating_constraints(authorization) {
+                Ok(constraints) => Some(constraints),
+                Err(reason) => {
+                    self.last_refusal = Some(reason);
+                    None
+                }
+            };
             if let Err(reason) = self.windows.observe(before, after, event, money_scale) {
                 self.windows.interrupt();
                 self.last_refusal = Some(reason);

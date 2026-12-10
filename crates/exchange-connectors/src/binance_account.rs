@@ -456,7 +456,7 @@ mod capital_rig_tests {
     //! Mark 101 needs 101 of margin. Every amount is a test fixture, not a
     //! production authorization.
     use crate::engine_rig::{MARKET_MS, Rig, RigResult, mandate};
-    use mm_core::risk::{CapitalAuthorization, RiskMandate};
+    use mm_core::risk::RiskMandate;
 
     const RECONCILED_NS: u64 = 1_044_000_000;
     const HEALTH_NS: u64 = 1_045_000_000;
@@ -466,7 +466,8 @@ mod capital_rig_tests {
     /// the Mark 101, under `mandate`.
     fn funded(name: &str, mandate: RiskMandate, equity: i128, free: i128) -> RigResult<Rig> {
         let mut rig = Rig::with_mandate(name, mandate)?;
-        rig.standard_market()?;
+        let now = rig.standard_market()?;
+        rig.cash(MARKET_MS + 50, "DEPOSIT", &equity.to_string(), &equity.to_string(), now + 1_000_000)?;
         let cash = rig.engine.state().ledger.cash_product_atoms;
         let report = rig.reconcile_private(RECONCILED_NS - 500_000, RECONCILED_NS, 0, cash)?;
         assert!(report.issues.is_empty(), "{:?}", report.issues);
@@ -481,48 +482,32 @@ mod capital_rig_tests {
         Ok(*lattice.end())
     }
 
-    /// The funded domain follows the capital basis: account equity 1000
-    /// funds ⌊1000/101⌋ = 9 lots; a dedicated 505 caps it at 5 although the
-    /// account holds 1000; protected equity 101 inside that dedication
-    /// leaves 404 → 4; free margin 303 binds at 3 whatever the equity.
     #[test]
-    fn the_capital_basis_and_protection_bound_the_funded_domain() -> RigResult {
+    fn live_equity_and_protected_funds_bound_the_funded_domain() -> RigResult {
         assert_eq!(funded_lots(&funded("equity", mandate(), 1_000, 1_000)?)?, 9);
-        let dedicated = RiskMandate { capital_authorization: CapitalAuthorization::DedicatedAmount(505), ..mandate() };
-        assert_eq!(funded_lots(&funded("dedicated", dedicated.clone(), 1_000, 1_000)?)?, 5);
-        let protected = RiskMandate {
-            protected_product_atoms: 101, loss_reference_equity_product_atoms: 200, ..dedicated
-        };
-        assert_eq!(funded_lots(&funded("protected", protected, 1_000, 1_000)?)?, 4);
+        assert_eq!(funded_lots(&funded("lower-equity", mandate(), 505, 505)?)?, 5);
+        let protected = RiskMandate { protected_product_atoms: 101, ..mandate() };
+        assert_eq!(funded_lots(&funded("protected", protected, 505, 505)?)?, 4);
         assert_eq!(funded_lots(&funded("free", mandate(), 1_000, 303)?)?, 3);
         Ok(())
     }
 
-    /// Consumed loss ratchets and is never replenished: a Funding cost of
-    /// 15 against the maximum loss 10 consumes 15 and latches the budget
-    /// halt; a deposit of 100 (capital, not trading wealth) and a later
-    /// Funding receipt of 20 leave the consumed loss at 15.
     #[test]
-    fn a_deposit_or_later_gain_does_not_restore_consumed_loss() -> RigResult {
-        let mut rig = funded("loss", mandate(), 1_000, 1_000)?;
-        assert_eq!(rig.engine.state().safety.consumed_loss, 0);
-        let mut clock = NOW_NS;
-        let mut step = |rig: &mut Rig, reason: &str, wallet: &str, change: &str| -> RigResult {
-            clock += 10_000_000;
-            rig.cash(MARKET_MS + clock / 1_000_000, reason, wallet, change, clock)?;
-            let cash = rig.engine.state().ledger.cash_product_atoms;
-            rig.reconcile_private(clock + 1_000_000, clock + 2_000_000, 0, cash)?;
-            rig.account_health(clock + 3_000_000, 1_000_000_000, 101, 1_000, 1_000, None)?;
-            Ok(())
+    fn relative_risk_reads_operating_equity_at_the_core_cut() -> RigResult {
+        use mm_core::risk::{OperatingAuthorization, RiskPreference};
+        let authorization = OperatingAuthorization {
+            risk_preference: RiskPreference::Relative { gamma: 2.0 },
+            request_price: 1.0,
+            capital_seconds_price: 0.5,
+            operating_stress: None,
         };
-        step(&mut rig, "FUNDING_FEE", "985", "-15")?;
-        assert_eq!(rig.engine.state().safety.consumed_loss, 15);
-        assert!(rig.engine.state().halted.contains("risk_budget_exceeded"));
-        step(&mut rig, "DEPOSIT", "1085", "100")?;
-        assert_eq!(rig.engine.state().safety.consumed_loss, 15);
-        step(&mut rig, "FUNDING_FEE", "1105", "20")?;
-        assert_eq!(rig.engine.state().safety.consumed_loss, 15);
-        assert!(rig.engine.state().check_risk(clock + 3_500_000).is_err());
+        let mandate = RiskMandate { protected_product_atoms: 100, ..mandate() };
+        let low = funded("relative-low", mandate.clone(), 300, 300)?;
+        let high = funded("relative-high", mandate, 500, 500)?;
+        let low = low.engine.state().operating_constraints(&authorization)?;
+        let high = high.engine.state().operating_constraints(&authorization)?;
+        assert!((low.running_risk / high.running_risk - 2.0).abs() < 1e-12);
+        assert_eq!(low.resources, high.resources);
         Ok(())
     }
 
@@ -563,36 +548,7 @@ mod capital_rig_tests {
         Ok(())
     }
 
-    /// The authorized stress loss limit is part of the legal domain of the
-    /// decision: the live legal check (`check_live_plan` →
-    /// `check_risk_at`) refuses each plan whose stressed exposure passes the
-    /// limit, and the candidate is omitted with that reason. A
-    /// 10% Mark move at 101 is ⌈10.1⌉ = 11 atoms: a buy at 100 loses 10 per
-    /// lot at the stressed Mark 90 (a sell at 102 loses 10 at 112), above
-    /// the limit 5. The control is the same quoting rig without the
-    /// scenario, whose decision selects its Posts.
-    #[test]
-    fn the_stress_loss_limit_refuses_quotes_it_cannot_cover() -> RigResult {
-        use mm_core::joint::control::Action;
-        let decide = |rig: &Rig, now: u64| -> RigResult<mm_core::engine::DecisionRecord> {
-            let (state, cut) = rig.engine.shared_cut()?;
-            Ok(state.decide(now, cut, |_| Ok(()))?)
-        };
-        let posts = |record: &mm_core::engine::DecisionRecord| record.plan.commands.iter()
-            .filter(|command| matches!(command.action, Action::Post { .. })).count();
-        let (free, _, now) = crate::engine_rig::quoting_rig("stress-free")?;
-        assert!(posts(&decide(&free, now)?) > 0, "without a stress scenario the rig quotes");
-        let (stressed, _, now) = crate::engine_rig::quoting_rig_with("stress-bound", |mandate| {
-            mandate.operating.as_mut().expect("quoting authorization").operating_stress =
-                Some(mm_core::risk::OperatingStress { price_move_bps: 1_000, maximum_incremental_loss_product_atoms: 5 });
-        })?;
-        let record = decide(&stressed, now)?;
-        assert_eq!(posts(&record), 0, "{:?}", record.plan.commands);
-        assert!(record.decision.omissions.iter()
-            .any(|omission| omission.reason().contains("contingent loss exceeds authorized resources")),
-            "{:?}", record.decision.omissions.iter().map(|omission| omission.reason()).collect::<Vec<_>>());
-        Ok(())
-    }
+
 }
 
 /// "Switching the command protocol does not change the account's rules"

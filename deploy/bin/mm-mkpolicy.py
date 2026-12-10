@@ -6,6 +6,7 @@ usage: mm-mkpolicy.py --from-config OLD_INSTANCE/config.json
                       --operating-start-not-before-ns START
                       --expires-ns T --disposal-cutoff-ns T_G
                       --account-product-access-confirmed
+                      --dedicated-account-equity-confirmed
                       --command-key ed25519|hmac
                       --out POLICY.json
 
@@ -13,21 +14,10 @@ usage: mm-mkpolicy.py --from-config OLD_INSTANCE/config.json
 API key (preferred: the ws-fapi command connection logs on once with
 session.logon); hmac only without one. No key is created, changed or read.
 
-A fresh instance starts with an empty Core WAL; the capital, loss anchor,
-leverage, margin, exit and operating authorization stay exactly as reviewed.
-An operating authorization of the retired multiplier controller is written in
-the current structure (absolute mu = its initial risk multiplier, both nu
-weights 0, no relative gamma); its capital and request rate limits and its
-review_seconds (removed by #727) are not carried, and the tool asks the
-maintainer to confirm the hard limits.
-Only the deployment identity, the operating start and the operating and
-disposal deadlines (deploy/README.md "Execution 启动授权文件")
-are new; all three times are absolute nanoseconds given by the approver: this
-tool derives no time, amount or rate. The old WAL retains consumed-loss
-evidence. Before activation, reconcile used authorization and prove that the
-new configuration preserves the remaining allowance, or obtain explicitly
-approved replacement authorization (docs/OPERATIONS.md). The result is the
---live-policy input of mm-mkconfig.py, which checks the actual account.
+A fresh instance uses dedicated-account operating equity and an empty WAL.
+The previous release retains its historical accounting and recovery semantics.
+Supply the approved operating start, T and T_g in absolute nanoseconds.
+The output supplies --live-policy to mm-mkconfig.py for live account checks.
 
 The source config is read only. Credentials are never read: they live in
 /etc/mm/INSTANCE.env, not in the config.
@@ -61,16 +51,6 @@ def unique_object(pairs):
     return value
 
 
-# Operating fields of the retired multiplier controller (#714). They are not
-# carried; `capital_limit` and `request_rate_limit` were rates the controller
-# priced, not hard limits, and leave the policy with it.
-RETIRED_OPERATING = ("minimum_profit_rate", "running_risk_rate_limit", "request_rate_limit",
-                     "capital_limit", "risk_multiplier_step", "request_multiplier_step",
-                     "capital_multiplier_step", "risk_multiplier_cap", "request_multiplier_cap",
-                     "capital_multiplier_cap", "maximum_multiplier_step", "signal_noise_floor",
-                     "initial_risk_multiplier", "evidence_window_seconds",
-                     # #727: the review horizon left the authorization (not a weight).
-                     "review_seconds")
 CURRENT_OPERATING = ("risk_preference", "request_price", "capital_seconds_price",
                      "operating_stress")
 
@@ -82,25 +62,8 @@ def finite_weight(value, name):
     return float(value)
 
 
-def capital_note(mandate):
-    """Where the authorized capital sits: mandate.capital_authorization."""
-    capital = mandate.get("capital_authorization")
-    if isinstance(capital, dict) and capital.get("basis") == "dedicated_amount":
-        meaning = "a dedicated cap of %r product atoms" % capital.get("limit_product_atoms")
-    elif isinstance(capital, dict) and capital.get("basis") == "account_equity":
-        meaning = "account_equity: no dedicated cap, operating capital follows reconciled account equity"
-    else:
-        meaning = "unrecognized"
-    return "mandate.capital_authorization = %s (%s)" % (json.dumps(capital, sort_keys=True), meaning)
-
-
-def operating_from(old, mandate, notes):
-    """The operating authorization in the current structure (final design §2:
-    r = D_X - mu R_X - nu_req c_req - nu_cap c_cap). A source already in that
-    structure is carried unchanged. A source of the retired multiplier
-    controller becomes an absolute mu equal to its approved initial risk
-    multiplier, with both nu weights zero: no relative gamma is generated and
-    no authorized number is changed."""
+def operating_from(old, notes):
+    """Carry only explicitly recorded preference and resource weights."""
     if not isinstance(old, dict):
         raise Refused("source operating authorization is not an object")
     if "risk_preference" in old:
@@ -122,28 +85,13 @@ def operating_from(old, mandate, notes):
             raise Refused("source risk_preference has an unknown basis")
         finite_weight(old.get("request_price"), "request_price")
         finite_weight(old.get("capital_seconds_price"), "capital_seconds_price")
-        return dict(old)
-    unknown = sorted(set(old) - set(RETIRED_OPERATING) - set(CURRENT_OPERATING))
-    if unknown:
-        raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
-    mu = finite_weight(old.get("initial_risk_multiplier"), "initial_risk_multiplier (mu)")
-    operating = {
-        "risk_preference": {"basis": "absolute", "mu": mu},
-        "request_price": 0.0,
-        "capital_seconds_price": 0.0,
-    }
-    if old.get("operating_stress") is not None:
-        operating["operating_stress"] = old["operating_stress"]
-    dropped = {key: old[key] for key in ("capital_limit", "request_rate_limit") if key in old}
-    notes.append("operating authorization converted from the retired multiplier controller: "
-                 "mu = initial_risk_multiplier = %r, request_price = 0, capital_seconds_price = 0"
-                 % mu)
-    notes.append("not carried (controller rates, not hard limits): %s. The maintainer must "
-                 "confirm that the authorized capital (50 USDC) is bounded by a hard limit: %s; "
-                 "mandate.maximum_loss_product_atoms = %r; mandate.protected_product_atoms = %r"
-                 % (json.dumps(dropped, sort_keys=True), capital_note(mandate),
-                    mandate.get("maximum_loss_product_atoms"), mandate.get("protected_product_atoms")))
-    return operating
+        if old.get("operating_stress") is not None:
+            stress = dict(old["operating_stress"])
+            stress.pop("maximum_incremental_loss_product_atoms", None)
+            old["operating_stress"] = stress
+        return old
+    raise Refused("source must record approved risk_preference, request_price and capital_seconds_price")
+
 
 
 def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, command_key, notes=None):
@@ -161,7 +109,11 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, command_key
     if not time.time_ns() <= start_ns < expires_ns <= cutoff_ns <= U64:
         raise Refused("times must satisfy now <= start < T <= T_g")
     notes = [] if notes is None else notes
-    mandate["operating"] = operating_from(mandate["operating"], mandate, notes)
+    for field in ("maximum_loss_product_atoms", "loss_reference_equity_product_atoms",
+                  "max_absolute_quantity_atoms", "max_gross_quantity_atoms"):
+        mandate.pop(field, None)
+    mandate["capital_authorization"] = "dedicated_account_equity"
+    mandate["operating"] = operating_from(mandate["operating"], notes)
     mandate["operating_start_not_before_ns"] = start_ns
     mandate["expires_ns"] = expires_ns
     mandate["disposal_cutoff_ns"] = cutoff_ns
@@ -170,7 +122,8 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, command_key
         "account": contract["identity"]["account"],
         "account_inception_ms": config["execution"]["recovery"]["inception_ms"],
         "account_product_access_confirmed": True,
-        "account_policy": contract["account_policy"],
+        "account_policy": {"leverage": 5, "margin_mode": "isolated",
+                           "position_mode": "one_way", "auto_add_margin": False},
         "capabilities": contract["capabilities"],
         "mandate": mandate,
         "money_decimals": contract["money_decimals"],
@@ -188,6 +141,7 @@ def main(argv=None):
     ap.add_argument("--expires-ns", required=True, type=int)
     ap.add_argument("--disposal-cutoff-ns", required=True, type=int)
     ap.add_argument("--account-product-access-confirmed", action="store_true")
+    ap.add_argument("--dedicated-account-equity-confirmed", action="store_true")
     # The key type the ws-fapi command connection signs with (a type only;
     # the key itself is provisioned in the instance environment).
     # Selection (final design R4 closing line 12): an already authorized
@@ -203,6 +157,8 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     try:
+        if not a.dedicated_account_equity_confirmed:
+            raise Refused("the approver must designate the account's equity for SOLUSDC")
         if not a.account_product_access_confirmed:
             raise Refused("the approver must confirm account product access again")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", a.deployment):

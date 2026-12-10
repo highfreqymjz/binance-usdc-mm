@@ -274,29 +274,14 @@ impl Safety {
                     < self.policy.countdown_ms - self.policy.delivery_budget_ms
         })
     }
-    pub fn check_budget(&self, mandate: &crate::risk::RiskMandate) -> Result<()> {
-        self.check_budget_with_loss(mandate, 0, 0)
-    }
-    pub(crate) fn check_budget_with_loss(
-        &self,
-        mandate: &crate::risk::RiskMandate,
-        observed_loss: i128,
-        contingent_loss: i128,
-    ) -> Result<()> {
+    pub(crate) fn check_margin(&self) -> Result<()> {
         let h = self.health.as_ref().ok_or("missing account risk evidence")?;
-        let loss = self.consumed_loss.max(observed_loss)
-            .checked_add(contingent_loss)
-            .ok_or("loss reservation overflow")?;
-        if loss > mandate.maximum_loss_product_atoms
-            || h.free_margin < 0
+        if h.free_margin < 0
             || h.maintenance_and_exit.is_some_and(|required| h.isolated_equity < required)
         {
             return Err(format!(
-                "shared loss/margin budget exceeded: loss {loss}/{} free margin {} isolated equity {}/{:?}",
-                mandate.maximum_loss_product_atoms,
-                h.free_margin,
-                h.isolated_equity,
-                h.maintenance_and_exit,
+                "margin insufficient: free margin {} isolated equity {}/{:?}",
+                h.free_margin, h.isolated_equity, h.maintenance_and_exit,
             ));
         }
         Ok(())

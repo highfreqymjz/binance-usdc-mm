@@ -532,9 +532,8 @@ mod tests {
                 "maintenance": []
             },
             "mandate": {
-                "loss_reference_equity_product_atoms": 100,
-                "capital_authorization": CapitalAuthorization::AccountEquity,
-                "protected_product_atoms": 0, "maximum_loss_product_atoms": 10,
+                "capital_authorization": CapitalAuthorization::DedicatedAccountEquity,
+                "protected_product_atoms": 0,
                 "provenance": "report test",
                 "expires_ns": null, "quote_sides": null, "exit_policy": null
             },

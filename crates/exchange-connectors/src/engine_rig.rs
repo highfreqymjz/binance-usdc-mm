@@ -14,23 +14,17 @@ pub(crate) const SYMBOL: &str = "TESTUSDC";
 /// A complete, valid test authorization for the rig's contract
 /// (`RiskMandate::complete`): T and T_g set, both sides quoted, gross from
 /// account resources, an exit policy; account-equity capital with loss
-/// reference 100, nothing protected, maximum loss 10 (money atoms), and no
-/// operating authorization (`Rig::with_mandate` sets one). Test fixture
-/// constants, not production values.
+/// Dedicated-account authorization for the in-process fixtures.
 pub(crate) fn mandate() -> mm_core::risk::RiskMandate {
     mm_core::risk::RiskMandate {
-        loss_reference_equity_product_atoms: 100,
-        capital_authorization: mm_core::risk::CapitalAuthorization::AccountEquity,
+        capital_authorization: mm_core::risk::CapitalAuthorization::DedicatedAccountEquity,
         protected_product_atoms: 0,
-        maximum_loss_product_atoms: 10,
         operating: None,
         operating_start_not_before_ns: None,
-        max_absolute_quantity_atoms: None,
         provenance: "engine rig".into(),
         expires_ns: Some(1_000_000_000_000_000_000),
         disposal_cutoff_ns: Some(1_000_000_000_000_000_000),
         quote_sides: Some(mm_core::risk::QuoteSides { bid: true, ask: true }),
-        max_gross_quantity_atoms: mm_core::risk::GrossQuantityLimit::AccountResources,
         exit_policy: Some("authorized reduce-only disposal".into()),
     }
 }
@@ -96,10 +90,7 @@ impl Rig {
         Self::with_mandate(name, mandate())
     }
 
-    /// A rig under `mandate` (capital basis, protected equity, maximum
-    /// loss, loss reference, operating authorization with its stress, …),
-    /// e.g. `Rig::with_mandate("cap", RiskMandate { capital_authorization:
-    /// DedicatedAmount(60), ..mandate() })`.
+    /// A rig under the supplied operating mandate.
     pub(crate) fn with_mandate(name: &str, mandate: mm_core::risk::RiskMandate) -> RigResult<Self> {
         Self::with_config(name, config_with(mandate)?)
     }
@@ -390,11 +381,6 @@ pub(crate) fn quoting_rig_with(
     let mut mandate = mandate();
     mandate.expires_ns = Some(600_000_000_000);
     mandate.disposal_cutoff_ns = Some(900_000_000_000);
-    // A small net inventory cap keeps the funded lattice (−3..=3 lots) and
-    // the release solve small (test fixture constant). Disposals of more
-    // than one lot reach the touch-limit fills across levels (#817): the
-    // two-sided, partial-fill and in-flight tests verify them end to end.
-    mandate.max_absolute_quantity_atoms = Some(3);
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {
         risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
         request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,

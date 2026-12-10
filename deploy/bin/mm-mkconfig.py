@@ -451,8 +451,9 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     if policy["account_product_access_confirmed"] is not True:
         raise Refused("account product eligibility must be confirmed")
     mandate = policy["mandate"]
-    if not mandate.get("operating"):
-        raise Refused("missing Live risk mandate")
+    if (args.symbol != "SOLUSDC" or mandate.get("capital_authorization") != "dedicated_account_equity"
+            or not mandate.get("operating")):
+        raise Refused("Live expects SOLUSDC and a dedicated account equity mandate")
     end = mandate.get("expires_ns")
     cutoff = mandate.get("disposal_cutoff_ns")
     if type(end) is not int or type(cutoff) is not int or not time.time_ns() < end <= cutoff <= U64:
@@ -477,8 +478,8 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     auto_add = observed.get("isAutoAddMargin")
     if observed.get("marginType") != "ISOLATED" or not (auto_add is False or auto_add == "false"):
         raise Refused("Live requires isolated margin with automatic margin addition disabled")
-    if type(observed.get("leverage")) is not int or observed["leverage"] <= 0:
-        raise Refused("account leverage missing")
+    if type(observed.get("leverage")) is not int or observed["leverage"] != 5:
+        raise Refused("SOLUSDC account leverage must be 5")
     observed_policy = {"leverage": observed["leverage"], "margin_mode": "isolated",
                        "position_mode": "one_way", "auto_add_margin": False}
     if observed_policy != policy["account_policy"]:
@@ -491,7 +492,7 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     contract = {key: policy[key] for key in ("money_decimals", "account_policy", "capabilities")}
     contract.update(
         identity={"venue": args.venue, "instrument": args.symbol, "account": policy["account"],
-                  **identity, "rules_version": 1, "model_version": 1, "mandate_version": 1},
+                  **identity, "rules_version": 1, "model_version": 1, "mandate_version": 2},
         limits=dict(rules, version=1),
         market_limits=dict(market_rules, version=1) if market_rules is not None else None,
         multiplier_numerator=multiplier[0], multiplier_denominator=multiplier[1],
