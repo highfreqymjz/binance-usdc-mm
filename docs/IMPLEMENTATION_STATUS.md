@@ -1,12 +1,13 @@
 # R4 实施交接、顺序与验收（2026-12-09 UTC）
 
-唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本轮基线为 `95e1f1bc057b9b0da5aed0a37ad3f6fb7f364d6a`，下面的更新为未提交工作树代码。按维护者要求，本轮未运行测试或编译。源码接线核对与 `git diff --check` 已执行，不能据此认定构建、数学验收或目标机性能通过。所有工作包仍为 NotVerified。
+唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以下面「当前交接」为准：main 上的代码均已合并并通过 `cargo check --workspace --all-features --all-targets`；按维护者要求未运行测试，数学验收、协议验收与目标机性能仍为 NotVerified。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
 ## 当前交接（2026-12-09，main `6c3141f7`）
 - R4 最终审计（r4-reviews/r4-final-audit.md）列出的缺口已全部以 PR 关闭并合并：跨市场参考流删除（#850）、搜索顺序与上一赢家（#852/#853）、参考策略深档（#857/#867/#868）、数量精确断点（#861）、无界成交量尾部 Bin(V,p(V))（#851）、相位断点 k=1..n（#854）、REST 审计与账户/持仓读走 WS（#856）、报告 markout/盯市对照/私有延迟（#859）、无来源常数（#858/#862/#863/#864/#866）、数据驱动标记分桶与 trade_lots（#872）、Jeffreys 尾部成功率（#873）、得分增益按遗忘衰减（#874）、深度不平衡档数 L 数据驱动并删除 imbalance_levels（#875/#876）、撤单删失按交易时间归属（#869）、Mark 基差量化到价格原子（#860，支撑只取决于原子范围，保证金逐位不变）。
 - 版本：STATE 197、MODEL 54、SNAPSHOT 112、CANDIDATE 29、control-learner-v69、public-market-learner-v14、trader-learning-v18。部署必须新实例、新 WAL。
 - 开放 PR：无。每次合并后 `cargo check --workspace --all-features --all-targets` exit 0、无警告；按维护者要求未运行测试。
-- 下一步：最终复审（r4-reviews/r4-final-audit-2.md）→ 部署方案报维护者（不部署、不发单，等批准）。
+- 最终复审（r4-reviews/r4-final-audit-2.md）：代码无阻塞；runbook 的 mkpolicy 命令补 `--command-key`（已修）；background_allowance=0 单独报错（已修）。跟进（A6 公共）：QR-Hawkes `cap_multiple=10` 与优化器常数来源、`MOMENT_RESOLUTION=1e-9` 固定目标、标记先验强度与在线计数是否重复计数、`event_offset_ms=None` 旧检查点分支删除。七类断点反例测试与 58 处 R3 节号注释未做（按维护者要求不写/不跑测试）。
+- 下一步：上述跟进合并后，部署方案报维护者（不部署、不发单，等批准）。
 - 待维护者决定：`exit_reserve_numerator/denominator`（A0 建议删除，属授权/风险字段）；Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 默认 3000 ms；statistical_confidence 0.99；background_allowance=0 的启动检查。
 
 ## 最终收尾交接（未验收）
@@ -20,7 +21,7 @@
 - 后续：#411 退役对照见 #411 评论；剩余无消费者代码（moments CountMoments/JointFills、generator from_csr/Horizon、forecast tilt_fill_marks 等）由 A0 逐项接线或删除；A6 公共核 input.rs 公共源去重窗口 256 的来源；#408 目标机测量按 OPERATIONS“#408 测量索引”。
 - 待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；`contracts.rs` 的 `exit_reserve_numerator/denominator` 只来自所有者策略文件（mm-mkconfig.py:390、mm-mkpolicy.py:169），无交易所或推导来源，用于 required_margin、isolated maintenance_and_exit 与 FundedExposureBase::check——A0 判断其退出成本已由 `execution_fee_reserve(reduce_only)`、`operating_stress` 与处置深度律覆盖，建议删除，但它是授权/风险字段，未经维护者决定不改；部署前目标机实测按 OPERATIONS 清单。
 
-## 本轮源码更新（2026-12-09，未提交）
+## 本轮源码更新（历史取证，已合并；后续变化见「当前交接」）
 - `select::optimize_live_quotes` 直接读取 `ReleasedTable.command_phases` 和发布条件分区，不再调用 `ProductionLaw::from_model`。发布后台产生并持久化相位律，快照 schema 97。按责任类排序的 `rows_by_class` 用二分定位同类叶；`ReleasedReader` 在每次搜索前确定时间节点和价值跨度，每个候选共用。
 - `reference::for_each_candidate` 以迭代器生成单侧选项和双侧组合。取消单侧候选数组与价位数组，逐对资源检查。深档支持以切面覆盖簿与逐距离暴露共同确定，有覆盖的更深档不再被中间缺证据档阻断。模型内反应仍仅知道已跟踪自身档位和最优档，完整多价位状态演化待继续处理。
 - 实时报价状态在搜索未覆盖或竞争候选上界触及获胜下界时标记排序未证实，优势区间上界为正但下界非正时标记数值未分辨。
@@ -56,7 +57,7 @@
 `control/search.rs`（区域搜索）、`kernel/private.rs`、`kernel/tail_bounds.rs`、`joint_fill` 旧事件树（Event/ConditionalEvent/TerminalLaw/propagate_until/经济复审）与其 Change 变体、旧 select 评分器及 PostRow/Cause/RowCommand、终端退出与 LocalReview 续行路径、`TerminalExitEvidence` 消费、旧 SMDP 后台 `need/short_of_need`、无读者字段。残差叶细分（`ConditionLeaves::split`）无生产消费者，已删除，取证见 `b77da3b0`。
 之后（`e8cba057` 及本次）：`joint/response.rs` 无调用者的 FIFO/跳动/传播辅助函数与 `FifoEventSupport`，`ConfirmationLatencyLaw::answered_point`/`point_cdf`；命令律中无事件律读者的 `direct_answered`/`direct_thinning`/`direct_resolution`、`cancel_gone`（拒撤重发时间律）、`request_timeout_seconds` 及 Learner 的直接应答草图与 `resend_law`（事件律只读完整解决时钟 `answered`、结果份额与尾界，直接/查询两支均已含于 `answered`，拒撤后重发由反应策略产生）。模型 schema 45。
 
-## 基线缺口（本轮更新覆盖的条目以上述源码更新为准）
+## 基线缺口（历史取证；已关闭的条目见「当前交接」）
 - 深度档位队列已实现：Learner `DepthLevelStatistics` 在相邻带时间戳深度更新之间按距最优档的距离 d 统计外部可见量净减（移除）、净增（新增）、外部手·秒与跟踪秒（最优档到过、有打印、自有量变化的价位不计；迟到打印/自有变化整窗撤回），发布为 `QueueRemovalEvidence.depth`（模型 schema 46）；`QueueRemovalLaw::depth_rates` 给 κ_d、α_d，未跟踪距离为 Unknown。模型状态 `own_level` 记录自有订单（否则在途/保留替换单）价位落后最优档时该价位外部可见量（cut 取覆盖簿，快照 schema 96，生成元特征 15 维）：按 κ_d/α_d 演化、前方按 ω 移除；被持有（有外部量或自有驻留）时触价移动/空档移开越过它的标记按条件剔除；最优档退到该价位时交接为 `touch_lots`，最优档越过自有价位时原最优档量成为自有档位；落后最优档的新挂单以在途演化后的该档位为起始前方量。成交联合标记：对齐器（`TradeImpacts::settle`）把成交与同毫秒 BBO 变化作为一个节点（此前同毫秒有报价即跳过，触价移动的成交全部未对齐、该质量既不在移动律也不在成交标记中），同一主动方同毫秒多笔按撮合顺序由近及远分解（每笔事前最优价为其自身价格，非末笔把静止侧最优价移到下一笔价格，末笔承担其余变化）；双方主动或缺数量/类别的节点不可识别，生产在同通道同区间以已识别打印的联合标记律代替（声明近似：可识别性与标记独立），成交量范围缺少联合标记质量时为 Unknown，包括尚未覆盖的无界尾部，无任何已识别打印时亦为 Unknown；不可识别份额未进入单独报告。扫入被跟踪自有档位的打印、最优档未跟踪（簿无覆盖）时仍为 Unknown；真实生命周期条件服务分布已接入，未覆盖条件域保留 Unknown。
 - 基差律与触价移动律未按条件叶细分；相位数前瞻选择未实现。
 - 发布在 Learner 线程同步执行（不在 Trader 热路径）；决策热路径的 P99、资源与覆盖均未在目标机实测。

@@ -167,7 +167,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v8.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v18.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
@@ -378,9 +378,11 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   sudo python3 -I /opt/mm/current/bin/mm-mkpolicy.py --from-config /var/lib/mm/OLD/config.json \
     --deployment NEW --operating-start-not-before-ns "$START_NS" \
     --expires-ns "$T_NS" --disposal-cutoff-ns "$TG_NS" \
-    --account-product-access-confirmed --out /etc/mm/NEW.policy.json
+    --account-product-access-confirmed --command-key "$COMMAND_KEY" --out /etc/mm/NEW.policy.json
   sudo chgrp mm /etc/mm/NEW.policy.json
   ```
+
+  `COMMAND_KEY` 由维护者声明：该账户已有获授权的 Ed25519 密钥时取 `ed25519`（优先），否则取 `hmac`（工具会打印复核提示）。工具不新建、不变更、不读取密钥。旧配置的 `risk_preference.basis` 必须是 `absolute`（或旧乘子格式，工具转成绝对 μ）；若为 `relative`，新实例的 μ 为 Unknown，系统不会报价，须先由维护者改为绝对值。
 
   策略不含凭据；工具拒绝相同部署身份、缺少经营授权或不满足 now ≤ 开始 < T ≤ T_g 的输入，不推导任何时间、金额或比率。
 

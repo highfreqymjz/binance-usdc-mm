@@ -726,6 +726,15 @@ pub(crate) fn check_scheduler(
         return Err("request load requires nonzero current limits".into());
     }
     for load in scheduler_loads(binding, policy, renewal_interval_ms, pools) {
+        if load.allowed() == 0 && load.total > 0 {
+            return Err(format!(
+                "execution.recovery: the standing reserve {} of {} takes its whole \
+                 window ({} per {} ms), so no background load fits; the request \
+                 budget's standing reserve must be smaller than the exchange's \
+                 current limit",
+                load.pool.reserved, load.pool.name, load.pool.capacity, load.pool.window_ms
+            ));
+        }
         if load.total > load.allowed() {
             return Err(format!(
                 "execution.recovery against Binance's documented request costs: {}; \
