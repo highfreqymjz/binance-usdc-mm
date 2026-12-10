@@ -1374,7 +1374,7 @@ mod tests {
             order_id, generation: 1, side, price_ticks, remaining_lots,
             queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: None,
             queue_ahead: Some(QueueBelief::point(ahead)), queue_track: None, queue_entry: None, amend_entry: None,
-            queue_entering: false, filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
+            queue_entering: false, filter_refusals: Default::default(), filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
         }
     }
 
