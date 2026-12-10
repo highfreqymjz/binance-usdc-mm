@@ -133,6 +133,10 @@ pub enum Reason {
     /// An answer that came after its command's wait ended (the command is
     /// already unknown; reconciliation books it).
     CommandLateAnswer,
+    /// The answer to the connection's own session.logon (its counts booked).
+    CommandSessionAnswered,
+    /// No ordinary command connection: its key or its start failed.
+    CommandConnectionUnavailable,
     WsHeartbeatTimeout,
     WsClosed,
     WsReadFailed,

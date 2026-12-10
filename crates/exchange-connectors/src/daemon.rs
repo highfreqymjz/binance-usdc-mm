@@ -1478,15 +1478,21 @@ pub(crate) fn run_stoppable(
             };
             crate::broker::permit(&setup_broker, kind).map(|permit| crate::broker::finish(permit, true, None, None))
         });
-        driver.start_command_connection(
-            crate::auth::command_signing(config.binding.venue, config.command_key)?,
-            crate::network::command::ConnectPolicy {
-                timeout: Duration::from_millis(config.timeout_ms),
-                max_message: config.maximum_record_bytes,
-            },
-            service_waker.clone(),
-            setup_budget,
-        )?;
+        // Without a command connection the Trader still runs: ordinary
+        // commands are not admitted, protection keeps its REST path.
+        let started = crate::auth::command_signing(config.binding.venue, config.command_key)
+            .and_then(|signing| driver.start_command_connection(
+                signing,
+                crate::network::command::ConnectPolicy {
+                    timeout: Duration::from_millis(config.timeout_ms),
+                    max_message: config.maximum_record_bytes,
+                },
+                service_waker.clone(),
+                setup_budget,
+            ));
+        if let Err(reason) = started {
+            driver.command_connection_unavailable(reason);
+        }
     }
     engine.set_journal_durable_waker({
         let waker = service_waker.clone();
@@ -1878,6 +1884,8 @@ pub(crate) fn run_stoppable(
                         crate::rest::TradingSendCounts::default,
                         crate::driver::Driver::trading_send_counts,
                     ),
+                    command_connection_unavailable: driver.as_ref()
+                        .and_then(|driver| driver.command_unavailable().map(str::to_owned)),
                     operating: match &operating_status {
                         Some((at, status)) if at.elapsed() < crate::status_server::FILE_INTERVAL => status.clone(),
                         _ => {

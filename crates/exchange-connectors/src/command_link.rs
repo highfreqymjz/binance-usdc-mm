@@ -148,7 +148,7 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
 /// books them under (`binance_request_load::parse_ws_rate_limits`): the
 /// WebSocket API's own weight pool, and the account order counts shared
 /// with REST.
-fn counters_of(rate_limits: &[RateLimit]) -> crate::Result<BTreeMap<String, u64>> {
+pub(crate) fn counters_of(rate_limits: &[RateLimit]) -> crate::Result<BTreeMap<String, u64>> {
     let rows: Vec<serde_json::Value> = rate_limits.iter().map(|limit| serde_json::json!({
         "rateLimitType": limit.kind, "interval": limit.interval, "intervalNum": limit.interval_num,
         "limit": limit.limit, "count": limit.count,

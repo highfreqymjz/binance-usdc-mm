@@ -144,6 +144,13 @@ pub struct Driver {
     /// outcome is unknown are checked by identity (`order.status`) before
     /// any other way (final design R4 closing line 12).
     verify_unknown: bool,
+    /// The counts the command connection's own answers reported (its
+    /// `session.logon`), booked on the next turn that has its accounting
+    /// time, as every command answer is (`execution::record_usage`).
+    session_counters: Vec<std::collections::BTreeMap<String, u64>>,
+    /// Why there is no ordinary command connection (its key or its start
+    /// failed): ordinary commands are not admitted, protection runs as ever.
+    command_unavailable: Option<String>,
     /// Identity checks in flight: (service id, command id, answer).
     verifications: Vec<(u64, u64, std::sync::mpsc::Receiver<Result<crate::rest::Response>>)>,
     clock: Clock,
@@ -334,6 +341,8 @@ impl Driver {
             commands: None,
             command_io: None,
             verify_unknown: false,
+            session_counters: Vec::new(),
+            command_unavailable: None,
             verifications: Vec::new(),
             dispatch: None,
             send_trace: None,
@@ -381,6 +390,14 @@ impl Driver {
     ) -> Result<bool> {
         use crate::network::command::{CommandWrite, WsMethod};
         let mut stepped = false;
+        // The session answers' counts, by the path every answer takes.
+        for counters in std::mem::take(&mut self.session_counters) {
+            let response = crate::rest::Response {
+                complete: true, status: 200, body: Vec::new(), retry_after_seconds: None, counters, derived: None,
+            };
+            crate::execution::record_usage(engine, &response, time, Some("ws/session".into()))?;
+            stepped = true;
+        }
         // Answers first.
         let mut index = 0;
         while index < self.verifications.len() {
@@ -467,6 +484,20 @@ impl Driver {
         Ok(stepped)
     }
 
+    /// No ordinary command connection (its key or start failed, `reason`):
+    /// ordinary commands are not admitted; protection keeps its REST path.
+    pub(crate) fn command_connection_unavailable(&mut self, reason: String) {
+        self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Fault, crate::runlog::Reason::CommandConnectionUnavailable)
+            .detail(&reason));
+        self.command_unavailable = Some(reason);
+    }
+
+    /// Why ordinary commands are not admitted, when there is no command
+    /// connection (for the status page).
+    pub(crate) fn command_unavailable(&self) -> Option<&str> {
+        self.command_unavailable.as_deref()
+    }
+
     /// Start the ordinary command connection (ws-fapi, `CommandIo`): its IO
     /// thread connects, rotates and reconnects; deadlines are on this
     /// driver's monotonic clock (`write_deadline`).
@@ -478,9 +509,16 @@ impl Driver {
         let now: std::sync::Arc<dyn Fn() -> u64 + Send + Sync> = std::sync::Arc::new(move || {
             base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
         });
-        // The run: the authority term this driver writes under.
+        // The run: the authority term this driver writes under and this
+        // process's start (wall nanoseconds), so request ids never repeat
+        // across restarts under one term.
+        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "system clock before the epoch")?.as_nanos();
+        let run = format!("t{}s{started}", self.term);
+        self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Connection, crate::runlog::Reason::CommandConnectionReady)
+            .detail(&format!("command connection run {run}")));
         let io = std::sync::Arc::new(crate::network::command::CommandIo::start(
-            signing, &format!("t{}", self.term), policy, now, waker, setup_budget,
+            signing, &run, policy, now, waker, setup_budget,
         )?);
         self.commands = Some(io.clone());
         self.command_io = Some(io);
@@ -502,6 +540,14 @@ impl Driver {
                 CommandEvent::EpochEnded { .. } => Reason::CommandConnectionEnded,
                 CommandEvent::AuthRevoked { .. } => Reason::CommandAuthRevoked,
                 CommandEvent::SetupRefused { .. } => Reason::CommandSetupRefused,
+                CommandEvent::SessionAnswered { rate_limits, .. } => {
+                    match crate::command_link::counters_of(rate_limits) {
+                        Ok(counters) => self.session_counters.push(counters),
+                        Err(reason) => self.runlog.emit(Event::new(Category::Connection, Reason::CommandSessionAnswered)
+                            .detail(&format!("unreadable rateLimits: {reason}"))),
+                    }
+                    Reason::CommandSessionAnswered
+                }
                 _ => Reason::CommandLateAnswer,
             };
             self.runlog.emit(Event::new(Category::Connection, reason).detail(&format!("{event:?}")));
