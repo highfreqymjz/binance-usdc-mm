@@ -70,6 +70,13 @@ pub(crate) struct State {
     /// latent queue; set at the cut (`pipeline::core_cut_state`) and moved
     /// only at observed events (`generator::Observable::observe`).
     pub ahead_bound: [Option<(OrderKey, u64)>; 2],
+    /// The Trader's known remainder of each side's order (the Core ledger's
+    /// remainder): what it last saw of the order, less the fills reported
+    /// since, also while a Cancel or Amend on it is in flight and the order
+    /// itself is not shown. Set at the cut, moved only at observed events
+    /// (`generator::Observable::observe`); it sizes the disposal exactly as
+    /// Core's `exit_reduce` does.
+    pub seen_remaining: [Option<(OrderKey, u64)>; 2],
     /// The protective reduction in flight (final design §5.2), in its own
     /// slot: Core sends it while a same-side Cancel is still in flight (its
     /// cancels skip orders with a command pending, and the reduction's size
@@ -909,6 +916,7 @@ pub(crate) mod tests {
             sent_ns: [None; 2],
             unreported: [None; 2],
             ahead_bound: [None; 2],
+            seen_remaining: [None; 2],
             fills: [0; 2],
             inventory: 0,
             reduce: None,

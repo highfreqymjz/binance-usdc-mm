@@ -276,6 +276,7 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         // order's own displayed remainder comes off (its remainder only
         // falls, so this still bounds every external level seen since).
         // A reached order stays at 0.
+        seen_remaining: orders.map(|order| order.map(|order| (order.key, order.remaining))),
         ahead_bound: std::array::from_fn(|side| {
             let order = orders[side]?;
             let belief = queue_orders[side]?;

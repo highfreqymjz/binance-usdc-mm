@@ -3857,14 +3857,20 @@ impl State {
                     let Action::Reduce { side, lots, limit } = intent.command.action else {
                         return Err("a reduce-only order's command is not a Reduce");
                     };
+                    // Whole lots or an error, never a truncation.
+                    let whole = |atoms: i64| if atoms % units.lot == 0 {
+                        Ok(atoms / units.lot)
+                    } else {
+                        Err("a reduction's filled quantity is not whole lots")
+                    };
                     let booked = self.orders.get(&command_id).map_or(0, |managed| managed.order.filled);
                     let unbooked = self.unsettled_terminal_ids().contains(&command_id)
                         .then(|| self.terminal_reports.get(&command_id)).flatten()
-                        .map(|report| (report.filled - booked) / units.lot);
+                        .map(|report| whole(report.filled - booked)).transpose()?;
                     Ok(crate::control::select::PendingReduce {
                         command_id, side, lots, limit_ticks: limit,
                         attempted_ns: intent.attempted_ns, sent_ns: intent.sent_ns,
-                        booked_filled_lots: booked / units.lot, unbooked_filled_lots: unbooked,
+                        booked_filled_lots: whole(booked)?, unbooked_filled_lots: unbooked,
                         resolved: !unresolved.contains(&command_id),
                     })
                 }).collect::<std::result::Result<Vec<_>, _>>()?
