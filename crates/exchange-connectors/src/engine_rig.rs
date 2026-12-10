@@ -601,7 +601,9 @@ mod tests {
     /// A rig the test quoting model can quote in (#406): T ten minutes
     /// after the cut and T_g five after it, before the next Funding
     /// settlement; an operating authorization with no risk, request or
-    /// capital price; 100 USDC of account equity; the quoting model
+    /// capital price; 10 000 USDC of account equity (at 1× leverage one lot
+    /// at the 101 Mark needs 101 of margin, so the funded lattice is not
+    /// flat); the quoting model
     /// (`Model::test_quoting`) installed; its Official Mark evidence with
     /// the quoting price response (`PriceResponse::test_quoting`) and one
     /// receipt pair over the market cut; and the release solved from it,
@@ -617,10 +619,23 @@ mod tests {
         });
         let mut rig = Rig::with_mandate(name, mandate)?;
         let now = rig.standard_market()?;
-        rig.cash(MARKET_MS + 50, "DEPOSIT", "100", "100", now + 1_000_000)?;
+        // Where this chain can turn Unknown, by the code (not run):
+        // - the reconciliation's equivalent cash 0 assumes the deposit is a
+        //   capital flow, not ledger cash (`Ledger` books self-financing
+        //   gains only); otherwise `equivalent_cash_difference` and the
+        //   position stays unconfirmed;
+        // - `funding_horizon_from_facts` with no Learner predictions: the
+        //   venue forecast alone, no settlement before T_g (the next one is
+        //   an hour after the cut);
+        // - `local_continuation_from_facts`: a flat funded lattice gives the
+        //   exact settled flat policy (no release, the decision Keeps);
+        // - `release_from_facts`: any law of `Model::test_quoting` a row
+        //   needs and finds Unknown leaves that row unavailable;
+        // - `decide`: Keep when no plan has a positive certified B.
+        rig.cash(MARKET_MS + 50, "DEPOSIT", "10000", "10000", now + 1_000_000)?;
         rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
         let at = now + 4_000_000;
-        rig.account_health(at, 60_000_000_000, 101, 100, 100, None)?;
+        rig.account_health(at, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let (sequence, chain_sha256) = rig.engine.committed_watermark();
         let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
         let state = rig.engine.state();
@@ -656,7 +671,7 @@ mod tests {
             price_response_unavailable: None,
         };
         let funding = state.funding_horizon_from_facts(&model, &through, &[]);
-        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(Some(100.0))?;
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(Some(10_000.0))?;
         let inputs = mm_core::control::snapshot::ContinuationInputs {
             official_mark: Ok(mark_evidence),
             funding,
@@ -732,6 +747,24 @@ mod tests {
         let state = rig.engine.state();
         assert_eq!(state.ledger.position, position);
         assert_eq!(state.ledger.missing_fees(), 0);
+        Ok(())
+    }
+
+    /// #406 in flight: with both Posts attempted and unanswered, the next
+    /// decision sends no further command on either side (a side with a
+    /// command in flight is not commanded again; `reference::materialize`
+    /// and the Core's one-command-per-side rule), so it Keeps.
+    #[test]
+    fn a_decision_with_both_posts_in_flight_keeps() -> RigResult {
+        let (mut rig, _, now) = quoting_rig("in-flight")?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        assert_eq!(posts.len(), 2);
+        // No new account read: Core refuses one while an Attempt is
+        // outstanding; the cut's account fact is still valid.
+        let later = now + 1_000_000;
+        let (state, cut) = rig.engine.shared_cut()?;
+        let record = state.decide(later, cut, |_| Ok(()))?;
+        assert!(record.plan.commands.is_empty(), "{:?}", record.plan.commands);
         Ok(())
     }
 }
