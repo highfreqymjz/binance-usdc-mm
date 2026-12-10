@@ -778,4 +778,81 @@ mod tests {
         assert!(record.plan.commands.is_empty(), "{:?}", record.plan.commands);
         Ok(())
     }
+
+    /// #406 no opportunity: an authorized request price above anything one
+    /// lot at half the 2-tick spread can earn (1 000 USDC per request)
+    /// leaves no plan with a positive certified B, so the decision sends
+    /// nothing (Keep, Wait with no order). By the code it may also end
+    /// Unknown earlier in the chain (see `quoting_rig`).
+    #[test]
+    fn no_positive_opportunity_keeps() -> RigResult {
+        let (rig, _, now) = quoting_rig_with("no-edge", |mandate| {
+            if let Some(operating) = mandate.operating.as_mut() {
+                operating.request_price = 1_000.0;
+            }
+        })?;
+        let (state, cut) = rig.engine.shared_cut()?;
+        let record = state.decide(now, cut, |_| Ok(()))?;
+        assert!(record.plan.commands.is_empty(), "{:?}", record.plan.commands);
+        assert!(record.certificate.is_none());
+        Ok(())
+    }
+
+    /// #406 ordinary Funding: with T after the next Funding settlement
+    /// (the Mark stream's `T`, an hour after the cut), the release values
+    /// that settlement as a calendar jump: the published continuation
+    /// carries it in its Funding evidence. By the code,
+    /// `funding_horizon_from_facts` with no Learner rate predictions may
+    /// refuse a settlement inside the horizon (Unknown), in which case the
+    /// rig cannot publish this release.
+    #[test]
+    fn a_release_across_a_regular_funding_settlement_carries_it() -> RigResult {
+        let (rig, _, now) = quoting_rig_with("funding", |mandate| {
+            mandate.expires_ns = Some(4_000_000_000_000);
+            mandate.disposal_cutoff_ns = Some(5_000_000_000_000);
+        })?;
+        let state = rig.engine.state();
+        let control = state.applicable_installed_control(now)?;
+        let funding = control.active_continuation().funding_evidence.as_ref().ok_or("no Funding evidence")?;
+        assert!(!funding.settlements.is_empty() || !funding.disposal.is_empty());
+        Ok(())
+    }
+
+    /// #406 same-side Amend in flight. Construction making the Amend the
+    /// one positive B (derivation, not run): a small positive request price
+    /// (each request costs, so Cancel then Post, two requests, is dominated
+    /// by one Amend; the rig contract keeps priority on amend,
+    /// `amend_loses_priority: false`); both Posts resting (venue `NEW`);
+    /// then the best bid rises one tick (the bid Post is now behind the
+    /// best, its fill law falls), so moving it to the new best by Amend is
+    /// the plan that gains; the ask side is unchanged and its Keep stays.
+    /// The Amend is taken to the send boundary and not answered: its old
+    /// and new generations are then both reachable obligations of the side.
+    #[test]
+    fn an_amend_after_the_best_moves_is_attempted_and_in_flight() -> RigResult {
+        let (mut rig, _, now) = quoting_rig_with("amend", |mandate| {
+            if let Some(operating) = mandate.operating.as_mut() {
+                operating.request_price = 0.000_001;
+            }
+        })?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        let ms = MARKET_MS + 60;
+        for (index, &(_, order_id, side, price, lots)) in posts.iter().enumerate() {
+            rig.order_update(ms, order_id, 9_100 + index as u64, side, &price.to_string(), &lots.to_string(),
+                "0", "NEW", "NEW", None, now + 1_000_000)?;
+        }
+        rig.stream("testusdc@depth@0ms", json!({
+            "e": "depthUpdate", "E": ms + 5, "T": ms + 5, "s": SYMBOL,
+            "U": 102, "u": 102, "pu": 101, "b": [["101", "3"]], "a": []
+        }), now + 2_000_000)?;
+        rig.stream("testusdc@bookTicker", json!({
+            "e": "bookTicker", "u": 103, "s": SYMBOL, "b": "101", "B": "3", "a": "102", "A": "4",
+            "T": ms + 6, "E": ms + 6
+        }), now + 3_000_000)?;
+        let later = now + 3_000_000;
+        let (record, _) = decide_and_attempt(&mut rig, later)?;
+        assert!(record.plan.commands.iter().any(|command| matches!(command.action, mm_core::joint::control::Action::Amend { .. })),
+            "{:?}", record.plan.commands);
+        Ok(())
+    }
 }
