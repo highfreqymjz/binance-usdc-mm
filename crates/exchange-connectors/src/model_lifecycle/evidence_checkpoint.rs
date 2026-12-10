@@ -100,6 +100,37 @@ pub(super) fn read_state<T: serde::de::DeserializeOwned>(
     Ok(Some(snapshot.progress))
 }
 
+/// A predecessor's checkpoint, read once for `evidence_import`: its
+/// schema, binding and progress as JSON (decoded block by block there),
+/// and the SHA-256 of its compressed bytes. The same bounds as `read_state`.
+pub(super) fn read_foreign(path: &Path) -> Result<(u32, String, serde_json::Value, String)> {
+    use sha2::Digest;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > MAX_COMPRESSED {
+        return Err("predecessor learning checkpoint is not a bounded regular file".into());
+    }
+    let mut compressed = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_COMPRESSED + 1).read_to_end(&mut compressed).map_err(|e| e.to_string())?;
+    if compressed.len() as u64 > MAX_COMPRESSED {
+        return Err("predecessor learning checkpoint exceeds capacity".into());
+    }
+    let digest: [u8; 32] = sha2::Sha256::digest(&compressed).into();
+    let sha256 = mm_core::journal::hex(&digest);
+    let mut decoder = GzDecoder::new(compressed.as_slice()).take(MAX_PLAIN + 1);
+    let snapshot: Snapshot<serde_json::Value> =
+        serde_json::from_reader(BufReader::with_capacity(STREAM_BUFFER, &mut decoder))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    if decoder.limit() == 0 {
+        return Err("decoded predecessor learning checkpoint exceeds capacity".into());
+    }
+    Ok((snapshot.schema, snapshot.binding, snapshot.progress, sha256))
+}
+
 pub(super) fn publish_state<T: Serialize>(
     directory: &Path,
     name: &str,

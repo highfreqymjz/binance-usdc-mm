@@ -567,7 +567,24 @@ def prepare_live(args, directory):
     rebuild_request_limits(config["core"]["requests"], limits)
     config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"],
                                                       config["timeout_ms"], args.server_uncertainty_ms))
-    initialize_public_learning(config, rules, time.time_ns())
+    origin = time.time_ns()
+    if args.learning_import_config is not None:
+        # The predecessor's evidence is in its model clock: an import needs
+        # the same origin, or every public-law block is another policy's.
+        with open(args.learning_import_config) as source:
+            predecessor = json.load(source)
+        public = predecessor.get("public_learning") or {}
+        if not isinstance(public.get("time_origin_ns"), int):
+            raise Refused("the predecessor configuration has no public learning clock origin")
+        identity = (predecessor.get("binding") or {}).get("contract", {}).get("identity", {})
+        if identity.get("instrument") != args.symbol:
+            raise Refused("the predecessor learned another instrument; nothing would be imported")
+        origin = public["time_origin_ns"]
+        config["learning_import"] = {
+            "source_config": os.path.realpath(args.learning_import_config),
+            "source_checkpoint": os.path.realpath(args.learning_import_checkpoint),
+        }
+    initialize_public_learning(config, rules, origin)
     check_learning_contract(config["model_lifecycle"], config["public_learning"])
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
@@ -591,8 +608,12 @@ def main(argv=None):
                     help="operator-declared server clock uncertainty bound, verified at runtime")
     ap.add_argument("--exclusive-request-scopes", action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
+    ap.add_argument("--learning-import-config", help="predecessor's config.json, offered once to the new ledger")
+    ap.add_argument("--learning-import-checkpoint", help="predecessor's trader-learning-v*.json.gz")
     a = ap.parse_args(argv)
     try:
+        if (a.learning_import_config is None) != (a.learning_import_checkpoint is None):
+            raise Refused("a learning import needs both the predecessor's config and its checkpoint")
         if not a.exclusive_request_scopes or a.server_uncertainty_ms <= 0:
             raise Refused("Live first install needs exclusive request scopes and positive clock uncertainty")
         out = os.path.abspath(a.out)

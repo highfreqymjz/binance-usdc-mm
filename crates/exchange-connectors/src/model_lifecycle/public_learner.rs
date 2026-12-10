@@ -811,6 +811,21 @@ struct DepthLevelsReport {
 }
 
 impl PublicState {
+    /// Public statistics selected from a predecessor: no cut of this
+    /// ledger, no stream admission, and the online scores interrupted (a
+    /// coverage break across the ledgers).
+    pub(super) fn adopt_import(&mut self) -> Result<()> {
+        self.position = None;
+        self.gate = None;
+        self.run_serial = self.run_serial.wrapping_add(1);
+        self.interrupt_scores()
+    }
+
+    /// The local receipt time of the last observation these statistics hold.
+    pub(super) fn last_receive_ns(&self) -> u64 {
+        self.last_receive_ns
+    }
+
     fn interrupt_scores(&mut self) -> Result<()> {
         if self.adopting {
             self.deferred.push(DeferredScore::Interrupt);

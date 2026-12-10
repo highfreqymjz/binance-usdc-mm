@@ -5013,9 +5013,57 @@ pub(super) struct LearnerState {
     constraints_of: Option<mm_core::risk::OperatingAuthorization>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
+    /// The predecessor's evidence these statistics began from, once
+    /// (`evidence_import`); saved so a later formation never imports again
+    /// what its own checkpoint already holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported: Option<super::evidence_import::ImportRecord>,
 }
 
 impl LearnerState {
+    /// Statistics selected from a predecessor: nothing in them is bound to
+    /// a cut of this ledger yet; what is open in them is closed on the first
+    /// record observed (`close_import`).
+    pub(super) fn adopt_import(&mut self, record: super::evidence_import::ImportRecord) {
+        self.position = None;
+        self.previous = None;
+        self.constraints = None;
+        self.constraints_of = None;
+        self.terminal_disposal = None;
+        self.last_refusal = None;
+        self.imported = Some(record);
+    }
+
+    /// Close what imported statistics hold open, as a restart closes it
+    /// (`resume_after_gap`, without a cut of this ledger to bind): immature
+    /// labels interrupted, open queue generations and the open inventory
+    /// episode censored, sent commands interrupted, the open operating
+    /// window dropped. `state` is the state before this ledger's first
+    /// observed record.
+    pub(super) fn close_import(&mut self, state: &Arc<State>) -> Result<()> {
+        self.memory_continuity_interrupted = true;
+        let interruption = Event::Restart;
+        let records = mm_core::learning::execution_increments(state, &interruption, state)?;
+        for record in &records {
+            self.execution.consume(record);
+        }
+        self.execution.queue_removal.interrupt_unobserved_span();
+        self.execution.entry.invalidate_decision_fill_history();
+        self.execution.labels.resume_after_gap(state, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
+        self.execution.interrupt(state);
+        for track in self.execution.tracks.values_mut() {
+            track.resting_ns = None;
+        }
+        self.statistics.observe(state, state, &interruption);
+        self.inventory_exits.observe(state, state, &interruption);
+        self.windows.interrupt();
+        Ok(())
+    }
+
+    pub(super) fn imported(&self) -> Option<&super::evidence_import::ImportRecord> {
+        self.imported.as_ref()
+    }
+
     /// The fill forecast counts of the decision labels (by cause and exact
     /// queue leaves), for the run log's per-window deltas (A4).
     pub(super) fn forecast_counts(&self) -> ForecastCounts {

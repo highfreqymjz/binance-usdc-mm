@@ -258,6 +258,10 @@ pub struct ConfigFile {
     /// `model_lifecycle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
+    /// A predecessor's learning evidence, offered once to a new ledger's
+    /// first formation (`model_lifecycle::evidence_import`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_import: Option<crate::model_lifecycle::evidence_import::LearningImport>,
     /// The key type the ordinary command connection (ws-fapi) signs with.
     pub command_key: crate::auth::CommandKey,
     #[serde(default = "default_wal_bytes")]

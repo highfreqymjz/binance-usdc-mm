@@ -8,6 +8,7 @@ pub mod public_learner;
 pub(crate) mod background;
 pub(crate) mod placement;
 mod evidence_checkpoint;
+pub mod evidence_import;
 pub(crate) mod host;
 pub(crate) mod resource_pressure;
 
