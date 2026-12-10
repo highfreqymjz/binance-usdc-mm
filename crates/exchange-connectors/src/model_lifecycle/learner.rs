@@ -5311,10 +5311,6 @@ struct Status<'a> {
     last_refusal: Option<&'a str>,
 }
 
-/// The execution law of the model the Core holds installed with verified
-/// publication cuts, when a model on `market` would replace that model in
-/// place (`MarketLaw::shares_memory_basis`: the lifecycle switches instead
-/// of retiring it).
 /// The public service layer to publish (#801 C1): the installed layer while
 /// `later`, the accumulated evidence, does not refute it at `confidence`
 /// (`PublicServiceLaw::refuted_by`), else `later`. The evidence keeps
@@ -5330,6 +5326,10 @@ fn public_layer(
     }
 }
 
+/// The execution law of the model the Core holds installed with verified
+/// publication cuts, when a model on `market` would replace that model in
+/// place (`MarketLaw::shares_memory_basis`: the lifecycle switches instead
+/// of retiring it).
 fn installed_law_in_force<'a>(state: &'a State, market: &MarketLaw) -> Option<&'a ExecutionLaw> {
     state.model.as_deref()
         .filter(|installed| installed.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
