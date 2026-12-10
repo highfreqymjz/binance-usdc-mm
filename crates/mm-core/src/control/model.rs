@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 52;
+pub const MODEL_SCHEMA_VERSION: u32 = 53;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -504,7 +504,7 @@ mod memory_tests {
                             tail_start: 2,
                             tail_probability: 0.0,
                             tail_success: 0.5,
-                            tail_offset: 0,
+                            tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
                         },
                     })
                     .to_vec(),
@@ -1690,7 +1690,7 @@ impl Model {
         use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
         let channel = |kind| Channel {
             kind, cap: 1.0, weights: vec![0.0], mark_scale: 1.0,
-            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0 },
+            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let parameters = Parameters {
             beta: vec![1.0],
@@ -1816,7 +1816,7 @@ impl Model {
             kind, cap: 2.0, weights: vec![0.0], mark_scale: 1.0,
             marks: MarkLaw {
                 bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 1.0 }],
-                tail_start: 2, tail_probability: 0.0, tail_success: 0.5, tail_offset: 0,
+                tail_start: 2, tail_probability: 0.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
             },
         };
         model.market.parameters.channels = vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)];

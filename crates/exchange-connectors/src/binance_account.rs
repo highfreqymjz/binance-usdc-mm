@@ -741,7 +741,7 @@ mod protocol_counterexamples {
         // A durable amendment of the Post's order, one tick lower.
         let id = state.commands.keys().next_back().copied().unwrap_or(0) + 1;
         let command = Command {
-            id, after_ack: Vec::new(),
+            id,
             action: Action::Amend { key, new_generation: key.generation + 1, price: price - 1, total_lots: lots },
         };
         let mut intent = post.clone();
@@ -827,7 +827,7 @@ mod protocol_counterexamples {
         let mut next = state.commands.keys().next_back().copied().unwrap_or(0);
         let mut durable = |state: &mut State, action: Action, ordinary: bool| -> Command {
             next += 1;
-            let command = Command { id: next, after_ack: Vec::new(), action };
+            let command = Command { id: next, action };
             let mut intent = post.clone();
             intent.command = command.clone();
             if !ordinary {
@@ -956,7 +956,7 @@ mod protocol_counterexamples {
         let id = state.commands.keys().next_back().copied().unwrap_or(0) + 1;
         let mut amend = post.clone();
         amend.command = Command {
-            id, after_ack: Vec::new(),
+            id,
             action: Action::Amend { key, new_generation: key.generation + 1, price: price - 1, total_lots: lots },
         };
         amend.status = CommandStatus::Unknown;

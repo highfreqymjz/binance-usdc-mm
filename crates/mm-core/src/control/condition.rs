@@ -646,7 +646,7 @@ pub(crate) mod tests {
             tail_start: 3,
             tail_probability: 0.4,
             tail_success: 0.3,
-            tail_offset: 0,
+            tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
         };
         Parameters {
             beta: vec![2.0],

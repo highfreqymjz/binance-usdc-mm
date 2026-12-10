@@ -131,13 +131,11 @@ pub(crate) struct PendingCommand {
     pub replacement: Option<RequestedOrder>,
 }
 
-pub(crate) const MAX_COMMAND_DEPENDENCIES: usize = 3;
-
+/// A command the Core holds unsent (Waiting: prepared, not yet admitted
+/// by its gate): a responsibility to send, not a venue obligation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DeferredCommand {
     pub command: PendingCommand,
-    /// Outstanding predecessor identities. Zero is an empty slot.
-    pub after_ack: [u64; MAX_COMMAND_DEPENDENCIES],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -184,7 +182,7 @@ pub(crate) enum Change {
     /// Send one economic command and retain its intent until the receipt.
     Send { side: usize, command: PendingCommand },
     /// A held intent that can no longer become a venue order (a Maker
-    /// intent released at or after the operating end), with its dependants.
+    /// intent released at or after the operating end).
     Abandon { side: usize, command: u64 },
     /// Economic BBO successor. None retains the absence of identified X.
     EconomicBbo(Option<[i64; 2]>),
@@ -232,8 +230,7 @@ pub(crate) enum Change {
     /// summed over the filled lots (`DisposalDepthLaw::sweep`, a point; a
     /// touch-limit IOC past an improved best, an enclosure of the prices it
     /// can have reached, `terminal::touch_limit_fill`); the rest
-    /// expired. With nothing filled the command resolves and dependants
-    /// proceed; an execution stays in flight, unreported, until its
+    /// expired. With nothing filled the command resolves; an execution stays in flight, unreported, until its
     /// Receipt.
     Reduction {
         side: usize,
@@ -334,11 +331,9 @@ impl State {
     }
 
 
-    /// Drop a held intent that can no longer be sent, with its dependants.
+    /// Drop a held intent that can no longer be sent.
     fn abandon_deferred(&mut self, side: usize) {
-        if let Some(waiting) = self.deferred[side].take() {
-            self.resolve_dependencies(waiting.command.id, false);
-        }
+        self.deferred[side] = None;
     }
 
     /// An accepted answer to a command on the order carries the order's
@@ -349,29 +344,6 @@ impl State {
             && self.unreported[side].is_some_and(|unreported| unreported.view.key.id == command.key.id)
         {
             self.unreported[side] = None;
-        }
-    }
-
-    fn resolve_dependencies(&mut self, predecessor: u64, confirmed: bool) {
-        for side in 0..self.deferred.len() {
-            let Some(deferred) = &mut self.deferred[side] else {
-                continue;
-            };
-            if !deferred.after_ack.contains(&predecessor) {
-                continue;
-            }
-            if confirmed {
-                for dependency in &mut deferred.after_ack {
-                    if *dependency == predecessor {
-                        *dependency = 0;
-                    }
-                }
-                deferred.after_ack.sort_unstable();
-            } else {
-                let abandoned = deferred.command.id;
-                self.deferred[side] = None;
-                self.resolve_dependencies(abandoned, false);
-            }
         }
     }
 
@@ -435,10 +407,8 @@ impl State {
                 }
                 self.inventory = next.try_into().map_err(|_| "joint inventory overflow")?;
                 if filled_lots == 0 {
-                    // Nothing executed: the IOC answer is final and
-                    // dependants proceed after it.
+                    // Nothing executed: the IOC answer is final.
                     self.reduce = None;
-                    self.resolve_dependencies(command, true);
                 } else {
                     // Executed: the position moved; the reduction stays in
                     // flight, unreported, until its report (Core's
@@ -451,14 +421,12 @@ impl State {
                     return Err("a reduction report precedes its execution".into());
                 }
                 self.reduce = None;
-                self.resolve_dependencies(command, true);
             }
             Change::Resolve { side, command, effect } if ours(side, command) => {
                 if effect != Effect::Reject || slot.is_some_and(|reduce| reduce.executed.is_some()) {
                     return Err("a reduction resolves only by its rejection".into());
                 }
                 self.reduce = None;
-                self.resolve_dependencies(command, false);
             }
             _ => return Ok(None),
         }
@@ -544,9 +512,7 @@ impl State {
                             && command.matches_working(self.unreported[side].map(|unreported| unreported.view))))
                     || !command.has_valid_intent()
                     || command.replacement.is_some_and(|requested| requested.lots == 0)
-                    || deferred.is_some_and(|deferred| {
-                        deferred.command != command || deferred.after_ack != [0; MAX_COMMAND_DEPENDENCIES]
-                    })
+                    || deferred.is_some_and(|deferred| deferred.command != command)
                 {
                     return Err("invalid joint command send".into());
                 }
@@ -684,7 +650,6 @@ impl State {
                 self.pending[side] = None;
                 self.sent_ns[side] = None;
                 self.receipt_reports_fills(side, pending, outcome);
-                self.resolve_dependencies(command, outcome != CommandOutcome::Rejected);
             }
             Change::Receipt { command, .. } => {
                 let receipt = self.awaiting_receipt[side]
@@ -699,7 +664,6 @@ impl State {
                 self.sent_ns[side] = None;
                 self.awaiting_receipt[side] = None;
                 self.receipt_reports_fills(side, pending, receipt.outcome);
-                self.resolve_dependencies(command, receipt.outcome != CommandOutcome::Rejected);
             }
         }
         Ok(None)

@@ -3,7 +3,6 @@
 //! legality are revalidated by the Core before anything is sent.
 use super::execution::OrderBelief;
 use super::interval::Interval;
-use super::kernel::{self};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
 use crate::Result;
@@ -105,8 +104,9 @@ pub(crate) struct PendingCommand {
     pub decision_ns: u64,
     pub attempted_ns: Option<u64>,
     pub sent_ns: Option<u64>,
-    /// Waiting commands have not acquired a venue obligation.
-    pub waiting_after_ack: Option<[u64; kernel::joint_fill::MAX_COMMAND_DEPENDENCIES]>,
+    /// A Waiting command (held unsent by the Core) has not acquired a venue
+    /// obligation.
+    pub waiting: bool,
     pub post: Option<(i8, i64, i64)>,
     /// The requested price (ticks) and total lots of an Amend.
     pub amend: Option<(i64, i64)>,
@@ -347,6 +347,8 @@ pub struct Evaluated {
 pub struct JointFillForecast {
     pub probability: f64,
     pub lots: f64,
+    /// The solve's error bound of both (`FillForecastMoments::error`).
+    pub error: f64,
 }
 
 /// One order's frozen fill forecast at a decision.
@@ -402,6 +404,10 @@ pub struct FillForecastMoments {
     /// production-law (corrected) forecast only.
     pub lot_mark_sensitivity: Option<[f64; 2]>,
     pub applied_tilt: Option<[f64; 2]>,
+    /// The sup-norm error bound the solve reports for the probability, the
+    /// lots and the lots² (at most `order_fill_forecasts`' resolution): the
+    /// Learner's realizability check admits exactly this, besides rounding.
+    pub error: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -864,10 +870,7 @@ fn decision_fill_targets(inputs: &ControlInputs<'_>, decision: &Decision) -> Res
     }
     if !plan.commands.is_empty() {
         for intent in super::pipeline::plan_intents(inputs, plan)? {
-            let (side, command) = match intent {
-                super::pipeline::PlanIntent::Send { side, command } => (side, command),
-                super::pipeline::PlanIntent::Wait { side, command } => (side, command.command),
-            };
+            let super::pipeline::PlanIntent::Send { side, command } = intent;
             if let Some(replacement) = command.replacement
                 && !matches!(command.kind, super::kernel::joint_fill::CommandKind::Reduce)
             {
@@ -1288,11 +1291,12 @@ fn order_fill_forecasts(
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     let tick_atoms = economics.tick_atoms;
-    // The value columns' resolution (probabilities, lots, lots²): the
-    // Learner's realizability checks admit 1e-9·(1 + q²) per moment
-    // (`private_calibration::Forecast::realizable`); 1e-9, the q = 0 end of
-    // it, is the strictest, so a realizable forecast is never rejected for
-    // solver error. One bound for the three columns: the strictest.
+    // The resolution the solve works to for the value columns
+    // (probabilities, lots, lots²), one bound for the three. It is a work
+    // target: a solve that cannot meet it is Unknown, and the bound the
+    // solve actually reaches is reported with the moments
+    // (`FillForecastMoments::error`), which is what the Learner's
+    // realizability check admits — never this target.
     const MOMENT_RESOLUTION: f64 = 1e-9;
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
     let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
@@ -1328,6 +1332,7 @@ fn order_fill_forecasts(
         FillForecastMoments {
             probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
             lot_mark_sensitivity: f.lot_mark_sensitivity, applied_tilt: forecast.applied_tilt,
+            error: f.error,
         }
     };
     let mut forecasts = Vec::with_capacity(working.len());
@@ -1342,8 +1347,10 @@ fn order_fill_forecasts(
         });
     }
     let response_refusal = corrected.as_ref().and_then(|forecast| forecast.response_refusal);
-    let joint = corrected.and_then(|forecast| forecast.joint)
-        .map(|(probability, lots)| JointFillForecast { probability, lots });
+    let joint = corrected.and_then(|forecast| {
+        let error = forecast.orders.iter().map(|order| order.error).fold(0.0, f64::max);
+        forecast.joint.map(|(probability, lots)| JointFillForecast { probability, lots, error })
+    });
     Ok(FillForecastOutcome {
         orders: forecasts, joint,
         corrected_refusal: corrected_failure.as_ref().map(|failure| failure.refusal),
@@ -1514,6 +1521,7 @@ mod tests {
                 reward: crate::control::EnclosureTerm { row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 },
                 reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
                 solve_work: 0,
+                mixing: crate::control::value::Mixing::EXACT,
             }],
         };
         table.validate().unwrap();
@@ -1733,7 +1741,7 @@ mod tests {
         cut.pending = vec![PendingCommand {
             command_id: 300, order_id: 50, operation: CommandOperation::Post, side: 1, booked_filled_lots: 0,
             fully_filled_generation: None, order_generation: 1, new_generation: None, decision_ns: 400,
-            attempted_ns: Some(450), sent_ns: Some(500), waiting_after_ack: None, post: Some((1, 102, 1)), amend: None,
+            attempted_ns: Some(450), sent_ns: Some(500), waiting: false, post: Some((1, 102, 1)), amend: None,
         }];
         // Unanswered commands age in one phase answered at rate 1/s.
         let laws: [crate::Result<PhaseLaw>; 3] = std::array::from_fn(|_| Ok(PhaseLaw {

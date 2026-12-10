@@ -64,7 +64,7 @@
 //! class or an absorbing state inside it: A singular) stay slow.
 
 use super::{
-    Available, CenteredValues, Checked, EPS, NodeValue, Segment, Strip, available, gamma_bound, propagate_compact,
+    Available, CenteredValues, Checked, EPS, Mixing, NodeValue, Segment, Strip, available, gamma_bound, propagate_compact,
     reserve_solver_items, sup,
 };
 use crate::control::inventory::{ResourceRefusal, SolverWork};
@@ -822,6 +822,7 @@ fn verified(
     // partial with its valid bound (module doc), whatever the resources.
     let mut solved = propagate_compact(&slow.rows, &strip, &slow_terminal, vec![(slow.reward.clone(), half * (1.0 + kappa))], checked.items, work)?;
     let solved = solved.pop().ok_or("missing reduced value column")?;
+    let mixing = solved.mixing;
     let mut nodes = Vec::with_capacity(solved.nodes.len());
     for node in solved.nodes {
         let slow_values: Vec<f64> = slow.states.iter().map(|&i| node.values[sub.index[i]]).collect();
@@ -850,7 +851,7 @@ fn verified(
         handoff_seconds: 0.0,
         handoff_error: 0.0,
     };
-    Ok(Some((CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) }, report)))
+    Ok(Some((CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable), mixing }, report)))
 }
 
 enum Handoff {
@@ -901,8 +902,10 @@ fn handoff(
     let mut at = 0.0_f64;
     let mut current: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
     let mut carried = segment.terminal_span_error;
+    // The full part's propagations, one after the other.
+    let mut mixing = Mixing { complete: true, ..Mixing::default() };
     let advance = |until: f64, to_rounding: bool, collected: &mut Vec<NodeValue>, at: &mut f64, current: &mut Vec<f64>,
-                       carried: &mut f64, spent: &mut f64, work: &mut dyn SolverWork| -> Result<Option<NodeValue>> {
+                       carried: &mut f64, spent: &mut f64, mixing: &mut Mixing, work: &mut dyn SolverWork| -> Result<Option<NodeValue>> {
         let original: Vec<usize> = (0..segment.nodes.len()).filter(|&k| segment.nodes[k] > *at && segment.nodes[k] <= until).collect();
         let mut local: Vec<f64> = original.iter().map(|&k| segment.nodes[k] - *at).collect();
         if local.last().is_none_or(|&last| last < until - *at) {
@@ -915,6 +918,7 @@ fn handoff(
         let strip = Strip { nodes: &local, budget: segment.budget, terminal_span_error: *carried, rows, to_rounding };
         let mut solved = propagate_compact(sub, &strip, current, vec![(reward.to_vec(), half)], checked.items, work)?;
         let solved = solved.pop().ok_or("missing boundary-layer column")?;
+        *mixing = mixing.then(solved.mixing);
         *spent += solve_work(rate, until - *at, sub.column.len(), d, local.len());
         let start = usize::from(*at == 0.0 && segment.nodes[0] == 0.0);
         if start == 1 {
@@ -940,7 +944,7 @@ fn handoff(
         if !(*spent + solve_work(rate, t - at, sub.column.len(), d, increment_nodes) < unreduced) {
             break;
         }
-        let Some(boundary) = advance(t, true, &mut collected, &mut at, &mut current, &mut carried, spent, work)? else { break };
+        let Some(boundary) = advance(t, true, &mut collected, &mut at, &mut current, &mut carried, spent, &mut mixing, work)? else { break };
         if !(boundary.span_error < segment.budget) {
             break;
         }
@@ -972,7 +976,10 @@ fn handoff(
             }
             report.handoff_seconds = t;
             report.handoff_error = boundary.span_error;
-            return Ok(Handoff::Handed(CenteredValues { available: tail.available, nodes, reduction: tail.reduction }, report));
+            return Ok(Handoff::Handed(
+                CenteredValues { available: tail.available, nodes, reduction: tail.reduction, mixing: mixing.then(tail.mixing) },
+                report,
+            ));
         }
     }
     if at == 0.0 {
@@ -985,10 +992,11 @@ fn handoff(
     // reads V(at) with that drift added to its error.
     if at < seconds {
         let refused = work.refusals();
-        match advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work) {
+        match advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, &mut mixing, work) {
             Ok(_) => {}
             Err(_) if work.refused_since(refused) => {
                 work.recovered();
+                mixing.complete = false;
                 let later: Vec<f64> = segment.nodes.iter().copied().filter(|&s| s > at).collect();
                 collected.extend(held_partial(sub, &current, reward, half, at, carried, &later, rows, work)?);
             }
@@ -996,7 +1004,7 @@ fn handoff(
         }
     }
     Ok(Handoff::Unreduced(CenteredValues {
-        available: mask, nodes: collected, reduction: ReductionOutcome::Refused(ReductionRefusal::BoundOverBudget),
+        available: mask, nodes: collected, reduction: ReductionOutcome::Refused(ReductionRefusal::BoundOverBudget), mixing,
     }))
 }
 
