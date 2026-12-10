@@ -1703,4 +1703,33 @@ mod tests {
         assert_eq!(release_cut.coverage.quota_refused, 0);
         assert!(release_cut.valued.iter().any(|plan| plan.candidate.plan.commands.len() == 2));
     }
+
+    /// A `legal` check that runs out of the decision's resources ends the
+    /// search like any other charge (search_ended, the plans valued before
+    /// it kept); it is no refusal of the plan.
+    #[test]
+    fn legal_exhaustion_ends_the_search() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
+        // The third check exhausts the resources.
+        let checks = std::cell::Cell::new(0);
+        let legal = |_: &Candidate, _: &mut dyn crate::control::inventory::SolverWork| -> Result<()> {
+            checks.set(checks.get() + 1);
+            if checks.get() == 3 { Err("solver resource exhausted: send-boundary check".into()) } else { Ok(()) }
+        };
+        let mut work = usize::MAX;
+        let selection = decide::decide(&cut, &law, &table, &legal, true, &mut work).unwrap();
+        assert!(selection.search_ended.as_deref().is_some_and(|reason| reason.contains("send-boundary")));
+        assert_eq!(selection.coverage.refused, 0);
+        assert_eq!(selection.valued.len(), 3);
+    }
 }

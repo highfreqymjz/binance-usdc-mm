@@ -510,7 +510,17 @@ fn visit_staged(
         } else if !mandate_permits(cut, &candidate.plan) {
             Some("the mandate does not permit the plan's commands".to_string())
         } else {
-            legal(&candidate, work).err()
+            match legal(&candidate, work) {
+                Ok(()) => None,
+                // The check ran out of the decision's resources: the search
+                // ends here (the plans valued before it stand), it is no
+                // refusal of the plan.
+                Err(reason) if exhausted(work) || super::inventory::solver_resource_exhausted(&reason) => {
+                    ended = Some(reason.clone());
+                    return Err(reason);
+                }
+                Err(reason) => Some(reason),
+            }
         };
         if omitted.is_some() {
             coverage.refused = coverage.refused.saturating_add(1);
