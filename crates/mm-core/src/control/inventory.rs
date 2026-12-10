@@ -69,6 +69,11 @@ pub struct ResourceLimitedWork {
     next_read: u64,
     /// The last read: when, and the work charged by then.
     last_read: Option<(std::time::Instant, u64)>,
+    /// Bytes admitted so far (`reserve_memory`) and the largest single
+    /// admission. Buffers are rebuildable and not handed back, so the sum
+    /// bounds the solve's peak live solver memory from above.
+    admitted_bytes: u64,
+    largest_admission: u64,
 }
 
 impl ResourceLimitedWork {
@@ -84,7 +89,10 @@ impl ResourceLimitedWork {
 
     pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
-        Ok(Self { remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None })
+        Ok(Self {
+            remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
+            admitted_bytes: 0, largest_admission: 0,
+        })
     }
 
     /// Count `units` of work and read the deadline when it is due.
@@ -128,6 +136,18 @@ impl ResourceLimitedWork {
         self.check_time()
     }
 
+    /// Bytes admitted through this budget so far: an upper bound of the
+    /// solve's peak reserved solver memory (A0 divides it by the published
+    /// table's states for the measured b_state of §7, d_mem = ⌊B/b_state⌋).
+    pub fn admitted_bytes(&self) -> u64 {
+        self.admitted_bytes
+    }
+
+    /// The largest single admission so far, in bytes.
+    pub fn largest_admission(&self) -> u64 {
+        self.largest_admission
+    }
+
     fn check_time(&self) -> Result<()> {
         if std::time::Instant::now() >= self.deadline {
             return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
@@ -151,8 +171,40 @@ impl SolverWork for ResourceLimitedWork {
     }
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
         (self.check)(additional_bytes)
-            .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"))
+            .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"))?;
+        let bytes = u64::try_from(additional_bytes).unwrap_or(u64::MAX);
+        self.admitted_bytes = self.admitted_bytes.saturating_add(bytes);
+        self.largest_admission = self.largest_admission.max(bytes);
+        Ok(())
     }
+}
+
+/// Heap bytes of a Vec's buffer, exact: its capacity times the element
+/// size (the elements' own heap is the caller's to add).
+pub(crate) fn vec_heap<T>(vector: &Vec<T>) -> u64 {
+    u64::try_from(vector.capacity().saturating_mul(std::mem::size_of::<T>())).unwrap_or(u64::MAX)
+}
+
+/// Heap bytes of a String's buffer, exact.
+pub(crate) fn string_heap(text: &String) -> u64 {
+    u64::try_from(text.capacity()).unwrap_or(u64::MAX)
+}
+
+/// An upper bound on a BTreeMap's node allocations (a B-tree's node count
+/// is not observable from its length, so no exact figure exists). The
+/// standard B-tree keeps at most 11 entries per node and at least 5 in
+/// every node but the root, so it has at most ⌊len/5⌋ + 1 nodes; each is
+/// at most an internal node: 11 keys, 11 values, 12 child pointers and its
+/// header (parent pointer, index and length). The entries' own heap is the
+/// caller's to add.
+pub(crate) fn btree_heap<K, V>(map: &std::collections::BTreeMap<K, V>) -> u64 {
+    if map.is_empty() {
+        return 0;
+    }
+    let node = 11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>())
+        + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>();
+    let nodes = map.len() / 5 + 1;
+    u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
 }
 
 pub(crate) fn solver_resource_exhausted(reason: &str) -> bool {
@@ -275,5 +327,51 @@ impl InventoryBoundary {
             previous = Some(funding);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    fn admit(_: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn refuse(_: usize) -> Result<()> {
+        Err("no headroom".into())
+    }
+
+    /// Admitted bytes add up and the largest admission is kept; a refused
+    /// admission counts nothing.
+    #[test]
+    fn admitted_bytes_are_counted() {
+        let start = std::time::Instant::now();
+        let hour = std::time::Duration::from_secs(3600);
+        let mut work = ResourceLimitedWork::new(usize::MAX, admit, start, hour).unwrap();
+        work.reserve_memory(100).unwrap();
+        work.reserve_memory(300).unwrap();
+        work.reserve(50).unwrap();
+        assert_eq!((work.admitted_bytes(), work.largest_admission()), (450, 300));
+        let mut refused = ResourceLimitedWork::new(usize::MAX, refuse, start, hour).unwrap();
+        assert!(refused.reserve_memory(100).is_err());
+        assert_eq!(refused.admitted_bytes(), 0);
+    }
+
+    /// Vec and String buffers count their capacity exactly; a B-tree's
+    /// bound covers at least its payload and grows with its length.
+    #[test]
+    fn heap_accounting_counts_capacities_and_bounds_trees() {
+        let mut vector: Vec<f64> = Vec::with_capacity(10);
+        vector.push(1.0);
+        assert_eq!(vec_heap(&vector), 80);
+        assert_eq!(string_heap(&String::with_capacity(7)), 7);
+        let mut map = std::collections::BTreeMap::new();
+        assert_eq!(btree_heap(&map), 0);
+        for key in 0..100u64 {
+            map.insert(key, key as f64);
+        }
+        let payload = 100 * (std::mem::size_of::<u64>() + std::mem::size_of::<f64>()) as u64;
+        assert!(btree_heap(&map) >= payload);
     }
 }

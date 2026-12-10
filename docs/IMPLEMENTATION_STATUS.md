@@ -2,12 +2,16 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本轮基线为 `95e1f1bc057b9b0da5aed0a37ad3f6fb7f364d6a`，下面的更新为未提交工作树代码。按维护者要求，本轮未运行测试或编译。源码接线核对与 `git diff --check` 已执行，不能据此认定构建、数学验收或目标机性能通过。所有工作包仍为 NotVerified。
 
-## 并行交接（2026-12-09/10，main `9cdf60da`）
-八个工作包各有独立 worktree 与文件所有权（A0 集成、A5 资本、A6 公共、A6 私有、A1 生成元、A2 价值、A3 报价、A4 性能/核对）；子会话只开 PR，负责人独立审查后合并，每次合并后 `cargo check --workspace --all-features --all-targets`（不运行测试）。所有权调整：`control/execution.rs`（唯一 FIFO 原语 QueueBelief）与 `control/kernel/phases.rs`（唯一命令相位原语）归 A6 公共；按块共享 η 的唯一原语归 A6 私有 `learning.rs`；§5.4 签名块/T/C 唯一原语归 A1 `kernel/moments.rs`（A6 私有 step_forecast 改用 count_moments）；generator.rs 的 Observable 块与 `ahead_bound` 归 A0。QueueBelief/PhaseBelief 按 #485 维护者决定（方案 (a) 条件积分）。服务分配父层：私有行（向父层收缩，#725）→ 公共经验比例（向结构先验收缩，A6 公共）→ 结构先验 p=1（交易所价格-时间优先）。
-- 已合并：#709 #707 #710 #714 #736 #739 #732 #711 #724 #716 #734 #726 #715 #740 #713 #728 #730（及负责人修复 9cdf60da）。
-- 高优先级缺口：main 无生产代码构造新的 ControlSnapshot（d012afa2 删除了 Learner 发布块），Value 从不发布、无经济决策；A0 正在补唯一构造函数与 Learner 调用点。
-- 返修/待审：#717 #722 #743（A1）、#718 #725（A6 私有：η 吸收态、无信息观测 p=0）、#719 #721（A2）、#727 #733 #737 #738 #741（A0/A3）、#723（A3）、#729 #731 #742（A5）、#708 #712（A4）。
-- 未接线：私有价格倾斜 θ（A1 施加并暴露 → A3 拷贝）；Reduce 应答后的未结算责任（A1）；ahead_bound 进 DecisionKey（A3，随 #737）；参考反应复用共享评分与场所 SizeRule（A2/A0）。
+## 最终收尾交接（未验收）
+执行 [最终规范收尾](FINAL_SYSTEM_DESIGN.md#r4-最终收尾最快相容通信与机会覆盖)，保留当前 PR 工作，A0/A7 先确保完整 check/test 及已知正 B 真实端到端；A0/A4 并行 ws-fapi 普通命令接管、REST 调用清单及流核验，A3 精确断点/优先搜索，A1/A6 联合信念/尾部/服务和价格校准，A2 完成参考/Schur/兼容增量价值，A5/A0 终端与授权责任。按依赖合并，#411 清理旧普通 REST 发送与无消费者代码，#408 运行完整测试和目标机测量；不设独立统计任务、不未经批准实际发单。新增要求均 NotVerified，用户只读 RTT 不是下单性能证据。历史状态记录不覆盖本段。
+
+## 并行交接（2026-12-10，main `b18be391`）
+八个工作包各有独立 worktree 与文件所有权；子会话只开 PR，负责人独立审查后合并，每次合并后 `cargo check --workspace --all-features --all-targets`（不运行测试，包括单个 rig 测试）。所有权：`control/execution.rs`（唯一 FIFO 原语）、`control/kernel/phases.rs`、`control/model.rs` 与测试夹具归 A6 公共；η 唯一原语 `learning::{ForgettingRate,trust_region_step}` 归 A6 私有；§5.4 计数/签名块唯一原语 `kernel/moments.rs` 归 A1；generator.rs 的 Observable 块与 `ahead_bound` 归 A0。快照 schema 号在合并时取 main+1（当前 105）。审查报告：`~/Projects/mm-r3-work/r4-reviews/`。
+- 已合并：约 76 个 R4 PR，最近一批 #766 #768 #771（处置槽：同侧撤单在途时仍可按 Core 规则发 Reduce）、#797（heap_bytes）、#800（在途 Amend 的成交在回报前不可见，§4.3）、#718（η 曲率累计）、#785（证据驱动刷新候选）、#789（约化拒绝缓存按掩码与段长为键）、#792 #794 #796。
+- 返修中：#787（A2 边界层交接：测试预算改 1e-4、Refused 统一字段、schema）；#725（A6 私有，淘汰逻辑三处）；#783 #798 #799 #795（A0：rig 合约 reduce_only、终端测试补公共帧、发布断言有判别力、沿用现任表前做覆盖检查与内存准入）；#754（A6 公共，冲突；删除 `value::evaluate_moments`）；#793（A3，legal 接收 SolverWork，需覆盖 #785 新函数）；#779（A0 每状态字节，冲突）；#786（A5 资本反例，等 #783）。
+- 已决定：#791 撤回——stress 上限已在 decide 合法域内（preview_plan → activate_maker_order → check_risk_from → FundedExposureBase::check），改为只加反例测试，并把 Abandoned 命令的具体原因带入 omissions 文本（A0）。η 稀有成员问题选 (c) 证据驱动拆块，单独 PR（A6 私有）。
+- 后续：A0 零分配合法检查重构（preview_plan 不克隆 State，候选无关部分每切面算一次）；A6 公共 F1 p_c 过滤；A4 的 d_mem 与 forecast Unknown 比例指标；A2 约化一侧改用实测口径。
+- 待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；部署前目标机实测按 OPERATIONS 清单。
 
 ## 本轮源码更新（2026-12-09，未提交）
 - `select::optimize_live_quotes` 直接读取 `ReleasedTable.command_phases` 和发布条件分区，不再调用 `ProductionLaw::from_model`。发布后台产生并持久化相位律，快照 schema 97。按责任类排序的 `rows_by_class` 用二分定位同类叶；`ReleasedReader` 在每次搜索前确定时间节点和价值跨度，每个候选共用。

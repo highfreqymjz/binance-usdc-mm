@@ -148,6 +148,36 @@ pub fn economic_quote_change(
     Ok((cash, cash.square()?))
 }
 
+/// Value the full support of one venue millisecond when fill order is
+/// known within the private stream and the relative order of BBO jumps and
+/// fills is unidentified. The quote variation is per squared quantity atom.
+pub fn economic_batch_risk(
+    variation: Interval,
+    position: &mut i64,
+    fills: impl IntoIterator<Item = i64>,
+) -> Result<Interval> {
+    variation.validate()?;
+    if variation.lower < 0.0 {
+        return Err("negative economic quote variation".into());
+    }
+    let mut inventory = *position;
+    let mut minimum = inventory.unsigned_abs();
+    let mut maximum = minimum;
+    for fill in fills {
+        inventory = inventory.checked_add(fill).ok_or("batch position overflow")?;
+        minimum = minimum.min(inventory.unsigned_abs());
+        maximum = maximum.max(inventory.unsigned_abs());
+    }
+    // All jumps have nonnegative weights. Placing every jump at the same
+    // reachable fill prefix attains either extreme without changing order
+    // within the quote stream or within the fill stream.
+    let exposure = Interval::from_integer(i128::from(minimum))
+        .hull(Interval::from_integer(i128::from(maximum)));
+    let risk = variation.mul(exposure.square()?)?.max(Interval::point(0.0));
+    *position = inventory;
+    Ok(risk)
+}
+
 /// Exact booked cash or fees expressed in settlement units.
 pub fn booked_money(amount: i128) -> Result<Interval> {
     Interval::from_integer(amount)
@@ -601,6 +631,34 @@ mod tests {
         assert!(reconcile_wealth_change(stale, d_m, phi_t, phi_h).is_err());
     }
 
+    /// Overlapping generations of an in-flight Amend are both reachable
+    /// until the venue answers: the old 3 lots at 100 can still fill while
+    /// the new 3 at 101 may already rest. Capital reserves both (300 + 303
+    /// of margin at leverage 1), never the larger one alone; each also
+    /// reserves its positive Maker fee on the remaining quantity, rounded up
+    /// per lot (10 bp of 1.00 → 1 cent per lot), and a partial fill releases
+    /// only the filled lots' share. A rebate is never counted as capital.
+    #[test]
+    fn overlapping_generations_reserve_margin_and_fees_for_every_reachable_order() {
+        let mut contract = test_contract();
+        let old = (1i8, 3i64, 100i64);
+        let new = (1i8, 3i64, 101i64);
+        let both = economic_margin_atoms(&contract, 0, 100, [Ok(old), Ok(new)]).unwrap();
+        let alone = |order| economic_margin_atoms(&contract, 0, 100, [Ok(order)]).unwrap();
+        assert_eq!((alone(old), alone(new), both), (300, 303, 603));
+        assert!(both > alone(old).max(alone(new)));
+        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 100, 1_000_000).unwrap(), 303);
+        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 101, 1_000_000).unwrap(), 306);
+        // 2 of the old 3 filled: 1 lot of margin and fee remains.
+        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 1, 100, 1_000_000).unwrap(), 101);
+        // A sell against a long 2 opens only its third lot.
+        assert_eq!(economic_margin_atoms(&contract, 2, 100, [Ok((-1, 3, 100))]).unwrap(), 200 + 100);
+        // A Maker rebate schedule reserves no fee: a rebate is not capital.
+        contract.fee_schedule.as_mut().unwrap().maker_fee_millibp = -1_000;
+        assert_eq!(economic_opening_order_fee_reserve_atoms(&contract, 3, 100, 1_000_000).unwrap(), 0);
+        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 100, 1_000_000).unwrap(), 300);
+    }
+
     /// The identity without a fee interval: every quantity is an exact
     /// integer ratio, so D_X − D_M equals Φ_H − Φ_t to rounding, with no
     /// room for a one-atom error in either potential (0.01 USDC here).
@@ -706,5 +764,31 @@ mod tests {
         let bad = OperatingConstraints { running_risk: -1.0, resources: vec![0.0, 0.0] };
         assert!(bad.score(&a).is_err());
         assert!(OperatingConstraints { running_risk: 0.0, resources: vec![0.0] }.validate().is_err());
+    }
+
+    /// One venue millisecond with BBO jumps and fills of unidentified
+    /// relative order: inventory 4, sell 4 then buy 2 in the private
+    /// stream. The jump may fall before, between or after the fills, so
+    /// R ∈ v·[min q², max q²] = v·[0, 16] (no order assumed), the closing
+    /// position is 2, and with no fill the charge is exactly v·q².
+    #[test]
+    fn same_millisecond_fills_and_jumps_keep_every_supported_order() {
+        let variation = Interval::point(0.25);
+        let mut position = 4;
+        let risk = economic_batch_risk(variation, &mut position, [-4, 2]).unwrap();
+        assert_eq!(position, 2);
+        close(Interval::point(risk.lower), 0.0);
+        close(Interval::point(risk.upper), 4.0);
+        // Every single ordering lies inside: before the fills 16v, between 0,
+        // after 4v.
+        for exposure in [16.0, 0.0, 4.0] {
+            assert!(risk.lower <= 0.25 * exposure && 0.25 * exposure <= risk.upper);
+        }
+        let mut still = -3;
+        let exact = economic_batch_risk(variation, &mut still, []).unwrap();
+        assert_eq!(still, -3);
+        close(exact, 2.25);
+        assert!(exact.upper - exact.lower < 1e-12);
+        assert!(economic_batch_risk(Interval { lower: -1.0, upper: 1.0 }, &mut still, []).is_err());
     }
 }

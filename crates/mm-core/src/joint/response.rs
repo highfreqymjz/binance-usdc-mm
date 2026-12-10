@@ -1334,10 +1334,62 @@ impl ResponseOperator {
     }
 }
 
+/// Test support only (`cfg(test)`, the `test-fixtures` feature): the
+/// conditional price response that goes with `Model::test_quoting` (its
+/// `parameters_sha256`). Fixture constants, not production estimates: on
+/// both aggressor channels every print is one lot, one ordinary lot, and
+/// leaves the best bid and ask where they were (one aligned mark that
+/// carries the whole class weight), with no mean price jump. The caller
+/// places it in the Official-Mark evidence of its rig. `maximum_seconds`
+/// is the horizon the response covers: at least the rig's operating span
+/// `(operating_end_ns − valid_from_ns)/1e9`, which
+/// `OfficialMarkRiskEvidence::validate` requires.
+#[cfg(any(test, feature = "test-fixtures"))]
+impl PriceResponse {
+    pub fn test_quoting(market_parameters_sha256: String, maximum_seconds: f64) -> Result<Self> {
+        let impact = EventImpact {
+            weight: 10.0, excitation_strength: 0.5, jump_weight: 10.0, effective_jump_events: 10.0,
+            jump_ticks: 0.0, jump_ticks_squared: 0.0, shared_node_weight: 0.0,
+            class_forecast_weight: 0.0, class_log_likelihood: 0.0, class_frequency_log_likelihood: 0.0,
+        };
+        let class = QuantityImpact {
+            lower_lots: 1, weight: 10.0, tilt: Vec::new(), mean_lots: 1.0, excitation_strength: 0.5,
+            jump_weight: 10.0, effective_jump_events: 10.0, jump_ticks: 0.0, jump_ticks_squared: 0.0,
+            touch_weight: 10.0, touch_changed_weight: 0.0,
+            forecast_weight: 0.0, forecast_error_ticks: 0.0, forecast_error_ticks_squared: 0.0,
+        };
+        let mark = AlignedTradeMark {
+            total_lots: 1, ordinary_lots: Some(1), event_offset_ms: Some(0), price_offset_ticks: 0,
+            bid_change_ticks: 0, ask_change_ticks: 0, touch_quantities: None,
+        };
+        let joint = JointQuantityImpact {
+            total_lower_lots: 1, total_upper_lots: Some(1), ordinary_lower_lots: Some(0), ordinary_upper_lots: Some(1),
+            weight: 10.0, tilt: Vec::new(), excitation_strength: 0.5, jump_weight: 10.0, jump_ticks: 0.0,
+            jump_ticks_squared: 0.0, touch_weight: 10.0, touch_changed_weight: 0.0,
+            aligned_marks: vec![(mark, 10.0)], quantity_weights: Vec::new(), unresolved_quantity_weight: None,
+        };
+        Self::new(
+            market_parameters_sha256, vec![impact.clone(), impact], vec![vec![class.clone()], vec![class]],
+            vec![vec![joint.clone()], vec![joint]], maximum_seconds,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
+
+    /// The quoting fixture validates and resolves its one-lot prints.
+    #[test]
+    fn the_quoting_fixture_resolves_its_prints() {
+        let response = PriceResponse::test_quoting("0".repeat(64), 600.0).unwrap();
+        for channel in 0..2 {
+            let shares = response.aligned_trade_shares(channel, 1, |_| true, &mut usize::MAX.clone()).unwrap();
+            assert_eq!(shares.marks.len(), 1);
+            assert!(shares.unresolved.upper <= 1e-15);
+        }
+    }
 
     fn law(beta: Vec<f64>, excitation: Vec<Vec<Vec<f64>>>) -> Parameters {
         let channel = |kind| Channel {

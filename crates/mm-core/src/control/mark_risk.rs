@@ -1,72 +1,13 @@
-//! Official Mark evidence for margin, Funding, and Mark diagnostics.
+//! Official Mark evidence for margin, Funding and the forward Mark law of the
+//! joint generator (receipt pairs, price response).
 //!
 //! The operating exposure is integrated against BBO midpoint changes in
-//! `reward`. Mark variation supplies no proxy for that exposure.
-use super::interval::Interval;
+//! `reward` (final design §2: R_X only). No Mark variation is priced or
+//! carried: Mark moves enter wealth only through accounting, margin and
+//! Funding.
 use super::model::{Watermark, is_sha256};
 use crate::Result;
 use serde::{Deserialize, Serialize};
-
-/// Value the full support of one venue millisecond when fill order is
-/// known within the private stream and the relative order of BBO jumps and
-/// fills is unidentified. The quote variation is per squared quantity atom.
-pub fn economic_batch_risk(
-    variation: Interval,
-    position: &mut i64,
-    fills: impl IntoIterator<Item = i64>,
-) -> Result<Interval> {
-    variation.validate()?;
-    if variation.lower < 0.0 {
-        return Err("negative economic quote variation".into());
-    }
-    let mut inventory = *position;
-    let mut minimum = inventory.unsigned_abs();
-    let mut maximum = minimum;
-    for fill in fills {
-        inventory = inventory.checked_add(fill).ok_or("batch position overflow")?;
-        minimum = minimum.min(inventory.unsigned_abs());
-        maximum = maximum.max(inventory.unsigned_abs());
-    }
-    // All jumps have nonnegative weights. Placing every jump at the same
-    // reachable fill prefix attains either extreme without changing order
-    // within the quote stream or within the fill stream.
-    let exposure = Interval::from_integer(i128::from(minimum))
-        .hull(Interval::from_integer(i128::from(maximum)));
-    let risk = variation.mul(exposure.square()?)?.max(Interval::point(0.0));
-    *position = inventory;
-    Ok(risk)
-}
-
-/// Covered-path variation bounds conditional on each supported review branch,
-/// including its stopping event and any private command result used to score it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum MarkClock {
-    /// Local renewal-reward proxy evaluated at the committed market state.
-    /// Bounds here enclose the numerical evaluation of the fitted rate.
-    LocalRenewalEstimate { ticks_squared_per_second: Interval },
-    /// The conditional accumulated second-moment density is bounded per second.
-    Continuous { ticks_squared_per_second: Interval },
-    /// Bound the count in every half-open window of this width, including
-    /// multiple receipts at the same clock. Bound each atom conditional on
-    /// the review branch and clock, including whether that receipt occurs.
-    Discrete {
-        window_ns: u64,
-        maximum_updates_per_window: u64,
-        conditional_ticks_squared_per_update: Interval,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MarkVariation {
-    pub clock: MarkClock,
-    /// Uncovered probability conditional on each supported review branch.
-    pub uncovered_mass: Interval,
-    /// Conditional second moment accumulated on the omitted path, bounding
-    /// every review prefix through the horizon of the evidence.
-    pub uncovered_review_ticks_squared: Option<Interval>,
-}
 
 /// A consecutive, source-qualified Official Mark receipt pair. Retained
 /// pairs are empirical evidence for the joint increment and interarrival
@@ -129,7 +70,6 @@ pub struct OfficialMarkRiskEvidence {
     pub tick_atoms: i64,
     pub valid_from_ns: u64,
     pub operating_end_ns: u64,
-    pub variation: MarkVariation,
     /// Bounded observed sample at this exact publication cut.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receipt_pairs: Vec<MarkReceiptPair>,
@@ -176,55 +116,6 @@ impl OfficialMarkRiskEvidence {
         MarkReceiptPair::validate_history(&self.receipt_pairs, self.through.sequence, self.valid_from_ns)?;
         crate::joint::response::DepthTransition::validate_history(
             &self.depth_transitions, self.through.sequence, self.valid_from_ns, self.tick_atoms,
-        )?;
-        self.variation.validate()
+        )
     }
-}
-
-impl MarkVariation {
-    pub const ZERO: Self = Self {
-        clock: MarkClock::Continuous { ticks_squared_per_second: Interval { lower: 0.0, upper: 0.0 } },
-        uncovered_mass: Interval { lower: 0.0, upper: 0.0 },
-        uncovered_review_ticks_squared: None,
-    };
-
-    pub fn validate(self) -> Result<()> {
-        let clock_bound = match self.clock {
-            MarkClock::LocalRenewalEstimate { ticks_squared_per_second } => {
-                if self.uncovered_mass != (Interval { lower: 0.0, upper: 1.0 })
-                    || self.uncovered_review_ticks_squared.is_some()
-                {
-                    return Err("local Official Mark estimate cannot assert stopped-path coverage".into());
-                }
-                ticks_squared_per_second
-            }
-            MarkClock::Continuous { ticks_squared_per_second } => ticks_squared_per_second,
-            MarkClock::Discrete { window_ns, maximum_updates_per_window, conditional_ticks_squared_per_update } => {
-                if window_ns == 0 || maximum_updates_per_window == 0 {
-                    return Err("Unknown: Official Mark discrete clock lacks a positive receipt window and capacity".into());
-                }
-                conditional_ticks_squared_per_update
-            }
-        };
-        clock_bound.validate()?;
-        if self.uncovered_mass.probability()? != self.uncovered_mass {
-            return Err("Official Mark uncovered probability is outside [0, 1]".into());
-        }
-        if let Some(omitted) = self.uncovered_review_ticks_squared {
-            omitted.validate()?;
-            if omitted.lower != 0.0 {
-                return Err("Official Mark omitted prefix enclosure must include zero".into());
-            }
-        } else if self.uncovered_mass.upper > 0.0
-            && !matches!(self.clock, MarkClock::LocalRenewalEstimate { .. })
-        {
-            return Err("Unknown: Official Mark lacks an omitted-path second moment bound".into());
-        }
-        if clock_bound.lower < 0.0 {
-            return Err("negative Official Mark second moment bound".into());
-        }
-        Ok(())
-    }
-
-
 }

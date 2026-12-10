@@ -11,12 +11,19 @@
 //!   B(a) = A(a) − ε(a),
 //!
 //! E_V the span error of the values read (tails, interpolation), e the
-//! staged phase posteriors' truncation mass, r the half width of the
+//! total-variation bound of the staged law's probability compression (the
+//! phase posteriors' truncation: a probability, e·span = L1·span/2 in
+//! USDC), r the half width of the
 //! immediate reward's enclosure, u the unit roundoff. Among every valued
 //! plan the one of largest positive B is chosen, ties to the first in the
 //! enumeration's stable legal order; with none, a0 (Keep/Wait). ε is
 //! numerical only: the reward enclosures of the model are not an
 //! approximation of it (`publication::ReleasedPiece::enclosure`).
+//!
+//! S_a is the weighted joint support `StageCut` builds from the cut's
+//! FIFO and command-phase beliefs, shared by every plan; the reader merges
+//! equal value leaves into one projection weight, so Q integrates the
+//! Trader's conditional belief before B is maximized over plans.
 //!
 //! `score`, `advantage` and `choose` are pure: the reference policy of the
 //! release (A2) scores its proposals with the same functions.
@@ -102,20 +109,28 @@ impl Valued {
     }
 }
 
-/// a* (§2): among the valued plans after the baseline (index 0), the
-/// first, in the enumeration's stable legal order, of the largest
-/// positive B; None: the baseline. Every plan's B is computed before the
-/// largest is taken: a plan whose error leaves its B nonpositive never
-/// blocks another plan's positive B.
-pub(crate) fn choose(valued: &[Valued]) -> Option<usize> {
+/// The selection rule of §2, shared by the live decision and the
+/// release's reference reactions: given each candidate's (A, ε) against
+/// the same baseline, in a stable legal order, the index of the first
+/// candidate of the largest positive B = A − ε; None: the baseline stands.
+/// Every B is computed before the largest is taken, so a candidate whose
+/// error leaves its B nonpositive never blocks another's positive B; ties
+/// go to the earlier candidate; a NaN B is never positive. Pure.
+pub(crate) fn choose_by_advantage(items: impl IntoIterator<Item = (f64, f64)>) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
-    for (index, plan) in valued.iter().enumerate().skip(1) {
-        let bound = plan.bound();
+    for (index, (advantage, error)) in items.into_iter().enumerate() {
+        let bound = advantage - error;
         if bound > 0.0 && best.is_none_or(|(_, top)| bound > top) {
             best = Some((index, bound));
         }
     }
     best.map(|(index, _)| index)
+}
+
+/// a* (§2) over the valued plans of a decision, the baseline at index 0
+/// (`choose_by_advantage` over the plans after it).
+pub(crate) fn choose(valued: &[Valued]) -> Option<usize> {
+    choose_by_advantage(valued.iter().skip(1).map(|plan| (plan.advantage, plan.error))).map(|index| index + 1)
 }
 
 /// What became of one side's passive prices in the enumeration.
@@ -155,8 +170,10 @@ pub(crate) struct Coverage {
     /// Two-sided plans of the domain, and of them valued.
     pub pairs: u64,
     pub pairs_valued: u64,
-    /// Plans the quote gate, request quota or reachable lattice refused.
+    /// Plans the quote gate, request quota, mandate or reachable lattice
+    /// refused; of them, those the request windows refused at the cut.
     pub refused: u64,
+    pub quota_refused: u64,
     /// Bid (0) and ask (1), as every side index of the decision.
     pub sides: [SideCoverage; 2],
 }
@@ -280,37 +297,53 @@ struct CutSizes<'a, 'b> {
 }
 
 impl SizeRule for CutSizes<'_, '_> {
+    /// The venue's rule (`release::VenueSizes`, the one the release's
+    /// reference reactions use) narrowed by the cut: the mandate's Post
+    /// capacity, and for an Amend the order's fills, which count in the
+    /// venue's total (least and most both less what it filled).
     fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)> {
-        let price_atoms = price_ticks.checked_mul(self.cut.tick_atoms).ok_or("candidate price overflow")?;
-        let least = u64::try_from(self.cut.contract.minimum_post_lots(price_atoms)?)
-            .map_err(|_| "negative venue minimum lots")?;
+        let venue = super::release::VenueSizes { contract: self.cut.contract, tick_atoms: self.cut.tick_atoms };
+        let (least, most) = venue.sizes(side, price_ticks, amend)?;
         let capacity = if side == 0 { self.cut.bid_lots } else { self.cut.ask_lots };
         let capacity = capacity.map_or(0, |lots| u64::try_from(lots.max(0)).unwrap_or(0));
         if amend {
             // The replacement may add the side's Post capacity to what the
             // order has left.
-            return Ok((least.saturating_sub(self.filled[side]).max(1), self.remaining[side].saturating_add(capacity)));
+            let filled = self.filled[side];
+            return Ok((
+                least.saturating_sub(filled).max(1),
+                self.remaining[side].saturating_add(capacity).min(most.saturating_sub(filled)),
+            ));
         }
-        Ok((least, capacity))
+        Ok((least, capacity.min(most)))
     }
 }
 
-/// Whether the cut's request windows admit a plan's commands: their
+/// Whether the cut's request windows admit a plan sent now: their
 /// remaining admissions per operation (§6.1 request quota;
-/// `ControlInputs::admitted`) and the Amend and Cancel permissions. Sizes
-/// and capacities are the enumeration's (`CutSizes`); the engine's quote
-/// gate checks the rest through `legal`.
-fn mandate_admits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
+/// `ControlInputs::admitted`, Unknown when the windows cannot be read).
+fn quota_admits(cut: &ControlInputs<'_>, plan: &Plan) -> Result<bool> {
     use super::model::CommandOperation;
-    let count = |operation: CommandOperation| plan.commands.iter().filter(|command| match (&command.action, operation) {
-        (Action::Post { .. }, CommandOperation::Post) => true,
-        (Action::Cancel { .. }, CommandOperation::Cancel) => true,
-        (Action::Amend { .. }, CommandOperation::Amend) => true,
-        _ => false,
-    }).count() as u64;
-    let windows = [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend].into_iter()
-        .all(|operation| cut.admitted(operation).is_none_or(|admitted| count(operation) <= admitted));
-    windows && plan.commands.iter().all(|command| match &command.action {
+    for operation in [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend] {
+        let count = plan.commands.iter().filter(|command| matches!(
+            (&command.action, operation),
+            (Action::Post { .. }, CommandOperation::Post)
+                | (Action::Cancel { .. }, CommandOperation::Cancel)
+                | (Action::Amend { .. }, CommandOperation::Amend)
+        )).count() as u64;
+        if count > cut.admitted(operation)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the mandate permits a plan's commands: the Amend and Cancel
+/// permissions (no economic Reduce). Sizes and capacities are the
+/// enumeration's (`CutSizes`); the engine's quote gate checks the rest
+/// through `legal`.
+fn mandate_permits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
+    plan.commands.iter().all(|command| match &command.action {
         Action::Post { .. } => true,
         Action::Amend { .. } => cut.amend_allowed,
         Action::Cancel { .. } => cut.cancel_allowed,
@@ -322,7 +355,34 @@ fn mandate_admits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
 enum StagedPlan {
     /// S_a at each cut of the support.
     Staged(Candidate, Vec<Staged>),
-    Omitted(Candidate, String),
+    /// Not legal at the cut: the support, quota, mandate or `legal`.
+    Refused(Candidate, String),
+    /// Legal, but its staging is Unknown under the law.
+    Unvalued(Candidate, String),
+}
+
+impl StagedPlan {
+    /// The candidate and reason of a plan not staged.
+    fn omitted(self) -> std::result::Result<(Candidate, String), (Candidate, Vec<Staged>)> {
+        match self {
+            Self::Refused(candidate, reason) | Self::Unvalued(candidate, reason) => Ok((candidate, reason)),
+            Self::Staged(candidate, staged) => Err((candidate, staged)),
+        }
+    }
+}
+
+/// The observable state and legal domain of a cut under a law (the
+/// enumeration's domain, `CandidateDomain::of` with the cut's sizes).
+fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn SolverWork) -> Result<(Observable, CandidateDomain)> {
+    let (mut core, _) = core_cut_state(cut)?;
+    core.market = law.condition;
+    let observed = Observable::of(&ModelState { core, phase: [0; 2] });
+    let working = [1i8, -1].map(|side| cut.orders.iter()
+        .find(|order| order.side == side && order.resting && order.remaining_lots > 0));
+    let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
+    let remaining = working.map(|order| order.map_or(0, |order| u64::try_from(order.remaining_lots.max(0)).unwrap_or(0)));
+    let domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, &CutSizes { cut, filled, remaining }, work)?;
+    Ok((observed, domain))
 }
 
 /// Per side, per level of the domain: legal sizes, and the one-sided plans
@@ -394,24 +454,25 @@ impl LevelTally {
 /// whether the plan was valued. Returns the resource that ended the
 /// enumeration early, if one did (the plans visited before it stand), and
 /// the coverage. The baseline must be visited.
+///
+/// `send_now`: the plans are commands sent at this cut (the live
+/// decision), so the cut's request windows bound them and must be
+/// readable (else the decision is Unknown). The release's exposure,
+/// comparison points and its own-cut decision describe states later cuts
+/// read, whose windows are not this cut's: R4 §4.1 makes the quota a
+/// resource state, a coordinate the state does not carry yet, so they are
+/// neither bounded by this instant's quota nor need its windows readable.
 fn visit_staged(
-    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, legal: &dyn Fn(&Candidate) -> Result<()>,
-    work: &mut dyn SolverWork,
+    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    send_now: bool, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
+    if send_now && let Err(reason) = &cut.request_windows {
+        return Err(format!("Unknown: request windows unavailable at the decision cut: {reason}"));
+    }
     let tick = cut.tick_atoms;
-    let observed_at = |cut: &ControlInputs<'_>| -> Result<Observable> {
-        let (mut core, _) = core_cut_state(cut)?;
-        core.market = law.condition;
-        Ok(Observable::of(&ModelState { core, phase: [0; 2] }))
-    };
-    let working = [1i8, -1].map(|side| cut.orders.iter()
-        .find(|order| order.side == side && order.resting && order.remaining_lots > 0));
-    let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
-    let remaining = working.map(|order| order.map_or(0, |order| u64::try_from(order.remaining_lots.max(0)).unwrap_or(0)));
-    let observed = observed_at(cut)?;
-    let domain = CandidateDomain::of(&observed, &law.domain, tick, &CutSizes { cut, filled, remaining }, work)?;
+    let (observed, domain) = cut_domain(cut, law, work)?;
     // The known opportunity: the release's reference plan at this
     // observation, visited right after the baseline.
     let known = match known {
@@ -425,7 +486,7 @@ fn visit_staged(
     // The other inventories of the support: a plan must be legal at each.
     super::inventory::reserve_solver_items::<CandidateDomain>(work, cuts.len() - 1)?;
     let others = cuts[1..].iter()
-        .map(|other| CandidateDomain::of(&observed_at(other)?, &law.domain, tick, &CutSizes { cut: other, filled, remaining }, work))
+        .map(|other| cut_domain(other, law, work).map(|(_, domain)| domain))
         .collect::<Result<Vec<_>>>()?;
     let mut coverage = Coverage {
         plans: u64::try_from(domain.count()).unwrap_or(u64::MAX),
@@ -460,10 +521,23 @@ fn visit_staged(
             None
         } else if !others.iter().all(|other| other.admits(plan)) {
             Some("not legal at every inventory of the unbooked support".to_string())
-        } else if !mandate_admits(cut, &candidate.plan) {
-            Some("the request quota or mandate does not admit the plan".to_string())
+        } else if send_now && !quota_admits(cut, &candidate.plan)? {
+            coverage.quota_refused = coverage.quota_refused.saturating_add(1);
+            Some("the request windows do not admit the plan now".to_string())
+        } else if !mandate_permits(cut, &candidate.plan) {
+            Some("the mandate does not permit the plan's commands".to_string())
         } else {
-            legal(&candidate).err()
+            match legal(&candidate, work) {
+                Ok(()) => None,
+                // The check ran out of the decision's resources: the search
+                // ends here (the plans valued before it stand), it is no
+                // refusal of the plan.
+                Err(reason) if exhausted(work) || super::inventory::solver_resource_exhausted(&reason) => {
+                    ended = Some(reason.clone());
+                    return Err(reason);
+                }
+                Err(reason) => Some(reason),
+            }
         };
         if omitted.is_some() {
             coverage.refused = coverage.refused.saturating_add(1);
@@ -472,7 +546,7 @@ fn visit_staged(
             }
         }
         let staged = match omitted {
-            Some(reason) => StagedPlan::Omitted(candidate, reason),
+            Some(reason) => StagedPlan::Refused(candidate, reason),
             None => {
                 super::inventory::reserve_solver_items::<Staged>(work, cuts.len())?;
                 let mut all = Vec::with_capacity(cuts.len());
@@ -497,7 +571,7 @@ fn visit_staged(
                     }
                 }
                 match unknown {
-                    Some(reason) => StagedPlan::Omitted(candidate, reason),
+                    Some(reason) => StagedPlan::Unvalued(candidate, reason),
                     None => StagedPlan::Staged(candidate, all),
                 }
             }
@@ -524,14 +598,72 @@ fn visit_staged(
     }
 }
 
+/// The comparison points of a residual refinement at the cut
+/// (`kernel::refine::propose`): per legal plan, its post-decision law S_a
+/// against the baseline's S_a0 (Keep/Wait), both from the same `StageCut`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Comparisons {
+    /// One per staged plan after the baseline, in the enumeration's order.
+    pub points: Vec<super::kernel::refine::Comparison>,
+    /// Plans not staged, with the reason: Unknown dependencies, and plans
+    /// the mandate or `legal` refuse (not the cut's momentary request
+    /// quota: the points describe states later cuts read).
+    pub omitted: Vec<(Candidate, String)>,
+    /// The resource that ended the enumeration before every plan was
+    /// visited: the points before it stand.
+    pub search_ended: Option<String>,
+    pub coverage: Coverage,
+}
+
+/// Every legal plan at the cut paired with the baseline (`Comparisons`),
+/// by the same enumeration and staging as the decision (`visit_staged`).
+/// The baseline's Unknown is an error; a plan's Unknown omits only it; the
+/// resources end the enumeration with the points so far. Each point's two
+/// laws are admitted against `work` before they are retained.
+pub(crate) fn comparisons(
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
+) -> Result<Comparisons> {
+    let mut out = Comparisons::default();
+    let mut baseline: Option<Vec<(ModelState, f64)>> = None;
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, legal, false, work, &mut |plan, work| {
+        match plan.omitted() {
+            Ok((candidate, reason)) => {
+                let extra = candidate_heap_bytes(&candidate) + reason.capacity();
+                reserve_selection_entry(&mut out.omitted, extra, work)?;
+                out.omitted.push((candidate, reason));
+                Ok(false)
+            }
+            Err((candidate, staged)) => {
+                let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a comparison stages one cut")?;
+                match &baseline {
+                    None if candidate.plan.commands.is_empty() => {
+                        baseline = Some(staged.states);
+                        Ok(true)
+                    }
+                    None => Err("the first candidate is not the baseline".into()),
+                    Some(base) => {
+                        let item = std::mem::size_of::<(ModelState, f64)>();
+                        reserve_selection_entry(&mut out.points, (staged.states.len() + base.len()) * item, work)?;
+                        out.points.push(super::kernel::refine::Comparison { action: staged.states, baseline: base.clone() });
+                        Ok(true)
+                    }
+                }
+            }
+        }
+    })?;
+    out.search_ended = ended;
+    out.coverage = coverage;
+    Ok(out)
+}
+
 /// The decision exposure a release serves: the post-submission states of
 /// every legal plan at the cut, each plan's law with weight one. An
 /// enumeration ended by the resources is the release's error.
 pub(crate) fn exposure(
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, legal, work, &mut |plan, work| {
+    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, legal, false, work, &mut |plan, work| {
         if let StagedPlan::Staged(_, staged) = plan {
             for staged in staged {
                 let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
@@ -555,10 +687,12 @@ pub(crate) fn exposure(
 }
 
 /// The least advantage interval over the inventories of an unbooked
-/// support (§2: an unidentified state coordinate, not a parameter
-/// enclosure): its lower end is the least B, its upper end the least
-/// A + ε, returned as (A, ε) whose B never exceeds the least B. One
-/// inventory keeps its own (A, ε).
+/// support: an authoritative interval with no law in the economic model
+/// (the possible fills of independent protective reductions), not a
+/// conditional belief of the Trader, which `stage` integrates instead.
+/// Its lower end is the least B, its upper end the least A + ε, returned
+/// as (A, ε) whose B never exceeds the least B. One inventory keeps its
+/// own (A, ε).
 pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
     match bounds {
         [] => Err("no valuation of the plan".into()),
@@ -648,14 +782,19 @@ impl Selector {
 }
 
 /// Value every legal joint plan at the cut and select (module doc).
+/// `send_now`: the winner is sent at this cut (the live decision), so the
+/// cut's request windows must be readable and bound the plans; a decision
+/// on a release's own cut (its refinement comparison) sends nothing and
+/// is not bounded by that instant's quota (`visit_staged`).
 pub(crate) fn decide(
     cut: &ControlInputs<'_>,
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
-    legal: &dyn Fn(&Candidate) -> Result<()>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    send_now: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
-    decide_over_support(std::slice::from_ref(cut), law, table, legal, work)
+    decide_over_support(std::slice::from_ref(cut), law, table, legal, send_now, work)
 }
 
 /// `decide` at a cut whose inventory is known only within the support
@@ -666,7 +805,8 @@ pub(crate) fn decide_over_support(
     cuts: &[ControlInputs<'_>],
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
-    legal: &dyn Fn(&Candidate) -> Result<()>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    send_now: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
@@ -678,13 +818,13 @@ pub(crate) fn decide_over_support(
     }
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), legal, work, &mut |plan, work| {
-        match plan {
-            StagedPlan::Omitted(candidate, reason) => {
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), legal, send_now, work, &mut |plan, work| {
+        match plan.omitted() {
+            Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
                 Ok(false)
             }
-            StagedPlan::Staged(candidate, staged) => {
+            Err((candidate, staged)) => {
                 let values = staged.iter()
                     .map(|staged| reader.read(&staged.states).and_then(|read| score(law.constraints, staged, read)))
                     .collect::<Result<Vec<_>>>();
@@ -717,9 +857,13 @@ pub(crate) type PartitionSolve = (Result<(Selection, crate::control::condition::
 /// whose action differences move most beyond both numerical errors per
 /// second of compute (`action_difference_change` / cost); a round where
 /// none moves any ends the refinement. A candidate is solved only while
-/// the time left covers three more of the last cost (it, another, and the
-/// final refinement); a candidate whose law or value is Unknown informs
-/// nothing. Returns the accepted partition.
+/// both the time left and the work units left cover three times the last
+/// candidate's (it, another, and the final solve of the accepted
+/// partition); the first candidate is admitted on the coarse solve's time
+/// alone. A candidate whose law or value is Unknown informs nothing; a
+/// solve the resources stop ends the refinement: the best candidate this
+/// round solved before the stop is still accepted (it was solved in full),
+/// and no further round starts. Returns the accepted partition.
 pub(crate) fn refine_condition_partition(
     parameters: &crate::joint::hawkes::Parameters,
     coarse: (Selection, crate::control::condition::ConditionLeaves, std::time::Duration),
@@ -727,18 +871,39 @@ pub(crate) fn refine_condition_partition(
     work: &mut dyn SolverWork,
 ) -> Result<crate::control::condition::ConditionPartition> {
     let (mut selection, mut leaves, mut cost) = coarse;
+    // Work units of the last candidate (the coarse solve's are not known
+    // here: the first candidate is admitted on time alone).
+    let mut units = 0usize;
+    let mut stopped = false;
     loop {
         let mut best: Option<(f64, Selection, crate::control::condition::ConditionLeaves)> = None;
-        for (leaf, axis, threshold) in leaves.quantile_splits(parameters)? {
+        let candidates = match leaves.quantile_splits(parameters, work) {
+            Ok(candidates) => candidates,
+            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+            Err(reason) => return Err(reason),
+        };
+        for (leaf, axis, threshold) in candidates {
             let Some(left) = work.time_left() else { break };
-            if left < cost.saturating_mul(3) {
+            // The time and the work units left must each cover three times
+            // the last candidate's: it, another, and the final solve.
+            if left < cost.saturating_mul(3) || work.remaining() < units.saturating_mul(3) {
                 break;
             }
-            let mut split = leaves.clone();
-            split.split(parameters, leaf, axis, threshold)?;
-            let (solved, spent) = solve(&split.partition(), work);
-            cost = spent;
-            let Ok((refined, refined_leaves)) = solved else { continue };
+            // The solve cuts the stays into the candidate's boxes once.
+            let partition = leaves.split_partition(leaf, axis, threshold)?;
+            let began = std::time::Instant::now();
+            let before = work.remaining();
+            let (solved, _) = solve(&partition, work);
+            cost = began.elapsed();
+            units = before.saturating_sub(work.remaining());
+            let (refined, refined_leaves) = match solved {
+                Ok(solved) => solved,
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
+                    stopped = true;
+                    break;
+                }
+                Err(_) => continue,
+            };
             let gain = action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
             if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
                 best = Some((gain, refined, refined_leaves));
@@ -747,8 +912,218 @@ pub(crate) fn refine_condition_partition(
         let Some((_, refined, refined_leaves)) = best else { break };
         selection = refined;
         leaves = refined_leaves;
+        if stopped {
+            break;
+        }
     }
     Ok(leaves.partition())
+}
+
+/// One plan's value on the published table split as the refresh reads
+/// it: j (its request reward), Σ w V (the value read) and the score.
+struct SplitValue {
+    j: f64,
+    read: f64,
+    value: PlanValue,
+    /// The staged law's probability error (TV), whose ε term is e·span(V).
+    mass_error: f64,
+}
+
+fn split_value(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<SplitValue> {
+    let read_value = read.value;
+    let value = score(constraints, staged, read)?;
+    let j = constraints.score(&staged.immediate)?.midpoint();
+    Ok(SplitValue { j, read: read_value, value, mass_error: staged.error })
+}
+
+/// ‖a − b‖₁ of two sparse laws on the table's rows (ascending rows).
+fn weight_distance(a: &[(usize, f64)], b: &[(usize, f64)]) -> f64 {
+    let (mut i, mut k, mut total) = (0, 0, 0.0);
+    while i < a.len() || k < b.len() {
+        match (a.get(i), b.get(k)) {
+            (Some(&(row_a, w_a)), Some(&(row_b, w_b))) if row_a == row_b => {
+                total += (w_a - w_b).abs();
+                i += 1;
+                k += 1;
+            }
+            (Some(&(row_a, w_a)), Some(&(row_b, _))) if row_a < row_b => {
+                total += w_a.abs();
+                i += 1;
+            }
+            (Some(_), Some(&(_, w_b))) | (None, Some(&(_, w_b))) => {
+                total += w_b.abs();
+                k += 1;
+            }
+            (Some(&(_, w_a)), None) => {
+                total += w_a.abs();
+                i += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    total
+}
+
+/// The decision side of the §6.2 evidence-driven refresh
+/// (`publication::RefreshEvidence::may_change`): every legal plan at the
+/// cut, staged once under the published law (`old`) and once under the
+/// new frozen model (`new`), both read on the published table (`table`,
+/// its constraint prices), against the baseline staged the same two ways.
+/// Each plan valued under the published law is a candidate:
+///
+///   b = A − ε (old stage),  weight_distance = ‖w'_a − w'_0‖₁ + 2(e'_a + e'_0) (new stage),
+///   other_change = |Δj_a − Δj_0| + |(Δw_a − Δw_0)ᵀV|,  error_change = |ε' − ε|,
+///
+/// Δ new minus old, A and ε by `advantage` (USDC), plus the roundoff of
+/// the differences. The release's momentary quota bounds nothing here.
+/// Every staging, read and retained value is charged to `work`.
+///
+/// None: the change cannot be bounded on these candidates and the
+/// release must be recomputed (§6.2) — never a partial set:
+/// - the two laws do not share the cut's legal domain, condition leaf or
+///   constraint prices (a plan legal under one only, or values read on
+///   other leaves), or the cut's inventory is an unbooked support (one cut
+///   per inventory: `decide_over_support`);
+/// - the resources end the enumeration;
+/// - a plan valued under the published law is Unknown under the new one
+///   (its stage, a state outside the published rows, or its arithmetic),
+///   or the baseline is;
+/// - a legal plan the published law cannot value (its stage, read or
+///   arithmetic is Unknown) is valued under the new one: a new
+///   opportunity no candidate stands for.
+///
+/// A plan Unknown under both (stage, read or arithmetic) is no candidate
+/// of either decision. The baseline's Unknown under the published law is
+/// an error (no published decision). e' is the new stage's probability
+/// error (TV): ε's truncation term e'·span read on the refreshed values
+/// moves by at most e'·change, carried in `weight_distance`.
+pub(crate) fn refresh_candidates(
+    cut: &ControlInputs<'_>, old: &DecisionLaw<'_>, new: &DecisionLaw<'_>, table: &ReleasedTable,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
+) -> Result<Option<Vec<super::publication::RefreshCandidate>>> {
+    if table.tick_atoms != cut.tick_atoms {
+        return Err("Unknown: the released value table uses another tick".into());
+    }
+    if cut.unallocated != Ok([0, 0]) || old.condition != new.condition || old.constraints != new.constraints {
+        return Ok(None);
+    }
+    let reader = table.reader(cut.now_ns)?;
+    let constraints = old.constraints;
+    // The same legal domain under both laws (a deeper level with a law
+    // under one only is a plan the other cannot stand for).
+    let same_domain = cut_domain(cut, old, work).and_then(|(_, old_domain)| {
+        cut_domain(cut, new, work).map(|(_, new_domain)| old_domain == new_domain)
+    });
+    match same_domain {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => return Ok(None),
+        Err(reason) => return Err(reason),
+    }
+    let new_cut = match StageCut::new(cut, new.condition, new.phases, work) {
+        Ok(stage_cut) => stage_cut,
+        Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => return Ok(None),
+        Err(reason) => return Err(reason),
+    };
+    // The plan under the new law, read on the published table: Ok(None)
+    // when Unknown there.
+    let renew = |candidate: &Candidate, work: &mut dyn SolverWork| -> Result<Option<SplitValue>> {
+        let keep = candidate.plan.commands.is_empty();
+        let renewed = new_cut.stage(cut, (!keep).then_some(&candidate.plan), new.phases, work)
+            .map(|mut staged| {
+                for (state, _) in &mut staged.states {
+                    *state = ModelState::normalized(state.core, state.phase, None);
+                }
+                staged
+            })
+            .and_then(|staged| reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)));
+        match renewed {
+            Ok(value) => Ok(Some(value)),
+            Err(reason) if reason.starts_with("Unknown") => Ok(None),
+            Err(reason) => Err(reason),
+        }
+    };
+    let mut candidates: Vec<super::publication::RefreshCandidate> = Vec::new();
+    let mut baseline: Option<(SplitValue, SplitValue)> = None;
+    let mut unbounded = false;
+    const UNBOUNDED: &str = "refresh: the change is not bounded on the published candidates";
+    let visited = visit_staged(std::slice::from_ref(cut), old, None, legal, false, work, &mut |plan, work| {
+        let (candidate, published) = match plan {
+            StagedPlan::Refused(..) => return Ok(false),
+            StagedPlan::Unvalued(candidate, _) => (candidate, None),
+            StagedPlan::Staged(candidate, staged) => {
+                let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a refresh stages one cut")?;
+                let keep = candidate.plan.commands.is_empty();
+                match reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)) {
+                    Ok(value) => (candidate, Some(value)),
+                    Err(reason) if reason.starts_with("Unknown") && !keep => (candidate, None),
+                    Err(reason) => return Err(reason),
+                }
+            }
+        };
+        let renewed = renew(&candidate, work)?;
+        let (published, renewed) = match (published, renewed) {
+            (Some(published), Some(renewed)) => (published, renewed),
+            // Unknown under both: no candidate of either decision.
+            (None, None) => return Ok(false),
+            // Valued under one law only: not bounded by these candidates.
+            _ => {
+                unbounded = true;
+                return Err(UNBOUNDED.into());
+            }
+        };
+        let Some((base_old, base_new)) = &baseline else {
+            if !candidate.plan.commands.is_empty() {
+                return Err("the first candidate is not the baseline".into());
+            }
+            let weights = published.value.weights.len() + renewed.value.weights.len();
+            super::inventory::reserve_solver_items::<(usize, f64)>(work, weights)?;
+            baseline = Some((published, renewed));
+            return Ok(true);
+        };
+        // The published arithmetic failing skips the candidate (it is no
+        // candidate of the published decision); the new one is unbounded.
+        // Valued under one law only, by its arithmetic as by its stage:
+        // unbounded; under neither: no candidate.
+        let (a_old, e_old, e_new) = match (advantage(&published.value, &base_old.value), advantage(&renewed.value, &base_new.value)) {
+            (Ok((a_old, e_old)), Ok((_, e_new))) => (a_old, e_old, e_new),
+            (Err(_), Err(_)) => return Ok(false),
+            _ => {
+                unbounded = true;
+                return Err(UNBOUNDED.into());
+            }
+        };
+        let dj = (renewed.j - published.j) - (base_new.j - base_old.j);
+        let dv = (renewed.read - published.read) - (base_new.read - base_old.read);
+        let magnitudes = renewed.j.abs() + published.j.abs() + base_new.j.abs() + base_old.j.abs()
+            + renewed.read.abs() + published.read.abs() + base_new.read.abs() + base_old.read.abs();
+        let candidate_value = super::publication::RefreshCandidate {
+            b: a_old - e_old,
+            // The new stage's distance, plus the truncation term of ε read
+            // on the refreshed values: e'·span(V') ≤ e'·(span(V) + change),
+            // so (e'_a + e'_0)·change enters the shift as 2(e'_a + e'_0)
+            // times change/2 (#785 review F4).
+            weight_distance: weight_distance(&renewed.value.weights, &base_new.value.weights)
+                + 2.0 * (renewed.mass_error + base_new.mass_error),
+            other_change: dj.abs() + dv.abs() + 8.0 * EPS * magnitudes,
+            error_change: (e_new - e_old).abs() * (1.0 + 4.0 * EPS),
+        };
+        if !(candidate_value.b.is_finite() && candidate_value.other_change.is_finite() && candidate_value.error_change.is_finite()) {
+            unbounded = true;
+            return Err(UNBOUNDED.into());
+        }
+        reserve_selection_entry(&mut candidates, 0, work)?;
+        candidates.push(candidate_value);
+        Ok(true)
+    });
+    match visited {
+        Err(_) if unbounded => Ok(None),
+        Err(reason) if super::inventory::solver_resource_exhausted(&reason) => Ok(None),
+        Err(reason) => Err(reason),
+        Ok((Some(_), _)) => Ok(None),
+        Ok((None, _)) if baseline.is_none() => Err("the refresh reached no baseline".into()),
+        Ok((None, _)) => Ok(Some(candidates)),
+    }
 }
 
 /// The advantage interval of a valued plan as the decision records it.
@@ -854,6 +1229,11 @@ mod tests {
         assert_eq!(choose(&plans), Some(1));
         let nan = [valued(baseline(), 0.0, 0.0), valued(joint(vec![bid(99)]), f64::NAN, 0.0)];
         assert_eq!(choose(&nan), None);
+        // The rule alone, with no candidates: the reference reactions'.
+        assert_eq!(choose_by_advantage([(0.0030, 0.0040), (0.0020, 0.0001)]), Some(1));
+        assert_eq!(choose_by_advantage([(0.0020, 0.0001), (0.0020, 0.0001)]), Some(0));
+        assert_eq!(choose_by_advantage([(0.0001, 0.0001), (f64::NAN, 0.0), (-0.001, 0.0)]), None);
+        assert_eq!(choose_by_advantage(std::iter::empty()), None);
     }
 
     /// §8 positive opportunity (X = 100, bid 99.99 / ask 100.01): with
@@ -1042,7 +1422,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         state.core.inventory = 1;
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
         for working_bid in [false, true] {
             if working_bid {
                 state.core.orders[0] = Some(joint_fill::Order {
@@ -1067,7 +1447,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
         let mut work = usize::MAX;
         let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
         let visit = |known: &[RelativeCommand]| {
@@ -1097,5 +1477,78 @@ mod tests {
             RelativeCommand::Post { side: 1, improve_ticks: 3, lots: 1 },
         ];
         assert_eq!(visit(&crossing), plain);
+    }
+
+    /// A work budget with a deadline far away and unbounded units.
+    struct Timed;
+    impl SolverWork for Timed {
+        fn remaining(&self) -> usize { usize::MAX }
+        fn charge(&mut self, _: usize) -> Result<()> { Ok(()) }
+        fn reserve(&mut self, _: usize) -> Result<()> { Ok(()) }
+        fn time_left(&self) -> Option<std::time::Duration> { Some(std::time::Duration::from_secs(3600)) }
+    }
+
+    /// A candidate solve the resources stop ends the refinement at once with
+    /// the partition accepted so far (no further candidate is solved); an
+    /// Unknown candidate only informs nothing and the next is tried.
+    #[test]
+    fn refinement_stops_when_a_candidate_solve_runs_out_of_resources() {
+        use crate::control::condition::{ConditionLeaves, ConditionStay, tests::law};
+        let law = law(0.5);
+        let stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 1.2, 1.6].into_iter()
+            .map(|h| ConditionStay { memory: vec![vec![h]], features: vec![1.0], seconds: 1e-3, events: Vec::new() })
+            .collect();
+        let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
+        let coarse = leaves.partition();
+        for (first, solved_expected) in [("solver resource exhausted: test", 1), ("Unknown: no law here", 4)] {
+            let mut calls = 0;
+            let partition = refine_condition_partition(
+                &law, (Selection::default(), leaves.clone(), std::time::Duration::ZERO),
+                &mut |_, _| {
+                    calls += 1;
+                    (Err(if calls == 1 { first.to_string() } else { "Unknown: no law here".to_string() }), std::time::Duration::ZERO)
+                },
+                &mut Timed,
+            ).unwrap();
+            assert_eq!(partition, coarse);
+            assert_eq!(calls, solved_expected, "{first}");
+        }
+    }
+
+    /// A first candidate that moves the action difference is solved in
+    /// full; the second runs out of resources: the refinement accepts the
+    /// first and stops, without another round (two solves in all).
+    #[test]
+    fn refinement_accepts_what_it_solved_then_stops_at_the_resource_limit() {
+        use crate::control::condition::{ConditionLeaves, ConditionStay, tests::law};
+        let law = law(0.5);
+        let stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 1.2, 1.6].into_iter()
+            .map(|h| ConditionStay { memory: vec![vec![h]], features: vec![1.0], seconds: 1e-3, events: Vec::new() })
+            .collect();
+        let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
+        let candidate = Candidate {
+            label_style: CandidateLabelStyle::Wait, kind: CandidateKind::Keep, plan: Default::default(), risk_increasing: false,
+        };
+        let valued = |advantage: f64| Selection {
+            valued: vec![Valued { candidate: candidate.clone(), advantage, error: 0.0 }], ..Selection::default()
+        };
+        let first = leaves.quantile_splits(&law, &mut usize::MAX.clone()).unwrap()[0];
+        let accepted = leaves.split_partition(first.0, first.1, first.2).unwrap();
+        let mut calls = 0;
+        let partition = refine_condition_partition(
+            &law, (valued(0.0), leaves.clone(), std::time::Duration::ZERO),
+            &mut |partition, work| {
+                calls += 1;
+                if calls == 1 {
+                    let refined = leaves.with_partition(&law, partition, work);
+                    (refined.map(|refined| (valued(1.0), refined)), std::time::Duration::ZERO)
+                } else {
+                    (Err("solver resource exhausted: test".to_string()), std::time::Duration::ZERO)
+                }
+            },
+            &mut Timed,
+        ).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(partition, accepted);
     }
 }

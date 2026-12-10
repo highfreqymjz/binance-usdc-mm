@@ -61,6 +61,28 @@ pub(crate) struct State {
     /// Trader still sees the order as it last saw it. Economic effects
     /// (inventory, cash) occur at the fill.
     pub unreported: [Option<Unreported>; 2],
+    /// The Trader's observable policy memory of each side (final design
+    /// §4.1; maintainer decision of 2026-12-09): the order it sees working
+    /// there and the running minimum of the external lots it has seen
+    /// displayed at that order's price since the order joined, an upper
+    /// bound on the lots ahead of it (the Core's `same_level_ahead_lots`).
+    /// A deterministic function of the observed history, never of the
+    /// latent queue; set at the cut (`pipeline::core_cut_state`) and moved
+    /// only at observed events (`generator::Observable::observe`).
+    pub ahead_bound: [Option<(OrderKey, u64)>; 2],
+    /// The Trader's known remainder of each side's order (the Core ledger's
+    /// remainder): what it last saw of the order, less the fills reported
+    /// since, also while a Cancel or Amend on it is in flight and the order
+    /// itself is not shown. Set at the cut, moved only at observed events
+    /// (`generator::Observable::observe`); it sizes the disposal exactly as
+    /// Core's `exit_reduce` does.
+    pub seen_remaining: [Option<(OrderKey, u64)>; 2],
+    /// The protective reduction in flight (final design §5.2), in its own
+    /// slot: Core sends it while a same-side Cancel is still in flight (its
+    /// cancels skip orders with a command pending, and the reduction's size
+    /// is the position less the same-side quantity that can still execute),
+    /// so it never waits for the side's command slot.
+    pub reduce: Option<InFlightReduce>,
     /// Bid and ask fills since the cut; a model state keeps only the
     /// counted fills of a counting extension's target (`ModelState::normalized`).
     pub fills: [u64; 2],
@@ -75,11 +97,26 @@ pub(crate) struct OwnLevel {
 }
 
 /// The order as the Trader last saw it and the lots of that order (any of
-/// its generations) filled since, unreported.
+/// its generations) filled since, unreported; and the lots of those fills
+/// netted from the requested size of an Amend in flight (`netted[0]`) or
+/// held (`netted[1]`) for the order — physical, but not yet known to the
+/// Trader, who still sees the size it requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Unreported {
     pub view: Order,
     pub lots: u64,
+    pub netted: [u64; 2],
+}
+
+/// A protective reduction in flight: its order side (0 buys, 1 sells), the
+/// command, the phase of its answer clock (the new-order law, latent), and
+/// the lots it executed whose report has not arrived (None: unanswered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct InFlightReduce {
+    pub side: usize,
+    pub command: PendingCommand,
+    pub phase: u8,
+    pub executed: Option<u64>,
 }
 
 /// The command identity and the generation whose venue outcome is expected.
@@ -142,7 +179,7 @@ pub(crate) struct Fill {
     pub lots: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Change {
     /// Send one economic command and retain its intent until the receipt.
     Send { side: usize, command: PendingCommand },
@@ -193,17 +230,20 @@ pub(crate) enum Change {
     /// The answer of an in-flight protective reduction: `filled_lots`
     /// executed against the external book at `cost_ticks` from the mid
     /// summed over the filled lots (`DisposalDepthLaw::sweep`); the rest
-    /// expired. The command resolves; dependants whose predecessor it is
-    /// proceed.
+    /// expired. With nothing filled the command resolves and dependants
+    /// proceed; an execution stays in flight, unreported, until its
+    /// Receipt.
     Reduction {
         side: usize,
         command: u64,
         filled_lots: u64,
         cost_ticks: f64,
     },
+    /// The in-flight reduction's answer clock ages into `phase` (latent).
+    ReducePhase { phase: u8 },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Effect {
     Reject,
     Cancel,
@@ -237,6 +277,42 @@ impl PendingCommand {
 }
 
 
+/// One service episode of exactly `served` lots against a latent queue of
+/// `ahead` lots and an order of `remaining` lots, by the one FIFO primitive
+/// of the Trader's filter (`execution::QueueBelief::serve_outcomes` on the
+/// point belief): the own fill and the queue ahead after it.
+pub(crate) fn served_point(ahead: u64, served: u64, remaining: u64) -> Result<(u64, u64)> {
+    let lots = |value: u64| i64::try_from(value).map_err(|_| "queue lots overflow");
+    let outcomes = crate::control::execution::QueueBelief::point(lots(ahead)?)
+        .serve_outcomes(&[(lots(served)?, 1.0)], lots(remaining)?)?;
+    let [(fill, _, after)] = outcomes.as_slice() else {
+        return Err("a point service has one outcome".into());
+    };
+    let [(after, _)] = after.atoms() else {
+        return Err("a point service leaves a point queue".into());
+    };
+    Ok((u64::try_from(*fill).map_err(|_| "negative fill")?, u64::try_from(*after).map_err(|_| "negative queue")?))
+}
+
+/// The removal of one displayed lot of a level with `ahead` latent lots
+/// ahead of the own order and `behind` behind it, by the one FIFO removal
+/// primitive (`execution::QueueBelief::remove` of one lot among the
+/// population L = ahead + behind, odds ω, B_a = L − a): the probabilities
+/// that the lot came from ahead and from behind.
+pub(crate) fn lot_removal_split(ahead: u64, behind: u64, odds: f64) -> Result<(f64, f64)> {
+    let lots = |value: u64| i64::try_from(value).map_err(|_| "queue lots overflow");
+    let population = lots(ahead.checked_add(behind).ok_or("queue level overflow")?)?;
+    if population == 0 {
+        return Err("a removal from an empty level".into());
+    }
+    let mut belief = crate::control::execution::QueueBelief::point(lots(ahead)?);
+    let (from_ahead, _) = belief.remove(1, population, odds)?;
+    if !(0.0..=1.0).contains(&from_ahead) {
+        return Err("queue removal split is not a probability".into());
+    }
+    Ok((from_ahead, 1.0 - from_ahead))
+}
+
 impl State {
     /// Apply one change outside a propagation, for successor producers
     /// that need the private coordinates a change leaves.
@@ -252,6 +328,7 @@ impl State {
             && self.pending == [None; 2]
             && self.deferred == [None; 2]
             && self.awaiting_receipt == [None; 2]
+            && self.reduce.is_none()
     }
 
 
@@ -320,7 +397,76 @@ impl State {
         Ok(fill)
     }
 
+    /// The changes of the reduction slot: its send, ageing, answer, report
+    /// and rejection. None when the change is not the slot's.
+    fn apply_reduce(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<()>> {
+        let slot = self.reduce;
+        let ours = |side: usize, command: u64| slot.is_some_and(|reduce| reduce.side == side && reduce.command.id == command);
+        match change {
+            Change::Send { side, command } if command.kind == CommandKind::Reduce => {
+                if side > 1 || slot.is_some() || !command.has_valid_intent() {
+                    return Err("invalid joint reduction send".into());
+                }
+                let _ = time_support;
+                self.reduce = Some(InFlightReduce { side, command, phase: 0, executed: None });
+            }
+            Change::ReducePhase { phase } => {
+                let reduce = self.reduce.as_mut().ok_or("a reduction phase without a reduction in flight")?;
+                if reduce.executed.is_some() {
+                    return Err("an answered reduction does not age".into());
+                }
+                reduce.phase = phase;
+            }
+            Change::Reduction { side, command, filled_lots, cost_ticks } => {
+                let reduce = self.reduce.filter(|_| ours(side, command)).ok_or("joint reduction answers no in-flight reduction")?;
+                let requested = reduce.command.replacement.ok_or("joint reduction lacks its size")?.lots;
+                if reduce.executed.is_some() || filled_lots > requested || !cost_ticks.is_finite() {
+                    return Err("invalid joint reduction answer".into());
+                }
+                let filled = i128::from(filled_lots);
+                let next = i128::from(self.inventory) + if side == 0 { filled } else { -filled };
+                // Reduce-only: the position moves toward zero, never past it.
+                if next.signum() * i128::from(self.inventory).signum() < 0
+                    || next.abs() > i128::from(self.inventory).abs()
+                {
+                    return Err("joint reduction would increase or reverse the position".into());
+                }
+                self.inventory = next.try_into().map_err(|_| "joint inventory overflow")?;
+                if filled_lots == 0 {
+                    // Nothing executed: the IOC answer is final and
+                    // dependants proceed after it.
+                    self.reduce = None;
+                    self.resolve_dependencies(command, true);
+                } else {
+                    // Executed: the position moved; the reduction stays in
+                    // flight, unreported, until its report (Core's
+                    // reduce_in_flight / terminal_execution_unreconciled).
+                    self.reduce = Some(InFlightReduce { executed: Some(filled_lots), ..reduce });
+                }
+            }
+            Change::Receipt { side, command } if ours(side, command) => {
+                if slot.is_some_and(|reduce| reduce.executed.is_none()) {
+                    return Err("a reduction report precedes its execution".into());
+                }
+                self.reduce = None;
+                self.resolve_dependencies(command, true);
+            }
+            Change::Resolve { side, command, effect } if ours(side, command) => {
+                if effect != Effect::Reject || slot.is_some_and(|reduce| reduce.executed.is_some()) {
+                    return Err("a reduction resolves only by its rejection".into());
+                }
+                self.reduce = None;
+                self.resolve_dependencies(command, false);
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(()))
+    }
+
     fn apply_inner(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<Fill>> {
+        if self.apply_reduce(time_support, change)?.is_some() {
+            return Ok(None);
+        }
         let side = match change {
             Change::EconomicBbo(_) | Change::OfficialMark { .. } => return Ok(None),
             Change::Report { side } => {
@@ -365,6 +511,7 @@ impl State {
             | Change::Receipt { side, .. }
             | Change::Resolve { side, .. }
             | Change::Reduction { side, .. } => side,
+            Change::ReducePhase { .. } => unreachable!("handled by the reduction slot"),
         };
         let order = self
             .orders
@@ -382,31 +529,7 @@ impl State {
             Change::EconomicBbo(_) | Change::OfficialMark { .. } | Change::LevelSet { .. } | Change::Report { .. }
             | Change::LevelAdd { .. } | Change::LevelRemove { .. } | Change::OwnLevelSet { .. }
             | Change::OwnLevelAdd { .. } | Change::OwnLevelRemove { .. } => unreachable!(),
-            Change::Reduction { command, filled_lots, cost_ticks, .. } => {
-                let pending = self.pending[side]
-                    .filter(|pending| pending.id == command && pending.kind == CommandKind::Reduce)
-                    .ok_or("joint reduction answers no in-flight reduction")?;
-                let requested = pending.replacement.ok_or("joint reduction lacks its size")?.lots;
-                if self.awaiting_receipt[side].is_some() || filled_lots > requested
-                    || !(cost_ticks.is_finite())
-                {
-                    return Err("invalid joint reduction answer".into());
-                }
-                let filled = i128::from(filled_lots);
-                let next = i128::from(self.inventory) + if side == 0 { filled } else { -filled };
-                // Reduce-only: the position moves toward zero, never past it.
-                if next.signum() * i128::from(self.inventory).signum() < 0
-                    || next.abs() > i128::from(self.inventory).abs()
-                {
-                    return Err("joint reduction would increase or reverse the position".into());
-                }
-                self.inventory = next.try_into().map_err(|_| "joint inventory overflow")?;
-                self.pending[side] = None;
-                self.sent_ns[side] = None;
-                // An IOC answer is final: dependants proceed after it.
-                self.resolve_dependencies(command, true);
-                return Ok(None);
-            }
+            Change::Reduction { .. } | Change::ReducePhase { .. } => unreachable!("handled by the reduction slot"),
             Change::Send { command, .. } => {
                 let deferred = self.deferred[side]
                     .filter(|deferred| deferred.command.id == command.id);
@@ -446,8 +569,10 @@ impl State {
                 let Some(working) = order else {
                     return Ok(None);
                 };
-                let fill = lots.saturating_sub(working.ahead).min(working.remaining);
-                working.ahead = working.ahead.saturating_sub(lots);
+                // The one FIFO service (§3, `execution::QueueBelief`) on this latent
+                // queue: A' = max(A − V, 0), f = min(Q, max(V − A, 0)).
+                let (fill, ahead) = served_point(working.ahead, lots, working.remaining)?;
+                working.ahead = ahead;
                 let key = working.key;
                 let price_ticks = working.price_ticks;
                 // Service is reported later (`Change::Report`).
@@ -456,7 +581,7 @@ impl State {
                     // a later generation of the same order add to the lots
                     // its next report carries.
                     let view = *working;
-                    let unreported = self.unreported[side].get_or_insert(Unreported { view, lots: 0 });
+                    let unreported = self.unreported[side].get_or_insert(Unreported { view, lots: 0, netted: [0; 2] });
                     if unreported.view.key.id != key.id {
                         return Err("Unknown: fills of two orders unreported on one side".into());
                     }
@@ -469,14 +594,22 @@ impl State {
                     && matches!(command.kind, CommandKind::Amend { previous_generation } if previous_generation == key.generation)
                     && let Some(requested) = &mut command.replacement
                 {
-                    requested.lots = requested.lots.saturating_sub(fill);
+                    let netted = requested.lots.min(fill);
+                    requested.lots -= netted;
+                    if let Some(unreported) = &mut self.unreported[side] {
+                        unreported.netted[0] = unreported.netted[0].saturating_add(netted);
+                    }
                 }
                 if let Some(deferred) = &mut self.deferred[side]
                     && deferred.command.key.id == key.id
                     && matches!(deferred.command.kind, CommandKind::Amend { previous_generation } if previous_generation == key.generation)
                     && let Some(requested) = &mut deferred.command.replacement
                 {
-                    requested.lots = requested.lots.saturating_sub(fill);
+                    let netted = requested.lots.min(fill);
+                    requested.lots -= netted;
+                    if let Some(unreported) = &mut self.unreported[side] {
+                        unreported.netted[1] = unreported.netted[1].saturating_add(netted);
+                    }
                 }
                 self.fills[side] = self.fills[side]
                     .checked_add(fill)
@@ -794,8 +927,11 @@ pub(crate) mod tests {
             awaiting_receipt: [None; 2],
             sent_ns: [None; 2],
             unreported: [None; 2],
+            ahead_bound: [None; 2],
+            seen_remaining: [None; 2],
             fills: [0; 2],
             inventory: 0,
+            reduce: None,
         }
     }
 
@@ -912,5 +1048,20 @@ pub(crate) mod tests {
         // A buy reduction of a long position would increase it.
         state.apply([state.time; 2], Change::Send { side: 0, command: reduce(1) }).unwrap();
         assert!(state.apply([state.time; 2], Change::Reduction { side: 0, command: 9, filled_lots: 1, cost_ticks: 0.0 }).is_err());
+    }
+
+    /// The kernel's latent-state FIFO is the shared belief primitive on a
+    /// point: service A' = max(A − V, 0), f = min(Q, max(V − A, 0)); one
+    /// removed lot comes from ahead with ωa/(ωa + B).
+    #[test]
+    fn latent_queue_transitions_are_the_shared_fifo_primitive() {
+        assert_eq!(served_point(2, 5, 2).unwrap(), (2, 0));
+        assert_eq!(served_point(4, 1, 3).unwrap(), (0, 3));
+        assert_eq!(served_point(1, 3, 5).unwrap(), (2, 0));
+        let (ahead, behind) = lot_removal_split(3, 5, 2.0).unwrap();
+        assert!((ahead - 6.0 / 11.0).abs() < 1e-15 && (behind - 5.0 / 11.0).abs() < 1e-15);
+        assert_eq!(lot_removal_split(0, 4, 1.0).unwrap(), (0.0, 1.0));
+        let (all, none) = lot_removal_split(2, 0, 0.5).unwrap();
+        assert!((all - 1.0).abs() < 1e-15 && none == 0.0);
     }
 }

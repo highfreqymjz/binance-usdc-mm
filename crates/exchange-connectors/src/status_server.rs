@@ -90,10 +90,6 @@ impl StatusServer {
             snapshot,
         })
     }
-    /// The bound socket path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
     /// Accept one connection, read a single newline-terminated request,
     /// respond with the latest snapshot (or `snapshot_not_ready`), then close.
     /// Returns `true` when a request was served, `false` when no connection
