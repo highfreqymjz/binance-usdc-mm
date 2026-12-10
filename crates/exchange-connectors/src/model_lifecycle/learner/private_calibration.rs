@@ -1839,6 +1839,11 @@ pub(crate) struct ForecastCounts {
     pub(crate) unknown_work: u64,
     pub(crate) unknown_memory: u64,
     pub(crate) unknown_law: u64,
+    /// Orders whose corrected forecast stands without its tilt response
+    /// (no window response for the price tilt fit), by cause.
+    pub(crate) response_unknown_work: u64,
+    pub(crate) response_unknown_memory: u64,
+    pub(crate) response_unknown_law: u64,
     /// ⌈log₂ L⌉ → [orders, Unknown].
     pub(crate) by_leaves: BTreeMap<u32, [u64; 2]>,
 }
@@ -1862,6 +1867,14 @@ impl ForecastCounts {
             };
             *count = count.saturating_add(orders);
             entry[1] = entry[1].saturating_add(orders);
+        }
+        if let Some(refusal) = outcome.response_refusal {
+            let count = match refusal {
+                ForecastRefusal::Work => &mut self.response_unknown_work,
+                ForecastRefusal::Memory => &mut self.response_unknown_memory,
+                ForecastRefusal::Law => &mut self.response_unknown_law,
+            };
+            *count = count.saturating_add(orders);
         }
     }
 }
@@ -3687,7 +3700,7 @@ mod forecast_count_tests {
         };
         FillForecastOutcome {
             orders: vec![order; orders], joint: None, corrected_error: refusal.map(|_| "Unknown".to_string()),
-            base_error: None, corrected_refusal: refusal, base_refusal: None, exact_leaves: leaves,
+            base_error: None, corrected_refusal: refusal, base_refusal: None, response_refusal: None, exact_leaves: leaves,
         }
     }
 

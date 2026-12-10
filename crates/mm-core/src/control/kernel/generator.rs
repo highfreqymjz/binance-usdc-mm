@@ -693,7 +693,9 @@ fn stay_weights(arrivals: &[Vec<(f64, f64)>], departure: &[f64], horizon: Option
 /// loses at most a few bits); closer nodes sum the Taylor series about
 /// their center c, f[x] = e^{sc} Σ_{m≥0} s^{n+m} h_m(x − c)/(n+m)!, h_m
 /// the complete homogeneous polynomials, |x_i − c| ≤ 1/(2s), so the tail
-/// past m is at most s^n/n! · 2/((m+1)! 2^{m+1}).
+/// past m is at most s^n/n! · 2/((m+1)! 2^{m+1}). The series stops once
+/// that bound is at most ε (f64::EPSILON) times the partial sum: a relative
+/// truncation of at most ε, below the rounding of the sum itself.
 fn exp_divided_difference(seconds: f64, nodes: &[f64]) -> Result<f64> {
     if !(seconds.is_finite() && seconds > 0.0) || nodes.is_empty() || nodes.len() > 4
         || nodes.iter().any(|node| !(node.is_finite() && *node <= 0.0))
