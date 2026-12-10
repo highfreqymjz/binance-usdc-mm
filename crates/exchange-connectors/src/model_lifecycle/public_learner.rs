@@ -1498,7 +1498,7 @@ struct PublicMarketFit {
     pub fit: fitting::HawkesFit,
     pub time_resolution: f64,
     pub plan_sha256: String,
-    pub seed: Option<(mm_core::joint::hawkes::Memory, [f64; 2])>,
+    pub seed: Option<(mm_core::joint::hawkes::Memory, [f64; mm_core::control::model::MARKET_COVARIATES])>,
     pub last_sampled_trade_ns: Option<u64>,
 }
 
@@ -1608,7 +1608,8 @@ fn fit_public_market(
             .covariates
             .last()
             .ok_or("public seed lacks its covariate")?;
-        Some((memory, [values[0], values[1]]))
+        let covariates = values.as_slice().try_into().map_err(|_| "public seed covariates do not match the market law's")?;
+        Some((memory, covariates))
     } else {
         None
     };
