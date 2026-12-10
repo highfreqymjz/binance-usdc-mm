@@ -668,6 +668,18 @@ const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
     "(outcome::BINANCE_REQUEST_REFUSED); -2011/-2013 are terminal; every other code leaves the command unknown, ",
     "and no decision is made until a query settles it; ends with the first refused Cancel observed",
 );
+/// What the window labels a step ended by an own command rest on (final
+/// design §1 A6 cancel censoring).
+const OWN_ACTION_CENSORING: &str = concat!(
+    "a step whose exposure an own command ended before its endpoint is cut at that command's effect, not its ",
+    "send (truncated_by_own_action; unordered_command_effect when the effect cannot be ordered against the step, ",
+    "awaiting_command_effect while it is pending), and is not scored: the frozen forecast is of the whole step, so ",
+    "no zero fill and no shortened label is recorded for it. The calibrations therefore rest on the steps the policy ",
+    "left to their endpoint; that is unbiased only if, given the frozen forecast state, the own cancellation is ",
+    "ignorable for the potential fill. The data cannot identify this: a deterministic cancel leaves no support for ",
+    "the continued exposure it ended, so the counterfactual of keeping the order is not estimated and the counts ",
+    "of excluded steps are reported beside it",
+);
 const OUTCOME_HYPOTHESIS: &str =
     "the answer's outcome (applied, rejected, terminated) has the same share at every answer time";
 
@@ -3204,6 +3216,7 @@ impl DecisionLabels {
             price_tilt: self.price.status(),
             service: self.service.status(queue_forgetting),
             queue_forgetting: queue_forgetting.status(),
+            own_action_censoring: OWN_ACTION_CENSORING,
         }
     }
 }
@@ -3321,6 +3334,8 @@ pub(super) struct DecisionLabelStatus<'a> {
     service: super::service::ServiceStatus,
     /// The queue block's candidate η and split (removal odds and service).
     queue_forgetting: mm_core::learning::ForgettingStatus,
+    /// What the steps ended by own commands rest on (`OWN_ACTION_CENSORING`).
+    own_action_censoring: &'static str,
 }
 
 #[cfg(test)]
