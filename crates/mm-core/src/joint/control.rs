@@ -1,7 +1,6 @@
 //! Shared order intents, delivered observations and physical execution semantics.
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Action {
@@ -39,17 +38,17 @@ pub struct Plan {
 }
 impl Plan {
     pub fn validate(&self) -> Result<()> {
-        self.validate_after(&BTreeSet::new())
+        self.validate_after(|_| false)
     }
 
-    /// The plan's command order is a DAG over `prior` (identities already
-    /// known) and its own earlier commands, with no duplicate identity or
+    /// The plan's command order is a DAG over the identities already known
+    /// (`known`) and its own earlier commands, with no duplicate identity or
     /// dependency. Read in place (a plan is a few commands): allocates
     /// nothing, for the live decision's legal domain (`State::check_live_plan`).
-    pub(crate) fn validate_after(&self, prior: &BTreeSet<u64>) -> Result<()> {
+    pub(crate) fn validate_after(&self, known: impl Fn(u64) -> bool) -> Result<()> {
         for (at, c) in self.commands.iter().enumerate() {
             let earlier = &self.commands[..at];
-            let seen = |id: u64| prior.contains(&id) || earlier.iter().any(|command| command.id == id);
+            let seen = |id: u64| known(id) || earlier.iter().any(|command| command.id == id);
             if !c.after_ack.iter().all(|&id| seen(id))
                 || c.after_ack.iter().enumerate().any(|(i, id)| c.after_ack[..i].contains(id))
                 || seen(c.id)

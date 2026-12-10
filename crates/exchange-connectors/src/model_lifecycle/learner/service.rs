@@ -356,6 +356,7 @@ impl ServiceCalibration {
         ConditionalServiceLaw {
             rows: self.cohorts.iter().filter(|cohort| cohort.identified && !cohort.frozen)
                 .map(|cohort| cohort.fitted.clone()).collect(),
+            public: None,
         }
     }
 

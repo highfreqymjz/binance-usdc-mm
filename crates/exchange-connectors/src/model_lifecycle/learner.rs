@@ -6,6 +6,7 @@ mod exit_value;
 mod touch_depth;
 mod report_delay;
 mod private_calibration;
+pub(crate) use private_calibration::ForecastCounts;
 mod service;
 mod queue_entry;
 mod price_tilt;
@@ -4822,6 +4823,11 @@ pub(super) struct LearnerState {
 }
 
 impl LearnerState {
+    /// The fill forecast counts of the decision labels (by cause and exact
+    /// queue leaves), for the run log's per-window deltas (A4).
+    pub(super) fn forecast_counts(&self) -> ForecastCounts {
+        self.execution.labels.forecast_counts()
+    }
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
@@ -5311,6 +5317,31 @@ struct Status<'a> {
     last_refusal: Option<&'a str>,
 }
 
+/// The public layer a pass keeps unless refuted (#801 C2): that of the
+/// model the solver last published, which the rebuild decision compares
+/// with whether or not the Core installed it yet; the installed model's
+/// only when nothing was published in this run.
+fn public_base<'a>(
+    published: Option<&'a ExecutionLaw>, installed: Option<&'a ExecutionLaw>,
+) -> Option<&'a mm_core::control::model::PublicServiceLaw> {
+    published.or(installed).and_then(|law| law.service.public.as_ref())
+}
+
+/// The public service layer to publish (#801 C1): the installed layer while
+/// `later`, the accumulated evidence, does not refute it at `confidence`
+/// (`PublicServiceLaw::refuted_by`), else `later`. The evidence keeps
+/// accumulating either way; only its publication waits for a refutation.
+fn public_layer(
+    installed: Option<&mm_core::control::model::PublicServiceLaw>,
+    later: mm_core::control::model::PublicServiceLaw,
+    confidence: f64,
+) -> Result<mm_core::control::model::PublicServiceLaw> {
+    match installed {
+        Some(installed) if !installed.refuted_by(&later, confidence)? => Ok(installed.clone()),
+        _ => Ok(later),
+    }
+}
+
 /// The execution law of the model the Core holds installed with verified
 /// publication cuts, when a model on `market` would replace that model in
 /// place (`MarketLaw::shares_memory_basis`: the lifecycle switches instead
@@ -5382,6 +5413,7 @@ impl ControlSolver {
         current: &mut LearnerState,
         incumbent: Option<&super::public_learner::MarketCandidate>,
         official_mark: &super::public_learner::official_mark::Learning,
+        public_service: mm_core::control::model::PublicServiceLaw,
         memory_continuity_interrupted: bool,
         status_path: &Path,
     ) -> Result<Option<Arc<Publication>>> {
@@ -5589,6 +5621,16 @@ impl ControlSolver {
         let market = revised_market.as_ref().or_else(|| previous_model.map(|model| &model.market));
         // The installed execution law this pass keeps, and what the
         // statistics lack of it.
+        // The public FIFO service layer this pass publishes: the one last
+        // published while the accumulated evidence does not refute it at the
+        // statistical confidence, else the accumulated one (#801 C1, C2). It
+        // is the layer the rebuild decision below compares with (the last
+        // published model, installed or not), so a closed block alone
+        // rebuilds nothing, also while a publication awaits installation.
+        let installed_law = market.zip(current.position.as_ref())
+            .and_then(|(market, (_, _, state))| installed_law_in_force(state, market));
+        let base_public = public_base(previous_model.map(|model| &model.execution), installed_law);
+        let public_service = public_layer(base_public, public_service, public.statistical_confidence)?;
         let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
             let installed = installed_law_in_force(state, market)?;
             Some((installed.clone(), current.execution.missing_from(installed, true)?))
@@ -5608,6 +5650,10 @@ impl ControlSolver {
                     law.disposal_depth = current.exit_depth.published();
                     law.touch_depth = current.touch_depth.published();
                     law.report_delay = current.report_delay.published();
+                    // The public FIFO service layer the private rows are
+                    // the exceptions to (`ConditionalServiceLaw::public`),
+                    // read with the Official Mark snapshot of this job.
+                    law.service.public = Some(public_service.clone());
                     law
                 });
             let execution = match (withheld.as_ref(), refreshed) {
@@ -6140,5 +6186,68 @@ mod operating_window_tests {
         assert_eq!(completed.profit_rate_x, Some(Interval::point(0.0)));
         // The next window opens at the boundary under the new release.
         assert_eq!(windows.window_start_ns, Some(9 * SECOND));
+    }
+}
+
+#[cfg(test)]
+mod public_layer_tests {
+    use super::*;
+    use mm_core::control::model::{PublicServiceCell, PublicServiceLaw};
+
+    /// One touch cell of the bid at one ordinary lot. Fixture numbers only.
+    fn layer(served: f64, ordinary: f64, blocks: f64) -> PublicServiceLaw {
+        PublicServiceLaw {
+            strength: Some(2.0),
+            cells: vec![PublicServiceCell { side: 0, ordinary_lots: 1, served, ordinary, effective_blocks: blocks }],
+        }
+    }
+
+    fn law_with(public: PublicServiceLaw) -> ExecutionLaw {
+        let through = Watermark { sequence: 1, chain_sha256: "0".repeat(64) };
+        let mut law = mm_core::control::model::Model::test_minimal("0".repeat(64), 1, 10_000_000_000, through)
+            .unwrap()
+            .execution;
+        law.service.public = Some(public);
+        law
+    }
+
+    /// #801 C1: blocks closing without refuting the installed layer (p̃ from
+    /// .583 to .545 over 12–20 blocks, χ² ≈ .12 against 6.63 at .99) publish
+    /// the installed layer, so the execution law compares equal and no
+    /// model is rebuilt; a refuting layer (p̃ = 1 with no variance) is
+    /// published and compares different.
+    #[test]
+    fn an_unrefuted_public_layer_rebuilds_nothing_and_a_refuted_one_is_published() {
+        let installed = layer(5.0, 10.0, 10.0);
+        let in_force = law_with(installed.clone());
+        for (served, ordinary, blocks) in [(6.0, 12.0, 12.0), (8.0, 16.0, 16.0), (10.0, 20.0, 20.0)] {
+            let published = public_layer(Some(&installed), layer(served, ordinary, blocks), 0.99).unwrap();
+            assert!(in_force.same_command_parameters(&law_with(published)));
+        }
+        let refuting = layer(20.0, 20.0, 20.0);
+        let published = public_layer(Some(&installed), refuting.clone(), 0.99).unwrap();
+        assert_eq!(published, refuting);
+        assert!(!in_force.same_command_parameters(&law_with(published)));
+        // Nothing installed: the accumulated layer is published.
+        assert_eq!(public_layer(None, installed.clone(), 0.99).unwrap(), installed);
+    }
+
+    /// #801 C2: L1 refuted the installed L0 and was published, the Core has
+    /// not installed it yet. A later layer that does not refute L1 (though
+    /// it still refutes L0) keeps L1: the next law compares equal to the
+    /// published one and nothing is rebuilt while installation lags.
+    #[test]
+    fn the_base_is_the_last_published_layer_while_installation_lags() {
+        let l0 = law_with(layer(5.0, 10.0, 10.0));
+        let l1 = layer(20.0, 20.0, 20.0);
+        let published = law_with(l1.clone());
+        let base = public_base(Some(&published), Some(&l0));
+        assert_eq!(base, Some(&l1));
+        let later = layer(30.0, 30.0, 30.0);
+        assert!(l0.service.public.as_ref().unwrap().refuted_by(&later, 0.99).unwrap());
+        let kept = public_layer(base, later, 0.99).unwrap();
+        assert!(published.same_command_parameters(&law_with(kept)));
+        // Nothing published in this run: the installed layer is the base.
+        assert_eq!(public_base(None, Some(&l0)), l0.service.public.as_ref());
     }
 }

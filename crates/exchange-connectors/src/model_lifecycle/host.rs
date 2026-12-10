@@ -889,6 +889,12 @@ struct SolveJob {
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
     official_mark: public_learner::official_mark::Learning,
+    /// The published public FIFO service law, read at the cut of the
+    /// Official Mark snapshot above. Without evidence it is the structural
+    /// prior (`strength: None`, no cells), never absent. Not a solve
+    /// dependency: a closed time block changes it a little, and whether that
+    /// is worth a refresh is the evidence-driven refresh rule's call.
+    public_service: mm_core::control::model::PublicServiceLaw,
     memory_continuity_interrupted: bool,
 }
 
@@ -946,9 +952,9 @@ fn work(
             }
             Job::Solve(generation, job) => {
                 let unit = background::Unit::begin(Kind::ControlSolve);
-                let SolveJob { mut statistics, incumbent, official_mark, memory_continuity_interrupted } = *job;
+                let SolveJob { mut statistics, incumbent, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
-                    &config, &mut statistics, incumbent.as_ref(), &official_mark,
+                    &config, &mut statistics, incumbent.as_ref(), &official_mark, public_service,
                     memory_continuity_interrupted, &status_path,
                 );
                 let measured = unit.end();
@@ -1027,6 +1033,9 @@ pub struct LearningStatus {
     pub background: BackgroundStatus,
     /// When the control solver ran, and what served the fast path meanwhile.
     pub reference: ReferenceStatus,
+    /// The fill forecast counts of the statistics at the last pass (by
+    /// cause and exact queue leaves; cumulative).
+    pub(crate) forecast: super::learner::ForecastCounts,
 }
 
 /// The control solve requests the host has not started, and what the next
@@ -1641,6 +1650,7 @@ impl Driver {
                         statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,
                         incumbent: self.learning.public.incumbent().cloned(),
                         official_mark,
+                        public_service: self.learning.public.public_service_law(),
                     };
                     self.learning.note_snapshot(started);
                     self.jobs.send(Job::Solve(self.generation, Box::new(job))).map_err(|_| "learning thread stopped")?;
@@ -1685,6 +1695,7 @@ impl Driver {
         self.status.fit_running = self.learning.public.fit_running();
         self.status.solve_running = self.solving;
         self.status.cost = self.learning.cost;
+        self.status.forecast = self.learning.control.forecast_counts();
         self.status.background.solve_requests_merged = self.requests.merged;
         self.flow.solve_pending_since_ns.store(
             self.requests.pending.map_or(0, |(_, since)| since.saturating_add(1)), Ordering::Release,
