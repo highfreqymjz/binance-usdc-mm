@@ -54,6 +54,9 @@ pub(crate) struct JointStepForecast {
     /// θ⁰, the fill price tilt the law's marks carry
     /// (`EventLaw::fill_tilt`), with the response.
     pub applied_tilt: Option<[f64; 2]>,
+    /// A response was asked for and could not be formed (its budget, its
+    /// resources, or its resolution): why. The moments stand without it.
+    pub response_refusal: Option<ForecastRefusal>,
 }
 
 /// The decision's commitments held: no reaction. The label measures the
@@ -311,20 +314,26 @@ pub(crate) fn fill_forecast(
     law: &dyn EventLaw, staged: &[(ModelState, f64)], orders: &[(usize, OrderKey, u64)], seconds: f64,
     economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, response: bool, work: &mut dyn SolverWork,
 ) -> std::result::Result<JointStepForecast, ForecastFailure> {
-    use super::inventory::ResourceRefusal;
     let refused = work.refusals();
     let solved = solve(law, staged, orders, seconds, economics, probability_budget, price_budget, response, work);
     solved.map_err(|message| {
-        let refusal = match work.refusals().since(refused) {
-            Some(ResourceRefusal::Work) => ForecastRefusal::Work,
-            Some(ResourceRefusal::Memory) => ForecastRefusal::Memory,
-            None => ForecastRefusal::Law,
-        };
+        let refusal = refusal_since(work, refused);
         // The forecast is Unknown with its cause: the refusal is dealt with
         // here, the caller's next solve is classified on its own.
         work.recovered();
         ForecastFailure { refusal, message }
     })
+}
+
+/// The cause of a failure since `refused`: the budget's refusal, else the
+/// law or the numerical resolution.
+fn refusal_since(work: &dyn SolverWork, refused: super::inventory::Refusals) -> ForecastRefusal {
+    use super::inventory::ResourceRefusal;
+    match work.refusals().since(refused) {
+        Some(ResourceRefusal::Work) => ForecastRefusal::Work,
+        Some(ResourceRefusal::Memory) => ForecastRefusal::Memory,
+        None => ForecastRefusal::Law,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -374,8 +383,31 @@ fn solve(
         let leaf = representatives.add_exposure(point, mass, economics.tick_atoms)?;
         *start.entry(leaf).or_insert(0.0) += mass;
     }
-    let counting = if response { counting.with_tilt_response() } else { counting };
-    let rows = build_rows(&mut representatives, law, &Held, economics, Some(counting), work)?;
+    // The response is an addition to the moments: when its rows, its chain
+    // or its resolution cannot be had, the moments are formed without it
+    // and the cause is kept (`response_refusal`). A refusal it met is dealt
+    // with here, so the moments' own solve is classified on its own.
+    let mut response_refusal = None;
+    let decline = |work: &mut dyn SolverWork, refused: super::inventory::Refusals| {
+        let refusal = refusal_since(work, refused);
+        if refusal != ForecastRefusal::Law {
+            work.recovered();
+        }
+        refusal
+    };
+    let mut rows = None;
+    if response {
+        let refused = work.refusals();
+        match build_rows(&mut representatives, law, &Held, economics, Some(counting.with_tilt_response()), work) {
+            Ok(built) => rows = Some(built),
+            Err(_) if work.refused_since(refused) => response_refusal = Some(decline(work, refused)),
+            Err(error) => return Err(error),
+        }
+    }
+    let rows = match rows {
+        Some(rows) => rows,
+        None => build_rows(&mut representatives, law, &Held, economics, Some(counting), work)?,
+    };
     // Per order: 1{F > 0}, F, F²; for two orders 1{both}, F_b F_a.
     let side_functionals: Vec<(Box<dyn Fn([u64; 2]) -> f64>, Box<dyn Fn([u64; 2]) -> f64>, Box<dyn Fn([u64; 2]) -> f64>)> =
         orders.iter().map(|&(side, ..)| {
@@ -396,17 +428,26 @@ fn solve(
         functionals.push(&product);
     }
     // (available, u, w, ∂w per side) of the counted functionals.
-    let (available, value, companion, companion_response) = if response {
+    let mut chain = None;
+    if rows.tilt_response.is_some() {
         // A unit tilt step resolved as finely as the companion itself.
-        let solved = count_functionals_with_response(&representatives, &rows, &functionals, seconds,
-            [probability_budget, price_budget, price_budget], work)?;
-        (solved.available, solved.value, solved.companion, Some(solved.companion_response))
-    } else {
-        let solved = count_functionals(&representatives, &rows, &functionals, seconds, probability_budget, price_budget, work)?;
-        if solved.value_error > probability_budget || solved.companion_error > price_budget {
-            return Err("Unknown: the fill forecast did not meet its numerical resolution".into());
+        let refused = work.refusals();
+        match count_functionals_with_response(&representatives, &rows, &functionals, seconds,
+            [probability_budget, price_budget, price_budget], work)
+        {
+            Ok(solved) => chain = Some(solved),
+            Err(_) => response_refusal = Some(decline(work, refused)),
         }
-        (solved.available, solved.value, solved.companion, None)
+    }
+    let (available, value, companion, companion_response) = match chain {
+        Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response)),
+        None => {
+            let solved = count_functionals(&representatives, &rows, &functionals, seconds, probability_budget, price_budget, work)?;
+            if solved.value_error > probability_budget || solved.companion_error > price_budget {
+                return Err("Unknown: the fill forecast did not meet its numerical resolution".into());
+            }
+            (solved.available, solved.value, solved.companion, None)
+        }
     };
     let total: f64 = start.values().sum();
     if start.keys().any(|&row| row >= available.len() || !available[row]) {
@@ -422,7 +463,8 @@ fn solve(
             lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
         }).collect(),
         joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
-        applied_tilt: response.then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta)),
+        applied_tilt: companion_response.is_some().then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta)),
+        response_refusal,
     })
 }
 

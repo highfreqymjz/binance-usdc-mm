@@ -379,6 +379,9 @@ pub struct FillForecastOutcome {
     /// Why each forecast is Unknown, when it is.
     pub corrected_refusal: Option<ForecastRefusal>,
     pub base_refusal: Option<ForecastRefusal>,
+    /// The corrected forecast stands but its tilt response could not be
+    /// formed (`forecast::JointStepForecast::response_refusal`): why.
+    pub response_refusal: Option<ForecastRefusal>,
     /// The exact leaves of the counted orders' queue axes
     /// (`forecast::exact_leaves`); zero without an order to forecast.
     pub exact_leaves: u64,
@@ -905,7 +908,7 @@ pub(crate) fn fill_forecasts_of_decision(
     let Some(bbo) = bbo else {
         return Ok(FillForecastOutcome {
             orders: Vec::new(), joint: None, corrected_error: None, base_error: None,
-            corrected_refusal: None, base_refusal: None, exact_leaves: 0,
+            corrected_refusal: None, base_refusal: None, response_refusal: None, exact_leaves: 0,
         });
     };
     let chosen = match decision.choice { Choice::Candidate(index) => index, _ => decision.baseline };
@@ -1284,7 +1287,7 @@ fn order_fill_forecasts(
     if working.is_empty() {
         return Ok(FillForecastOutcome {
             orders: Vec::new(), joint: None, corrected_error: None, base_error: None,
-            corrected_refusal: None, base_refusal: None, exact_leaves: 0,
+            corrected_refusal: None, base_refusal: None, response_refusal: None, exact_leaves: 0,
         });
     }
     let orders: Vec<_> = working.iter().map(|&(side, key, _, lots)| (side, key, lots)).collect();
@@ -1324,11 +1327,13 @@ fn order_fill_forecasts(
             base: base.as_ref().map(|forecast| moments(forecast, k)),
         });
     }
+    let response_refusal = corrected.as_ref().and_then(|forecast| forecast.response_refusal);
     let joint = corrected.and_then(|forecast| forecast.joint)
         .map(|(probability, lots)| JointFillForecast { probability, lots });
     Ok(FillForecastOutcome {
         orders: forecasts, joint,
         corrected_refusal: corrected_failure.as_ref().map(|failure| failure.refusal),
+        response_refusal,
         base_refusal: base_failure.as_ref().map(|failure| failure.refusal),
         corrected_error: corrected_failure.map(|failure| failure.message),
         base_error: base_failure.map(|failure| failure.message),

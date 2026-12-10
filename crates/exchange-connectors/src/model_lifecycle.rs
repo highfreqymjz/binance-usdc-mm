@@ -581,6 +581,9 @@ impl Lifecycle {
                                 ("forecast_unknown_work", i128::from(forecast.unknown_work.saturating_sub(seen.unknown_work))),
                                 ("forecast_unknown_memory", i128::from(forecast.unknown_memory.saturating_sub(seen.unknown_memory))),
                                 ("forecast_unknown_law", i128::from(forecast.unknown_law.saturating_sub(seen.unknown_law))),
+                                ("forecast_response_unknown_work", i128::from(forecast.response_unknown_work.saturating_sub(seen.response_unknown_work))),
+                                ("forecast_response_unknown_memory", i128::from(forecast.response_unknown_memory.saturating_sub(seen.response_unknown_memory))),
+                                ("forecast_response_unknown_law", i128::from(forecast.response_unknown_law.saturating_sub(seen.response_unknown_law))),
                             ],
                         });
                         self.forecasts_recorded = Some(forecast.clone());
