@@ -167,7 +167,8 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
 
 /// Why a fill forecast is Unknown: the admitted solver work (or its
 /// deadline) ran out, the solver memory admission (or the allocator) refused
-/// a buffer — the budget's own record (`SolverWork::refusal`) — or the law
+/// a buffer — a refusal the budget gave during this solve
+/// (`SolverWork::refusals`) — or the law
 /// itself (an Unknown event law on a reached row, inputs outside its
 /// domain).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -210,8 +211,9 @@ pub(crate) fn fill_forecast(
     economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, work: &mut dyn SolverWork,
 ) -> std::result::Result<JointStepForecast, ForecastFailure> {
     use super::inventory::ResourceRefusal;
+    let refused = work.refusals();
     solve(law, staged, orders, seconds, economics, probability_budget, price_budget, work).map_err(|message| {
-        let refusal = match work.refusal() {
+        let refusal = match work.refusals().since(refused) {
             Some(ResourceRefusal::Work) => ForecastRefusal::Work,
             Some(ResourceRefusal::Memory) => ForecastRefusal::Memory,
             None => ForecastRefusal::Law,

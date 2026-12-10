@@ -213,8 +213,9 @@ pub struct ReleaseSolve {
 struct CappedWork<'a> {
     inner: &'a mut dyn crate::control::inventory::SolverWork,
     left: usize,
-    /// The refusal this share gave itself (its cap), apart from the pass's.
-    refused: Option<crate::control::inventory::ResourceRefusal>,
+    /// Refusals this share gave itself (its cap, an allocation in it),
+    /// apart from the pass's.
+    refused: crate::control::inventory::Refusals,
 }
 
 impl crate::control::inventory::SolverWork for CappedWork<'_> {
@@ -238,11 +239,19 @@ impl crate::control::inventory::SolverWork for CappedWork<'_> {
     fn time_left(&self) -> Option<std::time::Duration> {
         self.inner.time_left()
     }
-    fn refusal(&self) -> Option<crate::control::inventory::ResourceRefusal> {
-        self.refused.or(self.inner.refusal())
+    /// The share's own refusals and the pass's together; the last cause
+    /// is the share's own when the share refused last (its cap is checked
+    /// before the pass is charged).
+    fn refusals(&self) -> crate::control::inventory::Refusals {
+        let inner = self.inner.refusals();
+        crate::control::inventory::Refusals {
+            count: self.refused.count.saturating_add(inner.count),
+            last: self.refused.last.or(inner.last),
+        }
     }
     fn refuse(&mut self, refusal: crate::control::inventory::ResourceRefusal) {
-        self.refused.get_or_insert(refusal);
+        self.refused.count = self.refused.count.saturating_add(1);
+        self.refused.last = Some(refusal);
     }
 }
 
@@ -3111,7 +3120,7 @@ impl State {
             // (`ReleasedPiece::solve_work`), so a failed refresh leaves a
             // new solve at least the rest of the pass's budget.
             let allowance = usize::try_from(incumbent.table.reduction_summary().actual_solve_work).unwrap_or(usize::MAX);
-            let mut refresh_work = CappedWork { inner: &mut *work, left: allowance, refused: None };
+            let mut refresh_work = CappedWork { inner: &mut *work, left: allowance, refused: Default::default() };
             let work: &mut dyn crate::control::inventory::SolverWork = &mut refresh_work;
             let unchanged = (|| -> Result<Option<bool>> {
                 let partition = &incumbent.solve.partition;

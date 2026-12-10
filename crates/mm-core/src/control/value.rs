@@ -768,15 +768,17 @@ pub(super) fn propagate_compact(
     let mut lazy: Option<Propagation> = None;
     let mut compared = false;
     loop {
+        let refused = work.refusals();
         let alternating = match primary.step(sub, strip, work) {
             Ok(alternating) => alternating,
-            Err(_) if work.refusal().is_some() => break,
+            Err(_) if work.refused_since(refused) => break,
             Err(reason) => return Err(reason),
         };
         if let Some(candidate) = &mut lazy {
+            let refused = work.refusals();
             match candidate.step(sub, strip, work) {
                 Ok(_) => {}
-                Err(_) if work.refusal().is_some() => break,
+                Err(_) if work.refused_since(refused) => break,
                 Err(reason) => return Err(reason),
             }
             if candidate.complete() && (!primary.complete() || candidate.work < primary.work) {
@@ -793,9 +795,10 @@ pub(super) fn propagate_compact(
                 // Race complete certified solves at equal sparse-work rounds.
                 // Actual steps include every column and time node. No short
                 // tail probe is used to predict the winning kernel.
+                let refused = work.refusals();
                 match reserve_solver_items::<f64>(work, items) {
                     Ok(()) => lazy = Some(Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
-                    Err(_) if work.refusal().is_some() => {}
+                    Err(_) if work.refused_since(refused) => {}
                     Err(reason) => return Err(reason),
                 }
             }
@@ -888,9 +891,10 @@ pub(crate) fn occupancy(
         if left <= EPS * total {
             return Ok(Occupancy { occupancy: occupied, law, complete: true, occupancy_error: tail.m1_upper() / uniform * total, law_error: left, used });
         }
+        let refused = work.refusals();
         let stop = used.saturating_add(step) > limit || match work.charge(step) {
             Ok(()) => false,
-            Err(_) if work.refusal().is_some() => true,
+            Err(_) if work.refused_since(refused) => true,
             Err(reason) => return Err(reason),
         };
         if stop {

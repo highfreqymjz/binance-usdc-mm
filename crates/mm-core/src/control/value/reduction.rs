@@ -454,13 +454,14 @@ pub(super) fn evaluate_reduced(
     let mut refusal = ReductionRefusal::NotApplicable;
     let mut settled = false;
     let mut unreduced = None;
+    let refused = work.refusals();
     match attempt(segment, checked, measured, &mut refusal, &mut settled, &mut unreduced, work) {
         Ok(Some((mut values, report))) => {
             values.reduction = ReductionOutcome::Used(report);
             Ok(Ok(values))
         }
         Ok(None) => Ok(Err(Refused { refusal, settled: settled && unreduced.is_none(), unreduced })),
-        Err(_) if work.refusal().is_some() => {
+        Err(_) if work.refused_since(refused) => {
             Ok(Err(Refused { refusal: ReductionRefusal::Resources, settled: false, unreduced: None }))
         }
         Err(reason) if reason.starts_with("Unknown") => {
@@ -940,12 +941,13 @@ fn handoff(
         let mut this = ReductionRefusal::NotApplicable;
         // A work stop inside the check keeps the full solve advanced so far:
         // it is carried on below as the unreduced solve.
+        let refused = work.refusals();
         let found = match verified(
             &reduced_segment, sub, elimination, exit_law, prepared, half, &current, checked, unreduced, measured_reduced, spent,
             &mut this, work,
         ) {
             Ok(found) => found,
-            Err(_) if work.refusal().is_some() => break,
+            Err(_) if work.refused_since(refused) => break,
             Err(reason) => return Err(reason),
         };
         if let Some((tail, mut report)) = found {
@@ -967,9 +969,10 @@ fn handoff(
     // (V' = b + LV and e^{uL} is span non-expansive), so each later node
     // reads V(at) with that drift added to its error.
     if at < seconds {
+        let refused = work.refusals();
         match advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work) {
             Ok(_) => {}
-            Err(_) if work.refusal().is_some() => {
+            Err(_) if work.refused_since(refused) => {
                 let later: Vec<f64> = segment.nodes.iter().copied().filter(|&s| s > at).collect();
                 collected.extend(held_partial(sub, &current, reward, half, at, carried, &later, rows, work)?);
             }

@@ -206,8 +206,9 @@ pub(crate) fn occupation(
         if error <= budget {
             return Ok((out, error));
         }
+        let refused = work.refusals();
         if let Err(reason) = work.charge(rows.column.len() + n) {
-            if work.refusal().is_some() {
+            if work.refused_since(refused) {
                 return Ok((out, error));
             }
             return Err(reason);
@@ -338,12 +339,13 @@ pub(crate) fn propose(
         let mut leaf_atoms: Vec<(usize, Atom)> = Vec::new();
         let mut leaf_feeds: Vec<usize> = Vec::new();
         for (state, weight) in &points {
+            let refused = work.refusals();
             let row = match leaf_row(
                 representatives, i, &Integration::Stay(vec![(*state, 1.0)]), inputs.law, inputs.policy, inputs.economics,
                 None, work, Reach::Record,
             ) {
                 Ok(row) => row,
-                Err(reason) if reason.starts_with("Unknown") && !work.refusal().is_some() => {
+                Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refused) => {
                     failed = Some(reason);
                     break;
                 }

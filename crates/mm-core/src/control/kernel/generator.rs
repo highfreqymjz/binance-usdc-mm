@@ -1357,10 +1357,12 @@ fn point_row(
                 match representatives.project(&successor.state, economics.tick_atoms)? {
                     Projection::Leaf(target) => target,
                     Projection::NewClass if reach == Reach::Expand => {
+                        let refused = work.refusals();
                         if let Err(reason) = reserve_solver_items::<Leaf>(work, 1) {
                             // Exact leaves are not truncated: past the
-                            // resources the row is Unknown.
-                            if !representatives.exact_axes.is_empty() && work.refusal().is_some() {
+                            // resources the row is Unknown (and the build
+                            // stops on the refusal, `build_rows`).
+                            if !representatives.exact_axes.is_empty() && work.refused_since(refused) {
                                 return Err(format!("Unknown: exact leaves exceed the resources ({reason})").into());
                             }
                             return Err(reason);
@@ -1526,9 +1528,10 @@ pub(crate) fn build_rows(
             built[index] = None;
             continue;
         }
+        let refused = work.refusals();
         let row = match leaf_row(representatives, index, &points, law, policy, economics, counting, work, Reach::Expand) {
             Ok(row) => Ok(row),
-            Err(_) if work.refusal().is_some() => {
+            Err(_) if work.refused_since(refused) => {
                 exhausted = true;
                 dirty.insert(index);
                 break;

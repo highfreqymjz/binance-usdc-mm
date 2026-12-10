@@ -11,13 +11,33 @@ pub enum ResourceRefusal {
     Memory,
 }
 
+/// The refusals a budget has given: how many, and the last one's cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refusals {
+    pub count: u64,
+    pub last: Option<ResourceRefusal>,
+}
+
+impl Refusals {
+    /// The cause of a refusal given after `before` was read, if any.
+    pub fn since(self, before: Refusals) -> Option<ResourceRefusal> {
+        if self.count > before.count { self.last } else { None }
+    }
+
+    fn record(&mut self, refusal: ResourceRefusal) {
+        self.count = self.count.saturating_add(1);
+        self.last = Some(refusal);
+    }
+}
+
 /// Operation limits and host-aware admission for rebuildable solver buffers.
 /// Plain work counters remain usable by independent numerical callers.
 ///
-/// A budget records the first refusal it gives (`refusal`): callers tell a
-/// solve that ran out of resources from one that failed on its law by that
-/// record, never by the error's text. A refused budget stays refused for the
-/// solve it serves.
+/// A budget counts the refusals it gives (`refusals`). A caller reads the
+/// count before a call and, when the call fails, tells a solve that ran out
+/// of resources from one that failed on its law by whether a refusal was
+/// given since (`refused_since`) — never by the error's text, and never by
+/// an earlier refusal it already recovered from.
 pub trait SolverWork {
     fn remaining(&self) -> usize;
     fn charge(&mut self, amount: usize) -> Result<()>;
@@ -27,11 +47,15 @@ pub trait SolverWork {
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.reserve(additional_bytes) }
     /// Wall time left before the deadline, when the budget has one.
     fn time_left(&self) -> Option<std::time::Duration> { None }
-    /// The first refusal this budget gave, if any.
-    fn refusal(&self) -> Option<ResourceRefusal>;
+    /// The refusals this budget has given.
+    fn refusals(&self) -> Refusals;
     /// Record a refusal given outside the budget's own admissions (an
     /// admitted buffer the allocator could not provide).
     fn refuse(&mut self, refusal: ResourceRefusal);
+    /// Whether a refusal was given since `before` (`refusals`) was read.
+    fn refused_since(&self, before: Refusals) -> bool {
+        self.refusals().since(before).is_some()
+    }
 }
 
 /// An admitted buffer the allocator could not provide: recorded on `work`
@@ -63,8 +87,9 @@ pub fn thread_cpu_ns() -> Option<u64> {
 }
 
 /// A plain work counter: it has no room for a record, so a refusal empties
-/// it and an empty counter reports one (as work: it cannot tell memory
-/// apart). Production solves use `ResourceLimitedWork`.
+/// it and an empty counter reports one refusal (as work: it cannot tell
+/// memory apart; a counter already empty before a call reports none new).
+/// Production solves use `ResourceLimitedWork`.
 impl SolverWork for usize {
     fn remaining(&self) -> usize { *self }
     fn charge(&mut self, amount: usize) -> Result<()> {
@@ -78,8 +103,8 @@ impl SolverWork for usize {
         Ok(())
     }
     fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
-    fn refusal(&self) -> Option<ResourceRefusal> {
-        (*self == 0).then_some(ResourceRefusal::Work)
+    fn refusals(&self) -> Refusals {
+        if *self == 0 { Refusals { count: 1, last: Some(ResourceRefusal::Work) } } else { Refusals::default() }
     }
     fn refuse(&mut self, _refusal: ResourceRefusal) {
         *self = 0;
@@ -115,8 +140,8 @@ pub struct ResourceLimitedWork {
     /// bounds the solve's peak live solver memory from above.
     admitted_bytes: u64,
     largest_admission: u64,
-    /// The first refusal given (`SolverWork::refusal`).
-    refused: Option<ResourceRefusal>,
+    /// The refusals given (`SolverWork::refusals`).
+    refused: Refusals,
 }
 
 impl ResourceLimitedWork {
@@ -134,7 +159,7 @@ impl ResourceLimitedWork {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
             remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            admitted_bytes: 0, largest_admission: 0, refused: None,
+            admitted_bytes: 0, largest_admission: 0, refused: Refusals::default(),
         })
     }
 
@@ -231,11 +256,11 @@ impl SolverWork for ResourceLimitedWork {
         self.largest_admission = self.largest_admission.max(bytes);
         Ok(())
     }
-    fn refusal(&self) -> Option<ResourceRefusal> {
+    fn refusals(&self) -> Refusals {
         self.refused
     }
     fn refuse(&mut self, refusal: ResourceRefusal) {
-        self.refused.get_or_insert(refusal);
+        self.refused.record(refusal);
     }
 }
 
