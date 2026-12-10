@@ -207,7 +207,6 @@ fn candidate_heap_bytes(candidate: &Candidate) -> usize {
         _ => 0,
     };
     legs + candidate.plan.commands.capacity() * std::mem::size_of::<Command>()
-        + candidate.plan.commands.iter().map(|command| command.after_ack.capacity() * std::mem::size_of::<u64>()).sum::<usize>()
 }
 
 /// Admit the next growth of a retained search result and the heap it
@@ -274,7 +273,7 @@ fn core_plan(cut: &ControlInputs<'_>, changes: &[Change], work: &mut dyn SolverW
             }
             CommandKind::Reduce => return Err("a protective reduction is not an economic decision".into()),
         };
-        commands.push(Command { id: command_id, after_ack: Vec::new(), action });
+        commands.push(Command { id: command_id, action });
         command_id = command_id.checked_add(1).ok_or("command identity overflow")?;
         legs.push(leg);
     }
@@ -1228,7 +1227,6 @@ mod tests {
     fn joint(legs: Vec<JointLeg>) -> Candidate {
         let commands = legs.iter().enumerate().map(|(index, leg)| Command {
             id: index as u64 + 1,
-            after_ack: Vec::new(),
             action: match *leg {
                 JointLeg::Post { side, price_ticks, lots } => {
                     Action::Post { key: OrderKey { id: index as u64 + 1, generation: 0 }, side, price: price_ticks, lots }

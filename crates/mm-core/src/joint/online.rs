@@ -282,10 +282,6 @@ pub struct ProjectedNaturalGradient {
     pub forgetting: Forgetting,
 }
 impl ProjectedNaturalGradient {
-    // The fitted mark law contributes one prior pseudo-observation. This
-    // preserves its supported categories while letting observed counts
-    // above the prior determine the estimate.
-    const MARK_PRIOR_CONCENTRATION: f64 = 1.0;
     fn dimensions(parameters: &Parameters) -> impl Iterator<Item = usize> + '_ {
         parameters
             .channels
@@ -293,6 +289,11 @@ impl ProjectedNaturalGradient {
             .zip(&parameters.excitation)
             .map(|(channel, row)| channel.weights.len() + row.iter().map(Vec::len).sum::<usize>())
     }
+    /// The prior of the mark masses is the fitted law with the evidence it
+    /// was estimated from (`MarkLaw::fit_events`, `fit_tail_events`): the
+    /// fit's own smoothed category counts and tail successes and failures,
+    /// so online counts add to the fit's sample instead of outweighing a
+    /// single pseudo-observation of it.
     pub fn new(parameters: &Parameters) -> Self {
         let information_factors = Self::dimensions(parameters)
             .map(|n| {
@@ -305,16 +306,18 @@ impl ProjectedNaturalGradient {
             .collect();
         let mark_category_mass = parameters.channels.iter().map(|channel| {
             channel.marks.bins.iter().map(|bin| {
-                Self::MARK_PRIOR_CONCENTRATION * bin.probability
+                channel.marks.fit_events * bin.probability
             }).chain(std::iter::once(
-                Self::MARK_PRIOR_CONCENTRATION * channel.marks.tail_probability,
+                channel.marks.fit_events * channel.marks.tail_probability,
             )).collect()
         }).collect();
         let mark_tail_success_mass = parameters.channels.iter().map(|channel| {
-            Self::MARK_PRIOR_CONCENTRATION * channel.marks.tail_success
+            channel.marks.fit_tail_events
         }).collect();
+        // The geometric tail's maximum-likelihood success s = S/(S + F) of
+        // S successes and F failures (the excess lots): F = S(1 − s)/s.
         let mark_tail_failure_mass = parameters.channels.iter().map(|channel| {
-            Self::MARK_PRIOR_CONCENTRATION * (1.0 - channel.marks.tail_success)
+            channel.marks.fit_tail_events * (1.0 - channel.marks.tail_success) / channel.marks.tail_success
         }).collect();
         let mut estimator = Self {
             updates: 0,
@@ -1026,7 +1029,9 @@ impl ProjectedNaturalGradient {
 
 /// Copy the mark law `source` into the storage of `target`.
 fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
-    let MarkLaw { bins, tail_start, tail_probability, tail_success, tail_offset } = source;
+    let MarkLaw { bins, tail_start, tail_probability, tail_success, tail_offset, fit_events, fit_tail_events } = source;
+    target.fit_events = *fit_events;
+    target.fit_tail_events = *fit_tail_events;
     target.bins.clone_from(bins);
     target.tail_start = *tail_start;
     target.tail_probability = *tail_probability;
@@ -1841,7 +1846,7 @@ mod tests {
                     tail_start: 2,
                     tail_probability: 0.4,
                     tail_success: 0.5,
-                    tail_offset: 0,
+                    tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
                 },
             }],
         };
@@ -1881,6 +1886,8 @@ mod tests {
                     tail_probability: 1.0,
                     tail_success: 0.5,
                     tail_offset: 0,
+                    fit_events: 2.0,
+                    fit_tail_events: 1.0,
                 },
             }],
         };

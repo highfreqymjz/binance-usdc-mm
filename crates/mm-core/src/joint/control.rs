@@ -29,7 +29,6 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Command {
     pub id: u64,
-    pub after_ack: Vec<u64>,
     pub action: Action,
 }
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -41,19 +40,15 @@ impl Plan {
         self.validate_after(|_| false)
     }
 
-    /// The plan's command order is a DAG over the identities already known
-    /// (`known`) and its own earlier commands, with no duplicate identity or
-    /// dependency. Read in place (a plan is a few commands): allocates
+    /// The plan's commands carry identities new to the Core (`known`) and
+    /// to the plan. Read in place (a plan is a few commands): allocates
     /// nothing, for the live decision's legal domain (`State::check_live_plan`).
     pub(crate) fn validate_after(&self, known: impl Fn(u64) -> bool) -> Result<()> {
         for (at, c) in self.commands.iter().enumerate() {
             let earlier = &self.commands[..at];
             let seen = |id: u64| known(id) || earlier.iter().any(|command| command.id == id);
-            if !c.after_ack.iter().all(|&id| seen(id))
-                || c.after_ack.iter().enumerate().any(|(i, id)| c.after_ack[..i].contains(id))
-                || seen(c.id)
-            {
-                return Err("command DAG is cyclic, unordered or duplicates ids".into());
+            if seen(c.id) {
+                return Err("plan duplicates a command identity".into());
             }
             match &c.action {
                 Action::Post {
