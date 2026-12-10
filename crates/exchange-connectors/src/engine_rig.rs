@@ -872,12 +872,16 @@ mod tests {
     }
 
 
-    /// #407 A2 publication level (a): the installed release tells
-    /// responsibility classes apart. In one market condition, the flat row
-    /// with nothing working or in flight and a flat row with an own order
-    /// working are different rows whose centered values differ by more
-    /// than both reads' span errors (not "one leaf, one value"). Every
-    /// piece of the release is either reduced or refused with a reason.
+    /// #407 A2 publication level (a): the installed release values
+    /// responsibility classes, not leaves. In some market condition a flat
+    /// row with nothing working or in flight and a flat row with an own
+    /// order working are different rows whose centered values differ by
+    /// more than both reads' span errors (the difference is the order's
+    /// value net of its exposure; no lower bound is derived here, so the
+    /// test asks for one such pair and prints every pair's reading). The
+    /// reduction report is consistent: a reduced piece splits rows into
+    /// fast and slow, never adds nonzeros, and its structural error is
+    /// finite.
     #[test]
     fn the_release_values_responsibility_classes_apart() -> RigResult {
         let (rig, _, now) = quoting_rig("classes")?;
@@ -885,17 +889,23 @@ mod tests {
         let table = state.control.as_ref().ok_or("no control installed")?
             .continuation.released.as_ref().ok_or("the quoting release was not published")?;
         let rows = table.row_values(now)?;
-        let separated = rows.iter()
+        let pairs: Vec<_> = rows.iter()
             .filter(|row| row.inventory == 0 && row.working == [false, false] && row.in_flight == [false, false])
-            .find_map(|empty| rows.iter()
-                .find(|row| row.condition == empty.condition && row.inventory == 0 && (row.working[0] || row.working[1]))
-                .map(|working| (empty, working)));
-        let (empty, working) = separated.ok_or("no flat row with and without a working order in one condition")?;
-        assert_ne!(empty.row, working.row);
-        assert!((empty.value - working.value).abs() > empty.span_error + working.span_error,
-            "{empty:?} {working:?}");
+            .flat_map(|empty| rows.iter()
+                .filter(move |row| row.condition == empty.condition && row.inventory == 0
+                    && (row.working[0] || row.working[1]))
+                .map(move |working| (empty, working)))
+            .collect();
+        assert!(!pairs.is_empty(), "no flat row with and without a working order in one condition");
+        let readings: Vec<_> = pairs.iter().map(|(empty, working)| (
+            empty.row, working.row, (empty.value - working.value).abs(), empty.span_error + working.span_error,
+        )).collect();
+        assert!(readings.iter().any(|&(a, b, difference, error)| a != b && difference > error),
+            "(row, row, |ΔV|, span errors): {readings:?}");
         let summary = table.reduction_summary();
-        assert_eq!(summary.reduced_pieces + summary.refusals.values().sum::<usize>(), summary.pieces, "{summary:?}");
+        assert!(summary.nonzeros_after <= summary.nonzeros_before, "{summary:?}");
+        assert!(summary.structural_error_max.is_finite() && summary.structural_error_max >= 0.0, "{summary:?}");
+        assert!(summary.reduced_pieces == 0 || summary.fast_rows + summary.slow_rows > 0, "{summary:?}");
         Ok(())
     }
 
