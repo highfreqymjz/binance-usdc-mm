@@ -6198,7 +6198,7 @@ mod public_layer_tests {
     fn layer(served: f64, ordinary: f64, blocks: f64) -> PublicServiceLaw {
         PublicServiceLaw {
             strength: Some(2.0),
-            cells: vec![PublicServiceCell { side: 0, ordinary_lots: 1, served, ordinary, blocks }],
+            cells: vec![PublicServiceCell { side: 0, ordinary_lots: 1, served, ordinary, effective_blocks: blocks }],
         }
     }
 

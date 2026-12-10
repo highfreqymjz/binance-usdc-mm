@@ -326,7 +326,8 @@ def public_service_summary(public):
         return None
     out = {name: service.get(name) for name in (
         "strength", "forgetting_per_second", "scored_blocks", "unscorable_blocks", "dropped_blocks",
-        "refused_blocks", "forward_log_score", "identified_services_refused", "identified_without_quote")}
+        "refused_blocks", "forward_log_score", "identified_services_refused", "identified_without_quote",
+        "last_identified_ms")}
     # `cells` is the number of (side, ordinary lots) cells the layer holds.
     out["cells"] = service.get("cells")
     return out
