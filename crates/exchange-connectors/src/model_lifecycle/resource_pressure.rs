@@ -97,9 +97,9 @@ thread_local! {
 /// of that event's application.
 pub(crate) const DECISION_SLO_NS: u64 = 5_000_000;
 
-/// CPU ns per queue filter entry formed, measured by the Learner's probe
-/// (`ExecutionBelief::queue_filter_work`, thread CPU time) at a real cut, as
-/// f64 bits; 0 while unmeasured.
+/// CPU ns per queue filter entry, as f64 bits (0 while unmeasured): the
+/// mean of the batch the budget in force was formed from, the same rate
+/// that budget's work divides by; before any budget, the latest probe.
 static QUEUE_FILTER_NS_PER_UNIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Running mean, variance (Welford) and minimum of one measured quantity.
@@ -186,8 +186,11 @@ pub(crate) fn queue_filter_states_binding() -> u64 {
 pub(crate) fn record_queue_filter_probe(units: u64, cpu_ns: u64) {
     if units > 0 && cpu_ns > 0 {
         let per_unit = cpu_ns as f64 / units as f64;
-        QUEUE_FILTER_NS_PER_UNIT.store(per_unit.to_bits(), std::sync::atomic::Ordering::Release);
-        queue_filter_samples().since.0.push(per_unit);
+        let mut samples = queue_filter_samples();
+        if samples.measured_share.is_none() {
+            QUEUE_FILTER_NS_PER_UNIT.store(per_unit.to_bits(), std::sync::atomic::Ordering::Release);
+        }
+        samples.since.0.push(per_unit);
     }
 }
 
@@ -283,6 +286,7 @@ pub(crate) fn queue_filter_budget(
         samples.reference = whole;
         samples.since = (Moments::EMPTY, Moments::EMPTY);
         samples.measured_share = Some(measured_share);
+        QUEUE_FILTER_NS_PER_UNIT.store(whole.0.mean.to_bits(), std::sync::atomic::Ordering::Release);
         Some(budget)
     };
     let Some(published) = published else { return reform_whole(&mut samples) };
@@ -303,6 +307,7 @@ pub(crate) fn queue_filter_budget(
     samples.reference = since;
     samples.since = (Moments::EMPTY, Moments::EMPTY);
     samples.measured_share = Some(measured_share);
+    QUEUE_FILTER_NS_PER_UNIT.store(since.0.mean.to_bits(), std::sync::atomic::Ordering::Release);
     Some(budget)
 }
 

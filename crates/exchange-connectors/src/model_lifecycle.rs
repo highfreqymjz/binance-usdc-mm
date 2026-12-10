@@ -113,6 +113,9 @@ pub struct Status {
     /// Queue filter budget evaluations at which the memory bound the work
     /// of one event (states < work; work clamped to states, #828).
     pub queue_filter_states_binding: u64,
+    /// CPU ns per queue filter entry the budget in force divides by (the
+    /// probe's batch mean); None before a probe measured it.
+    pub queue_filter_ns_per_entry: Option<f64>,
     /// Events whose queue filter budget refused an order's expansion
     /// (`ExecutionBelief::filter_refusals`), summed over the orders the Core
     /// tracks now, and how many of those orders had any.
@@ -342,6 +345,7 @@ impl Lifecycle {
                 release_reduction: None,
                 release_proposal_weights: None,
                 queue_filter_states_binding: 0,
+                queue_filter_ns_per_entry: None,
                 queue_filter_refusals: 0,
                 queue_filter_refusing_orders: 0,
                 release_enclosure: Vec::new(),
@@ -991,6 +995,7 @@ impl Lifecycle {
         }
         self.status.epoch = state.model_epoch;
         self.status.queue_filter_states_binding = resource_pressure::queue_filter_states_binding();
+        self.status.queue_filter_ns_per_entry = resource_pressure::queue_filter_ns_per_unit();
         // At most a few orders are tracked: one pass, no allocation.
         let (refusals, refusing) = state.execution.filter_refusals()
             .fold((0u64, 0u64), |(total, orders), (_, count)| (total.saturating_add(count), orders + u64::from(count > 0)));
