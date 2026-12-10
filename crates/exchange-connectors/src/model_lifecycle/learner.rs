@@ -5354,59 +5354,40 @@ fn queue_filter_budget_at(
     use mm_core::control::inventory::thread_cpu_ns;
     use super::resource_pressure;
     let other_apply_p99_ns = crate::runlog::apply_besides_queue_filter_p99_ns();
-    let started = thread_cpu_ns();
-    let units = state.execution.queue_filter_work().ok();
-    let ended = thread_cpu_ns();
-    match (units, started, ended) {
-        (Some(units), Some(started), Some(ended)) if units > 0 => {
-            resource_pressure::record_queue_filter_probe(units, ended.saturating_sub(started));
-        }
-        // No order has a queue track (cold start: no budget, no track):
-        // the Core's order-free probe at the book's best prices, bounded by
-        // the live entries the memory admits and by one event's share of
-        // the 5 ms SLO (the SLO itself before that share is measured). The
-        // allocation is the published public layer's p̃ at the best price
-        // for one lot, as the hot path uses it now.
-        _ => {
-            let Some(states) = resource_pressure::memory_for_queue_filter().and_then(|memory| {
-                u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok()
-                    .filter(|bytes| *bytes > 0).map(|bytes| memory / bytes)
-            }) else {
-                return resource_pressure::queue_filter_budget(other_apply_p99_ns, published, confidence);
-            };
-            let Some(slice_ns) = resource_pressure::queue_filter_share_ns(other_apply_p99_ns) else {
-                return resource_pressure::queue_filter_budget(other_apply_p99_ns, published, confidence);
-            };
+    // Both probes are bounded alike: by the live entries the memory admits
+    // and by one event's share of the 5 ms SLO (the SLO itself before that
+    // share is measured). The Core reads `stop` each time the entries formed
+    // double, so the clock's own cost stays out of the cost per entry.
+    let states = resource_pressure::memory_for_queue_filter().and_then(|memory| {
+        u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok()
+            .filter(|bytes| *bytes > 0).map(|bytes| memory / bytes)
+    });
+    let slice_ns = resource_pressure::queue_filter_share_ns(other_apply_p99_ns);
+    // Each probe times itself on this thread's CPU clock: entries formed
+    // over the time spent, complete or not.
+    let timed = |probe: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> mm_core::Result<(u64, bool)>| -> Option<(u64, u64)> {
+        let (slice_ns, started) = (slice_ns?, thread_cpu_ns()?);
+        let mut stop = || thread_cpu_ns().is_none_or(|now| now.saturating_sub(started) >= slice_ns);
+        let (units, _) = probe(&mut stop).ok()?;
+        Some((units, thread_cpu_ns()?.saturating_sub(started)))
+    };
+    // The tracked orders' own expansions; with none (cold start: no
+    // budget, no track) the Core's order-free probe at the book's best
+    // prices, at the published public layer's p̃ at the best price for one
+    // lot, as the hot path uses it now.
+    let measured = states.and_then(|states| {
+        timed(&mut |stop| state.execution.queue_filter_work(states, stop)).filter(|(units, _)| *units > 0).or_else(|| {
             let allocation = state.model.as_ref()
                 .and_then(|model| model.execution.service.public.as_ref())
                 .and_then(|law| law.probability(mm_core::control::model::ServiceCondition {
                     side: 0, distance_ticks: 0, order_lots: 1, ordinary_lots: 1,
                 }))
                 .unwrap_or(mm_core::control::model::PUBLIC_FIFO_ALLOCATION);
-            if let Some(started) = thread_cpu_ns() {
-                // The clock is read where the entries so far predict the
-                // slice ends (at the first admission, then at each predicted
-                // end), not at every admission: its own cost stays out of
-                // the cost per entry.
-                let (mut calls, mut next_read) = (0u64, 1u64);
-                let mut stop = || {
-                    calls += 1;
-                    if calls < next_read {
-                        return false;
-                    }
-                    let Some(spent) = thread_cpu_ns().map(|now| now.saturating_sub(started)) else { return true };
-                    if spent >= slice_ns {
-                        return true;
-                    }
-                    let per_call = spent.max(1) as f64 / calls as f64;
-                    next_read = calls + ((slice_ns - spent) as f64 / per_call).floor().max(1.0) as u64;
-                    false
-                };
-                if let (Ok((units, _)), Some(ended)) = (state.queue_filter_probe(allocation, states, &mut stop), thread_cpu_ns()) {
-                    resource_pressure::record_queue_filter_probe(units, ended.saturating_sub(started));
-                }
-            }
-        }
+            timed(&mut |stop| state.queue_filter_probe(allocation, states, stop))
+        })
+    });
+    if let Some((units, cpu_ns)) = measured {
+        resource_pressure::record_queue_filter_probe(units, cpu_ns);
     }
     resource_pressure::queue_filter_budget(other_apply_p99_ns, published, confidence)
 }
