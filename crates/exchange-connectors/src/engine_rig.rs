@@ -60,7 +60,7 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
             "multiplier_numerator": 1, "multiplier_denominator": 1, "money_decimals": 0,
             "capabilities": {
                 "post_only": true, "cancel": true, "amend_loses_priority": false,
-                "reduce_only_limit": false, "reduce_only_market": false
+                "reduce_only_limit": true, "reduce_only_market": false
             },
             "account_policy": { "leverage": 1, "margin_mode": "isolated", "position_mode": "one_way", "auto_add_margin": false },
             "maintenance": [{ "floor": 0, "cap": 1_000_000_000, "rate_numerator": 0, "rate_denominator": 1, "cumulative": 0 }],
@@ -825,17 +825,26 @@ mod tests {
     /// #406 no opportunity: an authorized request price above anything one
     /// lot at half the 2-tick spread can earn (1 000 USDC per request)
     /// leaves no plan with a positive certified B, so the decision sends
-    /// nothing (Keep, Wait with no order). By the code it may also end
-    /// Unknown earlier in the chain (see `quoting_rig`).
+    /// nothing (Keep, Wait with no order). Paired control: the same rig
+    /// with only the request price at 0 decides Posts with a certified
+    /// positive B, so the Keep comes from the request price and not from
+    /// an earlier Unknown in the chain (`quoting_rig`).
     #[test]
     fn no_positive_opportunity_keeps() -> RigResult {
-        let (rig, _, now) = quoting_rig_with("no-edge", |mandate| {
-            if let Some(operating) = mandate.operating.as_mut() {
-                operating.request_price = 1_000.0;
-            }
-        })?;
-        let (state, cut) = rig.engine.shared_cut()?;
-        let record = state.decide(now, cut, |_| Ok(()))?;
+        let decide_at = |request_price: f64, name: &str| -> RigResult<mm_core::engine::DecisionRecord> {
+            let (rig, _, now) = quoting_rig_with(name, |mandate| {
+                if let Some(operating) = mandate.operating.as_mut() {
+                    operating.request_price = request_price;
+                }
+            })?;
+            let (state, cut) = rig.engine.shared_cut()?;
+            Ok(state.decide(now, cut, |_| Ok(()))?)
+        };
+        let control = decide_at(0.0, "edge")?;
+        assert!(control.plan.commands.iter().any(|command| matches!(command.action, mm_core::joint::control::Action::Post { .. })),
+            "{:?}", control.plan.commands);
+        assert!(control.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0), "{:?}", control.decision.advantage);
+        let record = decide_at(1_000.0, "no-edge")?;
         assert!(record.plan.commands.is_empty(), "{:?}", record.plan.commands);
         assert!(record.certificate.is_none());
         Ok(())
