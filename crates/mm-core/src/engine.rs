@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 193;
+pub const STATE_VERSION: u32 = 194;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3624,13 +3624,6 @@ impl State {
             } else {
                 self.healthy(now)?.facts_version
             };
-            if command.after_ack.iter().any(|id| {
-                self.commands.get(id).is_some_and(|i| {
-                    matches!(i.status, CommandStatus::Rejected | CommandStatus::Abandoned)
-                })
-            }) {
-                return Err("dependency definitively failed".into());
-            }
             if let Some(index) = self.pending_command_index.get_mut() {
                 let order_id = Self::command_order_id(command);
                 index.note_command(command);
@@ -3681,23 +3674,6 @@ impl State {
         for id in ids {
             let intent = self.commands[&id].clone();
             if intent.status != CommandStatus::Waiting {
-                continue;
-            }
-            if intent.command.after_ack.iter().any(|d| {
-                self.commands.get(d).is_some_and(|i| {
-                    matches!(i.status, CommandStatus::Rejected | CommandStatus::Abandoned)
-                })
-            }) {
-                self.commands.get_mut(&id).ok_or("missing intent")?.status =
-                    CommandStatus::Abandoned;
-                self.remove_pending_command(id);
-                continue;
-            }
-            if !intent.command.after_ack.iter().all(|d| {
-                self.commands
-                    .get(d)
-                    .is_some_and(|i| i.status == CommandStatus::Confirmed)
-            }) {
                 continue;
             }
             let maker = matches!(
@@ -4279,28 +4255,6 @@ impl State {
                 let Some(side @ (-1 | 1)) = side else {
                     return Some(Err("pending economic command has no Core order side"));
                 };
-                let waiting_after_ack = if intent.status == CommandStatus::Waiting {
-                    use crate::control::kernel::joint_fill::MAX_COMMAND_DEPENDENCIES;
-                    let mut outstanding = [0; MAX_COMMAND_DEPENDENCIES];
-                    let mut count = 0;
-                    for dependency in &intent.command.after_ack {
-                        match self.commands.get(dependency).map(|prior| prior.status) {
-                            Some(CommandStatus::Confirmed) => continue,
-                            Some(CommandStatus::Rejected | CommandStatus::Abandoned) => return None,
-                            Some(_) => {}
-                            None => return Some(Err("waiting economic command has no Core predecessor")),
-                        }
-                        let Some(slot) = outstanding.get_mut(count) else {
-                            return Some(Err("waiting economic command exceeds the joint dependency support"));
-                        };
-                        *slot = *dependency;
-                        count += 1;
-                    }
-                    outstanding.sort_unstable();
-                    Some(outstanding)
-                } else {
-                    None
-                };
                 Some(Ok(crate::control::select::PendingCommand {
                     command_id,
                     order_id: key.id,
@@ -4316,7 +4270,7 @@ impl State {
                         .map_or(intent.created_ns, |decision| decision.checked_ns),
                     attempted_ns: intent.attempted_ns,
                     sent_ns: intent.sent_ns,
-                    waiting_after_ack,
+                    waiting: intent.status == CommandStatus::Waiting,
                     post,
                     amend,
                 }))
@@ -5702,11 +5656,6 @@ impl State {
             if self.commands.contains_key(&command.id) {
                 return Err("duplicate core command identity".into());
             }
-            if !command.after_ack.iter().all(|id| self.commands.get(id)
-                .is_some_and(|intent| intent.status == CommandStatus::Confirmed))
-            {
-                return Err("candidate command could not activate under current order obligations".into());
-            }
             let order = self.activation(command, expires_ns, now, active)?;
             let (id, amend) = match &command.action {
                 Action::Post { key, .. } => {
@@ -6684,8 +6633,7 @@ impl State {
             }
             commands.push(Command {
                 id,
-                after_ack: Vec::new(),
-                action: Action::Cancel {
+                    action: Action::Cancel {
                     key: OrderKey {
                         id: *order_id,
                         generation: managed.generation,
@@ -6767,8 +6715,7 @@ impl State {
                 Ok((action, quantity)) => {
                     commands.push(Command {
                         id,
-                        after_ack: Vec::new(),
-                        action,
+                                    action,
                     });
                     exit.residual_position = position - position.signum() * quantity;
                     if exit.residual_position != 0 {
@@ -9935,22 +9882,16 @@ mod obligation_view_tests {
         assert_eq!(Obligations::of(&base).len(), 2);
     }
 
-    /// A plan's DAG check: dependencies on earlier commands or known
-    /// identities only, no duplicate identity or dependency.
+    /// A plan's identities are new to the Core and to the plan.
     #[test]
-    fn plan_order_is_checked_in_place() {
-        let command = |id, after_ack: Vec<u64>| Command {
-            id, after_ack, action: Action::Cancel { key: OrderKey { id: 1, generation: 0 } },
-        };
+    fn plan_identities_are_checked_in_place() {
+        let command = |id| Command { id, action: Action::Cancel { key: OrderKey { id: 1, generation: 0 } } };
         let plan = |commands| Plan { commands };
         let none = |_: u64| false;
-        assert!(plan(vec![command(5, vec![]), command(6, vec![5])]).validate_after(none).is_ok());
-        assert!(plan(vec![command(6, vec![5]), command(5, vec![])]).validate_after(none).is_err());
-        assert!(plan(vec![command(5, vec![]), command(5, vec![])]).validate_after(none).is_err());
-        assert!(plan(vec![command(5, vec![]), command(6, vec![5, 5])]).validate_after(none).is_err());
+        assert!(plan(vec![command(5), command(6)]).validate_after(none).is_ok());
+        assert!(plan(vec![command(5), command(5)]).validate_after(none).is_err());
         let known = |id: u64| id == 4;
-        assert!(plan(vec![command(6, vec![4])]).validate_after(known).is_ok());
-        assert!(plan(vec![command(4, vec![])]).validate_after(known).is_err());
+        assert!(plan(vec![command(4)]).validate_after(known).is_err());
     }
 }
 
