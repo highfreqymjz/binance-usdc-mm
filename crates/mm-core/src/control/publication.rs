@@ -2004,7 +2004,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::kernel::generator::{ClassKey, FEATURES, Leaf};
+    use crate::control::kernel::generator::{ClassKey, Leaf};
     // The one JointRows test constructor (value::tests::chain).
     use crate::control::value::tests::chain;
 
@@ -2014,10 +2014,7 @@ mod tests {
         let mut representatives = Representatives::default();
         let class = ClassKey::of(&crate::control::kernel::generator::tests::base());
         for _ in 0..rows.len() {
-            representatives.leaves.push(Leaf {
-                class, lower: [f64::NEG_INFINITY; FEATURES], upper: [f64::INFINITY; FEATURES],
-                exposure: Vec::new(), arrivals: BTreeMap::new(), departure: BTreeMap::new(),
-            });
+            representatives.leaves.push(Leaf::whole(class));
         }
         let terminal = vec![0.0; rows.len()];
         let nodes: Vec<f64> = (0..=10).map(f64::from).collect();
