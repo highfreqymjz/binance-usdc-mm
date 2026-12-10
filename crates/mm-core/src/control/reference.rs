@@ -260,7 +260,7 @@ impl Level {
 /// One side's legal domain at an observation: Cancel of the seen order,
 /// and per passive price with a law its legal sizes, as Amend of the seen
 /// order or Post when none works.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SideDomain {
     pub cancel: bool,
     pub amend: bool,
@@ -305,7 +305,7 @@ impl SideDomain {
 /// The legal joint domain at an observation (direct enumeration, §6.1):
 /// both sides' domains; the joint plans are Keep, every one-sided command
 /// and every pair whose two prices do not cross.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CandidateDomain {
     pub sides: [SideDomain; 2],
 }
