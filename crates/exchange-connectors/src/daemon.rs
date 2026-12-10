@@ -258,6 +258,8 @@ pub struct ConfigFile {
     /// `model_lifecycle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
+    /// The key type the ordinary command connection (ws-fapi) signs with.
+    pub command_key: crate::auth::CommandKey,
     #[serde(default = "default_wal_bytes")]
     pub maximum_core_wal_bytes: u64,
     /// `strict` (default) refuses a WAL with an incomplete final record;
@@ -1466,6 +1468,25 @@ pub(crate) fn run_stoppable(
     session.bind_service_clock(origin, base_ns);
     if let Some(driver) = &mut driver {
         driver.set_waker(service_waker.clone());
+        // The ordinary command connection: its setup requests (handshake,
+        // logon) are admitted by the broker as protection.
+        let setup_broker = broker.clone();
+        let setup_budget: crate::network::command::SetupBudget = Arc::new(move |request| {
+            let kind = match request {
+                crate::network::command::SetupRequest::Handshake => mm_core::service::Kind::WsCommandHandshake,
+                crate::network::command::SetupRequest::SessionLogon => mm_core::service::Kind::WsCommandLogon,
+            };
+            crate::broker::permit(&setup_broker, kind).map(|permit| crate::broker::finish(permit, true, None, None))
+        });
+        driver.start_command_connection(
+            crate::auth::command_signing(config.binding.venue, config.command_key)?,
+            crate::network::command::ConnectPolicy {
+                timeout: Duration::from_millis(config.timeout_ms),
+                max_message: config.maximum_record_bytes,
+            },
+            service_waker.clone(),
+            setup_budget,
+        )?;
     }
     engine.set_journal_durable_waker({
         let waker = service_waker.clone();

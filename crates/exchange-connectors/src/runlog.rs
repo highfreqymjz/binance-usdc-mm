@@ -124,6 +124,15 @@ pub enum Reason {
     ProcessExitError,
     // Connection lifecycle, classified from worker disconnect reasons.
     ConnectionReady,
+    /// The ordinary command connection (ws-fapi): an epoch began sending,
+    /// one ended, its key was revoked, a setup request was refused.
+    CommandConnectionReady,
+    CommandConnectionEnded,
+    CommandAuthRevoked,
+    CommandSetupRefused,
+    /// An answer that came after its command's wait ended (the command is
+    /// already unknown; reconciliation books it).
+    CommandLateAnswer,
     WsHeartbeatTimeout,
     WsClosed,
     WsReadFailed,

@@ -138,6 +138,8 @@ pub struct Driver {
     /// the daemon connects it; ordinary commands are not admitted without
     /// it. Protection never uses it.
     commands: Option<std::sync::Arc<dyn crate::command_link::CommandSender>>,
+    /// Its IO owner, for the session events the run log records.
+    command_io: Option<std::sync::Arc<crate::network::command::CommandIo>>,
     clock: Clock,
     last_renew: Instant,
     maximum_bytes: usize,
@@ -324,6 +326,7 @@ impl Driver {
             reads: crate::service::AsyncReads::with_capacity(RECOVERY_READS_IN_FLIGHT),
             protection: crate::service::AsyncReads::default(),
             commands: None,
+            command_io: None,
             dispatch: None,
             send_trace: None,
             dispatch_paused: false,
@@ -356,9 +359,41 @@ impl Driver {
     pub(crate) fn set_waker(&mut self, waker: crate::wake::Waker) {
         self.waker = Some(waker);
     }
-    /// The ordinary command connection (`command_link::CommandSender`).
-    pub(crate) fn set_command_sender(&mut self, commands: std::sync::Arc<dyn crate::command_link::CommandSender>) {
-        self.commands = Some(commands);
+    /// Start the ordinary command connection (ws-fapi, `CommandIo`): its IO
+    /// thread connects, rotates and reconnects; deadlines are on this
+    /// driver's monotonic clock (`write_deadline`).
+    pub(crate) fn start_command_connection(
+        &mut self, signing: crate::network::command::Signing, policy: crate::network::command::ConnectPolicy,
+        waker: crate::wake::Waker, setup_budget: crate::network::command::SetupBudget,
+    ) -> Result<()> {
+        let (origin, base_ns) = (self.clock.origin, self.clock.base_ns);
+        let now: std::sync::Arc<dyn Fn() -> u64 + Send + Sync> = std::sync::Arc::new(move || {
+            base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
+        });
+        // The run: the authority term this driver writes under.
+        let io = std::sync::Arc::new(crate::network::command::CommandIo::start(
+            signing, &format!("t{}", self.term), policy, now, waker, setup_budget,
+        )?);
+        self.commands = Some(io.clone());
+        self.command_io = Some(io);
+        Ok(())
+    }
+
+    /// The command connection's session events into the run log.
+    fn note_command_session(&self) {
+        use crate::network::command::CommandEvent;
+        use crate::runlog::{Category, Event, Reason};
+        let Some(io) = &self.command_io else { return };
+        while let Some(event) = io.take_session_event() {
+            let reason = match &event {
+                CommandEvent::EpochStarted { .. } => Reason::CommandConnectionReady,
+                CommandEvent::EpochEnded { .. } => Reason::CommandConnectionEnded,
+                CommandEvent::AuthRevoked { .. } => Reason::CommandAuthRevoked,
+                CommandEvent::SetupRefused { .. } => Reason::CommandSetupRefused,
+                _ => Reason::CommandLateAnswer,
+            };
+            self.runlog.emit(Event::new(Category::Connection, reason).detail(&format!("{event:?}")));
+        }
     }
     fn note_recovery(&mut self, engine: &Engine, reason: crate::runlog::Reason) {
         use crate::runlog::{Category, Event};
@@ -1241,6 +1276,7 @@ impl Driver {
         session: &mut Session,
         allow_new_risk: bool,
     ) -> Result<crate::session::Step> {
+        self.note_command_session();
         if !self.hold_bound {
             let hold = self.hold.clone();
             engine.set_before_fact(std::sync::Arc::new(move || hold.hold()));
