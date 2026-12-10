@@ -100,7 +100,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v62", policy, binding))
+    fingerprint(&("control-learner-v63", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -1331,7 +1331,7 @@ impl QueueRemovalCalibration {
 
     /// θ̂ = ln ω at the matured labels; 0 without removal information.
     fn log_odds(&self) -> f64 {
-        self.information.estimate(self.prior()).unwrap_or(0.0)
+        self.information.estimate(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER).unwrap_or(0.0)
     }
 
     /// ω at the matured labels; 1 without removal information.
@@ -1412,22 +1412,31 @@ impl QueueRemovalCalibration {
             }
             None => self.forward_outside_support = self.forward_outside_support.saturating_add(1),
         }
-        let Some((_, innovation, variance_reduction)) = corrected else { return };
+        // The label linearized at an estimate θ of ln ω: its score, Fisher
+        // information, observed information and vector.
         let fisher = slope * slope / mean;
-        let observed = fisher * (variance_reduction / mean).clamp(0.0, 1.0);
-        let vector = log_odds * observed + slope * innovation / mean;
-        if !(observed.is_finite() && vector.is_finite()) {
-            return;
-        }
+        let linearized = |log_odds: f64| {
+            let (_, innovation, variance_reduction) = update((mean + slope * log_odds - offset).max(0.0))?;
+            let observed = fisher * (variance_reduction / mean).clamp(0.0, 1.0);
+            let vector = log_odds * observed + slope * innovation / mean;
+            (observed.is_finite() && vector.is_finite()).then_some((slope * innovation / mean, observed, vector))
+        };
+        let Some((_, observed, vector)) = corrected.and_then(|_| linearized(log_odds)) else { return };
         self.informative_generations = self.informative_generations.saturating_add(1);
         self.odds_score += vector;
         self.odds_information += observed;
-        // The label's weighted least-squares quasi-likelihood in θ:
-        // ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score at θ̂.
-        let held = self.log_odds();
-        let score = slope * innovation / mean;
-        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, score, fisher, observed, vector,
-            |theta| 0.5 * fisher * (theta - held - score / fisher).powi(2));
+        // Each copy of the block takes the label linearized at its own
+        // estimate, scored by the label's weighted least-squares
+        // quasi-likelihood in θ: ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score
+        // at θ̂.
+        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, |estimate| {
+            let held = estimate.unwrap_or(0.0);
+            let (score, observed, vector) = linearized(held)?;
+            Some(private_calibration::ScalarLabel {
+                score, fisher, information: observed, vector,
+                loss: move |theta: f64| 0.5 * fisher * (theta - held - score / fisher).powi(2),
+            })
+        });
     }
 
     fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
@@ -1442,7 +1451,7 @@ impl QueueRemovalCalibration {
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
             interrupted_generations: self.interrupted_generations,
-            information: self.information.published(self.prior(), &self.forgetting),
+            information: self.information.published(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER),
             forward_labels: self.forward_labels,
             forward_log_likelihood_base: self.forward_log_likelihood_base,
             forward_log_likelihood_corrected: self.forward_log_likelihood_corrected,
@@ -2186,7 +2195,9 @@ impl ExecutionStatistics {
                     informative_generations: self.queue_removal.informative_generations,
                     odds_score: self.queue_removal.odds_score,
                     odds_information: self.queue_removal.odds_information,
-                    information: self.queue_removal.information.published(self.queue_removal.prior(), &self.queue_removal.forgetting),
+                    information: self.queue_removal.information.published(
+                        self.queue_removal.prior(), &self.queue_removal.forgetting, QUEUE_ODDS_MEMBER,
+                    ),
                 },
             }
         });
@@ -2195,7 +2206,7 @@ impl ExecutionStatistics {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
-            service: self.labels.service_law(),
+            service: self.labels.service_law(&self.queue_removal.forgetting),
             queue_removal,
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
             price_residual: self.labels.price_residual_law(),
@@ -5924,7 +5935,7 @@ impl ControlSolver {
                     missing_fees: state.ledger.missing_fees(),
                 }),
                 command_calibration: current.execution.commands.status(),
-                decision_labels: current.execution.labels.status(),
+                decision_labels: current.execution.labels.status(&current.execution.queue_removal.forgetting),
                 queue_removal_calibration: current.execution.queue_removal.status(correction_budget_bytes),
                 queue_entry_feedback: current.execution.entry.status(correction_budget_bytes),
                 amendments_terminated: current.execution.outcomes.amend_terminations,

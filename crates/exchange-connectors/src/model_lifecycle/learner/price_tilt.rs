@@ -40,7 +40,7 @@
 //! filling event's own mark (a print that fills and moves the level); the
 //! drift after the fill is the public law's. `response_abs` reports Σ|d|
 //! per side so a response too small to identify θ is visible.
-use mm_core::learning::{Discounted, ForgettingRate};
+use mm_core::learning::{CandidateLabel, Discounted, ForgettingRate, SHARED};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -72,14 +72,16 @@ struct Statistics {
 
 impl Statistics {
     /// Discount to `now_ns`; returns ρ (one when no time passed).
+    /// The tilt block has one member: it has no boundary to split at, so
+    /// only its shared candidate is kept.
     fn discount(&mut self, now_ns: u64, forgetting: &mut ForgettingRate) -> f64 {
-        forgetting.project(PRICE_MEMBER, now_ns);
+        forgetting.project(SHARED, PRICE_MEMBER, now_ns);
         let mut applied = 1.0;
         if let Some(last) = self.last_ns
             && now_ns > last
         {
             let seconds = (now_ns - last) as f64 / 1e9;
-            let rho = forgetting.rho(seconds);
+            let rho = forgetting.rho(SHARED, seconds);
             if rho.is_finite() {
                 for x in self.information.iter_mut().chain(self.vector.iter_mut())
                     .chain([&mut self.count]).chain(self.side_count.iter_mut())
@@ -250,10 +252,15 @@ impl PriceTilt {
             self.squared_error_published += published_error * published_error;
             if let Some(d_theta) = self.statistics.d_raw(theta) {
                 let direction = dx * d_theta[0] + dy * d_theta[1];
-                self.forgetting.learn(PRICE_MEMBER, through_ns, -error * direction, direction * direction, |step| {
+                let loss = |step: f64| {
                     let moved = pseudo - (dx * (theta[0] + step * d_theta[0]) + dy * (theta[1] + step * d_theta[1]));
                     0.5 * moved * moved
-                });
+                };
+                self.forgetting.learn(PRICE_MEMBER, through_ns, [
+                    Some(CandidateLabel { gradient: -error * direction, information: direction * direction, loss: &loss }),
+                    None,
+                    None,
+                ]);
             }
         }
         // The overlap-kernel meat: u uᵀ plus K_kl(u_k u_lᵀ + u_l u_kᵀ) with
@@ -284,7 +291,7 @@ impl PriceTilt {
         self.labels = self.labels.saturating_add(1);
         self.labels_per_side[side] = self.labels_per_side[side].saturating_add(1);
         let identifiable = self.statistics.side_count[0].value.min(self.statistics.side_count[1].value);
-        self.forgetting.register(PRICE_MEMBER, through_ns, self.statistics.count, identifiable);
+        self.forgetting.register(SHARED, PRICE_MEMBER, through_ns, self.statistics.count, identifiable);
         self.response_abs[0] += dx.abs();
         self.response_abs[1] += dy.abs();
         if let Some(base) = base.filter(|base| base.is_finite()) {
@@ -578,7 +585,7 @@ mod tests {
             stable.label((k % 2) as usize, at, at, 1, z([0.5, -0.5]), 0.0, response, [0.0; 2], None);
             shifting.label((k % 2) as usize, at, at, 1, z(truth), 0.0, response, [0.0; 2], None);
         }
-        assert_eq!(stable.forgetting().per_second(), 0.0);
-        assert!(shifting.forgetting().per_second() > 0.0);
+        assert_eq!(stable.forgetting().per_second(SHARED), 0.0);
+        assert!(shifting.forgetting().per_second(SHARED) > 0.0);
     }
 }
