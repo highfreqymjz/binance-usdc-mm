@@ -301,7 +301,9 @@ def rebuild_request_limits(requests, live):
     protocol = {"cancel": (1, 0, 1), "ws_cancel": (0, 0, 1), "query": (1, 0, 0), "deadman": (10, 0, 0),
                 "public_read": (20, 0, 0), "listen_key": (1, 0, 0),
                 "place": (0, 1, 0), "amend": (0, 1, 0), "reduce": (0, 1, 0),
-                "ws_command_handshake": (0, 0, 5), "ws_command_logon": (0, 0, 2)}
+                "ws_command_handshake": (0, 0, 5), "ws_command_logon": (0, 0, 2),
+                # order.status, "IP Weight 1" (Query-Order page, 2026-12-10).
+                "ws_order_status": (0, 0, 1)}
     command_costs = requests["command_costs"]
     for command in command_costs.keys() | protocol.keys():
         costs = command_costs.setdefault(command, {})
