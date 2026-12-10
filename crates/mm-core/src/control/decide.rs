@@ -830,9 +830,13 @@ pub(crate) type PartitionSolve = (Result<(Selection, crate::control::condition::
 /// whose action differences move most beyond both numerical errors per
 /// second of compute (`action_difference_change` / cost); a round where
 /// none moves any ends the refinement. A candidate is solved only while
-/// the time left covers three more of the last cost (it, another, and the
-/// final refinement); a candidate whose law or value is Unknown informs
-/// nothing. Returns the accepted partition.
+/// both the time left and the work units left cover three times the last
+/// candidate's (it, another, and the final solve of the accepted
+/// partition); the first candidate is admitted on the coarse solve's time
+/// alone. A candidate whose law or value is Unknown informs nothing; a
+/// solve the resources stop ends the refinement: the best candidate this
+/// round solved before the stop is still accepted (it was solved in full),
+/// and no further round starts. Returns the accepted partition.
 pub(crate) fn refine_condition_partition(
     parameters: &crate::joint::hawkes::Parameters,
     coarse: (Selection, crate::control::condition::ConditionLeaves, std::time::Duration),
@@ -843,6 +847,7 @@ pub(crate) fn refine_condition_partition(
     // Work units of the last candidate (the coarse solve's are not known
     // here: the first candidate is admitted on time alone).
     let mut units = 0usize;
+    let mut stopped = false;
     loop {
         let mut best: Option<(f64, Selection, crate::control::condition::ConditionLeaves)> = None;
         let candidates = match leaves.quantile_splits(parameters, work) {
@@ -852,8 +857,8 @@ pub(crate) fn refine_condition_partition(
         };
         for (leaf, axis, threshold) in candidates {
             let Some(left) = work.time_left() else { break };
-            // Keep three of the last candidate's time and work units: it,
-            // another, and the final solve of the accepted partition.
+            // The time and the work units left must each cover three times
+            // the last candidate's: it, another, and the final solve.
             if left < cost.saturating_mul(3) || work.remaining() < units.saturating_mul(3) {
                 break;
             }
@@ -864,7 +869,14 @@ pub(crate) fn refine_condition_partition(
             let (solved, _) = solve(&partition, work);
             cost = began.elapsed();
             units = before.saturating_sub(work.remaining());
-            let Ok((refined, refined_leaves)) = solved else { continue };
+            let (refined, refined_leaves) = match solved {
+                Ok(solved) => solved,
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
+                    stopped = true;
+                    break;
+                }
+                Err(_) => continue,
+            };
             let gain = action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
             if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
                 best = Some((gain, refined, refined_leaves));
@@ -873,6 +885,9 @@ pub(crate) fn refine_condition_partition(
         let Some((_, refined, refined_leaves)) = best else { break };
         selection = refined;
         leaves = refined_leaves;
+        if stopped {
+            break;
+        }
     }
     Ok(leaves.partition())
 }
@@ -1372,5 +1387,78 @@ mod tests {
             RelativeCommand::Post { side: 1, improve_ticks: 3, lots: 1 },
         ];
         assert_eq!(visit(&crossing), plain);
+    }
+
+    /// A work budget with a deadline far away and unbounded units.
+    struct Timed;
+    impl SolverWork for Timed {
+        fn remaining(&self) -> usize { usize::MAX }
+        fn charge(&mut self, _: usize) -> Result<()> { Ok(()) }
+        fn reserve(&mut self, _: usize) -> Result<()> { Ok(()) }
+        fn time_left(&self) -> Option<std::time::Duration> { Some(std::time::Duration::from_secs(3600)) }
+    }
+
+    /// A candidate solve the resources stop ends the refinement at once with
+    /// the partition accepted so far (no further candidate is solved); an
+    /// Unknown candidate only informs nothing and the next is tried.
+    #[test]
+    fn refinement_stops_when_a_candidate_solve_runs_out_of_resources() {
+        use crate::control::condition::{ConditionLeaves, ConditionStay, tests::law};
+        let law = law(0.5);
+        let stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 1.2, 1.6].into_iter()
+            .map(|h| ConditionStay { memory: vec![vec![h]], features: vec![1.0], seconds: 1e-3, events: Vec::new() })
+            .collect();
+        let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
+        let coarse = leaves.partition();
+        for (first, solved_expected) in [("solver resource exhausted: test", 1), ("Unknown: no law here", 4)] {
+            let mut calls = 0;
+            let partition = refine_condition_partition(
+                &law, (Selection::default(), leaves.clone(), std::time::Duration::ZERO),
+                &mut |_, _| {
+                    calls += 1;
+                    (Err(if calls == 1 { first.to_string() } else { "Unknown: no law here".to_string() }), std::time::Duration::ZERO)
+                },
+                &mut Timed,
+            ).unwrap();
+            assert_eq!(partition, coarse);
+            assert_eq!(calls, solved_expected, "{first}");
+        }
+    }
+
+    /// A first candidate that moves the action difference is solved in
+    /// full; the second runs out of resources: the refinement accepts the
+    /// first and stops, without another round (two solves in all).
+    #[test]
+    fn refinement_accepts_what_it_solved_then_stops_at_the_resource_limit() {
+        use crate::control::condition::{ConditionLeaves, ConditionStay, tests::law};
+        let law = law(0.5);
+        let stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 1.2, 1.6].into_iter()
+            .map(|h| ConditionStay { memory: vec![vec![h]], features: vec![1.0], seconds: 1e-3, events: Vec::new() })
+            .collect();
+        let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
+        let candidate = Candidate {
+            label_style: CandidateLabelStyle::Wait, kind: CandidateKind::Keep, plan: Default::default(), risk_increasing: false,
+        };
+        let valued = |advantage: f64| Selection {
+            valued: vec![Valued { candidate: candidate.clone(), advantage, error: 0.0 }], ..Selection::default()
+        };
+        let first = leaves.quantile_splits(&law, &mut usize::MAX.clone()).unwrap()[0];
+        let accepted = leaves.split_partition(first.0, first.1, first.2).unwrap();
+        let mut calls = 0;
+        let partition = refine_condition_partition(
+            &law, (valued(0.0), leaves.clone(), std::time::Duration::ZERO),
+            &mut |partition, work| {
+                calls += 1;
+                if calls == 1 {
+                    let refined = leaves.with_partition(&law, partition, work);
+                    (refined.map(|refined| (valued(1.0), refined)), std::time::Duration::ZERO)
+                } else {
+                    (Err("solver resource exhausted: test".to_string()), std::time::Duration::ZERO)
+                }
+            },
+            &mut Timed,
+        ).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(partition, accepted);
     }
 }
