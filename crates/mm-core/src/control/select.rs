@@ -347,6 +347,8 @@ pub struct Evaluated {
 pub struct JointFillForecast {
     pub probability: f64,
     pub lots: f64,
+    /// The solve's error bound of both (`FillForecastMoments::error`).
+    pub error: f64,
 }
 
 /// One order's frozen fill forecast at a decision.
@@ -402,6 +404,10 @@ pub struct FillForecastMoments {
     /// production-law (corrected) forecast only.
     pub lot_mark_sensitivity: Option<[f64; 2]>,
     pub applied_tilt: Option<[f64; 2]>,
+    /// The sup-norm error bound the solve reports for the probability, the
+    /// lots and the lots² (at most `order_fill_forecasts`' resolution): the
+    /// Learner's realizability check admits exactly this, besides rounding.
+    pub error: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1278,11 +1284,12 @@ fn order_fill_forecasts(
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     let tick_atoms = economics.tick_atoms;
-    // The value columns' resolution (probabilities, lots, lots²): the
-    // Learner's realizability checks admit 1e-9·(1 + q²) per moment
-    // (`private_calibration::Forecast::realizable`); 1e-9, the q = 0 end of
-    // it, is the strictest, so a realizable forecast is never rejected for
-    // solver error. One bound for the three columns: the strictest.
+    // The resolution the solve works to for the value columns
+    // (probabilities, lots, lots²), one bound for the three. It is a work
+    // target: a solve that cannot meet it is Unknown, and the bound the
+    // solve actually reaches is reported with the moments
+    // (`FillForecastMoments::error`), which is what the Learner's
+    // realizability check admits — never this target.
     const MOMENT_RESOLUTION: f64 = 1e-9;
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
     let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
@@ -1318,6 +1325,7 @@ fn order_fill_forecasts(
         FillForecastMoments {
             probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
             lot_mark_sensitivity: f.lot_mark_sensitivity, applied_tilt: forecast.applied_tilt,
+            error: f.error,
         }
     };
     let mut forecasts = Vec::with_capacity(working.len());
@@ -1332,8 +1340,10 @@ fn order_fill_forecasts(
         });
     }
     let response_refusal = corrected.as_ref().and_then(|forecast| forecast.response_refusal);
-    let joint = corrected.and_then(|forecast| forecast.joint)
-        .map(|(probability, lots)| JointFillForecast { probability, lots });
+    let joint = corrected.and_then(|forecast| {
+        let error = forecast.orders.iter().map(|order| order.error).fold(0.0, f64::max);
+        forecast.joint.map(|(probability, lots)| JointFillForecast { probability, lots, error })
+    });
     Ok(FillForecastOutcome {
         orders: forecasts, joint,
         corrected_refusal: corrected_failure.as_ref().map(|failure| failure.refusal),
