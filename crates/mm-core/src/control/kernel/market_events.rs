@@ -68,12 +68,14 @@ impl ShiftLaw {
 /// The forward law of the Official Mark: its update clock and, at an
 /// update, its basis to the economic BBO mid (final design §2–§3: the joint
 /// mark carries M; M only enters margin, accounting and Funding). From the
-/// published receipt pairs: the rate is the pairs over their covered
-/// receipt intervals (the venue's discrete update clock read as an
-/// exponential clock of the same mean: the declared clock approximation),
-/// and each pair's closing basis 2M − (bid + ask) is one atom of an
-/// empirical law of equal weight. A pair without its closing BBO leaves the
-/// law Unknown, never a basis imputed from another receipt.
+/// published receipt statistics (`mark_risk::MarkUpdateStatistics`, each
+/// pair weighted exp(−η·age) at the published forgetting rate): the rate is
+/// the weighted pairs over their weighted covered receipt intervals (the
+/// venue's discrete update clock read as an exponential clock of the same
+/// mean: the declared clock approximation), and each closing basis
+/// 2M − (bid + ask) has its weighted share. While pairs without a closing
+/// BBO weigh more than the rounding of the weighted sum, the law is Unknown,
+/// never a basis imputed from another receipt.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MarkUpdateLaw {
     pub rate: f64,
@@ -83,28 +85,18 @@ pub(crate) struct MarkUpdateLaw {
 }
 
 impl MarkUpdateLaw {
-    pub(crate) fn of(pairs: &[crate::control::mark_risk::MarkReceiptPair]) -> Result<Self> {
-        if pairs.is_empty() {
-            return Err("Unknown: no Official Mark receipt pairs".into());
+    pub(crate) fn of(statistics: Option<&crate::control::mark_risk::MarkUpdateStatistics>) -> Result<Self> {
+        let statistics = statistics.ok_or("Unknown: no Official Mark receipt pairs")?;
+        let based: f64 = statistics.bases.iter().map(|(_, weight)| weight).sum();
+        if statistics.without_basis > 64.0 * f64::EPSILON * statistics.weight * (statistics.bases.len() as f64 + 2.0) {
+            return Err("Unknown: an Official Mark receipt without its BBO".into());
         }
-        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
-        let mut seconds = 0.0;
-        let mut counts = std::collections::BTreeMap::<i128, u64>::new();
-        for pair in pairs {
-            let [bid, ask] = pair.closing_bbo_atoms.ok_or("Unknown: an Official Mark receipt without its BBO")?;
-            let mid = (i128::from(bid) + i128::from(ask)).checked_mul(scale).ok_or("Official Mark basis overflow")?;
-            let basis = pair.exact_atoms[1].checked_mul(2).and_then(|mark| mark.checked_sub(mid))
-                .ok_or("Official Mark basis overflow")?;
-            *counts.entry(basis).or_default() += 1;
-            seconds += (pair.receive_ns[1] - pair.receive_ns[0]) as f64 / 1e9;
-        }
-        if !(seconds.is_finite() && seconds > 0.0) {
+        if !(statistics.seconds.is_finite() && statistics.seconds > 0.0 && based > 0.0) {
             return Err("Unknown: Official Mark receipts cover no time".into());
         }
-        let total = pairs.len() as f64;
         Ok(Self {
-            rate: total / seconds,
-            bases: counts.into_iter().map(|(basis, count)| (basis, count as f64 / total)).collect(),
+            rate: statistics.weight / statistics.seconds,
+            bases: statistics.bases.iter().map(|&(basis, weight)| (basis, weight / based)).collect(),
         })
     }
 
@@ -298,7 +290,7 @@ impl<'a> ProductionLaw<'a> {
                 .and_then(|latency| PhaseLaw::of(latency, operation, latency.phase_breakpoints(operation)).map_err(|reason| unknown(&reason)))
         });
         let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
-        let mark = MarkUpdateLaw::of(&mark.receipt_pairs).map_err(|reason| unknown(&reason));
+        let mark = MarkUpdateLaw::of(mark.mark_updates.as_ref()).map_err(|reason| unknown(&reason));
         Ok(OwnedProductionLaw {
             chain,
             response,
@@ -1582,6 +1574,25 @@ pub(crate) mod tests {
 
     fn mark(probability: f64, lots: u64, observed: bool) -> JointMark {
         JointMark { probability, changes: vec![Change::LevelRemove { side: 0, lots }], condition: 0, phase: None, observed }
+    }
+
+    /// The Mark update law reads the published statistics: the rate is
+    /// the weight over the weighted seconds and each basis its share; pairs
+    /// without a BBO beyond rounding leave it Unknown.
+    #[test]
+    fn the_mark_update_law_reads_its_statistics() {
+        use crate::control::mark_risk::MarkUpdateStatistics;
+        let statistics = MarkUpdateStatistics {
+            weight: 1.5, seconds: 3.0, bases: vec![(0, 0.5), (2, 1.0)], without_basis: 0.0,
+            forgetting_per_second: 0.1, through_sequence: 4,
+        };
+        let law = MarkUpdateLaw::of(Some(&statistics)).unwrap();
+        assert!((law.rate - 0.5).abs() < 1e-12);
+        assert_eq!(law.bases.len(), 2);
+        assert!((law.bases[1].1 - 2.0 / 3.0).abs() < 1e-12);
+        let unbased = MarkUpdateStatistics { without_basis: 0.25, weight: 1.75, ..statistics };
+        assert!(MarkUpdateLaw::of(Some(&unbased)).unwrap_err().starts_with("Unknown"));
+        assert!(MarkUpdateLaw::of(None).is_err());
     }
 
     /// The unbounded tail is carried by the observed prints whose ordinary

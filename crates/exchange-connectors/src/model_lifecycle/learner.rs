@@ -4622,13 +4622,10 @@ fn local_mark_risk(
         Ok((response, rejected)) => (Some(response), rejected),
         Err(reason) => (None, Some(reason)),
     };
-    let receipt_pairs = official_mark.receipt_pairs_at(through.sequence, state.clock_ns)?;
-    let depth_transitions = official_mark.depth_transitions_at(
-        through.sequence, state.clock_ns, state.config.contract.units().tick,
-    )?;
+    let mark_updates = official_mark.mark_update_statistics(through.sequence)?;
     let law = fingerprint(&(
-        "local-conditional-price-response-v7", &law, &price_response,
-        &price_response_unavailable, &receipt_pairs, &depth_transitions,
+        "local-conditional-price-response-v8", &law, &price_response,
+        &price_response_unavailable, &mark_updates,
     ))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
@@ -4640,8 +4637,7 @@ fn local_mark_risk(
         tick_atoms: state.config.contract.units().tick,
         valid_from_ns: state.clock_ns,
         operating_end_ns: end,
-        receipt_pairs,
-        depth_transitions,
+        mark_updates,
         price_response,
         price_response_unavailable,
     })
@@ -6706,7 +6702,7 @@ mod own_book_censoring_tests {
             exchange_time_ns: None, evidence_hash: "0".repeat(64), facts: Vec::new(),
         };
         let receipt = crate::session::LearningReceipt {
-            before_state: &before, applied_state: &after, frame: &frame, training_exclusion: None,
+            applied_state: &after, frame: &frame, training_exclusion: None,
             apply_ns: after.clock_ns, causal_gap: None, record_sequence: 1,
         };
         assert!(window.push_public(&after, &receipt, false)?.is_none());

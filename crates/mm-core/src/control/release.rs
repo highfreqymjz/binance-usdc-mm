@@ -505,7 +505,10 @@ pub(crate) fn settle_until_flat(
 
 /// A Regular Funding settlement as a calendar jump of one segment: each
 /// row's scored cash −u·q·M·f averaged over its integration points; the
-/// state is unchanged (each row succeeds to itself). `rows_points` are the
+/// state is unchanged (each row succeeds to itself). A model state's Mark
+/// may be the forward law's half-atom ceiling of the true one
+/// (`mark_risk::quantized_basis`): the cash encloses M over the half atom
+/// below it, the reward enclosure carrying that error. `rows_points` are the
 /// rows' integration points; a row without a Mark for an exposed point is
 /// unavailable (an infinite reward).
 pub(crate) fn funding_jump(
@@ -530,7 +533,10 @@ pub(crate) fn funding_jump(
             };
             let atoms = i64::try_from(i128::from(state.core.inventory) * i128::from(contract.units().lot))
                 .map_err(|_| "Funding position overflow")?;
-            let cash = super::reward::AccountingMark::from_exact_atoms(mark)?.funding_cash(contract, atoms, rate)?;
+            let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
+            let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
+            let cash = super::reward::AccountingMark::from_exact_atoms(mark)?.funding_cash(contract, atoms, rate)?
+                .hull(super::reward::AccountingMark::from_exact_atoms(below)?.funding_cash(contract, atoms, rate)?);
             let mut value = ValueVector::zero();
             value.profit = cash;
             scored = scored.add(constraints.score(&value)?.scale(weight / total)?)?;

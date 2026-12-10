@@ -468,14 +468,18 @@ pub(crate) fn solve_quoting_release(
         tick_atoms: units.tick,
         valid_from_ns: state.clock_ns,
         operating_end_ns: expires_ns,
-        receipt_pairs: vec![mm_core::control::mark_risk::MarkReceiptPair {
-            sequences: [1, through.sequence],
-            receive_ns: [mark.receive_ns, state.clock_ns],
-            exact_atoms: [exact, exact],
-            opening_coordinates: std::array::from_fn(|index| f64::from(u8::from(index == 0))),
-            closing_bbo_atoms: Some([100, 102]),
-        }],
-        depth_transitions: Vec::new(),
+        mark_updates: {
+            let pair = mm_core::control::mark_risk::MarkReceiptPair {
+                sequences: [1, through.sequence],
+                receive_ns: [mark.receive_ns, state.clock_ns],
+                exact_atoms: [exact, exact],
+                closing_bbo_atoms: Some([100, 102]),
+            };
+            Some(mm_core::control::mark_risk::MarkUpdateStatistics {
+                weight: 1.0, seconds: pair.seconds(), bases: vec![(pair.basis()?.ok_or("rig basis")?, 1.0)],
+                without_basis: 0.0, forgetting_per_second: 0.0, through_sequence: through.sequence,
+            })
+        },
         price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(
             model.market.parameters_sha256.clone(), expires_ns.saturating_sub(state.clock_ns) as f64 / 1e9,
         )?),

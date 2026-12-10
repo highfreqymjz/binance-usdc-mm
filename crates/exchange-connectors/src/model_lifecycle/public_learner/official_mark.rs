@@ -444,6 +444,155 @@ impl FrozenMoments {
     }
 }
 
+/// The forgetting rate of the Mark update law's receipt pairs (final
+/// design §12: one η per block, chosen by the forward score of the
+/// predictions it forms), the one member of its block. Each candidate η
+/// keeps its own discounted copy of the law's sufficient statistics: the
+/// pairs N, their seconds S and each closing basis's pairs n_b, with their
+/// η-derivatives. Each new pair is first scored by every copy's law —
+/// the exponential clock λ = N/S on its duration d and the basis share
+/// p_b = n_b/N on its basis: ℓ = −ln λ + λd − ln p_b — and that forward
+/// loss moves η (`ForgettingRate::learn`); then it joins every copy.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptForgetting {
+    forgetting: mm_core::learning::ForgettingRate,
+    copies: [ReceiptCopy; mm_core::learning::CANDIDATES],
+    discounted_ns: Option<u64>,
+    /// The record of the latest pair taken.
+    through_sequence: u64,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptCopy {
+    pairs: mm_core::learning::Discounted,
+    seconds: mm_core::learning::Discounted,
+    /// (basis, its discounted pairs), by basis.
+    bases: Vec<(i128, mm_core::learning::Discounted)>,
+    /// The discounted pairs that closed without an economic BBO.
+    without_basis: mm_core::learning::Discounted,
+}
+
+/// The block's one member.
+const RECEIPT_MEMBER: u64 = 0;
+
+impl ReceiptCopy {
+    fn discount(&mut self, rho: f64, seconds: f64) {
+        self.pairs.discount(rho, seconds);
+        self.seconds.discount(rho, seconds);
+        self.without_basis.discount(rho, seconds);
+        for (_, count) in &mut self.bases {
+            count.discount(rho, seconds);
+        }
+        // A basis whose weight is below the rounding of the pairs' weight
+        // no longer moves the law's shares: it leaves, so the statistics
+        // hold the bases of the retained weight only.
+        let negligible = f64::EPSILON * self.pairs.value;
+        self.bases.retain(|(_, count)| count.value > negligible);
+    }
+
+    /// The forward label of a pair of `duration` seconds closing at `basis`
+    /// under this copy: (∂ℓ/∂η, Gauss–Newton curvature, ℓ along the
+    /// first-order path in η). None before the copy holds a pair.
+    fn label(&self, duration: f64, basis: Option<i128>) -> Option<(f64, f64, impl Fn(f64) -> f64 + use<>)> {
+        let (n, dn, s, ds) = (self.pairs.value, self.pairs.d_value, self.seconds.value, self.seconds.d_value);
+        if !(n > 0.0 && s > 0.0) {
+            return None;
+        }
+        let rate = n / s;
+        let d_rate = (dn * s - n * ds) / (s * s);
+        // The basis part only where the copy gives the basis mass: a new
+        // basis has no finite forward loss and moves no η.
+        let share = basis.and_then(|basis| self.bases.iter().find(|(held, _)| *held == basis))
+            .map(|(_, count)| (count.value, count.d_value)).filter(|(count, _)| *count > 0.0);
+        let mut gradient = (duration - 1.0 / rate) * d_rate;
+        let mut information = (d_rate / rate).powi(2);
+        if let Some((count, d_count)) = share {
+            let p = count / n;
+            let d_p = (d_count * n - count * dn) / (n * n);
+            gradient -= d_p / p;
+            if p < 1.0 {
+                information += d_p * d_p / (p * (1.0 - p));
+            }
+        }
+        let loss = move |step: f64| {
+            let (n, s) = (n + step * dn, s + step * ds);
+            if !(n > 0.0 && s > 0.0) {
+                return f64::INFINITY;
+            }
+            let rate = n / s;
+            let basis = share.map_or(0.0, |(count, d_count)| {
+                let count = count + step * d_count;
+                if count > 0.0 { -(count / n).ln() } else { f64::INFINITY }
+            });
+            -rate.ln() + rate * duration + basis
+        };
+        (gradient.is_finite() && information.is_finite()).then_some((gradient, information, loss))
+    }
+
+    fn add(&mut self, duration: f64, basis: Option<i128>) {
+        self.pairs.add(1.0);
+        self.seconds.add(duration);
+        if basis.is_none() {
+            self.without_basis.add(1.0);
+        }
+        if let Some(basis) = basis {
+            match self.bases.binary_search_by_key(&basis, |(held, _)| *held) {
+                Ok(index) => self.bases[index].1.add(1.0),
+                Err(index) => self.bases.insert(index, (basis, mm_core::learning::Discounted { value: 1.0, d_value: 0.0 })),
+            }
+        }
+    }
+}
+
+impl ReceiptForgetting {
+    /// Score `pair` by every copy, learn η from it, then add it.
+    fn observe(&mut self, pair: &MarkReceiptPair) -> Result<()> {
+        let now_ns = pair.receive_ns[1];
+        self.through_sequence = self.through_sequence.max(pair.sequences[1]);
+        let (duration, basis) = (pair.seconds(), pair.basis()?);
+        let elapsed = self.discounted_ns.filter(|last| now_ns > *last).map(|last| (now_ns - last) as f64 / 1e9);
+        for (candidate, copy) in self.copies.iter_mut().enumerate() {
+            self.forgetting.project(candidate, RECEIPT_MEMBER, now_ns);
+            if let Some(seconds) = elapsed {
+                let rho = self.forgetting.rho(candidate, seconds);
+                if rho.is_finite() {
+                    copy.discount(rho, seconds);
+                }
+            }
+        }
+        self.discounted_ns = Some(self.discounted_ns.map_or(now_ns, |last| last.max(now_ns)));
+        let labels: [_; mm_core::learning::CANDIDATES] = std::array::from_fn(|candidate| self.copies[candidate].label(duration, basis));
+        self.forgetting.learn(RECEIPT_MEMBER, now_ns, std::array::from_fn(|candidate| {
+            labels[candidate].as_ref().map(|(gradient, information, loss)| mm_core::learning::CandidateLabel {
+                gradient: *gradient, information: *information, loss,
+            })
+        }));
+        for (candidate, copy) in self.copies.iter_mut().enumerate() {
+            copy.add(duration, basis);
+            // Identifiable while it retains more than one pair's weight.
+            self.forgetting.register(candidate, RECEIPT_MEMBER, now_ns, copy.pairs, copy.pairs.value);
+        }
+        Ok(())
+    }
+
+    /// The published copy's statistics (its candidate η, its weights at
+    /// the latest pair); None before a pair.
+    fn statistics(&self) -> Option<mm_core::control::mark_risk::MarkUpdateStatistics> {
+        let candidate = self.forgetting.publishing(RECEIPT_MEMBER);
+        let copy = &self.copies[candidate];
+        (copy.pairs.value > 0.0).then(|| mm_core::control::mark_risk::MarkUpdateStatistics {
+            weight: copy.pairs.value,
+            seconds: copy.seconds.value,
+            bases: copy.bases.iter().map(|(basis, count)| (*basis, count.value)).collect(),
+            without_basis: copy.without_basis.value,
+            forgetting_per_second: self.forgetting.per_second(candidate),
+            through_sequence: self.through_sequence,
+        })
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model_lifecycle) struct Learning {
@@ -459,14 +608,9 @@ pub(in crate::model_lifecycle) struct Learning {
     completed_scores: ProspectiveMoments,
     completed_laws_sha256: Option<String>,
     conditioning_history_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
-    receipt_pairs: std::collections::VecDeque<MarkReceiptPair>,
-    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
-    depth_transitions: std::collections::VecDeque<mm_core::joint::response::DepthTransition>,
-    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
-    trade_marks: std::collections::VecDeque<mm_core::joint::response::PublicTradeMark>,
-    trade_coverage_from_ms: Option<u64>,
-    trade_clock: Option<(u64, u64, u64)>,
+    /// The Mark update law's discounted statistics and their η
+    /// (`ReceiptForgetting`).
+    receipt_forgetting: ReceiptForgetting,
     observed_updates: u64,
     baseline_updates: u64,
     covered_increments: u64,
@@ -1610,52 +1754,24 @@ pub(super) struct Status<'a> {
     conditioning_history_sha256: &'a Option<String>,
     last_missing: &'a Option<String>,
     qualification: &'static str,
+    /// The published Mark update statistics: their whole-atom bases
+    /// (`mark_risk::quantized_basis`) and their weight W.
+    mark_update_bases: usize,
+    mark_update_weight: f64,
 }
 
 impl Learning {
-    pub(in crate::model_lifecycle) fn receipt_pairs_at(
-        &self, sequence: u64, now_ns: u64,
-    ) -> Result<Vec<MarkReceiptPair>> {
-        let pairs = self.receipt_pairs.iter()
-            .filter(|pair| pair.sequences[1] <= sequence && pair.receive_ns[1] <= now_ns)
-            .cloned().collect::<Vec<_>>();
-        MarkReceiptPair::validate_history(&pairs, sequence, now_ns)?;
-        Ok(pairs)
-    }
-
-    pub(in crate::model_lifecycle) fn depth_transitions_at(
-        &self, sequence: u64, now_ns: u64, tick: i64,
-    ) -> Result<Vec<mm_core::joint::response::DepthTransition>> {
-        let rows = self.depth_transitions.iter()
-            .filter(|row| row.record_sequence <= sequence && row.receive_ns[1] <= now_ns)
-            .cloned()
-            .map(|mut row| {
-                row.same_millisecond_trades.retain(|trade|
-                    trade.record_sequence <= sequence && trade.receive_ns <= now_ns);
-                if row.trade_clock_through_sequence.is_some_and(|clock| clock > sequence) {
-                    row.trade_clock_through_sequence = None;
-                    row.trade_clock_through_ms = None;
-                    row.trade_clock_through_receive_ns = None;
-                    row.trade_coverage_from_ms = None;
-                    row.trades_complete = false;
-                }
-                if row.trade_clock_through_receive_ns.is_some_and(|clock| clock > now_ns) {
-                    row.trade_clock_through_sequence = None;
-                    row.trade_clock_through_ms = None;
-                    row.trade_clock_through_receive_ns = None;
-                    row.trade_coverage_from_ms = None;
-                    row.trades_complete = false;
-                }
-                row.same_millisecond_trades.sort_unstable_by_key(|trade|
-                    (trade.record_sequence, trade.trade_id));
-                row.trades_complete = row.trade_coverage_from_ms
-                    .is_some_and(|from| row.exchange_transaction_ms >= from)
-                    && row.trade_clock_through_ms
-                        .is_some_and(|through| through > row.exchange_transaction_ms);
-                row
-            }).collect::<Vec<_>>();
-        mm_core::joint::response::DepthTransition::validate_history(&rows, sequence, now_ns, tick)?;
-        Ok(rows)
+    /// The Mark update law's statistics at the cut `sequence`, at the
+    /// published η (`ReceiptForgetting::statistics`); None before the first
+    /// pair. A pair after the cut would be look-ahead: refused.
+    pub(in crate::model_lifecycle) fn mark_update_statistics(
+        &self, sequence: u64,
+    ) -> Result<Option<mm_core::control::mark_risk::MarkUpdateStatistics>> {
+        let statistics = self.receipt_forgetting.statistics();
+        if let Some(statistics) = &statistics {
+            statistics.validate(sequence)?;
+        }
+        Ok(statistics)
     }
 
     /// The Official Mark coverage of a committed valuation cut: the frozen
@@ -1721,7 +1837,10 @@ impl Learning {
                     expected_change_ticks_squared: predicted[2],
                 })
             });
+        let learned = self.receipt_forgetting.statistics();
         Status {
+            mark_update_bases: learned.as_ref().map_or(0, |statistics| statistics.bases.len()),
+            mark_update_weight: learned.as_ref().map_or(0.0, |statistics| statistics.weight),
             through: &self.through, observed_updates: self.observed_updates,
             last_observation_sequence: self.last_observation_sequence,
             baseline_updates: self.baseline_updates,
@@ -1753,7 +1872,6 @@ impl Learning {
         // depth or aggregate-trade receipt history.
         self.response_open.clear();
         self.response_last_ns = None;
-        self.receipt_pairs.clear();
         if let Some(previous) = self.previous.take() {
             self.coverage_breaks = self.coverage_breaks.saturating_add(1);
             if let Some(frozen) = &mut self.frozen
@@ -1774,7 +1892,6 @@ impl Learning {
             self.interrupt_trades_for_receipt(batch);
             return;
         }
-        self.observe_joint_transition_inputs(batch);
         let ms = Self::transaction_ms(batch);
         for fact in &batch.frame.facts {
             match fact {
@@ -1797,194 +1914,12 @@ impl Learning {
     /// The public trade run ended: the open trade's successor is unobserved.
     pub(super) fn interrupt_trades(&mut self) {
         self.trade_impacts.interrupt(None);
-        for transition in &mut self.depth_transitions {
-            transition.trade_coverage_from_ms = None;
-            transition.trade_clock_through_ms = None;
-            transition.trade_clock_through_sequence = None;
-            transition.trade_clock_through_receive_ns = None;
-            transition.trades_complete = false;
-        }
-        self.trade_marks.clear();
-        self.trade_coverage_from_ms = None;
-        self.trade_clock = None;
     }
 
     pub(super) fn interrupt_trades_for_receipt(&mut self, batch: &LearningReceipt<'_>) {
         let discarded_trade_ms = Self::transaction_ms(batch).filter(|_| batch.frame.facts.iter()
             .any(|fact| matches!(fact, mm_core::input::Fact::PublicTrade(_))));
         self.trade_impacts.interrupt(discarded_trade_ms);
-        self.depth_transitions.clear();
-        self.trade_marks.clear();
-        self.trade_coverage_from_ms = None;
-        self.trade_clock = None;
-    }
-
-    fn observe_joint_transition_inputs(&mut self, batch: &LearningReceipt<'_>) {
-        use mm_core::joint::response::{DepthTransition, PublicTradeMark};
-
-        let transaction_ms = Self::transaction_ms(batch);
-        if batch.frame.facts.iter().any(|fact|
-            matches!(fact, mm_core::input::Fact::BookSnapshot(_)))
-        {
-            self.depth_transitions.clear();
-        }
-
-        let trade_facts = batch.frame.facts.iter().filter_map(|fact| match fact {
-            mm_core::input::Fact::PublicTrade(trade) => Some(trade),
-            _ => None,
-        }).collect::<Vec<_>>();
-        if !trade_facts.is_empty() {
-            let Some(ms) = transaction_ms else {
-                self.interrupt_trades();
-                self.depth_transitions.clear();
-                return;
-            };
-            let mut trade_run_continues = true;
-            if self.trade_clock.is_some_and(|(previous, _, _)| ms < previous) {
-                self.interrupt_trades();
-                trade_run_continues = false;
-            }
-            if trade_run_continues {
-                for trade in trade_facts {
-                    let observed = PublicTradeMark {
-                        record_sequence: batch.record_sequence,
-                        transaction_ms: ms,
-                        trade_id: trade.trade_id,
-                        side: trade.side,
-                        price_atoms: trade.price,
-                        quantity_atoms: trade.quantity,
-                        normal_quantity_atoms: trade.normal_quantity,
-                        receive_ns: trade.receive_ns,
-                    };
-                    if !observed.valid() {
-                        self.interrupt_trades();
-                        trade_run_continues = false;
-                        break;
-                    }
-                    if self.trade_marks.iter().any(|known|
-                        known.transaction_ms == ms && known.trade_id == observed.trade_id)
-                    {
-                        let from = ms.saturating_add(1);
-                        self.trade_coverage_from_ms = Some(
-                            self.trade_coverage_from_ms.map_or(from, |current| current.max(from)),
-                        );
-                        for transition in self.depth_transitions.iter_mut()
-                            .filter(|transition| transition.exchange_transaction_ms == ms)
-                        {
-                            transition.trade_coverage_from_ms = Some(from);
-                            transition.trades_complete = false;
-                        }
-                        continue;
-                    }
-                    if self.trade_coverage_from_ms.is_none() {
-                        self.trade_coverage_from_ms = Some(ms.saturating_add(1));
-                    }
-                    if self.trade_marks.len() == DepthTransition::MAX_LEVEL_CHANGES {
-                        if let Some(discarded) = self.trade_marks.pop_front() {
-                            self.trade_coverage_from_ms = Some(
-                                self.trade_coverage_from_ms.unwrap_or(discarded.transaction_ms)
-                                    .max(discarded.transaction_ms.saturating_add(1)),
-                            );
-                        }
-                    }
-                    self.trade_marks.push_back(observed.clone());
-                    for transition in self.depth_transitions.iter_mut()
-                        .filter(|transition| transition.exchange_transaction_ms == ms)
-                    {
-                        if transition.same_millisecond_trades.len() < DepthTransition::MAX_LEVEL_CHANGES {
-                            transition.same_millisecond_trades.push(observed.clone());
-                            transition.same_millisecond_trades.sort_unstable_by_key(|trade|
-                                (trade.record_sequence, trade.trade_id));
-                        } else {
-                            transition.trade_coverage_from_ms =
-                                Some(transition.exchange_transaction_ms.saturating_add(1));
-                            transition.trades_complete = false;
-                        }
-                    }
-                }
-                if trade_run_continues {
-                    self.trade_marks.make_contiguous().sort_unstable_by_key(|trade|
-                        (trade.record_sequence, trade.trade_id));
-                    self.trade_clock = Some((ms, batch.record_sequence, batch.frame.receive_ns));
-                    for transition in self.depth_transitions.iter_mut().filter(|transition| !transition.trades_complete) {
-                        let from = self.trade_coverage_from_ms.map(|from|
-                            transition.trade_coverage_from_ms.map_or(from, |prior| prior.max(from)));
-                        transition.trade_coverage_from_ms = from;
-                        transition.trade_clock_through_ms = Some(ms);
-                        transition.trade_clock_through_sequence = Some(batch.record_sequence);
-                        transition.trade_clock_through_receive_ns = Some(batch.frame.receive_ns);
-                        transition.trades_complete = from
-                            .is_some_and(|from| transition.exchange_transaction_ms >= from)
-                            && ms > transition.exchange_transaction_ms;
-                    }
-                }
-            }
-        }
-
-        let deltas = batch.frame.facts.iter().filter_map(|fact| match fact {
-            mm_core::input::Fact::BookDelta(delta) => Some(delta),
-            _ => None,
-        }).collect::<Vec<_>>();
-        if deltas.is_empty() {
-            return;
-        }
-        let Some(ms) = transaction_ms else {
-            self.depth_transitions.clear();
-            return;
-        };
-        let before = &batch.before_state.book;
-        let after = &batch.applied_state.book;
-        let continuous = deltas.first().is_some_and(|first| first.parent_sequence == before.sequence)
-            && deltas.last().is_some_and(|last| last.sequence == after.sequence)
-            && deltas.iter().all(|delta| delta.epoch == before.epoch && delta.epoch == after.epoch)
-            && deltas.windows(2).all(|pair|
-                pair[0].sequence == pair[1].parent_sequence
-                    && pair[0].sequence < pair[1].sequence);
-        if !continuous {
-            self.depth_transitions.clear();
-            return;
-        }
-        let mut observed_book = before.clone();
-        let mut prints = self.trade_marks.iter()
-            .filter(|trade| trade.transaction_ms == ms)
-            .cloned().collect::<Vec<_>>();
-        prints.sort_unstable_by_key(|trade| (trade.record_sequence, trade.trade_id));
-        let trade_coverage_from_ms = self.trade_coverage_from_ms;
-        let mut transitions = Vec::with_capacity(deltas.len().min(DepthTransition::CAPACITY));
-        for delta in deltas {
-            let prior = observed_book.clone();
-            if observed_book.delta(delta).is_err() {
-                self.depth_transitions.clear();
-                return;
-            }
-            let Some(transition) = DepthTransition::observe(
-                &prior, &observed_book, delta, batch.record_sequence, ms, prints.clone(),
-                trade_coverage_from_ms, self.trade_clock,
-            ) else {
-                self.depth_transitions.clear();
-                return;
-            };
-            if transitions.len() == DepthTransition::CAPACITY {
-                transitions.remove(0);
-            }
-            transitions.push(transition);
-        }
-        let coverage = |book: &mm_core::facts::Book| book.coverage.as_ref()
-            .map(|coverage| (coverage.bid_floor, coverage.ask_ceiling));
-        if observed_book.sequence != after.sequence || observed_book.epoch != after.epoch
-            || observed_book.receive_ns != after.receive_ns
-            || observed_book.bids != after.bids || observed_book.asks != after.asks
-            || observed_book.invalid != after.invalid || coverage(&observed_book) != coverage(after)
-        {
-            self.depth_transitions.clear();
-            return;
-        }
-        for transition in transitions {
-            if self.depth_transitions.len() == DepthTransition::CAPACITY {
-                self.depth_transitions.pop_front();
-            }
-            self.depth_transitions.push_back(transition);
-        }
     }
 
     fn transaction_ms(batch: &LearningReceipt<'_>) -> Option<u64> {
@@ -2229,7 +2164,6 @@ impl Learning {
             self.interrupt(batch.record_sequence, "Official-Mark market observation basis changed");
             self.complete_score()?;
             self.moments = ConditionalMoments::default();
-            self.receipt_pairs.clear();
             self.coordinate_support = None;
             self.conditioning_history_sha256 = Some(fingerprint(&(
                 "official-mark-conditioning-history-v3", &self.conditioning_history_sha256,
@@ -2247,17 +2181,14 @@ impl Learning {
                 let tick = batch.applied_state.config.contract.units().tick;
                 let exact_atoms = [previous.exact_atoms()?, current.exact_atoms()?];
                 let change = change_ticks(exact_atoms[1], exact_atoms[0], tick)?;
-                if self.receipt_pairs.len() == MarkReceiptPair::CAPACITY {
-                    self.receipt_pairs.pop_front();
-                }
-                self.receipt_pairs.push_back(MarkReceiptPair {
+                let pair = MarkReceiptPair {
                     sequences: [previous.record_sequence, current.record_sequence],
                     receive_ns: [previous.receive_ns, current.receive_ns],
                     exact_atoms,
-                    opening_coordinates: previous.coordinates,
                     closing_bbo_atoms: batch.applied_state.economic_bbo_at(current.receive_ns)
                         .ok().flatten().map(|ticker| [ticker.bid, ticker.ask]),
-                });
+                };
+                self.receipt_forgetting.observe(&pair)?;
                 let observed = [duration as f64 / 1e9, change, change * change];
                 if let Some(frozen) = &mut self.frozen {
                     if batch.record_sequence <= frozen.trained_through_sequence {
@@ -2329,9 +2260,6 @@ impl Learning {
     }
 
     fn validate(&self) -> Result<()> {
-        MarkReceiptPair::validate_history(
-            &self.receipt_pairs.iter().cloned().collect::<Vec<_>>(), self.last_observation_sequence.unwrap_or(0), u64::MAX,
-        )?;
         let valid_hash = |value: &str| mm_core::journal::parse_hex(value).is_some();
         if self.through.as_ref().is_some_and(|cut| !valid_hash(&cut.chain_hash))
             || self.market_basis_sha256.iter().chain(self.conditioning_history_sha256.iter())
@@ -2347,15 +2275,6 @@ impl Learning {
             || !self.observed_seconds.is_finite() || self.observed_seconds < 0.0
             || !self.realized_ticks_squared.is_finite() || self.realized_ticks_squared < 0.0
             || !self.trade_impacts.finite()
-            || self.depth_transitions.len() > mm_core::joint::response::DepthTransition::CAPACITY
-            || self.trade_marks.len() > mm_core::joint::response::DepthTransition::MAX_LEVEL_CHANGES
-            || self.trade_marks.iter().any(|trade| !trade.valid())
-            || self.trade_marks.iter().collect::<Vec<_>>().windows(2).any(|pair|
-                (pair[0].record_sequence, pair[0].trade_id)
-                    >= (pair[1].record_sequence, pair[1].trade_id))
-            || self.trade_clock.is_some_and(|(ms, sequence, _)| sequence == 0
-                || self.trade_marks.iter().any(|trade|
-                    trade.transaction_ms > ms || trade.record_sequence > sequence))
             || self.response_levels.iter().any(|level| !level.finite())
             || self.moments.triangular.iter().flatten()
                 .chain(self.moments.transformed.iter().flatten())
@@ -2613,5 +2532,74 @@ mod identified_service_tests {
             IdentifiedEvent::Break,
         ]);
         assert_eq!(impacts.moves_placed_through_ms, None);
+    }
+}
+
+#[cfg(test)]
+mod receipt_forgetting_tests {
+    use super::{MarkReceiptPair, ReceiptCopy, ReceiptForgetting};
+
+    fn pair(index: u64, seconds: u64, mark: i128) -> MarkReceiptPair {
+        MarkReceiptPair {
+            sequences: [2 * index + 1, 2 * index + 2],
+            receive_ns: [index * 10_000_000_000, index * 10_000_000_000 + seconds * 1_000_000_000],
+            exact_atoms: [mark, mark],
+            closing_bbo_atoms: Some([99, 101]),
+        }
+    }
+
+    /// One pair is scored by the law before it (none yet: no label) and
+    /// then joins every copy: the published statistics hold it whole.
+    #[test]
+    fn a_pair_joins_the_statistics_after_its_score() {
+        let scale = 10_i128.pow(u32::from(mm_core::facts::MARK_EXACT_SCALE));
+        let mut forgetting = ReceiptForgetting::default();
+        assert!(forgetting.statistics().is_none());
+        assert!(forgetting.copies[0].label(1.0, Some(0)).is_none());
+        forgetting.observe(&pair(0, 2, 100 * scale)).unwrap();
+        let statistics = forgetting.statistics().unwrap();
+        assert_eq!((statistics.weight, statistics.seconds, statistics.through_sequence), (1.0, 2.0, 2));
+        assert_eq!(statistics.bases, vec![(0, 1.0)]);
+        // The next pair is scored by the law holding the first.
+        let (_, _, loss) = forgetting.copies[0].label(2.0, Some(0)).unwrap();
+        assert!((loss(0.0) - (-(0.5f64).ln() + 0.5 * 2.0)).abs() < 1e-12);
+    }
+
+    /// The statistics hold one entry per basis, whatever the number of
+    /// pairs; a basis whose weight falls below the rounding of the pairs'
+    /// weight leaves.
+    #[test]
+    fn the_statistics_are_bounded_by_their_bases() {
+        let scale = 10_i128.pow(u32::from(mm_core::facts::MARK_EXACT_SCALE));
+        let mut forgetting = ReceiptForgetting::default();
+        for index in 0..1000 {
+            forgetting.observe(&pair(index, 1, (100 + i128::from(index % 2 == 0)) * scale)).unwrap();
+        }
+        let statistics = forgetting.statistics().unwrap();
+        assert_eq!(statistics.bases.len(), 2);
+        assert!((statistics.weight - statistics.bases.iter().map(|(_, weight)| weight).sum::<f64>()).abs() < 1e-9);
+        let mut copy = ReceiptCopy::default();
+        copy.add(1.0, Some(0));
+        copy.add(1.0, Some(2 * scale));
+        copy.bases[0].1.value = f64::EPSILON * 0.5;
+        copy.discount(1.0, 0.0);
+        assert_eq!(copy.bases.len(), 1);
+    }
+
+    /// Without forgetting, a thousand distinct exact Marks within three
+    /// atoms of the mid give at most the seven whole-atom bases of
+    /// 2M − (bid + ask) ∈ [0, 6) atoms (`mark_risk::quantized_basis`).
+    #[test]
+    fn the_bases_are_bounded_by_their_atom_range() {
+        let scale = 10_i128.pow(u32::from(mm_core::facts::MARK_EXACT_SCALE));
+        let mut forgetting = ReceiptForgetting::default();
+        for index in 0..1000_u64 {
+            let mark = 100 * scale + i128::from(index) * 3 * scale / 1000 + 7;
+            forgetting.observe(&pair(index, 1, mark)).unwrap();
+        }
+        let statistics = forgetting.statistics().unwrap();
+        statistics.validate(u64::MAX).unwrap();
+        assert!(statistics.bases.len() <= 7, "{}", statistics.bases.len());
+        assert!(statistics.bases.iter().all(|(basis, _)| basis.rem_euclid(scale) == 0 && (0..=6 * scale).contains(basis)));
     }
 }

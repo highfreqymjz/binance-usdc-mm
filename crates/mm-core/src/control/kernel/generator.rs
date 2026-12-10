@@ -462,8 +462,16 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
         Some([bid, ask]) => ((bid as f64 + ask as f64) / (2.0 * tick), [bid as f64 / tick, ask as f64 / tick]),
         None => (0.0, [0.0; 2]),
     };
+    // The Mark read at half atoms, rounded up: the resolution the forward
+    // Mark law keeps (`mark_risk::quantized_basis`), so its quantization
+    // leaves the feature unchanged.
     let basis = match (core.official_mark_exact_atoms, core.economic_bbo_atoms) {
-        (Some(mark), Some(_)) => mark as f64 / 10f64.powi(i32::from(crate::facts::MARK_EXACT_SCALE)) / tick - x,
+        (Some(mark), Some(_)) => {
+            let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
+            let twice = mark.checked_mul(2).ok_or("Official Mark overflow")?;
+            let halves = twice.div_euclid(scale) + i128::from(twice.rem_euclid(scale) != 0);
+            halves as f64 / 2.0 / tick - x
+        }
         _ => 0.0,
     };
     let mut out = [0.0; FEATURES];
@@ -2181,6 +2189,46 @@ pub(crate) mod tests {
             reduce: None,
         };
         ModelState { core, phase: [0; 2] }
+    }
+
+    /// The forward Mark law's whole-atom bases (`mark_risk::quantized_basis`)
+    /// leave the margin's Mark and the basis feature as they are, bit for
+    /// bit, at either parity of the BBO sum and for bases on and between
+    /// atoms of either sign.
+    #[test]
+    fn quantized_bases_keep_the_margin_and_the_basis_feature() {
+        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0..4000 {
+            let bid = 1000 + (next() % 7) as i64;
+            let bbo = [bid, bid + 1 + (next() % 4) as i64];
+            let mid = i128::from(bbo[0] + bbo[1]) * scale;
+            // An exact Mark within ten atoms of the mid, on and between atoms.
+            let offsets = [0, 1, scale / 2, scale - 1, scale / 2 + 1, scale / 3];
+            let sign = if trial % 2 == 0 { 1 } else { -1 };
+            let mark = mid / 2 + sign * ((i128::from((next() % 10) as u8)) * scale + offsets[trial % offsets.len()]);
+            let raw = 2 * mark - mid;
+            let quantized = crate::control::mark_risk::quantized_basis(raw).unwrap();
+            assert_eq!(quantized.rem_euclid(scale), 0);
+            assert!(quantized >= raw && quantized - raw < scale);
+            let at = |exact: i128| {
+                let mut state = base();
+                state.core.economic_bbo_atoms = Some(bbo);
+                state.core.official_mark_exact_atoms = Some(exact);
+                state
+            };
+            assert_eq!((mid + quantized) % 2, 0);
+            let (exact, forward) = (at(mark), at((mid + quantized) / 2));
+            assert_eq!(margin_mark_atoms(&exact.core).unwrap(), margin_mark_atoms(&forward.core).unwrap(), "trial {trial}");
+            let (a, b) = (features(&exact, 1).unwrap(), features(&forward, 1).unwrap());
+            assert_eq!(a[axis::BASIS].to_bits(), b[axis::BASIS].to_bits(), "trial {trial}");
+        }
     }
 
     pub(crate) fn order(id: u64, price_ticks: i64, remaining: u64) -> joint_fill::Order {
