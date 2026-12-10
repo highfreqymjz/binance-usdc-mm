@@ -549,9 +549,17 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
 ///
 /// with its limits at q = Q (the difference quotient → s e^{−Qs}), q = 0
 /// ((Qs − 1 + e^{−Qs})/Q²) and Q = 0 (a parent that never leaves: entries
-/// spread evenly over the horizon). The leaf itself is a parent like any
-/// other, at its own departure; a real self-loop that leaves the state
-/// unchanged is no arrival. Without a horizon the weights are the leading
+/// spread evenly over the horizon). The parents are the other leaves: a
+/// point's successor inside its own leaf is no arrival (its flux, reward,
+/// fills, risk and reaction stay in the row as the self-loop increment).
+/// Taking the leaf as its own parent would make the integration points
+/// the leaf's whole internal reachable closure: a coarse leaf spans
+/// unbounded coordinates (the mid, the spread, the displayed lots), so that
+/// closure is the micro chain itself and never ends; the first-order
+/// entered stay is a weighting of entries, not an occupation measure whose
+/// recursion converges. What the internal drift does to the values is the
+/// residual the refinement measures and splits (`refine::propose`, §4.2
+/// step 3). Without a horizon the weights are the leading
 /// term as s → ∞ by growth order (`stay_weights`). The parent is taken at
 /// its own departure, once per pass (a first-order weighting, §4.2), not
 /// times its occupation.
@@ -625,8 +633,7 @@ impl Integration {
 /// (1/s) entered from a parent of departure Q (1/s), per unit flux φ
 /// (`Leaf`): ∫_0^s e^{−Qt}(1 − e^{−q(s−t)})/q dt, continuous in Q down to
 /// a parent that never leaves (Q = 0: entries spread evenly over the
-/// horizon). The leaf itself is a parent like any other, at its own
-/// departure. Below √ε of the dimensionless rates the first-order limits
+/// horizon). Its parents are the other leaves (`Leaf`). Below √ε of the dimensionless rates the first-order limits
 /// are used (their truncation is below the rounding of the closed forms).
 pub(crate) fn entered_stay(q: f64, parent: f64, seconds: f64) -> Result<f64> {
     if !(q.is_finite() && q >= 0.0 && parent.is_finite() && parent >= 0.0 && seconds.is_finite() && seconds > 0.0) {
@@ -849,7 +856,7 @@ impl Leaf {
     }
 
     /// The row's integration: the exposure points, or the arrival flux by
-    /// parent with the parent's departure (the leaf itself: None).
+    /// parent (another leaf) with the parent's departure.
     pub(crate) fn integration(&self) -> Integration {
         if !self.exposure.is_empty() {
             return Integration::Stay(self.exposure.clone());
@@ -1718,7 +1725,8 @@ fn point_row(
             }
             // A real self-loop that leaves the state unchanged is no arrival.
             let record = target < STOPPED && successor.state != *state && match reach {
-                Reach::Expand => representatives.leaves[target].exposure.is_empty(),
+                // Only arrivals into another leaf become its points (`Leaf`).
+                Reach::Expand => target != index && representatives.leaves[target].exposure.is_empty(),
                 Reach::Closed => false,
                 Reach::Record => true,
             };
@@ -1939,7 +1947,8 @@ pub(crate) fn build_rows(
             continue;
         }
         let refused = work.refusals();
-        let row = match leaf_row(representatives, index, &points, law, policy, economics, counting, work, Reach::Expand) {
+        let row = leaf_row(representatives, index, &points, law, policy, economics, counting, work, Reach::Expand);
+        let row = match row {
             Ok(row) => Ok(row),
             Err(_) if work.refused_since(refused) => {
                 work.recovered();
@@ -1962,16 +1971,16 @@ pub(crate) fn build_rows(
         let (no_outflow, no_flux) = (BTreeMap::new(), BTreeMap::new());
         let outflow = row.as_ref().map_or(&no_outflow, |row| &row.outflow);
         let tilt = row.as_ref().ok().and_then(|row| row.tilt.as_deref());
-        // The parent's departure Q, its row's rate of leaving the leaf;
-        // the leaf itself is a parent like any other. Its slope: the sum
-        // of the rate slopes off the diagonal.
+        // The parent's departure Q, its row's rate of leaving the leaf.
+        // Its slope: the sum of the rate slopes off the diagonal. A leaf
+        // is not its own parent (`Leaf`).
         let parent_departure = row.as_ref().map_or(0.0, |row| row.entries.values().map(|(rate, _)| rate).sum::<f64>());
         let departure_tilt = tilt.map(|tilt| TiltSlope {
             slope: [0, 1].map(|side| tilt.entries.values().map(|by_side| by_side[side].0).sum::<f64>()),
             scale: tilt.entries.values().map(|by_side| by_side[0].0.abs().max(by_side[1].0.abs())).sum::<f64>(),
         });
         for target in 0..representatives.leaves.len() {
-            if !representatives.leaves[target].exposure.is_empty() {
+            if target == index || !representatives.leaves[target].exposure.is_empty() {
                 continue;
             }
             let sent = ParentArrivals {
