@@ -339,7 +339,14 @@ impl PhaseLaw {
                 let mut candidate = current.clone();
                 candidate.remove(removed);
                 let Ok(phases) = Self::of(law, operation, Some(&candidate)) else { continue };
-                let score = phases.formation_score(&atoms, work)?;
+                // A merge that leaves an atom of its own data without
+                // density is no candidate, as one `of` refuses is not.
+                let refused = work.refusals();
+                let score = match phases.formation_score(&atoms, work) {
+                    Ok(score) => score,
+                    Err(reason) if work.refused_since(refused) => return Err(reason),
+                    Err(_) => continue,
+                };
                 if best.as_ref().is_none_or(|(top, _)| score > *top) {
                     best = Some((score, candidate));
                 }
@@ -352,23 +359,18 @@ impl PhaseLaw {
         Ok(family)
     }
 
-    /// The candidate (`candidates`, each a valid argument of `PhaseLaw::of`)
-    /// that predicts `samples` best — commands matured after the law was
-    /// formed — against the `incumbent` candidate: another replaces the
-    /// current choice only when its log score gain on the same samples,
-    /// Σ d_j, exceeds the standard error of that sum, √(n/(n − 1) Σ (d_j −
-    /// d̄)²) (an indistinguishable gain changes nothing). Candidates are
-    /// scored from the fewest phases up; one the work budget cannot score
-    /// ends the search with the choice so far. Returns the chosen index,
-    /// the gain of the last replacement over the choice it replaced, and its
-    /// standard error (0, 0 when the incumbent stands).
-    pub(crate) fn select(
+    /// The log score differences, sample by sample, of each candidate
+    /// (`candidates`, each a valid argument of `PhaseLaw::of`) against the
+    /// `incumbent` candidate on `samples` — commands matured after the law
+    /// was formed, each scored once under it. Candidates are scored from
+    /// the fewest phases up; one the work budget cannot score ends the
+    /// scoring with those done. Returns (candidate index, differences).
+    pub(crate) fn score_differences(
         law: &ConfirmationLatencyLaw, operation: CommandOperation, candidates: &[Option<Vec<f64>>],
         incumbent: usize, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(usize, f64, f64)> {
-        let base = Self::of(law, operation, candidates.get(incumbent).ok_or("no incumbent phase candidate")?.as_deref())?;
-        let mut best = (incumbent, base.sample_scores(samples, work)?);
-        let (mut gain, mut standard_error) = (0.0, 0.0);
+    ) -> Result<Vec<(usize, Vec<f64>)>> {
+        let base = Self::of(law, operation, candidates.get(incumbent).ok_or("no incumbent phase candidate")?.as_deref())?
+            .sample_scores(samples, work)?;
         let mut order: Vec<(usize, Self)> = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
             if index != incumbent {
@@ -376,6 +378,7 @@ impl PhaseLaw {
             }
         }
         order.sort_by_key(|(_, phases)| phases.phases.len());
+        let mut differences = Vec::new();
         for (index, phases) in order {
             let refused = work.refusals();
             let scores = match phases.sample_scores(samples, work) {
@@ -383,20 +386,9 @@ impl PhaseLaw {
                 Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             };
-            let differences: Vec<f64> = scores.iter().zip(&best.1).map(|(new, old)| new - old).collect();
-            let n = differences.len() as f64;
-            let sum: f64 = differences.iter().sum();
-            if differences.len() < 2 || !(sum > 0.0) {
-                continue;
-            }
-            let mean = sum / n;
-            let error = (n / (n - 1.0) * differences.iter().map(|d| (d - mean).powi(2)).sum::<f64>()).sqrt();
-            if sum > error {
-                (gain, standard_error) = (sum, error);
-                best = (index, scores);
-            }
+            differences.push((index, scores.iter().zip(&base).map(|(new, old)| new - old).collect()));
         }
-        Ok((best.0, gain, standard_error))
+        Ok(differences)
     }
 }
 
@@ -584,23 +576,27 @@ mod tests {
     }
 
     /// Answers that cluster at the first retained time favour the fine law
-    /// over the coarse incumbent by more than the gain's standard error;
-    /// the coarse law, as incumbent, is kept against itself.
+    /// over the coarse incumbent: the differences sum to the score gap, and
+    /// accumulated they establish the gain beyond its standard error.
     #[test]
     fn the_phase_count_follows_the_prospective_score() {
         let points = vec![point(0.01, 0.5, 0.009), point(0.02, 0.6, 0.015), point(0.05, 1.0, 0.03)];
         let law = law(points, None, 0.0);
         let samples: Vec<(f64, Option<usize>)> = (0..20).map(|i| (0.008 + 0.0001 * i as f64, Some(0))).collect();
         let candidates = [Some(vec![0.05]), None];
-        let (index, gain, standard_error) = PhaseLaw::select(&law, CommandOperation::Post, &candidates, 0, &samples, &mut usize::MAX.clone()).unwrap();
-        assert_eq!(index, 1);
-        assert!(gain > standard_error);
+        let differences = PhaseLaw::score_differences(&law, CommandOperation::Post, &candidates, 0, &samples, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(differences.len(), 1);
+        assert_eq!(differences[0].0, 1);
         let fine = PhaseLaw::of(&law, CommandOperation::Post, None).unwrap().log_score(&samples, &mut usize::MAX.clone()).unwrap();
         let coarse = PhaseLaw::of(&law, CommandOperation::Post, Some(&[0.05])).unwrap()
             .log_score(&samples, &mut usize::MAX.clone()).unwrap();
-        assert!((fine - coarse - gain).abs() < 1e-9);
-        let (kept, gain, _) = PhaseLaw::select(&law, CommandOperation::Post, &[Some(vec![0.05])], 0, &samples, &mut usize::MAX.clone()).unwrap();
-        assert_eq!((kept, gain), (0, 0.0));
+        assert!((fine - coarse - differences[0].1.iter().sum::<f64>()).abs() < 1e-9);
+        // Two formations' samples accumulate; one sample establishes nothing.
+        let mut gain = crate::control::model::ScoreGain::default();
+        gain.add(&differences[0].1[..1]);
+        assert!(!gain.established());
+        gain.add(&differences[0].1[1..]);
+        assert!(gain.established());
     }
 
     #[test]

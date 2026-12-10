@@ -1305,7 +1305,7 @@ pub struct ConfirmationLatencyLaw {
     /// (`kernel::phases::PhaseLaw::of`); None is every retained point of
     /// `answered`. The law's own nested breakpoints (`phase_family`) at the
     /// phase count chosen by prospective evidence and resource
-    /// (`select_phase_count`), never a fixed count (final design §2).
+    /// (`phase_score_differences`), never a fixed count (final design §2).
     pub phase_breakpoints: [Option<Vec<f64>>; 3],
     /// Post, Cancel, Amend: the evidence of that choice, None before a
     /// selection scored any sample.
@@ -1315,16 +1315,50 @@ pub struct ConfirmationLatencyLaw {
     pub formed_through_ns: u64,
 }
 
-/// The evidence of one phase-count choice (`select_phase_count`).
+/// The accumulated log score gain of one candidate phase count over the
+/// count in force (`kernel::phases::PhaseLaw::score_differences`), across formations,
+/// until the count in force changes: n, Σ d and Σ d².
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoreGain {
+    pub samples: u64,
+    pub sum: f64,
+    pub squares: f64,
+}
+
+impl ScoreGain {
+    pub fn add(&mut self, differences: &[f64]) {
+        self.samples = self.samples.saturating_add(differences.len() as u64);
+        self.sum += differences.iter().sum::<f64>();
+        self.squares += differences.iter().map(|d| d * d).sum::<f64>();
+    }
+
+    /// The standard error of the sum, √(n/(n − 1) Σ (d − d̄)²); None below
+    /// two samples.
+    pub fn standard_error(&self) -> Option<f64> {
+        let n = self.samples as f64;
+        (self.samples >= 2).then(|| (n / (n - 1.0) * (self.squares - self.sum * self.sum / n).max(0.0)).sqrt())
+    }
+
+    /// Whether the gain is positive beyond its standard error.
+    pub fn established(&self) -> bool {
+        self.standard_error().is_some_and(|error| self.sum > 0.0 && self.sum > error)
+    }
+}
+
+/// The evidence behind the phase count in force (the Learner's
+/// accumulated `kernel::phases::ScoreGain`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhaseSelection {
-    /// The breakpoint count chosen.
+    /// The breakpoint count in force.
     pub phases: usize,
-    /// The prospective commands scored.
+    /// The prospective commands scored since it came in force (or, at its
+    /// change, those that established it).
     pub samples: u64,
-    /// The log score gain of the last change over the count it replaced,
-    /// and its standard error (0, 0 when the count in force stood).
+    /// The largest accumulated log score gain of another count over it,
+    /// at least 0, and its standard error (0 below two samples); at a
+    /// change, the gain that established the new count.
     pub gain: f64,
     pub standard_error: f64,
 }
@@ -1363,23 +1397,22 @@ impl ConfirmationLatencyLaw {
         self.phase_breakpoints(operation).map_or(self.answered[Self::index(operation)].len(), <[f64]>::len)
     }
 
-    /// The phase count of `operation` that predicts `samples` — (age in s
-    /// of the observed answer, outcome 0 applied / 1 terminated / 2
-    /// rejected) or (age reached, None) for a censored command, matured
-    /// after this law was formed — best among the law's nested family
-    /// (`phase_family`), against the count it publishes: another count
-    /// replaces it only by a log score gain beyond its standard error
-    /// (`kernel::phases::PhaseLaw::select`), within `work`. Returns the
-    /// chosen count, the gain and its standard error.
-    pub fn select_phase_count(
+    /// The log score differences of every phase count of `operation`'s
+    /// nested family (`phase_family`) against the count this law publishes,
+    /// sample by sample, on `samples` — (age in s of the observed answer,
+    /// outcome 0 applied / 1 terminated / 2 rejected) or (age reached, None)
+    /// for a censored command, matured after this law was formed — within
+    /// `work` (`kernel::phases::PhaseLaw::score_differences`). Returns
+    /// (count, differences).
+    pub fn phase_score_differences(
         &self, operation: CommandOperation, samples: &[(f64, Option<usize>)],
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(usize, f64, f64)> {
+    ) -> Result<Vec<(usize, Vec<f64>)>> {
         let family = self.phase_family(operation, work)?;
         let candidates: Vec<Option<Vec<f64>>> = family.into_iter().map(Some).collect();
         let incumbent = self.phase_count(operation).clamp(1, candidates.len()) - 1;
-        let (chosen, gain, error) = crate::control::kernel::phases::PhaseLaw::select(self, operation, &candidates, incumbent, samples, work)?;
-        Ok((chosen + 1, gain, error))
+        let differences = crate::control::kernel::phases::PhaseLaw::score_differences(self, operation, &candidates, incumbent, samples, work)?;
+        Ok(differences.into_iter().map(|(index, differences)| (index + 1, differences)).collect())
     }
 
     /// sup |published − full-sample law| of Post, Cancel, Amend and the
@@ -1469,7 +1502,7 @@ impl ConfirmationLatencyLaw {
         {
             return Err("phase selection evidence is not a count and a score gain".into());
         }
-                for (breakpoints, points) in self.phase_breakpoints.iter().zip(&self.answered) {
+        for (breakpoints, points) in self.phase_breakpoints.iter().zip(&self.answered) {
             if let Some(times) = breakpoints
                 && (times.windows(2).any(|pair| pair[0] >= pair[1])
                     || times.iter().any(|time| !points.iter().any(|point| point.seconds == *time))
