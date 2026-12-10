@@ -168,6 +168,27 @@ pub(crate) struct AccountMargin {
     held_atoms: i64,
 }
 
+/// The quantity Core's disposal may reduce (final design §5.2): the
+/// position less every same-side quantity that can still execute (an own
+/// order, resting or in flight, with a command pending or not); an
+/// obligation on the opposite side refuses. `position` is signed and
+/// `obligations` are (side, quantity) with side +1 buys, −1 sells, all in
+/// one unit (Core: quantity atoms; the model's disposal: lots). The one
+/// rule of Core's `exit_reduce` and of the model's `DisposalPolicy`.
+pub(crate) fn disposal_available(
+    position: i64, obligations: impl IntoIterator<Item = (i64, i64)>,
+) -> std::result::Result<i64, &'static str> {
+    let side = -position.signum();
+    let mut available = position.checked_abs().ok_or("position_overflow")?;
+    for (obligation_side, quantity) in obligations {
+        if obligation_side != side {
+            return Err("own_order_on_opposite_side");
+        }
+        available = available.saturating_sub(quantity);
+    }
+    Ok(available)
+}
+
 /// A committed record: its journal sequence and the bytes it appended to
 /// the WAL (frame and payload), for the release's WAL growth (A4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,8 +208,37 @@ pub struct ReleaseSolve {
     pub(crate) partition: crate::control::condition::ConditionPartition,
 }
 
+/// A refresh's share of a pass's solver work (`State::release_from_facts`):
+/// charged to the pass and capped at `left` units.
+struct CappedWork<'a> {
+    inner: &'a mut dyn crate::control::inventory::SolverWork,
+    left: usize,
+}
+
+impl crate::control::inventory::SolverWork for CappedWork<'_> {
+    fn remaining(&self) -> usize {
+        self.left.min(self.inner.remaining())
+    }
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        self.left = self.left.checked_sub(amount)
+            .ok_or("solver resource exhausted: the refresh would cost more than the solve it refreshes")?;
+        self.inner.charge(amount)
+    }
+    fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
+        self.inner.reserve(additional_bytes)
+    }
+    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
+        self.inner.reserve_memory(additional_bytes)
+    }
+    fn time_left(&self) -> Option<std::time::Duration> {
+        self.inner.time_left()
+    }
+}
+
 /// The release in force, offered to the next solve for reuse (§6.2): the
-/// model it was solved for, its solve and its published table.
+/// active model of its snapshot (the model the live decision reads its
+/// table under; after a reuse, no longer the one the table was solved
+/// for), its solve and its published table.
 #[derive(Clone, Copy)]
 pub struct IncumbentRelease<'a> {
     pub model: &'a Model,
@@ -2625,22 +2675,11 @@ impl State {
     /// Construct the inventory boundary directly from authoritative facts.
     /// A settled, unfunded flat lattice has exactly zero future trading wealth,
     /// quadratic variation and Funding under its only admissible policy.
-    pub fn local_continuation_from_facts(
-        &self, model: &Model, now_ns: u64, through: &crate::control::model::Watermark,
-        inputs: crate::control::snapshot::ContinuationInputs,
-        started: std::time::Instant,
-        check_solver_resources: fn(usize) -> Result<()>,
-    ) -> Result<crate::control::snapshot::LocalContinuation> {
-        self.local_continuation_with_release(model, now_ns, through, inputs, started, check_solver_resources, None)
-            .map(|(continuation, _)| continuation)
-    }
-
-    /// `local_continuation_from_facts` with the release in force offered
-    /// for reuse (§6.2: `release_from_facts`), returning the solve the
-    /// continuation's table came from (None: the exact settled flat policy,
-    /// no release).
+    /// The release in force (`incumbent`) is offered for reuse (§6.2:
+    /// `release_from_facts`); returns the solve the continuation's table
+    /// came from (None: the exact settled flat policy, no release).
     #[allow(clippy::too_many_arguments)]
-    pub fn local_continuation_with_release(
+    pub fn local_continuation_from_facts(
         &self, model: &Model, now_ns: u64, through: &crate::control::model::Watermark,
         inputs: crate::control::snapshot::ContinuationInputs,
         started: std::time::Instant,
@@ -2944,8 +2983,8 @@ impl State {
             let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
-            let exposure = decide::exposure(&cut, &decision_law, &|_| Ok(()), work)?;
-            let comparisons = decide::comparisons(&cut, &decision_law, &|_| Ok(()), work)?;
+            let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
+            let comparisons = decide::comparisons(&cut, &decision_law, &|_, _| Ok(()), work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
@@ -2961,12 +3000,20 @@ impl State {
             let table = published.table(tick, constraints, partition, law.phases.clone())?;
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
-            let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), false, work)?;
+            let selection = decide::decide(&cut, &decision_law, &table, &|_, _| Ok(()), false, work)?;
             Ok((table, selection, law.chain.0.clone(), published))
         };
         // The release in force, reused when the new law provably changes no
-        // decision (module doc above).
+        // decision and the table values every state this cut's plans reach
+        // (module doc above). Its rows stay resident through this pass.
         if let Some(incumbent) = incumbent {
+            work.reserve_memory(usize::try_from(incumbent.solve.published.heap_bytes()).unwrap_or(usize::MAX))?;
+            // The refresh may cost at most what the solve it refreshes took
+            // (`ReleasedPiece::solve_work`), so a failed refresh leaves a
+            // new solve at least the rest of the pass's budget.
+            let allowance = usize::try_from(incumbent.table.reduction_summary().actual_solve_work).unwrap_or(usize::MAX);
+            let mut refresh_work = CappedWork { inner: &mut *work, left: allowance };
+            let work: &mut dyn crate::control::inventory::SolverWork = &mut refresh_work;
             let unchanged = (|| -> Result<Option<bool>> {
                 let partition = &incumbent.solve.partition;
                 let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
@@ -2991,19 +3038,31 @@ impl State {
                     },
                     constraints,
                 };
-                let exposure = decide::exposure(&cut, &new_law, &|_| Ok(()), work)?;
-                let comparisons = decide::comparisons(&cut, &new_law, &|_| Ok(()), work)?;
+                // Coverage: every state a legal plan of this cut reaches
+                // under the law the live decision reads the table with has
+                // an available row; a state outside them needs a new solve
+                // (which adds it as an exposure point).
+                let exposure = decide::exposure(&cut, &old_law, &|_, _| Ok(()), work)?;
+                let reader = incumbent.table.reader(now_ns)?;
+                for (state, _) in &exposure {
+                    if reader.read(std::slice::from_ref(&(*state, 1.0))).is_err() {
+                        return Ok(None);
+                    }
+                }
+                // The refresh bounds the value change on the frozen
+                // representatives of the solve; it reads no exposure or
+                // comparison point.
                 let inputs = publication::ReleaseInputs {
                     law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                     exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                     funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
                     domain, reference: incumbent.table.reference_policy(),
-                    comparisons: &comparisons.points,
+                    comparisons: &[],
                 };
                 let Some(evidence) = incumbent.solve.published.refresh_evidence(&inputs, now_ns, work)? else {
                     return Ok(None);
                 };
-                let Some(candidates) = decide::refresh_candidates(&cut, &old_law, &new_law, incumbent.table, &|_| Ok(()), work)? else {
+                let Some(candidates) = decide::refresh_candidates(&cut, &old_law, &new_law, incumbent.table, &|_, _| Ok(()), work)? else {
                     return Ok(None);
                 };
                 Ok(Some(!evidence.may_change(&candidates)))
@@ -3027,6 +3086,9 @@ impl State {
             work,
         )?;
         let (table, _, _, published) = solve(&partition, true, work)?;
+        // The new solve is resident beside the one in force until the
+        // Learner replaces it.
+        work.reserve_memory(usize::try_from(published.heap_bytes()).unwrap_or(usize::MAX))?;
         Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition }))
     }
 
@@ -3919,6 +3981,38 @@ impl State {
                     amend,
                 }))
             }).collect::<std::result::Result<Vec<_>, _>>()?,
+            // Protective reductions the Core holds unresolved (A3 #PendingReduce):
+            // unanswered Reduce commands and reduce-only orders still working.
+            reductions: {
+                let mut ids: std::collections::BTreeSet<u64> = self.pending_commands()
+                    .filter(|(_, intent)| matches!(intent.command.action, Action::Reduce { .. }))
+                    .map(|(id, _)| id).collect();
+                let unresolved = ids.clone();
+                ids.extend(self.active_orders().filter(|(_, managed)| managed.reduce_only).map(|(id, _)| *id));
+                ids.into_iter().map(|command_id| {
+                    let intent = self.commands.get(&command_id)
+                        .ok_or("a working reduce-only order has no Core Reduce command")?;
+                    let Action::Reduce { side, lots, limit } = intent.command.action else {
+                        return Err("a reduce-only order's command is not a Reduce");
+                    };
+                    // Whole lots or an error, never a truncation.
+                    let whole = |atoms: i64| if atoms % units.lot == 0 {
+                        Ok(atoms / units.lot)
+                    } else {
+                        Err("a reduction's filled quantity is not whole lots")
+                    };
+                    let booked = self.orders.get(&command_id).map_or(0, |managed| managed.order.filled);
+                    let unbooked = self.unsettled_terminal_ids().contains(&command_id)
+                        .then(|| self.terminal_reports.get(&command_id)).flatten()
+                        .map(|report| whole(report.filled - booked)).transpose()?;
+                    Ok(crate::control::select::PendingReduce {
+                        command_id, side, lots, limit_ticks: limit,
+                        attempted_ns: intent.attempted_ns, sent_ns: intent.sent_ns,
+                        booked_filled_lots: whole(booked)?, unbooked_filled_lots: unbooked,
+                        resolved: !unresolved.contains(&command_id),
+                    })
+                }).collect::<std::result::Result<Vec<_>, _>>()?
+            },
             reachable_inventory_lots: [low / units.lot, high / units.lot],
             own_price_bounds: account.obligations.values().flat_map(|order| {
                 order.prices.iter().map(|price| (order.side as i8, price / units.tick))
@@ -4113,7 +4207,7 @@ impl State {
             let review_ns = self.market_applicable_until_ns(model).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
-                |plan, review_ns| {
+                |plan, review_ns, _work| {
                     if plan.commands.is_empty() {
                         return Err("live plan has no executable command".into());
                     }
@@ -6082,18 +6176,14 @@ impl State {
         }
         let position = self.ledger.position;
         let side = -position.signum();
-        let mut available = position.checked_abs().ok_or("position_overflow")?;
         if self.has_unsettled_terminal_reports() {
             return Err("terminal_execution_unreconciled");
         }
         let obligations = self.execution_obligations().map_err(|_| "execution_obligations_unknown")?;
-        for order in obligations.values() {
-            if order.side != side {
-                return Err("own_order_on_opposite_side");
-            }
-            let reserved = i64::try_from(order.size).map_err(|_| "execution_quantity_overflow")?;
-            available = available.saturating_sub(reserved);
-        }
+        let obligations = obligations.values()
+            .map(|order| Ok((i64::from(order.side), i64::try_from(order.size).map_err(|_| "execution_quantity_overflow")?)))
+            .collect::<std::result::Result<Vec<_>, &'static str>>()?;
+        let available = disposal_available(position, obligations)?;
         crate::control::terminal::reduce_for_available(
             &self.config.contract, side as i8, available, || self.reduce_touch(now, side),
         )

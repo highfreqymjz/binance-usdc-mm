@@ -433,8 +433,8 @@ mod tests {
             solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
         };
         let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
-            model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()),
-        )?);
+            model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()), None,
+        )?.0);
         let snapshot = state.control_snapshot(model, std::sync::Arc::clone(&continuation), constraints, through)?;
         Ok((continuation, snapshot))
     }
