@@ -116,6 +116,12 @@ pub struct Status {
     /// CPU ns per queue filter entry the budget in force divides by (the
     /// probe's batch mean); None before a probe measured it.
     pub queue_filter_ns_per_entry: Option<f64>,
+    /// The P99 of the rest of an event's application (the last window of
+    /// `Stage::ApplyBesidesQueueFilter`), and the one-event time share the
+    /// filter gets from it: 5 ms less that P99, the whole 5 ms before it is
+    /// measured, None when nothing is left.
+    pub queue_filter_other_apply_p99_ns: Option<u64>,
+    pub queue_filter_share_ns: Option<u64>,
     /// Events whose queue filter budget refused an order's expansion
     /// (`ExecutionBelief::filter_refusals`): every one since this process
     /// started, counted per order as it rose at the Learner's budget
@@ -348,6 +354,8 @@ impl Lifecycle {
                 release_proposal_weights: None,
                 queue_filter_states_binding: 0,
                 queue_filter_ns_per_entry: None,
+                queue_filter_other_apply_p99_ns: None,
+                queue_filter_share_ns: None,
                 queue_filter_refusals: 0,
                 queue_filter_refusing_orders: 0,
                 release_enclosure: Vec::new(),
@@ -998,6 +1006,8 @@ impl Lifecycle {
         self.status.epoch = state.model_epoch;
         self.status.queue_filter_states_binding = resource_pressure::queue_filter_states_binding();
         self.status.queue_filter_ns_per_entry = resource_pressure::queue_filter_ns_per_unit();
+        self.status.queue_filter_other_apply_p99_ns = crate::runlog::apply_besides_queue_filter_p99_ns();
+        self.status.queue_filter_share_ns = resource_pressure::queue_filter_share_ns(self.status.queue_filter_other_apply_p99_ns);
         // At most a few orders are tracked: one pass, no allocation.
         self.status.queue_filter_refusals = resource_pressure::queue_filter_refusals();
         self.status.queue_filter_refusing_orders = state.execution.filter_refusals()

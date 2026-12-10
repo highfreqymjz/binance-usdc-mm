@@ -211,6 +211,32 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 | WS 往返 | `runtime.latency.latency_send_to_ack`（与 REST 混合） | ws-fapi 命令往返 |
 | enclosure 来源 | `runtime.release_reduction.readings[].enclosure` | 奖励区间包络来源 |
 
+### #408 目标机实测执行步骤（部署前向维护者报告用）
+
+本节是上面清单的执行顺序：在哪里跑、跑多久、读什么、判据依据。前提不变：维护者批准部署新实例之前，不登录东京主机、不启动实例、不连交易所；任何一步都不发试探单（最终规范「A0/A4 最快相容 Binance 连接」：目标机验收与授权后的真实命令校准分开）。没有普通经营授权时，只能在 Wait/保护状态下测，这类读数记 NotVerified，不记 PASS（#408 阶段一：不得以 Wait/Unknown 冒充性能）。
+
+**在哪里跑。** 只在东京主机上，跑批准部署的那一个新实例（Trader 内含 Learner，另有独立 Watchdog），不另起采集或记录服务。2 vCPU 突发型，内存约 1.9 GiB（最终规范 §7）。读数只用实例自己写的运行日志、状态快照、`model_lifecycle.json` 和学习状态文件；报告用 `mm-report.py RUN_DIR --out DIR --pack` 在测量结束后跑一次，只把 `DIR.tar.gz`（摘要和运行日志，不含 WAL）拷回本机分析。测量期间不反复跑报告，以免消耗 CPU 积分。
+
+**跑多久。** 同一实例连续运行，直到下面三个条件都满足（与清单的采样范围一致）；任一条件未满足就停在 NotVerified，不延长授权、不重启实例凑样本：
+1. 至少一个完整的交易所 Funding 周期（周期长度按当时合约的 `fundingIntervalHours`），并包含一次结算；
+2. 至少一次后台 Model+Value 发布及其安装（`control_renewals.install_count` ≥ 1）；
+3. 活跃时段与清淡时段各有覆盖；每个要报 P99 的分段至少约 100 个样本（`latency.*.records`），不足的写「样本不足」。
+
+**分步与读数。**
+
+| 步骤 | 何时 | 读什么 | 判据与依据 |
+|---|---|---|---|
+| 0. 身份绑定 | 启动时一次 | 源码 SHA、构建、配置、Model/Value 发布身份、WAL 水位（`mm-report.py` 的 `runtime.control_sha256`、`learning.trader.published_model_sha256`、`storage.core_wal_bytes`） | 缺任何一项，整份报告记 NotVerified（#408 阶段一「绑定源码/构建/配置/Model/Value/WAL」） |
+| 1. 冷启动队列过滤预算 | 启动后第一次 Learner 评估起 | `model_lifecycle.json` 的 `queue_filter_ns_per_entry`、`queue_filter_share_ns`、`queue_filter_other_apply_p99_ns`，已安装 Model 的 `queue_filter_budget`；`mm-report.py` 的 `learning.trader` 同名字段 | 预算形成之前所有队列律为 Unknown、不报价（#819），这段时间计入空档原因而不是性能。`queue_filter_other_apply_p99_ns` 测到之前份额是整个 5 ms；第一个含 `latency_apply_besides_queue_filter` 样本的运行日志窗口结束后，份额应收紧为 5 ms 减该 P99（#828、#840）。报告首个预算的形成时间和收紧前后的份额 |
+| 2. 稳态延迟 | 整个采样期 | `runtime.latency`：`latency_decision_cut_to_proposal`（含排队）、`latency_decision_compute`（纯计算）、`latency_session_apply`、`latency_apply_besides_queue_filter`、`latency_attempt_to_durable`（WAL），以及 #840 按协议拆开的 send→ACK 分段（ws-fapi 与 REST 各一） | committed cut→Diff P99 ≤ 5 ms（含排队）是唯一的硬判据（最终规范 §7 SLO、#408 阶段一）；其余分段单独报告分位数与样本数，不设门（§7「单独测纯计算、WAL、发送……」）。用户的 100 次只读 RTT 不证明命令延迟 |
+| 3. 资源 | 整个采样期 | `runtime.peak_rss_bytes`；状态快照 `rss_window_peak_bytes`、`memory_available_bytes`、`psi_memory_*`、`host_cpu_steal_ticks`/`host_cpu_total_ticks`；`mm-deploy.sh status` 的 cgroup CPU/内存事件 | 没有 OOM、没有 cgroup 上限事件。steal 份额持续偏高时停止测量（突发型主机的 CPU 积分会被耗尽，2026-11-26 和 12-02 都发生过），记 NotVerified |
+| 4. 后台发布与续发 | 至少一次发布 | `runtime.control_renewals`（`installs`、`wal_bytes_total`/`wal_bytes_max`、`solves`、`release_refreshes`）；`model_lifecycle.json` 的 `learning.reference`、`timings` | `handovers_after_end` 为 0 或给出原因；刷新沿用率 = `Reused` ÷ 全部刷新；WAL 增长率乘以运行时长在磁盘余量之内 |
+| 5. 枚举与约化 | 整个采样期 | `scan_*` 计数、`runtime.release_reduction.readings[]`（`reduced_work_share`、`structural_error_max`、`refusals`、`enclosure`） | 只记录：约化只在实测有净收益且原方程误差在预算内时启用（§5.0）；包络主要来自一行宽奖励区间时交负责人判断 |
+| 6. 覆盖、删失、拒绝 | 整个采样期 | `runtime.operating_quotes`（两个分母的可估覆盖、八类无报价原因）、`learning.censoring`、`learning.trader.queue_filter_refusals`/`queue_filter_states_binding`、`learning.fill_forecasts` | 只记录，不设固定在簿率门（#408 阶段二才看经营结果）；队列过滤拒绝持续出现、删失或 Unknown 占比偏高时，按清单各行交对应负责人 |
+| 7. perf（可选） | 稳态中、steal 正常时 | `timeout 30 perf record -F 99 -g -p <pid>`，每次后 `pgrep -x perf` | 不在主机上跑 `perf report`；只在某一分段 P99 超出 SLO、需要定位时才做 |
+
+**向维护者报告。** 每一行写 PASS / FAIL / NotVerified 和对应读数（附样本数、采样时段、SHA 绑定）；只有第 2 步的 cut→Diff P99 有 PASS/FAIL，其余行为「记录」或 NotVerified。报告在部署前（本节内容）与测量后各发一次，测量后的报告附 `DIR.tar.gz`。
+
 ## 新实例一次性部署清单（新实例、新 WAL）
 
 旧生产版本切换到 R4 按 SYSTEM_INVARIANTS §5 一次性执行。旧实例关账留档，新实例用空目录、新 Core WAL 和核对后的实际事实启动。旧 WAL、检查点、学习状态及控制快照独立留存，生产代码退役旧格式兼容读取。同版 R4 重启和 Watchdog 接管/交还从同版检查点及必要 WAL 恢复。实际资金、杠杆/保证金、经营期限及已有亏损责任按当前签署授权核对，责任或额度有任何未核清即停止放行。
