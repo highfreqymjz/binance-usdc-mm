@@ -2,6 +2,9 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本轮基线为 `95e1f1bc057b9b0da5aed0a37ad3f6fb7f364d6a`，下面的更新为未提交工作树代码。按维护者要求，本轮未运行测试或编译。源码接线核对与 `git diff --check` 已执行，不能据此认定构建、数学验收或目标机性能通过。所有工作包仍为 NotVerified。
 
+## 最终收尾交接（未验收）
+执行 [最终规范收尾](FINAL_SYSTEM_DESIGN.md#r4-最终收尾最快相容通信与机会覆盖)，保留当前 PR 工作，A0/A7 先确保完整 check/test 及已知正 B 真实端到端；A0/A4 并行 ws-fapi 普通命令接管、REST 调用清单及流核验，A3 精确断点/优先搜索，A1/A6 联合信念/尾部/服务和价格校准，A2 完成参考/Schur/兼容增量价值，A5/A0 终端与授权责任。按依赖合并，#411 清理旧普通 REST 发送与无消费者代码，#408 运行完整测试和目标机测量；不设独立统计任务、不未经批准实际发单。新增要求均 NotVerified，用户只读 RTT 不是下单性能证据。历史状态记录不覆盖本段。
+
 ## 并行交接（2026-12-10，main `b18be391`）
 八个工作包各有独立 worktree 与文件所有权；子会话只开 PR，负责人独立审查后合并，每次合并后 `cargo check --workspace --all-features --all-targets`（不运行测试，包括单个 rig 测试）。所有权：`control/execution.rs`（唯一 FIFO 原语）、`control/kernel/phases.rs`、`control/model.rs` 与测试夹具归 A6 公共；η 唯一原语 `learning::{ForgettingRate,trust_region_step}` 归 A6 私有；§5.4 计数/签名块唯一原语 `kernel/moments.rs` 归 A1；generator.rs 的 Observable 块与 `ahead_bound` 归 A0。快照 schema 号在合并时取 main+1（当前 105）。审查报告：`~/Projects/mm-r3-work/r4-reviews/`。
 - 已合并：约 76 个 R4 PR，最近一批 #766 #768 #771（处置槽：同侧撤单在途时仍可按 Core 规则发 Reduce）、#797（heap_bytes）、#800（在途 Amend 的成交在回报前不可见，§4.3）、#718（η 曲率累计）、#785（证据驱动刷新候选）、#789（约化拒绝缓存按掩码与段长为键）、#792 #794 #796。
