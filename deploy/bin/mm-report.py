@@ -299,6 +299,23 @@ def forecast_summary(control):
     return out
 
 
+def public_service_summary(public):
+    """The public FIFO service layer's learner (public-learner.json
+    public_service): its strength, forgetting and blocks, the identified
+    services refused, and the lone prints at the resting best whose
+    millisecond had no quote (not identified, never counted as zero service).
+    Records only."""
+    service = public.get("public_service") if isinstance(public, dict) else None
+    if not isinstance(service, dict):
+        return None
+    out = {name: service.get(name) for name in (
+        "strength", "forgetting_per_second", "scored_blocks", "unscorable_blocks", "dropped_blocks",
+        "refused_blocks", "forward_log_score", "identified_services_refused", "identified_without_quote")}
+    cells = service.get("cells")
+    out["cells"] = len(cells) if isinstance(cells, list) else None
+    return out
+
+
 def learning_summary(run):
     lifecycle = read_json(os.path.join(run, "model_lifecycle.json"), {}) or {}
     control = read_json(os.path.join(run, "control-learner.json"))
@@ -323,6 +340,7 @@ def learning_summary(run):
                                    "statistics_began_without_history", "last_refusal")),
         "public": worker(public, ("collected_records", "parameter_publications", "fit_running", "last_refusal")),
         "fill_forecasts": forecast_summary(control),
+        "public_service": public_service_summary(public),
         "trader": {field: lifecycle.get(field) for field in (
             "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",
             "installs", "control_installs", "publication_lag_records", "last_control_cut_to_install_ns",
