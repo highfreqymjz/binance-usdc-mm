@@ -198,7 +198,7 @@ impl TiltScratch {
             self.statistics.try_reserve_exact(marks),
             self.groups.try_reserve_exact(marks),
         ] {
-            reserved.map_err(|_| "solver resource exhausted: tilt slopes")?;
+            reserved.map_err(|_| super::inventory::allocation_refused(work, "solver resource exhausted: tilt slopes"))?;
         }
         Ok(())
     }
@@ -401,6 +401,10 @@ fn solve(
         match build_rows(&mut representatives, law, &Held, economics, Some(counting.with_tilt_response()), work) {
             Ok(built) => rows = Some(built),
             Err(_) if work.refused_since(refused) => response_refusal = Some(decline(work, refused)),
+            // An error only the response meets: the rows without it.
+            Err(error) if error.starts_with(super::kernel::generator::TILT_RESPONSE_ERROR) => {
+                response_refusal = Some(ForecastRefusal::Law);
+            }
             Err(error) => return Err(error),
         }
     }

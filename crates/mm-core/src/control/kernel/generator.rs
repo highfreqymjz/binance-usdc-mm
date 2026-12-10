@@ -1423,6 +1423,15 @@ fn unknown(error: &str) -> bool {
     error.starts_with("Unknown")
 }
 
+/// The prefix of an error only the tilt response meets (`Counting::
+/// tilt_response`): the rows without it may still be built (the fill
+/// forecast forms its moments without the response, `forecast::solve`).
+pub(crate) const TILT_RESPONSE_ERROR: &str = "tilt response: ";
+
+fn response_error(error: impl std::fmt::Display) -> String {
+    format!("{TILT_RESPONSE_ERROR}{error}")
+}
+
 /// How a row build treats successors outside the current leaves and
 /// which successor points it records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1615,7 +1624,7 @@ fn point_row(
         if let Some(tilt) = law.fill_tilt()
             && tilt.tick_atoms != economics.tick_atoms
         {
-            return Err("the law's fill price tilt is in another tick".into());
+            return Err(response_error("the law's fill price tilt is in another tick"));
         }
         scratch.admit(events.iter().map(|event| event.marks.len()).max().unwrap_or(0), work)?;
         row.tilt = Some(Box::default());
@@ -1635,7 +1644,7 @@ fn point_row(
         if respond {
             // ∂p_θ(m)/∂θ_s of the event's (already tilted) marks: the same
             // grouping and statistic the tilt applies.
-            crate::control::forecast::tilt_slopes(state, &event.marks, economics.tick_atoms, scratch)?;
+            crate::control::forecast::tilt_slopes(state, &event.marks, economics.tick_atoms, scratch).map_err(response_error)?;
         }
         for (position, mark) in event.marks.iter().enumerate() {
             let flux = event.rate * mark.probability;
@@ -1748,10 +1757,13 @@ pub(crate) fn leaf_row(
     };
     if given.iter().chain(arrivals.iter().flatten().flatten().flat_map(|arrival| [&arrival.flux, &arrival.departure]))
         .any(|value| !(value.is_finite() && *value >= 0.0))
-        || arrivals.iter().flatten().flatten().flat_map(|arrival| arrival.flux_tilt.iter().chain(&arrival.departure_tilt))
-            .any(|value| !value.is_finite())
     {
         return Err("invalid integration weight".into());
+    }
+    if arrivals.iter().flatten().flatten().flat_map(|arrival| arrival.flux_tilt.iter().chain(&arrival.departure_tilt))
+        .any(|value| !value.is_finite())
+    {
+        return Err(response_error("invalid integration weight slope"));
     }
     reserve_solver_items::<LeafRow>(work, states.len())?;
     let mut rows = Vec::with_capacity(states.len());
@@ -1773,7 +1785,7 @@ pub(crate) fn leaf_row(
             // points' own departures.
             let slopes = if respond {
                 let departure_tilt: Vec<[f64; 2]> = rows.iter().map(|row| row.tilt.as_ref().map_or([0.0; 2], |tilt| tilt.departure)).collect();
-                stay_weight_slopes(arrivals, &departure, &departure_tilt, representatives.horizon_seconds)?
+                stay_weight_slopes(arrivals, &departure, &departure_tilt, representatives.horizon_seconds).map_err(response_error)?
             } else {
                 Vec::new()
             };
@@ -1789,7 +1801,7 @@ pub(crate) fn leaf_row(
     // ∂(ω_z/W) = (∂ω_z − (ω_z/W) ∂W)/W.
     let total_slope: [f64; 2] = [0, 1].map(|side| weight_slopes.iter().map(|slope| slope[side]).sum::<f64>());
     if total_slope.iter().chain(weight_slopes.iter().flatten()).any(|value| !value.is_finite()) {
-        return Err("stay weight slope is not finite".into());
+        return Err(response_error("stay weight slope is not finite"));
     }
     let mut row = LeafRow::empty();
     if respond {
@@ -2030,7 +2042,7 @@ pub(crate) fn build_rows(
                 for side in 0..2 {
                     let (rate, increment) = by_side[side];
                     if !(rate.is_finite() && increment.is_finite()) {
-                        return Err("generator tilt response is not finite".into());
+                        return Err(response_error("generator tilt response is not finite"));
                     }
                     response[side].rate.column.push(target);
                     response[side].rate.value.push(rate);
@@ -2041,7 +2053,7 @@ pub(crate) fn build_rows(
             }
         }
         if tilt_entries.keys().any(|target| rows.column[rows.row_start[rows.row_start.len() - 1]..].binary_search(target).is_err()) {
-            return Err("a tilt response reaches a target the row does not".into());
+            return Err(response_error("a tilt response reaches a target the row does not"));
         }
         rows.row_start.push(rows.column.len());
         rows.diagonal.push(-departure);
