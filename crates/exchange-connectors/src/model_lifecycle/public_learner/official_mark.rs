@@ -609,6 +609,40 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// observed: the state each of its trades arrives in. Transient.
     #[serde(skip)]
     features_before: Option<Vec<f64>>,
+    /// Identified touch services formed since the last drain
+    /// (`drain_identified_services`), in node order. Transient: bounded by
+    /// the drain cycle, each record admitted only if its allocation
+    /// succeeds; a refused allocation is counted, never silently lost.
+    #[serde(skip)]
+    identified_services: Vec<IdentifiedService>,
+    #[serde(skip)]
+    identified_services_refused: u64,
+}
+
+/// One aggregate trade that alone formed its quote node, at the resting
+/// best, with that best unchanged and the touch quantities observed on both
+/// sides of the node: the venue's own service of the resting touch queue,
+/// identified without allocation or inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::model_lifecycle) struct IdentifiedService {
+    /// Exchange transaction time, ms.
+    pub transaction_ms: u64,
+    /// Local receipt time of the trade, ns.
+    pub receive_ns: u64,
+    /// The resting side served: 0 the bids (a seller), 1 the asks (a buyer).
+    pub resting_side: usize,
+    /// The resting best, unchanged through the node, in price ticks.
+    pub price_ticks: i64,
+    /// Ordinary-order quantity of the print (`nq`) in whole contract lots
+    /// (venue quantity atoms ÷ lot, the same lots the Hawkes classes use).
+    pub ordinary_lots: i64,
+    /// All of the print, RPI included (`q`), in whole contract lots. Not
+    /// the visible queue's depletion: that is the touch quantities below.
+    pub total_lots: i64,
+    /// The resting side's BookTicker quantity before and at the node, in
+    /// quantity atoms as the venue published them.
+    pub touch_before_atoms: i64,
+    pub touch_after_atoms: i64,
 }
 
 /// The first three fields retain the checkpoint's (ms, bid, ask) layout.
@@ -791,6 +825,39 @@ struct OpenTrade {
 }
 
 impl TradeImpacts {
+    /// The identified services formed since the previous call, in order;
+    /// the buffer is emptied.
+    pub(in crate::model_lifecycle) fn drain_identified_services(&mut self) -> Vec<IdentifiedService> {
+        std::mem::take(&mut self.identified_services)
+    }
+
+    /// Identified services whose record could not be allocated since the
+    /// checkpoint was loaded: a coverage gap for the consumer.
+    pub(in crate::model_lifecycle) fn identified_services_refused(&self) -> u64 {
+        self.identified_services_refused
+    }
+
+    /// Record `trade` when it alone formed its node at the resting best,
+    /// the best unchanged and the touch quantities observed before and at.
+    fn record_identified_service(&mut self, trade: &OpenTrade, before: TouchQuote, at: TouchQuote) {
+        let Some((total_lots, Some(ordinary_lots), price)) = trade.aligned_quantities else { return };
+        let side = trade.side;
+        let (best_before, best_at) = if side == 0 { (before.1, at.1) } else { (before.2, at.2) };
+        let (Some(quantities_before), Some(quantities_at)) = (before.3, at.3) else { return };
+        if side > 1 || price != best_before || best_at != best_before {
+            return;
+        }
+        if self.identified_services.try_reserve(1).is_err() {
+            self.identified_services_refused = self.identified_services_refused.saturating_add(1);
+            return;
+        }
+        self.identified_services.push(IdentifiedService {
+            transaction_ms: trade.ms, receive_ns: trade.receive_ns, resting_side: side, price_ticks: best_before,
+            ordinary_lots, total_lots,
+            touch_before_atoms: quantities_before[side], touch_after_atoms: quantities_at[side],
+        });
+    }
+
     fn joint_sum(&mut self, trade: OpenTrade) -> Option<&mut JointTradeSum> {
         let total = trade.total_category?;
         let classes = &mut self.joint_sums[trade.side];
@@ -1085,6 +1152,7 @@ impl TradeImpacts {
                 }
             }
             if let [trade] = node.as_slice() {
+                self.record_identified_service(trade, before, at);
                 let weight = trade.joint_weight;
                 let jump = Self::mid_jump(before, at);
                 if let Some(class) = self.joint_sum(*trade)
@@ -1769,6 +1837,17 @@ impl Learning {
         &self.trade_impacts
     }
 
+    /// The identified touch services since the previous call, in node order
+    /// (`TradeImpacts::drain_identified_services`).
+    pub(in crate::model_lifecycle) fn drain_identified_services(&mut self) -> Vec<IdentifiedService> {
+        self.trade_impacts.drain_identified_services()
+    }
+
+    /// Identified services refused an allocation since the checkpoint load.
+    pub(in crate::model_lifecycle) fn identified_services_refused(&self) -> u64 {
+        self.trade_impacts.identified_services_refused()
+    }
+
     /// The prospective scores of the response under the law
     /// `market_parameters_sha256`, by interval length; empty before its
     /// first scored interval.
@@ -2249,4 +2328,47 @@ fn coordinates_for_market(
     let result = [features[0], features[1], features[2], channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?];
     if result.iter().any(|x| !x.is_finite()) { return Err("Official Mark nonfinite public coordinates".into()); }
     Ok(result)
+}
+
+#[cfg(test)]
+mod identified_service_tests {
+    use super::{IdentifiedService, OpenTrade, TouchQuote, TradeImpacts};
+
+    fn trade(side: usize, quantities: Option<(i64, Option<i64>, i64)>) -> OpenTrade {
+        OpenTrade {
+            side, category: Some(0), total_category: Some(0), aligned_quantities: quantities,
+            joint_weight: 1.0, price: quantities.map_or(0, |(_, _, price)| price), ms: 7, receive_ns: 9,
+        }
+    }
+
+    /// A lone sell print of 3 (2 ordinary) at the bid 100, the bid still
+    /// 100 after it, touch quantities seen on both sides: identified. A
+    /// print off the touch, a moved best, a missing touch quantity or an
+    /// unknown ordinary quantity is not; drain hands records over once.
+    #[test]
+    fn only_a_lone_print_at_an_unchanged_touch_is_an_identified_service() {
+        let mut impacts = TradeImpacts::default();
+        let before = TouchQuote(5, 100, 102, Some([6, 4]), false);
+        let at = TouchQuote(7, 100, 102, Some([3, 4]), false);
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 100))), before, at);
+        // Off the touch, best moved, no touch quantity, no ordinary lots.
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 99))), before, at);
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 100))), before, TouchQuote(7, 99, 102, Some([5, 4]), false));
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 100))), TouchQuote(5, 100, 102, None, false), at);
+        impacts.record_identified_service(&trade(0, Some((3, None, 100))), before, at);
+        // A buyer lifting the unchanged ask 102.
+        impacts.record_identified_service(&trade(1, Some((1, Some(1), 102))), before, at);
+        assert_eq!(impacts.drain_identified_services(), vec![
+            IdentifiedService {
+                transaction_ms: 7, receive_ns: 9, resting_side: 0, price_ticks: 100, ordinary_lots: 2, total_lots: 3,
+                touch_before_atoms: 6, touch_after_atoms: 3,
+            },
+            IdentifiedService {
+                transaction_ms: 7, receive_ns: 9, resting_side: 1, price_ticks: 102, ordinary_lots: 1, total_lots: 1,
+                touch_before_atoms: 4, touch_after_atoms: 4,
+            },
+        ]);
+        assert!(impacts.drain_identified_services().is_empty());
+        assert_eq!(impacts.identified_services_refused(), 0);
+    }
 }
