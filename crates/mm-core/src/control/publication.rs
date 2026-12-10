@@ -454,6 +454,13 @@ pub struct ReductionSummary {
     pub actual_solve_work: u64,
     /// Unreduced pieces by refusal (`ReductionRefusal`, its variant name).
     pub refusals: std::collections::BTreeMap<String, usize>,
+    /// The largest effective value error of a released time node (§5.1:
+    /// its span bound on C V − returned values, tail plus rounding plus
+    /// carried input; what ε_num is formed from), and the largest
+    /// interpolation error between neighbouring nodes of a piece (USDC).
+    /// Read-only (#408 有效尾误差).
+    pub node_span_error_max: f64,
+    pub interpolation_error_max: f64,
 }
 
 impl ReleasedTable {
@@ -488,6 +495,10 @@ impl ReleasedTable {
         let mut out = ReductionSummary { pieces: self.pieces.len(), ..Default::default() };
         for piece in &self.pieces {
             out.actual_solve_work = out.actual_solve_work.saturating_add(piece.solve_work);
+            out.interpolation_error_max = out.interpolation_error_max.max(piece.interpolation_error);
+            for node in &piece.nodes {
+                out.node_span_error_max = out.node_span_error_max.max(node.span_error);
+            }
             match &piece.reduction {
                 super::value::ReductionOutcome::Used(report) => {
                     out.reduced_pieces += 1;

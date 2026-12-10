@@ -1,5 +1,5 @@
-//! The source the binary is built from (#408, R3 §17: every piece of
-//! evidence names its source): the git commit of the tree and whether that
+//! The source the binary is built from (#408; final design §6.2: a
+//! Decision/Attempt traces to its source and configuration identity): the git commit of the tree and whether that
 //! tree had changes or untracked files. A build outside a git work tree
 //! fails here rather than naming a source it cannot see.
 use std::process::Command;

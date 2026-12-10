@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build one immutable Linux release with a native or explicit Zig cross
-# toolchain (final design §16.3, deploy/README.md). Never build on the live server.
+# toolchain (IMPLEMENTATION_STATUS #408: release build bound to its source;
+# deploy/README.md). Never build on the live server.
 #
 # usage: mm-release-build.sh --out DIR --toolchain VERSION
 #        [--deployed-commit SHA]

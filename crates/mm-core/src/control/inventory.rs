@@ -83,7 +83,8 @@ pub(crate) fn allocation_refused(work: &mut dyn SolverWork, message: &str) -> St
 
 /// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`):
 /// what a stage of a solve needed, apart from the time it waited for the
-/// host or for the foreground (R3 §16.3, CPU and steal measured apart).
+/// host or for the foreground (final design §7: CPU and steal measured
+/// apart).
 /// `None` where the platform has no per-thread CPU clock.
 pub fn thread_cpu_ns() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
