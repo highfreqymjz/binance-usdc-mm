@@ -1228,8 +1228,14 @@ impl CommandCalibration {
             if !samples.is_empty() {
                 match installed.phase_score_differences(operation, &samples, work) {
                     Ok(differences) => {
+                        // Each command's difference at its own clock, at the
+                        // forgetting rate its clock block has learned.
+                        let rate = self.clock_forgetting.published_per_second(3 + index as u64);
                         for (phases, differences) in differences {
-                            self.phase_gains[index].1.entry(phases).or_default().add(&differences);
+                            let gain = self.phase_gains[index].1.entry(phases).or_default();
+                            for (sample, difference) in self.prospective[index].iter().zip(differences) {
+                                gain.add(sample.0, difference, rate);
+                            }
                         }
                         self.prospective[index].clear();
                     }

@@ -120,7 +120,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v10", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v11", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -184,8 +184,10 @@ pub struct WarmupEvidence {
 /// after the previous fit scored it (`scored_through_ns`) are scored once
 /// by the mark laws each count fits on the quantities before, per channel,
 /// against the count in force; their log score differences accumulate
-/// across fits (`gains`) until a count's gain is positive beyond its
-/// standard error, which brings that count in force and starts over. The
+/// across fits (`gains`, each trade at its receipt, aged at the mark law's
+/// forgetting rate the online estimator learned) until a count's gain is
+/// positive beyond its standard error, which brings that count in force and
+/// starts over. The
 /// first fit takes the finest bins, its tail at the largest observed
 /// quantity: the bound beyond which the kernel's tail is the FIFO-saturated
 /// successor.
@@ -203,7 +205,7 @@ impl MarkBins {
     /// The bins of the fit of `runs`, from the bins in force: the
     /// prospective trades scored and accumulated, the count chosen, laid on
     /// the window's own nested bins.
-    fn select(&self, runs: &[PublicRun]) -> Result<Self> {
+    fn select(&self, runs: &[PublicRun], per_second: f64) -> Result<Self> {
         let trades: Vec<(u64, usize, i64)> = runs.iter().flat_map(|run| run.events.iter())
             .filter_map(|event| event.trade.map(|trade| (event.receive_ns, usize::from(trade.side < 0), trade.lots)))
             .filter(|(_, _, lots)| *lots >= 1)
@@ -227,11 +229,14 @@ impl MarkBins {
                     law.log_probability(&mm_core::joint::hawkes::Mark { quantity, offset: 0 })
                 };
                 for (index, channel_laws) in laws.iter().enumerate().filter(|(index, _)| *index != incumbent) {
-                    let differences: Vec<f64> = after.iter()
-                        .map(|trade| score(&channel_laws[trade.1], trade.2) - score(&laws[incumbent][trade.1], trade.2))
+                    let differences: Vec<(u64, f64)> = after.iter()
+                        .map(|trade| (trade.0, score(&channel_laws[trade.1], trade.2) - score(&laws[incumbent][trade.1], trade.2)))
                         .collect();
-                    if differences.iter().all(|difference| difference.is_finite()) {
-                        next.gains.entry(index + 1).or_default().add(&differences);
+                    if differences.iter().all(|(_, difference)| difference.is_finite()) {
+                        let gain = next.gains.entry(index + 1).or_default();
+                        for (at_ns, difference) in differences {
+                            gain.add(at_ns, difference, per_second);
+                        }
                     }
                 }
                 let leading = next.gains.iter().filter(|(_, gain)| gain.established())
@@ -367,10 +372,10 @@ mod evidence_tests {
         let run = |events: Vec<PublicEvent>| PublicRun {
             start: 0.0, start_covariates: None, start_sampled_trade_ns: None, events: std::sync::Arc::new(events.into()),
         };
-        let first = super::MarkBins::default().select(&[run((1..=6).map(|i| event(i, [1, 2, 2, 3, 5, 1][i as usize - 1])).collect())]).unwrap();
+        let first = super::MarkBins::default().select(&[run((1..=6).map(|i| event(i, [1, 2, 2, 3, 5, 1][i as usize - 1])).collect())], 0.0).unwrap();
         assert_eq!(first.edges, vec![2, 3, 5]);
         assert_eq!(first.scored_through_ns, Some(6));
-        let second = first.select(&[run((1..=12).map(|i| event(i, [1, 2, 2, 3, 5, 1, 1, 1, 2, 1, 1, 2][i as usize - 1])).collect())]).unwrap();
+        let second = first.select(&[run((1..=12).map(|i| event(i, [1, 2, 2, 3, 5, 1, 1, 1, 2, 1, 1, 2][i as usize - 1])).collect())], 0.0).unwrap();
         assert_eq!(second.scored_through_ns, Some(12));
         assert!(second.gains.values().all(|gain| gain.samples == 6) || second.edges != first.edges);
     }
@@ -692,13 +697,14 @@ pub(super) struct FitJob {
     cut: CoreWatermark,
     last_run_serial: Option<u64>,
     mark_bins: MarkBins,
+    mark_forgetting_per_second: f64,
 }
 
 impl FitJob {
     pub(super) fn run(self) -> Result<Scored> {
         fit(
             &self.policy, &self.contract, &self.instrument, self.runs, self.window_evicted_records,
-            self.cut, self.last_run_serial, &self.mark_bins,
+            self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second,
         )
     }
 }
@@ -1098,6 +1104,11 @@ impl PublicState {
             cut,
             last_run_serial,
             mark_bins: self.mark_bins.clone(),
+            // The mark law's forgetting rate the online estimator learned,
+            // the rate the bins' evidence ages at (0 before one exists).
+            mark_forgetting_per_second: self.trainer.as_ref()
+                .and_then(|(trainer, _)| trainer.score.filter.stats.estimator.as_ref())
+                .map_or(0.0, |estimator| estimator.forgetting.rate),
         })
     }
 
@@ -1744,11 +1755,12 @@ fn fit(
     cut: CoreWatermark,
     last_run_serial: Option<u64>,
     mark_bins: &MarkBins,
+    mark_forgetting_per_second: f64,
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
     let window_sha256 =
         mm_core::joint::controller::fingerprint(&(WINDOW_FORMAT, policy.time_origin_ns, &runs))?;
-    let mark_bins = mark_bins.select(&runs)?;
+    let mark_bins = mark_bins.select(&runs, mark_forgetting_per_second)?;
     let fitted = fit_public_market(
         &runs,
         last_run_serial.is_some(),
