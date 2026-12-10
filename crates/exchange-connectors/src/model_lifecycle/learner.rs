@@ -2402,7 +2402,7 @@ impl TerminalRiskWindow {
                         if native_ms >= first_ambiguous {
                             return Err("terminal BBO jump straddles the closing boundary".into());
                         }
-                        exposure.record_quote_jump(contract, native_ms, previous, current)?;
+                        exposure.record_quote_jump(contract, native_ms, previous, current, [next.bid, next.ask])?;
                         self.bbo = [next.bid, next.ask];
                     }
                 }
@@ -2422,7 +2422,7 @@ impl TerminalRiskWindow {
         }
         let Some((gross_trade_cash_18, booked_execution_fees_18)) = exposure.execution_cash(after)?
         else { return Ok(None) };
-        let (running_risk_x, closing_position_atoms) = exposure.native_risk(first_inside, first_ambiguous)?
+        let (running_risk_x, _, closing_position_atoms) = exposure.native_risk(first_inside, first_ambiguous)?
             .ok_or("terminal path has ambiguous native event order or boundary membership")?;
         if self.final_position_atoms.is_some_and(|position| position != closing_position_atoms) {
             return Err("terminal native executions disagree with the reconciled closing position".into());
@@ -3942,6 +3942,20 @@ impl WindowExecution {
 
 }
 
+/// The BBO changes of one native millisecond: the quote variation in
+/// money² per squared quantity atom, the rising and the falling changes of
+/// X in money per quantity atom (their order against the millisecond's
+/// fills is not identified), and the BBO after its last change.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuoteRow {
+    ms: u64,
+    variation: Interval,
+    rise: Interval,
+    fall: Interval,
+    bbo: [i64; 2],
+}
+
 /// Committed quote changes and executions in one covered window. Quote
 /// variation is accumulated within each native millisecond in money² per
 /// squared quantity atom. Separate fill rows preserve the inventory prefixes.
@@ -3952,15 +3966,45 @@ struct WindowExposure {
     opening_position: i64,
     opening_inventory_x: Option<Interval>,
     opening_clock: Option<private_calibration::ExecutionClock>,
-    quotes: Vec<(u64, Interval)>,
+    quotes: Vec<QuoteRow>,
     fills: Vec<WindowExecution>,
     constant_risk: Option<Interval>,
+    /// With `constant_risk` (no fill in the window): the opening
+    /// inventory's mark-to-market on X, Σ u·q·ΔX.
+    constant_mtm: Option<Interval>,
     quote_history_complete: bool,
+}
+
+/// What one diagnostic window's exposure realized (§6.3 实际库存盯市损益及
+/// 已授权 BBO 风险代理对比, 成交条件 markout): the risk proxy
+/// Σ(u q₋ ΔX)², the inventory's mark-to-market Σ u q₋ ΔX on the same BBO
+/// changes, and the fills' markouts.
+struct RealizedExposure {
+    risk: Interval,
+    inventory_mtm: Interval,
+    markout: Option<WindowMarkout>,
+}
+
+/// Markouts of the window's own fills on the economic price X, per side
+/// [ask (sells), bid (buys)], money: s·u·f·(X − p) with X at the end of the
+/// first native millisecond with a BBO change after the fill (`next`; a
+/// change in the fill's own millisecond may come before or after it, so
+/// both ends are enclosed) and X at the window end (`end`, the next real
+/// release, model or ordinary Funding boundary). Fills without a later BBO
+/// change in the window have no `next` and are counted apart. Diagnostic
+/// time structure of the existing windows, not a decision horizon.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowMarkout {
+    fills: [u64; 2],
+    next: [Interval; 2],
+    without_next: [u64; 2],
+    end: [Interval; 2],
 }
 
 impl WindowExposure {
     fn snapshot_for_terminal(&self) -> Option<Self> {
-        let row_bytes = self.quotes.len().checked_mul(size_of::<(u64, Interval)>())?
+        let row_bytes = self.quotes.len().checked_mul(size_of::<QuoteRow>())?
             .checked_add(self.fills.len().checked_mul(size_of::<WindowExecution>())?)?;
         if row_bytes > super::resource_pressure::calibration_index_budget() as usize {
             return None;
@@ -3979,6 +4023,7 @@ impl WindowExposure {
             quotes,
             fills,
             constant_risk: self.constant_risk,
+            constant_mtm: self.constant_mtm,
             quote_history_complete: self.quote_history_complete,
         })
     }
@@ -4003,6 +4048,7 @@ impl WindowExposure {
             quotes: Vec::new(),
             fills: Vec::new(),
             constant_risk: (quote_covered || state.ledger.position == 0).then_some(Interval::point(0.0)),
+            constant_mtm: (quote_covered || state.ledger.position == 0).then_some(Interval::point(0.0)),
             quote_history_complete: quote_covered,
         }))
     }
@@ -4010,6 +4056,7 @@ impl WindowExposure {
     fn observe(&mut self, before: &State, after: &State, event: &Event) -> Result<()> {
         if !before.position_confirmed || !after.position_confirmed {
             self.constant_risk = None;
+            self.constant_mtm = None;
         }
         self.record_fills(before, after, event, None)?;
         let time = Self::quote_progress(before, after);
@@ -4018,36 +4065,45 @@ impl WindowExposure {
             self.quote_history_complete = false;
             if self.opening_position != 0 {
                 self.constant_risk = None;
+                self.constant_mtm = None;
             }
             return Ok(());
         };
         if !changed {
             return Ok(());
         }
+        let bbo = [to.bid, to.ask];
         let from = EconomicPrice::from_bbo_atoms(from.bid, from.ask)?;
         let to = EconomicPrice::from_bbo_atoms(to.bid, to.ask)?;
-        self.record_quote_jump(&after.config.contract, time, from, to)
+        self.record_quote_jump(&after.config.contract, time, from, to, bbo)
     }
 
     fn record_quote_jump(
         &mut self, contract: &mm_core::contracts::Contract, time: u64, from: EconomicPrice, to: EconomicPrice,
+        bbo: [i64; 2],
     ) -> Result<()> {
         use mm_core::control::reward::economic_quote_change;
         if from == to {
             return Ok(());
         }
         if let Some(total) = self.constant_risk {
-            let (_, risk) = economic_quote_change(contract, self.opening_position, Some(from), Some(to))?;
+            let (cash, risk) = economic_quote_change(contract, self.opening_position, Some(from), Some(to))?;
             self.constant_risk = Some(total.add(risk)?.max(Interval::point(0.0)));
+            self.constant_mtm = self.constant_mtm.map(|mtm| mtm.add(cash)).transpose()?;
         }
         if self.quote_history_complete {
-            let (_, variation) = economic_quote_change(contract, 1, Some(from), Some(to))?;
-            if let Some((last_ms, total)) = self.quotes.last_mut()
-                && *last_ms == time
+            let (change, variation) = economic_quote_change(contract, 1, Some(from), Some(to))?;
+            let zero = Interval::point(0.0);
+            let (rise, fall) = if to > from { (change, zero) } else { (zero, change) };
+            if let Some(row) = self.quotes.last_mut()
+                && row.ms == time
             {
-                *total = total.add(variation)?.max(Interval::point(0.0));
+                row.variation = row.variation.add(variation)?.max(zero);
+                row.rise = row.rise.add(rise)?;
+                row.fall = row.fall.add(fall)?;
+                row.bbo = bbo;
             } else if Self::reserve_row(&mut self.quotes, self.fills.capacity() * size_of::<WindowExecution>()) {
-                self.quotes.push((time, variation));
+                self.quotes.push(QuoteRow { ms: time, variation, rise, fall, bbo });
             } else {
                 self.quote_history_complete = false;
             }
@@ -4078,6 +4134,7 @@ impl WindowExposure {
                 return;
             }
             self.constant_risk = None;
+            self.constant_mtm = None;
             observed_fills += 1;
             let quantity = trade.quantity.checked_mul(trade.side);
             observed_delta = observed_delta.zip(quantity).and_then(|(total, quantity)| total.checked_add(quantity));
@@ -4088,7 +4145,7 @@ impl WindowExposure {
                 return;
             }
             if let (Some(ms), Some(id), Some(quantity)) = (trade.execution_ms, trade.native_trade_id, quantity)
-                && Self::reserve_row(&mut self.fills, self.quotes.capacity() * size_of::<(u64, Interval)>())
+                && Self::reserve_row(&mut self.fills, self.quotes.capacity() * size_of::<QuoteRow>())
             {
                 self.fills.push(WindowExecution {
                     execution_ms: ms,
@@ -4107,6 +4164,7 @@ impl WindowExposure {
                 && !before.config.contract.same_accounting_basis(&after.config.contract)?)
         {
             self.constant_risk = None;
+            self.constant_mtm = None;
             self.quote_history_complete = false;
         }
         Ok(())
@@ -4124,12 +4182,12 @@ impl WindowExposure {
 
     /// Settlement proves the set of portfolio executions is closed. Source
     /// arrival order can differ from the native execution clock.
-    fn finish(mut self, state: &State) -> Result<Option<Interval>> {
+    fn finish(mut self, state: &State) -> Result<Option<RealizedExposure>> {
         if !state.position_confirmed || !state.execution_settled() {
             return Ok(None);
         }
-        if let Some(risk) = self.constant_risk {
-            return Ok(Some(risk));
+        if let Some((risk, inventory_mtm)) = self.constant_risk.zip(self.constant_mtm) {
+            return Ok(Some(RealizedExposure { risk, inventory_mtm, markout: None }));
         }
         let Some([_, first_inside]) = self.opening_clock
             .and_then(|clock| clock.history_window_ms(self.opening_ns, self.opening_ns))
@@ -4141,8 +4199,61 @@ impl WindowExposure {
         else {
             return Ok(None);
         };
-        Ok(self.native_risk(first_inside, first_ambiguous)?
-            .and_then(|(risk, position)| (position == state.ledger.position).then_some(risk)))
+        let Some((risk, inventory_mtm, position)) = self.native_risk(first_inside, first_ambiguous)? else {
+            return Ok(None);
+        };
+        if position != state.ledger.position {
+            return Ok(None);
+        }
+        let markout = self.markout(state)?;
+        Ok(Some(RealizedExposure { risk, inventory_mtm, markout }))
+    }
+
+    /// The fills' markouts (`WindowMarkout`) at the window's close, with the
+    /// fills sorted on the native clock (`native_risk`). None without the
+    /// closing economic BBO or a booked fill's ledger record.
+    fn markout(&self, state: &State) -> Result<Option<WindowMarkout>> {
+        use mm_core::control::reward::booked_money;
+        let Some(closing) = state.economic_bbo_at(state.clock_ns)? else {
+            return Ok(None);
+        };
+        let closing = EconomicPrice::from_bbo_atoms(closing.bid, closing.ask)?;
+        let contract = &state.config.contract;
+        let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)
+            .ok_or("markout precision exceeds ledger precision")?;
+        let factor = 10_i128.pow(u32::from(scale));
+        let zero = Interval::point(0.0);
+        let mut out = WindowMarkout { fills: [0; 2], next: [zero; 2], without_next: [0; 2], end: [zero; 2] };
+        for fill in &self.fills {
+            let Some(trade) = state.ledger.lookup_trade(fill.ledger_id)? else {
+                return Ok(None);
+            };
+            fill.validate_trade(&trade)?;
+            // s·u·f·(X − p): the signed quantity valued at X less its cost.
+            let cost = contract.notional(trade.price, trade.quantity)?
+                .checked_mul(factor).and_then(|value| value.checked_mul(i128::from(trade.side)))
+                .ok_or("markout execution cost overflow")?;
+            let cost = booked_money(cost)?;
+            let value_at = |x: EconomicPrice| x.inventory_value(contract, fill.quantity)?.sub(cost);
+            let side = usize::from(fill.quantity > 0);
+            out.fills[side] += 1;
+            out.end[side] = out.end[side].add(value_at(closing)?)?;
+            // The first millisecond after the fill's with a BBO change; a
+            // change in the fill's own millisecond is not ordered against it.
+            let later = self.quotes.partition_point(|row| row.ms <= fill.execution_ms);
+            let Some(next) = self.quotes.get(later) else {
+                out.without_next[side] += 1;
+                continue;
+            };
+            let mut markout = value_at(EconomicPrice::from_bbo_atoms(next.bbo[0], next.bbo[1])?)?;
+            if let Some(same) = later.checked_sub(1).and_then(|index| self.quotes.get(index))
+                .filter(|row| row.ms == fill.execution_ms)
+            {
+                markout = markout.hull(value_at(EconomicPrice::from_bbo_atoms(same.bbo[0], same.bbo[1])?)?);
+            }
+            out.next[side] = out.next[side].add(markout)?;
+        }
+        Ok(Some(out))
     }
 
     /// Read the booked gross cash and fee for the same execution identities
@@ -4170,12 +4281,16 @@ impl WindowExposure {
         Ok(fees.map(|fees| (gross, fees)))
     }
 
-    fn native_risk(&mut self, first_inside: u64, first_ambiguous: u64) -> Result<Option<(Interval, i64)>> {
+    /// The running risk Σ(u q₋ ΔX)², the inventory's mark-to-market
+    /// Σ u q₋ ΔX on the same changes (each millisecond's rises and falls
+    /// enclosed over the inventories its fills reach), and the closing
+    /// position.
+    fn native_risk(&mut self, first_inside: u64, first_ambiguous: u64) -> Result<Option<(Interval, Interval, i64)>> {
         use mm_core::control::reward::economic_batch_risk;
         if !self.quote_history_complete
             || self.fills.iter().any(|fill| fill.execution_ms < first_inside || fill.execution_ms >= first_ambiguous)
-            || self.quotes.first().is_some_and(|&(ms, _)| ms < first_inside)
-            || self.quotes.last().is_some_and(|&(ms, _)| ms >= first_ambiguous)
+            || self.quotes.first().is_some_and(|row| row.ms < first_inside)
+            || self.quotes.last().is_some_and(|row| row.ms >= first_ambiguous)
         {
             return Ok(None);
         }
@@ -4185,20 +4300,30 @@ impl WindowExposure {
         }
         let mut position = self.opening_position;
         let mut risk = Interval::point(0.0);
+        let mut inventory_mtm = Interval::point(0.0);
         let mut fills = self.fills.iter().peekable();
-        for &(ms, variation) in &self.quotes {
+        for row in &self.quotes {
+            let ms = row.ms;
             while let Some(fill) = fills.next_if(|fill| fill.execution_ms < ms) {
                 position = position.checked_add(fill.quantity).ok_or("window position overflow")?;
             }
+            // The signed inventories the millisecond's fills reach.
+            let mut reached = (position, position);
+            let mut running = position;
             let same_ms = std::iter::from_fn(|| {
                 fills.next_if(|fill| fill.execution_ms == ms).map(|fill| fill.quantity)
+            }).inspect(|quantity| {
+                running = running.saturating_add(*quantity);
+                reached = (reached.0.min(running), reached.1.max(running));
             });
-            risk = risk.add(economic_batch_risk(variation, &mut position, same_ms)?)?;
+            risk = risk.add(economic_batch_risk(row.variation, &mut position, same_ms)?)?;
+            let held = Interval::from_integer(i128::from(reached.0)).hull(Interval::from_integer(i128::from(reached.1)));
+            inventory_mtm = inventory_mtm.add(row.rise.mul(held)?)?.add(row.fall.mul(held)?)?;
         }
         for fill in fills {
             position = position.checked_add(fill.quantity).ok_or("window position overflow")?;
         }
-        Ok(Some((risk.max(Interval::point(0.0)), position)))
+        Ok(Some((risk.max(Interval::point(0.0)), inventory_mtm, position)))
     }
 }
 
@@ -4216,6 +4341,9 @@ struct OperatingWindows {
     last_clock_ns: Option<u64>,
     completed_count: u64,
     latest_completed: Option<CompletedWindow>,
+    /// The completed windows' inventory mark-to-market against the risk
+    /// proxy and their fills' markouts, summed (`ExposureComparison`).
+    comparison: ExposureComparison,
     /// The release and calendar the open window began under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     boundary: Option<WindowBoundary>,
@@ -4265,8 +4393,69 @@ struct CompletedWindow {
     maker_rate: f64,
     profit_rate_x: Option<Interval>,
     risk_rate_x: Option<Interval>,
+    /// The inventory's mark-to-market on X over the window, Σ u q₋ ΔX at
+    /// the BBO changes the risk proxy squares (money; not a rate).
+    inventory_mtm_x: Option<Interval>,
+    /// The window's fills' markouts (`WindowMarkout`).
+    markout: Option<WindowMarkout>,
     request_rate: f64,
     capital_mean: Option<Interval>,
+}
+
+/// The realized inventory mark-to-market against the approved BBO risk
+/// proxy (final design §6.3 实际库存盯市损益及已授权 BBO 风险代理对比), over
+/// every completed window that has both: their count, Σ MTM (money),
+/// Σ MTM² of each window and Σ of its risk proxy Σ(u q₋ ΔX)² (money²).
+/// The proxy is the per-change quadratic variation of the same MTM; set
+/// against the windows' squared MTM it shows whether the per-change proxy
+/// overstates (BBO bounce) or understates the variation over a window.
+/// Records only: a systematic gap goes to the owner for the objective's
+/// approval (§6.3), never into the weights. With the fills' markouts per
+/// side [ask, bid] (`WindowMarkout`, summed over the windows that have one).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposureComparison {
+    windows: u64,
+    inventory_mtm_x: Interval,
+    inventory_mtm_squared_x: Interval,
+    risk_x: Interval,
+    markout_windows: u64,
+    markout: WindowMarkout,
+}
+
+impl Default for ExposureComparison {
+    fn default() -> Self {
+        let zero = Interval::point(0.0);
+        Self {
+            windows: 0,
+            inventory_mtm_x: zero,
+            inventory_mtm_squared_x: zero,
+            risk_x: zero,
+            markout_windows: 0,
+            markout: WindowMarkout { fills: [0; 2], next: [zero; 2], without_next: [0; 2], end: [zero; 2] },
+        }
+    }
+}
+
+impl ExposureComparison {
+    fn add(&mut self, realized: &RealizedExposure) -> Result<()> {
+        let mtm = realized.inventory_mtm;
+        self.windows += 1;
+        self.inventory_mtm_x = self.inventory_mtm_x.add(mtm)?;
+        self.inventory_mtm_squared_x = self.inventory_mtm_squared_x.add(mtm.mul(mtm)?.max(Interval::point(0.0)))?;
+        self.risk_x = self.risk_x.add(realized.risk)?;
+        if let Some(markout) = &realized.markout {
+            self.markout_windows += 1;
+            let total = &mut self.markout;
+            for side in 0..2 {
+                total.fills[side] += markout.fills[side];
+                total.without_next[side] += markout.without_next[side];
+                total.next[side] = total.next[side].add(markout.next[side])?;
+                total.end[side] = total.end[side].add(markout.end[side])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl OperatingWindows {
@@ -4340,9 +4529,12 @@ impl OperatingWindows {
         let request_rate = self.attempted_requests as f64 / seconds;
         let rate = |total: Interval| total.mul(Interval::point(1_000_000_000.0))?.div_positive(duration);
         let capital_mean = self.capital_seconds.map(rate).transpose()?;
-        let risk_rate_x = self.exposure.take().map(|exposure| exposure.finish(after))
-            .transpose()?.flatten()
-            .map(rate).transpose()?;
+        let realized = self.exposure.take().map(|exposure| exposure.finish(after))
+            .transpose()?.flatten();
+        let risk_rate_x = realized.as_ref().map(|realized| rate(realized.risk)).transpose()?;
+        if let Some(realized) = &realized {
+            self.comparison.add(realized)?;
+        }
         self.latest_completed = Some(CompletedWindow {
             start_ns: start,
             end_ns: now_ns,
@@ -4350,6 +4542,8 @@ impl OperatingWindows {
             maker_rate,
             profit_rate_x,
             risk_rate_x,
+            inventory_mtm_x: realized.as_ref().map(|realized| realized.inventory_mtm),
+            markout: realized.as_ref().and_then(|realized| realized.markout),
             request_rate,
             capital_mean,
         });
@@ -5306,6 +5500,9 @@ struct Status<'a> {
     command_reconciliation: Option<&'a CommandReconciliation>,
     windows_completed: u64,
     latest_completed_window: Option<&'a CompletedWindow>,
+    /// Inventory mark-to-market against the risk proxy, and the fills'
+    /// markouts, over the completed windows (`ExposureComparison`).
+    exposure_comparison: &'a ExposureComparison,
     constraints: Option<&'a OperatingConstraints>,
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     funding_forecast_pairs: u64,
@@ -6118,6 +6315,7 @@ impl ControlSolver {
                 command_reconciliation: command_reconciliation.as_ref(),
                 windows_completed: current.windows.completed_count,
                 latest_completed_window: current.windows.latest_completed.as_ref(),
+                exposure_comparison: &current.windows.comparison,
                 constraints: current.constraints.as_ref(),
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 funding_forecast_pairs: current.funding_forecast_calibration.matched,

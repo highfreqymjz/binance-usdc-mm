@@ -9,7 +9,9 @@
 //! first operating seed).
 //!
 //! At a real cut, deeper quotes use observed depth inside the covered
-//! book at distances supported by the conditional queue law.
+//! book at distances supported by the conditional queue law; a model
+//! reaction quotes every distance the law supports and its order joins
+//! that distance's level law (`Domain::depth_in_model`).
 
 use super::inventory::SolverWork;
 use super::kernel::generator::{CommandShape, Observable, ReactivePolicy};
@@ -185,8 +187,9 @@ impl ReactivePolicy for ReferencePolicy {
 pub(crate) struct Domain<'a> {
     pub quote_sides: [bool; 2],
     pub maximum_inventory_lots: u64,
-    /// Depth actually covered by the cut, with its distance-specific law.
-    /// A model reaction has only its own tracked level behind the best.
+    /// Depth actually covered by the cut, with its distance-specific law
+    /// (`depth_at_cut`); for a model reaction, every distance the law
+    /// supports (`depth_in_model`).
     pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2])>,
     /// The legal sizes of the reference policy's commands
     /// (`for_each_candidate`): the venue rule of the release
@@ -216,6 +219,21 @@ impl<'a> Domain<'a> {
         let bid_depth = quote.bid.saturating_sub(coverage.bid_floor.max(1)).max(0) / cut.tick_atoms;
         let ask_depth = coverage.ask_ceiling.saturating_sub(quote.ask).max(0) / cut.tick_atoms;
         Some((queue, [bid_depth as u64, ask_depth as u64]))
+    }
+
+    /// The depth of a model reaction (the release's reference, A2): a
+    /// model state carries no book behind the best but its own followed
+    /// level, so every distance the depth queue law has exposure at on a
+    /// side is in its domain (the same `lawful` evidence a cut's covered
+    /// depth admits); the level a reaction's order joins there is the law
+    /// of that distance (`market_events::untracked_level`) at its effect,
+    /// never a level the state does not hold. None without the law.
+    pub(crate) fn depth_in_model(
+        queue: Option<&'a super::model::QueueRemovalLaw>,
+    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2])> {
+        let queue = queue?;
+        let followed = u64::try_from(queue.evidence.depth.len()).unwrap_or(u64::MAX);
+        Some((queue, [followed; 2]))
     }
 }
 
@@ -613,5 +631,42 @@ mod tests {
         let bounded = DecisionKey::of(&observed, 1).unwrap();
         assert_eq!(bounded.ahead_bound, [Some(3), None]);
         assert_ne!(bounded, unbounded);
+    }
+
+    /// A2 reference reactions at depth: on a model state (no book behind
+    /// the best), the domain holds every distance the depth law has
+    /// exposure at — 1 tick behind, not 2 (never followed) — as Post and
+    /// pair plans; without the law it holds no deep price.
+    #[test]
+    fn a_model_reaction_quotes_the_depth_its_law_supports() {
+        let queue = crate::control::kernel::market_events::tests::poisson_two_at_one_tick();
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let observed = Observable::of(&state);
+        let work = &mut usize::MAX.clone();
+        let deep = |domain: &CandidateDomain, side: usize| -> Vec<i64> {
+            domain.sides[side].levels.iter().map(|level| level.improve_ticks).filter(|&inside| inside < 0).collect()
+        };
+        let domain = Domain {
+            quote_sides: [true, true], maximum_inventory_lots: 1, depth: Domain::depth_in_model(Some(&queue)), sizes: &LotGrid,
+        };
+        let candidates = CandidateDomain::of(&observed, &domain, 1, &LotGrid, work).unwrap();
+        assert_eq!(deep(&candidates, 0), vec![-1]);
+        assert_eq!(deep(&candidates, 1), vec![-1]);
+        assert_eq!(candidates.sides[0].lawless_prices, 1);
+        assert!(candidates.admits(&[RelativeCommand::Post { side: 0, improve_ticks: -1, lots: 1 }]));
+        assert!(candidates.admits(&[
+            RelativeCommand::Post { side: 0, improve_ticks: -1, lots: 1 }, RelativeCommand::Post { side: 1, improve_ticks: -1, lots: 1 },
+        ]));
+        assert!(!candidates.admits(&[RelativeCommand::Post { side: 0, improve_ticks: -2, lots: 1 }]));
+        let mut visited_deep = false;
+        candidates.for_each(work, &mut |plan, _| {
+            visited_deep |= plan.iter().any(|command| matches!(command, RelativeCommand::Post { improve_ticks: -1, .. }));
+            Ok(())
+        }).unwrap();
+        assert!(visited_deep);
+        // No depth law: no deep price.
+        let without = CandidateDomain::of(&observed, &Domain { depth: Domain::depth_in_model(None), ..domain }, 1, &LotGrid, work).unwrap();
+        assert!(deep(&without, 0).is_empty() && deep(&without, 1).is_empty());
     }
 }

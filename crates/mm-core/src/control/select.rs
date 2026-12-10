@@ -713,6 +713,12 @@ pub struct LiveStatus {
     /// empirical estimate and no certificate, or a valuation whose
     /// arithmetic failed.
     pub numerical_unresolved: bool,
+    /// Of `numerical_unresolved`, per side (ask 0, bid 1, as the operating
+    /// report indexes sides): a valued plan posting on that side whose sign
+    /// is not known. Read before the decision keeps only its chosen plan
+    /// (`retain_execution_evidence`), so the per-side no-quote time of §6.3
+    /// 数值未分辨 has a structured source.
+    pub numerical_unresolved_posts: [bool; 2],
     /// Every legal plan of the covered domain was reached and identified,
     /// and none has a possible positive advantage.
     pub no_positive_edge: bool,
@@ -1117,8 +1123,11 @@ pub(crate) fn optimize_live_quotes(
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
             .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
-        let numerical_unresolved = selection.valued.iter().skip(1)
-            .any(|valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0);
+        let unresolved = |valued: &&super::decide::Valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
+        let numerical_unresolved = selection.valued.iter().skip(1).any(|valued| unresolved(&valued));
+        let numerical_unresolved_posts = [-1i8, 1].map(|side| selection.valued.iter().skip(1).filter(unresolved)
+            .any(|valued| matches!(&valued.candidate.kind, CandidateKind::Joint { legs }
+                if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)))));
         for valued in &selection.valued {
             decision.evaluated.push(Evaluated {
                 candidate: valued.candidate.clone(),
@@ -1152,6 +1161,7 @@ pub(crate) fn optimize_live_quotes(
             search_incomplete,
             model_unidentified,
             numerical_unresolved,
+            numerical_unresolved_posts,
             no_positive_edge: !positive && !search_incomplete && !model_unidentified && !numerical_unresolved,
         });
         Ok(())
