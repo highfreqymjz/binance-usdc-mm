@@ -4070,7 +4070,7 @@ impl State {
             let review_ns = self.market_applicable_until_ns(model).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
-                |plan, review_ns, work| {
+                |plan, review_ns, _work| {
                     if plan.commands.is_empty() {
                         return Err("live plan has no executable command".into());
                     }
@@ -4092,23 +4092,6 @@ impl State {
                         .is_none_or(|intent| intent.status != CommandStatus::Prepared))
                     {
                         return Err("candidate command could not activate under current order obligations".into());
-                    }
-                    // The legal domain includes the send boundary's own risk
-                    // gate (§6.1: margin, fee reserve, the authorized stress
-                    // loss limit): each risk-increasing command is checked on
-                    // the state with the whole plan prepared by the same
-                    // function the Attempt runs (`check_maker_send_risk`,
-                    // `FundedExposureBase::check`), so a plan the Core would
-                    // refuse to send is truly illegal here, never chosen
-                    // over a sendable one.
-                    // Its work, counted in the search budget: one pass over
-                    // the own obligations (orders and commands) per command.
-                    let obligations = preview.active_orders().count() + preview.pending_commands().count();
-                    for command in &plan.commands {
-                        if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
-                            work.charge(obligations.max(1))?;
-                            preview.check_maker_send_risk(&command.action, now_ns)?;
-                        }
                     }
                     Ok(())
                 },
