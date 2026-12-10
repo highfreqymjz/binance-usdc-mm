@@ -433,10 +433,17 @@ impl ExitDepthLaw {
             }
         }
         let book = (after.book.epoch, after.book.sequence);
-        let Ok(own) = after.own_displayed_bounds() else {
+        let (Ok(own), Ok(certain)) = (after.own_displayed_bounds(), after.own_displayed_certain()) else {
             self.standing = None;
             return;
         };
+        // A profile that differs between the two bounds of the own part of
+        // the book (§4.3) mixes own and external quantity ambiguously: the
+        // standing profile is censored, no change of it is counted.
+        if own != certain && Self::profiles(after, own, tracked) != Self::profiles(after, certain, tracked) {
+            self.standing = None;
+            return;
+        }
         if let Some(standing) = self.standing.as_mut()
             && standing.book == book && &standing.own == own
         {

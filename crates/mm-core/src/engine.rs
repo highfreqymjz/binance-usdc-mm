@@ -1267,6 +1267,7 @@ struct MarketInputs {
     model: Arc<Model>,
     book: crate::facts::Book,
     own_displayed: Arc<BTreeMap<(i64, i64), i128>>,
+    own_certain: Arc<BTreeMap<(i64, i64), i128>>,
     reference_imbalance: Option<f64>,
     gap: bool,
 }
@@ -1276,6 +1277,7 @@ impl MarketInputs {
         Arc::ptr_eq(&self.model, &other.model)
             && self.book.shares_queue_depth(&other.book)
             && Arc::ptr_eq(&self.own_displayed, &other.own_displayed)
+            && Arc::ptr_eq(&self.own_certain, &other.own_certain)
             && self.reference_imbalance.map(f64::to_bits) == other.reference_imbalance.map(f64::to_bits)
             && self.gap == other.gap
     }
@@ -3807,6 +3809,7 @@ impl State {
         let inputs = MarketInputs {
             reference_imbalance: self.reference_imbalance(self.clock_ns, model.support.maximum_market_age_ns),
             own_displayed: self.own_displayed_index()?.totals.clone(),
+            own_certain: self.own_displayed_index()?.certain.clone(),
             book: self.book.clone(),
             gap: self.has_model_input_gap(),
             model,
@@ -3823,7 +3826,7 @@ impl State {
         } else if inputs.gap {
             market.degrade("identified public history gap");
         } else {
-            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, inputs.reference_imbalance)?;
+            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, &inputs.own_certain, inputs.reference_imbalance)?;
         }
         self.market_inputs = Some(inputs);
         Ok(())
