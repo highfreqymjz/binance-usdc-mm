@@ -293,6 +293,21 @@ impl PublishedValue {
     }
 }
 
+/// One released row at a time (`ReleasedTable::row_values`): its
+/// responsibility class (market condition leaf, inventory in lots, a
+/// working order and a command in flight per side), its centered value
+/// (USDC) and the span error of the read.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReleasedRowValue {
+    pub row: usize,
+    pub condition: usize,
+    pub inventory: i64,
+    pub working: [bool; 2],
+    pub in_flight: [bool; 2],
+    pub value: f64,
+    pub span_error: f64,
+}
+
 /// The released value table (§5 "one value release"): the leaves a state
 /// projects on (class and feature box; ±∞ bounds as None) and, per
 /// ordinary piece, the centered values at its nodes. It is the only value
@@ -494,6 +509,41 @@ impl ReleasedTable {
             return Err("released leaves overlap".into());
         }
         Ok(leaf)
+    }
+
+    /// Every available row of the release at `at_ns` with its class and
+    /// value (the piece's node or the linear interpolant between its nodes,
+    /// as decisions read it; centered USDC, comparable within one call)
+    /// and the span error of the read: for rig assertions and diagnostics
+    /// (A0 #406), e.g. that two responsibility classes under one market
+    /// condition carry different values and each reads its own row.
+    pub fn row_values(&self, at_ns: u64) -> Result<Vec<ReleasedRowValue>> {
+        let reader = self.reader(at_ns)?;
+        let (left, right) = (reader.left, reader.right);
+        let between = !(right.seconds == reader.remaining || left.seconds == right.seconds);
+        let fraction = if between { (reader.remaining - left.seconds) / (right.seconds - left.seconds) } else { 1.0 };
+        let span_error = if between {
+            left.span_error.max(right.span_error) + reader.piece.interpolation_error
+        } else {
+            right.span_error
+        };
+        Ok((0..self.leaves.len()).filter(|&row| reader.piece.available[row]).map(|row| {
+            let class = &self.leaves[row].class;
+            let value = if between {
+                left.values[row] + fraction * (right.values[row] - left.values[row])
+            } else {
+                right.values[row]
+            };
+            ReleasedRowValue {
+                row,
+                condition: class.condition,
+                inventory: class.inventory,
+                working: [class.duties[0].working, class.duties[1].working],
+                in_flight: [class.duties[0].in_flight.is_some(), class.duties[1].in_flight.is_some()],
+                value,
+                span_error,
+            }
+        }).collect())
     }
 
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
