@@ -651,6 +651,15 @@ pub(super) struct CommandCalibration {
     /// η of the answer shares (Post and Cancel rejection, the amendments'
     /// outcomes): one command outcome block.
     outcome_forgetting: Forgetting,
+    /// Post, Cancel, Amend: the matured commands not yet behind the
+    /// installed law's formation, (command clock ns, age in s at the answer
+    /// or the censoring, outcome 0 applied / 1 terminated / 2 rejected or
+    /// None censored): the prospective samples of the phase selection
+    /// (`select_phases`). Each formation drops those the installed law has
+    /// already seen.
+    prospective: [Vec<(u64, f64, Option<usize>)>; 3],
+    /// The command clock of the latest matured command consumed.
+    latest_ns: u64,
 }
 
 /// One answer at the base law.
@@ -925,6 +934,14 @@ impl CommandCalibration {
             .map(seconds)
             .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
         let local_seconds = seconds(local_ns);
+        let outcome = match record["status"].as_str() {
+            Some("Rejected") => Some(2),
+            Some("Confirmed") if operation == 2 && record["receipt"]["outcome"].as_str() == Some("amend_cancelled") => Some(1),
+            Some("Confirmed") => Some(0),
+            _ => None,
+        };
+        self.prospective[operation].push((at_ns, local_seconds + follow_up, outcome));
+        self.latest_ns = self.latest_ns.max(at_ns);
         // The own clocks are members 3..6 of the clock block (the hazard
         // ratios are 0..3).
         self.own[operation].insert(
@@ -1151,8 +1168,49 @@ impl CommandCalibration {
             law.answered[operation] = clock.resolved;
             law.answered_tail_seconds[operation] = clock.tail_seconds;
         }
+        law.formed_through_ns = self.latest_ns;
         law.validate()?;
         Ok(law)
+    }
+
+    /// The phase breakpoints of `law`, a new formation, per operation
+    /// (final design §2: the phase count by predictive comparison and
+    /// resource): the installed law's coarsenings are scored on the
+    /// commands matured after it was formed (`PhaseLaw::select` within
+    /// `work`), and the chosen stride coarsens the new law. Without an
+    /// installed law, or without a prospective command, the installed
+    /// choice stands (every retained point without one); a selection that
+    /// cannot score (Unknown, the work budget) keeps it as well and says so.
+    pub(super) fn select_phases(
+        &mut self, law: &mut ConfirmationLatencyLaw, installed: Option<&ConfirmationLatencyLaw>,
+        work: &mut dyn mm_core::control::inventory::SolverWork,
+    ) -> Vec<String> {
+        use mm_core::control::model::CommandOperation;
+        let mut unscored = Vec::new();
+        for (index, operation) in [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend].into_iter().enumerate() {
+            let Some(installed) = installed else {
+                law.phase_breakpoints[index] = None;
+                continue;
+            };
+            self.prospective[index].retain(|sample| sample.0 > installed.formed_through_ns);
+            let kept = installed.phase_stride(operation, installed.phase_breakpoints(operation)).unwrap_or(1);
+            let samples: Vec<(f64, Option<usize>)> = self.prospective[index].iter().map(|sample| (sample.1, sample.2)).collect();
+            let stride = if samples.is_empty() {
+                kept
+            } else {
+                let candidates = installed.phase_candidates(operation);
+                let options: Vec<Option<Vec<f64>>> = candidates.iter().map(|(_, candidate)| candidate.clone()).collect();
+                match installed.select_phase_breakpoints(operation, &options, &samples, work) {
+                    Ok((chosen, _)) => candidates.get(chosen).map_or(kept, |(stride, _)| *stride),
+                    Err(reason) => {
+                        unscored.push(format!("{operation:?} phase selection: {reason}"));
+                        kept
+                    }
+                }
+            };
+            law.phase_breakpoints[index] = law.coarsening(operation, stride);
+        }
+        unscored
     }
 
     pub(super) fn status(&self) -> CommandCalibrationStatus {

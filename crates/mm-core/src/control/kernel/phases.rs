@@ -290,18 +290,19 @@ impl PhaseLaw {
     /// candidate the work budget cannot score ends the search with the best
     /// scored so far, and equal scores keep the fewer phases. The number of
     /// phases is thus chosen by predictive evidence and resource, never
-    /// fixed.
+    /// fixed. Returns the chosen law, its score and its index in
+    /// `candidates`.
     pub(crate) fn select(
         law: &ConfirmationLatencyLaw, operation: CommandOperation, candidates: &[Option<Vec<f64>>],
         samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(Self, f64)> {
+    ) -> Result<(Self, f64, usize)> {
         let mut laws = Vec::new();
-        for candidate in candidates {
-            laws.push(Self::of(law, operation, candidate.as_deref())?);
+        for (index, candidate) in candidates.iter().enumerate() {
+            laws.push((index, Self::of(law, operation, candidate.as_deref())?));
         }
-        laws.sort_by_key(|phases| phases.phases.len());
-        let mut best: Option<(Self, f64)> = None;
-        for phases in laws {
+        laws.sort_by_key(|(_, phases)| phases.phases.len());
+        let mut best: Option<(Self, f64, usize)> = None;
+        for (index, phases) in laws {
             let refused = work.refusals();
             let score = match phases.log_score(samples, work) {
                 Ok(score) => score,
@@ -309,8 +310,8 @@ impl PhaseLaw {
                 Err(_) if best.is_some() && work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             };
-            if best.as_ref().is_none_or(|(_, top)| score > *top) {
-                best = Some((phases, score));
+            if best.as_ref().is_none_or(|(_, top, _)| score > *top) {
+                best = Some((phases, score, index));
             }
         }
         best.ok_or_else(|| "Unknown: no phase law could be scored within the work budget".into())
@@ -408,6 +409,25 @@ mod tests {
         assert!((phase.answer[2] / (phase.answer[0] + phase.answer[2]) - 0.25).abs() < 1e-15);
     }
 
+    /// The coarsenings compared halve the phases each step, always keep
+    /// the last retained time and end at one phase; each is a valid
+    /// argument of `PhaseLaw::of`, and its stride is found back.
+    #[test]
+    fn coarsenings_halve_down_to_one_phase() {
+        let times = [0.01, 0.02, 0.03, 0.04, 0.05];
+        let points = times.iter().enumerate().map(|(i, &t)| point(t, 0.2 * (i + 1) as f64, 0.8 * t)).collect();
+        let law = law(points, Some(0.06), 0.0);
+        let candidates = law.phase_candidates(CommandOperation::Post);
+        let expected: Vec<(usize, Option<Vec<f64>>)> = vec![
+            (1, None), (2, Some(vec![0.01, 0.03, 0.05])), (4, Some(vec![0.01, 0.05])), (8, Some(vec![0.05])),
+        ];
+        assert_eq!(candidates, expected);
+        for (stride, breakpoints) in &candidates {
+            assert!(PhaseLaw::of(&law, CommandOperation::Post, breakpoints.as_deref()).is_ok());
+            assert_eq!(law.phase_stride(CommandOperation::Post, breakpoints.as_deref()), Some(*stride));
+        }
+    }
+
     /// Coarser breakpoints merge masses and means exactly; the answered
     /// probability over the merged span equals the product form of the fine
     /// phases.
@@ -485,7 +505,8 @@ mod tests {
         let law = law(points, None, 0.0);
         let samples: Vec<(f64, Option<usize>)> = (0..20).map(|i| (0.008 + 0.0001 * i as f64, Some(0))).collect();
         let candidates = [Some(vec![0.05]), None];
-        let (chosen, score) = PhaseLaw::select(&law, CommandOperation::Post, &candidates, &samples, &mut usize::MAX.clone()).unwrap();
+        let (chosen, score, index) = PhaseLaw::select(&law, CommandOperation::Post, &candidates, &samples, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(index, 1);
         let coarse = PhaseLaw::of(&law, CommandOperation::Post, Some(&[0.05])).unwrap()
             .log_score(&samples, &mut usize::MAX.clone()).unwrap();
         assert!(score >= coarse);

@@ -2051,6 +2051,17 @@ impl ExecutionStatistics {
     /// operation the law has times for, plus booked-fee observations.
     /// The outcome counts are not compared:
     /// they come from the Core's retained commands.
+    /// The command laws' phase breakpoints of `law`, a new formation
+    /// (`CommandCalibration::select_phases`) against `installed`, the law
+    /// in force. Returns what could not be scored.
+    fn select_command_phases(
+        &mut self, law: &mut ExecutionLaw, installed: Option<&ExecutionLaw>,
+        work: &mut dyn mm_core::control::inventory::SolverWork,
+    ) -> Vec<String> {
+        let Some(latency) = law.confirmation_latency.as_mut() else { return Vec::new() };
+        self.commands.select_phases(latency, installed.and_then(|law| law.confirmation_latency.as_ref()), work)
+    }
+
     fn missing_from(&self, law: &ExecutionLaw, compare_service: bool) -> Option<String> {
         if compare_service && law.service.rows.iter().any(|installed| {
             self.labels.service_observations_for(installed.condition) < installed.observations
@@ -5734,6 +5745,25 @@ impl ControlSolver {
                     law.service.public = Some(public_service.clone());
                     law
                 });
+            // The command laws' phase counts, chosen against the law in
+            // force on the commands matured since, within the background
+            // solver's memory admission and time rule.
+            let refreshed = match refreshed {
+                Ok(mut law) => {
+                    let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
+                        usize::MAX,
+                        super::resource_pressure::check_solver_memory,
+                        std::time::Instant::now(),
+                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, expires_ns),
+                    )?;
+                    let unscored = current.execution.select_command_phases(&mut law, installed_law, &mut work);
+                    if !unscored.is_empty() {
+                        current.last_refusal = Some(unscored.join("; "));
+                    }
+                    Ok(law)
+                }
+                Err(error) => Err(error),
+            };
             let execution = match (withheld.as_ref(), refreshed) {
                 (Some((installed, _)), Ok(mut law)) => {
                     current.execution.retain_incomplete_components(

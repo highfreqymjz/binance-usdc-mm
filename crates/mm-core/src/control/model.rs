@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 51;
+pub const MODEL_SCHEMA_VERSION: u32 = 52;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -1293,9 +1293,60 @@ pub struct ConfirmationLatencyLaw {
     /// the remainder plus one timeout. None without a base law, or when no
     /// round trip of the channel came within the timeout (no bound).
     pub answered_tail_seconds: [Option<f64>; 3],
+    /// Post, Cancel, Amend: the phase breakpoints the production law reads
+    /// (`kernel::phases::PhaseLaw::of`); None is every retained point of
+    /// `answered`. Chosen among the law's coarsenings (`phase_candidates`)
+    /// by prospective evidence and resource (`select_phase_breakpoints`),
+    /// never a fixed phase count (final design §2).
+    pub phase_breakpoints: [Option<Vec<f64>>; 3],
+    /// The command clock (ns) of the latest matured command the law was
+    /// formed from: commands matured after it are prospective for this law.
+    pub formed_through_ns: u64,
 }
 
 impl ConfirmationLatencyLaw {
+    /// The production phase breakpoints of `operation` (None: every
+    /// retained point).
+    pub fn phase_breakpoints(&self, operation: CommandOperation) -> Option<&[f64]> {
+        self.phase_breakpoints[Self::index(operation)].as_deref()
+    }
+
+    /// The coarsening of `operation`'s retained times at `stride`: every
+    /// `stride`-th time counted back from the last, which it always keeps.
+    /// Stride 1 is every retained point (None).
+    pub fn coarsening(&self, operation: CommandOperation, stride: usize) -> Option<Vec<f64>> {
+        let points = &self.answered[Self::index(operation)];
+        let n = points.len();
+        (stride > 1 && n > 0).then(|| {
+            points.iter().enumerate().filter(|(index, _)| (n - 1 - index) % stride == 0)
+                .map(|(_, point)| point.seconds).collect()
+        })
+    }
+
+    /// The coarsenings of `operation` the selection compares, with their
+    /// strides: every retained point, then strides doubling until one phase
+    /// is left. Each halves the phases of the one before; no phase count is
+    /// fixed in advance.
+    pub fn phase_candidates(&self, operation: CommandOperation) -> Vec<(usize, Option<Vec<f64>>)> {
+        let mut candidates = vec![(1, None)];
+        let mut stride = 1usize;
+        let mut phases = self.answered[Self::index(operation)].len();
+        while phases > 1 {
+            stride = stride.saturating_mul(2);
+            let coarser = self.coarsening(operation, stride);
+            phases = coarser.as_ref().map_or(0, Vec::len);
+            candidates.push((stride, coarser));
+        }
+        candidates
+    }
+
+    /// The stride of `breakpoints` among `operation`'s coarsenings.
+    pub fn phase_stride(&self, operation: CommandOperation, breakpoints: Option<&[f64]>) -> Option<usize> {
+        self.phase_candidates(operation).into_iter()
+            .find(|(_, candidate)| candidate.as_deref() == breakpoints)
+            .map(|(stride, _)| stride)
+    }
+
     /// The phase breakpoints of `operation` chosen by prospective evidence
     /// and resource (`kernel::phases::PhaseLaw::select`): among
     /// `candidates` (increasing retained times ending at the last; None is
@@ -1303,13 +1354,13 @@ impl ConfirmationLatencyLaw {
     /// score to `samples` matured after this law was formed — (age in s of
     /// the observed answer, outcome 0 applied / 1 terminated / 2 rejected)
     /// or (age reached, None) for a command censored unanswered — within
-    /// `work`. Returns the chosen breakpoints and their score.
+    /// `work`. Returns the index of the chosen candidate and its score.
     pub fn select_phase_breakpoints(
         &self, operation: CommandOperation, candidates: &[Option<Vec<f64>>], samples: &[(f64, Option<usize>)],
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(Vec<f64>, f64)> {
-        let (law, score) = crate::control::kernel::phases::PhaseLaw::select(self, operation, candidates, samples, work)?;
-        Ok((law.breakpoints, score))
+    ) -> Result<(usize, f64)> {
+        let (_, score, index) = crate::control::kernel::phases::PhaseLaw::select(self, operation, candidates, samples, work)?;
+        Ok((index, score))
     }
 
     /// sup |published − full-sample law| of Post, Cancel, Amend and the
@@ -1392,6 +1443,15 @@ impl ConfirmationLatencyLaw {
         }
         if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {
             return Err("command settlement tail is not a time".into());
+        }
+        for (breakpoints, points) in self.phase_breakpoints.iter().zip(&self.answered) {
+            if let Some(times) = breakpoints
+                && (times.windows(2).any(|pair| pair[0] >= pair[1])
+                    || times.iter().any(|time| !points.iter().any(|point| point.seconds == *time))
+                    || times.last() != points.last().map(|point| &point.seconds))
+            {
+                return Err("phase breakpoints must be increasing retained times ending at the last".into());
+            }
         }
         Ok(())
     }

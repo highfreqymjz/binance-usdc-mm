@@ -286,7 +286,7 @@ impl<'a> ProductionLaw<'a> {
         ].map(|operation| {
             model.execution.confirmation_latency.as_ref()
                 .ok_or_else(|| "Unknown: no command resolution law".to_string())
-                .and_then(|latency| PhaseLaw::of(latency, operation, None).map_err(|reason| unknown(&reason)))
+                .and_then(|latency| PhaseLaw::of(latency, operation, latency.phase_breakpoints(operation)).map_err(|reason| unknown(&reason)))
         });
         let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
         let mark = MarkUpdateLaw::of(&mark.receipt_pairs).map_err(|reason| unknown(&reason));
