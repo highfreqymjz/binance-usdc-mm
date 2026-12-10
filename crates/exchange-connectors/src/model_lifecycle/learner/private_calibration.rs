@@ -3161,12 +3161,21 @@ impl DecisionLabels {
     /// The fill price tilt θ the event law applies (`tilt_fill_marks`):
     /// zero, the public law, until the window fit is identified.
     pub(super) fn price_residual_law(&self) -> mm_core::control::model::FillPriceResidualLaw {
+        self.price_tilt_reading().0
+    }
+
+    /// The fill price tilt the next publication carries, with the fit's θ̂
+    /// before shrinkage (the operator's reading of its size).
+    pub(super) fn price_tilt_reading(&self) -> (mm_core::control::model::FillPriceResidualLaw, Option<[f64; 2]>) {
         let fit = self.price.fit();
-        mm_core::control::model::FillPriceResidualLaw {
-            tilt: fit.tilt,
-            labels: self.price.labels_per_side(),
-            identified: fit.identified,
-        }
+        (
+            mm_core::control::model::FillPriceResidualLaw {
+                tilt: fit.tilt,
+                labels: self.price.labels_per_side(),
+                identified: fit.identified,
+            },
+            fit.raw,
+        )
     }
 
     pub(super) fn status(&self, queue_forgetting: &Forgetting) -> DecisionLabelStatus<'_> {
