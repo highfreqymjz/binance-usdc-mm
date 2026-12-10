@@ -759,6 +759,10 @@ impl ProjectedNaturalGradient {
             // Large sufficient masses can round an interior estimate to 1.
             // Keep the represented geometric law on its open parameter domain.
             channel.marks.tail_success = (success / tail_total).min(1.0_f64.next_down());
+            // The law states the evidence it now rests on: the discounted
+            // masses, as the fit's smoothed counts did at its formation.
+            channel.marks.fit_events = total;
+            channel.marks.fit_tail_events = success;
             if !channel.marks.tail_probability.is_finite()
                 || !(0.0..=1.0).contains(&channel.marks.tail_probability)
                 || !channel.marks.tail_success.is_finite()

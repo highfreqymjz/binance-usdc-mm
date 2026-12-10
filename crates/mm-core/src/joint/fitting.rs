@@ -132,8 +132,12 @@ fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
         lower = *e;
     }
     // Geometric tail on q - tail_start: success = 1 / (1 + mean excess),
-    // with the same half-count smoothing.
-    let success = ((tail_n + 0.5) / (tail_n + 0.5 + tail_excess)).clamp(1e-6, 1.0 - 1e-9);
+    // with the same half-count smoothing. It is positive (the smoothed
+    // successes are), and below one once any excess is seen; without one
+    // it is held at the largest double below one, the open domain the
+    // geometric law takes (as the online estimator holds it), not a chosen
+    // bound.
+    let success = ((tail_n + 0.5) / (tail_n + 0.5 + tail_excess)).min(1.0_f64.next_down());
     let law = MarkLaw {
         bins,
         tail_start,
