@@ -1873,6 +1873,10 @@ fn booked_fee(
 }
 
 impl DecisionLabels {
+    /// The fill forecast counts by cause and leaves, for the run log (A4).
+    pub(super) fn forecast_counts(&self) -> ForecastCounts {
+        self.counts.forecast.clone()
+    }
     pub(super) fn service_revision(&self) -> u64 { self.service.revision }
     pub(super) fn service_observations_for(&self, condition: mm_core::control::model::ServiceCondition) -> u64 {
         self.service.observations_for(condition)
