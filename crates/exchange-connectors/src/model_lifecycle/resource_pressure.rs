@@ -102,37 +102,74 @@ pub(crate) const DECISION_SLO_NS: u64 = 5_000_000;
 /// f64 bits; 0 while unmeasured.
 static QUEUE_FILTER_NS_PER_UNIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Running mean and variance (Welford) of one measured quantity.
-#[derive(Clone, Copy, Default)]
+/// Running mean, variance (Welford) and minimum of one measured quantity.
+#[derive(Clone, Copy)]
 struct Moments {
     n: u64,
     mean: f64,
     m2: f64,
+    min: f64,
 }
 
 impl Moments {
+    const EMPTY: Self = Self { n: 0, mean: 0.0, m2: 0.0, min: f64::INFINITY };
+
     fn push(&mut self, x: f64) {
         self.n += 1;
         let delta = x - self.mean;
         self.mean += delta / self.n as f64;
         self.m2 += delta * (x - self.mean);
+        self.min = self.min.min(x);
     }
-    /// The interval mean ± z · standard error; None below two samples.
-    fn interval(&self, z: f64) -> Option<(f64, f64)> {
-        (self.n >= 2).then(|| {
-            let error = z * (self.m2 / (self.n - 1) as f64 / self.n as f64).sqrt();
-            (self.mean - error, self.mean + error)
-        })
+
+    /// The moments of both batches together (Chan et al.).
+    fn merged(&self, other: &Self) -> Self {
+        let n = self.n + other.n;
+        if self.n == 0 || other.n == 0 {
+            return if self.n == 0 { *other } else { *self };
+        }
+        let delta = other.mean - self.mean;
+        Self {
+            n,
+            mean: self.mean + delta * other.n as f64 / n as f64,
+            m2: self.m2 + other.m2 + delta * delta * self.n as f64 * other.n as f64 / n as f64,
+            min: self.min.min(other.min),
+        }
+    }
+
+    /// The squared standard error of the mean; None below two samples.
+    fn mean_variance(&self) -> Option<f64> {
+        (self.n >= 2).then(|| self.m2 / (self.n - 1) as f64 / self.n as f64)
+    }
+
+    /// Whether `later`'s mean differs from this batch's beyond z times the
+    /// standard error of the difference of two independent means. None
+    /// while either batch has fewer than two samples.
+    fn refuted_by(&self, later: &Self, z: f64) -> Option<bool> {
+        let spread = (self.mean_variance()? + later.mean_variance()?).sqrt();
+        Some((later.mean - self.mean).abs() > z * spread)
     }
 }
 
-/// The queue filter measurements since the budget in force was published:
-/// CPU ns per entry (one sample per probe) and the live entries the memory
-/// admits (one sample per budget evaluation).
-static QUEUE_FILTER_SAMPLES: std::sync::Mutex<(Moments, Moments)> =
-    std::sync::Mutex::new((Moments { n: 0, mean: 0.0, m2: 0.0 }, Moments { n: 0, mean: 0.0, m2: 0.0 }));
+/// The queue filter measurements, each a pair (CPU ns per entry, one sample
+/// per probe; live entries the memory admits, one sample per budget
+/// evaluation): `reference`, the batch the budget in force was formed from,
+/// and `since`, the samples taken after it. `measured_share`: whether that
+/// budget's time share came from a measured P99 of the rest of the
+/// application (else the whole SLO).
+struct QueueFilterSamples {
+    reference: (Moments, Moments),
+    since: (Moments, Moments),
+    measured_share: Option<bool>,
+}
 
-fn queue_filter_samples() -> std::sync::MutexGuard<'static, (Moments, Moments)> {
+static QUEUE_FILTER_SAMPLES: std::sync::Mutex<QueueFilterSamples> = std::sync::Mutex::new(QueueFilterSamples {
+    reference: (Moments::EMPTY, Moments::EMPTY),
+    since: (Moments::EMPTY, Moments::EMPTY),
+    measured_share: None,
+});
+
+fn queue_filter_samples() -> std::sync::MutexGuard<'static, QueueFilterSamples> {
     QUEUE_FILTER_SAMPLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -150,7 +187,7 @@ pub(crate) fn record_queue_filter_probe(units: u64, cpu_ns: u64) {
     if units > 0 && cpu_ns > 0 {
         let per_unit = cpu_ns as f64 / units as f64;
         QUEUE_FILTER_NS_PER_UNIT.store(per_unit.to_bits(), std::sync::atomic::Ordering::Release);
-        queue_filter_samples().0.push(per_unit);
+        queue_filter_samples().since.0.push(per_unit);
     }
 }
 
@@ -186,21 +223,32 @@ pub(crate) fn memory_for_queue_filter() -> Option<u64> {
     }
 }
 
+/// The one-event time share of the queue filter: the 5 ms SLO less the
+/// measured P99 of the rest of an event's application; the SLO itself, the
+/// design's bound, while that P99 is not measured yet. None when the rest
+/// leaves nothing. Also the probe's time slice.
+pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u64> {
+    DECISION_SLO_NS.checked_sub(other_apply_p99_ns.unwrap_or(0)).filter(|share| *share > 0)
+}
+
 /// The queue filter budget a model is published with (#819), from measured
-/// quantities only: states = floor(B / bytes per entry), B the memory above;
-/// work = the share of the 5 ms SLO the rest of an event's application
-/// leaves (its measured P99) divided by the measured ns per entry. None
-/// while any measurement is missing or leaves no room: the queue law is then
-/// Unknown in the Core.
+/// quantities only, formed from a batch of samples: work = the time share
+/// (`queue_filter_share_ns`) over the batch's mean CPU ns per entry;
+/// states = floor(B / bytes per entry) at the smallest memory B the batch
+/// measured (the conservative bound); work never above states (counted).
+/// None while a batch lacks either measurement or leaves no room: the queue
+/// law is then Unknown in the Core.
 ///
-/// `published`: the budget of the model in force. It is kept while every
-/// measurement since its publication is consistent with it at
-/// `confidence`: the published states inside the interval of the measured
-/// live entries, and the published work inside the interval the measured
-/// ns per entry gives (mean ± z·SE, z² the χ²(1) quantile at `confidence`,
-/// the statistical confidence of the configuration). Otherwise the point
-/// estimate replaces it and the samples start again. Below two samples the
-/// published budget stays; with none published the first estimate is used.
+/// `published`: the budget of the model in force. It is kept while the
+/// samples since its publication are consistent with the batch it was
+/// formed from at `confidence`: for each quantity, the difference of the
+/// two batch means within z times its standard error (z² the χ²(1)
+/// quantile at `confidence`, the statistical confidence of the
+/// configuration), and its time share from the same source (measured P99
+/// or the SLO). Otherwise it is formed again from the samples since, which
+/// become the reference. While its batch is too small to test against
+/// (fewer than two samples of either), the samples since join it and it is
+/// formed again from the whole batch.
 pub(crate) fn queue_filter_budget(
     other_apply_p99_ns: Option<u64>,
     published: Option<mm_core::control::model::QueueFilterBudget>,
@@ -208,46 +256,53 @@ pub(crate) fn queue_filter_budget(
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::model::QueueFilterBudget;
     let bytes = u64::try_from(QueueFilterBudget::bytes_per_state()).ok().filter(|b| *b > 0)?;
-    let memory = memory_for_queue_filter();
-    let mut samples = queue_filter_samples();
-    if let Some(memory) = memory {
-        samples.1.push((memory / bytes) as f64);
-    }
-    let estimate = (|| {
-        let share_ns = DECISION_SLO_NS.checked_sub(other_apply_p99_ns?)?;
-        let states = memory? / bytes;
-        let work = (share_ns as f64 / queue_filter_ns_per_unit()?).floor().min(u64::MAX as f64) as u64;
+    let share_ns = queue_filter_share_ns(other_apply_p99_ns);
+    let measured_share = other_apply_p99_ns.is_some();
+    let form = |(ns, states): &(Moments, Moments)| -> Option<QueueFilterBudget> {
+        let share_ns = share_ns?;
+        if ns.n == 0 || states.n == 0 || !(ns.mean.is_finite() && ns.mean > 0.0) || !states.min.is_finite() {
+            return None;
+        }
+        let states = states.min.max(0.0).floor().min(u64::MAX as f64) as u64;
+        let work = (share_ns as f64 / ns.mean).floor().min(u64::MAX as f64) as u64;
         // One event cannot form more entries than may live at once: where
         // the memory admits fewer, it binds the work too (counted).
         if work > states {
             QUEUE_FILTER_STATES_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let budget = QueueFilterBudget { states, work: work.min(states) };
-        budget.validate().ok().map(|()| (budget, share_ns))
-    })();
-    let Some(published) = published else {
-        if estimate.is_some() {
-            *samples = Default::default();
-        }
-        return estimate.map(|(budget, _)| budget);
+        budget.validate().ok().map(|()| budget)
     };
-    let Some((budget, share_ns)) = estimate else { return Some(published) };
+    let mut samples = queue_filter_samples();
+    if let Some(memory) = memory_for_queue_filter() {
+        samples.since.1.push((memory / bytes) as f64);
+    }
+    let whole = (samples.reference.0.merged(&samples.since.0), samples.reference.1.merged(&samples.since.1));
+    let reform_whole = |samples: &mut QueueFilterSamples| {
+        let budget = form(&whole)?;
+        samples.reference = whole;
+        samples.since = (Moments::EMPTY, Moments::EMPTY);
+        samples.measured_share = Some(measured_share);
+        Some(budget)
+    };
+    let Some(published) = published else { return reform_whole(&mut samples) };
+    // The batch in force is too small to test against, or its time share
+    // came from the other source: form it again from all samples so far.
+    if samples.reference.0.n < 2 || samples.reference.1.n < 2 || samples.measured_share != Some(measured_share) {
+        return reform_whole(&mut samples).or(Some(published));
+    }
     let Ok(z2) = mm_core::joint::statistics::chi_squared_quantile(confidence, 1) else { return Some(published) };
     let z = z2.sqrt();
-    let consistent = match (samples.0.interval(z), samples.1.interval(z)) {
-        (Some((ns_low, ns_high)), Some((states_low, states_high))) => {
-            let work_high = if ns_low > 0.0 { share_ns as f64 / ns_low } else { f64::INFINITY };
-            let work_low = share_ns as f64 / ns_high;
-            (states_low..=states_high).contains(&(published.states as f64))
-                && (work_low..=work_high).contains(&(published.work as f64))
-        }
-        // Too few samples to refute it.
-        _ => true,
-    };
-    if consistent {
+    let refuted = samples.reference.0.refuted_by(&samples.since.0, z).unwrap_or(false)
+        || samples.reference.1.refuted_by(&samples.since.1, z).unwrap_or(false);
+    if !refuted {
         return Some(published);
     }
-    *samples = Default::default();
+    let since = samples.since;
+    let Some(budget) = form(&since) else { return Some(published) };
+    samples.reference = since;
+    samples.since = (Moments::EMPTY, Moments::EMPTY);
+    samples.measured_share = Some(measured_share);
     Some(budget)
 }
 
@@ -890,4 +945,46 @@ fn mount_path(field: &str) -> PathBuf {
     // mountinfo escapes whitespace and backslashes with three octal digits.
     PathBuf::from(field.replace("\\040", " ").replace("\\011", "\t")
         .replace("\\012", "\n").replace("\\134", "\\"))
+}
+
+#[cfg(test)]
+mod queue_filter_budget_tests {
+    use super::Moments;
+
+    /// A deterministic stationary sequence: a fixed mean with bounded noise.
+    fn batch(mean: f64, n: u64, phase: u64) -> Moments {
+        let mut moments = Moments::EMPTY;
+        for i in 0..n {
+            let noise = (((i + phase) * 7919) % 101) as f64 / 100.0 - 0.5;
+            moments.push(mean + noise);
+        }
+        moments
+    }
+
+    #[test]
+    fn stationary_batches_do_not_refute_the_reference() {
+        let z = 2.576;
+        let reference = batch(100.0, 20, 0);
+        for phase in 0..50 {
+            for n in 2..40 {
+                assert_eq!(reference.refuted_by(&batch(100.0, n, phase), z), Some(false), "phase {phase}, n {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_moved_mean_refutes_and_merging_keeps_the_moments() {
+        let z = 2.576;
+        let reference = batch(100.0, 20, 0);
+        assert_eq!(reference.refuted_by(&batch(110.0, 20, 3), z), Some(true));
+        assert_eq!(reference.refuted_by(&batch(110.0, 1, 3), z), None);
+        let (a, b) = (batch(100.0, 7, 1), batch(100.0, 9, 8));
+        let mut whole = Moments::EMPTY;
+        for i in 0..7 { whole.push(100.0 + (((i + 1) * 7919) % 101) as f64 / 100.0 - 0.5); }
+        for i in 0..9 { whole.push(100.0 + (((i + 8) * 7919) % 101) as f64 / 100.0 - 0.5); }
+        let merged = a.merged(&b);
+        assert_eq!(merged.n, whole.n);
+        assert!((merged.mean - whole.mean).abs() < 1e-9 && (merged.m2 - whole.m2).abs() < 1e-6);
+        assert_eq!(merged.min, whole.min);
+    }
 }

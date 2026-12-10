@@ -5369,9 +5369,9 @@ fn queue_filter_budget_at(
             }) else {
                 return resource_pressure::queue_filter_budget(other_apply_p99_ns, published, confidence);
             };
-            let slice_ns = other_apply_p99_ns.map_or(resource_pressure::DECISION_SLO_NS, |p99| {
-                resource_pressure::DECISION_SLO_NS.saturating_sub(p99)
-            });
+            let Some(slice_ns) = resource_pressure::queue_filter_share_ns(other_apply_p99_ns) else {
+                return resource_pressure::queue_filter_budget(other_apply_p99_ns, published, confidence);
+            };
             let allocation = state.model.as_ref()
                 .and_then(|model| model.execution.service.public.as_ref())
                 .and_then(|law| law.probability(mm_core::control::model::ServiceCondition {
@@ -5379,7 +5379,24 @@ fn queue_filter_budget_at(
                 }))
                 .unwrap_or(mm_core::control::model::PUBLIC_FIFO_ALLOCATION);
             if let Some(started) = thread_cpu_ns() {
-                let mut stop = || thread_cpu_ns().is_none_or(|now| now.saturating_sub(started) >= slice_ns);
+                // The clock is read where the entries so far predict the
+                // slice ends (at the first admission, then at each predicted
+                // end), not at every admission: its own cost stays out of
+                // the cost per entry.
+                let (mut calls, mut next_read) = (0u64, 1u64);
+                let mut stop = || {
+                    calls += 1;
+                    if calls < next_read {
+                        return false;
+                    }
+                    let Some(spent) = thread_cpu_ns().map(|now| now.saturating_sub(started)) else { return true };
+                    if spent >= slice_ns {
+                        return true;
+                    }
+                    let per_call = spent.max(1) as f64 / calls as f64;
+                    next_read = calls + ((slice_ns - spent) as f64 / per_call).floor().max(1.0) as u64;
+                    false
+                };
                 if let (Ok((units, _)), Some(ended)) = (state.queue_filter_probe(allocation, states, &mut stop), thread_cpu_ns()) {
                     resource_pressure::record_queue_filter_probe(units, ended.saturating_sub(started));
                 }
