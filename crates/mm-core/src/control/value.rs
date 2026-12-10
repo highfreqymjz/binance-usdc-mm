@@ -1430,6 +1430,36 @@ pub(super) mod tests {
         assert!((total - 1e4).abs() <= 1e-6 * 1e4);
     }
 
+    /// §5.0 boundary layer: a fast phase whose terminal disagrees with
+    /// its exit (G_F = 1, G_B = 0: e(0) = 1) fails the static recovery at a
+    /// 0.01 budget. The handoff solves the full generator at 2^j·0.1 ms and
+    /// hands over at the first time the solved values leave room (about
+    /// e^{−8} of the layer at 0.8 ms); it agrees with the unreduced solve
+    /// within both bounds, and reports the carried handoff error.
+    #[test]
+    fn boundary_layer_is_solved_full_and_handed_to_the_reduction() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let terminal = [0.0, 1.0, 0.0];
+        let nodes = [0.0, 2.5, 5.0];
+        let seg = segment(&rows, &terminal, &nodes, 1e-2);
+        let checked = check_segment(&seg, None).unwrap();
+        let (reduced, report) = reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
+        assert!(report.handoff_seconds > 0.0 && report.handoff_seconds < 1e-3, "{}", report.handoff_seconds);
+        assert!(report.handoff_error > 0.0 && report.handoff_error <= 1e-2 / 2.0);
+        assert!(report.reduced_work < report.unreduced_work);
+        let checked = check_segment(&seg, None).unwrap();
+        let full = evaluate_columns(&seg, checked, None, &mut usize::MAX.clone()).unwrap().pop().unwrap();
+        assert_eq!(reduced.nodes.len(), nodes.len());
+        for (a, b) in reduced.nodes.iter().zip(&full.nodes) {
+            assert_eq!(a.seconds, b.seconds);
+            assert!(a.span_error <= 1e-2);
+            for i in 0..3 {
+                let gap = (a.values[i] - a.values[0]) - (b.values[i] - b.values[0]);
+                assert!(gap.abs() <= a.span_error + b.span_error, "row {i} at {}: {gap}", a.seconds);
+            }
+        }
+    }
+
     /// A closed class inside the fast candidate set (two fast states that
     /// only swap) makes A singular: they stay slow, nothing is eliminated.
     #[test]
