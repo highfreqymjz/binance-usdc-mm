@@ -273,6 +273,18 @@ pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
             ]
         } else if dimension.starts_with("x-mbx-order-count-") {
             &[("place", 1), ("amend", 1), ("reduce", 1)]
+        } else if dimension.starts_with(WS_WEIGHT_PREFIX) {
+            // The WebSocket API's own weight: its commands and setup, and a
+            // REST cancel, which the venue counts against the same limit
+            // ("REST single/batch order place/modify/cancel requests are
+            // counted against the same limit as WebSocket API requests").
+            &[
+                ("cancel", WS_ORDER_CANCEL.ip_weight),
+                ("ws_cancel", WS_ORDER_CANCEL.ip_weight),
+                ("ws_command_handshake", WS_HANDSHAKE.ip_weight),
+                ("ws_command_logon", WS_SESSION_LOGON.ip_weight),
+                ("ws_order_status", WS_ORDER_STATUS.ip_weight),
+            ]
         } else {
             continue;
         };
@@ -709,6 +721,10 @@ pub const WS_ORDER_CANCEL: WsCost = WsCost { method: "order.cancel", ip_weight: 
 pub const WS_SESSION_LOGON: WsCost = WsCost { method: "session.logon", ip_weight: 2, orders: 0 };
 /// "WebSocket handshake attempt costs 5 weight."
 pub const WS_HANDSHAKE: WsCost = WsCost { method: "handshake", ip_weight: 5, orders: 0 };
+/// `order.status` "IP Weight 1"
+/// (https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/Query-Order,
+/// read 2026-12-10).
+pub const WS_ORDER_STATUS: WsCost = WsCost { method: "order.status", ip_weight: 1, orders: 0 };
 
 /// The counter dimension of one rate-limit row: REQUEST_WEIGHT rows of the
 /// WebSocket API in its own pool, ORDERS rows in the shared UID counters.

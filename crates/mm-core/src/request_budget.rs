@@ -1140,7 +1140,7 @@ impl ManagedRequests {
         maximum_windows: usize,
     ) -> Result<Self> {
         let budget = RequestBudget::new(version, limits, maximum_reservations, maximum_windows)?;
-        for kind in ["place", "cancel", "amend", "reduce"] {
+        for kind in ["place", "cancel", "ws_cancel", "amend", "reduce"] {
             let costs = command_costs
                 .get(kind)
                 .ok_or("missing command capability costs")?;
@@ -1182,9 +1182,9 @@ impl ManagedRequests {
             .and_then(|span| span.checked_add(u128::from(time_policy.admission_ms)))
             .and_then(|span| span.checked_add(u128::from(time_policy.timeout_ms)))
             .ok_or("request accounting span overflow")?;
-        let command_kinds = ["place", "amend", "cancel", "reduce"];
+        let command_kinds = ["place", "amend", "cancel", "ws_cancel", "reduce"];
         let mut shared_bound = None::<u128>;
-        let mut per_kind = [None::<u128>; 4];
+        let mut per_kind = [None::<u128>; 5];
         for (dimension, limit) in &self.budget.limits {
             if limit.window_ms == 0 {
                 return Err("invalid request window duration".into());
