@@ -1820,6 +1820,17 @@ impl OperatingMetrics {
                 .and_then(|control| control.active_continuation().released.as_ref())
                 .map(|table| table.reduction_summary()),
             // How that release weighed its reference proposals (#752).
+            // Its largest enclosure reward term over the pieces, and the
+            // disposal's (A5 diagnostic; the full list is in the status).
+            "release_enclosure": state.control.as_ref()
+                .and_then(|control| control.active_continuation().released.as_ref())
+                .map(|table| {
+                    let sources = table.enclosure_sources();
+                    let piece = sources.iter().filter(|source| !source.disposal)
+                        .max_by(|a, b| a.term.contribution.total_cmp(&b.term.contribution)).cloned();
+                    let disposal = sources.into_iter().find(|source| source.disposal);
+                    serde_json::json!({ "largest_piece": piece, "disposal": disposal })
+                }),
             "release_proposal_weights": state.control.as_ref()
                 .and_then(|control| control.active_continuation().released.as_ref())
                 .and_then(|table| table.proposal_weights()),

@@ -110,6 +110,10 @@ pub struct Status {
     /// bands, bands that fell back to the conditional point law, largest
     /// occupancy error (seconds × probability). None: not computed.
     pub release_proposal_weights: Option<mm_core::control::ProposalWeights>,
+    /// The reward terms of the installed release's enclosures (A5
+    /// diagnostic): each piece's own row of largest reward half-width, and
+    /// the disposal's, with their contributions.
+    pub release_enclosure: Vec<mm_core::control::EnclosureSource>,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -327,6 +331,7 @@ impl Lifecycle {
                 timings: Timings::default(),
                 release_reduction: None,
                 release_proposal_weights: None,
+                release_enclosure: Vec::new(),
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -954,6 +959,7 @@ impl Lifecycle {
             let table = state.control.as_ref().and_then(|control| control.active_continuation().released.as_ref());
             self.status.release_reduction = table.map(|table| table.reduction_summary());
             self.status.release_proposal_weights = table.and_then(|table| table.proposal_weights().copied());
+            self.status.release_enclosure = table.map(|table| table.enclosure_sources()).unwrap_or_default();
             self.reduction_of = installed;
         }
         if let Some(control) = &state.control {

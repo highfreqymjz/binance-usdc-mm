@@ -170,6 +170,8 @@ pub(crate) struct PublishedPiece {
     pub interpolation_error: f64,
     /// Span bound of the reward enclosures' effect anywhere in the piece.
     pub enclosure: f64,
+    /// The piece's own reward term of that enclosure.
+    pub reward: EnclosureTerm,
     /// Sparse work its value solve took (the cap of its forward dual).
     pub solve_work: usize,
 }
@@ -189,6 +191,9 @@ pub(crate) struct PublishedValue {
     /// The reference proposals' weights on the final evaluation (§5.3),
     /// when they were computed.
     pub proposal_weights: Option<ProposalWeights>,
+    /// The disposal's reward term of the enclosure the ordinary terminal
+    /// carries from T_g.
+    pub disposal_reward: Option<EnclosureTerm>,
     /// The ordinary terminal G at T (§6.2 refresh defect base).
     switched: Terminal,
     /// The calendar and prices the release solved with: the Funding
@@ -308,6 +313,7 @@ impl PublishedValue {
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
             proposal_weights: self.proposal_weights,
+            disposal_reward: self.disposal_reward,
             condition_partition: condition_partition.clone(),
             command_phases,
             reference: self.bands.first()
@@ -331,6 +337,7 @@ impl PublishedValue {
                 }).collect(),
                 interpolation_error: piece.interpolation_error,
                 enclosure: piece.enclosure,
+                reward: piece.reward,
                 reduction: piece.values.reduction.clone(),
                 solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
             }).collect(),
@@ -369,6 +376,8 @@ pub struct ReleasedTable {
     pub(crate) improvements: usize,
     /// How the release's reference proposals were weighed (§5.3).
     pub(crate) proposal_weights: Option<ProposalWeights>,
+    /// The disposal's reward term of the enclosure carried from T_g.
+    pub(crate) disposal_reward: Option<EnclosureTerm>,
     /// The proved reference policy in force from the release's start (its
     /// first band): where the next release of the same model starts
     /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
@@ -402,6 +411,8 @@ pub(crate) struct ReleasedPiece {
     pub nodes: Vec<ReleasedNode>,
     pub interpolation_error: f64,
     pub enclosure: f64,
+    /// The piece's own reward term of `enclosure` (A5 diagnostic).
+    pub reward: EnclosureTerm,
     /// The verified fast–slow reduction of the piece's solve (§5.0): its
     /// fast/slow rows, nonzeros before/after, structural bound and work
     /// estimates, or why it was solved unreduced.
@@ -444,6 +455,25 @@ pub struct ReductionSummary {
 impl ReleasedTable {
     /// How the release's reference proposals were weighed (§5.3): for the
     /// run log and status (A4). None when they were never computed.
+    /// The reward terms of the release's enclosures, for the run log and
+    /// status (A5 diagnostic): each piece's own (its row named by its
+    /// leaf's class) and the disposal's. Read-only; the solve is unchanged.
+    pub fn enclosure_sources(&self) -> Vec<EnclosureSource> {
+        let pieces = self.pieces.iter().map(|piece| EnclosureSource {
+            disposal: false,
+            piece_start_ns: Some(piece.start_ns),
+            piece_end_ns: Some(piece.end_ns),
+            class: piece.reward.row.and_then(|row| self.leaves.get(usize::try_from(row).ok()?))
+                .map(|leaf| format!("{:?}", leaf.class)),
+            term: piece.reward,
+            enclosure: Some(piece.enclosure),
+        });
+        let disposal = self.disposal_reward.map(|term| EnclosureSource {
+            disposal: true, piece_start_ns: None, piece_end_ns: None, class: None, term, enclosure: None,
+        });
+        pieces.chain(disposal).collect()
+    }
+
     pub fn proposal_weights(&self) -> Option<&ProposalWeights> {
         self.proposal_weights.as_ref()
     }
@@ -684,9 +714,73 @@ impl ReleasedReader<'_> {
     }
 }
 
-fn reward_half(rows: &JointRows, available: &[bool]) -> f64 {
-    (0..rows.len()).filter(|&i| available[i] && rows.status[i] == RowStatus::Built)
-        .map(|i| rows.reward[i].width() / 2.0).filter(|w| w.is_finite()).fold(0.0, f64::max)
+/// The largest half-width of the available built rows' reward intervals,
+/// and the row that has it (first on ties), in the one pass that finds it.
+fn reward_half(rows: &JointRows, available: &[bool]) -> RewardHalf {
+    let mut largest = RewardHalf::default();
+    for i in (0..rows.len()).filter(|&i| available[i] && rows.status[i] == RowStatus::Built) {
+        let half = rows.reward[i].width() / 2.0;
+        if half.is_finite() && half > largest.half {
+            largest = RewardHalf { half, row: Some(i), lower: rows.reward[i].lower, upper: rows.reward[i].upper };
+        }
+    }
+    largest
+}
+
+/// `reward_half`: the half-width and the row (with its reward interval)
+/// that bounds a reward enclosure.
+#[derive(Clone, Copy, Debug, Default)]
+struct RewardHalf {
+    half: f64,
+    row: Option<usize>,
+    lower: f64,
+    upper: f64,
+}
+
+impl RewardHalf {
+    /// The released record of this term: `contribution` = 2 · `multiplier`
+    /// · half, `multiplier` the piece's seconds or the disposal's
+    /// transience factor over its departure rate.
+    fn term(self, multiplier: f64) -> EnclosureTerm {
+        EnclosureTerm {
+            row: self.row.map(|row| row as u64),
+            reward_lower: self.row.map(|_| self.lower),
+            reward_upper: self.row.map(|_| self.upper),
+            half_width: self.half,
+            multiplier,
+            contribution: 2.0 * multiplier * self.half,
+        }
+    }
+}
+
+/// The reward term of an enclosure (A5 diagnostic, read-only): the row
+/// whose reward interval has the largest half-width among the rows the
+/// term covers, that interval, the half-width, its multiplier and its
+/// contribution 2 · multiplier · half-width to the enclosure (USDC).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnclosureTerm {
+    pub row: Option<u64>,
+    pub reward_lower: Option<f64>,
+    pub reward_upper: Option<f64>,
+    pub half_width: f64,
+    pub multiplier: f64,
+    pub contribution: f64,
+}
+
+/// One enclosure source of a release, for the run log and status
+/// (`ReleasedTable::enclosure_sources`): a piece's own reward term (its
+/// rows are the released leaves, `class` names the row's leaf) or the
+/// disposal's (its rows are the disposal strip's, not released).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EnclosureSource {
+    pub disposal: bool,
+    pub piece_start_ns: Option<u64>,
+    pub piece_end_ns: Option<u64>,
+    pub class: Option<String>,
+    pub term: EnclosureTerm,
+    /// The piece's whole enclosure (the carried terminal part included).
+    pub enclosure: Option<f64>,
 }
 
 fn points(representatives: &Representatives) -> Vec<Vec<(ModelState, f64)>> {
@@ -749,7 +843,8 @@ fn propagate(
         let piece_start = boundaries.get(index).map_or(start_ns, |settlement| settlement.at_ns.max(start_ns));
         let seconds = (piece_end - piece_start) as f64 / 1e9;
         if seconds > 0.0 {
-            let enclosure = terminal.enclosure + 2.0 * seconds * reward_half(interval_rows, &terminal.available);
+            let reward = reward_half(interval_rows, &terminal.available).term(seconds);
+            let enclosure = terminal.enclosure + reward.contribution;
             let share = tail_budget * seconds / total_seconds;
             let budget = terminal.span_error + share;
             let nodes: Vec<f64> = match interpolation_budget {
@@ -785,7 +880,7 @@ fn propagate(
                 let error = interpolation_span_error(rows, &finite, spacing, &values.available)?;
                 debug_assert!(error <= interpolation * (1.0 + 1e-9) || spacing == seconds);
                 let solve_work = remaining.saturating_sub(work.remaining());
-                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, solve_work });
+                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, reward, solve_work });
             }
             terminal = next;
         }
@@ -819,6 +914,8 @@ fn closed(rows: &JointRows, available: &[bool]) -> Vec<bool> {
 struct Disposal {
     representatives: Representatives,
     at_operating_end: Terminal,
+    /// The disposal rows' reward term of its enclosure.
+    reward: EnclosureTerm,
 }
 
 /// The remaining seconds of a strip (start, end], positive and finite, or
@@ -847,13 +944,14 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     let departure = (0..rows.len()).filter(|&i| g.available[i] && !settled_rows[i])
         .map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
     let half = reward_half(&rows, &g.available);
-    let enclosure = if departure > 0.0 { 2.0 * half / departure * factor } else { 0.0 };
+    let reward = half.term(if departure > 0.0 { factor / departure } else { 0.0 });
+    let enclosure = reward.contribution;
     let at_cutoff = Terminal { values: g.values, available: g.available, span_error: g.span_error, enclosure };
     let (at_operating_end, _) = propagate(
         &rows, &representatives, at_cutoff, inputs.operating_end_ns, inputs.cutoff_ns, inputs.funding,
         inputs.contract, constraints, budget / 2.0, None, work,
     )?;
-    Ok(Disposal { representatives, at_operating_end })
+    Ok(Disposal { representatives, at_operating_end, reward })
 }
 
 /// The switch jump at T from `ordinary` into the disposal values: its
@@ -2139,6 +2237,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         operating_end_ns: inputs.operating_end_ns,
         improvements,
         proposal_weights: evaluated.weights.get().map(|weights| ProposalWeights::of(weights)),
+        disposal_reward: Some(disposal.reward),
         switched: evaluated.switched,
         funding: inputs.funding.iter().copied().filter(|settlement| settlement.at_ns > inputs.now_ns && settlement.at_ns <= inputs.cutoff_ns).collect(),
         constraints: inputs.economics.constraints.clone(),
@@ -2172,7 +2271,7 @@ mod tests {
         Evaluated {
             representatives,
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
-            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, solve_work: 0 }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0 }],
             weights: std::cell::OnceCell::new(),
             switched: Terminal { values: terminal.clone(), available: vec![true; terminal.len()], span_error: 0.0, enclosure: 0.0 },
         }
