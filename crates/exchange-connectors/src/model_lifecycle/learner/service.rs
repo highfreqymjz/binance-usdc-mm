@@ -114,10 +114,11 @@ impl Cohort {
         }
     }
 
-    /// Bytes this cohort holds, at the capacities of its vectors.
-    fn bytes(&self) -> Option<usize> {
+    /// Heap bytes this cohort holds behind its slot in the cohorts vector,
+    /// at the capacities of its vectors.
+    fn heap_bytes(&self) -> Option<usize> {
         self.observations.iter().try_fold(
-            std::mem::size_of::<Cohort>().checked_add(self.observations.capacity().checked_mul(std::mem::size_of::<Observation>())?)?,
+            self.observations.capacity().checked_mul(std::mem::size_of::<Observation>())?,
             |total, row| total.checked_add(row.likelihood.capacity().checked_mul(std::mem::size_of::<(u64, u64, f64)>())?),
         )
     }
@@ -161,9 +162,29 @@ fn log_binomial(n: u64, p: f64) -> Vec<f64> {
     logs.into_iter().map(|value| value - normalizer).collect()
 }
 
+/// A bound on the absolute rounding error of every entry of
+/// `log_binomial(n, p)` = `logs`: the recursion from the mode adds one
+/// ratio per step (each of |ln((n−k)/(k+1))| + |ln p| + |ln q| ≤ S, a few
+/// roundings) to an entry of magnitude ≤ L, at most n steps; then n + 1
+/// exponentials summed, a logarithm, and one subtraction.
+fn log_binomial_rounding(n: u64, p: f64, logs: &[f64]) -> f64 {
+    if !(p > 0.0 && p < 1.0) {
+        return 0.0;
+    }
+    let largest = logs.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    let size = n as f64 + 1.0;
+    let step = size.ln() + p.ln().abs() + (1.0 - p).ln().abs();
+    f64::EPSILON * (2.0 * n as f64 * (largest + 4.0 * step) + size + 3.0 + 2.0 * size.ln() + largest)
+}
+
 /// ln L = ln Σ Bin(s)ℓ(s), and the posterior mean and variance of S, by
-/// log-sum-exp. None only when no s of ℓ has mass at p (a boundary p).
-fn posterior(log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64, f64)> {
+/// log-sum-exp, and a bound on the rounding of ln L beyond that of the
+/// log masses (`log_binomial_rounding`, which enters twice: once in each
+/// x = ln Bin(s) + ln ℓ(s) and once through the largest x): per entry the
+/// roundings of x and of exp(x − max), the m-term sum, its logarithm and
+/// the final addition. None only when no s of ℓ has mass at p (a boundary
+/// p).
+fn posterior(log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64, f64, f64)> {
     let largest = likelihood.iter().flat_map(|&(lower, upper, l)| {
         (lower..=upper).map(move |s| (s, l))
     }).map(|(s, l)| log_masses[s as usize] + l.ln()).fold(f64::NEG_INFINITY, f64::max);
@@ -171,33 +192,54 @@ fn posterior(log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64,
         return None;
     }
     let (mut total, mut first, mut second) = (0.0, 0.0, 0.0);
+    let (mut entries, mut term) = (0.0, 0.0_f64);
     for &(lower, upper, l) in likelihood {
         let ln_l = l.ln();
         for s in lower..=upper {
-            let weight = (log_masses[s as usize] + ln_l - largest).exp();
+            let x = log_masses[s as usize] + ln_l;
+            let weight = (x - largest).exp();
             total += weight;
             first += weight * s as f64;
             second += weight * (s as f64) * (s as f64);
+            entries += 1.0;
+            term = term.max(2.0 * ln_l.abs() + 2.0 * x.abs() + (x - largest).abs());
         }
     }
     let mean = first / total;
-    Some((largest + total.ln(), mean, (second / total - mean * mean).max(0.0)))
+    let ln_total = largest + total.ln();
+    let rounding = f64::EPSILON * (term + entries + 1.0 + total.ln().abs() + largest.abs() + ln_total.abs());
+    Some((ln_total, mean, (second / total - mean * mean).max(0.0), rounding))
 }
 
 /// Score E[S | obs] − np and observed information Var S − Var(S | obs) of
 /// one observation in logit p.
 fn score_information(n: u64, p: f64, log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64)> {
-    let (_, mean, variance) = posterior(log_masses, likelihood)?;
+    let (_, mean, variance, _) = posterior(log_masses, likelihood)?;
     Some((mean - n as f64 * p, n as f64 * p * (1.0 - p) - variance))
 }
 
 /// Σ w ln L at p; −∞ where some observation has no mass.
 fn log_likelihood(n: u64, p: f64, observations: &[Observation]) -> f64 {
+    log_likelihood_bounded(n, p, observations).0
+}
+
+/// Σ w ln L at p and a bound on its rounding: each observation's
+/// (`posterior`, with the log masses' bound twice), its product with w,
+/// and the sum over the observations.
+fn log_likelihood_bounded(n: u64, p: f64, observations: &[Observation]) -> (f64, f64) {
     let log_masses = log_binomial(n, p);
-    observations.iter().map(|row| match posterior(&log_masses, &row.likelihood) {
-        Some((ln_total, ..)) => row.weight * ln_total,
-        None => f64::NEG_INFINITY,
-    }).sum()
+    let masses = 2.0 * log_binomial_rounding(n, p, &log_masses);
+    let (mut sum, mut bound, mut magnitude) = (0.0, 0.0, 0.0);
+    for row in observations {
+        let Some((ln_total, _, _, rounding)) = posterior(&log_masses, &row.likelihood) else {
+            return (f64::NEG_INFINITY, 0.0);
+        };
+        let term = row.weight * ln_total;
+        sum += term;
+        magnitude += term.abs();
+        bound += row.weight * (rounding + masses);
+    }
+    (sum, bound + f64::EPSILON * (observations.len() as f64 + 1.0) * magnitude)
 }
 
 const SERVICE_SAMPLE_VERSION: u32 = 4;
@@ -440,66 +482,104 @@ impl ServiceCalibration {
         let forward = pass.zip(build).and_then(|(pass, build)| {
             pass.checked_add(build)?.checked_add((n as usize + 1 + likelihood.len()).checked_mul(HALVINGS)?)
         });
-        // Memory: every cohort at its vectors' capacities, the cohorts
-        // vector's own capacity, the block's member table, and this
-        // observation (twice: a learner snapshot clones the state).
-        let member_bytes = forgetting.members().len()
-            .checked_mul(std::mem::size_of::<u64>() + std::mem::size_of::<mm_core::learning::BlockMember>() + 4 * std::mem::size_of::<usize>());
-        let incoming = std::mem::size_of::<Cohort>() + std::mem::size_of::<Observation>()
-            + likelihood.capacity() * std::mem::size_of::<(u64, u64, f64)>();
-        let held = |cohorts: &[Cohort], capacity: usize| -> Option<usize> {
-            cohorts.iter().try_fold(capacity.checked_mul(std::mem::size_of::<Cohort>())?, |total, cohort| total.checked_add(cohort.bytes()?))
-        };
-        let bytes = |cohorts: &[Cohort], capacity: usize| -> Option<usize> {
-            held(cohorts, capacity)?.checked_add(member_bytes?)?.checked_add(incoming)?.checked_mul(2)
-        };
-        // Under the memory budget's pressure, evict the cohorts that hold
-        // least: the smallest retained weight aged to now (the lazily
-        // discounted weight of a cohort not seen since), then the longest
-        // unseen; never this observation's own. An evicted cohort's
-        // condition returns to the parent law, its member leaves the block
-        // and its counts stay in the status totals.
-        if bytes(&self.cohorts, self.cohorts.capacity()).is_none_or(|bytes| bytes > byte_limit) {
-            let aged = |cohort: &Cohort| cohort.retained().value
-                * forgetting.rho(now_ns.saturating_sub(cohort.last_ns) as f64 / 1e9);
-            let mut order: Vec<(f64, u64, ServiceCondition)> = self.cohorts.iter()
-                .filter(|cohort| cohort.fitted.condition != condition)
-                .map(|cohort| (aged(cohort), cohort.last_ns, cohort.fitted.condition)).collect();
-            order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            for (_, _, evicted) in order {
-                if bytes(&self.cohorts, self.cohorts.capacity()).is_some_and(|bytes| bytes <= byte_limit) {
-                    break;
-                }
-                if let Ok(at) = self.cohorts.binary_search_by_key(&evicted, |cohort| cohort.fitted.condition) {
-                    let gone = self.cohorts.remove(at);
-                    self.cohorts.shrink_to_fit();
-                    self.evicted = self.evicted.saturating_add(1);
-                    self.evicted_observations = self.evicted_observations.saturating_add(gone.fitted.observations);
-                    forgetting.retire(member_key(evicted));
-                }
-            }
-        }
-        let key = self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition);
-        let duplicate = key.ok().and_then(|index| self.cohorts[index].observations.iter()
-            .position(|row| row.likelihood == likelihood && row.censored == censored));
-        let bytes = bytes(&self.cohorts, self.cohorts.capacity());
         let admitted = pass.zip(forward).filter(|&(pass, forward)| pass > 0
             && forward.checked_add(pass).is_some_and(|total| total <= work_limit));
-        let Some((pass, forward)) = admitted.filter(|_| bytes.is_some_and(|bytes| bytes <= byte_limit)) else {
-            self.resource_omissions = self.resource_omissions.saturating_add(1);
+        let freeze = |calibration: &mut Self| {
+            calibration.resource_omissions = calibration.resource_omissions.saturating_add(1);
             if let Ok(index) = key {
-                self.cohorts[index].frozen = true;
+                calibration.cohorts[index].frozen = true;
             }
+        };
+        // Work is decided first: no cohort is evicted for an observation the
+        // admitted work would refuse anyway.
+        let Some((pass, forward)) = admitted else {
+            freeze(self);
             return;
         };
+        // Memory: every cohort's slot (the cohorts vector's capacity) and
+        // its heap at its vectors' capacities, the block's member table,
+        // and what this observation adds — a slot and a member for a new
+        // condition, a row and its likelihood unless it repeats a held row,
+        // each reserved exactly — all twice (a learner snapshot clones the
+        // state).
+        let slot = std::mem::size_of::<Cohort>();
+        let member = std::mem::size_of::<u64>() + std::mem::size_of::<mm_core::learning::BlockMember>() + 4 * std::mem::size_of::<usize>();
+        let row = std::mem::size_of::<Observation>() + likelihood.capacity() * std::mem::size_of::<(u64, u64, f64)>();
+        let row_added = match key {
+            Ok(index) if duplicate.is_none() => {
+                let rows = &self.cohorts[index].observations;
+                row - if rows.len() < rows.capacity() { std::mem::size_of::<Observation>() } else { 0 }
+            }
+            Ok(_) => 0,
+            Err(_) => row,
+        };
+        // The total after evicting `evicted` cohorts holding `freed` heap
+        // bytes: an eviction shrinks the cohorts vector to its length.
+        let held_heap = self.cohorts.iter().try_fold(0usize, |total, cohort| total.checked_add(cohort.heap_bytes()?));
+        let total = |evicted: usize, freed: usize| -> Option<usize> {
+            let length = self.cohorts.len() - evicted;
+            let capacity = if evicted > 0 { length } else { self.cohorts.capacity() };
+            let new_slot = if key.is_err() && length == capacity { slot } else { 0 };
+            let members = forgetting.members().len().saturating_sub(evicted) + usize::from(key.is_err());
+            capacity.checked_mul(slot)?.checked_add(new_slot)?.checked_add(held_heap?.checked_sub(freed)?)?
+                .checked_add(members.checked_mul(member)?)?.checked_add(row_added)?.checked_mul(2)
+        };
+        // Under the memory budget, evict only cohorts that hold less than
+        // this observation's condition will after it: the smallest retained
+        // weight aged to now first (the lazily discounted weight of a cohort
+        // not seen since, at the current η — when it returns its own
+        // projection may keep more, but an evicted member also stops
+        // holding the block's η down), then the longest unseen; never this
+        // condition's own. Only if evicting them makes room are they
+        // evicted; otherwise none is and the observation is refused, so the
+        // store always keeps the conditions that hold most. An evicted
+        // cohort's condition returns to the parent law, its member leaves
+        // the block and its counts stay in the status totals.
+        let mut evict: Vec<ServiceCondition> = Vec::new();
+        if total(0, 0).is_none_or(|bytes| bytes > byte_limit) {
+            let incoming = key.ok().map_or(0.0, |index| self.cohorts[index].retained().value) + 1.0;
+            let aged = |cohort: &Cohort| cohort.retained().value
+                * forgetting.rho(now_ns.saturating_sub(cohort.last_ns) as f64 / 1e9);
+            let mut order: Vec<(f64, u64, ServiceCondition, Option<usize>)> = self.cohorts.iter()
+                .filter(|cohort| cohort.fitted.condition != condition)
+                .map(|cohort| (aged(cohort), cohort.last_ns, cohort.fitted.condition, cohort.heap_bytes()))
+                .filter(|held| held.0 < incoming)
+                .collect();
+            order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut freed = Some(0usize);
+            for (_, _, evicted, heap) in order {
+                freed = freed.zip(heap).and_then(|(freed, heap)| freed.checked_add(heap));
+                evict.push(evicted);
+                if freed.and_then(|freed| total(evict.len(), freed)).is_some_and(|bytes| bytes <= byte_limit) {
+                    break;
+                }
+            }
+            if !freed.and_then(|freed| total(evict.len(), freed)).is_some_and(|bytes| bytes <= byte_limit) {
+                freeze(self);
+                return;
+            }
+        }
+        for evicted in &evict {
+            if let Ok(at) = self.cohorts.binary_search_by_key(evicted, |cohort| cohort.fitted.condition) {
+                let gone = self.cohorts.remove(at);
+                self.evicted = self.evicted.saturating_add(1);
+                self.evicted_observations = self.evicted_observations.saturating_add(gone.fitted.observations);
+                forgetting.retire(member_key(*evicted));
+            }
+        }
+        if !evict.is_empty() {
+            self.cohorts.shrink_to_fit();
+        }
+        let key = self.cohorts.binary_search_by_key(&condition, |cohort| cohort.fitted.condition);
         // Admit allocations before modifying the fitted cohort. A failed
         // allocation must leave both its likelihood and revision untouched.
-        if key.is_err() && self.cohorts.try_reserve(1).is_err() {
+        let mut fresh = Vec::new();
+        if key.is_err() && (self.cohorts.try_reserve_exact(1).is_err() || fresh.try_reserve_exact(1).is_err()) {
             self.resource_omissions = self.resource_omissions.saturating_add(1);
             return;
         }
         if let Ok(index) = key
-            && duplicate.is_none() && self.cohorts[index].observations.try_reserve(1).is_err()
+            && duplicate.is_none() && self.cohorts[index].observations.try_reserve_exact(1).is_err()
         {
             self.resource_omissions = self.resource_omissions.saturating_add(1);
             return;
@@ -509,7 +589,7 @@ impl ServiceCalibration {
             Err(index) => {
                 self.cohorts.insert(index, Cohort {
                     fitted: ServiceRow { condition, allocation_probability: 0.0, observations: 0, censored: 0 },
-                    observations: Vec::new(),
+                    observations: fresh,
                     last_ns: now_ns,
                     identified: false,
                     pruned: 0,
@@ -636,21 +716,27 @@ pub(super) fn member_key(condition: ServiceCondition) -> u64 {
 /// an iteration over the same observations raises it by no more than its
 /// rounding (0 ≤ Δ ≤ 8ε Σ|w ln L_i|). The stop is then refined by one
 /// Newton step in logit p on the score and the observed information of
-/// that last pass (Louis), kept only if it does not lower the likelihood:
-/// EM's stop leaves p within √(2Δλ²/((1 − λ²)I)) of the maximum, the Newton step
-/// brings it to the representation's resolution, and the distance EM's
-/// stop left, √(2Δλ²/((1 − λ²) I)) with λ the missing-information fraction,
-/// is reported as the fit's resolution in p.
+/// that last pass (Louis), kept unless it lowers the likelihood by more
+/// than the rounding bound of the two evaluations compared
+/// (`log_likelihood_bounded`, which grows with the entries and the
+/// magnitudes of the log masses, so it is not 8ε Σ|w ln L|): EM's stop
+/// leaves p within √(2Δλ²/((1 − λ²) I)) of the maximum, λ the
+/// missing-information fraction, the Newton step brings it to the
+/// representation's resolution, and that distance — with Δ = 0 read as
+/// its bound 8ε Σ|w ln L| — is reported as the fit's resolution in p.
 fn fit(n: u64, cohort: &Cohort, iterations: usize) -> Fitted {
     let previous = cohort.fitted.allocation_probability;
     let mut p = if previous > 0.0 && previous < 1.0 { previous } else { 0.5 };
     let mut last: Option<(f64, usize)> = None;
     for _ in 0..iterations {
         let log_masses = log_binomial(n, p);
+        let masses = 2.0 * log_binomial_rounding(n, p, &log_masses);
+        let mut bound = 0.0;
         let (mut expected, mut weight, mut log_likelihood, mut magnitude) = (0.0, 0.0, 0.0, 0.0);
         let (mut score, mut information, mut complete, mut counted) = (0.0, 0.0, 0.0, 0usize);
         for row in &cohort.observations {
-            if let Some((ln_total, mean, variance)) = posterior(&log_masses, &row.likelihood) {
+            if let Some((ln_total, mean, variance, rounding)) = posterior(&log_masses, &row.likelihood) {
+                bound += row.weight * (rounding + masses);
                 expected += row.weight * mean;
                 weight += row.weight;
                 let term = row.weight * ln_total;
@@ -667,25 +753,31 @@ fn fit(n: u64, cohort: &Cohort, iterations: usize) -> Fitted {
         }
         if let Some((held, held_count)) = last {
             let gain = log_likelihood - held;
-            if held_count == counted && gain >= 0.0 && gain <= 8.0 * f64::EPSILON * magnitude.max(f64::MIN_POSITIVE) {
+            let rounding = 8.0 * f64::EPSILON * magnitude.max(f64::MIN_POSITIVE);
+            if held_count == counted && gain >= 0.0 && gain <= rounding {
                 // EM converges linearly at the missing-information fraction
                 // λ = 1 − I_obs/I_complete: with Δ the last gain, the
                 // likelihood still to gain is Δλ²/(1 − λ²) and the distance to
-                // the maximum in logit √(2Δλ²/((1 − λ²) I_obs)). A zero gain
-                // resolves nothing about that distance: no figure.
+                // the maximum in logit √(2Δλ²/((1 − λ²) I_obs)). A gain of
+                // zero is a gain below the rounding: Δ is bounded by it, and
+                // the figure is the bound's.
                 let lambda = if complete > 0.0 { 1.0 - information / complete } else { f64::NAN };
-                let resolution = (information > 0.0 && gain > 0.0 && (0.0..1.0).contains(&lambda)).then(|| {
+                let gain = if gain > 0.0 { gain } else { rounding };
+                let resolution = (information > 0.0 && (0.0..1.0).contains(&lambda)).then(|| {
                     p * (1.0 - p) * (2.0 * gain * lambda * lambda / ((1.0 - lambda * lambda) * information)).sqrt()
                 });
                 let mut probability = p;
                 if information > 0.0 {
                     let logit = (p / (1.0 - p)).ln() + score / information;
                     let refined = 1.0 / (1.0 + (-logit).exp());
-                    // Accepted unless it lowers the likelihood beyond its
-                    // rounding.
-                    let floor = log_likelihood - 8.0 * f64::EPSILON * magnitude.max(f64::MIN_POSITIVE);
-                    if refined > 0.0 && refined < 1.0 && log_likelihood_of(n, refined, cohort) >= floor {
-                        probability = refined;
+                    // Accepted unless it lowers the likelihood beyond the
+                    // rounding of both evaluations (`log_likelihood_bounded`).
+                    if refined > 0.0 && refined < 1.0 {
+                        let (at, refined_bound) = log_likelihood_bounded(n, refined, &cohort.observations);
+                        let sum_rounding = f64::EPSILON * (counted as f64 + 1.0) * magnitude;
+                        if at >= log_likelihood - (bound + sum_rounding + refined_bound) {
+                            probability = refined;
+                        }
                     }
                 }
                 return Fitted { probability, converged: true, resolution };
@@ -699,10 +791,6 @@ fn fit(n: u64, cohort: &Cohort, iterations: usize) -> Fitted {
         p = next;
     }
     Fitted { probability: p, converged: false, resolution: None }
-}
-
-fn log_likelihood_of(n: u64, p: f64, cohort: &Cohort) -> f64 {
-    log_likelihood(n, p, &cohort.observations)
 }
 
 /// One fit: p, whether EM converged within its passes, and the resolution
@@ -819,30 +907,80 @@ mod tests {
         assert!(p > 0.5, "{p}");
     }
 
-    /// Under the memory budget the cohort that holds least is evicted: two
-    /// one-observation cohorts of equal weight (η = 0), A seen first; a new
-    /// condition C with the budget set to what B and C need evicts A, retires
-    /// its member, and keeps B and C.
+    const MEMBER: usize = std::mem::size_of::<u64>() + std::mem::size_of::<mm_core::learning::BlockMember>() + 4 * std::mem::size_of::<usize>();
+    const SLOT: usize = std::mem::size_of::<Cohort>();
+
+    fn at(ordinary_lots: u64) -> ServiceCondition {
+        ServiceCondition { side: 0, distance_ticks: 0, order_lots: 10, ordinary_lots }
+    }
+
+    /// Under the memory budget the cohort that holds least is evicted, and
+    /// only as many as make room: at η = 1/s, A seen at 0 s and B at 1 s
+    /// (aged weights e^{−2} and e^{−1} when C arrives at 2 s, both below C's
+    /// one observation); with the budget set to what B and C need, A alone
+    /// is evicted and retired, B and C are kept.
     #[test]
     fn the_weakest_longest_unseen_cohort_is_evicted() {
         let mut forgetting = Forgetting::default();
+        forgetting.register(0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
+        forgetting.learn(0, 0, -1.0, 1.0, |step| -step);
+        assert_eq!(forgetting.per_second(), 1.0);
+        forgetting.retire(0);
         let front = QueueBelief::point(0);
-        let at = |ordinary_lots| ServiceCondition { side: 0, distance_ticks: 0, order_lots: 10, ordinary_lots };
         let (a, b, c) = (at(4), at(5), at(6));
         let mut calibration = ServiceCalibration::default();
         calibration.observe(a, 1, &front, 0, &mut forgetting, LIMITS.0, LIMITS.1);
         calibration.observe(b, 1, &front, 1_000_000_000, &mut forgetting, LIMITS.0, LIMITS.1);
         assert_eq!(calibration.cohorts.len(), 2);
-        let member = std::mem::size_of::<u64>() + std::mem::size_of::<mm_core::learning::BlockMember>() + 4 * std::mem::size_of::<usize>();
-        let incoming = std::mem::size_of::<Cohort>() + std::mem::size_of::<Observation>() + std::mem::size_of::<(u64, u64, f64)>();
-        let kept = &calibration.cohorts[1];
-        // After A leaves: one cohort slot, B, one member, and C's observation.
-        let budget = 2 * (std::mem::size_of::<Cohort>() + kept.bytes().unwrap() + member + incoming);
+        // After A leaves: two slots (B's and C's, reserved exactly), B's
+        // heap, two members, and C's row with its one-run likelihood.
+        let row = std::mem::size_of::<Observation>() + std::mem::size_of::<(u64, u64, f64)>();
+        let budget = 2 * (2 * SLOT + calibration.cohorts[1].heap_bytes().unwrap() + 2 * MEMBER + row);
         calibration.observe(c, 1, &front, 2_000_000_000, &mut forgetting, LIMITS.0, budget);
         assert_eq!(calibration.evicted, 1);
         let conditions: Vec<ServiceCondition> = calibration.cohorts.iter().map(|cohort| cohort.fitted.condition).collect();
         assert_eq!(conditions, vec![b, c]);
         assert!(!forgetting.members().contains_key(&member_key(a)));
         assert!(forgetting.members().contains_key(&member_key(b)));
+    }
+
+    /// When this condition's own cohort cannot fit the budget, no other
+    /// cohort is evicted for it: the observation is refused and the cohort
+    /// frozen, the other kept.
+    #[test]
+    fn an_oversized_own_cohort_evicts_nobody() {
+        let mut forgetting = Forgetting::default();
+        let front = QueueBelief::point(0);
+        let (a, b) = (at(4), at(5));
+        let mut calibration = ServiceCalibration::default();
+        for (time, filled) in [0u64, 1, 2].into_iter().enumerate() {
+            calibration.observe(a, filled, &front, time as u64, &mut forgetting, LIMITS.0, LIMITS.1);
+        }
+        calibration.observe(b, 1, &front, 3, &mut forgetting, LIMITS.0, LIMITS.1);
+        let own = calibration.cohorts[0].heap_bytes().unwrap();
+        calibration.observe(a, 3, &front, 4, &mut forgetting, LIMITS.0, 2 * own);
+        assert_eq!((calibration.evicted, calibration.cohorts.len(), calibration.resource_omissions), (0, 2, 1));
+        assert!(calibration.cohorts[0].frozen);
+        assert_eq!(calibration.observations_for(b), 1);
+    }
+
+    /// A newcomer never displaces a cohort that holds more: at η = 0 an
+    /// identified condition with three observations stays, and a new
+    /// condition's single observation that would need its room is refused.
+    #[test]
+    fn a_newcomer_does_not_displace_a_cohort_holding_more() {
+        let mut forgetting = Forgetting::default();
+        let front = QueueBelief::point(0);
+        let (a, c) = (at(4), at(6));
+        let mut calibration = ServiceCalibration::default();
+        for (time, filled) in [1u64, 2, 1].into_iter().enumerate() {
+            calibration.observe(a, filled, &front, time as u64, &mut forgetting, LIMITS.0, LIMITS.1);
+        }
+        assert_eq!(calibration.law().rows.len(), 1);
+        let held = 2 * (calibration.cohorts.capacity() * SLOT + calibration.cohorts[0].heap_bytes().unwrap() + MEMBER);
+        calibration.observe(c, 1, &front, 3, &mut forgetting, LIMITS.0, held);
+        assert_eq!((calibration.evicted, calibration.resource_omissions), (0, 1));
+        assert_eq!(calibration.cohorts.len(), 1);
+        assert_eq!(calibration.law().rows[0].condition, a);
     }
 }
