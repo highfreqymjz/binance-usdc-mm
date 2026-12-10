@@ -609,6 +609,88 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// observed: the state each of its trades arrives in. Transient.
     #[serde(skip)]
     features_before: Option<Vec<f64>>,
+    /// The ordered identification stream since the last drain
+    /// (`drain_identified_events`): services, best moves and breaks in
+    /// exchange-time node order. Transient: bounded by the drain cycle,
+    /// each event admitted only if its allocation succeeds.
+    #[serde(skip)]
+    identified_events: Vec<IdentifiedEvent>,
+    /// Best moves `(ms, resting side, new best ticks)` not yet placed: a
+    /// move is placed once every node before its millisecond is settled,
+    /// and after the nodes of its own millisecond (the quote reports the
+    /// state after them).
+    #[serde(skip)]
+    pending_moves: std::collections::VecDeque<(u64, usize, i64)>,
+    /// The latest millisecond whose best moves were placed while no node
+    /// was open (a quiet stretch). A node settled at or before it would
+    /// follow a move it preceded: the stream breaks there instead.
+    #[serde(skip)]
+    moves_placed_through_ms: Option<u64>,
+    /// The (bid, ask) ticks of the latest accepted quote, for best moves.
+    #[serde(skip)]
+    last_best: Option<(i64, i64)>,
+    /// An event could not be allocated: the stream owes a Break before the
+    /// next event it admits.
+    #[serde(skip)]
+    pending_break: bool,
+    #[serde(skip)]
+    identified_services_refused: u64,
+    /// Lone prints at the unchanged touch whose millisecond carried no
+    /// quote: the after-state is unobserved, so they are not identified.
+    #[serde(skip)]
+    identified_without_quote: u64,
+}
+
+/// One element of the ordered identification stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::model_lifecycle) enum IdentifiedEvent {
+    Service(IdentifiedService),
+    /// Trades were dropped or the run ended (an interrupt, a market basis
+    /// change, a refused observation, an overflow, a refused allocation):
+    /// no block may span it.
+    Break,
+    /// The resting best of `resting_side` moved to `price_ticks`.
+    BestMoved { resting_side: usize, price_ticks: i64 },
+}
+
+/// One aggregate trade that alone formed its quote node, at the resting
+/// best, with that best unchanged and the touch quantities observed on both
+/// sides of the node: the venue's own service of the resting touch queue,
+/// identified without allocation or inference.
+///
+/// Ordinary and RPI: only the ordinary quantity `nq` is carried. The RPI
+/// part of the print (q − nq) executed against RPI orders, which are not in
+/// the BookTicker queue, so it is no service of the displayed touch and is
+/// excluded here, never inferred from q. Confounding: the touch quantities
+/// are the BookTicker's own before and at the node's millisecond; additions
+/// in that millisecond mask service and cancellations look like it, so the
+/// fall of the touch is not attributed to the print beyond what the
+/// consumer declares (`mm_core::joint::service_base`). Native identity: the
+/// venue's aggregate trade id and the individual trade ids it covers, so a
+/// second trade stream (raw trades) can be reconciled with this one by
+/// identity rather than by totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::model_lifecycle) struct IdentifiedService {
+    /// Exchange transaction time, ms.
+    pub transaction_ms: u64,
+    /// Local receipt time of the trade, ns.
+    pub receive_ns: u64,
+    /// The resting side served: 0 the bids (a seller), 1 the asks (a buyer).
+    pub resting_side: usize,
+    /// The resting best, unchanged through the node, in price ticks.
+    pub price_ticks: i64,
+    /// Ordinary-order quantity of the print (`nq`) in whole contract lots
+    /// (venue quantity atoms ÷ lot, the same lots the Hawkes classes use).
+    pub ordinary_lots: i64,
+    /// The venue's aggregate trade id (Binance aggTrade `a`).
+    pub aggregate_trade_id: u64,
+    /// The individual trade ids the aggregate covers (aggTrade `f`, `l`),
+    /// when the venue reported them.
+    pub trade_ids: Option<(u64, u64)>,
+    /// The resting side's BookTicker quantity before and at the node, in
+    /// quantity atoms as the venue published them.
+    pub touch_before_atoms: i64,
+    pub touch_after_atoms: i64,
 }
 
 /// The first three fields retain the checkpoint's (ms, bid, ask) layout.
@@ -788,9 +870,116 @@ struct OpenTrade {
     ms: u64,
     /// Local receipt time of the trade, ns.
     receive_ns: u64,
+    /// The venue's aggregate trade id.
+    trade_id: u64,
+    /// The individual trade ids the aggregate covers, when reported.
+    #[serde(deserialize_with = "Option::deserialize")]
+    trade_ids: Option<(u64, u64)>,
 }
 
 impl TradeImpacts {
+    /// The identification stream since the previous call, in order; the
+    /// buffer is emptied.
+    pub(in crate::model_lifecycle) fn drain_identified_events(&mut self) -> Vec<IdentifiedEvent> {
+        std::mem::take(&mut self.identified_events)
+    }
+
+    /// Events whose record could not be allocated since the checkpoint was
+    /// loaded (each also owes a Break in the stream).
+    pub(in crate::model_lifecycle) fn identified_services_refused(&self) -> u64 {
+        self.identified_services_refused
+    }
+
+    /// Lone prints at the unchanged touch whose millisecond had no quote.
+    pub(in crate::model_lifecycle) fn identified_without_quote(&self) -> u64 {
+        self.identified_without_quote
+    }
+
+    /// Admit one event, after the Break a refused allocation owes.
+    fn push_event(&mut self, event: IdentifiedEvent) {
+        let needed = 1 + usize::from(self.pending_break);
+        if self.identified_events.try_reserve(needed).is_err() {
+            self.identified_services_refused = self.identified_services_refused.saturating_add(1);
+            self.pending_break = true;
+            return;
+        }
+        if std::mem::take(&mut self.pending_break) {
+            self.identified_events.push(IdentifiedEvent::Break);
+        }
+        self.identified_events.push(event);
+    }
+
+    /// Trades were dropped: the moves not yet placed belong to the broken
+    /// run, and no block may span the break.
+    fn break_identification(&mut self) {
+        self.pending_moves.clear();
+        self.moves_placed_through_ms = None;
+        self.last_best = None;
+        self.push_event(IdentifiedEvent::Break);
+    }
+
+    /// No node is open: nothing known waits for the held moves, so they are
+    /// placed now rather than held through a stretch without trades. Held
+    /// moves are therefore bounded by the open attribution window (at most
+    /// two per retained quote, which `settle` bounds and clears with a
+    /// Break), not by a separate cap.
+    fn place_moves_when_quiet(&mut self) {
+        if self.open.is_empty()
+            && let Some(&(latest, _, _)) = self.pending_moves.back()
+        {
+            self.place_moves_before(latest.saturating_add(1));
+            self.moves_placed_through_ms = self.moves_placed_through_ms.max(Some(latest));
+        }
+    }
+
+    /// A node at or before a millisecond whose best moves were placed while
+    /// quiet would follow a move it preceded: the stream breaks first.
+    fn guard_node_order(&mut self, ms: u64) {
+        if self.moves_placed_through_ms.is_some_and(|placed| ms <= placed) {
+            self.push_event(IdentifiedEvent::Break);
+            self.moves_placed_through_ms = None;
+        }
+    }
+
+    /// Place the best moves of milliseconds before `ms`.
+    fn place_moves_before(&mut self, ms: u64) {
+        while let Some(&(move_ms, resting_side, price_ticks)) = self.pending_moves.front() {
+            if move_ms >= ms {
+                break;
+            }
+            self.pending_moves.pop_front();
+            self.push_event(IdentifiedEvent::BestMoved { resting_side, price_ticks });
+        }
+    }
+
+    /// Record `trade` when it alone formed its node at the resting best,
+    /// the best unchanged and the touch quantities observed before and at
+    /// the node's own millisecond.
+    fn record_identified_service(&mut self, trade: &OpenTrade, before: TouchQuote, at: TouchQuote) {
+        let Some((_, Some(ordinary_lots), price)) = trade.aligned_quantities else { return };
+        let side = trade.side;
+        let (Some(quantities_before), Some(quantities_at)) = (before.3, at.3) else { return };
+        if side > 1 {
+            return;
+        }
+        let (best_before, best_at) = if side == 0 { (before.1, at.1) } else { (before.2, at.2) };
+        if price != best_before {
+            return;
+        }
+        if at.0 != trade.ms {
+            self.identified_without_quote = self.identified_without_quote.saturating_add(1);
+            return;
+        }
+        if best_at != best_before {
+            return;
+        }
+        self.push_event(IdentifiedEvent::Service(IdentifiedService {
+            transaction_ms: trade.ms, receive_ns: trade.receive_ns, resting_side: side, price_ticks: best_before,
+            ordinary_lots, aggregate_trade_id: trade.trade_id, trade_ids: trade.trade_ids,
+            touch_before_atoms: quantities_before[side], touch_after_atoms: quantities_at[side],
+        }));
+    }
+
     fn joint_sum(&mut self, trade: OpenTrade) -> Option<&mut JointTradeSum> {
         let total = trade.total_category?;
         let classes = &mut self.joint_sums[trade.side];
@@ -809,6 +998,7 @@ impl TradeImpacts {
     }
 
     fn interrupt(&mut self, discarded_trade_ms: Option<u64>) {
+        self.break_identification();
         self.censored_trade_ms = self.censored_trade_ms.max(self.trade_ms).max(discarded_trade_ms);
         self.open.clear();
         self.quotes.clear();
@@ -897,6 +1087,22 @@ impl TradeImpacts {
         let quantities = (ticker.bid_quantity > 0 && ticker.ask_quantity > 0)
             .then_some([ticker.bid_quantity, ticker.ask_quantity]);
         self.quote_ms = Some(ms);
+        if let Some((last_bid, last_ask)) = self.last_best {
+            for (resting_side, before, after) in [(0, last_bid, bid), (1, last_ask, ask)] {
+                if before != after {
+                    if self.pending_moves.try_reserve(1).is_err() {
+                        // The move is lost: the stream owes a Break, and the
+                        // moves held before it no longer have a complete order.
+                        self.pending_moves.clear();
+                        self.pending_break = true;
+                        self.identified_services_refused = self.identified_services_refused.saturating_add(1);
+                        break;
+                    }
+                    self.pending_moves.push_back((ms, resting_side, after));
+                }
+            }
+        }
+        self.last_best = Some((bid, ask));
         match self.quotes.back_mut() {
             Some(last) if last.0 == ms => {
                 if (last.1, last.2, last.3) != (bid, ask, quantities) {
@@ -906,6 +1112,7 @@ impl TradeImpacts {
             _ => self.quotes.push_back(TouchQuote(ms, bid, ask, quantities, false)),
         }
         self.settle();
+        self.place_moves_when_quiet();
     }
 
     fn observe_trade(
@@ -936,7 +1143,7 @@ impl TradeImpacts {
             let tick = state.config.contract.units().tick;
             let aligned_quantities = (tick > 0 && trade.price % tick == 0)
                 .then(|| (trade.quantity / lot, keyed, trade.price / tick));
-            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns },
+            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
                 excess as f64, strength, categories)))
         })();
         let Ok((basis, (mut current, lots, strength, categories))) = observed else {
@@ -945,7 +1152,15 @@ impl TradeImpacts {
         };
         if self.market_basis_sha256.as_ref() != Some(&basis) {
             let censored_trade_ms = self.censored_trade_ms.max(self.trade_ms);
-            *self = Self { market_basis_sha256: Some(basis), censored_trade_ms, ..Self::default() };
+            let identified_events = std::mem::take(&mut self.identified_events);
+            let (pending_break, refused, without_quote) =
+                (self.pending_break, self.identified_services_refused, self.identified_without_quote);
+            *self = Self {
+                market_basis_sha256: Some(basis), censored_trade_ms, identified_events, pending_break,
+                identified_services_refused: refused, identified_without_quote: without_quote,
+                ..Self::default()
+            };
+            self.break_identification();
         }
         self.discount(trade.receive_ns, forgetting_rate);
         // The class law forecasts the trade's class from the state it came
@@ -1024,6 +1239,8 @@ impl TradeImpacts {
             self.quote_ms.is_some_and(|quote| quote > *ms)
                 && self.trade_ms.is_some_and(|trade| trade > *ms)
         }) {
+            self.guard_node_order(ms);
+            self.place_moves_before(ms);
             let count = self.open.iter().take_while(|trade| trade.ms == ms).count();
             let node: Vec<OpenTrade> = self.open.drain(..count).collect();
             let before = self.quotes.iter().rev().find(|quote| quote.0 < ms).copied();
@@ -1085,6 +1302,7 @@ impl TradeImpacts {
                 }
             }
             if let [trade] = node.as_slice() {
+                self.record_identified_service(trade, before, at);
                 let weight = trade.joint_weight;
                 let jump = Self::mid_jump(before, at);
                 if let Some(class) = self.joint_sum(*trade)
@@ -1148,12 +1366,18 @@ impl TradeImpacts {
         // The trade stream is ordered in exchange time: no later trade is
         // earlier than the oldest open one, or than the last one seen.
         let needed = self.open.front().map(|trade| trade.ms).or(self.trade_ms);
+        // Every node before `needed` is settled, and no later node is
+        // earlier: the moves before it have their place.
+        if let Some(frontier) = needed {
+            self.place_moves_before(frontier);
+        }
         while self.quotes.len() > 1 && needed.is_none_or(|needed| self.quotes[1].0 < needed) {
             self.quotes.pop_front();
         }
         if self.open.len() > MAX_ATTRIBUTION_RECORDS || self.quotes.len() > MAX_ATTRIBUTION_RECORDS {
             // The trades already contributed to their frequencies. Drop the
             // incomplete association window without assigning it an outcome.
+            self.break_identification();
             self.censored_trade_ms = self.censored_trade_ms.max(self.trade_ms);
             self.open.clear();
             let latest = self.quotes.back().copied();
@@ -1769,6 +1993,22 @@ impl Learning {
         &self.trade_impacts
     }
 
+    /// The identification stream since the previous call, in node order
+    /// (`TradeImpacts::drain_identified_events`).
+    pub(in crate::model_lifecycle) fn drain_identified_events(&mut self) -> Vec<IdentifiedEvent> {
+        self.trade_impacts.drain_identified_events()
+    }
+
+    /// Identification events refused an allocation since the checkpoint load.
+    pub(in crate::model_lifecycle) fn identified_services_refused(&self) -> u64 {
+        self.trade_impacts.identified_services_refused()
+    }
+
+    /// Lone touch prints not identified for want of a quote in their millisecond.
+    pub(in crate::model_lifecycle) fn identified_without_quote(&self) -> u64 {
+        self.trade_impacts.identified_without_quote()
+    }
+
     /// The prospective scores of the response under the law
     /// `market_parameters_sha256`, by interval length; empty before its
     /// first scored interval.
@@ -2249,4 +2489,101 @@ fn coordinates_for_market(
     let result = [features[0], features[1], features[2], channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?];
     if result.iter().any(|x| !x.is_finite()) { return Err("Official Mark nonfinite public coordinates".into()); }
     Ok(result)
+}
+
+#[cfg(test)]
+mod identified_service_tests {
+    use super::{IdentifiedEvent, IdentifiedService, OpenTrade, TouchQuote, TradeImpacts};
+
+    fn trade(side: usize, quantities: Option<(i64, Option<i64>, i64)>) -> OpenTrade {
+        OpenTrade {
+            side, category: Some(0), total_category: Some(0), aligned_quantities: quantities,
+            joint_weight: 1.0, price: quantities.map_or(0, |(_, _, price)| price), ms: 7, receive_ns: 9,
+            trade_id: 41, trade_ids: Some((300, 302)),
+        }
+    }
+
+    fn service(resting_side: usize, price_ticks: i64, ordinary_lots: i64, before: i64, after: i64) -> IdentifiedEvent {
+        IdentifiedEvent::Service(IdentifiedService {
+            transaction_ms: 7, receive_ns: 9, resting_side, price_ticks, ordinary_lots,
+            aggregate_trade_id: 41, trade_ids: Some((300, 302)),
+            touch_before_atoms: before, touch_after_atoms: after,
+        })
+    }
+
+    /// A lone sell print of 3 (2 ordinary) at the bid 100, the bid still
+    /// 100 in the quote of its own millisecond, touch quantities seen on
+    /// both sides: identified. A print off the touch, a moved best, a
+    /// missing touch quantity or an unknown ordinary quantity is not; a
+    /// node whose millisecond had no quote is counted, not identified.
+    #[test]
+    fn only_a_lone_print_at_an_unchanged_quoted_touch_is_an_identified_service() {
+        let mut impacts = TradeImpacts::default();
+        let before = TouchQuote(5, 100, 102, Some([6, 4]), false);
+        let at = TouchQuote(7, 100, 102, Some([3, 4]), false);
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 100))), before, at);
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 99))), before, at);
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 100))), before, TouchQuote(7, 99, 102, Some([5, 4]), false));
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 100))), TouchQuote(5, 100, 102, None, false), at);
+        impacts.record_identified_service(&trade(0, Some((3, None, 100))), before, at);
+        // No quote in the print's millisecond: `at` is the quote before it.
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 100))), before, before);
+        impacts.record_identified_service(&trade(1, Some((1, Some(1), 102))), before, at);
+        assert_eq!(impacts.drain_identified_events(), vec![service(0, 100, 2, 6, 3), service(1, 102, 1, 4, 4)]);
+        assert!(impacts.drain_identified_events().is_empty());
+        assert_eq!(impacts.identified_without_quote(), 1);
+        assert_eq!(impacts.identified_services_refused(), 0);
+    }
+
+    /// The stream keeps exchange-time node order: a best move at ms 5 is
+    /// placed before the node of ms 7, one at ms 7 after it (the quote of
+    /// a millisecond reports the state after its trades); an interrupt
+    /// drops the moves not yet placed and leaves a Break.
+    #[test]
+    fn moves_services_and_breaks_keep_node_order() {
+        let mut impacts = TradeImpacts::default();
+        impacts.pending_moves.extend([(5, 1, 103), (7, 0, 99), (9, 1, 104)]);
+        impacts.place_moves_before(7);
+        impacts.record_identified_service(&trade(0, Some((3, Some(2), 100))),
+            TouchQuote(5, 100, 103, Some([6, 4]), false), TouchQuote(7, 100, 103, Some([3, 4]), false));
+        impacts.place_moves_before(8);
+        impacts.interrupt(None);
+        assert_eq!(impacts.drain_identified_events(), vec![
+            IdentifiedEvent::BestMoved { resting_side: 1, price_ticks: 103 },
+            service(0, 100, 2, 6, 3),
+            IdentifiedEvent::BestMoved { resting_side: 0, price_ticks: 99 },
+            IdentifiedEvent::Break,
+        ]);
+        assert!(impacts.pending_moves.is_empty() && impacts.last_best.is_none());
+    }
+
+    /// A refused allocation owes a Break before the next admitted event.
+    #[test]
+    fn a_refused_event_is_followed_by_a_break() {
+        let mut impacts = TradeImpacts { pending_break: true, ..TradeImpacts::default() };
+        impacts.push_event(IdentifiedEvent::BestMoved { resting_side: 0, price_ticks: 100 });
+        assert_eq!(impacts.drain_identified_events(), vec![
+            IdentifiedEvent::Break, IdentifiedEvent::BestMoved { resting_side: 0, price_ticks: 100 },
+        ]);
+    }
+
+    /// A quiet stretch places held moves at once; a trade that then forms a
+    /// node at or before the last placed millisecond is preceded by a Break,
+    /// so no block spans the misorder; a later node needs none.
+    #[test]
+    fn quiet_moves_are_placed_and_a_late_node_breaks_the_stream() {
+        let mut impacts = TradeImpacts::default();
+        impacts.pending_moves.extend([(5, 1, 103), (6, 0, 99)]);
+        impacts.place_moves_when_quiet();
+        assert!(impacts.pending_moves.is_empty());
+        assert_eq!(impacts.moves_placed_through_ms, Some(6));
+        impacts.guard_node_order(6);
+        impacts.guard_node_order(7);
+        assert_eq!(impacts.drain_identified_events(), vec![
+            IdentifiedEvent::BestMoved { resting_side: 1, price_ticks: 103 },
+            IdentifiedEvent::BestMoved { resting_side: 0, price_ticks: 99 },
+            IdentifiedEvent::Break,
+        ]);
+        assert_eq!(impacts.moves_placed_through_ms, None);
+    }
 }

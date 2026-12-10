@@ -122,7 +122,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v8", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v9", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -519,6 +519,12 @@ enum DeferredScore {
 #[serde(deny_unknown_fields)]
 pub(super) struct PublicState {
     official_mark: official_mark::Learning,
+    /// The public layer of the own-service allocation, learned from the
+    /// identified touch services the Official-Mark learner forms.
+    public_service: mm_core::joint::service_base::PublicServiceLearner,
+    /// Exchange time (ms) of the last identified service, for the status.
+    #[serde(skip)]
+    last_identified_ms: Option<u64>,
     /// The latest observed record. No Core state is held here: a held
     /// `Arc` would make the writer's next in-place state update copy it.
     #[serde(skip)]
@@ -564,6 +570,18 @@ pub(super) struct PublicState {
     parameter_publications: u64,
     last_refusal: Option<String>,
     last_decision: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PublicServiceReport {
+    #[serde(flatten)]
+    learner: mm_core::joint::service_base::PublicServiceStatus,
+    identified_services_refused: u64,
+    /// Lone prints at the resting best whose millisecond had no quote: not
+    /// identified (their service unobserved), never counted as zero.
+    identified_without_quote: u64,
+    /// Exchange time (ms) of the last identified service.
+    last_identified_ms: Option<u64>,
 }
 
 /// What the operator reads (`public-learner.json`).
@@ -665,6 +683,10 @@ struct Status<'a> {
     trial_log_likelihood_ratio: Option<f64>,
     trial_threshold: f64,
     trainer_online: Option<&'a mm_core::joint::online::OnlineStats>,
+    /// The public layer of the own-service allocation: the learner's
+    /// counters and the identified services the Official-Mark learner could
+    /// not record.
+    public_service: PublicServiceReport,
     /// None of this is an order outcome or an economic qualification.
     economic_qualification: &'static str,
 }
@@ -796,6 +818,29 @@ impl PublicState {
         if coverage_open {
             self.official_mark.observe_trades(batch, forgetting_rate);
         }
+        // Every batch hands the identification stream over in node order:
+        // the identified services, the moves of the resting best that end a
+        // stay, and the breaks (any dropped trades, a closed coverage, a
+        // refused record) that drop the open blocks.
+        let lot = state.config.contract.units().lot;
+        for event in self.official_mark.drain_identified_events() {
+            match event {
+                official_mark::IdentifiedEvent::Service(service) => {
+                    self.last_identified_ms = Some(service.transaction_ms);
+                    let observation = mm_core::joint::service_base::ServiceObservation::from_touch(
+                        service.receive_ns, service.resting_side, service.price_ticks, service.ordinary_lots,
+                        service.touch_before_atoms, service.touch_after_atoms, lot,
+                    )?;
+                    if let Some(observation) = observation {
+                        self.public_service.observe(observation)?;
+                    }
+                }
+                official_mark::IdentifiedEvent::BestMoved { resting_side, price_ticks } => {
+                    self.public_service.best_moved(resting_side, price_ticks, receive_ns)?;
+                }
+                official_mark::IdentifiedEvent::Break => self.public_service.interrupt(),
+            }
+        }
         if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
             let mark_coordinates = if coverage_open {
                 official_mark::coordinates(state, receive_ns)
@@ -895,6 +940,11 @@ impl PublicState {
 
     pub(super) fn incumbent(&self) -> Option<&MarketCandidate> {
         self.incumbent.as_ref().map(|incumbent| &incumbent.candidate)
+    }
+
+    /// The published public layer of the own-service allocation.
+    pub(super) fn public_service_law(&self) -> mm_core::control::model::PublicServiceLaw {
+        self.public_service.law()
     }
 
     pub(super) fn official_mark(&self) -> &official_mark::Learning {
@@ -1399,6 +1449,12 @@ impl PublicState {
                     .trainer
                     .as_ref()
                     .map(|(trainer, _)| &trainer.score.filter.stats),
+                public_service: PublicServiceReport {
+                    learner: self.public_service.status(),
+                    identified_services_refused: self.official_mark.identified_services_refused(),
+                    identified_without_quote: self.official_mark.identified_without_quote(),
+                    last_identified_ms: self.last_identified_ms,
+                },
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },
         ).map_err(|error| error.to_string())
