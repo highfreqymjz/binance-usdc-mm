@@ -625,6 +625,26 @@ impl ReleasedTable {
         }).collect())
     }
 
+    /// Whether every state of `states` reads an available row of this
+    /// table at `at_ns` (the refresh's coverage, §6.2): a state outside
+    /// the rows, on an unavailable row or a time outside the table is not
+    /// covered.
+    pub(crate) fn covers(&self, at_ns: u64, states: &[(ModelState, f64)]) -> Result<bool> {
+        let reader = match self.reader(at_ns) {
+            Ok(reader) => reader,
+            Err(reason) if reason.starts_with("Unknown") => return Ok(false),
+            Err(reason) => return Err(reason),
+        };
+        for (state, _) in states {
+            match reader.read(std::slice::from_ref(&(*state, 1.0))) {
+                Ok(_) => {}
+                Err(reason) if reason.starts_with("Unknown") => return Ok(false),
+                Err(reason) => return Err(reason),
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
         let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
         let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
@@ -1642,19 +1662,33 @@ pub(crate) struct RefreshCandidate {
 }
 
 impl RefreshEvidence {
-    /// Whether the change can alter a decision: a candidate whose action
-    /// difference may move across zero, or two whose order may swap. B
-    /// moves by at most ‖w'_a − w'_0‖₁·change/2 + other_change (A) plus
-    /// error_change (ε).
+    /// Whether the change can alter the decision (§6.2: the leading
+    /// candidate and the other legal candidates that matter). The decision
+    /// takes the largest positive B, or Keep when none is positive. Each
+    /// candidate's B moves by at most its shift s = ‖w'_a − w'_0‖₁·change/2
+    /// + other_change (A) + error_change (ε). It may change when:
+    /// - some B is positive: the leader's B − s may reach 0, or another
+    ///   candidate's B + s may reach the leader's B − s;
+    /// - none is: some candidate's B + s may exceed 0.
+    ///
+    /// Two candidates both short of the leader may swap places without the
+    /// decision changing; a candidate far below zero stays out of it.
     pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
         let shift = |candidate: &RefreshCandidate| {
             (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change + candidate.error_change)
                 * (1.0 + 4.0 * EPS)
         };
-        candidates.iter().any(|candidate| candidate.b.abs() <= shift(candidate))
-            || candidates.iter().enumerate().any(|(i, first)| {
-                candidates[i + 1..].iter().any(|second| (first.b - second.b).abs() <= shift(first) + shift(second))
-            })
+        let leader = candidates.iter().enumerate()
+            .filter(|(_, candidate)| candidate.b > 0.0)
+            .max_by(|(_, a), (_, b)| a.b.total_cmp(&b.b));
+        match leader {
+            Some((index, leader)) => {
+                let floor = leader.b - shift(leader);
+                floor <= 0.0 || candidates.iter().enumerate()
+                    .any(|(other, candidate)| other != index && candidate.b + shift(candidate) >= floor)
+            }
+            None => candidates.iter().any(|candidate| candidate.b + shift(candidate) > 0.0),
+        }
     }
 }
 
@@ -2149,6 +2183,27 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refresh re-solves only when the decision may change: the leader
+    /// may be overtaken or lose its sign, or, with no positive B, one may
+    /// become positive. Candidates far below the leader, or near zero
+    /// while another leads by more than the shifts, and two close
+    /// candidates both short of the leader, do not trigger it.
+    #[test]
+    fn a_refresh_resolves_only_when_the_decision_may_change() {
+        let evidence = RefreshEvidence { at_ns: 0, value_change: 0.02 };
+        let candidate = |b: f64| RefreshCandidate { b, weight_distance: 1.0, other_change: 0.0, error_change: 0.0 };
+        // shift = 0.01 each. Leader 1.0; a far-from-touch candidate at
+        // ~0 and two close ones (0.30, 0.305) all well below it.
+        assert!(!evidence.may_change(&[candidate(1.0), candidate(1e-6), candidate(0.30), candidate(0.305)]));
+        // A second candidate within the shifts of the leader may overtake.
+        assert!(evidence.may_change(&[candidate(1.0), candidate(0.985)]));
+        // The leader itself may lose its sign.
+        assert!(evidence.may_change(&[candidate(0.005)]));
+        // No positive B: one within its shift of zero may become positive.
+        assert!(evidence.may_change(&[candidate(-0.005), candidate(-1.0)]));
+        assert!(!evidence.may_change(&[candidate(-0.5), candidate(-1.0)]));
+    }
     use crate::control::kernel::generator::{ClassKey, Leaf};
     use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
