@@ -53,16 +53,33 @@ pub(crate) struct ModelState {
 impl ModelState {
     /// Strip the coordinates that are not state axes. With a counting
     /// extension the counted fills of the target generation stay.
-    pub(crate) fn normalized(mut core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
-        core.time = 0;
-        core.fills = [0; 2];
+    pub(crate) fn normalized(core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
+        let mut counts = [None; 2];
         if let Some((side, count)) = counted {
-            core.fills[side] = count;
+            counts[side] = Some(count);
         }
+        Self::normalized_counts(core, phase, counts)
+    }
+
+    /// `normalized` with the counted fills of each side (`Counting`): a
+    /// count carries the `COUNT_FROZEN` bit once a freezing stop happened.
+    pub(crate) fn normalized_counts(mut core: State, phase: [u8; 2], counts: [Option<u64>; 2]) -> Self {
+        core.time = 0;
+        core.fills = counts.map(|count| count.unwrap_or(0));
         core.sent_ns = [None; 2];
         Self { core, phase }
     }
+
+    /// The counted fills of each side without the frozen bit, and whether
+    /// the count is frozen.
+    pub(crate) fn counts(&self) -> ([u64; 2], bool) {
+        (self.core.fills.map(|count| count & !COUNT_FROZEN), self.core.fills.iter().any(|count| count & COUNT_FROZEN != 0))
+    }
 }
+
+/// The bit of a counted-fills coordinate that marks the count frozen by a
+/// `StopRule::FreezeCountAtFirstPrintOrShift` stop (counts stay far below it).
+pub(crate) const COUNT_FROZEN: u64 = 1 << 63;
 
 /// What the Trader can observe of a model state: the reference policy
 /// reads only this. A side with a command in flight shows its order as
@@ -615,9 +632,7 @@ impl Representatives {
         if !(weight.is_finite() && weight > 0.0) {
             return Err("generator exposure weight must be positive and finite".into());
         }
-        if state != ModelState::normalized(state.core, state.phase, Some((0, state.core.fills[0])))
-            && state != ModelState::normalized(state.core, state.phase, Some((1, state.core.fills[1])))
-        {
+        if state != ModelState::normalized_counts(state.core, state.phase, state.core.fills.map(Some)) {
             return Err("generator exposure point carries coordinates that are not state axes".into());
         }
         let leaf = match self.project(&state, tick_atoms)? {
@@ -722,18 +737,37 @@ impl Representatives {
     }
 }
 
-/// Counting extension for T/C: fills of one generation on one side,
-/// capped at the largest k a consumer reads. Fills of any later
-/// generation are not counted (the target's count freezes when it ends).
-/// With a stopping rule, a mark of the stopping set ends the count: its
-/// successor is an absorbing row per counted value (the count, and the X
-/// increment of the stopping mark itself, are kept; nothing moves after).
+/// Counting extension for T/C (§5.4): the fills of one target generation
+/// per side — one side, or both for the joint law of (F_b, F_a) — each
+/// capped at the largest count its consumer reads (the order's real lots
+/// for a joint product). Fills of any other generation are not counted
+/// (a target's count stops when it ends). The stopping rule says what the
+/// first public print or touch move does to the count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Counting {
-    pub side: usize,
+    pub targets: [Option<CountTarget>; 2],
+    pub stop: StopRule,
+}
+
+/// One side's counted generation and its cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CountTarget {
     pub generation: OrderKey,
     pub cap: u64,
-    pub stop: StopRule,
+}
+
+impl Counting {
+    /// One side's count.
+    pub(crate) fn one(side: usize, generation: OrderKey, cap: u64, stop: StopRule) -> Self {
+        let mut targets = [None; 2];
+        targets[side] = Some(CountTarget { generation, cap });
+        Self { targets, stop }
+    }
+
+    /// Both sides' counts (the joint law): only for two real exposures.
+    pub(crate) fn both(bid: CountTarget, ask: CountTarget, stop: StopRule) -> Self {
+        Self { targets: [Some(bid), Some(ask)], stop }
+    }
 }
 
 /// The stopping set of a counting extension.
@@ -745,15 +779,22 @@ pub(crate) enum StopRule {
     /// if earlier. A public event carries its economic BBO (a print always
     /// does, unchanged or not; a shift moves it); a mark that resolves an
     /// own command (its effect, receipt or reduction) is not a public event
-    /// even when the own order improves or vacates the best.
+    /// even when the own order improves or vacates the best. The chain
+    /// stops there: the successor is an absorbing row per count (the count
+    /// and the X increment of the stopping mark itself are kept).
     FirstPrintOrShift,
+    /// The same first public event freezes the count (the fills of that
+    /// event's mark included) but not the chain: the market, the position
+    /// and X keep evolving to the fixed horizon, so the companion reads
+    /// E[ΔX(cut → horizon) · f(F)] with F the frozen count.
+    FreezeCountAtFirstPrintOrShift,
 }
 
 impl StopRule {
     fn stops(self, mark: &JointMark) -> bool {
         match self {
             Self::Horizon => false,
-            Self::FirstPrintOrShift => {
+            Self::FirstPrintOrShift | Self::FreezeCountAtFirstPrintOrShift => {
                 let own = mark.changes.iter().any(|change| matches!(change,
                     Change::Resolve { .. } | Change::Receipt { .. } | Change::Reduction { .. }));
                 !own && mark.changes.iter().any(|change| matches!(change, Change::EconomicBbo(_)))
@@ -762,9 +803,22 @@ impl StopRule {
     }
 }
 
-/// Targets at or above this index name the absorbing stopped row of
-/// counted value (target − STOPPED) during a build.
+/// Targets at or above this index name the absorbing stopped row of the
+/// counted pair during a build: STOPPED + bid·(ask cap + 1) + ask.
 const STOPPED: usize = usize::MAX / 2;
+
+fn stopped_index(counts: [u64; 2], counting: &Counting) -> Result<usize> {
+    let span = counting.targets[1].map_or(1, |target| target.cap.saturating_add(1));
+    let code = counts[0].checked_mul(span).and_then(|code| code.checked_add(counts[1]))
+        .and_then(|code| usize::try_from(code).ok()).ok_or("stopped count overflow")?;
+    STOPPED.checked_add(code).ok_or_else(|| "stopped count overflow".into())
+}
+
+fn stopped_counts(target: usize, counting: &Counting) -> [u64; 2] {
+    let code = (target - STOPPED) as u64;
+    let span = counting.targets[1].map_or(1, |target| target.cap.saturating_add(1));
+    [code / span, code % span]
+}
 
 /// Economic inputs of the rows: the event pricing, the authorized prices
 /// of the scored reward, the price tick, and the calendar segment start
@@ -846,9 +900,9 @@ pub(crate) struct JointRows {
     /// diagonal of real self-loops. Built with a counting extension.
     pub price_increment: Option<Coupling>,
     pub status: Vec<RowStatus>,
-    /// The counted value of each absorbing stopped row, appended after the
-    /// leaf rows (a counting extension with a stopping rule).
-    pub stopped: Vec<u64>,
+    /// The counted pair (bid, ask) of each absorbing stopped row, appended
+    /// after the leaf rows (a counting extension with an absorbing stop).
+    pub stopped: Vec<[u64; 2]>,
 }
 
 /// A coupling block K of a signed block system [[L, 0], [K, L]]: CSR
@@ -895,9 +949,10 @@ fn apply_mark(
 ) -> Result<Successor> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
-    let mut counted = counting.map(|counting| from.core.fills[counting.side]);
+    let (start_counts, frozen) = from.counts();
+    let mut counted = counting.map(|_| start_counts);
     let x_before = x_ticks(&from.core, economics.tick_atoms);
-    let apply = |next: &mut State, change: Change, reward: &mut ValueVector, counted: &mut Option<u64>| -> Result<()> {
+    let apply = |next: &mut State, change: Change, reward: &mut ValueVector, counted: &mut Option<[u64; 2]>| -> Result<()> {
         match change {
             Change::EconomicBbo(bbo) => {
                 let before = price(next)?;
@@ -922,10 +977,12 @@ fn apply_mark(
                 if let Some(fill) = next.apply_change([0; 2], change)? {
                     let (profit, _) = economics.pricing.maker_execution(price(next)?, fill)?;
                     reward.profit = reward.profit.add(profit)?;
-                    if let (Some(counting), Some(count)) = (counting, counted.as_mut())
-                        && fill.side == counting.side && fill.key == counting.generation
+                    if let (Some(counting), Some(counts)) = (counting, counted.as_mut())
+                        && !frozen
+                        && let Some(target) = counting.targets[fill.side]
+                        && fill.key == target.generation
                     {
-                        *count = count.saturating_add(fill.lots).min(counting.cap);
+                        counts[fill.side] = counts[fill.side].saturating_add(fill.lots).min(target.cap);
                     }
                 }
             }
@@ -953,8 +1010,14 @@ fn apply_mark(
         (None, None) => 0.0,
         _ => return Err("Unknown: a mark changes whether X is identified".into()),
     };
-    let counted = counting.zip(counted).map(|(counting, count)| (counting.side, count));
-    Ok(Successor { state: ModelState::normalized(next, phase, counted), reward, x_increment })
+    let freezes = counting.is_some_and(|counting| counting.stop == StopRule::FreezeCountAtFirstPrintOrShift && counting.stop.stops(mark));
+    let counts = match (counting, counted) {
+        (Some(counting), Some(counts)) => [0, 1].map(|side| counting.targets[side].map(|_| {
+            counts[side] | if frozen || freezes { COUNT_FROZEN } else { 0 }
+        })),
+        _ => [None; 2],
+    };
+    Ok(Successor { state: ModelState::normalized_counts(next, phase, counts), reward, x_increment })
 }
 
 /// The successor of one mark under a reaction policy and its reward, as
@@ -1105,11 +1168,9 @@ fn point_row(
             let scored = economics.constraints.score(&successor.reward)?;
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
-            let stopped = counting.filter(|counting| counting.stop.stops(mark));
+            let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
             let target = if let Some(counting) = stopped {
-                let count = successor.state.core.fills[counting.side];
-                STOPPED.checked_add(usize::try_from(count).map_err(|_| "stopped count overflow")?)
-                    .ok_or("stopped count overflow")?
+                stopped_index(successor.state.counts().0, &counting)?
             } else {
                 match representatives.project(&successor.state, economics.tick_atoms)? {
                     Projection::Leaf(target) => target,
@@ -1317,14 +1378,16 @@ pub(crate) fn build_rows(
     }
     let leaves = representatives.leaves.len();
     // Absorbing stopped rows, by counted value.
-    let stopped: Vec<u64> = built.iter().flatten().flatten()
+    let codes: Vec<usize> = built.iter().flatten().flatten()
         .flat_map(|row| row.entries.keys().copied().filter(|&target| target >= STOPPED))
-        .map(|target| (target - STOPPED) as u64)
-        .collect::<std::collections::BTreeSet<u64>>().into_iter().collect();
+        .collect::<std::collections::BTreeSet<usize>>().into_iter().collect();
+    let stopped: Vec<[u64; 2]> = match &counting {
+        Some(counting) => codes.iter().map(|&code| stopped_counts(code, counting)).collect(),
+        None => Vec::new(),
+    };
     let place = |target: usize| -> usize {
         if target >= STOPPED {
-            let count = (target - STOPPED) as u64;
-            leaves + stopped.binary_search(&count).expect("collected above")
+            leaves + codes.binary_search(&target).expect("collected above")
         } else {
             target
         }
@@ -1435,6 +1498,8 @@ impl JointRows {
         {
             return Err("generator price increment does not share the generator pattern".into());
         }
+        // Stopped pairs are in the order of their codes (bid, then ask):
+        // strictly increasing, so distinct.
         if self.stopped.len() > n || self.stopped.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err("generator stopped rows are not distinct counts".into());
         }
@@ -1834,7 +1899,7 @@ pub(crate) mod tests {
                 PredictedEvent { rate: fill_rate, marks: vec![mark(1.0, execution(0, 99, 1).to_vec(), true)] },
             ])
         }));
-        let counting = Counting { side: 0, generation: key, cap: 1, stop: StopRule::Horizon };
+        let counting = Counting::one(0, key, 1, StopRule::Horizon);
         let mut representatives = Representatives::default();
         representatives.add_exposure(low, 3.0, 1).unwrap();
         representatives.add_exposure(high, 1.0, 1).unwrap();
