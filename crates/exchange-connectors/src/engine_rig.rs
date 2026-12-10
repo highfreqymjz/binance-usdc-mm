@@ -461,8 +461,8 @@ pub(crate) fn quoting_rig_with(
         solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
     };
     let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
-        &model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()),
-    )?);
+        &model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()), None,
+    )?.0);
     let snapshot = state.control_snapshot(&model, continuation, constraints, through)?;
     let clock = state.clock_ns;
     rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, clock)?;
