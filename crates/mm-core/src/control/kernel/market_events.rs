@@ -159,6 +159,11 @@ pub(crate) struct ProductionLaw<'a> {
     /// §3 price: the private residual updates the same joint mark law);
     /// zero, the public law, until the Learner's window fit is identified.
     pub fill_tilt: [f64; 2],
+    /// The most atoms an installation's level law took under this law
+    /// (`untracked_level`; 1 for a followed level): the scale of the deep
+    /// reactions' branching, for the run log (`OwnedProductionLaw::
+    /// level_law_atoms`). None: not recorded.
+    pub level_law_atoms: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
 /// The condition chain of one frozen market law and its exposure evidence
@@ -218,6 +223,9 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
     pub report: Option<&'a crate::control::model::ReportDelayLaw>,
     pub fill_tilt: [f64; 2],
+    /// The most atoms an installation's level law took under every law
+    /// this one lent (`ProductionLaw::level_law_atoms`).
+    pub level_law_atoms: std::sync::atomic::AtomicUsize,
 }
 
 impl OwnedProductionLaw<'_> {
@@ -237,6 +245,7 @@ impl OwnedProductionLaw<'_> {
             touch: self.touch,
             report: self.report,
             fill_tilt: self.fill_tilt,
+            level_law_atoms: Some(&self.level_law_atoms),
         }
     }
 }
@@ -305,6 +314,7 @@ impl<'a> ProductionLaw<'a> {
             touch: model.execution.touch_depth.as_ref(),
             report: model.execution.report_delay.as_ref(),
             fill_tilt: if model.execution.price_residual.identified { model.execution.price_residual.tilt } else { [0.0; 2] },
+            level_law_atoms: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 }
@@ -844,6 +854,9 @@ impl ProductionLaw<'_> {
                         // The level the generation joins behind the best is
                         // a law where the model state does not follow it.
                         let law = installation(&state.core, side, command, self.tick_atoms, self.queue, work)?;
+                        if let Some(largest) = self.level_law_atoms {
+                            largest.fetch_max(law.len(), std::sync::atomic::Ordering::Relaxed);
+                        }
                         let marks = law.into_iter().map(|(changes, probability)| JointMark {
                             probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
                         }).collect();
@@ -948,14 +961,22 @@ pub(crate) fn installation(
 /// the one `own_levels` evolves a followed level by): external lots join at
 /// α_d per second and each leaves at κ_d per second, an immigration–death
 /// chain whose invariant law is Poisson(α_d/κ_d) (a point at 0 without
-/// additions). With nothing of the level observed, it is taken at that
-/// invariant law — a declared hypothesis, as the disposal depth law's
-/// independence of the cut's book is: the level is independent of the
-/// followed state. The law is invariant under the level's own evolution,
-/// so it is also the law at the effect of an order sent while the level
-/// was not followed. Unknown at a distance without depth exposure
-/// (`depth_rates`) or whose lots join and never leave (no invariant law):
-/// no depth is made up.
+/// additions; `QueueRemovalLaw::invariant_level_mean`). With nothing of
+/// the level observed, it is taken at that invariant law. Two declared
+/// hypotheses, the Learner scores the first against the covered book at
+/// real deep entries (`queue_entry::DepthLevelFit`):
+/// - the invariant law holds at a frozen distance only: the best moves,
+///   the level's distance with it, and each distance has its own α_d, κ_d
+///   (`own_levels` reads the current one), so in the full model the
+///   level's stationary law is in general not Poisson(α_d/κ_d); it is the
+///   law of the level's own evolution at the distance of the order's
+///   effect, invariant over the flight only while that distance holds;
+/// - the unobserved level is independent of the followed state (as the
+///   disposal depth law's independence of the cut's book): the real depth
+///   may correlate with recent moves and the best's depth, with no general
+///   sign, so the gap is no one-sided bound.
+/// Unknown at a distance without depth exposure (`depth_rates`) or whose
+/// lots join and never leave (no invariant law): no depth is made up.
 ///
 /// The atoms cover the Poisson law from its mode down and up until the
 /// mass left on each side is at most the unit roundoff u of the law's unit
@@ -967,20 +988,9 @@ pub(crate) fn installation(
 pub(crate) fn untracked_level(
     queue: &crate::control::model::QueueRemovalLaw, side: usize, distance: u64, work: &mut dyn SolverWork,
 ) -> Result<Vec<(u64, f64)>> {
-    let (removal, addition) = queue.depth_rates(side, distance)?;
-    if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
-        return Err("depth level rates are not rates".into());
-    }
-    if addition == 0.0 {
+    let mean = queue.invariant_level_mean(side, distance)?;
+    if mean == 0.0 {
         return Ok(vec![(0, 1.0)]);
-    }
-    if removal == 0.0 {
-        return Err("Unknown: lots join the level this far behind the best and none leaves: no invariant law".into());
-    }
-    let mean = addition / removal;
-    // Lot indices stay exact in f64.
-    if !(mean.is_finite() && mean < (1u64 << 52) as f64) {
-        return Err("Unknown: the invariant depth level law is beyond the lot range".into());
     }
     let pmf = |k: u64| crate::control::value::poisson_pmf(k, mean).0;
     let mode = mean.floor() as u64;

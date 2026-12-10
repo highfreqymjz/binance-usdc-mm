@@ -210,6 +210,17 @@ pub struct ReleaseSolve {
     /// the final solve, `SolverWork::remaining` before less after): what a
     /// refresh of it may cost at most.
     pub(crate) solve_work: usize,
+    /// The most atoms a deep installation's level law took in the solve's
+    /// passes (`market_events::untracked_level`; 1 for followed levels, 0
+    /// without an installation): the branching scale of deep reactions.
+    pub(crate) level_law_atoms: usize,
+}
+
+impl ReleaseSolve {
+    /// `level_law_atoms`, for the run log.
+    pub fn level_law_atoms(&self) -> usize {
+        self.level_law_atoms
+    }
 }
 
 /// How the release in force was refreshed (§6.2), for the run log (A4).
@@ -3222,6 +3233,9 @@ impl State {
         // decision exposure and the reference on those leaves, the value
         // (one build at the action resolution, or refined to the finest
         // span the resources reach), and the decision at the cut on it.
+        // The most atoms a deep installation's level law took in any solve
+        // of this pass (`ProductionLaw::level_law_atoms`), for the run log.
+        let level_law_atoms = std::sync::atomic::AtomicUsize::new(0);
         let solve = |partition: &crate::control::condition::ConditionPartition, finest: bool,
                      work: &mut dyn crate::control::inventory::SolverWork|
             -> Result<(publication::ReleasedTable, decide::Selection, crate::control::condition::ConditionLeaves, publication::PublishedValue)>
@@ -3253,6 +3267,7 @@ impl State {
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
             let selection = decide::decide(&cut, &decision_law, &table, None, &|_, _| Ok(()), false, work)?;
+            level_law_atoms.fetch_max(law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             Ok((table, selection, law.chain.0.clone(), published))
         };
         // The release in force, reused when the new law provably changes no
@@ -3354,7 +3369,8 @@ impl State {
         // Learner replaces it.
         work.reserve_memory(usize::try_from(published.heap_bytes()).unwrap_or(usize::MAX))?;
         let solve_work = work_before.saturating_sub(work.remaining());
-        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition, solve_work }, refresh))
+        let level_law_atoms = level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
+        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition, solve_work, level_law_atoms }, refresh))
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved

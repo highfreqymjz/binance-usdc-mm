@@ -842,6 +842,34 @@ impl QueueRemovalLaw {
         Ok((evidence.removed_lots[side] / lot_seconds, evidence.added_lots[side] / seconds))
     }
 
+    /// The mean α_d/κ_d of the invariant law Poisson(α_d/κ_d) of the level
+    /// `distance` ticks behind the best on `side`, under its depth law at
+    /// that frozen distance (`depth_rates`: lots join at α_d, each leaves at
+    /// κ_d, an immigration–death chain); 0 without additions. Unknown where
+    /// the distance has no depth law, its lots join and never leave (no
+    /// invariant law), or the mean is beyond the exact lot range of f64.
+    /// The one criterion of the model's deep levels: the release's
+    /// reaction domain (`reference::Domain::depth_in_model`), the level an
+    /// unfollowed order joins (`market_events::untracked_level`) and the
+    /// Learner's check of it against the covered book.
+    pub fn invariant_level_mean(&self, side: usize, distance: u64) -> Result<f64> {
+        let (removal, addition) = self.depth_rates(side, distance)?;
+        if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
+            return Err("depth level rates are not rates".into());
+        }
+        if addition == 0.0 {
+            return Ok(0.0);
+        }
+        if removal == 0.0 {
+            return Err("Unknown: lots join the level this far behind the best and none leaves: no invariant law".into());
+        }
+        let mean = addition / removal;
+        if !(mean.is_finite() && mean < (1u64 << 52) as f64) {
+            return Err("Unknown: the invariant depth level law is beyond the lot range".into());
+        }
+        Ok(mean)
+    }
+
     pub fn validate(&self) -> Result<()> {
         let evidence = &self.evidence;
         let mut previous = None;
