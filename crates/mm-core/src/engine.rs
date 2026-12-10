@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 193;
+pub const STATE_VERSION: u32 = 194;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
