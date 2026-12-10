@@ -1315,29 +1315,61 @@ pub struct ConfirmationLatencyLaw {
     pub formed_through_ns: u64,
 }
 
-/// The accumulated log score gain of one candidate phase count over the
-/// count in force (`kernel::phases::PhaseLaw::score_differences`), across formations,
-/// until the count in force changes: n, Σ d and Σ d².
+/// The accumulated log score gain of one candidate count (phases, mark
+/// bins) over the count in force, across formations, until the count in
+/// force changes. Each sample's difference d enters with the weight
+/// w = exp(−η·age) at the forgetting rate η its block has learned (final
+/// design §6.3), so an old sample counts less than a recent one: the
+/// samples taken, W = Σ w, W₂ = Σ w², S = Σ w d and Q = Σ w d², discounted
+/// to `at_ns`. With η = 0 every weight is one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoreGain {
     pub samples: u64,
+    pub weight: f64,
+    pub weight_squared: f64,
     pub sum: f64,
     pub squares: f64,
+    pub at_ns: u64,
 }
 
 impl ScoreGain {
-    pub fn add(&mut self, differences: &[f64]) {
-        self.samples = self.samples.saturating_add(differences.len() as u64);
-        self.sum += differences.iter().sum::<f64>();
-        self.squares += differences.iter().map(|d| d * d).sum::<f64>();
+    /// One sample's difference at `at_ns`, at forgetting rate `per_second`.
+    pub fn add(&mut self, at_ns: u64, difference: f64, per_second: f64) {
+        let rate = if per_second.is_finite() && per_second > 0.0 { per_second } else { 0.0 };
+        let weight = if at_ns >= self.at_ns {
+            let rho = (-rate * (at_ns - self.at_ns) as f64 / 1e9).exp();
+            self.weight *= rho;
+            self.weight_squared *= rho * rho;
+            self.sum *= rho;
+            self.squares *= rho;
+            self.at_ns = at_ns;
+            1.0
+        } else {
+            (-rate * (self.at_ns - at_ns) as f64 / 1e9).exp()
+        };
+        self.samples = self.samples.saturating_add(1);
+        self.weight += weight;
+        self.weight_squared += weight * weight;
+        self.sum += weight * difference;
+        self.squares += weight * difference * difference;
     }
 
-    /// The standard error of the sum, √(n/(n − 1) Σ (d − d̄)²); None below
-    /// two samples.
+    /// The effective number of samples, W²/W₂.
+    pub fn effective_samples(&self) -> f64 {
+        if self.weight_squared > 0.0 { self.weight * self.weight / self.weight_squared } else { 0.0 }
+    }
+
+    /// The standard error of the weighted sum S: with the weighted variance
+    /// v = Q/W − (S/W)² and n = W²/W₂, √(W₂ v n/(n − 1)) (for unit weights
+    /// √(n/(n − 1) Σ (d − d̄)²)); None at most one effective sample.
     pub fn standard_error(&self) -> Option<f64> {
-        let n = self.samples as f64;
-        (self.samples >= 2).then(|| (n / (n - 1.0) * (self.squares - self.sum * self.sum / n).max(0.0)).sqrt())
+        let n = self.effective_samples();
+        (n > 1.0 && self.weight > 0.0).then(|| {
+            let mean = self.sum / self.weight;
+            let variance = (self.squares / self.weight - mean * mean).max(0.0);
+            (self.weight_squared * variance * n / (n - 1.0)).sqrt()
+        })
     }
 
     /// Whether the gain is positive beyond its standard error.

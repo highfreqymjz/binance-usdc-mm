@@ -101,7 +101,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v67", policy, binding))
+    fingerprint(&("control-learner-v69", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -5785,7 +5785,7 @@ impl ControlSolver {
             let exposure = current.statistics.condition_exposure.publication(
                 &candidate.parameters_sha256, through,
             );
-            if replacement.is_some() && !matches_replacement(&market_law(candidate, public.imbalance_levels, exposure)) {
+            if replacement.is_some() && !matches_replacement(&market_law(candidate, candidate.imbalance_levels, exposure)) {
                 return false;
             }
             let incumbent = model.as_ref().map(|(model, _)| &**model)
@@ -5854,7 +5854,7 @@ impl ControlSolver {
                         .ok_or("market candidate lacks a verified Core cut")?;
                     let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                     let exposure_through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                    let mut market = market_law(candidate, public.imbalance_levels,
+                    let mut market = market_law(candidate, candidate.imbalance_levels,
                         current.statistics.condition_exposure.publication(
                             &candidate.parameters_sha256, exposure_through,
                         ));
@@ -6684,14 +6684,14 @@ mod own_book_censoring_tests {
         // touch, with that reason.
         assert!(crate::learning_window::own_ambiguous_within(&after, 1)?);
         let spec = crate::learning_window::Spec {
-            time_origin_ns: 0, imbalance_levels: 1,
+            time_origin_ns: 0,
             support: mm_core::control::model::MarketSupport {
                 minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 1, maximum_mark_ticks: 10,
                 maximum_market_age_ns: 1_000_000_000, maximum_order_lots: 10, maximum_inventory_lots: 10,
             },
             maximum_market_age_ns: 1_000_000_000,
         };
-        let mut window = crate::learning_window::Assembler::new(spec)?;
+        let mut window = crate::learning_window::Assembler::new(spec, 1)?;
         let frame = mm_core::input::Frame {
             run_id: "rig".into(),
             identity: mm_core::joint::controller::Identity {

@@ -389,7 +389,7 @@ pub struct FillForecastOutcome {
     pub exact_leaves: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillForecastMoments {
     pub probability: f64,
@@ -408,6 +408,65 @@ pub struct FillForecastMoments {
     /// lots and the lots² (at most `order_fill_forecasts`' resolution): the
     /// Learner's realizability check admits exactly this, besides rounding.
     pub error: f64,
+    /// P(F > 0) at every horizon up to the label endpoint: the survival of
+    /// a step an own command ends before it (the corrected and the base
+    /// forecast each, where their solve traced it).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub trace: Option<FillTrace>,
+}
+
+/// The probability column of a fill forecast along its uniformized steps:
+/// with Λ = `rate`, P(F_t > 0) = Σ_n Pois(n; Λt) v_n for t up to the solved
+/// horizon (`kernel::moments::Trace`), v_n = P(F > 0 after n steps). The
+/// fill count only grows, so v_n does not decrease: it is kept as a step
+/// function, an entry (n, v) where it has risen by more than `resolution`
+/// (the solve's own error bound) since the last kept one, read from below.
+/// Its size is at most 1/resolution and at most the steps solved
+/// (`steps`), whichever is smaller.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillTrace {
+    pub rate: f64,
+    pub steps: u32,
+    pub resolution: f64,
+    pub levels: Vec<(u32, f64)>,
+}
+
+impl FillTrace {
+    /// The step function of `values` (non-decreasing up to rounding) at
+    /// `resolution`.
+    pub fn compressed(rate: f64, values: &[f64], resolution: f64) -> Option<Self> {
+        let steps = u32::try_from(values.len()).ok()?;
+        let mut levels: Vec<(u32, f64)> = Vec::new();
+        for (n, &value) in values.iter().enumerate() {
+            if levels.last().is_none_or(|(_, kept)| value - kept > resolution) {
+                levels.push((n as u32, value));
+            }
+        }
+        (!levels.is_empty() && resolution.is_finite() && resolution >= 0.0)
+            .then_some(Self { rate, steps, resolution, levels })
+    }
+
+    /// P(F_t > 0) at `seconds` from the cut, and its error: the Poisson
+    /// mass past the solved steps (each value is a probability) plus the
+    /// step function's resolution. None for a negative or non-finite time.
+    pub fn probability_within(&self, seconds: f64) -> Option<(f64, f64)> {
+        if !(seconds.is_finite() && seconds >= 0.0 && self.rate.is_finite() && self.rate >= 0.0) || self.levels.is_empty() {
+            return None;
+        }
+        let mean = self.rate * seconds;
+        let (mut value, mut mass) = (0.0, 0.0);
+        let mut level = 0;
+        for n in 0..self.steps {
+            while self.levels.get(level + 1).is_some_and(|(start, _)| *start <= n) {
+                level += 1;
+            }
+            let (weight, _) = super::value::poisson_pmf(u64::from(n), mean);
+            value += weight * self.levels[level].1;
+            mass += weight;
+        }
+        Some((value.clamp(0.0, 1.0), (1.0 - mass).max(0.0) + self.resolution))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1340,7 +1399,7 @@ fn order_fill_forecasts(
         FillForecastMoments {
             probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
             lot_mark_sensitivity: f.lot_mark_sensitivity, applied_tilt: forecast.applied_tilt,
-            error: f.error,
+            error: f.error, trace: f.trace.clone(),
         }
     };
     let mut forecasts = Vec::with_capacity(working.len());
@@ -1378,6 +1437,24 @@ fn order_fill_forecasts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fill at rate λ uniformized at Λ = λ fills on the first step: the
+    /// trace's steps are 0 then 1, and P(F_t > 0) = 1 − e^{−λt} at every
+    /// horizon, with the omitted Poisson mass reported.
+    #[test]
+    fn a_fill_trace_reads_every_horizon() {
+        let lambda = 2.0;
+        let mut steps = vec![0.0];
+        steps.extend(std::iter::repeat_n(1.0, 60));
+        let trace = FillTrace::compressed(lambda, &steps, 0.0).unwrap();
+        assert_eq!(trace.levels, vec![(0, 0.0), (1, 1.0)]);
+        for seconds in [0.0, 0.1, 0.5, 2.0] {
+            let (probability, omitted) = trace.probability_within(seconds).unwrap();
+            assert!((probability - (1.0 - (-lambda * seconds).exp())).abs() < 1e-12 + omitted);
+            assert!(omitted < 1e-12);
+        }
+        assert!(trace.probability_within(-1.0).is_none());
+    }
     use crate::control::condition::ConditionPartition;
     use crate::control::decide::{self, DecisionLaw, Selection};
     use crate::control::execution::QueueBelief;

@@ -16,15 +16,13 @@ use std::{collections::BTreeMap, sync::Arc};
 pub struct Spec {
     /// Immutable origin of the model clock; record times are seconds after it.
     pub time_origin_ns: u64,
-    /// Book levels per side of the depth imbalance covariate.
-    pub imbalance_levels: usize,
     pub support: MarketSupport,
     pub maximum_market_age_ns: u64,
 }
 impl Spec {
     pub fn validate(&self) -> Result<()> {
-        if self.imbalance_levels == 0 || self.maximum_market_age_ns == 0 {
-            return Err("learning window needs imbalance levels and a market age bound".into());
+        if self.maximum_market_age_ns == 0 {
+            return Err("learning window needs a market age bound".into());
         }
         self.support.validate()?;
         Ok(())
@@ -124,6 +122,8 @@ pub struct PublicRun {
 pub(crate) struct PublicPiece {
     pub start: f64,
     pub continues: bool,
+    /// The depth imbalance at every covered level count (element L − 1).
+    pub imbalances: Vec<Option<f64>>,
     pub event: PublicEvent,
 }
 
@@ -136,6 +136,9 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Assembler {
     spec: Spec,
+    /// Book levels per side of the depth imbalance covariate in force
+    /// (the public learner's choice, `public_learner::DepthLevels`).
+    levels: usize,
     last_time: Option<f64>,
     breaks: BTreeMap<String, u64>,
     records: u64,
@@ -149,10 +152,14 @@ pub struct Assembler {
 }
 
 impl Assembler {
-    pub fn new(spec: Spec) -> Result<Self> {
+    pub fn new(spec: Spec, levels: usize) -> Result<Self> {
         spec.validate()?;
+        if levels == 0 {
+            return Err("the depth imbalance needs at least one level".into());
+        }
         Ok(Self {
             spec,
+            levels,
             last_time: None,
             breaks: BTreeMap::new(),
             records: 0,
@@ -160,6 +167,18 @@ impl Assembler {
             public_start: None,
             epoch_by_source: BTreeMap::new(),
         })
+    }
+    /// A new level count for the records from now on.
+    pub fn set_levels(&mut self, levels: usize) -> Result<()> {
+        if levels == 0 {
+            return Err("the depth imbalance needs at least one level".into());
+        }
+        self.levels = levels;
+        Ok(())
+    }
+    /// The level count in force.
+    pub fn levels(&self) -> usize {
+        self.levels
     }
     pub fn breaks(&self) -> &BTreeMap<String, u64> {
         &self.breaks
@@ -202,7 +221,7 @@ impl Assembler {
             }
         };
         self.epoch_by_source.insert(frame.source.clone(), frame.epoch);
-        let Some((start, end, covariates, continues)) = sample else {
+        let Some((start, end, covariates, continues, imbalances)) = sample else {
             return Ok(None);
         };
         let trade = if let Some(trade) = frame.joint_aggregate_trade()? {
@@ -233,6 +252,7 @@ impl Assembler {
         Ok(Some(PublicPiece {
             start,
             continues,
+            imbalances,
             event: PublicEvent {
                 end,
                 receive_ns: frame.receive_ns,
@@ -250,7 +270,7 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
-    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool)>> {
+    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool, Vec<Option<f64>>)>> {
         let frame = batch.frame;
         if let Some(reason) = &batch.training_exclusion {
             return Err(format!("training receipt excluded: {reason}"));
@@ -270,7 +290,7 @@ impl Assembler {
         // tell own from external quantity: its changes are no public event
         // and its quantity is no external liquidity. Where the touch or the
         // imbalance levels read one, this observation ends.
-        if own_ambiguous_within(state, self.spec.imbalance_levels)? {
+        if own_ambiguous_within(state, self.levels)? {
             return Err(OWN_AMBIGUOUS.into());
         }
         let mark = state.official_mark.as_ref();
@@ -327,14 +347,17 @@ impl Assembler {
             return Err("backward public observation time".into());
         }
         self.last_time = Some(time);
-        let imbalance = depth_imbalance(&state.book, self.spec.imbalance_levels, own)?
+        let imbalance = depth_imbalance(&state.book, self.levels, own)?
             .ok_or("traded market depth imbalance unavailable")?;
+        // Every covered level count, for the selection of the count
+        // (`public_learner::DepthLevels`); the gate reads the one in force.
+        let imbalances = mm_core::control::market::depth_imbalances(&state.book, own);
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
         if !continues {
             count(&mut self.breaks, "prior");
         }
-        Ok(Some((start, time, [imbalance], continues)))
+        Ok(Some((start, time, [imbalance], continues, imbalances)))
     }
 }
 

@@ -588,6 +588,48 @@ def censoring_summary(control, public):
                     shares.append(dropped / total if total else None)
                 out["exit_depth_unscored_share"] = shares
         out["touch_depth_censored"] = control.get("touch_depth_censored")
+    labels = control.get("decision_labels") if isinstance(control, dict) else None
+    counts = labels.get("counts") if isinstance(labels, dict) else None
+    if isinstance(counts, dict):
+        # Decision labels whose step an own command ended before its
+        # endpoint: not scored (control-learner.json own_action_censoring
+        # states what that rests on), with their share of the labels opened.
+        opened = counts.get("opened")
+        for name in ("truncated_by_own_action", "unordered_command_effect"):
+            value = counts.get(name)
+            out["labels_" + name] = value
+            out["labels_" + name + "_share_of_opened"] = (
+                value / opened if isinstance(value, int) and isinstance(opened, int) and opened > 0 else None)
+        out["own_action_censoring"] = labels.get("own_action_censoring")
+        censored = labels.get("own_action_censored")
+        if isinstance(censored, dict):
+            # Steps own commands ended, scored on what they showed up to the
+            # effect: F_t > 0 at its upper bound for a step that filled, F_t = 0
+            # at its lower bound for one that did not (both together); older
+            # generations' unattributed fills are not scored. Per forecast:
+            # mean P - y, mean squared error, mean log loss.
+            block = {name: censored.get(name) for name in ("labels", "filled", "unfilled", "unattributed")}
+            block["awaiting_settlement"] = labels.get("truncated_awaiting_settlement")
+            block["traces_refused"] = counts.get("traces_refused")
+            # Each score is read at the bound its outcome implies (filled: the
+            # effect's upper bound; unfilled: its lower), so the scores favour
+            # the forecast by as much as the effect's uncertainty allows: its
+            # largest width and the widths per ceil(log2 ns).
+            block["lenient_by_effect_width"] = True
+            block["largest_effect_width_ns"] = censored.get("largest_effect_width_ns")
+            block["effect_width_log2"] = censored.get("effect_width_log2")
+            entries, entry_bytes = labels.get("trace_entries"), labels.get("trace_entry_bytes")
+            block["trace_entries"] = entries
+            block["trace_bytes"] = entries * entry_bytes if isinstance(entries, int) and isinstance(entry_bytes, int) else None
+            for name in ("base", "corrected"):
+                scores = censored.get(name)
+                if isinstance(scores, dict):
+                    count = scores.get("forecasts")
+                    mean = lambda key: (scores.get(key) / count) if isinstance(count, int) and count > 0 else None
+                    block[name] = {"forecasts": count, "mean_error": mean("error"),
+                                   "mean_squared_error": mean("squared_error"), "mean_log_loss": mean("log_loss"),
+                                   "impossible": scores.get("impossible"), "largest_error": scores.get("largest_error")}
+            out["own_action_censored"] = block
     breaks = _find(public, "window_breaks")
     if isinstance(breaks, dict):
         ambiguous = int(breaks.get(OWN_AMBIGUOUS, 0) or 0)
