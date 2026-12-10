@@ -43,7 +43,7 @@ use mm_core::{
 
 pub(in crate::model_lifecycle) mod official_mark;
 
-const WINDOW_FORMAT: &str = "public-runs-v4";
+const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -245,7 +245,7 @@ mod evidence_tests {
                     side: if seed >> 63 == 0 { 1 } else { -1 }, lots: 1 + (seed >> 60 & 3) as i64,
                     normal_quantity_atoms: None,
                 }),
-                covariates: [0.0],
+                covariates: [0.0; mm_core::control::model::MARKET_COVARIATES],
             });
         }
         let mut state = super::PublicState::default();
@@ -256,7 +256,7 @@ mod evidence_tests {
         state.held = events.len();
         state.collected = events.len() as u64;
         state.runs.push_back(PublicRun {
-            start: 0.0, start_covariates: Some([0.0]), start_sampled_trade_ns: None, events: std::sync::Arc::new(events),
+            start: 0.0, start_covariates: Some([0.0; mm_core::control::model::MARKET_COVARIATES]), start_sampled_trade_ns: None, events: std::sync::Arc::new(events),
         });
         state.position = Some((10, [7; 32]));
         let job = state.start_fit(&policy, "contract", "SOLUSDC").expect("a fit is due");
@@ -1578,7 +1578,7 @@ fn fit_public_market(
         cap_multiple: plan.cap_multiple,
         options: plan.options.clone(),
         time_resolution,
-        covariates: 1,
+        covariates: mm_core::control::model::MARKET_COVARIATES,
         execution_latency: plan.execution_latency_seconds.unwrap_or(time_resolution),
     };
     // The fit stands still between objective evaluations while the event
@@ -1621,7 +1621,7 @@ fn fit_public_market(
     })
 }
 
-fn public_segment(start: f64, covariates: [f64; 1]) -> fitting::EventWindow {
+fn public_segment(start: f64, covariates: [f64; mm_core::control::model::MARKET_COVARIATES]) -> fitting::EventWindow {
     fitting::EventWindow {
         start,
         end: start,

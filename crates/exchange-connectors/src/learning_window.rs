@@ -84,7 +84,7 @@ pub struct PublicEvent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub core_trade_clock_rejected: bool,
     pub trade: Option<PublicTradeMark>,
-    pub covariates: [f64; 1],
+    pub covariates: [f64; mm_core::control::model::MARKET_COVARIATES],
 }
 impl PublicEvent {
     /// Batch-qualified trade time. Equal sampled receive times remain in the
@@ -117,7 +117,7 @@ pub struct PublicRun {
     pub start: f64,
     /// Last observed covariate at the left edge after trimming.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub start_covariates: Option<[f64; 1]>,
+    pub start_covariates: Option<[f64; mm_core::control::model::MARKET_COVARIATES]>,
     /// Largest known pre-sort trade time before the retained receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_sampled_trade_ns: Option<u64>,
@@ -253,7 +253,7 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
-    ) -> Result<Option<(f64, f64, [f64; 1], bool)>> {
+    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool)>> {
         let frame = batch.frame;
         if let Some(reason) = &batch.training_exclusion {
             return Err(format!("training receipt excluded: {reason}"));

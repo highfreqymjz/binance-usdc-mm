@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 /// A consecutive, source-qualified Official Mark receipt pair. Retained
 /// pairs are empirical evidence for the joint increment and interarrival
 /// law. Their extent does not certify future coverage or omitted tails.
+/// The Official-Mark conditioning coordinates: the market law's features
+/// (the intercept and `MARKET_COVARIATES`) and the two aggressor rates.
+pub const MARK_COORDINATES: usize = crate::control::model::MARKET_COVARIATES + 3;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarkReceiptPair {
@@ -19,8 +23,9 @@ pub struct MarkReceiptPair {
     pub receive_ns: [u64; 2],
     /// Native Mark prices in units of 10^-MARK_EXACT_SCALE price atoms.
     pub exact_atoms: [i128; 2],
-    /// Intercept, primary and reference features, log(1 + bid/ask trade rates).
-    pub opening_coordinates: [f64; 5],
+    /// The market law's features (intercept, then the covariates) and
+    /// log(1 + bid/ask trade rates) at the opening receipt.
+    pub opening_coordinates: [f64; MARK_COORDINATES],
     /// The economic BBO (price atoms) current at the closing receipt: the
     /// Mark's basis to the BBO mid there, 2M − (bid + ask), anchors the
     /// forward Mark law of the joint generator. None where no economic
