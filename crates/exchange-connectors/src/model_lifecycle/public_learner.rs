@@ -13,7 +13,7 @@
 //! window is released; between the bounds nothing waits. The law in force
 //! learns incrementally; the estimate is published again when its Wald
 //! distance from that law, in the estimator's information metric, exceeds
-//! the χ² quantile at `statistical_confidence` (final design §3, §16.2,
+//! the χ² quantile at `statistical_confidence` (final design §3, §6.3,
 //! #409 M0). No record count paces any of it.
 //!
 //! These rules only decide model updates. They are model-comparison

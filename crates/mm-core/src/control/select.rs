@@ -347,6 +347,8 @@ pub struct Evaluated {
 pub struct JointFillForecast {
     pub probability: f64,
     pub lots: f64,
+    /// The solve's error bound of both (`FillForecastMoments::error`).
+    pub error: f64,
 }
 
 /// One order's frozen fill forecast at a decision.
@@ -402,6 +404,10 @@ pub struct FillForecastMoments {
     /// production-law (corrected) forecast only.
     pub lot_mark_sensitivity: Option<[f64; 2]>,
     pub applied_tilt: Option<[f64; 2]>,
+    /// The sup-norm error bound the solve reports for the probability, the
+    /// lots and the lots² (at most `order_fill_forecasts`' resolution): the
+    /// Learner's realizability check admits exactly this, besides rounding.
+    pub error: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -707,6 +713,12 @@ pub struct LiveStatus {
     /// empirical estimate and no certificate, or a valuation whose
     /// arithmetic failed.
     pub numerical_unresolved: bool,
+    /// Of `numerical_unresolved`, per side (ask 0, bid 1, as the operating
+    /// report indexes sides): a valued plan posting on that side whose sign
+    /// is not known. Read before the decision keeps only its chosen plan
+    /// (`retain_execution_evidence`), so the per-side no-quote time of §6.3
+    /// 数值未分辨 has a structured source.
+    pub numerical_unresolved_posts: [bool; 2],
     /// Every legal plan of the covered domain was reached and identified,
     /// and none has a possible positive advantage.
     pub no_positive_edge: bool,
@@ -1108,8 +1120,11 @@ pub(crate) fn optimize_live_quotes(
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
             .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
-        let numerical_unresolved = selection.valued.iter().skip(1)
-            .any(|valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0);
+        let unresolved = |valued: &&super::decide::Valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
+        let numerical_unresolved = selection.valued.iter().skip(1).any(|valued| unresolved(&valued));
+        let numerical_unresolved_posts = [-1i8, 1].map(|side| selection.valued.iter().skip(1).filter(unresolved)
+            .any(|valued| matches!(&valued.candidate.kind, CandidateKind::Joint { legs }
+                if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)))));
         for valued in &selection.valued {
             decision.evaluated.push(Evaluated {
                 candidate: valued.candidate.clone(),
@@ -1143,6 +1158,7 @@ pub(crate) fn optimize_live_quotes(
             search_incomplete,
             model_unidentified,
             numerical_unresolved,
+            numerical_unresolved_posts,
             no_positive_edge: !positive && !search_incomplete && !model_unidentified && !numerical_unresolved,
         });
         Ok(())
@@ -1275,11 +1291,12 @@ fn order_fill_forecasts(
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     let tick_atoms = economics.tick_atoms;
-    // The value columns' resolution (probabilities, lots, lots²): the
-    // Learner's realizability checks admit 1e-9·(1 + q²) per moment
-    // (`private_calibration::Forecast::realizable`); 1e-9, the q = 0 end of
-    // it, is the strictest, so a realizable forecast is never rejected for
-    // solver error. One bound for the three columns: the strictest.
+    // The resolution the solve works to for the value columns
+    // (probabilities, lots, lots²), one bound for the three. It is a work
+    // target: a solve that cannot meet it is Unknown, and the bound the
+    // solve actually reaches is reported with the moments
+    // (`FillForecastMoments::error`), which is what the Learner's
+    // realizability check admits — never this target.
     const MOMENT_RESOLUTION: f64 = 1e-9;
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
     let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
@@ -1315,6 +1332,7 @@ fn order_fill_forecasts(
         FillForecastMoments {
             probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
             lot_mark_sensitivity: f.lot_mark_sensitivity, applied_tilt: forecast.applied_tilt,
+            error: f.error,
         }
     };
     let mut forecasts = Vec::with_capacity(working.len());
@@ -1329,8 +1347,10 @@ fn order_fill_forecasts(
         });
     }
     let response_refusal = corrected.as_ref().and_then(|forecast| forecast.response_refusal);
-    let joint = corrected.and_then(|forecast| forecast.joint)
-        .map(|(probability, lots)| JointFillForecast { probability, lots });
+    let joint = corrected.and_then(|forecast| {
+        let error = forecast.orders.iter().map(|order| order.error).fold(0.0, f64::max);
+        forecast.joint.map(|(probability, lots)| JointFillForecast { probability, lots, error })
+    });
     Ok(FillForecastOutcome {
         orders: forecasts, joint,
         corrected_refusal: corrected_failure.as_ref().map(|failure| failure.refusal),
@@ -1501,6 +1521,7 @@ mod tests {
                 reward: crate::control::EnclosureTerm { row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 },
                 reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
                 solve_work: 0,
+                mixing: crate::control::value::Mixing::EXACT,
             }],
         };
         table.validate().unwrap();

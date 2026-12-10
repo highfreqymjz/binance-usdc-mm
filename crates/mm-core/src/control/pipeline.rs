@@ -794,17 +794,22 @@ pub(crate) fn immediate_answers(
                     }
                     (_, joint_fill::CommandKind::Cancel) | (1, _) => joint_fill::Effect::Cancel,
                     (0, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }) => {
-                        // The generation joins the visible queue at its price.
+                        // The generation joins the visible queue at its price:
+                        // behind the best, the level the cut's covered book
+                        // shows there (`track_own_levels`), never a model law.
+                        let pending = state.core.pending[side].ok_or("staged command is not in flight")?;
+                        let law = super::kernel::market_events::installation(&state.core, side, pending, tick_atoms, None, work)?;
+                        let [(changes, certain)] = <[_; 1]>::try_from(law)
+                            .map_err(|_| "a staged installation is not one certain change list")?;
                         let mut answered_state = state;
-                        let pending = answered_state.core.pending[side].ok_or("staged command is not in flight")?;
-                        for change in super::kernel::market_events::installation(&answered_state.core, side, pending, tick_atoms)? {
+                        for change in changes {
                             if let joint_fill::Change::EconomicBbo(bbo) = change {
                                 answered_state.core.economic_bbo_atoms = bbo;
                             } else {
                                 answered_state.core.apply_change(send_ns, change)?;
                             }
                         }
-                        next.push((answered_state, mass * probability));
+                        next.push((answered_state, mass * probability * certain));
                         continue;
                     }
                     _ => unreachable!(),

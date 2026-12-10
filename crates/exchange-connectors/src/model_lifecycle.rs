@@ -87,6 +87,13 @@ pub struct Status {
     pub operating_continuation_samples: u64,
     pub applicable_continuation_samples: u64,
     pub retired_epochs: u64,
+    /// The last model epoch retirement (#408): why (a model fault, market
+    /// history resumed after an outage — a gap in the prints makes the model
+    /// retire and learn again — or a newer publication), when, and when the
+    /// lifecycle was next Active (decisions possible again). Each
+    /// retirement and each recovery is also a run log `model_lifecycle`
+    /// record (`retired_ns`; `retirement_recovery_ns`).
+    pub last_retirement: Option<Retirement>,
     pub market_recoveries: u64,
     pub refusal: Option<String>,
     pub bridge_trades: usize,
@@ -139,6 +146,15 @@ pub struct Status {
     /// Learner's current fit is `learning.price_tilt`.
     pub installed_fill_tilt: Option<mm_core::control::model::FillPriceResidualLaw>,
     pub learning: Option<host::LearningStatus>,
+}
+
+/// One model epoch retirement and its recovery (`Status::last_retirement`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Retirement {
+    pub reason: String,
+    pub retired_ns: u64,
+    /// The first Active phase after it; None while recovering.
+    pub active_again_ns: Option<u64>,
 }
 
 /// Last and largest event-thread time of each lifecycle step, ns.
@@ -345,6 +361,7 @@ impl Lifecycle {
                 operating_continuation_samples: 0,
                 applicable_continuation_samples: 0,
                 retired_epochs: 0,
+                last_retirement: None,
                 market_recoveries: 0,
                 refusal: None,
                 bridge_trades: 0,
@@ -479,8 +496,9 @@ impl Lifecycle {
                         phase: Phase::Recovering,
                         detail: format!("model epoch retired: {reason}"),
                         model_sha256: None,
-                        values: Vec::new(),
+                        values: vec![("retired_ns", i128::from(now_ns))],
                     });
+                    self.status.last_retirement = Some(Retirement { reason, retired_ns: now_ns, active_again_ns: None });
                 }
                 Err(refused) => {
                     self.status.refusal = Some(format!("{reason}; epoch retirement refused: {refused}"));
@@ -870,7 +888,10 @@ impl Lifecycle {
                                 phase: Phase::Recovering,
                                 detail: "model epoch retired for a newer publication".into(),
                                 model_sha256: Some(current),
-                                values: Vec::new(),
+                                values: vec![("retired_ns", i128::from(now_ns))],
+                            });
+                            self.status.last_retirement = Some(Retirement {
+                                reason: "newer publication".into(), retired_ns: now_ns, active_again_ns: None,
                             });
                         }
                         Err(refused) => {
@@ -1004,11 +1025,20 @@ impl Lifecycle {
     fn finish(&mut self, state: &State, notes: &mut Vec<Note>) {
         let phase = self.phase(state);
         if phase != self.status.phase {
+            // The first Active phase after a retirement ends its recovery.
+            let mut values = Vec::new();
+            if phase == Phase::Active
+                && let Some(retirement) = self.status.last_retirement.as_mut()
+                && retirement.active_again_ns.is_none()
+            {
+                retirement.active_again_ns = Some(state.clock_ns);
+                values.push(("retirement_recovery_ns", i128::from(state.clock_ns.saturating_sub(retirement.retired_ns))));
+            }
             notes.push(Note {
                 phase,
                 detail: format!("{:?} -> {:?}", self.status.phase, phase),
                 model_sha256: self.status.model_sha256.clone(),
-                values: Vec::new(),
+                values,
             });
             self.status.phase = phase;
         }

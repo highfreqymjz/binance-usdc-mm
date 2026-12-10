@@ -984,7 +984,11 @@ impl Recovery {
                             limits,
                             &engine.state().requests,
                         )?;
-                        let pools = crate::binance_request_load::pools_from_limits(limits)?;
+                        let reserve = crate::binance_request_load::standing_reserve(
+                            &engine.state().config,
+                            &engine.state().requests,
+                        )?;
+                        let pools = crate::binance_request_load::pools_from_limits(limits, &reserve)?;
                         let renewal = Some(engine.state().safety.policy.renewal_interval_ms());
                         crate::binance_request_load::check_scheduler(binding, &self.policy, renewal, &pools)?;
                         // Start validity before any request in this cycle. A slow

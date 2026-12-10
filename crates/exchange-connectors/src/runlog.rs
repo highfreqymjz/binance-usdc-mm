@@ -297,6 +297,17 @@ pub enum Reason {
     /// Socket handoff → the response read (a receipt, not venue effect).
     LatencySendToAckWs,
     LatencySendToAckRest,
+    /// Socket handoff of a Post or Amendment → its exchange-proven effect
+    /// (the private order event's effect time on the local clock through
+    /// the server clock proof): lower and upper bound, one sample each.
+    LatencySendToEffectLower,
+    LatencySendToEffectUpper,
+    /// A private user-data event's exchange event time (`E`) → its local
+    /// receipt, the exchange time placed on the local clock through the
+    /// server clock proof: lower and upper bound (the offset itself is the
+    /// operating window's `server_clock_offset_*_ms`).
+    LatencyPrivateEventToReceiveLower,
+    LatencyPrivateEventToReceiveUpper,
     /// Socket handoff of a post → its order's first fill seen, its full
     /// fill, or its end without a full fill (cancelled or expired).
     LatencySendToFirstFill,
@@ -1274,6 +1285,12 @@ pub enum Stage {
     ApplyBesidesQueueFilter,
     /// Send to answer of a REST write (protection, disposal).
     SendToAckRest,
+    /// Send → exchange-proven effect of a Post or Amendment (bounds).
+    SendToEffectLower,
+    SendToEffectUpper,
+    /// Exchange event time of a private record → its local receipt (bounds).
+    PrivateEventToReceiveLower,
+    PrivateEventToReceiveUpper,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1316,6 +1333,10 @@ impl Stage {
             Self::LifecycleTick => 33,
             Self::ApplyBesidesQueueFilter => 34,
             Self::SendToAckRest => 35,
+            Self::SendToEffectLower => 36,
+            Self::SendToEffectUpper => 37,
+            Self::PrivateEventToReceiveLower => 38,
+            Self::PrivateEventToReceiveUpper => 39,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1354,7 +1375,7 @@ macro_rules! segment {
     };
 }
 /// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 36] = [
+const STAGES: [(Stage, Reason, Option<Segment>); 40] = [
     (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
     (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
     (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
@@ -1391,6 +1412,10 @@ const STAGES: [(Stage, Reason, Option<Segment>); 36] = [
     (Stage::LifecycleTick, Reason::LatencyLifecycleTick, segment!("lifecycle_tick")),
     (Stage::ApplyBesidesQueueFilter, Reason::LatencyApplyBesidesQueueFilter, segment!("apply_besides_queue_filter")),
     (Stage::SendToAckRest, Reason::LatencySendToAckRest, segment!("send_to_ack_rest")),
+    (Stage::SendToEffectLower, Reason::LatencySendToEffectLower, segment!("send_to_effect_lower")),
+    (Stage::SendToEffectUpper, Reason::LatencySendToEffectUpper, segment!("send_to_effect_upper")),
+    (Stage::PrivateEventToReceiveLower, Reason::LatencyPrivateEventToReceiveLower, segment!("private_event_to_receive_lower")),
+    (Stage::PrivateEventToReceiveUpper, Reason::LatencyPrivateEventToReceiveUpper, segment!("private_event_to_receive_upper")),
 ];
 
 /// The P99 (ns) of `Stage::ApplyBesidesQueueFilter` in the last closed

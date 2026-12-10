@@ -121,6 +121,13 @@ enum Gap {
     NoLegalQuantity,
     /// The last decision generated no post price of this side.
     NoCandidate,
+    /// The last decision valued a post of this side whose B sign its
+    /// numerical error leaves open (Â + ε > 0 ≥ Â − ε, or an empirical
+    /// error), and kept the baseline (`LiveStatus::numerical_unresolved_posts`,
+    /// final design §6.3 数值未分辨). Before `EvaluatedNoAction`: a side
+    /// whose valued posts include an unresolved one was not shown to have
+    /// no positive B.
+    NumericallyUnresolved,
     /// The last decision valued this side's post prices, or excluded them
     /// by the proven upper bound, and kept the baseline: no positive B.
     EvaluatedNoAction,
@@ -132,7 +139,7 @@ enum Gap {
     /// omissions, so this is a lower bound.
     ConditionMissing,
 }
-const GAP_COUNT: usize = 20;
+const GAP_COUNT: usize = 21;
 macro_rules! gap_fields {
     ($($cause:literal),*) => {
         [
@@ -161,42 +168,46 @@ const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = gap_fields!(
     "candidate_refused",
     "no_legal_quantity",
     "no_candidate",
+    "numerically_unresolved",
     "evaluated_no_action",
     "condition_missing"
 );
 /// The no-quote reasons of the final design §6.3 that a structured cause
 /// gives today, plus the empty time no structured cause names: 无正 B、真实
-/// 非法、条件缺失、V 不适用、计算预算、未决责任、保护. Each side's primary gap
-/// time is summed into the class of its cause (`r4_class`); with the
-/// unattributed time they partition `{side}_empty_ns`. 数值未分辨 has no
-/// per-side producer: `LiveStatus::numerical_unresolved` and
-/// `model_unidentified` describe the whole decision and are counted per
-/// decision only. A cause read only from free text (an Unknown decision, a
-/// refused or missing candidate) is unattributed rather than guessed.
-const R4_CLASS_COUNT: usize = 8;
+/// 非法、条件缺失、V 不适用、数值未分辨、计算预算、未决责任、保护. Each side's
+/// primary gap time is summed into the class of its cause (`r4_class`);
+/// with the unattributed time they partition `{side}_empty_ns`. 数值未分辨
+/// is per side from `LiveStatus::numerical_unresolved_posts`;
+/// `model_unidentified` describes the whole decision and is counted per
+/// decision only (its per-side part is the retained `UnvaluedModel`
+/// omissions, `ConditionMissing`). A cause read only from free text (an
+/// Unknown decision, a refused or missing candidate) is unattributed rather
+/// than guessed.
+const R4_CLASS_COUNT: usize = 9;
 const R4_CLASS_FIELDS: [[&str; R4_CLASS_COUNT]; 2] = [
     [
         "ask_r4_no_positive_b_ns", "ask_r4_illegal_ns", "ask_r4_condition_missing_ns",
-        "ask_r4_value_not_applicable_ns", "ask_r4_compute_budget_ns",
+        "ask_r4_value_not_applicable_ns", "ask_r4_numerically_unresolved_ns", "ask_r4_compute_budget_ns",
         "ask_r4_pending_obligation_ns", "ask_r4_protection_ns", "ask_r4_unattributed_ns",
     ],
     [
         "bid_r4_no_positive_b_ns", "bid_r4_illegal_ns", "bid_r4_condition_missing_ns",
-        "bid_r4_value_not_applicable_ns", "bid_r4_compute_budget_ns",
+        "bid_r4_value_not_applicable_ns", "bid_r4_numerically_unresolved_ns", "bid_r4_compute_budget_ns",
         "bid_r4_pending_obligation_ns", "bid_r4_protection_ns", "bid_r4_unattributed_ns",
     ],
 ];
 /// Index into `R4_CLASS_FIELDS` of the empty time with no structured cause.
-const R4_UNATTRIBUTED: usize = 7;
+const R4_UNATTRIBUTED: usize = 8;
 /// The §6.3 class of a gap cause, by index into `R4_CLASS_FIELDS`.
 fn r4_class(gap: usize) -> usize {
     const NO_POSITIVE_B: usize = 0;
     const ILLEGAL: usize = 1;
     const CONDITION_MISSING: usize = 2;
     const VALUE_NOT_APPLICABLE: usize = 3;
-    const COMPUTE_BUDGET: usize = 4;
-    const PENDING_OBLIGATION: usize = 5;
-    const PROTECTION: usize = 6;
+    const NUMERICALLY_UNRESOLVED: usize = 4;
+    const COMPUTE_BUDGET: usize = 5;
+    const PENDING_OBLIGATION: usize = 6;
+    const PROTECTION: usize = 7;
     const CLASSES: [usize; GAP_COUNT] = {
         let mut classes = [R4_UNATTRIBUTED; GAP_COUNT];
         // The mandate, the operating period, the venue's request window and
@@ -219,6 +230,7 @@ fn r4_class(gap: usize) -> usize {
         classes[Gap::CommandInFlight as usize] = PENDING_OBLIGATION;
         classes[Gap::Halted as usize] = PROTECTION;
         classes[Gap::Deadman as usize] = PROTECTION;
+        classes[Gap::NumericallyUnresolved as usize] = NUMERICALLY_UNRESOLVED;
         classes[Gap::EvaluatedNoAction as usize] = NO_POSITIVE_B;
         // Unattributed: `NoReviewDue` (the engine scheduled nothing to
         // decide); `DecisionUnknown`, `CandidateRefused` and `NoCandidate`,
@@ -385,6 +397,14 @@ struct Totals {
     sends_without_response: u64,
     certified_sends_without_ingress: u64,
     writes_not_sent: u64,
+    /// Sent Posts and Amendments whose effect the exchange proved (the
+    /// private order event's `effective_ms`, placed on the local clock by
+    /// the server clock proof: `send_to_effect_{lower,upper}`), and those
+    /// that ended without such a proof (rejected, unknown, no effect time,
+    /// or no clock proof covering it). ACK is not effect (final design
+    /// R4 最终收尾 A0/A4).
+    effects_proven: u64,
+    effects_unproven: u64,
     economics: Economics,
     /// Time in a backlog (`note_ingress`), its episodes, and the public
     /// records shed.
@@ -607,6 +627,8 @@ impl Totals {
         put("decisions_without_ingress", i128::from(self.decisions_without_ingress));
         put("certified_sends_without_ingress", i128::from(self.certified_sends_without_ingress));
         put("writes_not_sent", i128::from(self.writes_not_sent));
+        put("effects_proven", i128::from(self.effects_proven));
+        put("effects_unproven", i128::from(self.effects_unproven));
         let e = &self.economics;
         put("fills", i128::from(e.fills));
         put("maker_fills", i128::from(e.maker_fills));
@@ -863,6 +885,11 @@ pub struct OperatingMetrics {
     /// seen at an observation of this operating window. The budget drops a
     /// window once it has ended, so the largest is kept here as it is seen.
     request_peaks: BTreeMap<String, u64>,
+    request_observed_peaks: BTreeMap<String, u64>,
+    /// Sent Posts and Amendments (command id, socket handoff) whose
+    /// exchange-proven effect is not read yet (`note_effects`): at most the
+    /// commands in flight.
+    awaiting_effect: Vec<(u64, u64)>,
     wealth_window: Wealth,
     wealth_run: Wealth,
     resources_window: Resources,
@@ -895,6 +922,8 @@ impl OperatingMetrics {
             backlog_since_ns: None,
             shed_total: 0,
             request_peaks: BTreeMap::new(),
+            request_observed_peaks: BTreeMap::new(),
+            awaiting_effect: Vec::new(),
             inputs: None,
             change: None,
             valued: None,
@@ -941,6 +970,7 @@ impl OperatingMetrics {
             self.sequence = state.sequence;
             self.book(state, latency);
             self.note_requests(state);
+            self.note_effects(state, now_ns, latency);
         }
         if let Some((backlog, shed_total)) = ingress {
             self.note_ingress(backlog, shed_total, now_ns, latency);
@@ -1030,16 +1060,73 @@ impl OperatingMetrics {
         }
     }
 
-    /// Keeps the largest use of a budget window of each request dimension.
+    /// Each sent Post or Amendment once it is settled: the send → effect
+    /// delay where the exchange proved the effect time
+    /// (`mm_core::learning::command_effect_delay_ns`, an interval because
+    /// the exchange time is placed on the local clock through the clock
+    /// proof's offset bounds; its upper end is capped by this observation,
+    /// which comes at or after the evidence), else counted unproven.
+    fn note_effects(&mut self, state: &State, now_ns: u64, latency: &mut Latency) {
+        if self.awaiting_effect.is_empty() {
+            return;
+        }
+        let mut proven = 0u64;
+        let mut unproven = 0u64;
+        self.awaiting_effect.retain(|&(command_id, send_ns)| {
+            let Some(intent) = state.commands.get(&command_id) else {
+                unproven += 1;
+                return false;
+            };
+            let effect = intent.receipt.as_ref()
+                .filter(|receipt| receipt.outcome.confirms_command() && receipt.effective_ms.is_some());
+            if let Some(receipt) = effect {
+                match mm_core::learning::command_effect_delay_ns(state, receipt, send_ns, now_ns) {
+                    Some([lower, upper]) => {
+                        latency.record(Stage::SendToEffectLower, lower);
+                        latency.record(Stage::SendToEffectUpper, upper);
+                        proven += 1;
+                    }
+                    None => unproven += 1,
+                }
+                return false;
+            }
+            // A confirmed command's effect time can follow its answer (the
+            // private order event): it waits while its order is active.
+            let order = match &intent.command.action {
+                Action::Post { key, .. } | Action::Amend { key, .. } => Some(key.id),
+                _ => None,
+            };
+            let settled = match intent.status {
+                CommandStatus::Rejected | CommandStatus::Abandoned => true,
+                CommandStatus::Confirmed => order.is_none_or(|id| !state.active_orders().any(|(active, _)| *active == id)),
+                _ => false,
+            };
+            unproven += u64::from(settled);
+            !settled
+        });
+        if proven + unproven > 0 {
+            self.each(|totals| {
+                totals.effects_proven += proven;
+                totals.effects_unproven += unproven;
+            });
+        }
+    }
+
+    /// Keeps the largest use of a budget window of each request dimension,
+    /// and the largest count the venue itself reported for one window
+    /// (`Usage::observed`: the `X-MBX-*` response headers and the ws-fapi
+    /// answers' `rateLimits`).
     fn note_requests(&mut self, state: &State) {
         for (dimension, windows) in &state.requests.budget.usage {
-            let Some(used) = windows.values().filter_map(|usage| usage.upper_bound().ok()).max() else {
-                continue;
-            };
-            match self.request_peaks.get_mut(dimension) {
-                Some(peak) => *peak = (*peak).max(used),
-                None => {
-                    self.request_peaks.insert(dimension.clone(), used);
+            let used = windows.values().filter_map(|usage| usage.upper_bound().ok()).max();
+            let observed = windows.values().map(|usage| usage.observed).max();
+            for (peaks, value) in [(&mut self.request_peaks, used), (&mut self.request_observed_peaks, observed)] {
+                let Some(value) = value else { continue };
+                match peaks.get_mut(dimension) {
+                    Some(peak) => *peak = (*peak).max(value),
+                    None => {
+                        peaks.insert(dimension.clone(), value);
+                    }
                 }
             }
         }
@@ -1048,18 +1135,19 @@ impl OperatingMetrics {
     /// The request budget: per venue dimension its capacity and window, the
     /// use of its latest window (observed, attempted and reserved together,
     /// the budget's own upper bound) and the largest use of one window seen
-    /// in this operating window, and the cooldown.
+    /// in this operating window, the venue's own reported count of the
+    /// latest window and its largest in this operating window (the actual
+    /// rateLimits readings; 0 where no response reported one), and the
+    /// cooldown.
     fn requests(&self, state: &State) -> serde_json::Value {
         let budget = &state.requests.budget;
         let dimensions: serde_json::Map<String, serde_json::Value> = budget
             .limits
             .iter()
             .map(|(dimension, limit)| {
-                let last = budget
-                    .usage
-                    .get(dimension)
-                    .and_then(|windows| windows.get_max())
-                    .and_then(|(_, usage)| usage.upper_bound().ok());
+                let latest = budget.usage.get(dimension).and_then(|windows| windows.get_max());
+                let last = latest.and_then(|(_, usage)| usage.upper_bound().ok());
+                let last_observed = latest.map(|(_, usage)| usage.observed);
                 (
                     dimension.clone(),
                     serde_json::json!({
@@ -1067,6 +1155,8 @@ impl OperatingMetrics {
                         "window_ms": limit.window_ms,
                         "last_window_used": last,
                         "peak_window_used": self.request_peaks.get(dimension),
+                        "last_window_venue_count": last_observed,
+                        "peak_window_venue_count": self.request_observed_peaks.get(dimension),
                     }),
                 )
             })
@@ -1636,13 +1726,23 @@ impl OperatingMetrics {
                     if post.no_legal_quantity > 0 && post.valued == 0 {
                         mask |= bit(Gap::NoLegalQuantity);
                     }
+                    // A valued post of this side whose sign the error
+                    // leaves open (§6.3 数值未分辨).
+                    let unresolved = if decision.live_status
+                        .is_some_and(|status| status.numerical_unresolved_posts[side])
+                    {
+                        bit(Gap::NumericallyUnresolved)
+                    } else {
+                        0
+                    };
                     if mask != 0 {
-                        mask | model
+                        mask | model | unresolved
                     } else if post.valued > 0 {
                         // The side had valued candidates and none with a
-                        // positive B. The decision's own unresolved signs and
-                        // unidentified models are not said of either side.
-                        bit(Gap::EvaluatedNoAction) | model
+                        // positive B: unresolved first when one of them had
+                        // an open sign. The decision's unidentified models
+                        // are not said of either side.
+                        unresolved | bit(Gap::EvaluatedNoAction) | model
                     } else if model != 0 {
                         model
                     } else {
@@ -1689,6 +1789,11 @@ impl OperatingMetrics {
             None => self.each(|totals| totals.sends_without_response += 1),
         }
         self.each(|totals| totals.sends += 1);
+        if let Some(intent) = intent
+            && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+        {
+            self.awaiting_effect.push((trace.command_id, send_ns));
+        }
         let Some(Action::Post { key, side, .. }) = intent.map(|intent| &intent.command.action) else {
             return;
         };
@@ -1716,6 +1821,16 @@ impl OperatingMetrics {
                 i128::from(state.operating_opening.is_some() && state.operating_ledger.closing.is_none()),
             ),
         ];
+        // The exchange clock apart from the local one (#408): the
+        // `server − local` offset interval of the clock proof in force (ms;
+        // `GET /fapi/v1/time`), kept apart from the delays measured on the
+        // local clock. Absent without a proof.
+        if let Some((lower, upper)) = state.authority_sources.get("/fapi/v1/time")
+            .and_then(|proof| proof.clock_offset_ms)
+        {
+            levels.push(("server_clock_offset_lower_ms", i128::from(lower)));
+            levels.push(("server_clock_offset_upper_ms", i128::from(upper)));
+        }
         let mut level = |name: &'static str, value: i128| {
             if value != 0 {
                 levels.push((name, value));
@@ -1857,7 +1972,7 @@ impl OperatingMetrics {
             event = event.value("attribution_reanchored", 1);
         }
         self.resources_window = now.resources;
-        for peak in self.request_peaks.values_mut() {
+        for peak in self.request_peaks.values_mut().chain(self.request_observed_peaks.values_mut()) {
             *peak = 0;
         }
         event
@@ -1882,6 +1997,10 @@ mod tests {
         }
         assert_eq!(r4_class(Gap::EvaluatedNoAction as usize), 0);
         assert_eq!(r4_class(Gap::ConditionMissing as usize), 2);
+        assert_eq!(r4_class(Gap::NumericallyUnresolved as usize), 4);
+        // An unresolved valued post precedes no positive B on its side.
+        let unresolved = bit(Gap::NumericallyUnresolved) | bit(Gap::EvaluatedNoAction);
+        assert_eq!(unresolved.trailing_zeros() as usize, Gap::NumericallyUnresolved as usize);
         // A side with valued posts and an unvalued one: no positive B first.
         let causes = bit(Gap::EvaluatedNoAction) | bit(Gap::ConditionMissing);
         assert_eq!(causes.trailing_zeros() as usize, Gap::EvaluatedNoAction as usize);
