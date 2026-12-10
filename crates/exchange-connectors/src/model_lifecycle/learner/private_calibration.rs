@@ -538,7 +538,8 @@ impl OwnClock {
 /// operation is settled within s of its decision cut: answered by the
 /// venue within the request timeout T (the actual HTTP timeout of the
 /// order-entry client), or, past it, settled by a query of the order by
-/// its identity (final design §11, §16.3). An abandoned observation keeps
+/// its identity (final design §3 命令, R4 最终收尾 A0/A4: 已发未决命令先按
+/// 身份查证). An abandoned observation keeps
 /// unresolved mass in R. The unknown obligation is carried until settled.
 ///
 /// Base law (final design §6, cold start): the observed response clock of
@@ -608,8 +609,8 @@ pub(super) struct CommandCalibration {
     post_rejection: Information,
     /// Sent Posts the Core gave up without a definitive answer. The Core
     /// gives up only commands never sent (Waiting, Prepared): a sent one is
-    /// carried as Unknown until a query settles it (final design §11,
-    /// §16.3), so the answered Posts are every sent Post and their share is
+    /// carried as Unknown until a query settles it (final design §3 命令,
+    /// R4 最终收尾 A0/A4), so the answered Posts are every sent Post and their share is
     /// the share of a new Post. One such record would break that, and the
     /// rejection share is then Unknown (its outcome is not observed).
     posts_unanswered_after_attempt: u64,

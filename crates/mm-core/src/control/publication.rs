@@ -458,10 +458,17 @@ pub struct ReductionSummary {
     pub actual_solve_work: u64,
     /// Unreduced pieces by refusal (`ReductionRefusal`, its variant name).
     pub refusals: std::collections::BTreeMap<String, usize>,
+    /// The largest effective value error of a released time node (§5.1:
+    /// its span bound on C V − returned values, tail plus rounding plus
+    /// carried input; what ε_num is formed from), and the largest
+    /// interpolation error between neighbouring nodes of a piece (USDC).
+    /// Read-only (#408 有效尾误差).
+    pub node_span_error_max: f64,
+    pub interpolation_error_max: f64,
     /// Mixing of the pieces' solves (`Mixing`, #408 慢混合): the most steps
-    /// m of one piece, the largest m / (Λ s) of a piece, and the pieces
-    /// whose propagation alternated or stagnated, that the lazy kernel
-    /// solved, and that a deadline left partial.
+    /// m of one piece, the largest m / m₀ of a piece (one: no early stop),
+    /// and the pieces whose propagation alternated or stagnated, that the
+    /// lazy kernel solved, and that a deadline left partial.
     pub mixing_steps_max: u64,
     pub mixing_ratio_max: f64,
     pub alternating_pieces: usize,
@@ -501,6 +508,10 @@ impl ReleasedTable {
         let mut out = ReductionSummary { pieces: self.pieces.len(), ..Default::default() };
         for piece in &self.pieces {
             out.actual_solve_work = out.actual_solve_work.saturating_add(piece.solve_work);
+            out.interpolation_error_max = out.interpolation_error_max.max(piece.interpolation_error);
+            for node in &piece.nodes {
+                out.node_span_error_max = out.node_span_error_max.max(node.span_error);
+            }
             let mixing = &piece.mixing;
             out.mixing_steps_max = out.mixing_steps_max.max(mixing.steps);
             out.mixing_ratio_max = out.mixing_ratio_max.max(mixing.ratio().unwrap_or(0.0));
@@ -575,6 +586,7 @@ impl ReleasedTable {
         }
         for piece in &self.pieces {
             piece.reduction.validate()?;
+            piece.mixing.validate()?;
             if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
                 || piece.nodes.first().map(|node| node.seconds) != Some(0.0)
                 || piece.nodes.windows(2).any(|pair| !(pair[0].seconds < pair[1].seconds))

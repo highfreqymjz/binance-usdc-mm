@@ -108,7 +108,8 @@ def operational_summary(events):
 
 
 R4_CLASSES = ("no_positive_b", "illegal", "condition_missing", "value_not_applicable",
-              "compute_budget", "pending_obligation", "protection", "unattributed")
+              "numerically_unresolved", "compute_budget", "pending_obligation", "protection",
+              "unattributed")
 LIVE_STATUS = ("decisions", "decisions_positive_b", "decisions_positive_b_proven",
                "decisions_ranking_unproven", "decisions_search_incomplete",
                "decisions_model_unidentified", "decisions_numerically_unresolved",
@@ -123,7 +124,8 @@ def operating_quote_summary(events):
     share with a zero denominator is None, not a pass."""
     totals = {"windows": 0, "authorized_ns": 0, "observable_authorized_ns": 0,
               "positive_b_ns": 0, "positive_b_observable_ns": 0,
-              "valued_quote_ns": 0, "valued_quote_observable_ns": 0}
+              "valued_quote_ns": 0, "valued_quote_observable_ns": 0,
+              "effects_proven": 0, "effects_unproven": 0}
     sides = {side: dict.fromkeys(("resting_ns", "empty_ns") + R4_CLASSES, 0) for side in ("ask", "bid")}
     status = dict.fromkeys(LIVE_STATUS, 0)
     for event in events:
@@ -132,7 +134,7 @@ def operating_quote_summary(events):
             continue
         totals["windows"] += 1
         for name in ("authorized_ns", "observable_authorized_ns", "positive_b_ns", "positive_b_observable_ns",
-                     "valued_quote_ns", "valued_quote_observable_ns"):
+                     "valued_quote_ns", "valued_quote_observable_ns", "effects_proven", "effects_unproven"):
             totals[name] += int(values.get(name, 0) or 0)
         for side, fields in sides.items():
             fields["resting_ns"] += int(values.get(side + "_resting_ns", 0) or 0)
@@ -190,7 +192,13 @@ def release_reduction_summary(events):
         item["proposal_fallback_share"] = (weights["fallback_bands"] / bands
                                            if isinstance(bands, int) and bands > 0 else None)
         releases.append(item)
-    return {"releases": len(releases), "readings": releases}
+    spans = [item.get("node_span_error_max") for item in releases
+             if isinstance(item.get("node_span_error_max"), (int, float))]
+    interpolation = [item.get("interpolation_error_max") for item in releases
+                     if isinstance(item.get("interpolation_error_max"), (int, float))]
+    return {"releases": len(releases), "readings": releases,
+            "node_span_error_max": max(spans) if spans else None,
+            "interpolation_error_max": max(interpolation) if interpolation else None}
 
 
 def release_mixing_summary(events):
@@ -255,9 +263,108 @@ def control_renewal_summary(events):
             solves["wall_ns_max"] = max(solves["wall_ns_max"], wall)
             solves["cpu_ns_max"] = max(solves["cpu_ns_max"], cpu)
     wal = [item["wal_bytes"] for item in installs if isinstance(item.get("wal_bytes"), int)]
+    # 求解未完成率: background control solves stopped before completing.
+    ended = solves["completed"] + solves["stopped"]
+    solves["stopped_share"] = solves["stopped"] / ended if ended else None
     return {"installs": installs, "install_count": len(installs),
             "wal_bytes_total": sum(wal), "wal_bytes_max": max(wal) if wal else None,
             "solves": solves, "release_refreshes": refreshes}
+
+
+COMMAND_CONNECTION = ("command_connection_ready", "command_connection_ended", "command_auth_revoked",
+                      "command_setup_refused", "command_session_answered", "command_connection_unavailable",
+                      "command_late_answer", "command_identity_unbooked", "connection_rotated",
+                      "server_clock_out_of_bounds", "server_clock_check_failed", "halt_server_clock_offset")
+
+
+def connection_event_summary(events):
+    """The ordinary command connection (ws-fapi) and the streams' rotation and
+    authentication events, and the server clock checks, by run log reason,
+    with the details of the rarer ones. Records only."""
+    counts = collections.Counter()
+    details = collections.defaultdict(collections.Counter)
+    for event in events:
+        reason = event.get("reason")
+        if reason in COMMAND_CONNECTION:
+            counts[reason] += 1
+            if reason not in ("command_session_answered", "command_connection_ready"):
+                details[reason][(event.get("detail") or "")[:160]] += 1
+    return {"counts": {name: counts[name] for name in COMMAND_CONNECTION},
+            "details": {name: dict(found) for name, found in details.items()}}
+
+
+def retirement_summary(events):
+    """Each model epoch retirement and the time to the next Active phase
+    (model_lifecycle records: `retired_ns` on the retirement, with its reason
+    in the detail; `retirement_recovery_ns` on the next transition to Active).
+    A gap in the prints retires the model ("market history resumed after an
+    outage") and it learns again. Records only."""
+    retirements, open_one = [], None
+    for event in events:
+        values = event.get("values")
+        if event.get("reason") != "model_lifecycle" or not isinstance(values, dict):
+            continue
+        if "retired_ns" in values:
+            open_one = {"reason": event.get("detail"), "retired_ns": values.get("retired_ns"),
+                        "wall_ms": event.get("wall_ms"), "recovery_ns": None}
+            retirements.append(open_one)
+        elif "retirement_recovery_ns" in values and open_one is not None:
+            open_one["recovery_ns"] = values.get("retirement_recovery_ns")
+            open_one = None
+    recovered = [item["recovery_ns"] for item in retirements if isinstance(item["recovery_ns"], int)]
+    return {"retirements": retirements, "count": len(retirements),
+            "recovered": len(recovered), "recovery_ns_max": max(recovered) if recovered else None}
+
+
+def request_window_summary(events):
+    """Per request dimension, over the operating windows: the capacity, the
+    largest use of one window in the budget's own upper bound
+    (`peak_window_used`) and the largest count the venue itself reported
+    (`peak_window_venue_count`: X-MBX-* headers, ws-fapi rateLimits), with
+    the reported peak's share of the capacity. Records only."""
+    out = {}
+    for event in events:
+        diagnostic = event.get("diagnostic")
+        if event.get("reason") != "operating_window" or not isinstance(diagnostic, dict):
+            continue
+        dimensions = (diagnostic.get("requests") or {}).get("dimensions")
+        if not isinstance(dimensions, dict):
+            continue
+        for name, item in dimensions.items():
+            if not isinstance(item, dict):
+                continue
+            row = out.setdefault(name, {"capacity": item.get("capacity"), "window_ms": item.get("window_ms"),
+                                        "peak_window_used": 0, "peak_window_venue_count": 0,
+                                        "last_window_venue_count": None})
+            # The latest window's venue count at the last operating window.
+            if isinstance(item.get("last_window_venue_count"), int):
+                row["last_window_venue_count"] = item["last_window_venue_count"]
+            for field in ("peak_window_used", "peak_window_venue_count"):
+                value = item.get(field)
+                if isinstance(value, int):
+                    row[field] = max(row[field], value)
+    for row in out.values():
+        capacity = row.get("capacity")
+        row["venue_count_share_of_capacity"] = (row["peak_window_venue_count"] / capacity
+                                                if isinstance(capacity, int) and capacity > 0 else None)
+    return out
+
+
+def clock_offset_summary(events):
+    """The server - local clock offset interval (ms) of the clock proof in
+    force at each operating window's close, kept apart from the delays on
+    the local clock: the lowest lower bound and the highest upper bound."""
+    lowers, uppers = [], []
+    for event in events:
+        values = event.get("values")
+        if event.get("reason") != "operating_window" or not isinstance(values, dict):
+            continue
+        if isinstance(values.get("server_clock_offset_lower_ms"), int):
+            lowers.append(values["server_clock_offset_lower_ms"])
+        if isinstance(values.get("server_clock_offset_upper_ms"), int):
+            uppers.append(values["server_clock_offset_upper_ms"])
+    return {"windows": len(lowers), "lower_ms_min": min(lowers) if lowers else None,
+            "upper_ms_max": max(uppers) if uppers else None}
 
 
 def ingress_batch_summary(events):
@@ -488,6 +595,103 @@ def censoring_summary(control, public):
     return out or None
 
 
+def _midpoint(interval):
+    """The midpoint of a serialized Interval {lower, upper}, else None."""
+    if isinstance(interval, dict) and isinstance(interval.get("lower"), (int, float)) \
+            and isinstance(interval.get("upper"), (int, float)):
+        return (interval["lower"] + interval["upper"]) / 2
+    return None
+
+
+def exposure_summary(control):
+    """Final design 6.3: the realized inventory mark-to-market against the
+    approved BBO risk proxy, and the fills' markouts, from the Learner's
+    diagnostic windows (control-learner.json exposure_comparison, summed over
+    the completed windows that have both readings; latest_completed_window).
+    Each window ends at the next real release, model or ordinary Funding
+    boundary. risk_over_mtm_squared = sum of the per-change proxy
+    sum (u q dX)^2 over sum of each window's (sum u q dX)^2: above 1 the
+    per-change proxy overstates the variation over a window (BBO bounce),
+    below 1 it understates it. Markouts per side [ask (sells), bid (buys)] in
+    USDC: s*u*f*(X - p) at the first BBO change after the fill (`next`; a
+    change in the fill's millisecond is enclosed both ways) and at the window
+    end (`end`); per fill means use the fills with that horizon. Records
+    only; a systematic gap goes to the owner, never into the weights."""
+    if not isinstance(control, dict):
+        return None
+    comparison = control.get("exposure_comparison")
+    latest = control.get("latest_completed_window")
+    out = {"windows_completed": control.get("windows_completed")}
+    if isinstance(latest, dict):
+        seconds = (latest.get("end_ns", 0) - latest.get("start_ns", 0)) / 1e9
+        out["latest_window"] = {
+            "seconds": seconds,
+            "fills": latest.get("fills"),
+            "profit_rate_x": _midpoint(latest.get("profit_rate_x")),
+            "risk_rate_x": _midpoint(latest.get("risk_rate_x")),
+            "inventory_mtm_x": _midpoint(latest.get("inventory_mtm_x")),
+            "inventory_mtm_rate_x": (_midpoint(latest.get("inventory_mtm_x")) / seconds
+                                     if _midpoint(latest.get("inventory_mtm_x")) is not None and seconds > 0
+                                     else None),
+        }
+    if not isinstance(comparison, dict):
+        return out
+    windows = comparison.get("windows") or 0
+    mtm = _midpoint(comparison.get("inventory_mtm_x"))
+    squared = _midpoint(comparison.get("inventory_mtm_squared_x"))
+    risk = _midpoint(comparison.get("risk_x"))
+    out["compared_windows"] = windows
+    out["inventory_mtm_x_total"] = mtm
+    out["inventory_mtm_x_mean"] = mtm / windows if mtm is not None and windows else None
+    out["inventory_mtm_squared_x_mean"] = squared / windows if squared is not None and windows else None
+    out["risk_proxy_x_mean"] = risk / windows if risk is not None and windows else None
+    out["risk_over_mtm_squared"] = risk / squared if risk is not None and squared else None
+    markout = comparison.get("markout")
+    if isinstance(markout, dict):
+        sides = {}
+        for index, side in enumerate(("ask", "bid")):
+            fills = (markout.get("fills") or [0, 0])[index]
+            without = (markout.get("without_next") or [0, 0])[index]
+            nxt = _midpoint((markout.get("next") or [None, None])[index])
+            end = _midpoint((markout.get("end") or [None, None])[index])
+            with_next = fills - without if isinstance(fills, int) and isinstance(without, int) else None
+            sides[side] = {
+                "fills": fills, "fills_without_next": without,
+                "next_x_total": nxt, "end_x_total": end,
+                "next_x_per_fill": nxt / with_next if nxt is not None and with_next else None,
+                "end_x_per_fill": end / fills if end is not None and fills else None,
+            }
+        out["markout_windows"] = comparison.get("markout_windows")
+        out["markout"] = sides
+    return out
+
+
+def label_markout_summary(control):
+    """The fill-conditional markout of the matured decision labels at their
+    frozen exposure endpoint (control-learner.json
+    decision_labels.price_tilt.markout; side 0 own bid, 1 own ask), F*dM in
+    lots x ticks: realized against the installed (corrected) and the public
+    (base) forecasts of the same labels. Per label and per filled lot means.
+    Records only."""
+    labels = control.get("decision_labels") if isinstance(control, dict) else None
+    tilt = labels.get("price_tilt") if isinstance(labels, dict) else None
+    rows = tilt.get("markout") if isinstance(tilt, dict) else None
+    if not isinstance(rows, list):
+        return None
+    out = {}
+    for side, row in zip(("bid", "ask"), rows):
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        count, lots, based = row.get("labels") or 0, row.get("filled_lots") or 0, row.get("based") or 0
+        item["realized_per_label"] = row.get("realized") / count if count else None
+        item["corrected_per_label"] = row.get("corrected") / count if count else None
+        item["realized_per_filled_lot"] = row.get("realized") / lots if lots else None
+        item["base_per_based_label"] = row.get("base") / based if based else None
+        out[side] = item
+    return out
+
+
 def learning_summary(run):
     lifecycle = read_json(os.path.join(run, "model_lifecycle.json"), {}) or {}
     control = read_json(os.path.join(run, "control-learner.json"))
@@ -514,12 +718,15 @@ def learning_summary(run):
         "fill_forecasts": forecast_summary(control),
         "price_tilt": price_tilt_summary(lifecycle, control),
         "censoring": censoring_summary(control, public),
+        "exposure": exposure_summary(control),
+        "label_markout": label_markout_summary(control),
         "public_service": public_service_summary(public),
         "trader": {field: lifecycle.get(field) for field in (
             "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",
             "installs", "control_installs", "publication_lag_records", "last_control_cut_to_install_ns",
             "queue_filter_states_binding", "queue_filter_ns_per_entry", "queue_filter_other_apply_p99_ns", "queue_filter_share_ns", "queue_filter_refusals", "queue_filter_refusing_orders",
             "operating_continuation_samples", "applicable_continuation_samples", "learning",
+            "retired_epochs", "last_retirement", "release_reduction",
         )},
         "sampled_continuation_availability": applicable_samples / operating_samples if (
             isinstance(operating_samples, int) and isinstance(applicable_samples, int)
@@ -553,6 +760,10 @@ def runtime_summary(run, status, last_report, events):
         "release_reduction": release_reduction_summary(events),
         "release_mixing": release_mixing_summary(events),
         "control_renewals": control_renewal_summary(events),
+        "connection_events": connection_event_summary(events),
+        "retirements": retirement_summary(events),
+        "request_windows": request_window_summary(events),
+        "server_clock_offset": clock_offset_summary(events),
         "latency": latency_summary(events),
         "peak_rss_bytes": report.get("peak_rss_bytes"),
         "maximum_ingress_lag_ns": report.get("maximum_ingress_lag_ns"),
@@ -796,6 +1007,21 @@ def markdown(s):
               "| Learner 下次发布 θ / identified / 标签 | %s / %s / %s |" % (
                   fitted.get("tilt"), fitted.get("identified"), fitted.get("labels")),
               "| 收缩前 θ̂ | %s |" % tilt.get("raw")]
+    exposure = learning.get("exposure") or {}
+    markout = exposure.get("markout") or {}
+    lines += ["", "## 库存盯市与风险代理、成交 markout（最终规范 §6.3）", "",
+              "诊断窗口到下一次真实发布、模型或普通 Funding 边界结束；只记录，不改权重。", "",
+              "| 项 | 值 |", "|---|---|",
+              "| 对照窗口数 | %s |" % exposure.get("compared_windows"),
+              "| 库存盯市损益合计 USDC | %s |" % exposure.get("inventory_mtm_x_total"),
+              "| 每窗口盯市损益平方均值 USDC² | %s |" % exposure.get("inventory_mtm_squared_x_mean"),
+              "| 每窗口风险代理均值 USDC² | %s |" % exposure.get("risk_proxy_x_mean"),
+              "| 风险代理 / 盯市损益平方 | %s |" % exposure.get("risk_over_mtm_squared")]
+    for side in ("ask", "bid"):
+        row = markout.get(side) or {}
+        lines.append("| markout %s：成交 %s（无下一次 BBO 变化 %s），下一次变化每笔 %s，窗口终点每笔 %s USDC |" % (
+            side, row.get("fills"), row.get("fills_without_next"), row.get("next_x_per_fill"),
+            row.get("end_x_per_fill")))
     lines += ["", "## 学习和安装状态", "", "```json", json.dumps(learning, ensure_ascii=False, indent=2), "```"]
     w = s["storage"]
     lines += ["", "## 存储", "", "| 项 | 字节 |", "|---|---|"]
