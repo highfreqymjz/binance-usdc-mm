@@ -205,9 +205,11 @@ def release_mixing_summary(events):
     """How the installed value releases' solves mixed (final design 5.1;
     #408 slow mixing), from the reduction readings the operating windows
     carry: per distinct release, the most steps m of one piece, the largest
-    m / (Lambda s) of a piece (near or above one: the increments did not
-    contract before the Poisson mass ran out, slow mixing or a periodic
-    kernel), and the pieces that alternated or stagnated, that the lazy
+    m / m0 of a piece (m0: the steps the solve would need without stopping
+    early, the Poisson(Lambda s) drop tail with the first increment's span
+    meeting the budget; one: no early stop at all, slow mixing or a periodic
+    kernel; independent of Lambda s, so short pieces do not dominate it; m
+    counts both kernels' steps when they raced), and the pieces that alternated or stagnated, that the lazy
     kernel solved, and that a deadline left partial; with the largest ratio
     and the totals over the releases. Records only."""
     seen, releases = set(), []
