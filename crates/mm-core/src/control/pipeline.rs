@@ -235,7 +235,10 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
 
     // External displayed lots at each best level: the public level less
     // the own resting quantity displayed there, whole lots rounded up as
-    // the touch depth law counts them (None without coverage).
+    // the touch depth law counts them (None without coverage). Only the
+    // quantity confirmed on the book is subtracted: the effect of a command
+    // in flight (a placement, cancel or amendment unanswered) is
+    // represented by its phase law (final design §4.3).
     let touch_lots = match cut.economic_bbo {
         Some(quote) if cut.lot_atoms > 0 && cut.book.invalid.is_none() => {
             [(1_i8, quote.bid), (-1_i8, quote.ask)].map(|(sign, price)| {

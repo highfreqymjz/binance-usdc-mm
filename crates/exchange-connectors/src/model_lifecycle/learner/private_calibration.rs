@@ -50,6 +50,7 @@ fn decision_floor_ns(state: &State) -> u64 {
 /// The forgetting rate of one parameter block: the shared primitive of
 /// public and private blocks (`mm_core::learning::ForgettingRate`).
 pub(super) use mm_core::learning::ForgettingRate as Forgetting;
+use mm_core::learning::{CANDIDATES, CandidateLabel, SHARED};
 
 /// The information state of one calibrated scalar θ (final design §12).
 ///
@@ -62,18 +63,47 @@ pub(super) use mm_core::learning::ForgettingRate as Forgetting;
 /// ρ = exp(−η Δt) with η of the parameter block (`Forgetting`); ∂I/∂η and
 /// ∂h/∂η follow the same recursion, ∂I′ = ρ(∂I − Δt I), so the block can
 /// move η by this scalar's forward error.
+///
+/// One copy of the data part per candidate η of the block (shared, and each
+/// group of its split), each discounted at its candidate's η and fed the
+/// same labels; the block says which copy is published.
 #[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Information {
+    copies: [InformationCopy; CANDIDATES],
+    last_ns: Option<u64>,
+    labels: u64,
+    /// Σ J of the consumed labels (shared copy), undiscounted: with
+    /// `labels`, the information one label carries on average.
+    added: f64,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InformationCopy {
     information: f64,
     vector: f64,
     d_information: f64,
     d_vector: f64,
-    last_ns: Option<u64>,
-    labels: u64,
-    /// Σ J of the consumed labels, undiscounted: with `labels`, the
-    /// information one label carries on average.
-    added: f64,
+}
+
+impl InformationCopy {
+    fn estimate(&self, prior: (f64, f64)) -> Option<f64> {
+        let information = prior.0 + self.information;
+        (information > 0.0).then(|| (prior.1 + self.vector) / information).filter(|value| value.is_finite())
+    }
+}
+
+/// One matured label of a calibrated scalar, formed at one copy's estimate:
+/// its score and Fisher information there, the information and vector it
+/// adds (its linearization at that estimate), and its forward loss as a
+/// function of the parameter.
+pub(super) struct ScalarLabel<L> {
+    pub(super) score: f64,
+    pub(super) fisher: f64,
+    pub(super) information: f64,
+    pub(super) vector: f64,
+    pub(super) loss: L,
 }
 
 impl Information {
@@ -82,59 +112,86 @@ impl Information {
         self.labels
     }
 
-    fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64) {
-        forgetting.project(key, now_ns);
-        if let Some(last) = self.last_ns
-            && now_ns > last
-        {
-            let seconds = (now_ns - last) as f64 / 1e9;
-            let rho = forgetting.rho(seconds);
-            if rho.is_finite() {
-                self.d_information = rho * (self.d_information - seconds * self.information);
-                self.d_vector = rho * (self.d_vector - seconds * self.vector);
-                self.information *= rho;
-                self.vector *= rho;
+    /// Discount every copy to `now_ns` at its candidate's η, each after the
+    /// block's projection for member `key`.
+    pub(super) fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64) {
+        let elapsed = self.last_ns.filter(|last| now_ns > *last).map(|last| (now_ns - last) as f64 / 1e9);
+        for (candidate, copy) in self.copies.iter_mut().enumerate() {
+            forgetting.project(candidate, key, now_ns);
+            if let Some(seconds) = elapsed {
+                let rho = forgetting.rho(candidate, seconds);
+                if rho.is_finite() {
+                    copy.d_information = rho * (copy.d_information - seconds * copy.information);
+                    copy.d_vector = rho * (copy.d_vector - seconds * copy.vector);
+                    copy.information *= rho;
+                    copy.vector *= rho;
+                }
             }
         }
         self.last_ns = Some(self.last_ns.map_or(now_ns, |last| last.max(now_ns)));
     }
 
-    /// θ̂ under `prior` = (I₀, h₀); None without any information.
-    pub(super) fn estimate(&self, prior: (f64, f64)) -> Option<f64> {
-        let information = prior.0 + self.information;
-        (information > 0.0).then(|| (prior.1 + self.vector) / information).filter(|value| value.is_finite())
+    /// θ̂ of the copy member `key` publishes, under `prior` = (I₀, h₀); None
+    /// without any information.
+    pub(super) fn estimate(&self, prior: (f64, f64), forgetting: &Forgetting, key: u64) -> Option<f64> {
+        self.copies[forgetting.publishing(key)].estimate(prior)
     }
 
-    /// Consume one matured label at `now_ns`: its score and Fisher
-    /// information at the estimate formed before it, its forward loss as a
-    /// function of the parameter (for the block's η: gradient −s·∂θ̂/∂η,
-    /// curvature J(∂θ̂/∂η)², backtracking on `loss(θ̂ + Δη ∂θ̂/∂η)`), and the
-    /// information and vector it adds.
+    /// Whether every copy stays finite after adding (information, vector).
+    pub(super) fn holds(&self, information: f64, vector: f64) -> bool {
+        self.copies.iter().all(|copy| (copy.information + information).is_finite() && (copy.vector + vector).is_finite())
+    }
+
+    /// Consume one matured label at `now_ns`. `label` forms it at each
+    /// copy's estimate (None: the label is outside that copy's domain and
+    /// adds nothing to it); each copy scores it for its candidate η
+    /// (gradient −s·∂θ̂/∂η, curvature J(∂θ̂/∂η)², backtracking on
+    /// `loss(θ̂ + Δη ∂θ̂/∂η)`) and then takes its information and vector.
     ///
-    /// The scalar is member `key` of its block: after the label it
+    /// The scalar is member `key` of its block: after the label each copy
     /// registers the mean age of its retained information and that
     /// information over what keeps it identifiable — its prior I₀, or one
     /// label's information when it has no prior.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn consume(
-        &mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64, prior: (f64, f64), score: f64, fisher: f64,
-        information: f64, vector: f64, loss: impl Fn(f64) -> f64,
+    pub(super) fn consume<L: Fn(f64) -> f64>(
+        &mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64, prior: (f64, f64),
+        label: impl Fn(Option<f64>) -> Option<ScalarLabel<L>>,
     ) {
         self.discount(now_ns, forgetting, key);
-        let total = prior.0 + self.information;
-        if total > 0.0 && score.is_finite() && fisher.is_finite() && fisher > 0.0 {
-            let estimate = (prior.1 + self.vector) / total;
-            let sensitivity = (self.d_vector - estimate * self.d_information) / total;
-            if sensitivity.is_finite() {
-                forgetting.learn(key, now_ns, -score * sensitivity, fisher * sensitivity * sensitivity,
-                    |step| loss(estimate + step * sensitivity));
+        let labels: [Option<ScalarLabel<L>>; CANDIDATES] = std::array::from_fn(|candidate| label(self.copies[candidate].estimate(prior)));
+        let paths: [Option<(f64, f64, f64, f64)>; CANDIDATES] = std::array::from_fn(|candidate| {
+            let (copy, label) = (&self.copies[candidate], labels[candidate].as_ref()?);
+            let total = prior.0 + copy.information;
+            if !(total > 0.0 && label.score.is_finite() && label.fisher.is_finite() && label.fisher > 0.0) {
+                return None;
             }
-        }
-        if information.is_finite() && vector.is_finite() && information >= 0.0 {
-            self.information += information;
-            self.vector += vector;
-            self.labels = self.labels.saturating_add(1);
-            self.added += information;
+            let estimate = (prior.1 + copy.vector) / total;
+            let sensitivity = (copy.d_vector - estimate * copy.d_information) / total;
+            sensitivity.is_finite().then_some((estimate, sensitivity, label.score, label.fisher))
+        });
+        let losses: [Option<_>; CANDIDATES] = std::array::from_fn(|candidate| {
+            let (estimate, sensitivity, ..) = paths[candidate]?;
+            let label = labels[candidate].as_ref()?;
+            Some(move |step: f64| (label.loss)(estimate + step * sensitivity))
+        });
+        forgetting.learn(key, now_ns, std::array::from_fn(|candidate| {
+            let (_, sensitivity, score, fisher) = paths[candidate]?;
+            Some(CandidateLabel {
+                gradient: -score * sensitivity,
+                information: fisher * sensitivity * sensitivity,
+                loss: losses[candidate].as_ref()?,
+            })
+        }));
+        for (candidate, label) in labels.iter().enumerate() {
+            let Some(label) = label.as_ref()
+                .filter(|label| label.information.is_finite() && label.vector.is_finite() && label.information >= 0.0)
+            else { continue };
+            let copy = &mut self.copies[candidate];
+            copy.information += label.information;
+            copy.vector += label.vector;
+            if candidate == SHARED {
+                self.labels = self.labels.saturating_add(1);
+                self.added += label.information;
+            }
         }
         // Identifiable while the retained information exceeds the prior, or
         // without a prior one label's worth (its average, not this label's:
@@ -146,28 +203,33 @@ impl Information {
         } else {
             0.0
         };
-        forgetting.register(key, now_ns,
-            mm_core::learning::Discounted { value: self.information, d_value: self.d_information },
-            if required > 0.0 { self.information / required } else { 0.0 });
+        for (candidate, copy) in self.copies.iter().enumerate() {
+            forgetting.register(candidate, key, now_ns,
+                mm_core::learning::Discounted { value: copy.information, d_value: copy.d_information },
+                if required > 0.0 { copy.information / required } else { 0.0 });
+        }
     }
 
     /// Take undated matured outcomes whose records were not observed one
-    /// by one (the Core's retained commands, #625).
+    /// by one (the Core's retained commands, #625), in every copy.
     pub(super) fn adjust(&mut self, information: f64, vector: f64) {
         if information > 0.0 && vector >= 0.0 {
-            self.information += information;
-            self.vector += vector;
+            for copy in &mut self.copies {
+                copy.information += information;
+                copy.vector += vector;
+            }
             self.labels = self.labels.saturating_add(information as u64);
         }
     }
 
-    pub(super) fn published(&self, prior: (f64, f64), forgetting: &Forgetting) -> CalibrationInformation {
+    pub(super) fn published(&self, prior: (f64, f64), forgetting: &Forgetting, key: u64) -> CalibrationInformation {
+        let copy = &self.copies[forgetting.publishing(key)];
         CalibrationInformation {
             prior_information: prior.0,
             prior_vector: prior.1,
-            information: self.information,
-            vector: self.vector,
-            forgetting_per_second: forgetting.per_second(),
+            information: copy.information,
+            vector: copy.vector,
+            forgetting_per_second: forgetting.published_per_second(key),
             labels: self.labels,
         }
     }
@@ -191,13 +253,47 @@ impl Information {
 #[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OutcomeShares {
+    /// One copy per candidate η of the block (`Information`).
+    copies: [SharesCopy; CANDIDATES],
+    last_ns: Option<u64>,
+    labels: u64,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharesCopy {
     answers: f64,
     /// Discounted answers of each non-applied outcome.
     outcomes: [f64; 2],
     d_answers: f64,
     d_outcomes: [f64; 2],
-    last_ns: Option<u64>,
-    labels: u64,
+}
+
+impl SharesCopy {
+    fn shares(&self) -> Option<[f64; 2]> {
+        (self.answers > 0.0).then(|| self.outcomes.map(|count| (count / self.answers).clamp(0.0, 1.0)))
+            .filter(|shares| shares.iter().all(|share| share.is_finite()))
+    }
+
+    /// The forward score of an answer of `outcome` at these shares: the
+    /// observed share, its η-slope and the Fisher information of the law in
+    /// η. None where the answer has no finite information.
+    fn label(&self, outcome: Option<usize>) -> Option<(f64, f64, f64)> {
+        if !(self.answers > 0.0) {
+            return None;
+        }
+        let shares = [
+            1.0 - (self.outcomes[0] + self.outcomes[1]) / self.answers,
+            self.outcomes[0] / self.answers,
+            self.outcomes[1] / self.answers,
+        ];
+        let d = |count: f64, d_count: f64| (d_count - count / self.answers * self.d_answers) / self.answers;
+        let (d1, d2) = (d(self.outcomes[0], self.d_outcomes[0]), d(self.outcomes[1], self.d_outcomes[1]));
+        let sensitivity = [-d1 - d2, d1, d2];
+        let observed = outcome.map_or(0, |k| k + 1);
+        let fisher: f64 = (0..3).filter(|k| shares[*k] > 0.0).map(|k| sensitivity[k] * sensitivity[k] / shares[k]).sum();
+        (shares[observed] > 0.0 && fisher.is_finite() && fisher > 0.0).then_some((shares[observed], sensitivity[observed], fisher))
+    }
 }
 
 /// The published state of `OutcomeShares`.
@@ -212,81 +308,80 @@ pub(super) struct OutcomeSharesStatus {
 
 impl OutcomeShares {
     fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64) {
-        forgetting.project(key, now_ns);
-        if let Some(last) = self.last_ns
-            && now_ns > last
-        {
-            let seconds = (now_ns - last) as f64 / 1e9;
-            let rho = forgetting.rho(seconds);
-            if rho.is_finite() {
-                self.d_answers = rho * (self.d_answers - seconds * self.answers);
-                self.answers *= rho;
-                for k in 0..2 {
-                    self.d_outcomes[k] = rho * (self.d_outcomes[k] - seconds * self.outcomes[k]);
-                    self.outcomes[k] *= rho;
+        let elapsed = self.last_ns.filter(|last| now_ns > *last).map(|last| (now_ns - last) as f64 / 1e9);
+        for (candidate, copy) in self.copies.iter_mut().enumerate() {
+            forgetting.project(candidate, key, now_ns);
+            if let Some(seconds) = elapsed {
+                let rho = forgetting.rho(candidate, seconds);
+                if rho.is_finite() {
+                    copy.d_answers = rho * (copy.d_answers - seconds * copy.answers);
+                    copy.answers *= rho;
+                    for k in 0..2 {
+                        copy.d_outcomes[k] = rho * (copy.d_outcomes[k] - seconds * copy.outcomes[k]);
+                        copy.outcomes[k] *= rho;
+                    }
                 }
             }
         }
         self.last_ns = Some(self.last_ns.map_or(now_ns, |last| last.max(now_ns)));
     }
 
-    /// The shares of the two non-applied outcomes; None without an answer.
-    pub(super) fn shares(&self) -> Option<[f64; 2]> {
-        (self.answers > 0.0).then(|| self.outcomes.map(|count| (count / self.answers).clamp(0.0, 1.0)))
-            .filter(|shares| shares.iter().all(|share| share.is_finite()))
+    /// The shares of the two non-applied outcomes in the copy member `key`
+    /// publishes; None without an answer.
+    pub(super) fn shares(&self, forgetting: &Forgetting, key: u64) -> Option<[f64; 2]> {
+        self.copies[forgetting.publishing(key)].shares()
     }
 
-    /// One answer at `now_ns`: applied (None) or outcome `Some(k)`.
-    /// One answer at `now_ns` of member `key` of the outcome block.
+    /// One answer at `now_ns` of member `key` of the outcome block: applied
+    /// (None) or outcome `Some(k)`, scored by each copy.
     pub(super) fn consume(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64, outcome: Option<usize>) {
         self.discount(now_ns, forgetting, key);
-        if self.answers > 0.0 {
-            let shares = [
-                1.0 - (self.outcomes[0] + self.outcomes[1]) / self.answers,
-                self.outcomes[0] / self.answers,
-                self.outcomes[1] / self.answers,
-            ];
-            let d = |count: f64, d_count: f64| (d_count - count / self.answers * self.d_answers) / self.answers;
-            let (d1, d2) = (d(self.outcomes[0], self.d_outcomes[0]), d(self.outcomes[1], self.d_outcomes[1]));
-            let sensitivity = [-d1 - d2, d1, d2];
-            let observed = outcome.map_or(0, |k| k + 1);
-            let fisher: f64 = (0..3).filter(|k| shares[*k] > 0.0).map(|k| sensitivity[k] * sensitivity[k] / shares[k]).sum();
-            if shares[observed] > 0.0 && fisher.is_finite() && fisher > 0.0 {
-                let (share, slope) = (shares[observed], sensitivity[observed]);
-                forgetting.learn(key, now_ns, -slope / share, fisher, |step| {
-                    let moved = share + step * slope;
-                    if moved > 0.0 { -moved.ln() } else { f64::INFINITY }
-                });
+        let labels: [Option<(f64, f64, f64)>; CANDIDATES] = std::array::from_fn(|candidate| self.copies[candidate].label(outcome));
+        let losses: [Option<_>; CANDIDATES] = std::array::from_fn(|candidate| {
+            let (share, slope, _) = labels[candidate]?;
+            Some(move |step: f64| {
+                let moved = share + step * slope;
+                if moved > 0.0 { -moved.ln() } else { f64::INFINITY }
+            })
+        });
+        forgetting.learn(key, now_ns, std::array::from_fn(|candidate| {
+            let (share, slope, fisher) = labels[candidate]?;
+            Some(CandidateLabel { gradient: -slope / share, information: fisher, loss: losses[candidate].as_ref()? })
+        }));
+        for (candidate, copy) in self.copies.iter_mut().enumerate() {
+            copy.answers += 1.0;
+            if let Some(k) = outcome.filter(|k| *k < 2) {
+                copy.outcomes[k] += 1.0;
             }
-        }
-        self.answers += 1.0;
-        if let Some(k) = outcome.filter(|k| *k < 2) {
-            self.outcomes[k] += 1.0;
+            // Identifiable while more than one answer is retained.
+            forgetting.register(candidate, key, now_ns,
+                mm_core::learning::Discounted { value: copy.answers, d_value: copy.d_answers }, copy.answers);
         }
         self.labels = self.labels.saturating_add(1);
-        // Identifiable while more than one answer is retained.
-        forgetting.register(key, now_ns, mm_core::learning::Discounted { value: self.answers, d_value: self.d_answers }, self.answers);
     }
 
     /// Undated answers whose records were not observed one by one (the
     /// Core's retained commands, #625): `answers` of them, `outcomes` of
-    /// each non-applied outcome among them.
+    /// each non-applied outcome among them, in every copy.
     pub(super) fn adjust(&mut self, answers: f64, outcomes: [f64; 2]) {
         let outcomes = outcomes.map(|count| count.max(0.0));
         if answers > 0.0 && outcomes[0] + outcomes[1] <= answers {
-            self.answers += answers;
-            self.outcomes[0] += outcomes[0];
-            self.outcomes[1] += outcomes[1];
+            for copy in &mut self.copies {
+                copy.answers += answers;
+                copy.outcomes[0] += outcomes[0];
+                copy.outcomes[1] += outcomes[1];
+            }
             self.labels = self.labels.saturating_add(answers as u64);
         }
     }
 
-    pub(super) fn status(&self, forgetting: &Forgetting) -> OutcomeSharesStatus {
+    pub(super) fn status(&self, forgetting: &Forgetting, key: u64) -> OutcomeSharesStatus {
+        let copy = &self.copies[forgetting.publishing(key)];
         OutcomeSharesStatus {
-            shares: self.shares(),
-            answers: self.answers,
-            outcomes: self.outcomes,
-            forgetting_per_second: forgetting.per_second(),
+            shares: copy.shares(),
+            answers: copy.answers,
+            outcomes: copy.outcomes,
+            forgetting_per_second: forgetting.published_per_second(key),
             labels: self.labels,
         }
     }
@@ -401,9 +496,10 @@ impl ClockSketch {
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnClock {
-    resolved: ClockSketch,
+    /// One copy per candidate η of the clock block (`Information`).
+    resolved: [ClockSketch; CANDIDATES],
     /// Σρ over matured commands, with ∂/∂η: the clock block's member.
-    matured: mm_core::learning::Discounted,
+    matured: [mm_core::learning::Discounted; CANDIDATES],
     count: u64,
     timed: u64,
     latest_ns: u64,
@@ -412,19 +508,21 @@ struct OwnClock {
 impl OwnClock {
     fn insert(&mut self, at_ns: u64, forgetting: &mut Forgetting, key: u64, resolved: Option<f64>, direct: bool) {
         let elapsed = at_ns.saturating_sub(self.latest_ns) as f64 / 1e9;
-        forgetting.project(key, at_ns);
-        let rho = if self.count == 0 { 1.0 } else { forgetting.rho(elapsed) };
-        self.resolved.discount(rho);
-        if self.count > 0 {
-            self.matured.discount(rho, elapsed);
+        for candidate in 0..CANDIDATES {
+            forgetting.project(candidate, key, at_ns);
+            let rho = if self.count == 0 { 1.0 } else { forgetting.rho(candidate, elapsed) };
+            self.resolved[candidate].discount(rho);
+            if self.count > 0 {
+                self.matured[candidate].discount(rho, elapsed);
+            }
+            self.matured[candidate].add(1.0);
+            forgetting.register(candidate, key, at_ns, self.matured[candidate], self.matured[candidate].value);
+            if let Some(seconds) = resolved {
+                self.resolved[candidate].insert(seconds);
+            }
         }
-        self.matured.add(1.0);
-        forgetting.register(key, at_ns, self.matured, self.matured.value);
         self.latest_ns = self.latest_ns.max(at_ns);
         self.count = self.count.saturating_add(1);
-        if let Some(seconds) = resolved {
-            self.resolved.insert(seconds);
-        }
         if direct {
             self.timed = self.timed.saturating_add(1);
         }
@@ -611,10 +709,12 @@ fn bernoulli_score(estimate: Option<f64>, outcome: bool) -> (f64, f64) {
 }
 
 fn bernoulli(share: &mut Information, forgetting: &mut Forgetting, key: u64, now_ns: u64, outcome: bool) {
-    let (score, fisher) = bernoulli_score(share.estimate((0.0, 0.0)), outcome);
-    share.consume(now_ns, forgetting, key, (0.0, 0.0), score, fisher, 1.0, f64::from(u8::from(outcome)), |share| {
-        let probability = if outcome { share } else { 1.0 - share };
-        if probability > 0.0 { -probability.ln() } else { f64::INFINITY }
+    share.consume(now_ns, forgetting, key, (0.0, 0.0), |estimate| {
+        let (score, fisher) = bernoulli_score(estimate, outcome);
+        Some(ScalarLabel { score, fisher, information: 1.0, vector: f64::from(u8::from(outcome)), loss: move |share: f64| {
+            let probability = if outcome { share } else { 1.0 - share };
+            if probability > 0.0 { -probability.ln() } else { f64::INFINITY }
+        } })
     });
 }
 
@@ -714,8 +814,15 @@ impl CommandCalibration {
         self.channel.insert(elapsed as f64 / 1e9);
     }
 
-    fn ratio(information: &Information) -> f64 {
-        information.estimate(HAZARD_PRIOR).filter(|ratio| *ratio > 0.0).unwrap_or(1.0)
+    /// The hazard ratio of an estimate; one (the base law) without one.
+    fn ratio_of(estimate: Option<f64>) -> f64 {
+        estimate.filter(|ratio| *ratio > 0.0).unwrap_or(1.0)
+    }
+
+    /// `operation`'s published hazard ratio (member `operation` of the
+    /// clock block).
+    fn ratio(&self, operation: usize) -> f64 {
+        Self::ratio_of(self.hazard[operation].estimate(HAZARD_PRIOR, &self.clock_forgetting, operation as u64))
     }
 
     pub(super) fn timed(&self, operation: usize) -> u64 {
@@ -831,14 +938,19 @@ impl CommandCalibration {
         let answer = f64::from(u8::from(direct.is_some()));
         // One label of the ratio, scored before it is taken.
         let cumulative = -self.channel.survival(exposure).ln();
-        let ratio = Self::ratio(&self.hazard[operation]);
+        let ratio = self.ratio(operation);
         let forward = &mut self.hazard_forward[operation];
         forward.labels = forward.labels.saturating_add(1);
         forward.base_cumulative_hazard += cumulative;
         forward.log_likelihood_gain += answer * ratio.ln() - (ratio - 1.0) * cumulative;
-        self.hazard[operation].consume(at_ns, &mut self.clock_forgetting, operation as u64, HAZARD_PRIOR, answer / ratio - cumulative, cumulative / ratio, cumulative, answer,
-            // The proportional-hazards log likelihood of this label: a ln R − RΛ₀.
-            |rate| if rate > 0.0 { rate * cumulative - answer * rate.ln() } else { f64::INFINITY });
+        self.hazard[operation].consume(at_ns, &mut self.clock_forgetting, operation as u64, HAZARD_PRIOR, |estimate| {
+            let ratio = Self::ratio_of(estimate);
+            Some(ScalarLabel {
+                score: answer / ratio - cumulative, fisher: cumulative / ratio, information: cumulative, vector: answer,
+                // The proportional-hazards log likelihood of this label: a ln R − RΛ₀.
+                loss: move |rate: f64| if rate > 0.0 { rate * cumulative - answer * rate.ln() } else { f64::INFINITY },
+            })
+        });
     }
 
     /// Identity of the command law's inputs: the matured commands per
@@ -860,11 +972,13 @@ impl CommandCalibration {
     /// answer. Their sum is at most one by construction (each a share of
     /// one law); a sum above one (binary64 rounding only) is not published.
     fn shares(&self, operation: usize) -> (Option<f64>, Option<f64>) {
-        let known = |share: &Information| share.estimate((0.0, 0.0)).map(|value| value.clamp(0.0, 1.0));
+        let known = |share: &Information, key: u64| {
+            share.estimate((0.0, 0.0), &self.outcome_forgetting, key).map(|value| value.clamp(0.0, 1.0))
+        };
         let (rejection, termination) = match operation {
-            0 => (known(&self.post_rejection).filter(|_| self.posts_unanswered_after_attempt == 0), Some(0.0)),
-            1 => (known(&self.cancel_rejection).or(self.structural_no_cancel_refusal().then_some(0.0)), Some(0.0)),
-            _ => match self.amend_outcomes.shares() {
+            0 => (known(&self.post_rejection, 0).filter(|_| self.posts_unanswered_after_attempt == 0), Some(0.0)),
+            1 => (known(&self.cancel_rejection, 1).or(self.structural_no_cancel_refusal().then_some(0.0)), Some(0.0)),
+            _ => match self.amend_outcomes.shares(&self.outcome_forgetting, 2) {
                 Some([termination, rejection]) => (Some(rejection), Some(termination)),
                 None => (None, None),
             },
@@ -879,7 +993,7 @@ impl CommandCalibration {
     /// (`ShareSource::StructuralNoCancelRefusal`): no answered Cancel yet and
     /// no refused one ever observed.
     fn structural_no_cancel_refusal(&self) -> bool {
-        self.cancel_refusals == 0 && self.cancel_rejection.estimate((0.0, 0.0)).is_none()
+        self.cancel_refusals == 0 && self.cancel_rejection.estimate((0.0, 0.0), &self.outcome_forgetting, 1).is_none()
     }
 
     fn rejection_source(&self, operation: usize, rejection: Option<f64>) -> ShareSource {
@@ -914,9 +1028,13 @@ impl CommandCalibration {
         if self.channel.is_empty() {
             return Ok(empty());
         }
-        let ratio = Self::ratio(&self.hazard[operation]);
+        let ratio = self.ratio(operation);
         let own = &self.own[operation];
-        let base_weight = 1.0 / (1.0 + own.matured.value);
+        // The copies the clock block publishes for this operation's own
+        // clock (member 3 + operation).
+        let copy = self.clock_forgetting.publishing(3 + operation as u64);
+        let own_resolved = &own.resolved[copy];
+        let base_weight = 1.0 / (1.0 + own.matured[copy].value);
         let levels = (self.channel.count.saturating_add(own.count) as f64).sqrt().ceil().max(1.0);
         let step = 1.0 / levels;
         let local: Vec<(f64, f64)> = if self.local.is_empty() {
@@ -976,9 +1094,9 @@ impl CommandCalibration {
             remaining = 1.0;
         }
         crate::model_lifecycle::resource_pressure::check_solver_memory(
-            own.resolved.atoms.len().saturating_mul(std::mem::size_of::<Atom>()),
+            own_resolved.atoms.len().saturating_mul(std::mem::size_of::<Atom>()),
         )?;
-        resolved.extend(own.resolved.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
+        resolved.extend(own_resolved.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
         // The sketches' gaps: the local delays and the channel's round trips
         // within the base law's weight, the own clocks within their own.
         let base_gap = base_weight * (self.local.gap() + self.channel.gap());
@@ -990,7 +1108,7 @@ impl CommandCalibration {
             tail_seconds,
             discretization: (
                 resolved_thinning.clamp(0.0, 1.0),
-                (base_gap + own_gap(&own.resolved) + base_weight * remaining).clamp(0.0, 1.0),
+                (base_gap + own_gap(own_resolved) + base_weight * remaining).clamp(0.0, 1.0),
             ),
         })
     }
@@ -1023,7 +1141,7 @@ impl CommandCalibration {
                 source: self.source(operation),
                 channel_samples: self.channel.count,
                 own_samples: self.own_samples(operation),
-                hazard_ratio: Self::ratio(&self.hazard[operation]),
+                hazard_ratio: self.ratio(operation),
                 local_samples: self.local.count,
                 outcome_share_known: known.is_some(),
                 rejection_share: rejection,
@@ -1060,14 +1178,16 @@ impl CommandCalibration {
                 local_samples: self.local.total,
                 local_atoms: self.local.atoms.len(),
                 channel_samples: self.channel.count,
-                hazard_ratio: Self::ratio(&self.hazard[operation]),
-                hazard: self.hazard[operation].published(HAZARD_PRIOR, &self.clock_forgetting),
+                hazard_ratio: self.ratio(operation),
+                hazard: self.hazard[operation].published(HAZARD_PRIOR, &self.clock_forgetting, operation as u64),
                 forward: self.hazard_forward[operation],
             }),
-            post_rejection: self.post_rejection.published((0.0, 0.0), &self.outcome_forgetting),
+            post_rejection: self.post_rejection.published((0.0, 0.0), &self.outcome_forgetting, 0),
             posts_unanswered_after_attempt: self.posts_unanswered_after_attempt,
-            cancel_rejection: self.cancel_rejection.published((0.0, 0.0), &self.outcome_forgetting),
-            amend_outcomes: self.amend_outcomes.status(&self.outcome_forgetting),
+            cancel_rejection: self.cancel_rejection.published((0.0, 0.0), &self.outcome_forgetting, 1),
+            amend_outcomes: self.amend_outcomes.status(&self.outcome_forgetting, 2),
+            clock_forgetting: self.clock_forgetting.status(),
+            outcome_forgetting: self.outcome_forgetting.status(),
         }
     }
 }
@@ -1093,6 +1213,9 @@ pub(super) struct CommandCalibrationStatus {
     cancel_rejection: CalibrationInformation,
     /// Amended, terminated (`outcomes[0]`), rejected (`outcomes[1]`).
     amend_outcomes: OutcomeSharesStatus,
+    /// The clock and outcome blocks' candidate η and split.
+    clock_forgetting: mm_core::learning::ForgettingStatus,
+    outcome_forgetting: mm_core::learning::ForgettingStatus,
 }
 
 #[derive(Serialize)]
@@ -1888,7 +2011,10 @@ impl DecisionLabels {
     pub(super) fn service_observations_for(&self, condition: mm_core::control::model::ServiceCondition) -> u64 {
         self.service.observations_for(condition)
     }
-    pub(super) fn service_law(&self) -> mm_core::control::model::ConditionalServiceLaw { self.service.law() }
+    /// The service rows the queue block publishes (`queue_forgetting`).
+    pub(super) fn service_law(&self, queue_forgetting: &Forgetting) -> mm_core::control::model::ConditionalServiceLaw {
+        self.service.law(queue_forgetting)
+    }
 
     fn drop_label(&mut self, index: usize) -> DecisionLabel {
         self.labels.remove(index)
@@ -3030,7 +3156,7 @@ impl DecisionLabels {
         }
     }
 
-    pub(super) fn status(&self) -> DecisionLabelStatus<'_> {
+    pub(super) fn status(&self, queue_forgetting: &Forgetting) -> DecisionLabelStatus<'_> {
         DecisionLabelStatus {
             immature: self.labels.len(),
             awaiting_step_end: self.labels.iter().filter(|label| label.closed.is_none()).count(),
@@ -3054,7 +3180,8 @@ impl DecisionLabels {
             fees: &self.fees,
             fees_awaiting: self.fees.awaiting.len(),
             price_tilt: self.price.status(),
-            service: self.service.status(),
+            service: self.service.status(queue_forgetting),
+            queue_forgetting: queue_forgetting.status(),
         }
     }
 }
@@ -3091,22 +3218,21 @@ impl FeeScores {
         let mut rate_information = existing
             .map_or_else(Information::default, |index| self.schedule_scores[index].rate_information);
         let member = existing.unwrap_or(self.schedule_scores.len()) as u64;
-        rate_information.discount(observed_ns, &mut self.forgetting, member);
-        let previous_rate = rate_information.estimate(FEE_RESIDUAL_PRIOR).unwrap_or(0.0);
-        let prediction_score = notional_weight * (observed_rate - previous_rate);
         let vector = notional_weight * observed_rate;
-        if !(prediction_score.is_finite() && vector.is_finite()
-            && (rate_information.information + notional_weight).is_finite()
-            && (rate_information.vector + vector).is_finite())
-        {
+        if !(vector.is_finite() && rate_information.holds(notional_weight, vector)) {
             return Err("Maker fee forward information overflow".into());
         }
         // Notional-weighted squared error: the quasi-likelihood of a fee
-        // rate of unit dispersion per unit notional.
-        rate_information.consume(
-            observed_ns, &mut self.forgetting, member, FEE_RESIDUAL_PRIOR, prediction_score, notional_weight,
-            notional_weight, vector, |rate| 0.5 * notional_weight * (observed_rate - rate) * (observed_rate - rate),
-        );
+        // rate of unit dispersion per unit notional, scored at each copy's
+        // rate.
+        rate_information.consume(observed_ns, &mut self.forgetting, member, FEE_RESIDUAL_PRIOR, |estimate| {
+            let previous_rate = estimate.unwrap_or(0.0);
+            Some(ScalarLabel {
+                score: notional_weight * (observed_rate - previous_rate), fisher: notional_weight,
+                information: notional_weight, vector,
+                loss: move |rate: f64| 0.5 * notional_weight * (observed_rate - rate) * (observed_rate - rate),
+            })
+        });
         let schedule_score = if let Some(index) = existing {
             &mut self.schedule_scores[index]
         } else {
@@ -3126,11 +3252,14 @@ impl FeeScores {
         &self,
         identity: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
     ) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
-        let Some(score) = identity.and_then(|identity| self.schedule_scores.iter().find(|score| score.schedule == identity)) else {
+        // A schedule's member key in the fee block is its index.
+        let Some((member, score)) = identity.and_then(|identity| {
+            self.schedule_scores.iter().enumerate().find(|(_, score)| score.schedule == identity)
+        }) else {
             return Ok(mm_core::control::model::FeeResidualLaw::ZERO);
         };
         let observed_mean_rate = Interval::point(
-            score.rate_information.estimate(FEE_RESIDUAL_PRIOR).unwrap_or(0.0),
+            score.rate_information.estimate(FEE_RESIDUAL_PRIOR, &self.forgetting, member as u64).unwrap_or(0.0),
         );
         Ok(mm_core::control::model::FeeResidualLaw {
             observed_mean_rate,
@@ -3168,6 +3297,8 @@ pub(super) struct DecisionLabelStatus<'a> {
     fees_awaiting: usize,
     price_tilt: super::price_tilt::PriceTiltStatus,
     service: super::service::ServiceStatus,
+    /// The queue block's candidate η and split (removal odds and service).
+    queue_forgetting: mm_core::learning::ForgettingStatus,
 }
 
 #[cfg(test)]
@@ -3250,15 +3381,15 @@ mod clock_sketch_tests {
     fn own_clock_discounts_by_the_elapsed_time() {
         // η = 1/s: one step of a member aged 1 s with ample retained data.
         let mut forgetting = Forgetting::default();
-        forgetting.register(9, 0, mm_core::learning::Discounted { value: 1e9, d_value: -1e9 }, 1e9);
-        forgetting.learn(9, 0, -1.0, 1e-30, |step| -step);
-        assert_eq!(forgetting.per_second(), 1.0);
+        forgetting.register(SHARED, 9, 0, mm_core::learning::Discounted { value: 1e9, d_value: -1e9 }, 1e9);
+        forgetting.learn(9, 0, [Some(CandidateLabel { gradient: -1.0, information: 1e-30, loss: &|step| -step }), None, None]);
+        assert_eq!(forgetting.per_second(SHARED), 1.0);
         let mut own = OwnClock::default();
         own.insert(0, &mut forgetting, 3, Some(0.1), true);
         own.insert(1_000_000_000, &mut forgetting, 3, Some(0.2), false);
         let rho = (-1.0_f64).exp();
-        assert!((own.matured.value - (1.0 + rho)).abs() < 1e-12);
-        assert!((own.resolved.total - (1.0 + rho)).abs() < 1e-12);
+        assert!((own.matured[SHARED].value - (1.0 + rho)).abs() < 1e-12);
+        assert!((own.resolved[SHARED].total - (1.0 + rho)).abs() < 1e-12);
         assert_eq!((own.count, own.timed), (2, 1));
     }
 }
@@ -3334,7 +3465,7 @@ mod forgetting_member_tests {
         let mut peak = 0.0_f64;
         for k in 0..20 {
             bernoulli(&mut share, &mut forgetting, 0, at, outcomes[k % outcomes.len()]);
-            peak = peak.max(forgetting.per_second());
+            peak = peak.max(forgetting.per_second(SHARED));
             at += 10 * US;
         }
         assert!(peak.is_finite());
@@ -3343,10 +3474,11 @@ mod forgetting_member_tests {
             bernoulli(&mut share, &mut forgetting, 0, at, outcomes[k % outcomes.len()]);
             // Retained information never exceeds the answers taken.
             let ceiling = ((21 + k) as f64).ln();
-            assert!(forgetting.per_second() <= ceiling + 1e-9, "{} after {k}", forgetting.per_second());
+            assert!(forgetting.per_second(SHARED) <= ceiling + 1e-9, "{} after {k}", forgetting.per_second(SHARED));
             // The answers retained across the gap: at least one answer's
             // worth (the edge), plus this one.
-            assert!(share.information >= 2.0 - 1e-9, "{} after {k}", share.information);
+            let retained = share.copies[SHARED].information;
+            assert!(retained >= 2.0 - 1e-9, "{retained} after {k}");
         }
     }
 
@@ -3362,20 +3494,21 @@ mod forgetting_member_tests {
         for (at, filled) in [(0, 1), (1, 2), (2, 3)] {
             service.observe(condition, filled, &mm_core::control::execution::QueueBelief::point(0), at, &mut forgetting, usize::MAX, usize::MAX);
         }
-        assert!(forgetting.per_second().is_finite());
+        assert!(forgetting.per_second(SHARED).is_finite());
         service.observe(condition, 1, &mm_core::control::execution::QueueBelief::point(0), 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
-        assert!(forgetting.per_second() <= 3.0_f64.ln() / 1e-3 + 1e-6, "{}", forgetting.per_second());
+        assert!(forgetting.per_second(SHARED) <= 3.0_f64.ln() / 1e-3 + 1e-6, "{}", forgetting.per_second(SHARED));
         // The three cluster labels kept at least one observation's weight
         // across the gap, plus the new one.
-        assert!(service.retained_weight(condition) >= 2.0 - 1e-9, "{}", service.retained_weight(condition));
+        let retained = service.retained_weight(condition, SHARED);
+        assert!(retained >= 2.0 - 1e-9, "{retained}");
     }
 
     /// A member that stops answering has no effect on the block: share B
     /// answers 5 times and never again; share A answers once a second while
     /// its rejection rate switches between 0.1 and 0.9 every 300 answers.
-    /// η along A's answers is the same, bit for bit, whether B stays
-    /// registered or is retired after its last answer: B's ceiling applies
-    /// only when B itself discounts, so A tracks its switches alone.
+    /// The shared η along A's answers is the same, bit for bit, whether B
+    /// stays registered or is retired after its last answer: B's ceiling
+    /// applies only when B itself discounts, so A tracks its switches alone.
     #[test]
     fn a_member_that_stops_answering_does_not_hold_the_block() {
         let trace = |retire_b: bool| -> Vec<u64> {
@@ -3396,7 +3529,7 @@ mod forgetting_member_tests {
                 // Rate 0.1 or 0.9 as a fixed pattern of ten.
                 let outcome = if high { k % 10 != 0 } else { k % 10 == 0 };
                 bernoulli(&mut a, &mut forgetting, 0, at, outcome);
-                out.push(forgetting.per_second().to_bits());
+                out.push(forgetting.per_second(SHARED).to_bits());
                 at += SECOND;
             }
             out
@@ -3404,6 +3537,141 @@ mod forgetting_member_tests {
         let (registered, retired) = (trace(false), trace(true));
         assert_eq!(registered, retired);
         assert!(registered.iter().any(|&bits| f64::from_bits(bits) > 0.0), "A's switches move η");
+    }
+
+    /// Without evidence the block does not split, nor switch back and
+    /// forth: share B answers five times at the start and never again, A as
+    /// below. The groups' copies of A agree with the shared one, the
+    /// same-sample gain is never positive, and the shared candidate
+    /// publishes throughout (offline on this sequence: no switch).
+    #[test]
+    fn a_block_without_evidence_does_not_switch() {
+        let mut a = Information::default();
+        let mut b = Information::default();
+        let mut forgetting = Forgetting::default();
+        let mut at = 0;
+        for k in 0..5 {
+            bernoulli(&mut b, &mut forgetting, 1, at, k % 2 == 0);
+            at += SECOND;
+        }
+        for k in 0..20_000u64 {
+            let high = (k / 300) % 2 == 1;
+            bernoulli(&mut a, &mut forgetting, 0, at, if high { k % 10 != 0 } else { k % 10 == 0 });
+            at += SECOND;
+        }
+        let status = forgetting.status();
+        assert_eq!((status.switches, status.split), (0, false), "{status:?}");
+    }
+
+    /// splitmix64: a fixed pseudo-random sequence, the same as the offline
+    /// check's (`eta-gain/split_seeded.py`).
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn uniform(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 * (-53f64).exp2()
+        }
+    }
+
+    /// No switching back and forth on pseudo-random answers either: B
+    /// answers five times at the start, A's rate switches between 0.1 and
+    /// 0.9 every 300 answers, outcomes drawn by seeds 0..20. Offline the
+    /// split's publication changed at most three times in any of them
+    /// (none in 18 of the 20); a shared η compared at the shared η's memory
+    /// changed it up to 1019 times on such sequences.
+    #[test]
+    fn seeded_sequences_do_not_switch_back_and_forth() {
+        for seed in 0..20u64 {
+            let mut draw = SplitMix(seed);
+            let mut a = Information::default();
+            let mut b = Information::default();
+            let mut forgetting = Forgetting::default();
+            let mut at = 0;
+            for _ in 0..5 {
+                bernoulli(&mut b, &mut forgetting, 1, at, draw.uniform() < 0.5);
+                at += SECOND;
+            }
+            for k in 0..20_000u64 {
+                let rate = if (k / 300) % 2 == 0 { 0.1 } else { 0.9 };
+                bernoulli(&mut a, &mut forgetting, 0, at, draw.uniform() < rate);
+                at += SECOND;
+            }
+            let switches = forgetting.status().switches;
+            assert!(switches <= 3, "seed {seed}: {switches} switches");
+        }
+    }
+
+    /// The block splits on evidence (§6.3): share A answers once a second
+    /// while its rejection rate switches between 0.1 and 0.9 every 300
+    /// answers; share B answers once every 3000 of A's. B's identifiability
+    /// projects the shared η down to about ln(r)/3000 s, where A cannot
+    /// track its switches (offline: forward log loss 0.599 against 0.418
+    /// without B). With the split, A's group learns its own η and A's
+    /// published forecast scores as it does without B (offline 0.420),
+    /// while B's published copy keeps at least one answer's weight after
+    /// every discount.
+    #[test]
+    fn a_rare_member_splits_the_block_and_both_keep_their_memory() {
+        let run = |with_b: bool| {
+            let mut a = Information::default();
+            let mut b = Information::default();
+            let mut forgetting = Forgetting::default();
+            let mut at = 0;
+            if with_b {
+                for k in 0..5 {
+                    bernoulli(&mut b, &mut forgetting, 1, at, k % 2 == 0);
+                    at += SECOND;
+                }
+            }
+            let (mut published, mut shared, mut b_least, mut split) = (0.0, 0.0, f64::INFINITY, 0u64);
+            let loss = |estimate: Option<f64>, outcome: bool| match estimate.filter(|p| *p > 0.0 && *p < 1.0) {
+                Some(p) => -(if outcome { p } else { 1.0 - p }).ln(),
+                None => f64::INFINITY,
+            };
+            for k in 0..20_000u64 {
+                let high = (k / 300) % 2 == 1;
+                let outcome = if high { k % 10 != 0 } else { k % 10 == 0 };
+                if k >= 300 {
+                    published += loss(a.estimate((0.0, 0.0), &forgetting, 0), outcome);
+                    shared += loss(a.copies[SHARED].estimate((0.0, 0.0)), outcome);
+                }
+                bernoulli(&mut a, &mut forgetting, 0, at, outcome);
+                split += u64::from(forgetting.status().split);
+                at += SECOND;
+                if with_b && k % 3000 == 2999 {
+                    bernoulli(&mut b, &mut forgetting, 1, at, (k / 3000) % 2 == 0);
+                    // B's published copy after its discount, before this answer.
+                    b_least = b_least.min(b.copies[forgetting.publishing(1)].information - 1.0);
+                }
+            }
+            (published / 19_700.0, shared / 19_700.0, forgetting, a, at, b_least, split as f64 / 20_000.0)
+        };
+        let (alone, alone_shared, alone_forgetting, ..) = run(false);
+        let alone_status = alone_forgetting.status();
+        assert!(!alone_status.split, "one member has no boundary");
+        assert_eq!(alone, alone_shared);
+        let (published, shared, mut forgetting, mut a, mut at, b_least, split) = run(true);
+        let status = forgetting.status();
+        // Offline on this sequence: the split published for 83% of A's labels.
+        assert!(split > 0.75, "{split} {status:?}");
+        assert_eq!((status.fast_members, status.slow_members), (1, 1));
+        assert!(status.per_second[mm_core::learning::FAST] > status.per_second[SHARED]);
+        // A's published loss is near its loss without B, far from the shared one.
+        assert!(published - alone < shared - published, "{published} {alone} {shared}");
+        assert!(b_least >= 1.0 - 1e-9, "{b_least}");
+        // B leaves: no boundary is left, and at the next closed batch the
+        // block publishes its shared candidate again.
+        forgetting.retire(1);
+        for k in 0..3_000u64 {
+            bernoulli(&mut a, &mut forgetting, 0, at, k % 10 == 0);
+            at += SECOND;
+        }
+        assert!(!forgetting.status().split);
+        assert_eq!(forgetting.publishing(0), SHARED);
     }
 }
 
