@@ -273,6 +273,17 @@ pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
             ]
         } else if dimension.starts_with("x-mbx-order-count-") {
             &[("place", 1), ("amend", 1), ("reduce", 1)]
+        } else if dimension.starts_with(WS_WEIGHT_PREFIX) {
+            // The WebSocket API's own weight: its commands and setup, and a
+            // REST cancel, which the venue counts against the same limit
+            // ("REST single/batch order place/modify/cancel requests are
+            // counted against the same limit as WebSocket API requests").
+            &[
+                ("cancel", WS_ORDER_CANCEL.ip_weight),
+                ("ws_cancel", WS_ORDER_CANCEL.ip_weight),
+                ("ws_command_handshake", WS_HANDSHAKE.ip_weight),
+                ("ws_command_logon", WS_SESSION_LOGON.ip_weight),
+            ]
         } else {
             continue;
         };
