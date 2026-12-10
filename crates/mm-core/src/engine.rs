@@ -1293,9 +1293,11 @@ impl MarketInputs {
 ///   show at: unconfirmed placements, unresolved amendments at both prices,
 ///   cancels in flight in full.
 /// - `certain` (lower): what certainly shows: a confirmed order with no
-///   command pending at its price, an order with an amendment pending at its
-///   confirmed (previous) price and size; nothing of an unconfirmed
-///   placement or of an order being cancelled.
+///   command pending at its price; an order with an amendment pending shows
+///   nothing certainly when the amendment moves its price, and
+///   min(total, new total) − filled at its price when it only changes the
+///   size; nothing of an unconfirmed placement or of an order being
+///   cancelled.
 /// A level where the two differ is ambiguous: the public book there mixes
 /// own and external quantity in a way nothing observed separates.
 ///
@@ -5641,8 +5643,12 @@ impl State {
                     (key.id, Some((price, previous)))
                 }
                 // A cancel leaves its order's obligation as it is until
-                // the venue answers.
-                Action::Cancel { .. } => continue,
+                // the venue answers; certainly displayed it no longer is
+                // once sent (the send boundary sees the cancel in flight).
+                Action::Cancel { key } => {
+                    certain.push((key.id, None));
+                    continue;
+                }
                 Action::Reduce { .. } => return Err("economic quote plan has a protective reduction".into()),
             };
             if self.config.mandate.operating.is_none() {
