@@ -102,52 +102,103 @@ pub(crate) const DECISION_SLO_NS: u64 = 5_000_000;
 /// that budget's work divides by; before any budget, the latest probe.
 static QUEUE_FILTER_NS_PER_UNIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Running mean, variance (Welford) and minimum of one measured quantity.
+/// The moments of one series of measurements, in order: count, mean,
+/// variance, lag-1 autocorrelation and minimum. Sums are kept about the
+/// series' first value (`shift`) for precision; the lag-1 sum needs the
+/// order, so a batch merges only with the one that follows it.
 #[derive(Clone, Copy)]
 struct Moments {
     n: u64,
-    mean: f64,
-    m2: f64,
+    shift: f64,
+    /// Σ y, Σ y², Σ_{t≥2} y_t·y_{t−1} for y = x − shift.
+    s1: f64,
+    s2: f64,
+    s12: f64,
+    first: f64,
+    last: f64,
     min: f64,
 }
 
 impl Moments {
-    const EMPTY: Self = Self { n: 0, mean: 0.0, m2: 0.0, min: f64::INFINITY };
+    const EMPTY: Self = Self { n: 0, shift: 0.0, s1: 0.0, s2: 0.0, s12: 0.0, first: 0.0, last: 0.0, min: f64::INFINITY };
 
     fn push(&mut self, x: f64) {
+        if self.n == 0 {
+            self.shift = x;
+        }
+        let y = x - self.shift;
+        if self.n > 0 {
+            self.s12 += y * self.last;
+        } else {
+            self.first = y;
+        }
         self.n += 1;
-        let delta = x - self.mean;
-        self.mean += delta / self.n as f64;
-        self.m2 += delta * (x - self.mean);
+        self.s1 += y;
+        self.s2 += y * y;
+        self.last = y;
         self.min = self.min.min(x);
     }
 
-    /// The moments of both batches together (Chan et al.).
-    fn merged(&self, other: &Self) -> Self {
-        let n = self.n + other.n;
-        if self.n == 0 || other.n == 0 {
-            return if self.n == 0 { *other } else { *self };
+    fn mean(&self) -> f64 {
+        self.shift + self.s1 / self.n.max(1) as f64
+    }
+
+    /// `later`, the batch measured right after this one, appended.
+    fn merged(&self, later: &Self) -> Self {
+        if self.n == 0 || later.n == 0 {
+            return if self.n == 0 { *later } else { *self };
         }
-        let delta = other.mean - self.mean;
+        // `later` about this batch's shift: y' = y + d.
+        let (d, m) = (later.shift - self.shift, later.n as f64);
         Self {
-            n,
-            mean: self.mean + delta * other.n as f64 / n as f64,
-            m2: self.m2 + other.m2 + delta * delta * self.n as f64 * other.n as f64 / n as f64,
-            min: self.min.min(other.min),
+            n: self.n + later.n,
+            shift: self.shift,
+            s1: self.s1 + later.s1 + m * d,
+            s2: self.s2 + later.s2 + 2.0 * d * later.s1 + m * d * d,
+            s12: self.s12 + self.last * (later.first + d)
+                + later.s12 + d * (2.0 * later.s1 - later.first - later.last) + (m - 1.0) * d * d,
+            first: self.first,
+            last: later.last + d,
+            min: self.min.min(later.min),
         }
     }
 
-    /// The squared standard error of the mean; None below two samples.
-    fn mean_variance(&self) -> Option<f64> {
-        (self.n >= 2).then(|| self.m2 / (self.n - 1) as f64 / self.n as f64)
+    /// The lag-1 autocorrelation of the series, in [−1, 1]; None below
+    /// three samples or for a constant series.
+    fn autocorrelation(&self) -> Option<f64> {
+        let (n, centered) = self.centered()?;
+        let mean = self.s1 / n;
+        let lagged = self.s12 - mean * (2.0 * self.s1 - self.first - self.last) + (n - 1.0) * mean * mean;
+        Some((lagged / centered).clamp(-1.0, 1.0))
     }
 
-    /// Whether `later`'s mean differs from this batch's beyond z times the
-    /// standard error of the difference of two independent means. None
-    /// while either batch has fewer than two samples.
-    fn refuted_by(&self, later: &Self, z: f64) -> Option<bool> {
-        let spread = (self.mean_variance()? + later.mean_variance()?).sqrt();
-        Some((later.mean - self.mean).abs() > z * spread)
+    /// The count and Σ (y − ȳ)², from three samples on, when positive.
+    fn centered(&self) -> Option<(f64, f64)> {
+        let n = self.n as f64;
+        let centered = self.s2 - self.s1 * self.s1 / n;
+        (self.n >= 3 && centered > 0.0).then_some((n, centered))
+    }
+
+    /// The squared standard error of the mean at lag-1 autocorrelation
+    /// `rho`: the sample variance over the effective sample size
+    /// n(1 − ρ)/(1 + ρ), at most n. Successive measurements of a slowly
+    /// drifting host are far from independent.
+    fn mean_variance(&self, rho: f64) -> Option<f64> {
+        let (n, centered) = self.centered()?;
+        let effective = (n * (1.0 - rho) / (1.0 + rho)).min(n);
+        (effective > 0.0).then(|| centered / (n - 1.0) / effective)
+    }
+
+    /// Whether `later`'s mean lies above this batch's by more than z times
+    /// the standard error of the difference (one-sided). Both standard
+    /// errors take the autocorrelation of the two batches as one series
+    /// (`later` measured right after this one): a short batch alone would
+    /// estimate it far too low. None while either batch has fewer than
+    /// three samples or no spread.
+    fn exceeded_by(&self, later: &Self, z: f64) -> Option<bool> {
+        let rho = self.merged(later).autocorrelation()?;
+        let spread = (self.mean_variance(rho)? + later.mean_variance(rho)?).sqrt();
+        Some(later.mean() - self.mean() > z * spread)
     }
 }
 
@@ -161,12 +212,18 @@ struct QueueFilterSamples {
     reference: (Moments, Moments),
     since: (Moments, Moments),
     measured_share: Option<bool>,
+    /// The Core's filter refusals over its tracked orders at the last
+    /// evaluation, and their increase since the reference was formed.
+    refusals_seen: u64,
+    refusals_since: u64,
 }
 
 static QUEUE_FILTER_SAMPLES: std::sync::Mutex<QueueFilterSamples> = std::sync::Mutex::new(QueueFilterSamples {
     reference: (Moments::EMPTY, Moments::EMPTY),
     since: (Moments::EMPTY, Moments::EMPTY),
     measured_share: None,
+    refusals_seen: 0,
+    refusals_since: 0,
 });
 
 fn queue_filter_samples() -> std::sync::MutexGuard<'static, QueueFilterSamples> {
@@ -242,19 +299,25 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 /// None while a batch lacks either measurement or leaves no room: the queue
 /// law is then Unknown in the Core.
 ///
-/// `published`: the budget of the model in force. It is kept while the
-/// samples since its publication are consistent with the batch it was
-/// formed from at `confidence`: for each quantity, the difference of the
-/// two batch means within z times its standard error (z² the χ²(1)
-/// quantile at `confidence`, the statistical confidence of the
-/// configuration), and its time share from the same source (measured P99
-/// or the SLO). Otherwise it is formed again from the samples since, which
-/// become the reference. While its batch is too small to test against
-/// (fewer than two samples of either), the samples since join it and it is
-/// formed again from the whole batch.
+/// `published`: the budget of the model in force. Every new budget costs a
+/// model rebuild and a full control solve, so it is replaced only when it
+/// is unsafe or plainly too tight, not when the measurements merely move:
+/// - unsafe: a memory sample since fell below the published states, or the
+///   CPU ns per entry since lies significantly above the reference batch's;
+/// - too tight: the Core refused expansions since (`refusals`, the sum of
+///   `ExecutionBelief::filter_refusals`, grew) and the measurements since
+///   are significantly wider (more memory or fewer ns per entry).
+/// "Significantly": one-sided, the mean difference beyond z times its
+/// standard error, z² the χ²(1) quantile at `confidence` (the statistical
+/// confidence of the configuration), each batch's standard error on its
+/// effective sample size (`Moments::mean_variance`). It is also formed
+/// again when its time share changes source (measured P99 or the SLO),
+/// and, while its batch is too small to carry a standard error, from the
+/// whole batch so far.
 pub(crate) fn queue_filter_budget(
     other_apply_p99_ns: Option<u64>,
     published: Option<mm_core::control::model::QueueFilterBudget>,
+    refusals: u64,
     confidence: f64,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::model::QueueFilterBudget;
@@ -263,11 +326,12 @@ pub(crate) fn queue_filter_budget(
     let measured_share = other_apply_p99_ns.is_some();
     let form = |(ns, states): &(Moments, Moments)| -> Option<QueueFilterBudget> {
         let share_ns = share_ns?;
-        if ns.n == 0 || states.n == 0 || !(ns.mean.is_finite() && ns.mean > 0.0) || !states.min.is_finite() {
+        let ns_mean = ns.mean();
+        if ns.n == 0 || states.n == 0 || !(ns_mean.is_finite() && ns_mean > 0.0) || !states.min.is_finite() {
             return None;
         }
         let states = states.min.max(0.0).floor().min(u64::MAX as f64) as u64;
-        let work = (share_ns as f64 / ns.mean).floor().min(u64::MAX as f64) as u64;
+        let work = (share_ns as f64 / ns_mean).floor().min(u64::MAX as f64) as u64;
         // One event cannot form more entries than may live at once: where
         // the memory admits fewer, it binds the work too (counted).
         if work > states {
@@ -280,35 +344,49 @@ pub(crate) fn queue_filter_budget(
     if let Some(memory) = memory_for_queue_filter() {
         samples.since.1.push((memory / bytes) as f64);
     }
-    let whole = (samples.reference.0.merged(&samples.since.0), samples.reference.1.merged(&samples.since.1));
-    let reform_whole = |samples: &mut QueueFilterSamples| {
-        let budget = form(&whole)?;
-        samples.reference = whole;
+    // Refusals counted over the orders tracked now: only increases count.
+    samples.refusals_since = samples.refusals_since.saturating_add(refusals.saturating_sub(samples.refusals_seen));
+    samples.refusals_seen = refusals;
+    let adopt = |samples: &mut QueueFilterSamples, batch: (Moments, Moments)| {
+        let budget = form(&batch)?;
+        samples.reference = batch;
         samples.since = (Moments::EMPTY, Moments::EMPTY);
         samples.measured_share = Some(measured_share);
-        QUEUE_FILTER_NS_PER_UNIT.store(whole.0.mean.to_bits(), std::sync::atomic::Ordering::Release);
+        samples.refusals_since = 0;
+        QUEUE_FILTER_NS_PER_UNIT.store(batch.0.mean().to_bits(), std::sync::atomic::Ordering::Release);
         Some(budget)
     };
-    let Some(published) = published else { return reform_whole(&mut samples) };
-    // The batch in force is too small to test against, or its time share
-    // came from the other source: form it again from all samples so far.
-    if samples.reference.0.n < 2 || samples.reference.1.n < 2 || samples.measured_share != Some(measured_share) {
-        return reform_whole(&mut samples).or(Some(published));
+    let whole = (samples.reference.0.merged(&samples.since.0), samples.reference.1.merged(&samples.since.1));
+    let Some(published) = published else { return adopt(&mut samples, whole) };
+    // Its time share came from the other source: form it again from all
+    // samples so far.
+    if samples.measured_share != Some(measured_share) {
+        return adopt(&mut samples, whole).or(Some(published));
+    }
+    // The batch in force carries no standard error yet: the samples since
+    // join it, and the budget stays (rebuilding on every sample of a tiny
+    // batch would cost a full solve each).
+    if samples.reference.0.centered().is_none() || samples.reference.1.centered().is_none() {
+        samples.reference = whole;
+        samples.since = (Moments::EMPTY, Moments::EMPTY);
+        return Some(published);
     }
     let Ok(z2) = mm_core::joint::statistics::chi_squared_quantile(confidence, 1) else { return Some(published) };
     let z = z2.sqrt();
-    let refuted = samples.reference.0.refuted_by(&samples.since.0, z).unwrap_or(false)
-        || samples.reference.1.refuted_by(&samples.since.1, z).unwrap_or(false);
-    if !refuted {
+    let (reference, since) = (samples.reference, samples.since);
+    let unsafe_now = (since.1.n > 0 && since.1.min < published.states as f64)
+        || reference.0.exceeded_by(&since.0, z).unwrap_or(false);
+    let too_tight = samples.refusals_since > 0
+        && (reference.1.exceeded_by(&since.1, z).unwrap_or(false)
+            || since.0.exceeded_by(&reference.0, z).unwrap_or(false));
+    if !(unsafe_now || too_tight) {
         return Some(published);
     }
-    let since = samples.since;
-    let Some(budget) = form(&since) else { return Some(published) };
-    samples.reference = since;
-    samples.since = (Moments::EMPTY, Moments::EMPTY);
-    samples.measured_share = Some(measured_share);
-    QUEUE_FILTER_NS_PER_UNIT.store(since.0.mean.to_bits(), std::sync::atomic::Ordering::Release);
-    Some(budget)
+    // Formed from the samples since when they carry a standard error for
+    // both measurements, else from the whole batch (a memory drop right
+    // after the last budget), so the new reference can be tested against.
+    let batch = if since.0.centered().is_some() && since.1.centered().is_some() { since } else { whole };
+    adopt(&mut samples, batch).or(Some(published))
 }
 
 /// Start once during initialization, before the numerical allocation path.
@@ -956,40 +1034,65 @@ fn mount_path(field: &str) -> PathBuf {
 mod queue_filter_budget_tests {
     use super::Moments;
 
-    /// A deterministic stationary sequence: a fixed mean with bounded noise.
-    fn batch(mean: f64, n: u64, phase: u64) -> Moments {
+    /// A deterministic AR(1) series about 100: x_t = 100 + d_t,
+    /// d_t = φ d_{t−1} + ε_t, ε the sum of twelve LCG uniforms less six.
+    fn ar(phi: f64, n: usize) -> Vec<f64> {
+        let (mut state, mut deviation) = (12345u64, 0.0);
+        (0..n).map(|_| {
+            let mut sum = 0.0;
+            for _ in 0..12 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                sum += (state >> 11) as f64 / (1u64 << 53) as f64;
+            }
+            deviation = phi * deviation + (sum - 6.0);
+            100.0 + deviation
+        }).collect()
+    }
+
+    fn batch(values: &[f64]) -> Moments {
         let mut moments = Moments::EMPTY;
-        for i in 0..n {
-            let noise = (((i + phase) * 7919) % 101) as f64 / 100.0 - 0.5;
-            moments.push(mean + noise);
-        }
+        values.iter().for_each(|value| moments.push(*value));
         moments
     }
 
+    /// Stationary series, independent or strongly autocorrelated: a growing
+    /// batch after a reference of 200 is found significantly above it no
+    /// more often than the one-sided level of z (0.005 at z = 2.576).
     #[test]
-    fn stationary_batches_do_not_refute_the_reference() {
+    fn autocorrelated_stationary_batches_rarely_exceed_the_reference() {
         let z = 2.576;
-        let reference = batch(100.0, 20, 0);
-        for phase in 0..50 {
-            for n in 2..40 {
-                assert_eq!(reference.refuted_by(&batch(100.0, n, phase), z), Some(false), "phase {phase}, n {n}");
+        for phi in [0.0, 0.9, 0.99] {
+            let series = ar(phi, 20_000);
+            let (mut checks, mut exceeded) = (0u32, 0u32);
+            for start in (0..19_000).step_by(500) {
+                let reference = batch(&series[start..start + 200]);
+                let mut later = Moments::EMPTY;
+                for value in &series[start + 200..start + 1000] {
+                    later.push(*value);
+                    if let Some(found) = reference.exceeded_by(&later, z) {
+                        checks += 1;
+                        exceeded += u32::from(found);
+                    }
+                }
             }
+            assert!(f64::from(exceeded) <= 0.005 * f64::from(checks), "phi {phi}: {exceeded} of {checks}");
         }
     }
 
     #[test]
-    fn a_moved_mean_refutes_and_merging_keeps_the_moments() {
+    fn a_risen_mean_exceeds_and_merging_keeps_the_moments() {
         let z = 2.576;
-        let reference = batch(100.0, 20, 0);
-        assert_eq!(reference.refuted_by(&batch(110.0, 20, 3), z), Some(true));
-        assert_eq!(reference.refuted_by(&batch(110.0, 1, 3), z), None);
-        let (a, b) = (batch(100.0, 7, 1), batch(100.0, 9, 8));
-        let mut whole = Moments::EMPTY;
-        for i in 0..7 { whole.push(100.0 + (((i + 1) * 7919) % 101) as f64 / 100.0 - 0.5); }
-        for i in 0..9 { whole.push(100.0 + (((i + 8) * 7919) % 101) as f64 / 100.0 - 0.5); }
-        let merged = a.merged(&b);
+        let series = ar(0.0, 100);
+        let reference = batch(&series[..50]);
+        let risen: Vec<f64> = series[50..].iter().map(|value| value + 10.0).collect();
+        assert_eq!(reference.exceeded_by(&batch(&risen), z), Some(true));
+        assert_eq!(batch(&risen).exceeded_by(&reference, z), Some(false));
+        assert_eq!(reference.exceeded_by(&batch(&risen[..2]), z), None);
+        let series = ar(0.9, 16);
+        let (merged, whole) = (batch(&series[..7]).merged(&batch(&series[7..])), batch(&series));
         assert_eq!(merged.n, whole.n);
-        assert!((merged.mean - whole.mean).abs() < 1e-9 && (merged.m2 - whole.m2).abs() < 1e-6);
+        assert!((merged.mean() - whole.mean()).abs() < 1e-9);
+        assert!((merged.autocorrelation().unwrap() - whole.autocorrelation().unwrap()).abs() < 1e-9);
         assert_eq!(merged.min, whole.min);
     }
 }

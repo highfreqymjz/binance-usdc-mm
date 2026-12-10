@@ -748,6 +748,10 @@ struct Dependencies {
     /// The touch counts since those behind the solver's model refute its
     /// touch laws; this holds the evidence they were refuted against.
     touch_due: Option<super::learner::TouchEvidence>,
+    /// The installed model has no queue filter budget (#819: every queue
+    /// law Unknown, no quote) while this host can measure one now (memory
+    /// headroom observed, a time share left): a pass forms it.
+    queue_filter_budget_due: bool,
     /// The operating constraint prices (multipliers).
     constraints: Option<mm_core::control::reward::OperatingConstraints>,
 }
@@ -769,6 +773,9 @@ impl Dependencies {
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
             execution: learning.control.execution_inputs(state),
             touch_due,
+            queue_filter_budget_due: state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
+                && super::resource_pressure::memory_for_queue_filter().is_some()
+                && super::resource_pressure::queue_filter_share_ns(crate::runlog::apply_besides_queue_filter_p99_ns()).is_some(),
             constraints: learning.control.constraints().cloned(),
         })
     }
@@ -781,6 +788,9 @@ impl Dependencies {
             (self.model_available != later.model_available, "model_availability"),
             (self.execution != later.execution, "execution_statistics"),
             (self.touch_due != later.touch_due, "touch_law_refuted"),
+            // Only becoming due asks for a pass; the budget installed (no
+            // longer due) changes nothing the pass would rebuild.
+            (!self.queue_filter_budget_due && later.queue_filter_budget_due, "queue_filter_budget"),
             (self.constraints != later.constraints, "constraint_prices"),
         ].into_iter().find_map(|(differs, name)| differs.then_some(name))
     }
