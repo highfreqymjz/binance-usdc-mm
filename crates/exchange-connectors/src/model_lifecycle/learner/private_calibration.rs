@@ -3297,31 +3297,39 @@ mod forgetting_member_tests {
         assert!(service.retained_weight(condition) >= 2.0 - 1e-9, "{}", service.retained_weight(condition));
     }
 
-    /// A member that stops answering does not hold the block: share B
-    /// answers 5 times and never again; share A answers once a second
-    /// while its rejection rate switches between 0.1 and 0.9 every 300
-    /// answers. B's ceiling ln(5)/t would drive η towards "never forget"
-    /// if it applied in B's absence; it applies only when B discounts.
+    /// A member that stops answering has no effect on the block: share B
+    /// answers 5 times and never again; share A answers once a second while
+    /// its rejection rate switches between 0.1 and 0.9 every 300 answers.
+    /// η along A's answers is the same, bit for bit, whether B stays
+    /// registered or is retired after its last answer: B's ceiling applies
+    /// only when B itself discounts, so A tracks its switches alone.
     #[test]
     fn a_member_that_stops_answering_does_not_hold_the_block() {
-        let mut a = Information::default();
-        let mut b = Information::default();
-        let mut forgetting = Forgetting::default();
-        let mut at = 0;
-        for k in 0..5 {
-            bernoulli(&mut b, &mut forgetting, 1, at, k % 2 == 0);
-            at += SECOND;
-        }
-        let answers = 1200u64;
-        for k in 0..answers {
-            let high = (k / 300) % 2 == 1;
-            // Rate 0.1 or 0.9 as a fixed pattern of ten.
-            let outcome = if high { k % 10 != 0 } else { k % 10 == 0 };
-            bernoulli(&mut a, &mut forgetting, 0, at, outcome);
-            at += SECOND;
-        }
-        let stale_ceiling = 5.0_f64.ln() / (answers as f64);
-        assert!(forgetting.per_second() > stale_ceiling, "{} ≤ {stale_ceiling}", forgetting.per_second());
-        assert_eq!(b.labels(), 5);
+        let trace = |retire_b: bool| -> Vec<u64> {
+            let mut a = Information::default();
+            let mut b = Information::default();
+            let mut forgetting = Forgetting::default();
+            let mut at = 0;
+            for k in 0..5 {
+                bernoulli(&mut b, &mut forgetting, 1, at, k % 2 == 0);
+                at += SECOND;
+            }
+            if retire_b {
+                forgetting.retire(1);
+            }
+            let mut out = Vec::new();
+            for k in 0..1200u64 {
+                let high = (k / 300) % 2 == 1;
+                // Rate 0.1 or 0.9 as a fixed pattern of ten.
+                let outcome = if high { k % 10 != 0 } else { k % 10 == 0 };
+                bernoulli(&mut a, &mut forgetting, 0, at, outcome);
+                out.push(forgetting.per_second().to_bits());
+                at += SECOND;
+            }
+            out
+        };
+        let (registered, retired) = (trace(false), trace(true));
+        assert_eq!(registered, retired);
+        assert!(registered.iter().any(|&bits| f64::from_bits(bits) > 0.0), "A's switches move η");
     }
 }
