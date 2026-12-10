@@ -549,6 +549,7 @@ mod tests {
         let mut rows = JointRows {
             row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(),
             reward: Vec::new(), components: Vec::new(), price_increment: None, stopped: Vec::new(), status,
+            tilt_response: None,
         };
         for (row, &value) in entries.iter().zip(reward) {
             let mut departure = 0.0;
