@@ -1238,11 +1238,16 @@ impl OwnPrices {
 struct Obligations<'a> {
     base: &'a BTreeMap<u64, OwnDisplay>,
     overlay: &'a [(u64, OwnDisplay)],
+    /// What of each order in `overlay` certainly shows on the book once the
+    /// plan is prepared (the lower bound of `OwnDisplayedIndex`;
+    /// `State::certain_display`): nothing of a post, an amended order by
+    /// its amendment.
+    certain: &'a [(u64, Option<OwnDisplay>)],
 }
 
 impl<'a> Obligations<'a> {
     fn of(base: &'a BTreeMap<u64, OwnDisplay>) -> Self {
-        Self { base, overlay: &[] }
+        Self { base, overlay: &[], certain: &[] }
     }
 
     fn iter(self) -> impl Iterator<Item = (u64, &'a OwnDisplay)> {
@@ -1267,7 +1272,6 @@ struct MarketInputs {
     model: Arc<Model>,
     book: crate::facts::Book,
     own_displayed: Arc<BTreeMap<(i64, i64), i128>>,
-    own_certain: Arc<BTreeMap<(i64, i64), i128>>,
     reference_imbalance: Option<f64>,
     gap: bool,
 }
@@ -1277,7 +1281,6 @@ impl MarketInputs {
         Arc::ptr_eq(&self.model, &other.model)
             && self.book.shares_queue_depth(&other.book)
             && Arc::ptr_eq(&self.own_displayed, &other.own_displayed)
-            && Arc::ptr_eq(&self.own_certain, &other.own_certain)
             && self.reference_imbalance.map(f64::to_bits) == other.reference_imbalance.map(f64::to_bits)
             && self.gap == other.gap
     }
@@ -1295,6 +1298,14 @@ impl MarketInputs {
 ///   placement or of an order being cancelled.
 /// A level where the two differ is ambiguous: the public book there mixes
 /// own and external quantity in a way nothing observed separates.
+///
+/// The model-support gate (live decision, send boundary, control inputs)
+/// requires the market in the support under both bounds. The market
+/// covariates read the upper bound and are not censored: the effect of a
+/// command in flight is represented by the kernel's phase laws, and the
+/// control cut subtracts only the quantity confirmed on the book, so a
+/// command in flight never stops a decision. Learning, which never acts,
+/// censors the ambiguous levels (`State::own_display_ambiguous`).
 #[derive(Debug, Clone, Default)]
 struct OwnDisplayedIndex {
     orders: imbl::OrdMap<u64, OwnDisplay>,
@@ -2493,24 +2504,37 @@ impl State {
     }
 
     /// What of an own order certainly shows on the venue's book (the lower
-    /// bound of `OwnDisplayedIndex`): a confirmed order with no command
-    /// pending, in full at its price; with an amendment pending, its
-    /// confirmed size at its confirmed (previous) price; nothing while its
-    /// placement is unconfirmed or a cancel is pending.
-    fn own_certain_contribution(&self, id: u64) -> Result<Option<OwnDisplay>> {
-        let Some(managed) = self.orders.get(&id).filter(|managed| !managed.order.terminal) else {
-            return Ok(None);
-        };
+    /// bound of `OwnDisplayedIndex`), with its unresolved amendment `amend`
+    /// (new price, previous price; atoms):
+    /// - confirmed, no command pending: in full at its price;
+    /// - an amendment pending that changes the price: nothing (the venue may
+    ///   already have moved it, the old price no longer holding it);
+    /// - one that keeps the price: min(total, new total) − filled there;
+    /// - a placement unconfirmed or a cancel pending: nothing.
+    fn certain_display(managed: &ManagedOrder, amend: Option<(i64, i64)>) -> Result<Option<OwnDisplay>> {
         let order = &managed.order;
+        if order.terminal {
+            return Ok(None);
+        }
         match order.pending {
             Pending::None => Self::display_of(managed, None),
-            Pending::Amend { .. } | Pending::UnknownAmend { .. } => {
-                let (_, previous) = self.pending_amend_prices(id, managed)?.ok_or("unresolved amend lacks price evidence")?;
-                let size = i128::from(order.total.checked_sub(order.filled).ok_or("own remaining quantity overflow")?);
+            Pending::Amend { new_total } | Pending::UnknownAmend { new_total } => {
+                let (new, previous) = amend.ok_or("unresolved amend lacks price evidence")?;
+                if new != previous {
+                    return Ok(None);
+                }
+                let size = i128::from(order.total.min(new_total).checked_sub(order.filled).ok_or("own remaining quantity overflow")?);
                 Ok((size > 0).then_some(OwnDisplay { side: order.side, prices: OwnPrices::one(previous), size }))
             }
             Pending::Place | Pending::UnknownPlace | Pending::Cancel | Pending::UnknownCancel => Ok(None),
         }
+    }
+
+    fn own_certain_contribution(&self, id: u64) -> Result<Option<OwnDisplay>> {
+        let Some(managed) = self.orders.get(&id).filter(|managed| !managed.order.terminal) else {
+            return Ok(None);
+        };
+        Self::certain_display(managed, self.pending_amend_prices(id, managed)?)
     }
 
     /// An order's unresolved amendment: its new price and the previous
@@ -3468,8 +3492,9 @@ impl State {
         let account = self.control_account_cut(now)?;
         let risk = self.risk_cut(now);
         let mut overlay = Vec::with_capacity(self.config.maximum_commands);
+        let mut certain = Vec::with_capacity(self.config.maximum_commands);
         let mut work = usize::MAX;
-        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, &mut overlay, &mut work)
+        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, (&mut overlay, &mut certain), &mut work)
     }
     /// Every new command occupies a pending record, including commands that
     /// will wait for an acknowledgement before activation.
@@ -3809,7 +3834,6 @@ impl State {
         let inputs = MarketInputs {
             reference_imbalance: self.reference_imbalance(self.clock_ns, model.support.maximum_market_age_ns),
             own_displayed: self.own_displayed_index()?.totals.clone(),
-            own_certain: self.own_displayed_index()?.certain.clone(),
             book: self.book.clone(),
             gap: self.has_model_input_gap(),
             model,
@@ -3826,7 +3850,7 @@ impl State {
         } else if inputs.gap {
             market.degrade("identified public history gap");
         } else {
-            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, &inputs.own_certain, inputs.reference_imbalance)?;
+            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, inputs.reference_imbalance)?;
         }
         self.market_inputs = Some(inputs);
         Ok(())
@@ -3911,7 +3935,7 @@ impl State {
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
-    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64, overlay: &[(u64, OwnDisplay)]) -> Result<()> {
+    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
         let support = &model.support;
         let (kind, lots) = match action {
             Action::Post { lots, .. } => ("post", *lots),
@@ -3929,8 +3953,10 @@ impl State {
             return Err("reference market ticker outside the model freshness".into());
         }
         // Both bounds of the own part of the book (§4.3): the market is in
-        // the support only if it is whichever way the ambiguous levels go.
-        for touch in [self.external_touch_with(overlay)?, self.external_touch_certain()?] {
+        // the support only if it is whichever way the unconfirmed own
+        // orders show (with a prepared plan's orders over the index).
+        let (overlay, certain) = obligations.map_or((&[][..], &[][..]), |obligations| (obligations.overlay, obligations.certain));
+        for touch in [self.external_touch_with(overlay)?, self.external_touch_certain(certain)?] {
             let spread = touch.spread_ticks();
             if spread < support.minimum_spread_ticks || spread > support.maximum_spread_ticks {
                 return Err("OutOfDomain: spread outside the model support".into());
@@ -3968,14 +3994,31 @@ impl State {
         self.external_touch_with(&[])
     }
 
+
     /// The external touch with only the own quantity that certainly shows
-    /// removed (the lower bound of `OwnDisplayedIndex`). A prepared plan
-    /// changes nothing of it: a post is not on the book before the venue
-    /// confirms it, and an amended order shows at its confirmed price.
-    fn external_touch_certain(&self) -> Result<Touch> {
+    /// removed (the lower bound of `OwnDisplayedIndex`), with a prepared
+    /// plan's orders (`certain`, by order id) in place of the index's: a
+    /// post shows nothing before the venue confirms it, an amended order
+    /// what its amendment leaves certain (`State::certain_display`).
+    fn external_touch_certain(&self, certain: &[(u64, Option<OwnDisplay>)]) -> Result<Touch> {
         let units = self.config.contract.units();
         let mark = self.official_mark.as_ref().ok_or("official mark evidence missing")?;
-        Touch::of_book(&self.book, self.own_displayed_certain()?, mark, units.tick, units.lot)
+        let index = self.own_displayed_index()?;
+        let at = |display: &OwnDisplay, side: i64, price: i64| -> i128 {
+            if display.side == side && display.prices.iter().any(|own| own == price) { display.size } else { 0 }
+        };
+        Touch::of_book_with(&self.book, |side, price| {
+            let mut own = index.certain.get(&(side, price)).copied().unwrap_or(0);
+            for (id, display) in certain {
+                if let Some(shown) = index.certain_orders.get(id) {
+                    own -= at(shown, side, price);
+                }
+                if let Some(display) = display {
+                    own += at(display, side, price);
+                }
+            }
+            own
+        }, mark, units.tick, units.lot)
     }
 
     /// The external touch with the obligations of a prepared plan's orders
@@ -4050,7 +4093,7 @@ impl State {
         }
         let support = &model.support;
         let touch = self.external_touch()?;
-        for touch in [&touch, &self.external_touch_certain()?] {
+        for touch in [&touch, &self.external_touch_certain(&[])?] {
             let spread = touch.spread_ticks();
             if spread < support.minimum_spread_ticks
                 || spread > support.maximum_spread_ticks
@@ -4429,12 +4472,18 @@ impl State {
             // The legal domain's candidate-independent parts, once per
             // decision (`check_live_plan`).
             let risk = self.risk_cut(now_ns);
-            let overlay = std::cell::RefCell::new(Vec::with_capacity(self.config.maximum_commands));
+            let overlay = std::cell::RefCell::new((
+                Vec::with_capacity(self.config.maximum_commands), Vec::with_capacity(self.config.maximum_commands),
+            ));
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
-                |plan, review_ns, work| self.check_live_plan(
-                    plan, now_ns, review_ns, model, &account.obligations, &risk, &mut overlay.borrow_mut(), work,
-                ),
+                |plan, review_ns, work| {
+                    let mut buffers = overlay.borrow_mut();
+                    let (overlay, certain) = &mut *buffers;
+                    self.check_live_plan(
+                        plan, now_ns, review_ns, model, &account.obligations, &risk, (overlay, certain), work,
+                    )
+                },
             )?;
             (decision, working_cut)
         };
@@ -5250,7 +5299,7 @@ impl State {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
             let model = model.ok_or("OutOfDomain: no model declares a support")?;
-            self.support_gate(model, action, now_ns, obligations.map_or(&[][..], |obligations| obligations.overlay))?;
+            self.support_gate(model, action, now_ns, obligations)?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
@@ -5558,7 +5607,8 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     fn check_live_plan(
         &self, plan: &Plan, now: u64, expires_ns: u64, model: &Model,
-        base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>, overlay: &mut Vec<(u64, OwnDisplay)>,
+        base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>,
+        (overlay, certain): (&mut Vec<(u64, OwnDisplay)>, &mut Vec<(u64, Option<OwnDisplay>)>),
         work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<()> {
         if plan.commands.is_empty() {
@@ -5567,6 +5617,7 @@ impl State {
         self.check_economic_sides(plan)?;
         self.validate_plan_prefix(plan, now, expires_ns)?;
         overlay.clear();
+        certain.clear();
         let mut active = self.active_orders().len();
         let mut maker = false;
         for command in &plan.commands {
@@ -5600,12 +5651,13 @@ impl State {
             maker = true;
             let display = Self::display_of(&order, amend)?.ok_or("an activated order holds no obligation")?;
             overlay.push((id, display));
+            certain.push((id, Self::certain_display(&order, amend)?));
         }
         if !maker {
             return Ok(());
         }
         let risk = risk.as_ref().map_err(Clone::clone)?;
-        let obligations = Obligations { base, overlay };
+        let obligations = Obligations { base, overlay, certain };
         let makers = plan.commands.iter()
             .filter(|command| matches!(command.action, Action::Post { .. } | Action::Amend { .. }))
             .count();
@@ -5747,6 +5799,8 @@ impl State {
             }
             Action::Cancel { key } => {
                 *self.orders.get_mut(&key.id).ok_or("unknown cancel order")? = order;
+                // The lower bound of the own book drops a cancelled order.
+                self.refresh_own_displayed(key.id);
             }
             Action::Reduce { .. } => {
                 self.orders.insert(intent.command.id, order);
@@ -9730,6 +9784,53 @@ impl DecodedWalEvents {
 mod obligation_view_tests {
     use super::*;
 
+    /// The two bounds of an own order's part of the public book (§4.3) and
+    /// whether its level is ambiguous, in the five states it can be in: a
+    /// buy of 3 lots at 100 (atoms; lot 1), 1 filled.
+    #[test]
+    fn own_book_bounds_in_each_order_state() {
+        let order = |pending: Option<Pending>| {
+            let mut order = Order::new(1, 3).unwrap();
+            if let Some(pending) = pending {
+                order.reconcile(3, 0, false).unwrap();
+                order.fill(1, 1).unwrap();
+                if pending != Pending::None {
+                    order.begin(pending).unwrap();
+                }
+            } else {
+                order.fill(1, 1).unwrap();
+            }
+            ManagedOrder { order, generation: 1, price: 100, reduce_only: false }
+        };
+        let at = |price: i64, size: i128| Some(OwnDisplay { side: 1, prices: OwnPrices::one(price), size });
+        let bounds = |managed: &ManagedOrder, amend| {
+            (State::display_of(managed, amend).unwrap(), State::certain_display(managed, amend).unwrap())
+        };
+        // Confirmed, nothing pending: both bounds the 2 remaining at 100.
+        assert_eq!(bounds(&order(Some(Pending::None)), None), (at(100, 2), at(100, 2)));
+        // Placement unconfirmed: it may show (upper) or not (lower).
+        assert_eq!(bounds(&order(None), None), (at(100, 2), None));
+        // Cancel in flight: the venue may already have removed it.
+        assert_eq!(bounds(&order(Some(Pending::Cancel)), None), (at(100, 2), None));
+        // Amended to 101 (price change): either price above, neither below.
+        let mut moved = order(Some(Pending::Amend { new_total: 3 }));
+        moved.price = 101;
+        let (upper, lower) = bounds(&moved, Some((101, 100)));
+        let mut both = OwnPrices::one(100);
+        both.insert(101).unwrap();
+        assert_eq!(upper, Some(OwnDisplay { side: 1, prices: both, size: 2 }));
+        assert_eq!(lower, None);
+        // Amended to 2 lots at the same price: max(3, 2) − 1 may show,
+        // min(3, 2) − 1 certainly does.
+        let resized = order(Some(Pending::Amend { new_total: 2 }));
+        assert_eq!(bounds(&resized, Some((100, 100))), (at(100, 2), at(100, 1)));
+        // Ambiguous wherever the bounds differ: all but the confirmed order.
+        for (managed, amend) in [(order(None), None), (order(Some(Pending::Cancel)), None), (moved, Some((101, 100))), (resized, Some((100, 100)))] {
+            let (upper, lower) = bounds(&managed, amend);
+            assert_ne!(upper, lower);
+        }
+    }
+
     /// An obligation's prices are a set, ascending, of at most three: its
     /// own and an unresolved amendment's new and previous.
     #[test]
@@ -9750,7 +9851,7 @@ mod obligation_view_tests {
         let display = |side, price, size| OwnDisplay { side, prices: OwnPrices::one(price), size };
         let base = BTreeMap::from([(1, display(1, 100, 2)), (2, display(-1, 102, 1))]);
         let overlay = [(2, display(-1, 103, 3)), (7, display(1, 99, 1))];
-        let view = Obligations { base: &base, overlay: &overlay };
+        let view = Obligations { base: &base, overlay: &overlay, certain: &[] };
         let read: Vec<_> = view.iter().map(|(id, display)| (id, *display)).collect();
         assert_eq!(read, vec![(1, display(1, 100, 2)), (2, display(-1, 103, 3)), (7, display(1, 99, 1))]);
         assert_eq!(view.len(), 3);

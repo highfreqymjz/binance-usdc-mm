@@ -78,29 +78,14 @@ impl MarketState {
         Ok(())
     }
     /// Refresh the covariates from the canonical book without own displayed
-    /// quantities, in both bounds of the own part of the book
-    /// (`own_displayed` upper, `own_certain` lower; final design §4.3). A
-    /// book that cannot supply them, or whose covariates differ between
-    /// the bounds (a level mixes own and external quantity ambiguously),
-    /// degrades the state: the covariate is censored, never guessed.
+    /// quantities. A book that cannot supply them degrades the state.
     pub fn observe_book(
         &mut self,
         law: &MarketLaw,
         book: &Book,
         own_displayed: &BTreeMap<(i64, i64), i128>,
-        own_certain: &BTreeMap<(i64, i64), i128>,
         reference_imbalance: Option<f64>,
     ) -> Result<()> {
-        if own_displayed != own_certain {
-            for feature in &law.features {
-                if let MarketFeature::DepthImbalance { levels } = feature
-                    && depth_imbalance(book, *levels, own_displayed)? != depth_imbalance(book, *levels, own_certain)?
-                {
-                    self.degraded = Some("depth imbalance ambiguous: an own order's presence on the book is unconfirmed".into());
-                    return Ok(());
-                }
-            }
-        }
         self.observe_book_frontier(law, book, own_displayed, reference_imbalance).map(|_| ())
     }
 

@@ -235,11 +235,10 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
 
     // External displayed lots at each best level: the public level less
     // the own resting quantity displayed there, whole lots rounded up as
-    // the touch depth law counts them (None without coverage). A level
-    // holding an own order whose presence on the book is unconfirmed (its
-    // placement, cancel or amendment unanswered) mixes own and external
-    // quantity ambiguously (final design §4.3, the two bounds of
-    // `State::own_displayed_bounds`/`own_displayed_certain`): untracked.
+    // the touch depth law counts them (None without coverage). Only the
+    // quantity confirmed on the book is subtracted: the effect of a command
+    // in flight (a placement, cancel or amendment unanswered) is
+    // represented by its phase law (final design §4.3).
     let touch_lots = match cut.economic_bbo {
         Some(quote) if cut.lot_atoms > 0 && cut.book.invalid.is_none() => {
             [(1_i8, quote.bid), (-1_i8, quote.ask)].map(|(sign, price)| {
@@ -249,9 +248,6 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
                 } else {
                     (price <= coverage.ask_ceiling).then(|| cut.book.asks.get(&price).copied().unwrap_or(0))?
                 };
-                if ambiguous_own_level(cut, sign, price) {
-                    return None;
-                }
                 let own_lots: i64 = cut.orders.iter()
                     .filter(|order| order.resting && order.side == sign && order.price_ticks.checked_mul(cut.tick_atoms) == Some(price))
                     .map(|order| order.remaining_lots.max(0))
@@ -345,16 +341,6 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
 }
 
 
-/// Whether the public level (side `sign`, `price` atoms) holds an own order
-/// whose presence on the venue's book is unconfirmed: a placement, cancel
-/// or amendment unanswered. Its own part lies between the two bounds of
-/// the Core's index (§4.3), so the external quantity there is not known.
-fn ambiguous_own_level(cut: &ControlInputs<'_>, sign: i8, price: i64) -> bool {
-    cut.orders.iter().any(|order| order.side == sign && order.remaining_lots > 0
-        && (!order.resting || order.command_pending)
-        && order.price_ticks.checked_mul(cut.tick_atoms) == Some(price))
-}
-
 /// The displayed level at each side's own price behind the best
 /// (`State::own_level_price`): the covered public level there less the own
 /// resting quantity displayed at it, whole lots rounded up as at the best
@@ -373,9 +359,6 @@ fn track_own_levels(cut: &ControlInputs<'_>, initial: &mut joint_fill::State) ->
             let price = price_ticks.checked_mul(cut.tick_atoms).ok_or("own level price overflow")?;
             let behind = if sign > 0 { price < quote.bid && price >= coverage.bid_floor } else { price > quote.ask && price <= coverage.ask_ceiling };
             if !behind {
-                continue;
-            }
-            if ambiguous_own_level(cut, sign, price) {
                 continue;
             }
             let level = if sign > 0 { cut.book.bids.get(&price) } else { cut.book.asks.get(&price) }.copied().unwrap_or(0);
