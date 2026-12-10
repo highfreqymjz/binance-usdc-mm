@@ -3563,6 +3563,48 @@ mod forgetting_member_tests {
         assert_eq!((status.switches, status.split), (0, false), "{status:?}");
     }
 
+    /// splitmix64: a fixed pseudo-random sequence, the same as the offline
+    /// check's (`eta-gain/split_seeded.py`).
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn uniform(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 * (-53f64).exp2()
+        }
+    }
+
+    /// No switching back and forth on pseudo-random answers either: B
+    /// answers five times at the start, A's rate switches between 0.1 and
+    /// 0.9 every 300 answers, outcomes drawn by seeds 0..20. Offline the
+    /// split's publication changed at most three times in any of them
+    /// (none in 18 of the 20); a shared η compared at the shared η's memory
+    /// changed it up to 1019 times on such sequences.
+    #[test]
+    fn seeded_sequences_do_not_switch_back_and_forth() {
+        for seed in 0..20u64 {
+            let mut draw = SplitMix(seed);
+            let mut a = Information::default();
+            let mut b = Information::default();
+            let mut forgetting = Forgetting::default();
+            let mut at = 0;
+            for _ in 0..5 {
+                bernoulli(&mut b, &mut forgetting, 1, at, draw.uniform() < 0.5);
+                at += SECOND;
+            }
+            for k in 0..20_000u64 {
+                let rate = if (k / 300) % 2 == 0 { 0.1 } else { 0.9 };
+                bernoulli(&mut a, &mut forgetting, 0, at, draw.uniform() < rate);
+                at += SECOND;
+            }
+            let switches = forgetting.status().switches;
+            assert!(switches <= 3, "seed {seed}: {switches} switches");
+        }
+    }
+
     /// The block splits on evidence (§6.3): share A answers once a second
     /// while its rejection rate switches between 0.1 and 0.9 every 300
     /// answers; share B answers once every 3000 of A's. B's identifiability
@@ -3615,7 +3657,7 @@ mod forgetting_member_tests {
         let (published, shared, mut forgetting, mut a, mut at, b_least, split) = run(true);
         let status = forgetting.status();
         // Offline on this sequence: the split published for 83% of A's labels.
-        assert!(split > 0.5, "{split} {status:?}");
+        assert!(split > 0.75, "{split} {status:?}");
         assert_eq!((status.fast_members, status.slow_members), (1, 1));
         assert!(status.per_second[mm_core::learning::FAST] > status.per_second[SHARED]);
         // A's published loss is near its loss without B, far from the shared one.
