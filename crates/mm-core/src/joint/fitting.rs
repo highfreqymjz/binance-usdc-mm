@@ -133,9 +133,11 @@ pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
         });
         lower = *e;
     }
-    // Geometric tail on q - tail_start: success = 1 / (1 + mean excess),
-    // with the same half-count smoothing.
-    let success = ((tail_n + 0.5) / (tail_n + 0.5 + tail_excess)).clamp(1e-6, 1.0 - 1e-9);
+    // Geometric tail on q - tail_start: the Jeffreys posterior mean of the
+    // success, (n + 1/2)/(n + excess + 1), strictly inside (0, 1): without
+    // any excess seen, 1 - s = 1/2/(n + 1), the order of the observed
+    // frequency, so a quantity beyond the largest seen keeps its mass.
+    let success = (tail_n + 0.5) / (tail_n + tail_excess + 1.0);
     let law = MarkLaw {
         bins,
         tail_start,
@@ -192,7 +194,7 @@ pub fn mark_edges_family(quantities: &[i64]) -> Result<Vec<Vec<i64>>> {
             n += count;
             excess += count * (quantity - start) as f64;
         }
-        let success = ((n + 0.5) / (n + 0.5 + excess)).min(1.0_f64.next_down());
+        let success = (n + 0.5) / (n + excess + 1.0);
         let geometric = if n > 0.0 { n * success.ln() + excess * (-success).ln_1p() } else { 0.0 };
         if n > 0.0 { n * (n + 0.5).ln() + geometric } else { geometric }
     };
@@ -511,7 +513,7 @@ mod tests {
     /// The fitted mark law states the evidence it rests on: its category
     /// probabilities times `fit_events` are the smoothed counts, and the
     /// tail's successes `fit_tail_events` with the failures they imply are
-    /// the smoothed successes and the excess lots.
+    /// the smoothed successes and the excess lots with the Jeffreys half.
     #[test]
     fn the_mark_law_states_its_fit_events() {
         let quantities = [1, 1, 2, 3, 5, 9, 4];
@@ -523,7 +525,12 @@ mod tests {
         assert!(counts.iter().zip([2.5, 2.5, 3.5]).all(|(count, expected)| (count - expected).abs() < 1e-12));
         assert!((law.fit_tail_events - 3.5).abs() < 1e-12);
         let failures = law.fit_tail_events * (1.0 - law.tail_success) / law.tail_success;
-        assert!((failures - 6.0).abs() < 1e-9);
+        assert!((failures - 6.5).abs() < 1e-9);
+        // Without excess the tail keeps mass beyond the largest quantity:
+        // one tail event at 3, 1 − s = 1/2/2, implied failures 1/2.
+        let law = mark_law(&[1, 2, 2, 3], &[2, 3]).unwrap();
+        assert!((1.0 - law.tail_success - 0.25).abs() < 1e-12);
+        assert!((law.fit_tail_events * (1.0 - law.tail_success) / law.tail_success - 0.5).abs() < 1e-12);
     }
 
     #[test]

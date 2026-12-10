@@ -26,10 +26,11 @@ pub struct MarkLaw {
     pub tail_probability: f64,
     pub tail_success: f64,
     pub tail_offset: i64,
-    /// The effective events the fitted law was estimated from: the
-    /// categories' smoothed counts sum to it (each category's probability
-    /// times it is its count), and the tail's smoothed successes. The
-    /// online estimator's prior holds exactly this evidence
+    /// The effective events the law rests on: the categories' counts sum
+    /// to it (each category's probability times it is its count), and the
+    /// tail's successes — the fit's smoothed counts at its formation, the
+    /// online estimator's discounted masses once it learned the law. A new
+    /// estimator's prior holds exactly this evidence
     /// (`online::ProjectedNaturalGradient::new`).
     pub fit_events: f64,
     pub fit_tail_events: f64,
