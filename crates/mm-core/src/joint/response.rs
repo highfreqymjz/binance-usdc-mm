@@ -198,10 +198,8 @@ pub struct AlignedTradeMark {
     pub total_lots: i64,
     pub ordinary_lots: Option<i64>,
     /// Exchange-millisecond offset of the BBO observation from the print.
-    /// Zero is the same-event state. Missing in older checkpoints, whose
-    /// paired BBO chronology is unknown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_offset_ms: Option<i64>,
+    /// Zero is the same-event state, the only one a mark is retained at.
+    pub event_offset_ms: i64,
     /// Print price minus the pre-event best price on the resting side.
     pub price_offset_ticks: i64,
     pub bid_change_ticks: i64,
@@ -321,7 +319,7 @@ impl JointQuantityImpact {
                     && mark.touch_quantities.is_none_or(|depth| {
                         depth.before.into_iter().chain(depth.after).all(|quantity| quantity > 0)
                     })
-                    && mark.event_offset_ms.is_none_or(|offset| offset == 0)
+                    && mark.event_offset_ms == 0
                     && match (mark.ordinary_lots, self.ordinary_lower_lots) {
                         (None, None) => true,
                         (Some(lots), Some(lower)) => {
@@ -632,7 +630,7 @@ impl PriceResponse {
         let mut totals = Vec::new();
         totals.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: aligned trade support"))?;
         totals.extend(classes.iter().flat_map(|class| class.aligned_marks.iter())
-            .filter(|(mark, _)| mark.event_offset_ms == Some(0) && mark.total_lots >= lower_lots)
+            .filter(|(mark, _)| mark.event_offset_ms == 0 && mark.total_lots >= lower_lots)
             .map(|(mark, _)| mark.total_lots));
         work.charge(totals.len().saturating_mul(totals.len().max(1).ilog2() as usize + 1))?;
         totals.sort_unstable();
@@ -671,7 +669,7 @@ impl PriceResponse {
             let first = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots < total_lots);
             let end = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots <= total_lots);
             for &(mark, weight) in &class.aligned_marks[first..end] {
-                if mark.event_offset_ms != Some(0) {
+                if mark.event_offset_ms != 0 {
                     continue;
                 }
                 let weight = Interval::point(weight);
@@ -1068,7 +1066,7 @@ impl PriceResponse {
             forecast_weight: 0.0, forecast_error_ticks: 0.0, forecast_error_ticks_squared: 0.0,
         };
         let mark = AlignedTradeMark {
-            total_lots: 1, ordinary_lots: Some(1), event_offset_ms: Some(0), price_offset_ticks: 0,
+            total_lots: 1, ordinary_lots: Some(1), event_offset_ms: 0, price_offset_ticks: 0,
             bid_change_ticks: 0, ask_change_ticks: 0, touch_quantities: None,
         };
         let joint = JointQuantityImpact {

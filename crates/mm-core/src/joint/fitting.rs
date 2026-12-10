@@ -3,7 +3,7 @@
 //! its cut, by its consumer; nothing here is held out.
 use super::{
     hawkes::{Channel, EventKind, ExactEvent, Mark, MarkBin, MarkLaw, Parameters},
-    numeric::{Fit, FitOptions, minimize},
+    numeric::{Fit, minimize},
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -72,9 +72,6 @@ pub struct HawkesRequest {
     /// Ascending mark-quantity bin edges (lots) of the empirical mark law;
     /// quantities from the last edge on form its geometric tail.
     pub mark_edges: Vec<i64>,
-    /// Baseline cap as a multiple of the highest empirical channel rate.
-    pub cap_multiple: f64,
-    pub options: FitOptions,
     /// Recording time resolution delta in seconds (timestamp granularity).
     pub time_resolution: f64,
     /// Number of baseline covariates (queue-reactive baseline
@@ -97,9 +94,6 @@ pub struct HawkesFit {
     /// Poisson law the fitted law is tested against prospectively.
     pub poisson_rates: Vec<f64>,
     pub note: String,
-}
-fn logit(p: f64) -> f64 {
-    (p / (1.0 - p)).ln()
 }
 /// The mark law of `quantities` on the bins `edges` define: Jeffreys
 /// smoothed bin frequencies and a geometric tail from the last edge.
@@ -294,8 +288,8 @@ fn fit_hawkes_observations(
     between_evaluations: fn(),
 ) -> Result<HawkesFit> {
     let n = request.kinds.len();
-    if n == 0 || request.cap_multiple.is_nan() || request.cap_multiple <= 1.0 {
-        return Err("Hawkes fit needs channels and a cap multiple above 1".into());
+    if n == 0 {
+        return Err("Hawkes fit needs channels".into());
     }
     let (resolution, latency) = (request.time_resolution, request.execution_latency);
     if !(resolution.is_finite() && resolution > 0.0 && latency.is_finite() && latency >= 0.0) {
@@ -388,7 +382,6 @@ fn fit_hawkes_observations(
         return Ok(empty("a channel has fewer than two events"));
     }
     let rates: Vec<f64> = counts.iter().map(|c| *c as f64 / exposure).collect();
-    let cap = rates.iter().cloned().fold(0.0, f64::max) * request.cap_multiple;
     let laws = quantities
         .iter()
         .map(|q| mark_law(q, &request.mark_edges))
@@ -407,8 +400,14 @@ fn fit_hawkes_observations(
         let (low, high) = scale_support[c];
         low * (high / low).powf(super::numeric::sigmoid(y))
     };
-    // x = [w_ck (n·k), ln β, sqrt a_ej (n²), y_c (n)]
+    // x = [w_ck (n·k), ln β, sqrt a_ej (n²), y_c (n), ln cap_c (n)]. Each
+    // channel's baseline cap·sigmoid(w·x) has its cap fitted with the rest:
+    // the likelihood decides it, no multiple of an empirical rate bounds
+    // it. Where the covariates never saturate the sigmoid the cap and the
+    // intercept trade off along a flat direction, which leaves the fitted
+    // law on the observed covariates unchanged.
     let wn = n * k;
+    let caps = wn + 1 + n * n + n;
     let decode = |x: &[f64]| -> Result<Parameters> {
         let beta = x[wn].exp();
         if beta > decay_cap {
@@ -426,7 +425,7 @@ fn fit_hawkes_observations(
             channels: (0..n)
                 .map(|c| Channel {
                     kind: request.kinds[c],
-                    cap,
+                    cap: x[caps + c].exp(),
                     weights: x[c * k..(c + 1) * k].to_vec(),
                     mark_scale: scale_at(c, x[wn + 1 + n * n + c]),
                     marks: laws[c].clone(),
@@ -459,16 +458,21 @@ fn fit_hawkes_observations(
             Ok(acc + nll)
         })
     };
-    let mut start: Vec<f64> = rates
-        .iter()
-        .flat_map(|r| std::iter::once(logit(r / cap)).chain(std::iter::repeat_n(0.0, m)))
-        .collect();
+    // Start every channel at its empirical rate at the sigmoid's centre:
+    // cap 2r, weights zero (the start does not constrain the optimum).
+    let mut start: Vec<f64> = std::iter::repeat_n(0.0, n * k).collect();
     // Start at beta = 1 or half the cap, whichever is smaller.
     start.push((0.5 * decay_cap).ln().min(0.0));
     start.extend(std::iter::repeat_n((0.1 / n as f64).sqrt(), n * n));
     // Start each scale at the geometric midpoint of its observed quantities.
     start.extend(std::iter::repeat_n(0.0, n));
-    let fit = minimize(&start, &request.options, |x| {
+    start.extend(rates.iter().map(|rate| (2.0 * rate).ln()));
+    // The objective sums a term per event, per batch endpoint and per
+    // covariate change: its rounding is at most that many unit roundoffs
+    // of its magnitude (`minimize`).
+    let terms: usize = parts.iter().map(|part| part.events.len() + part.warmup.len() + part.changes.len()).sum::<usize>()
+        + batch_endpoints.map_or(0, |rows| rows.iter().map(Vec::len).sum::<usize>());
+    let fit = minimize(&start, f64::EPSILON * terms.max(1) as f64, |x| {
         between_evaluations();
         nll(&decode(x)?)
     })?;
@@ -545,13 +549,6 @@ mod tests {
                 covariates: vec![],
             }],
             mark_edges: vec![2],
-            cap_multiple: 2.0,
-            options: FitOptions {
-                iterations: 50,
-                initial_step: 0.25,
-                parameter_tolerance: 1e-6,
-                objective_tolerance: 1e-9,
-            },
             time_resolution: 0.001,
             covariates: 0,
             execution_latency: 0.01,
@@ -575,13 +572,6 @@ mod tests {
                 covariates: vec![],
             }],
             mark_edges: vec![2],
-            cap_multiple: 2.0,
-            options: FitOptions {
-                iterations: 10,
-                initial_step: 0.25,
-                parameter_tolerance: 1e-6,
-                objective_tolerance: 1e-6,
-            },
             time_resolution: 0.001,
             covariates: 0,
             execution_latency: 0.01,

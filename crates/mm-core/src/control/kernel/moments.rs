@@ -34,8 +34,11 @@
 //!   ‖Λ⁻¹Σ_{n≥m} Pr(N > n) uₙᶠ‖ ≤ ‖u_mᶠ‖ E[J]/Λ,
 //!   ‖Λ⁻¹Σ_{n≥m} Pr(N > n) wₙᶠ‖ ≤ (‖w_mᶠ‖ E[J] + c‖u_mᶠ‖ E[J(J − 1)]/2)/Λ.
 //!
-//! The value and companion errors are budgeted apart; accumulated rounding
-//! above a budget is Unknown, never a false certificate. A row that is not
+//! No fixed target: the sum is taken until a further step would lower no
+//! error below the rounding already accumulated (every read level's tail
+//! at most its rounding sum), and the value and companion errors reached
+//! — tail plus rounding — are reported apart. Only the work or memory a
+//! solve is refused leaves it Unknown. A row that is not
 //! built, or that reaches one through L or K, has no value. Only the
 //! requested columns are computed.
 
@@ -60,9 +63,6 @@ pub(crate) struct SignedBlock<'a> {
     pub forcing: Option<&'a [Vec<f64>]>,
     pub forcing_companion: Option<&'a [Vec<f64>]>,
     pub seconds: f64,
-    /// Sup-norm budgets of u and of w (in their own units).
-    pub value_budget: f64,
-    pub companion_budget: f64,
     /// Without forcing: the start distribution (row, mass) and the value
     /// columns whose uniformized steps to record (`Trace`).
     pub trace: Option<TraceRequest<'a>>,
@@ -207,8 +207,6 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
         || coupling.row_start.last() != Some(&coupling.column.len()) || coupling.column.iter().any(|&j| j >= n)
         || coupling.value.iter().chain(&coupling.diagonal).any(|v| !v.is_finite())
         || !(block.seconds.is_finite() && block.seconds >= 0.0)
-        || !(block.value_budget.is_finite() && block.value_budget > 0.0)
-        || !(block.companion_budget.is_finite() && block.companion_budget > 0.0)
     {
         return Err("invalid signed block system".into());
     }
@@ -243,9 +241,6 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
         }
         let value_error = 4.0 * EPS * (sup(&value, &available) + s * sup(&fu, &available));
         let companion_error = (s + s * s / 2.0) * rounding + 8.0 * EPS * sup(&companion, &available);
-        if value_error > block.value_budget || companion_error > block.companion_budget {
-            return Err("Unknown: the signed block did not meet its numerical resolution".into());
-        }
         let mut trace = block.trace.map(|request| Trace { rate: 0.0, steps: vec![Vec::new(); request.columns.len()] });
         record(&mut trace, block.trace, &u, work)?;
         return Ok(SignedBlockValue { available, value, companion, value_error, companion_error, trace });
@@ -273,11 +268,10 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
             + (nfw * tail.m1_upper() + c * nfu * tail.m2_upper() / 2.0) / lambda;
         let value_error = (value_tail + sum_u) * (1.0 + 4.0 * EPS);
         let companion_error = (companion_tail + sum_w) * (1.0 + 4.0 * EPS);
-        if value_error <= block.value_budget && companion_error <= block.companion_budget {
+        // Solved to the arithmetic's own level: a further step would lower
+        // no error below the rounding already accumulated.
+        if value_tail <= sum_u && companion_tail <= sum_w {
             return Ok(SignedBlockValue { available, value, companion, value_error, companion_error, trace });
-        }
-        if sum_u * (1.0 + 4.0 * EPS) > block.value_budget || sum_w * (1.0 + 4.0 * EPS) > block.companion_budget {
-            return Err("Unknown: the signed block did not meet its numerical resolution".into());
         }
         work.charge((rows.column.len() + coupling.column.len() + n).saturating_mul(4 * columns))?;
         let q = tail.survival / lambda;
@@ -319,9 +313,6 @@ pub(crate) struct SignedChain<'a> {
     /// u₀ per column, per row (the counted functionals).
     pub start: &'a [Vec<f64>],
     pub seconds: f64,
-    /// Sup-norm budgets of u, ∂u, w, ∂w (their own units); +∞ for a level
-    /// no caller reads (its error still enters the levels that read it).
-    pub budgets: [f64; 4],
     /// The value columns whose uniformized steps to record (`Trace`).
     pub trace: Option<TraceRequest<'a>>,
 }
@@ -387,7 +378,7 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         || !coupling_shaped(chain.price, n)
         || chain.responses.iter().any(|response| !coupling_shaped(&response.rate, n) || !coupling_shaped(&response.increment, n))
         || !(chain.seconds.is_finite() && chain.seconds >= 0.0)
-        || chain.budgets.iter().any(|budget| !(*budget > 0.0))
+
     {
         return Err("invalid signed chain".into());
     }
@@ -462,9 +453,6 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
             s * rounding[2] + 4.0 * EPS * sup(&companion, &available),
             s * rounding[3] + 8.0 * EPS * companion_response.iter().map(|table| sup(table, &available)).fold(0.0, f64::max),
         ];
-        if errors.iter().zip(&chain.budgets).any(|(error, budget)| error > budget) {
-            return Err("Unknown: the signed chain did not meet its numerical resolution".into());
-        }
         let mut trace = chain.trace.map(|request| Trace { rate: 0.0, steps: vec![Vec::new(); request.columns.len()] });
         record(&mut trace, chain.trace, &masked, work)?;
         return Ok(SignedChainValue { available, value: masked, companion, value_response, companion_response, errors, trace });
@@ -509,11 +497,10 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         ];
         let sums = [sum_u, largest(&sum_du), sum_w, largest(&sum_dw)];
         let errors: [f64; 4] = std::array::from_fn(|level| (tails_of[level] + sums[level]) * (1.0 + 4.0 * EPS));
-        if errors.iter().zip(&chain.budgets).all(|(error, budget)| error <= budget) {
+        // Solved to the arithmetic's own level on the levels read (u, w,
+        // ∂w; ∂u enters them through their tails).
+        if [0, 2, 3].iter().all(|&level| tails_of[level] <= sums[level]) {
             return Ok(SignedChainValue { available, value, companion, value_response, companion_response, errors, trace });
-        }
-        if sums.iter().zip(&chain.budgets).any(|(sum, budget)| sum * (1.0 + 4.0 * EPS) > *budget) {
-            return Err("Unknown: the signed chain did not meet its numerical resolution".into());
         }
         let couplings_len = chain.price.column.len()
             + chain.responses.iter().map(|response| response.rate.column.len() + response.increment.column.len()).sum::<usize>();
@@ -595,7 +582,7 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
 /// budgets.
 pub(crate) fn count_functionals_with_response(
     representatives: &Representatives, rows: &JointRows, functionals: &[&dyn Fn([u64; 2]) -> f64], seconds: f64,
-    budgets: [f64; 3], trace: Option<TraceRequest<'_>>, work: &mut dyn SolverWork,
+    trace: Option<TraceRequest<'_>>, work: &mut dyn SolverWork,
 ) -> Result<SignedChainValue> {
     let price = rows.price_increment.as_ref().ok_or("T/C rows were built without a counting extension")?;
     let response = rows.tilt_response.as_ref().ok_or("T/C rows were built without the tilt response")?;
@@ -607,7 +594,6 @@ pub(crate) fn count_functionals_with_response(
     let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
     signed_chain(&SignedChain {
         rows, price, responses: &[&response[0], &response[1]], start: &start, seconds,
-        budgets: [budgets[0], f64::INFINITY, budgets[1], budgets[2]],
         trace,
     }, work)
 }
@@ -670,7 +656,7 @@ fn counted_pairs(representatives: &Representatives, rows: &JointRows, work: &mut
 /// any functional of the one joint count law, integrated directly).
 pub(crate) fn count_functionals(
     representatives: &Representatives, rows: &JointRows, functionals: &[&dyn Fn([u64; 2]) -> f64], seconds: f64,
-    value_budget: f64, companion_budget: f64, trace: Option<TraceRequest<'_>>, work: &mut dyn SolverWork,
+    trace: Option<TraceRequest<'_>>, work: &mut dyn SolverWork,
 ) -> Result<SignedBlockValue> {
     let coupling = rows.price_increment.as_ref().ok_or("T/C rows were built without a counting extension")?;
     if functionals.is_empty() {
@@ -682,7 +668,7 @@ pub(crate) fn count_functionals(
     let zeros = vec![vec![0.0; rows.len()]; functionals.len()];
     signed_block(&SignedBlock {
         rows, coupling, start: &start, start_companion: &zeros, forcing: None, forcing_companion: None, seconds,
-        value_budget, companion_budget, trace,
+        trace,
     }, work)
 }
 
@@ -691,7 +677,7 @@ pub(crate) fn count_functionals(
 #[cfg(test)]
 pub(crate) fn count_moments(
     representatives: &Representatives, rows: &JointRows, counting: Counting, side: usize, levels: &[u64], seconds: f64,
-    probability_budget: f64, price_budget: f64, work: &mut dyn SolverWork,
+    work: &mut dyn SolverWork,
 ) -> Result<CountMoments> {
     let cap = counting.targets.get(side).copied().flatten().ok_or("T/C side is not counted")?.cap;
     if levels.is_empty() || levels.iter().any(|&k| k == 0 || k > cap) || levels.windows(2).any(|pair| pair[0] >= pair[1]) {
@@ -701,7 +687,7 @@ pub(crate) fn count_moments(
         .map(|&k| Box::new(move |pair: [u64; 2]| f64::from(u8::from(pair[side] >= k))) as Box<dyn Fn([u64; 2]) -> f64>)
         .collect();
     let references: Vec<&dyn Fn([u64; 2]) -> f64> = functionals.iter().map(|f| f.as_ref()).collect();
-    let solved = count_functionals(representatives, rows, &references, seconds, probability_budget, price_budget, None, work)?;
+    let solved = count_functionals(representatives, rows, &references, seconds, None, work)?;
     Ok(CountMoments {
         levels: levels.to_vec(),
         available: solved.available,
@@ -734,14 +720,14 @@ pub(crate) struct JointFills {
 #[cfg(test)]
 pub(crate) fn joint_fills(
     representatives: &Representatives, rows: &JointRows, counting: Counting, seconds: f64,
-    value_budget: f64, companion_budget: f64, work: &mut dyn SolverWork,
+    work: &mut dyn SolverWork,
 ) -> Result<JointFills> {
     if counting.targets.iter().any(Option::is_none) {
         return Err("the joint fill law needs both sides counted".into());
     }
     let both = |pair: [u64; 2]| f64::from(u8::from(pair[0] > 0 && pair[1] > 0));
     let product = |pair: [u64; 2]| pair[0] as f64 * pair[1] as f64;
-    let mut solved = count_functionals(representatives, rows, &[&both, &product], seconds, value_budget, companion_budget, None, work)?;
+    let mut solved = count_functionals(representatives, rows, &[&both, &product], seconds, None, work)?;
     let (product_price, both_price) = (solved.companion.pop().expect("two"), solved.companion.pop().expect("two"));
     let (product_value, both_value) = (solved.value.pop().expect("two"), solved.value.pop().expect("two"));
     Ok(JointFills {
@@ -777,7 +763,7 @@ mod tests {
         let mut representatives = Representatives::default();
         representatives.add_exposure(start, 1.0, 1).unwrap();
         let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, &mut usize::MAX.clone()).unwrap();
         let (t, c) = moments.at(&[(0, 1.0)]).unwrap()[0];
         (t, c, moments)
     }
@@ -845,7 +831,7 @@ mod tests {
             let mut representatives = Representatives::default();
             representatives.add_exposure(start, 1.0, 1).unwrap();
             let rows = build_rows(&mut representatives, &Tilted { law: &law, theta }, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-            let solved = count_functionals(&representatives, &rows, &[&lots], seconds, 1e-13, 1e-13, None, &mut usize::MAX.clone()).unwrap();
+            let solved = count_functionals(&representatives, &rows, &[&lots], seconds, None, &mut usize::MAX.clone()).unwrap();
             (solved.companion[0][0], solved.companion_error)
         };
         let fill = -(-lambda * seconds).exp_m1();
@@ -861,7 +847,7 @@ mod tests {
             let start_column: Vec<f64> = pairs.iter().map(|&pair| lots(pair)).collect();
             let chain = signed_chain(&SignedChain {
                 rows: &rows, price: rows.price_increment.as_ref().unwrap(), responses: &[&response[0], &response[1]],
-                start: std::slice::from_ref(&start_column), seconds, budgets: [1e-13; 4], trace: None,
+                start: std::slice::from_ref(&start_column), seconds, trace: None,
             }, &mut usize::MAX.clone()).unwrap();
             let analytic = chain.companion_response[0][0][0];
             let ((plus, plus_error), (minus, minus_error)) = (companion_at([theta_b + h, 0.0]), companion_at([theta_b - h, 0.0]));
@@ -928,7 +914,7 @@ mod tests {
         let companion_at = |theta: [f64; 2]| -> (f64, f64) {
             let mut representatives = representatives();
             let rows = build_rows(&mut representatives, &Tilted { law: &law, theta }, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-            let solved = count_functionals(&representatives, &rows, &[&lots], seconds, 1e-13, 1e-13, None, &mut usize::MAX.clone()).unwrap();
+            let solved = count_functionals(&representatives, &rows, &[&lots], seconds, None, &mut usize::MAX.clone()).unwrap();
             (solved.companion[0][0], solved.companion_error)
         };
         let h = 1e-4;
@@ -950,7 +936,7 @@ mod tests {
             let start_column: Vec<f64> = pairs.iter().map(|&pair| lots(pair)).collect();
             let chain = signed_chain(&SignedChain {
                 rows: &rows, price: rows.price_increment.as_ref().unwrap(), responses: &[&response[0], &response[1]],
-                start: std::slice::from_ref(&start_column), seconds, budgets: [1e-13; 4], trace: None,
+                start: std::slice::from_ref(&start_column), seconds, trace: None,
             }, &mut usize::MAX.clone()).unwrap();
             let analytic = chain.companion_response[0][0][0];
             let ((near, near_error), (far, far_error)) = (central(theta_b, h), central(theta_b, 2.0 * h));
@@ -992,7 +978,7 @@ mod tests {
     fn self_loop_increments_enter_the_conditional_return() {
         let (fill_rate, move_rate, seconds) = (0.5, 2.0, 1.3);
         let (representatives, rows, counting) = self_loop_chain(fill_rate, move_rate);
-        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, &mut usize::MAX.clone()).unwrap();
         let (t, c) = moments.at(&[(0, 1.0)]).unwrap()[0];
         let drift = move_rate / 2.0;
         let decay = (-fill_rate * seconds).exp();
@@ -1001,7 +987,7 @@ mod tests {
         assert!((c - exact).abs() <= moments.price_error + 1e-14, "{c} {exact}");
         // w'(0) = L¹g₀ = 0 at the unfilled row (g₀ = 0 there, the fill
         // moves no X) and the filled row is absorbing: C is O(s²) at 0.
-        let short = count_moments(&representatives, &rows, counting, 0, &[1], 1e-6, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let short = count_moments(&representatives, &rows, counting, 0, &[1], 1e-6, &mut usize::MAX.clone()).unwrap();
         assert!(short.at(&[(0, 1.0)]).unwrap()[0].1.abs() <= short.price_error + 1e-12);
     }
 
@@ -1035,7 +1021,7 @@ mod tests {
         // One leaf and the two absorbing counts 0 and 1: no state after a stop.
         assert_eq!(representatives.leaves.len(), 1);
         assert_eq!(rows.stopped, vec![[0, 0], [1, 0]]);
-        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, &mut usize::MAX.clone()).unwrap();
         let (t, c) = moments.at(&[(0, 1.0)]).unwrap()[0];
         let exact = lambda / (lambda + mu) * -(-(lambda + mu) * seconds).exp_m1();
         assert!((t - exact).abs() <= moments.probability_error + 1e-15, "{t} {exact}");
@@ -1054,7 +1040,7 @@ mod tests {
         let derivative = Coupling { row_start: vec![0, 1, 1], column: vec![1], value: vec![1.0], diagonal: vec![-1.0, 0.0] };
         let solved = signed_block(&SignedBlock {
             rows: &rows, coupling: &derivative, start: &[vec![0.0, 1.0]], start_companion: &[vec![0.0, 0.0]],
-            forcing: Some(&[vec![1.0, 0.0]]), forcing_companion: None, seconds, value_budget: 1e-11, companion_budget: 1e-11,
+            forcing: Some(&[vec![1.0, 0.0]]), forcing_companion: None, seconds,
             trace: None,
         }, &mut usize::MAX.clone()).unwrap();
         let decay = (-lambda * seconds).exp();
@@ -1095,7 +1081,7 @@ mod tests {
             representatives.add_exposure(start, 1.0, 1).unwrap();
             let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
             assert!(rows.stopped.is_empty());
-            let moments = count_moments(&representatives, &rows, counting, 0, &[1, 2], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+            let moments = count_moments(&representatives, &rows, counting, 0, &[1, 2], seconds, &mut usize::MAX.clone()).unwrap();
             let read = moments.at(&[(0, 1.0)]).unwrap();
             let tolerance = |error: f64| error + 1e-14;
             assert!((read[0].0 - first_by).abs() <= tolerance(moments.probability_error));
@@ -1138,12 +1124,12 @@ mod tests {
         let mut representatives = Representatives::default();
         representatives.add_exposure(start, 1.0, 1).unwrap();
         let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        let joint = joint_fills(&representatives, &rows, counting, seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let joint = joint_fills(&representatives, &rows, counting, seconds, &mut usize::MAX.clone()).unwrap();
         let filled = -(-lambda * seconds).exp_m1();
         assert!((joint.both[0] - p * filled).abs() <= joint.value_error + 1e-15);
         assert!((joint.product[0] - 6.0 * p * filled).abs() <= joint.value_error + 1e-14);
         assert!(joint.both_price[0].abs() <= joint.companion_error && joint.product_price[0].abs() <= joint.companion_error);
-        let bid_only = count_moments(&representatives, &rows, counting, 0, &[1, 2], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let bid_only = count_moments(&representatives, &rows, counting, 0, &[1, 2], seconds, &mut usize::MAX.clone()).unwrap();
         let read = bid_only.at(&[(0, 1.0)]).unwrap();
         // The whole 2 lots fill at once: P(F_b ≥ 1) = P(F_b ≥ 2).
         assert!((read[0].0 - (p + q) * filled).abs() <= bid_only.probability_error + 1e-15);
@@ -1186,7 +1172,7 @@ mod tests {
         let forecast = |mut representatives: Representatives| -> (f64, f64) {
             representatives.add_exposure(start, 1.0, 1).unwrap();
             let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-            let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+            let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, &mut usize::MAX.clone()).unwrap();
             (moments.at(&[(0, 1.0)]).unwrap()[0].0, moments.probability_error)
         };
         let (coarse, coarse_error) = forecast(Representatives::default());

@@ -35,7 +35,6 @@ use mm_core::{
         controller::fingerprint,
         fitting,
         hawkes::{EventKind, Parameters},
-        numeric::FitOptions,
         online::OnlineFilter,
         statistics::chi_squared_quantile,
     },
@@ -117,7 +116,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v14", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v15", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -1643,8 +1642,6 @@ struct HawkesChannelPlan {
 struct HawkesPlan {
     channels: [HawkesChannelPlan; 2],
     mark_edges: Vec<i64>,
-    cap_multiple: f64,
-    options: FitOptions,
     execution_latency_seconds: Option<f64>,
 }
 
@@ -1668,13 +1665,6 @@ fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: Option<f
             },
         ],
         mark_edges: trade_lots.to_vec(),
-        cap_multiple: 10.0,
-        options: FitOptions {
-            iterations: 400,
-            initial_step: 0.5,
-            parameter_tolerance: 1e-6,
-            objective_tolerance: 1e-9,
-        },
         execution_latency_seconds,
     })
 }
@@ -1760,8 +1750,6 @@ fn fit_public_market(
         kinds: plan.channels.iter().map(|channel| channel.kind).collect(),
         windows,
         mark_edges: plan.mark_edges.clone(),
-        cap_multiple: plan.cap_multiple,
-        options: plan.options.clone(),
         time_resolution,
         covariates: mm_core::control::model::MARKET_COVARIATES,
         execution_latency: plan.execution_latency_seconds.unwrap_or(time_resolution),

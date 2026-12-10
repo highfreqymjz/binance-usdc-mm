@@ -27,35 +27,32 @@ pub fn sigmoid(x: f64) -> f64 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FitOptions {
-    pub iterations: usize,
-    pub initial_step: f64,
-    pub parameter_tolerance: f64,
-    pub objective_tolerance: f64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fit {
     pub parameters: Vec<f64>,
     pub objective: f64,
     pub evaluations: usize,
-    pub converged: bool,
 }
 /// Derivative-free constrained pattern search; never claims global optimality.
 /// Invalid candidates are rejected by the actual model/domain validator.
+///
+/// It runs to the arithmetic's own level, with no iteration budget (the
+/// caller admits the work: the public fit runs on a background thread that
+/// yields to the foreground before every evaluation). Coordinates are log or
+/// logit scales, so the first step is one unit of them (an e-fold of a rate
+/// or of an odds). A sweep that lowers the objective by no more than its
+/// rounding — `objective_resolution` (relative: unit roundoff times the
+/// number of terms the objective sums) times its magnitude — halves the
+/// step; the search ends once the step no longer moves any coordinate
+/// representably (below one unit roundoff of the largest coordinate,
+/// at least of one).
 pub fn minimize(
     start: &[f64],
-    options: &FitOptions,
+    objective_resolution: f64,
     mut objective: impl FnMut(&[f64]) -> Result<f64>,
 ) -> Result<Fit> {
     if start.is_empty()
         || start.iter().any(|x| !x.is_finite())
-        || options.iterations == 0
-        || !options.initial_step.is_finite()
-        || options.initial_step <= 0.0
-        || !options.parameter_tolerance.is_finite()
-        || options.parameter_tolerance <= 0.0
-        || !options.objective_tolerance.is_finite()
-        || options.objective_tolerance < 0.0
+        || !(objective_resolution.is_finite() && objective_resolution >= 0.0)
     {
         return Err("invalid fitting contract".into());
     }
@@ -64,10 +61,9 @@ pub fn minimize(
     if !best.is_finite() {
         return Err("non-finite initial objective".into());
     }
-    let mut step = options.initial_step;
+    let mut step = 1.0;
     let mut evaluations = 1;
-    let mut converged = false;
-    for _ in 0..options.iterations {
+    loop {
         let before = best;
         for j in 0..x.len() {
             for sign in [-1.0, 1.0] {
@@ -83,11 +79,11 @@ pub fn minimize(
                 }
             }
         }
-        if before - best <= options.objective_tolerance {
+        if before - best <= objective_resolution * before.abs().max(best.abs()) {
             step *= 0.5;
         }
-        if step <= options.parameter_tolerance {
-            converged = true;
+        let scale = x.iter().fold(1.0_f64, |largest, value| largest.max(value.abs()));
+        if step <= f64::EPSILON * scale {
             break;
         }
     }
@@ -95,7 +91,6 @@ pub fn minimize(
         parameters: x,
         objective: best,
         evaluations,
-        converged,
     })
 }
 
