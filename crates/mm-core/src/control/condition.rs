@@ -589,9 +589,12 @@ pub(crate) fn build_evidence_rows(
     Ok((leaves, rows))
 }
 
+#[cfg(test)]
 impl ConditionLeaves {
     /// Split a leaf at `threshold` on channel `axis`; every stay is cut
     /// again at the new boundary, and both parts keep at least one segment.
+    /// Test support: production refinement passes `split_partition` to the
+    /// solve, which cuts the stays once.
     pub(crate) fn split(&mut self, law: &Parameters, leaf: usize, axis: usize, threshold: f64, work: &mut dyn SolverWork) -> Result<usize> {
         let parent = self.leaves.get(leaf).ok_or("unknown condition leaf")?.clone();
         if axis >= parent.lower.len() || !threshold.is_finite()

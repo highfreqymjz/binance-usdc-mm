@@ -393,7 +393,7 @@ pub(crate) fn joint_fills(
 mod tests {
     use super::*;
     use super::super::generator::tests::{Law, Wait, base, constraints, economics, execution, mark, self_loop_chain};
-    use super::super::generator::{CountTarget, Coupling, PredictedEvent, StopRule, build_rows};
+    use super::super::generator::{CountTarget, Coupling, PredictedEvent, Representatives, StopRule, build_rows};
     use super::super::joint_fill::{self, Change, tests::test_contract};
     use crate::joint::control::OrderKey;
 
@@ -610,5 +610,52 @@ mod tests {
         // The whole 2 lots fill at once: P(F_b ≥ 1) = P(F_b ≥ 2).
         assert!((read[0].0 - (p + q) * filled).abs() <= bid_only.probability_error + 1e-15);
         assert!((read[1].0 - (p + q) * filled).abs() <= bid_only.probability_error + 1e-15);
+    }
+
+    /// The queue's progress needs the exact queue axis: an order with 2
+    /// lots ahead, removals ahead at ν and prints at λ = ν, the count
+    /// stopping at the first print. It fills only if both lots ahead leave
+    /// before the first print: P(F > 0) = (ν/(ν + λ))² = 0.25. Aggregated
+    /// on the coarse leaf the removals fold back into the start leaf as a
+    /// self-loop and the forecast is 0; with `with_exact_axes` on the ahead
+    /// and remaining axes each queue position is its own leaf and the value
+    /// is exact.
+    #[test]
+    fn exact_queue_axes_keep_the_queue_progress() {
+        use super::super::generator::axis;
+        let (nu, lambda, seconds) = (1.0, 1.0, 60.0);
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let key = OrderKey { id: 1, generation: 1 };
+        let mut start = base();
+        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 2, remaining: 1 });
+        let law = Law(Box::new(move |state: &ModelState| {
+            let Some(order) = state.core.orders[0] else { return Ok(Vec::new()) };
+            let mut print = vec![Change::Serve { side: 0, price_ticks: 100, lots: 1 }];
+            if order.ahead == 0 {
+                print.push(Change::Report { side: 0 });
+            }
+            print.push(Change::EconomicBbo(Some([100, 101])));
+            let mut events = vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, print, true)] }];
+            if order.ahead > 0 {
+                events.push(PredictedEvent { rate: nu, marks: vec![mark(1.0, vec![
+                    Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 },
+                ], true)] });
+            }
+            Ok(events)
+        }));
+        let counting = Counting::one(0, key, 1, StopRule::FirstPrintOrShift);
+        let forecast = |mut representatives: Representatives| -> (f64, f64) {
+            representatives.add_exposure(start, 1.0, 1).unwrap();
+            let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
+            let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+            (moments.at(&[(0, 1.0)]).unwrap()[0].0, moments.probability_error)
+        };
+        let (coarse, coarse_error) = forecast(Representatives::default());
+        assert!(coarse.abs() <= coarse_error + 1e-15, "{coarse}");
+        let exact_axes = [axis::AHEAD[0], axis::REMAINING[0]];
+        let (exact, error) = forecast(Representatives::default().with_exact_axes(&exact_axes).unwrap());
+        let truth = (nu / (nu + lambda)) * (nu / (nu + lambda));
+        assert!((exact - truth).abs() <= error + 1e-12, "{exact} {truth}");
     }
 }

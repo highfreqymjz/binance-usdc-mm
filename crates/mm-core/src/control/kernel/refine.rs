@@ -526,8 +526,7 @@ pub(crate) fn propose(
     if placed_any {
         for a in 0..n {
             let Some(first) = &residuals[a] else { continue };
-            let class = representatives.leaves[a].class;
-            for &b in representatives.class_leaves(&class).iter().filter(|&&b| b > a) {
+            for &b in representatives.siblings_of(a).iter().filter(|&&b| b > a) {
                 let Some(second) = &residuals[b] else { continue };
                 if representatives.sibling_axis(a, b).is_none()
                     || representatives.leaves[a].exposure.is_empty() != representatives.leaves[b].exposure.is_empty()
