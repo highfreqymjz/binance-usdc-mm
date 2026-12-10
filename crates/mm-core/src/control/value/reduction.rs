@@ -71,6 +71,16 @@ use crate::control::inventory::SolverWork;
 use crate::Result;
 use std::collections::BTreeMap;
 
+/// Measured sparse work per second of earlier pieces on the same rows,
+/// available set and strip length (`value::ReductionMemo`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Measured {
+    /// A plain unreduced solve's.
+    pub unreduced: Option<f64>,
+    /// A whole reduced evaluation's.
+    pub reduced: Option<f64>,
+}
+
 /// What a used reduction did: kept with the published piece.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,12 +95,18 @@ pub(crate) struct ReductionReport {
     /// solve plus everything the attempts spent.
     pub unreduced_work: f64,
     pub reduced_work: f64,
+    /// Remaining seconds solved with the full generator before the handoff
+    /// to the reduced chain (0: no boundary layer was solved apart).
+    pub handoff_seconds: f64,
+    /// The full part's span error at the handoff, carried once into the
+    /// reduced chain as its terminal error (USDC; 0 without a handoff).
+    pub handoff_error: f64,
 }
 
 impl ReductionReport {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.fast_rows == 0 || self.slow_rows == 0
-            || [self.structural_error, self.unreduced_work, self.reduced_work].iter().any(|value| !(value.is_finite() && *value >= 0.0))
+            || [self.structural_error, self.unreduced_work, self.reduced_work, self.handoff_seconds, self.handoff_error].iter().any(|value| !(value.is_finite() && *value >= 0.0))
             || self.reduced_work >= self.unreduced_work
         {
             return Err("invalid reduction report".into());
@@ -420,18 +436,36 @@ fn generator_apply(sub: &Available, v: &[f64]) -> (Vec<f64>, f64) {
 }
 
 /// The fast–slow reduction of one segment, or None (F = ∅).
+/// A refusal; whether it is settled for these rows on this available set
+/// and strip length (every candidate was tried and each failed on the rows
+/// alone, or there was none); and the unreduced values when the attempt
+/// already solved the whole segment with the full generator (a boundary
+/// layer whose handoff never found room: that solve is the unreduced one,
+/// and such a refusal depends on the terminal, so it is never settled).
+pub(super) struct Refused {
+    pub refusal: ReductionRefusal,
+    pub settled: bool,
+    pub unreduced: Option<CenteredValues>,
+}
+
 pub(super) fn evaluate_reduced(
-    segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
-) -> Result<std::result::Result<CenteredValues, ReductionRefusal>> {
+    segment: &Segment<'_>, checked: &Checked, measured: Measured, work: &mut dyn SolverWork,
+) -> Result<std::result::Result<CenteredValues, Refused>> {
     let mut refusal = ReductionRefusal::NotApplicable;
-    match attempt(segment, checked, &mut refusal, work) {
+    let mut settled = false;
+    let mut unreduced = None;
+    match attempt(segment, checked, measured, &mut refusal, &mut settled, &mut unreduced, work) {
         Ok(Some((mut values, report))) => {
             values.reduction = ReductionOutcome::Used(report);
             Ok(Ok(values))
         }
-        Ok(None) => Ok(Err(refusal)),
-        Err(reason) if solver_resource_exhausted(&reason) => Ok(Err(ReductionRefusal::Resources)),
-        Err(reason) if reason.starts_with("Unknown") => Ok(Err(ReductionRefusal::Unknown)),
+        Ok(None) => Ok(Err(Refused { refusal, settled: settled && unreduced.is_none(), unreduced })),
+        Err(reason) if solver_resource_exhausted(&reason) => {
+            Ok(Err(Refused { refusal: ReductionRefusal::Resources, settled: false, unreduced: None }))
+        }
+        Err(reason) if reason.starts_with("Unknown") => {
+            Ok(Err(Refused { refusal: ReductionRefusal::Unknown, settled: false, unreduced: None }))
+        }
         Err(reason) => Err(reason),
     }
 }
@@ -440,12 +474,25 @@ pub(super) fn evaluate_reduced(
 pub(super) fn try_reduce(
     segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
-    attempt(segment, checked, &mut ReductionRefusal::NotApplicable, work)
+    attempt(segment, checked, Measured::default(), &mut ReductionRefusal::NotApplicable, &mut false, &mut None, work)
 }
 
+/// `measured`: the sparse work per second earlier pieces of these rows on
+/// the same available set and strip length actually took
+/// (`value::ReductionMemo`): an unreduced solve's makes the unreduced
+/// estimate the smaller of the uncontracted Λs·(…) and it (a reduction
+/// must save against what the solve really costs); a whole reduced
+/// evaluation's (attempt, elimination, checks, reduced solve, recovery)
+/// that already reached the unreduced cost means no attempt.
+///
+/// `settled` is set when every candidate was tried and each failed on the
+/// rows alone (or there was none): the refusal then holds for the same
+/// rows, available set and strip length.
 fn attempt(
-    segment: &Segment<'_>, checked: &Checked, refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
+    segment: &Segment<'_>, checked: &Checked, measured: Measured, refusal: &mut ReductionRefusal,
+    settled: &mut bool, unreduced_values: &mut Option<CenteredValues>, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
+    *settled = false;
     let rows = segment.rows;
     let n = rows.len();
     let seconds = segment.nodes[segment.nodes.len() - 1];
@@ -460,7 +507,12 @@ fn attempt(
         return Ok(None);
     }
     let nodes = segment.nodes.len();
-    let unreduced = solve_work(super::minimal_safe_rate(largest)?, seconds, nonzeros, n, nodes);
+    let estimate = solve_work(super::minimal_safe_rate(largest)?, seconds, nonzeros, n, nodes);
+    let unreduced = measured.unreduced.map_or(estimate, |rate| estimate.min(rate * seconds));
+    if measured.reduced.is_some_and(|rate| rate * seconds >= unreduced) {
+        *refusal = ReductionRefusal::NotEconomic;
+        return Ok(None);
+    }
     let mut spent = (nonzeros + n) as f64;
     if spent >= unreduced {
         *refusal = ReductionRefusal::CheaperUnreduced;
@@ -479,11 +531,13 @@ fn attempt(
     let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
     *refusal = ReductionRefusal::NoTimeScaleEvidence;
     let stage = |at: ReductionRefusal, refusal: &mut ReductionRefusal| *refusal = (*refusal).max(at);
+    // Every candidate tried, each refused on the rows alone, so far.
+    let mut rows_only = true;
     for threshold in candidates(&departure, seconds) {
         let scan = sub.column.len() + 3 * d;
         if spent + scan as f64 >= unreduced {
             stage(ReductionRefusal::NotEconomic, refusal);
-            break;
+            return Ok(None);
         }
         reserve_solver_items::<usize>(work, scan)?;
         work.charge(scan)?;
@@ -505,22 +559,50 @@ fn attempt(
             solve_work(super::minimal_safe_rate(slow_departure)?, seconds, slow_nonzeros, d - fast_count, nodes)
         };
         if spent + cheapest >= unreduced {
+            rows_only = false;
             continue;
         }
-        let Some(elimination) = eliminate(&sub, &fast, unreduced - cheapest, &mut spent, work)? else { continue };
+        let Some(elimination) = eliminate(&sub, &fast, unreduced - cheapest, &mut spent, work)? else {
+            rows_only = false;
+            continue;
+        };
         if spent + cheapest >= unreduced {
+            rows_only = false;
             continue;
         }
         let exit_law = elimination.exit_law(d, &mut spent, work)?;
+        let mut this = ReductionRefusal::NotApplicable;
+        let Some(prepared) = prepare(&sub, &elimination, &exit_law, &reward, n, &mut spent, work)? else {
+            // A failed check of X̂, ℓ̂ or the residuals: the rows' refusal.
+            stage(ReductionRefusal::ChecksFailed, refusal);
+            continue;
+        };
         if let Some(found) = verified(
-            segment, &sub, &elimination, &exit_law, &reward, half, &terminal, checked, unreduced, &mut spent, refusal, work,
+            segment, &sub, &elimination, &exit_law, &prepared, half, &terminal, checked, unreduced, &mut spent, &mut this, work,
         )? {
             return Ok(Some(found));
         }
+        stage(this, refusal);
+        // A failed check (X, ℓ, residuals) is the rows'; economy and the
+        // bound depend on the strip and its terminal.
+        rows_only &= this == ReductionRefusal::ChecksFailed;
+        // Only this candidate's own bound, at the terminal, calls for the
+        // boundary layer (not a stage another candidate reached).
+        if this == ReductionRefusal::BoundOverBudget {
+            match handoff(segment, &sub, &elimination, &exit_law, &prepared, &reward, half, threshold, checked, unreduced, &mut spent, work)? {
+                Handoff::Handed(values, report) => return Ok(Some((values, report))),
+                Handoff::Unreduced(values) => {
+                    *unreduced_values = Some(values);
+                    return Ok(None);
+                }
+                Handoff::None => {}
+            }
+        }
         if spent >= unreduced {
-            break;
+            return Ok(None);
         }
     }
+    *settled = rows_only;
     Ok(None)
 }
 
@@ -569,12 +651,26 @@ fn residuals(sub: &Available, fast: &[bool], exit_law: &[Vec<(usize, f64)>], acc
 /// economy check, the reduced solve and the recovery. None: the bound or
 /// the work leaves no room.
 #[allow(clippy::too_many_arguments)]
-fn verified(
-    segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
-    reward: &[f64], half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, spent: &mut f64,
-    refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
-) -> Result<Option<(CenteredValues, ReductionReport)>> {
-    let mut stage = |at: ReductionRefusal| *refusal = (*refusal).max(at);
+/// What a candidate's checks give independently of any terminal or strip:
+/// ℓ̂ and ŷ, the residual bounds and the slow chain. Computed once per
+/// candidate and read by every handoff time (`handoff`).
+struct Prepared {
+    stay: Vec<f64>,
+    accrued: Vec<f64>,
+    residual_x: f64,
+    residual_y: f64,
+    mass_defect: f64,
+    stay_scale: f64,
+    slow: Slow,
+    replay: usize,
+}
+
+/// The candidate's terminal-free checks (X̂ ≥ 0, ℓ̂ ≥ 0, residuals) and its
+/// slow chain; None when a check fails (a refusal of the rows).
+fn prepare(
+    sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>], reward: &[f64], rows: usize,
+    spent: &mut f64, work: &mut dyn SolverWork,
+) -> Result<Option<Prepared>> {
     let d = sub.index.len();
     let fast = &elimination.fast;
     let ones: Vec<f64> = (0..d).map(|i| if fast[i] { 1.0 } else { 0.0 }).collect();
@@ -590,7 +686,6 @@ fn verified(
         if exit_law[i].iter().any(|&(_, mass)| !(mass.is_finite() && mass >= 0.0)) || !(stay[i].is_finite() && stay[i] >= 0.0)
             || !accrued[i].is_finite()
         {
-            stage(ReductionRefusal::ChecksFailed);
             return Ok(None);
         }
         let cost = sub.row_start[i + 1] - sub.row_start[i] + exit_law[i].len() + 1;
@@ -603,12 +698,28 @@ fn verified(
         mass_defect = mass_defect.max(sigma);
     }
     if !(residual_l < 1.0 && mass_defect < 1.0) {
-        stage(ReductionRefusal::ChecksFailed);
         return Ok(None);
     }
     // ℓ ≤ ℓ̂/(1 − sup|r_ℓ|) componentwise (module doc).
     let stay_scale = 1.0 / (1.0 - residual_l) * (1.0 + 4.0 * EPS);
-    let slow = slow_chain(sub, fast, exit_law, &accrued, &stay, reward, segment.rows.len(), spent, work)?;
+    let slow = slow_chain(sub, fast, exit_law, &accrued, &stay, reward, rows, spent, work)?;
+    Ok(Some(Prepared { stay, accrued, residual_x, residual_y, mass_defect, stay_scale, slow, replay }))
+}
+
+/// The terminal-dependent part of §5.0 on one prepared candidate: the
+/// economy, the structural bounds, the reduced solve and the recovery.
+/// None: the work or the bound leaves no room.
+#[allow(clippy::too_many_arguments)]
+fn verified(
+    segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
+    prepared: &Prepared, half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, spent: &mut f64,
+    refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
+) -> Result<Option<(CenteredValues, ReductionReport)>> {
+    let mut stage = |at: ReductionRefusal| *refusal = (*refusal).max(at);
+    let d = sub.index.len();
+    let fast = &elimination.fast;
+    let Prepared { stay, accrued, residual_x, residual_y, mass_defect, stay_scale, slow, replay } = prepared;
+    let (residual_x, residual_y, mass_defect, stay_scale, replay) = (*residual_x, *residual_y, *mass_defect, *stay_scale, *replay);
     let nodes_count = segment.nodes.len();
     let seconds = segment.nodes[nodes_count - 1];
     let reduced_departure = slow.rows.diagonal.iter().map(|value| -value).fold(0.0_f64, f64::max);
@@ -675,6 +786,7 @@ fn verified(
     }
     let strip = Strip {
         nodes: segment.nodes, budget: numeric_budget, terminal_span_error: segment.terminal_span_error, rows: segment.rows.len(),
+        to_rounding: false,
     };
     // From here the reduced solve runs: its result is kept, complete or
     // partial with its valid bound (module doc), whatever the resources.
@@ -705,8 +817,142 @@ fn verified(
         fast_rows: d - slow.states.len(), slow_rows: slow.states.len(), nonzeros_before: sub.column.len(),
         nonzeros_after: slow.rows.column.len(), structural_error: worst, unreduced_work: unreduced,
         reduced_work: *spent + reduced_solve + recovery,
+        handoff_seconds: 0.0,
+        handoff_error: 0.0,
     };
     Ok(Some((CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) }, report)))
+}
+
+enum Handoff {
+    Handed(CenteredValues, ReductionReport),
+    /// No candidate found room: the full solve went on to the segment's
+    /// end and is the unreduced solve.
+    Unreduced(CenteredValues),
+    None,
+}
+
+/// The boundary layer of §5.0 ("在实际边界附近用完整生成元同一算法
+/// 传播，兼容交接需计入误差"): at a terminal (T, T_g, a Funding jump) the
+/// static recovery's e(0) = G_F − X̂G_S − ŷ does not decay in the bound,
+/// so the reduction fails. The full generator is solved forward from the
+/// terminal (the same uniformization), one candidate handoff time at a
+/// time, t_j = 2^j/q_F (q_F the slowest exit rate of the fast set: its own
+/// time unit; doubling keeps the candidates to the logarithm of the
+/// horizon), each piece to the arithmetic's own level (`Strip::to_rounding`)
+/// so its error leaves the budget to the reduced chain, the error carried
+/// from piece to piece. At each t_j the reduced chain is tried from the
+/// solved V(t_j) — its e(t_j) computed from that data, the full part's
+/// error carried once as its terminal error inside the same budget. The
+/// handoff time is the first t_j that fits: no decay rate is assumed. The
+/// full part's work is counted once (in `spent`, which the reduced report
+/// includes). When no candidate fits, or the full part would no longer
+/// leave work to save, the full solve is carried on to the segment's end
+/// to the budget: that is the unreduced solve, returned as such (no work
+/// is repeated).
+#[allow(clippy::too_many_arguments)]
+fn handoff(
+    segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
+    prepared: &Prepared, reward: &[f64], half: f64, threshold: f64, checked: &Checked, unreduced: f64, spent: &mut f64,
+    work: &mut dyn SolverWork,
+) -> Result<Handoff> {
+    let d = sub.index.len();
+    let rows = segment.rows.len();
+    let seconds = segment.nodes[segment.nodes.len() - 1];
+    if !(threshold > 0.0) {
+        return Ok(Handoff::None);
+    }
+    let unit = 1.0 / threshold;
+    let departure = sub.diagonal.iter().map(|value| -value).fold(0.0_f64, f64::max);
+    let rate = super::minimal_safe_rate(departure)?;
+    let mask: Vec<bool> = (0..rows).map(|row| sub.position.get(row).is_some_and(Option::is_some)).collect();
+    // The full solve so far: its nodes at the segment's original times,
+    // the time reached, the compact values there and their error.
+    let mut collected: Vec<NodeValue> = Vec::new();
+    let mut at = 0.0_f64;
+    let mut current: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
+    let mut carried = segment.terminal_span_error;
+    let advance = |until: f64, to_rounding: bool, collected: &mut Vec<NodeValue>, at: &mut f64, current: &mut Vec<f64>,
+                       carried: &mut f64, spent: &mut f64, work: &mut dyn SolverWork| -> Result<Option<NodeValue>> {
+        let original: Vec<usize> = (0..segment.nodes.len()).filter(|&k| segment.nodes[k] > *at && segment.nodes[k] <= until).collect();
+        let mut local: Vec<f64> = original.iter().map(|&k| segment.nodes[k] - *at).collect();
+        if local.last().is_none_or(|&last| last < until - *at) {
+            local.push(until - *at);
+        }
+        if *at == 0.0 && segment.nodes[0] == 0.0 {
+            local.insert(0, 0.0);
+        }
+        reserve_solver_items::<f64>(work, local.len().saturating_mul(rows))?;
+        let strip = Strip { nodes: &local, budget: segment.budget, terminal_span_error: *carried, rows, to_rounding };
+        let mut solved = propagate_compact(sub, &strip, current, vec![(reward.to_vec(), half)], checked.items, work)?;
+        let solved = solved.pop().ok_or("missing boundary-layer column")?;
+        *spent += solve_work(rate, until - *at, sub.column.len(), d, local.len());
+        let start = usize::from(*at == 0.0 && segment.nodes[0] == 0.0);
+        if start == 1 {
+            collected.push(solved.nodes[0].clone());
+        }
+        for (node, &k) in solved.nodes.iter().skip(start).zip(&original) {
+            collected.push(NodeValue { seconds: segment.nodes[k], ..node.clone() });
+        }
+        let last = solved.nodes.last().ok_or("missing boundary node")?.clone();
+        *current = sub.index.iter().map(|&row| last.values[row]).collect();
+        *carried = last.span_error;
+        *at = until;
+        Ok(Some(last))
+    };
+    let mut j = 1.0;
+    while j * unit < seconds {
+        let t = j * unit;
+        j *= 2.0;
+        // Stop trying once the full part alone would leave no work to save:
+        // its nodes are the original ones in (at, t] and t itself.
+        let increment_nodes = segment.nodes.iter().filter(|&&s| s > at && s <= t).count() + 1
+            + usize::from(at == 0.0 && segment.nodes[0] == 0.0);
+        if !(*spent + solve_work(rate, t - at, sub.column.len(), d, increment_nodes) < unreduced) {
+            break;
+        }
+        let Some(boundary) = advance(t, true, &mut collected, &mut at, &mut current, &mut carried, spent, work)? else { break };
+        if !(boundary.span_error < segment.budget) {
+            break;
+        }
+        let later_index: Vec<usize> = (0..segment.nodes.len()).filter(|&k| segment.nodes[k] > t).collect();
+        let later: Vec<f64> = later_index.iter().map(|&k| segment.nodes[k] - t).collect();
+        if later.is_empty() {
+            break;
+        }
+        let reduced_segment = Segment {
+            rows: segment.rows, terminal: &boundary.values, terminal_span_error: boundary.span_error,
+            terminal_available: Some(&mask), nodes: &later, budget: segment.budget,
+        };
+        let mut this = ReductionRefusal::NotApplicable;
+        // A work stop inside the check keeps the full solve advanced so far:
+        // it is carried on below as the unreduced solve.
+        let found = match verified(
+            &reduced_segment, sub, elimination, exit_law, prepared, half, &current, checked, unreduced, spent, &mut this, work,
+        ) {
+            Ok(found) => found,
+            Err(reason) if solver_resource_exhausted(&reason) => break,
+            Err(reason) => return Err(reason),
+        };
+        if let Some((tail, mut report)) = found {
+            let mut nodes = collected;
+            for (node, &k) in tail.nodes.into_iter().zip(&later_index) {
+                nodes.push(NodeValue { seconds: segment.nodes[k], ..node });
+            }
+            report.handoff_seconds = t;
+            report.handoff_error = boundary.span_error;
+            return Ok(Handoff::Handed(CenteredValues { available: tail.available, nodes, reduction: tail.reduction }, report));
+        }
+    }
+    if at == 0.0 {
+        return Ok(Handoff::None);
+    }
+    // No handoff: carry the full solve on to the end, to the budget.
+    if at < seconds {
+        advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work)?;
+    }
+    Ok(Handoff::Unreduced(CenteredValues {
+        available: mask, nodes: collected, reduction: ReductionOutcome::Refused(ReductionRefusal::BoundOverBudget),
+    }))
 }
 
 /// Ṽ_F = X̂ Ṽ_S + ŷ, Ṽ_S kept, in compact order.
@@ -745,8 +991,9 @@ mod tests {
         let mut work = usize::MAX;
         let elimination = eliminate(&sub, &fast, f64::INFINITY, &mut spent, &mut work).unwrap().unwrap();
         let exit_law = elimination.exit_law(2, &mut spent, &mut work).unwrap();
+        let prepared = prepare(&sub, &elimination, &exit_law, &[0.0, 0.0], 2, &mut spent, &mut work).unwrap().unwrap();
         let (values, report) = verified(
-            &segment, &sub, &elimination, &exit_law, &[0.0, 0.0], 0.0, &terminal, &checked, f64::INFINITY, &mut spent, &mut ReductionRefusal::NotApplicable, &mut work,
+            &segment, &sub, &elimination, &exit_law, &prepared, 0.0, &terminal, &checked, f64::INFINITY, &mut spent, &mut ReductionRefusal::NotApplicable, &mut work,
         ).unwrap().unwrap();
         let node = &values.nodes[1];
         let static_difference = node.values[0] - node.values[1];

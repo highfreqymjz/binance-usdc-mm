@@ -179,6 +179,34 @@ impl SolverWork for ResourceLimitedWork {
     }
 }
 
+/// Heap bytes of a Vec's buffer, exact: its capacity times the element
+/// size (the elements' own heap is the caller's to add).
+pub(crate) fn vec_heap<T>(vector: &Vec<T>) -> u64 {
+    u64::try_from(vector.capacity().saturating_mul(std::mem::size_of::<T>())).unwrap_or(u64::MAX)
+}
+
+/// Heap bytes of a String's buffer, exact.
+pub(crate) fn string_heap(text: &String) -> u64 {
+    u64::try_from(text.capacity()).unwrap_or(u64::MAX)
+}
+
+/// An upper bound on a BTreeMap's node allocations (a B-tree's node count
+/// is not observable from its length, so no exact figure exists). The
+/// standard B-tree keeps at most 11 entries per node and at least 5 in
+/// every node but the root, so it has at most ⌊len/5⌋ + 1 nodes; each is
+/// at most an internal node: 11 keys, 11 values, 12 child pointers and its
+/// header (parent pointer, index and length). The entries' own heap is the
+/// caller's to add.
+pub(crate) fn btree_heap<K, V>(map: &std::collections::BTreeMap<K, V>) -> u64 {
+    if map.is_empty() {
+        return 0;
+    }
+    let node = 11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>())
+        + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>();
+    let nodes = map.len() / 5 + 1;
+    u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
+}
+
 pub(crate) fn solver_resource_exhausted(reason: &str) -> bool {
     reason.starts_with("inventory solver budget exhausted")
         || reason.starts_with("solver resource exhausted:")
@@ -328,5 +356,22 @@ mod reservation_tests {
         let mut refused = ResourceLimitedWork::new(usize::MAX, refuse, start, hour).unwrap();
         assert!(refused.reserve_memory(100).is_err());
         assert_eq!(refused.admitted_bytes(), 0);
+    }
+
+    /// Vec and String buffers count their capacity exactly; a B-tree's
+    /// bound covers at least its payload and grows with its length.
+    #[test]
+    fn heap_accounting_counts_capacities_and_bounds_trees() {
+        let mut vector: Vec<f64> = Vec::with_capacity(10);
+        vector.push(1.0);
+        assert_eq!(vec_heap(&vector), 80);
+        assert_eq!(string_heap(&String::with_capacity(7)), 7);
+        let mut map = std::collections::BTreeMap::new();
+        assert_eq!(btree_heap(&map), 0);
+        for key in 0..100u64 {
+            map.insert(key, key as f64);
+        }
+        let payload = 100 * (std::mem::size_of::<u64>() + std::mem::size_of::<f64>()) as u64;
+        assert!(btree_heap(&map) >= payload);
     }
 }
