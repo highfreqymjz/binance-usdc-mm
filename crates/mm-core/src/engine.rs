@@ -365,6 +365,29 @@ pub struct Intent {
     pub prepared_working_cut: Option<String>,
 }
 impl Intent {
+    /// An ordinary command: one the economic decision made (it carries its
+    /// decision certificate). It goes over the ordinary command connection
+    /// (ws-fapi); a protective one (no certificate) over its own REST path.
+    pub fn is_ordinary(&self) -> bool {
+        self.decision_certificate.is_some()
+    }
+
+    /// The request-cost kind its Attempt is admitted under
+    /// (`ManagedRequests::command_costs`): an ordinary cancel is a ws-fapi
+    /// `order.cancel` ("ws_cancel", the WebSocket API's own weight), a
+    /// protective one a REST cancel ("cancel"); a post, an amendment and a
+    /// reduction cost the same on either transport.
+    pub fn cost_kind(&self) -> (&'static str, crate::request_budget::Purpose) {
+        use crate::request_budget::Purpose;
+        match &self.command.action {
+            Action::Post { .. } => ("place", Purpose::IncreaseRisk),
+            Action::Amend { .. } => ("amend", Purpose::IncreaseRisk),
+            Action::Cancel { .. } if self.is_ordinary() => ("ws_cancel", Purpose::Safety),
+            Action::Cancel { .. } => ("cancel", Purpose::Safety),
+            Action::Reduce { .. } => ("reduce", Purpose::Safety),
+        }
+    }
+
     fn has_retired_send_state(&self) -> bool {
         matches!(self.status, CommandStatus::Confirmed | CommandStatus::Rejected | CommandStatus::Abandoned)
             && (self.prepared_working_cut.is_some() || self.economic_cancel_filled.is_some())
@@ -4292,9 +4315,10 @@ impl State {
             request_headroom: self.pending_command_headroom()?.min(u32::MAX as usize) as u32,
             request_windows: {
                 // The cost of one economic Post, Cancel and Amend in a
-                // dimension; a dimension none of them spends needs no
-                // baseline (it constrains no economic command).
-                let costs = |dimension: &str| ["place", "cancel", "amend"].map(|kind| self.requests.command_costs.get(kind)
+                // dimension (an economic cancel is a ws-fapi one); a
+                // dimension none of them spends needs no baseline (it
+                // constrains no economic command).
+                let costs = |dimension: &str| ["place", "ws_cancel", "amend"].map(|kind| self.requests.command_costs.get(kind)
                     .and_then(|costs| costs.get(dimension)).copied().unwrap_or(0));
                 self.requests.budget.window_states(|dimension| costs(dimension) != [0; 3])
                     .map(|states| states.into_iter().map(|state| {
@@ -8583,12 +8607,7 @@ impl State {
                 {
                     return Err("independent health/deadman gate is not armed".into());
                 }
-                let (kind, purpose) = match &intent.command.action {
-                    Action::Post { .. } => ("place", crate::request_budget::Purpose::IncreaseRisk),
-                    Action::Amend { .. } => ("amend", crate::request_budget::Purpose::IncreaseRisk),
-                    Action::Cancel { .. } => ("cancel", crate::request_budget::Purpose::Safety),
-                    Action::Reduce { .. } => ("reduce", crate::request_budget::Purpose::Safety),
-                };
+                let (kind, purpose) = intent.cost_kind();
                 let serial = self.requests.begin_command_attempt(
                     *command_id,
                     kind,

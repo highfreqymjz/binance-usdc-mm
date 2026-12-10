@@ -22,6 +22,11 @@ pub enum Kind {
     /// `DELETE /fapi/v1/algoOpenOrders`: every open conditional (algo)
     /// order of the symbol.
     CancelAllAlgoOrders,
+    /// A handshake of the ordinary command connection (ws-fapi): the
+    /// WebSocket API's own weight, reserved as protection.
+    WsCommandHandshake,
+    /// Its `session.logon` (Ed25519 keys only).
+    WsCommandLogon,
 }
 impl Kind {
     pub fn is_query(self) -> bool {
@@ -30,7 +35,8 @@ impl Kind {
     /// Requests that cannot change venue state: account queries, public
     /// reads, WebSocket connects and messages (pings, subscriptions).
     pub fn reads_only(self) -> bool {
-        matches!(self, Self::QueryWeighted { .. } | Self::PublicRead | Self::WsConnect | Self::WsMessage)
+        matches!(self, Self::QueryWeighted { .. } | Self::PublicRead | Self::WsConnect | Self::WsMessage
+            | Self::WsCommandHandshake | Self::WsCommandLogon)
     }
     /// Runtime reservations and protective footprint calculations share this
     /// exact cost derivation, including every configured weight window.
@@ -66,6 +72,8 @@ impl Kind {
             Self::Deadman => "deadman",
             // Protective cancels: the same budget as an order cancel.
             Self::CancelAllOrders | Self::CancelAllAlgoOrders => "cancel",
+            Self::WsCommandHandshake => "ws_command_handshake",
+            Self::WsCommandLogon => "ws_command_logon",
         }
     }
 }

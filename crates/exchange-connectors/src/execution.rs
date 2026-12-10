@@ -124,9 +124,7 @@ pub enum Wire {
 pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wire> {
     use crate::network::command::WsMethod;
     let request = prepare_rest(binding, state, command)?;
-    // Protective commands carry no decision certificate (`Intent`).
-    let ordinary = state.commands.get(&command.id)
-        .is_some_and(|intent| intent.decision_certificate.is_some());
+    let ordinary = state.commands.get(&command.id).is_some_and(mm_core::engine::Intent::is_ordinary);
     let method = match (&command.action, request.method.as_str()) {
         (Action::Post { .. }, "POST") => WsMethod::Place,
         (Action::Amend { .. }, "PUT") => WsMethod::Modify,
