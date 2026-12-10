@@ -525,4 +525,46 @@ mod capital_rig_tests {
         assert!(rig.engine.state().check_risk(clock + 3_500_000).is_err());
         Ok(())
     }
+
+    /// A late fee locks new risk: a quoting decision's Post acknowledged
+    /// (`NEW`) then executed by one lot reported without its fee
+    /// (`TRADE_LITE`) leaves a booked trade with a missing fee, and the
+    /// Core risk gate refuses until the fee is booked (`reconciled` and
+    /// the contingent-loss base both require `missing_fees() == 0`).
+    #[test]
+    fn a_fill_awaiting_its_fee_refuses_new_risk() -> RigResult {
+        let (mut rig, _, now) = crate::engine_rig::quoting_rig("late-fee")?;
+        assert!(rig.engine.state().check_risk(now).is_ok(), "the quoting cut admits risk");
+        let (_, posts) = crate::engine_rig::decide_and_attempt(&mut rig, now)?;
+        let &(_, order_id, side, price, lots) = posts.first().ok_or("no Post was decided")?;
+        let ms = MARKET_MS + 60;
+        let (price, total) = (price.to_string(), lots.to_string());
+        rig.order_update(ms, order_id, 9_101, side, &price, &total, "0", "NEW", "NEW", None, now + 1_000_000)?;
+        rig.trade_lite(ms + 1, order_id, 9_101, side, "1", &price, 91, now + 2_000_000)?;
+        let state = rig.engine.state();
+        assert_eq!(state.ledger.missing_fees(), 1);
+        assert!(state.check_risk(now + 2_500_000).is_err());
+        Ok(())
+    }
+
+    /// The authorized stress loss limit binds the decision: the same
+    /// quoting rig that posts both sides without a stress scenario posts
+    /// nothing when a 10% Mark move is authorized with an incremental loss
+    /// limit of 5. At the Mark 101 the move is ⌈10.1⌉ = 11 atoms, so a buy
+    /// resting at 100 loses 10 per lot at the stressed Mark 90 (a sell at
+    /// 102 loses 10 at 112): one lot on either side already exceeds 5, and
+    /// Core admits no such Post (`FundedExposureBase::check`).
+    #[test]
+    fn the_stress_loss_limit_refuses_quotes_it_cannot_cover() -> RigResult {
+        let (mut free, _, now) = crate::engine_rig::quoting_rig("stress-free")?;
+        let (_, posts) = crate::engine_rig::decide_and_attempt(&mut free, now)?;
+        assert!(!posts.is_empty(), "without a stress scenario the rig quotes");
+        let (mut stressed, _, now) = crate::engine_rig::quoting_rig_with("stress-bound", |mandate| {
+            mandate.operating.as_mut().expect("quoting authorization").operating_stress =
+                Some(mm_core::risk::OperatingStress { price_move_bps: 1_000, maximum_incremental_loss_product_atoms: 5 });
+        })?;
+        let (record, posts) = crate::engine_rig::decide_and_attempt(&mut stressed, now)?;
+        assert!(posts.is_empty(), "{:?}", record.plan.commands);
+        Ok(())
+    }
 }
