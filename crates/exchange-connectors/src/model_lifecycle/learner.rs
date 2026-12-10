@@ -6,6 +6,7 @@ mod exit_value;
 mod touch_depth;
 mod report_delay;
 mod private_calibration;
+pub(crate) use private_calibration::ForecastCounts;
 mod service;
 mod queue_entry;
 mod price_tilt;
@@ -100,7 +101,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v61", policy, binding))
+    fingerprint(&("control-learner-v62", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -4822,6 +4823,11 @@ pub(super) struct LearnerState {
 }
 
 impl LearnerState {
+    /// The fill forecast counts of the decision labels (by cause and exact
+    /// queue leaves), for the run log's per-window deltas (A4).
+    pub(super) fn forecast_counts(&self) -> ForecastCounts {
+        self.execution.labels.forecast_counts()
+    }
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
@@ -5352,6 +5358,11 @@ pub(super) struct ControlSolver {
     reconciliation_unapplied: bool,
     /// The funded domain's largest |q| the last solve needed tracked.
     exit_depth_required: Option<usize>,
+    /// The solve of the Value release this Learner last built (A0 #485,
+    /// §6.2 evidence-driven refresh), keyed by its snapshot digest: offered
+    /// to the next solve, which reuses the table unrecomputed when the new
+    /// law provably changes no decision. Its rows stay resident while held.
+    release_solve: Option<(String, mm_core::engine::ReleaseSolve)>,
 }
 
 impl ControlSolver {
@@ -5757,6 +5768,17 @@ impl ControlSolver {
                         && reference.covers(now_ns)
                         && state.check_control_applicability(m, reference, now_ns).is_ok()
                 });
+            // The release in force, offered for reuse (§6.2): its table, the
+            // solve this Learner kept for it, and the model it was solved for.
+            let incumbent_model = last_snapshot.and_then(|control| match (previous, published_snapshot) {
+                (Some(publication), Some(published)) if std::ptr::eq(published, control) => Some(&*publication.model),
+                _ => current.position.as_ref().and_then(|(_, _, state)| state.model.as_deref()),
+            }.filter(|model| model.sha256().is_ok_and(|model_sha| model_sha == control.active_model_sha256())));
+            let incumbent = last_snapshot.zip(incumbent_model).and_then(|(control, model)| {
+                let table = control.continuation.released.as_ref()?;
+                let (key, solve) = self.release_solve.as_ref()?;
+                (control.sha256().ok()? == *key).then_some(mm_core::engine::IncumbentRelease { model, solve, table })
+            });
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
@@ -5770,12 +5792,18 @@ impl ControlSolver {
                         .ok_or_else(|| "operating constraint prices have no committed evidence".to_string()),
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                 };
-                let continuation = state.local_continuation_from_facts(
+                let (continuation, solve) = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
+                    incumbent,
                 )?;
 
-                Ok(Arc::new(continuation))
+                Ok((Arc::new(continuation), solve))
             })).transpose();
+            let (continuation, fresh_solve) = match continuation {
+                Ok(Some((continuation, solve))) => (Ok(Some(continuation)), solve),
+                Ok(None) => (Ok(None), None),
+                Err(reason) => (Err(reason), None),
+            };
             let continuation = match continuation {
                 Ok(Some(fresh)) => {
                     // Fresh construction proves the natural funded lattice is
@@ -5848,7 +5876,15 @@ impl ControlSolver {
                     snapshot = next;
                     match refusal {
                         mm_core::control::snapshot::RefusalUpdate::Keep => {}
-                        mm_core::control::snapshot::RefusalUpdate::Clear => current.last_refusal = None,
+                        mm_core::control::snapshot::RefusalUpdate::Clear => {
+                            current.last_refusal = None;
+                            // Keep the solve of the release just built for
+                            // the next pass's refresh.
+                            self.release_solve = match (snapshot.as_ref(), fresh_solve.clone()) {
+                                (Some(fresh), Some(solve)) => Some((fresh.sha256()?, solve)),
+                                _ => None,
+                            };
+                        }
                         mm_core::control::snapshot::RefusalUpdate::Set(reason) => current.last_refusal = Some(reason),
                     }
                     if let Some(candidate) = snapshot.as_ref() {

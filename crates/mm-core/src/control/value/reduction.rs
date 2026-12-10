@@ -555,8 +555,11 @@ fn attempt(
         let slow_nonzeros = (0..d).filter(|&i| !fast[i])
             .map(|i| (sub.row_start[i]..sub.row_start[i + 1]).filter(|&entry| !fast[sub.column[entry]]).count())
             .sum::<usize>();
+        // The same measured basis as the unreduced side: a whole reduced
+        // evaluation of these rows already measured caps the formula.
         let cheapest = if slow_departure == 0.0 { 0.0 } else {
-            solve_work(super::minimal_safe_rate(slow_departure)?, seconds, slow_nonzeros, d - fast_count, nodes)
+            let formula = solve_work(super::minimal_safe_rate(slow_departure)?, seconds, slow_nonzeros, d - fast_count, nodes);
+            measured.reduced.map_or(formula, |rate| formula.min(rate * seconds))
         };
         if spent + cheapest >= unreduced {
             rows_only = false;
@@ -578,18 +581,22 @@ fn attempt(
             continue;
         };
         if let Some(found) = verified(
-            segment, &sub, &elimination, &exit_law, &prepared, half, &terminal, checked, unreduced, &mut spent, &mut this, work,
+            segment, &sub, &elimination, &exit_law, &prepared, half, &terminal, checked, unreduced, measured.reduced, &mut spent,
+            &mut this, work,
         )? {
             return Ok(Some(found));
         }
         stage(this, refusal);
-        // A failed check (X, ℓ, residuals) is the rows'; economy and the
-        // bound depend on the strip and its terminal.
-        rows_only &= this == ReductionRefusal::ChecksFailed;
+        // `verified` refused on economy or the bound, which depend on the
+        // strip and its terminal, not on the rows alone.
+        rows_only = false;
         // Only this candidate's own bound, at the terminal, calls for the
         // boundary layer (not a stage another candidate reached).
         if this == ReductionRefusal::BoundOverBudget {
-            match handoff(segment, &sub, &elimination, &exit_law, &prepared, &reward, half, threshold, checked, unreduced, &mut spent, work)? {
+            match handoff(
+                segment, &sub, &elimination, &exit_law, &prepared, &reward, half, threshold, checked, unreduced, measured.reduced,
+                &mut spent, work,
+            )? {
                 Handoff::Handed(values, report) => return Ok(Some((values, report))),
                 Handoff::Unreduced(values) => {
                     *unreduced_values = Some(values);
@@ -712,8 +719,8 @@ fn prepare(
 #[allow(clippy::too_many_arguments)]
 fn verified(
     segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
-    prepared: &Prepared, half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, spent: &mut f64,
-    refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
+    prepared: &Prepared, half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, measured_reduced: Option<f64>,
+    spent: &mut f64, refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
     let mut stage = |at: ReductionRefusal| *refusal = (*refusal).max(at);
     let d = sub.index.len();
@@ -727,7 +734,14 @@ fn verified(
     let reduced_solve = if reduced_departure == 0.0 { 0.0 } else {
         solve_work(super::minimal_safe_rate(reduced_departure)?, seconds, slow.rows.column.len(), slow.states.len(), nodes_count)
     };
-    if !(*spent + reduced_solve + recovery < unreduced) {
+    // Every remaining step of the reduced path is counted before the
+    // decision (the z(0) replay below included), and the report carries
+    // the same quantity the decision used. The measured basis of the
+    // unreduced side, here too: a whole reduced evaluation of these rows
+    // already measured caps the formula.
+    let reduced_total = *spent + replay as f64 + reduced_solve + recovery;
+    let reduced_total = measured_reduced.map_or(reduced_total, |rate| reduced_total.min(rate * seconds));
+    if !(reduced_total < unreduced) {
         return Ok(None);
     }
     stage(ReductionRefusal::ChecksFailed);
@@ -816,7 +830,7 @@ fn verified(
     let report = ReductionReport {
         fast_rows: d - slow.states.len(), slow_rows: slow.states.len(), nonzeros_before: sub.column.len(),
         nonzeros_after: slow.rows.column.len(), structural_error: worst, unreduced_work: unreduced,
-        reduced_work: *spent + reduced_solve + recovery,
+        reduced_work: reduced_total,
         handoff_seconds: 0.0,
         handoff_error: 0.0,
     };
@@ -852,8 +866,8 @@ enum Handoff {
 #[allow(clippy::too_many_arguments)]
 fn handoff(
     segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
-    prepared: &Prepared, reward: &[f64], half: f64, threshold: f64, checked: &Checked, unreduced: f64, spent: &mut f64,
-    work: &mut dyn SolverWork,
+    prepared: &Prepared, reward: &[f64], half: f64, threshold: f64, checked: &Checked, unreduced: f64,
+    measured_reduced: Option<f64>, spent: &mut f64, work: &mut dyn SolverWork,
 ) -> Result<Handoff> {
     let d = sub.index.len();
     let rows = segment.rows.len();
@@ -927,7 +941,8 @@ fn handoff(
         // A work stop inside the check keeps the full solve advanced so far:
         // it is carried on below as the unreduced solve.
         let found = match verified(
-            &reduced_segment, sub, elimination, exit_law, prepared, half, &current, checked, unreduced, spent, &mut this, work,
+            &reduced_segment, sub, elimination, exit_law, prepared, half, &current, checked, unreduced, measured_reduced, spent,
+            &mut this, work,
         ) {
             Ok(found) => found,
             Err(reason) if solver_resource_exhausted(&reason) => break,
@@ -946,13 +961,65 @@ fn handoff(
     if at == 0.0 {
         return Ok(Handoff::None);
     }
-    // No handoff: carry the full solve on to the end, to the budget.
+    // No handoff: carry the full solve on to the end, to the budget. When
+    // the resources refuse that, the solve advanced so far is kept as a
+    // partial value: from V(at), span(V(s) − V(at)) ≤ (s − at)·span(b + L V(at))
+    // (V' = b + LV and e^{uL} is span non-expansive), so each later node
+    // reads V(at) with that drift added to its error.
     if at < seconds {
-        advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work)?;
+        match advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work) {
+            Ok(_) => {}
+            Err(reason) if solver_resource_exhausted(&reason) => {
+                let later: Vec<f64> = segment.nodes.iter().copied().filter(|&s| s > at).collect();
+                collected.extend(held_partial(sub, &current, reward, half, at, carried, &later, rows, work)?);
+            }
+            Err(reason) => return Err(reason),
+        }
     }
     Ok(Handoff::Unreduced(CenteredValues {
         available: mask, nodes: collected, reduction: ReductionOutcome::Refused(ReductionRefusal::BoundOverBudget),
     }))
+}
+
+/// A partial value past the time a full solve reached: from V(at) with
+/// span error `carried`, D = V − V(at) obeys D' = L D + (b + L V(at)),
+/// D(0) = 0, and e^{uL} is span non-expansive, so
+/// span(V(s) − V(at)) ≤ (s − at)·span(b + L V(at)); each later node reads
+/// V(at) with that drift (its span, each row's rounding, the reward
+/// enclosure) added to the carried error. The drift is read row by row
+/// without a buffer; its O(nnz) work is charged (after the deadline the
+/// charge is refused but the work is still this one read); the later
+/// nodes' values are admitted as memory (no deadline: they are computed).
+#[allow(clippy::too_many_arguments)]
+fn held_partial(
+    sub: &Available, current: &[f64], reward: &[f64], half: f64, at: f64, carried: f64, later: &[f64], rows: usize,
+    work: &mut dyn SolverWork,
+) -> Result<Vec<NodeValue>> {
+    let d = sub.index.len();
+    let _ = work.charge(sub.column.len() + d);
+    let (mut low, mut high, mut rounding) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+    for i in 0..d {
+        let mut sum = reward[i];
+        let mut magnitude = reward[i].abs();
+        for entry in sub.row_start[i]..sub.row_start[i + 1] {
+            let term = sub.rate[entry] * (current[sub.column[entry]] - current[i]);
+            sum += term;
+            magnitude += term.abs();
+        }
+        low = low.min(sum);
+        high = high.max(sum);
+        rounding = rounding.max(gamma_bound(sub.row_start[i + 1] - sub.row_start[i] + 3) * magnitude);
+    }
+    let drift_span = (high - low).max(0.0) + 2.0 * rounding + 2.0 * half;
+    work.reserve_memory(later.len().saturating_mul(rows).saturating_mul(std::mem::size_of::<f64>()))?;
+    let mut held = vec![0.0; rows];
+    for (compact, &row) in sub.index.iter().enumerate() {
+        held[row] = current[compact];
+    }
+    Ok(later.iter().map(|&seconds| NodeValue {
+        seconds, values: held.clone(),
+        span_error: (carried + (seconds - at) * drift_span) * (1.0 + 4.0 * EPS),
+    }).collect())
 }
 
 /// Ṽ_F = X̂ Ṽ_S + ŷ, Ṽ_S kept, in compact order.
@@ -993,7 +1060,7 @@ mod tests {
         let exit_law = elimination.exit_law(2, &mut spent, &mut work).unwrap();
         let prepared = prepare(&sub, &elimination, &exit_law, &[0.0, 0.0], 2, &mut spent, &mut work).unwrap().unwrap();
         let (values, report) = verified(
-            &segment, &sub, &elimination, &exit_law, &prepared, 0.0, &terminal, &checked, f64::INFINITY, &mut spent, &mut ReductionRefusal::NotApplicable, &mut work,
+            &segment, &sub, &elimination, &exit_law, &prepared, 0.0, &terminal, &checked, f64::INFINITY, None, &mut spent, &mut ReductionRefusal::NotApplicable, &mut work,
         ).unwrap().unwrap();
         let node = &values.nodes[1];
         let static_difference = node.values[0] - node.values[1];
@@ -1001,5 +1068,46 @@ mod tests {
         let truth_difference = -(-1.0_f64).exp();
         assert!(((static_difference - truth_difference).abs() - 0.367_879).abs() < 1e-6);
         assert!(report.structural_error >= 0.367_879 && node.span_error >= 0.367_879);
+    }
+
+    /// The partial value past a refused continuation: V(at) held, with the
+    /// drift bound (s − at)·span(b + L V(at)) added, covers the true value
+    /// differences at later times (against RK4 on a three-state chain).
+    #[test]
+    fn a_held_partial_value_covers_the_truth() {
+        let rows = chain(3, &[(0, 1, 2.0), (1, 2, 1.0), (2, 0, 3.0), (0, 2, 0.5)], &[1.0, -0.5, 0.2]);
+        let terminal = [0.0, 1.0, -1.0];
+        let sub = available(&rows, None).unwrap();
+        let reward: Vec<f64> = (0..3).map(|i| rows.reward[i].midpoint()).collect();
+        let rk4 = |v0: &[f64], seconds: f64| -> Vec<f64> {
+            let drift = |v: &[f64]| -> Vec<f64> {
+                (0..3).map(|i| reward[i] + rows.diagonal[i] * v[i]
+                    + (rows.row_start[i]..rows.row_start[i + 1]).map(|e| rows.rate[e] * v[rows.column[e]]).sum::<f64>()).collect()
+            };
+            let steps = 200_000;
+            let h = seconds / steps as f64;
+            let mut v = v0.to_vec();
+            for _ in 0..steps {
+                let k1 = drift(&v);
+                let k2 = drift(&v.iter().zip(&k1).map(|(x, k)| x + h / 2.0 * k).collect::<Vec<_>>());
+                let k3 = drift(&v.iter().zip(&k2).map(|(x, k)| x + h / 2.0 * k).collect::<Vec<_>>());
+                let k4 = drift(&v.iter().zip(&k3).map(|(x, k)| x + h * k).collect::<Vec<_>>());
+                for i in 0..3 {
+                    v[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+                }
+            }
+            v
+        };
+        let at = 0.5;
+        let current = rk4(&terminal, at);
+        let later = [0.75, 1.5, 4.0];
+        let held = held_partial(&sub, &current, &reward, 0.0, at, 0.0, &later, 3, &mut usize::MAX.clone()).unwrap();
+        for node in &held {
+            let truth = rk4(&terminal, node.seconds);
+            for i in 0..3 {
+                let gap = (node.values[i] - node.values[0]) - (truth[i] - truth[0]);
+                assert!(gap.abs() <= node.span_error + 1e-9, "row {i} at {}: {gap} > {}", node.seconds, node.span_error);
+            }
+        }
     }
 }
