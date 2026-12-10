@@ -230,6 +230,8 @@ pub struct Lifecycle {
     solves_recorded: Option<(u64, u64, u64, u64)>,
     /// The release refresh counts (by `RefreshOutcome`) last recorded.
     refreshes_recorded: Option<std::collections::BTreeMap<String, u64>>,
+    /// The largest deep level law (atoms) already in the run log.
+    level_law_atoms_recorded: usize,
     /// The fill forecast counts last recorded in the run log.
     forecasts_recorded: Option<learner::ForecastCounts>,
     /// The journal encoding of the control snapshot in force, kept from
@@ -393,6 +395,7 @@ impl Lifecycle {
             solves_recorded: None,
             forecasts_recorded: None,
             refreshes_recorded: None,
+            level_law_atoms_recorded: 0,
             control_encoding: None,
         })
     }
@@ -588,6 +591,18 @@ impl Lifecycle {
                     }
                     Some(_) => {}
                     None => self.refreshes_recorded = Some(refreshes.clone()),
+                }
+                // A new largest deep level law (A2 deep reactions, #857
+                // F3): its atoms multiply the installation's successors.
+                let atoms = learning.status().largest_level_law_atoms;
+                if atoms > self.level_law_atoms_recorded {
+                    notes.push(Note {
+                        phase: self.status.phase,
+                        detail: "deep level law atoms".to_string(),
+                        model_sha256: None,
+                        values: vec![("largest_level_law_atoms", i128::try_from(atoms).unwrap_or(i128::MAX))],
+                    });
+                    self.level_law_atoms_recorded = atoms;
                 }
                 // The fill forecasts of decision labels since the last
                 // record (#754): orders forecast and Unknown by cause, as

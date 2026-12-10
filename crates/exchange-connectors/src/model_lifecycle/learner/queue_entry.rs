@@ -66,6 +66,72 @@ pub(super) struct EntryFeedback {
     decision_fill_history_ms: Option<[u64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history_batch_receive_ns: Option<u64>,
+    /// The covered book's level at real entries behind the best against
+    /// the model's invariant level law there (#857 F1).
+    depth_level_fit: DepthLevelFit,
+}
+
+/// The declared hypothesis of the release's deep reactions, scored on real
+/// entries (A2, `market_events::untracked_level`): a level d ticks behind
+/// the best that the model state does not follow is taken at the invariant
+/// law Poisson(λ_d), λ_d = α_d/κ_d of its frozen-distance depth law
+/// (`QueueRemovalLaw::invariant_level_mean`), independent of the followed
+/// state. At each Post or Amend the Trader decided behind the best, the
+/// external lots k the covered book showed at its price at the decision
+/// cut (own resting lots there excluded, as the entry's `decision_depth`)
+/// are compared with λ_d of the model in force: per distance, the entries,
+/// Σ(k − λ) (bias), Pearson's Σ(k − λ)²/λ (≈ entries under the law; much
+/// larger: over-dispersed or dependent), the log score Σ ln p_λ(k), and the
+/// entries impossible under it (k > 0 at λ = 0). Entries whose distance has
+/// no invariant law (or no model, depth or covered price) are counted
+/// apart; an entry the calibration memory pauses is not scored.
+/// Diagnostic only: it changes no law.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct DepthLevelFit {
+    /// Entry d − 1: d ticks behind the best, both sides.
+    distances: Vec<DepthLevelFitCell>,
+    without_law: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct DepthLevelFitCell {
+    entries: u64,
+    residual: f64,
+    pearson: f64,
+    log_score: f64,
+    impossible: u64,
+}
+
+impl DepthLevelFit {
+    /// One entry `distance` ticks behind the best on `side` (0 bid, 1 ask)
+    /// with `lots` external lots displayed at its price at the decision.
+    fn observe(&mut self, queue: Option<&mm_core::control::model::QueueRemovalLaw>, side: usize, distance: u64, lots: Option<i64>) {
+        let (Some(queue), Some(lots)) = (queue, lots.and_then(|lots| u64::try_from(lots).ok())) else {
+            self.without_law = self.without_law.saturating_add(1);
+            return;
+        };
+        let (Ok(mean), Ok(index)) = (queue.invariant_level_mean(side, distance), usize::try_from(distance - 1)) else {
+            self.without_law = self.without_law.saturating_add(1);
+            return;
+        };
+        if self.distances.len() <= index {
+            // The model's followed depth bounds the distances.
+            self.distances.resize_with(index + 1, DepthLevelFitCell::default);
+        }
+        let cell = &mut self.distances[index];
+        cell.entries = cell.entries.saturating_add(1);
+        let k = lots as f64;
+        cell.residual += k - mean;
+        if mean == 0.0 {
+            if lots > 0 {
+                cell.impossible = cell.impossible.saturating_add(1);
+            }
+            return;
+        }
+        cell.pearson += (k - mean) * (k - mean) / mean;
+        let (ln_factorial, _) = mm_core::control::value::ln_gamma(k + 1.0);
+        cell.log_score += k * mean.ln() - mean - ln_factorial;
+    }
 }
 
 type CohortKey = (i8, i64, i64, bool);
@@ -536,6 +602,10 @@ impl EntryFeedback {
                 let offset = decision_cut.and_then(|cut| cut.external_touch().ok())
                     .and_then(|t| price.checked_sub(if side > 0 { t.bid_ticks } else { t.ask_ticks }))
                     .and_then(|delta| delta.checked_mul(i64::from(side)));
+                if let Some(behind) = offset.filter(|&offset| offset < 0) {
+                    let queue = before.model.as_deref().and_then(|model| model.execution.queue_removal.as_ref());
+                    self.depth_level_fit.observe(queue, usize::from(side < 0), behind.unsigned_abs(), depth);
+                }
                 self.open.push(Entry {
                     amend: matches!(command.action, Action::Amend { .. }), offset, counted: false, bridge: None,
                     command_id: command.id, key, side, price, decision_ns: record.decision.now_ns,
@@ -760,6 +830,7 @@ pub(super) struct EntryFeedbackStatus<'a> {
     fill_outcome_unidentified: u64,
     fill_history_ms: Option<[u64; 2]>,
     fill_integrity_sources: usize,
+    depth_level_fit: &'a DepthLevelFit,
 }
 
 impl EntryFeedback {
@@ -780,6 +851,7 @@ impl EntryFeedback {
             fill_outcome_unidentified: self.fill_outcome_unidentified,
             fill_history_ms: self.fill_integrity.as_ref().and_then(|watermark| watermark.history_ms),
             fill_integrity_sources: self.fill_integrity.as_ref().map_or(0, |watermark| watermark.private_watermarks.len()),
+            depth_level_fit: &self.depth_level_fit,
         }
     }
 }
@@ -918,6 +990,44 @@ mod tests {
         assert_eq!((cohort.accepted, cohort.censored, cohort.reached), (1, 0, 1));
         assert_eq!((restored.censored, restored.reached, restored.revision), (0, 1, 1));
         assert!(restored.censored_keys.is_empty());
+    }
+
+    /// #857 F1: real entries behind the best scored against the invariant
+    /// level law Poisson(2) 1 tick behind (lots join at 4/s, each leaves
+    /// at 2/s); 2 ticks behind has no law and is counted apart.
+    #[test]
+    fn deep_entries_score_the_invariant_level_law() {
+        use mm_core::control::model::{CalibrationInformation, DepthLevelEvidence, QueueRemovalEvidence, QueueRemovalLaw};
+        let queue = QueueRemovalLaw {
+            per_lot_second: [0.01; 2],
+            ahead_odds: 1.0,
+            evidence: QueueRemovalEvidence {
+                entry_cohorts: std::sync::Arc::from(Vec::new()),
+                removed_lots: [10.0; 2], lot_seconds: [1000.0; 2], added_lots: [10.0; 2], level_seconds: [1000.0; 2],
+                depth: vec![
+                    DepthLevelEvidence { removed_lots: [200.0; 2], lot_seconds: [100.0; 2], added_lots: [400.0; 2], level_seconds: [100.0; 2] },
+                    DepthLevelEvidence::default(),
+                ],
+                reached_generations: 0, unreached_generations: 0, informative_generations: 0,
+                odds_score: 0.0, odds_information: 0.0,
+                information: CalibrationInformation {
+                    prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0, forgetting_per_second: 0.0, labels: 0,
+                },
+            },
+        };
+        let mut fit = DepthLevelFit::default();
+        fit.observe(Some(&queue), 0, 1, Some(2));
+        fit.observe(Some(&queue), 1, 1, Some(5));
+        fit.observe(Some(&queue), 0, 2, Some(3));
+        fit.observe(None, 0, 1, Some(3));
+        assert_eq!(fit.without_law, 2);
+        let cell = &fit.distances[0];
+        assert_eq!(cell.entries, 2);
+        assert!((cell.residual - 3.0).abs() < 1e-12);
+        assert!((cell.pearson - 4.5).abs() < 1e-12);
+        // ln p(2) + ln p(5) under Poisson(2).
+        let expected = (2.0 * 2f64.ln() - 2.0 - 2f64.ln()) + (5.0 * 2f64.ln() - 2.0 - 120f64.ln());
+        assert!((cell.log_score - expected).abs() < 1e-9);
     }
 }
 

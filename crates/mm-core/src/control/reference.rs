@@ -189,8 +189,8 @@ pub(crate) struct Domain<'a> {
     pub maximum_inventory_lots: u64,
     /// Depth actually covered by the cut, with its distance-specific law
     /// (`depth_at_cut`); for a model reaction, every distance the law
-    /// supports (`depth_in_model`).
-    pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2])>,
+    /// supports (`depth_in_model`). The source says which.
+    pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)>,
     /// The legal sizes of the reference policy's commands
     /// (`for_each_candidate`): the venue rule of the release
     /// (`release::VenueSizes`), so reference reactions and live decisions
@@ -208,32 +208,46 @@ impl std::fmt::Debug for Domain<'_> {
     }
 }
 
+/// Where a domain's deep levels come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthSource {
+    /// A real cut: the level an order joins is the covered book's
+    /// (`pipeline::track_own_levels`); a distance needs the depth law
+    /// that evolves it.
+    Cut,
+    /// A model state: the level an unfollowed order joins is the invariant
+    /// law of its distance (`market_events::untracked_level`); a distance
+    /// needs that law too (`QueueRemovalLaw::invariant_level_mean`).
+    Model,
+}
+
 impl<'a> Domain<'a> {
     pub(crate) fn depth_at_cut(
         cut: &super::select::ControlInputs<'_>, queue: Option<&'a super::model::QueueRemovalLaw>,
-    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2])> {
+    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)> {
         let (queue, quote, coverage) = (queue?, cut.economic_bbo?, cut.book.coverage.as_ref()?);
         if cut.book.invalid.is_some() || cut.tick_atoms <= 0 {
             return None;
         }
         let bid_depth = quote.bid.saturating_sub(coverage.bid_floor.max(1)).max(0) / cut.tick_atoms;
         let ask_depth = coverage.ask_ceiling.saturating_sub(quote.ask).max(0) / cut.tick_atoms;
-        Some((queue, [bid_depth as u64, ask_depth as u64]))
+        Some((queue, [bid_depth as u64, ask_depth as u64], DepthSource::Cut))
     }
 
     /// The depth of a model reaction (the release's reference, A2): a
     /// model state carries no book behind the best but its own followed
-    /// level, so every distance the depth queue law has exposure at on a
-    /// side is in its domain (the same `lawful` evidence a cut's covered
-    /// depth admits); the level a reaction's order joins there is the law
-    /// of that distance (`market_events::untracked_level`) at its effect,
-    /// never a level the state does not hold. None without the law.
+    /// level, so every distance whose level the depth queue law gives an
+    /// invariant law on a side is in its domain (`QueueRemovalLaw::
+    /// invariant_level_mean`, the criterion of `market_events::
+    /// untracked_level` itself: exposure, and lots that leave where lots
+    /// join); the level a reaction's order joins there is that law at its
+    /// effect, never a level the state does not hold. None without the law.
     pub(crate) fn depth_in_model(
         queue: Option<&'a super::model::QueueRemovalLaw>,
-    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2])> {
+    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)> {
         let queue = queue?;
         let followed = u64::try_from(queue.evidence.depth.len()).unwrap_or(u64::MAX);
-        Some((queue, [followed; 2]))
+        Some((queue, [followed; 2], DepthSource::Model))
     }
 }
 
@@ -430,30 +444,32 @@ impl CandidateDomain {
             if room == 0 {
                 continue;
             }
-            let (depth, queue) = match domain.depth {
-                Some((queue, limits)) => {
+            let (depth, queue, source) = match domain.depth {
+                Some((queue, limits, source)) => {
                     let limit = usize::try_from(limits[side]).unwrap_or(usize::MAX);
-                    (&queue.evidence.depth[..queue.evidence.depth.len().min(limit)], Some(queue))
+                    (&queue.evidence.depth[..queue.evidence.depth.len().min(limit)], Some(queue), source)
                 }
-                None => (&[][..], None),
+                None => (&[][..], None, DepthSource::Cut),
             };
-            // The own order's tracked level behind the best when the
-            // covered depth has no law there.
+            // Entry d − 1 is d ticks behind the best: its depth law (a cut)
+            // or also its level's invariant law (a model state).
+            let lawful = |index: usize| {
+                let evidence = &depth[index];
+                evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0
+                    && (source == DepthSource::Cut
+                        || queue.is_some_and(|queue| queue.invariant_level_mean(side, index as u64 + 1).is_ok()))
+            };
+            // The own order's tracked level behind the best when the depth
+            // domain does not hold its distance.
             let tracked = observed.own_level[side].map(|level| {
                 if side == 0 { level.price_ticks - best[0] } else { best[1] - level.price_ticks }
             }).filter(|&inside| {
                 let distance = inside.unsigned_abs();
-                inside < 0 && (distance > depth.len() as u64
-                    || queue.is_none_or(|queue| queue.depth_rates(side, distance).is_err()))
+                inside < 0 && usize::try_from(distance - 1).ok().is_none_or(|index| index >= depth.len() || !lawful(index))
             });
-            let lawful = |evidence: &super::model::DepthLevelEvidence| {
-                evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0
-            };
-            out.lawless_prices = u32::try_from(depth.iter().filter(|evidence| !lawful(evidence)).count()).unwrap_or(u32::MAX);
-            out.covered_depth_ticks = depth.iter().rposition(lawful).map_or(0, |index| index as u64 + 1);
-            let deep = depth.iter().enumerate().rev().filter_map(|(index, evidence)| {
-                lawful(evidence).then_some(-((index + 1) as i64))
-            });
+            out.lawless_prices = u32::try_from((0..depth.len()).filter(|&index| !lawful(index)).count()).unwrap_or(u32::MAX);
+            out.covered_depth_ticks = (0..depth.len()).rposition(lawful).map_or(0, |index| index as u64 + 1);
+            let deep = (0..depth.len()).rev().filter_map(|index| lawful(index).then_some(-((index + 1) as i64)));
             let prices: Vec<i64> = tracked.into_iter().chain(deep).chain(0..spread).collect();
             super::inventory::reserve_solver_items::<Level>(work, prices.len())?;
             out.levels.try_reserve_exact(prices.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: candidate levels"))?;
@@ -665,6 +681,22 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(visited_deep);
+        // Lots that join 1 tick behind and never leave: the depth law
+        // evolves a followed level there (a cut's domain holds it), but the
+        // level has no invariant law, so a model reaction's domain does not
+        // (the criterion of `untracked_level`), and an own level followed
+        // there stays its tracked price.
+        let stuck = crate::control::kernel::market_events::tests::queue_with_depth(vec![crate::control::model::DepthLevelEvidence {
+            removed_lots: [0.0; 2], lot_seconds: [100.0; 2], added_lots: [400.0; 2], level_seconds: [100.0; 2],
+        }]);
+        let model = CandidateDomain::of(&observed, &Domain { depth: Domain::depth_in_model(Some(&stuck)), ..domain }, 1, &LotGrid, work).unwrap();
+        assert!(deep(&model, 0).is_empty() && model.sides[0].lawless_prices == 1);
+        let at_cut = CandidateDomain::of(&observed, &Domain { depth: Some((&stuck, [1, 1], DepthSource::Cut)), ..domain }, 1, &LotGrid, work).unwrap();
+        assert_eq!(deep(&at_cut, 0), vec![-1]);
+        let mut followed = state;
+        followed.core.own_level[0] = Some(crate::control::kernel::joint_fill::OwnLevel { price_ticks: 99, lots: 2 });
+        let tracked = CandidateDomain::of(&Observable::of(&followed), &Domain { depth: Domain::depth_in_model(Some(&stuck)), ..domain }, 1, &LotGrid, work).unwrap();
+        assert_eq!(deep(&tracked, 0), vec![-1]);
         // No depth law: no deep price.
         let without = CandidateDomain::of(&observed, &Domain { depth: Domain::depth_in_model(None), ..domain }, 1, &LotGrid, work).unwrap();
         assert!(deep(&without, 0).is_empty() && deep(&without, 1).is_empty());
