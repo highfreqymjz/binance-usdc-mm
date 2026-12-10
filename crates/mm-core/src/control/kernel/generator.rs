@@ -595,6 +595,27 @@ pub(crate) struct Representatives {
     pub horizon_seconds: Option<f64>,
 }
 
+impl Representatives {
+    /// Heap bytes of the leaf set (memory accounting of a resident
+    /// release, A2/A4): Vec buffers exactly, B-tree maps by their bound
+    /// (`inventory::btree_heap`), nested heaps included.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        use crate::control::inventory::{btree_heap, vec_heap};
+        let mut bytes = vec_heap(&self.leaves).saturating_add(vec_heap(&self.exact_axes)).saturating_add(btree_heap(&self.by_class));
+        for ((_, values), rows) in &self.by_class {
+            bytes = bytes.saturating_add(vec_heap(values)).saturating_add(vec_heap(rows));
+        }
+        for leaf in &self.leaves {
+            bytes = bytes.saturating_add(vec_heap(&leaf.exposure)).saturating_add(btree_heap(&leaf.arrivals))
+                .saturating_add(btree_heap(&leaf.departure)).saturating_add(btree_heap(&leaf.parent_departure));
+            for parents in leaf.arrivals.values() {
+                bytes = bytes.saturating_add(btree_heap(parents));
+            }
+        }
+        bytes
+    }
+}
+
 pub(crate) enum Projection {
     Leaf(usize),
     /// A class with no leaf yet: closure adds its coarse leaf.
