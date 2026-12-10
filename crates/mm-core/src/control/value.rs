@@ -1223,6 +1223,60 @@ pub(super) mod tests {
         }
     }
 
+    /// Span non-expansiveness on random kernels (§8): with no reward, the
+    /// propagated value e^{sL}G is a probability average of G row by row,
+    /// so span(V(s)) ≤ span(G) at every node (up to the reported error),
+    /// and span(V(s)) never grows with s; a normalized calendar jump also
+    /// carries a difference of terminals without growing its span.
+    #[test]
+    fn random_kernels_do_not_expand_the_span() {
+        // A fixed linear congruential stream: reproducible random kernels.
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut uniform = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for trial in 0..24 {
+            let n = 2 + trial % 5;
+            let mut edges = Vec::new();
+            for i in 0..n {
+                for j in (0..n).filter(|&j| j != i) {
+                    if uniform() < 0.6 {
+                        edges.push((i, j, 0.01 + 5.0 * uniform()));
+                    }
+                }
+            }
+            let rows = chain(n, &edges, &vec![0.0; n]);
+            let terminal: Vec<f64> = (0..n).map(|_| 10.0 * uniform() - 5.0).collect();
+            let nodes: Vec<f64> = (0..=12).map(|k| f64::from(k) * 0.5).collect();
+            let values = evaluate(&segment(&rows, &terminal, &nodes, 1e-9), &mut usize::MAX.clone()).unwrap();
+            let mut previous = span(&terminal);
+            for node in &values.nodes {
+                let current = span(&node.values);
+                assert!(current <= span(&terminal) + 2.0 * node.span_error, "trial {trial} s={}: {current}", node.seconds);
+                assert!(current <= previous + 2.0 * node.span_error, "trial {trial} s={}: {current} > {previous}", node.seconds);
+                previous = current;
+            }
+            // A random normalized jump on the difference of two terminals.
+            let other: Vec<f64> = (0..n).map(|_| 10.0 * uniform() - 5.0).collect();
+            let successors: Vec<Vec<(usize, f64)>> = (0..n).map(|_| {
+                let raw: Vec<f64> = (0..n).map(|_| uniform()).collect();
+                let total: f64 = raw.iter().sum();
+                raw.iter().enumerate().map(|(j, w)| (j, w / total)).collect()
+            }).collect();
+            let reward = vec![crate::control::interval::Interval::point(0.0); n];
+            let jump = |values: &[f64]| calendar_jump(&CenteredValues {
+                available: vec![true; n],
+                nodes: vec![NodeValue { seconds: 0.0, values: values.to_vec(), span_error: 0.0 }],
+                reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable),
+            }, 0, &CalendarJump { reward: &reward, successors: &successors }).unwrap();
+            let (a, b) = (jump(&terminal), jump(&other));
+            let before: Vec<f64> = terminal.iter().zip(&other).map(|(x, y)| x - y).collect();
+            let after: Vec<f64> = a.values.iter().zip(&b.values).map(|(x, y)| x - y).collect();
+            assert!(span(&after) <= span(&before) + a.span_error + b.span_error, "trial {trial}");
+        }
+    }
+
     /// Two closed classes with different long-run gains (absorbing 1 earns
     /// 1/s, absorbing 2 nothing): the span bound holds with no common gain.
     #[test]

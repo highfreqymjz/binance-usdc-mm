@@ -229,7 +229,9 @@ pub(crate) enum Change {
     },
     /// The answer of an in-flight protective reduction: `filled_lots`
     /// executed against the external book at `cost_ticks` from the mid
-    /// summed over the filled lots (`DisposalDepthLaw::sweep`); the rest
+    /// summed over the filled lots (`DisposalDepthLaw::sweep`, a point; a
+    /// touch-limit IOC past an improved best, an enclosure of the prices it
+    /// can have reached, `terminal::touch_limit_fill`); the rest
     /// expired. With nothing filled the command resolves and dependants
     /// proceed; an execution stays in flight, unreported, until its
     /// Receipt.
@@ -237,7 +239,7 @@ pub(crate) enum Change {
         side: usize,
         command: u64,
         filled_lots: u64,
-        cost_ticks: f64,
+        cost_ticks: Interval,
     },
     /// The in-flight reduction's answer clock ages into `phase` (latent).
     ReducePhase { phase: u8 },
@@ -420,7 +422,7 @@ impl State {
             Change::Reduction { side, command, filled_lots, cost_ticks } => {
                 let reduce = self.reduce.filter(|_| ours(side, command)).ok_or("joint reduction answers no in-flight reduction")?;
                 let requested = reduce.command.replacement.ok_or("joint reduction lacks its size")?.lots;
-                if reduce.executed.is_some() || filled_lots > requested || !cost_ticks.is_finite() {
+                if reduce.executed.is_some() || filled_lots > requested || cost_ticks.validate().is_err() || cost_ticks.lower < 0.0 {
                     return Err("invalid joint reduction answer".into());
                 }
                 let filled = i128::from(filled_lots);
@@ -766,13 +768,14 @@ impl EventPricing<'_> {
     /// X ∓ cost/lots ticks; the fee is the official taker fee at that
     /// price, enclosing schedule rounding over every lot partition (fee
     /// linear in price: the expected fee is the fee of the expected
-    /// notional).
+    /// notional). A cost known only within an enclosure (a touch-limit
+    /// IOC past an improved best) encloses both the slippage and the fee.
     pub(crate) fn taker_reduction(
-        &self, price: Option<EconomicPrice>, side: usize, lots: u64, cost_ticks: f64,
+        &self, price: Option<EconomicPrice>, side: usize, lots: u64, cost_ticks: Interval,
     ) -> Result<(Interval, Interval)> {
         let taker = self.taker_fee.as_ref()
             .ok_or("Unknown: a protective reduction outside the terminal segment has no taker schedule")?;
-        if side > 1 || !(cost_ticks.is_finite()) {
+        if side > 1 || cost_ticks.validate().is_err() {
             return Err("invalid protective reduction".into());
         }
         if lots == 0 {
@@ -783,21 +786,24 @@ impl EventPricing<'_> {
         // Buying from the asks: execution above the mid; selling: below.
         let direction = if side == 0 { 1.0 } else { -1.0 };
         let tick = self.contract.units().tick as f64;
-        let average_atoms = x.half_atoms() + direction * cost_ticks * tick / lots as f64;
-        if !(average_atoms.is_finite() && average_atoms >= 1.0) {
+        let averages = [cost_ticks.lower, cost_ticks.upper]
+            .map(|cost| x.half_atoms() + direction * cost * tick / lots as f64);
+        if averages.iter().any(|average| !(average.is_finite() && *average >= 1.0)) {
             return Err("protective reduction price leaves the representable range".into());
         }
+        let (low, high) = (averages[0].min(averages[1]), averages[0].max(averages[1]));
         let fee_at = |atoms: f64| -> Result<Interval> {
             let atoms = i64::try_from(atoms as i128).map_err(|_| "reduction price overflow")?;
             taker.execution(atoms, self.contract.units().lot)
                 .and_then(|fee| fee.mul(Interval::from_integer(i128::from(lots))).ok())
                 .ok_or_else(|| "protective reduction fee is not representable".into())
         };
-        let fee = fee_at(average_atoms.floor())?.hull(fee_at(average_atoms.ceil())?);
+        let fee = fee_at(low.floor())?.hull(fee_at(high.ceil())?);
         // Economic reward: s·q·(X − price) − fee = −q·cost·tick − fee.
         // The cost sums the per-lot distances: one lot's atoms times it.
         let lot = self.quantity_atoms(1u64)?;
-        let slippage = super::super::reward::tick_offset_value(self.contract, lot, cost_ticks)?;
+        let slippage = super::super::reward::tick_offset_value(self.contract, lot, cost_ticks.lower)?
+            .hull(super::super::reward::tick_offset_value(self.contract, lot, cost_ticks.upper)?);
         let profit = Interval::point(0.0).sub(slippage)?.sub(fee)?;
         // Net cash: −signed q × price − fee, signed q = +q (buy) or −q (sell).
         let signed = if side == 0 { quantity } else { -quantity };
@@ -1022,18 +1028,18 @@ pub(crate) mod tests {
             taker_fee: Some(MakerFee::taker(&contract, 1_000_000).unwrap()),
         };
         let x = Some(EconomicPrice::from_bbo_atoms(100, 102).unwrap());
-        let (profit, cash) = pricing.taker_reduction(x, 1, 2, 3.0).unwrap();
+        let (profit, cash) = pricing.taker_reduction(x, 1, 2, Interval::point(3.0)).unwrap();
         assert!((profit.upper + 3.18).abs() < 1e-9 && (profit.lower + 3.20).abs() < 1e-9, "{profit:?}");
         assert!((cash.upper - 198.82).abs() < 1e-9 && (cash.lower - 198.80).abs() < 1e-9, "{cash:?}");
         // Buying back 1 lot of a short at 0.5 tick above X: 101.5, fee
         // 0.101 or 0.102 rounded to [0.10, 0.11].
-        let (profit, cash) = pricing.taker_reduction(x, 0, 1, 0.5).unwrap();
+        let (profit, cash) = pricing.taker_reduction(x, 0, 1, Interval::point(0.5)).unwrap();
         assert!((profit.upper + 0.60).abs() < 1e-9 && (profit.lower + 0.61).abs() < 1e-9, "{profit:?}");
         assert!((cash.upper + 101.60).abs() < 1e-9 && (cash.lower + 101.61).abs() < 1e-9, "{cash:?}");
         // Nothing swept: no reward. Ordinary segments have no taker schedule.
-        assert_eq!(pricing.taker_reduction(x, 1, 0, 0.0).unwrap().0, Interval::point(0.0));
+        assert_eq!(pricing.taker_reduction(x, 1, 0, Interval::point(0.0)).unwrap().0, Interval::point(0.0));
         let ordinary = EventPricing { taker_fee: None, ..pricing };
-        assert!(ordinary.taker_reduction(x, 1, 1, 0.0).unwrap_err().to_string().starts_with("Unknown"));
+        assert!(ordinary.taker_reduction(x, 1, 1, Interval::point(0.0)).unwrap_err().to_string().starts_with("Unknown"));
 
         let reduce = |lots| PendingCommand {
             id: 9, kind: CommandKind::Reduce, key: OrderKey { id: 9, generation: 0 },
@@ -1042,12 +1048,12 @@ pub(crate) mod tests {
         let mut state = State { inventory: 3, orders: [None; 2], ..start() };
         state.apply([state.time; 2], Change::Send { side: 1, command: reduce(2) }).unwrap();
         // More than requested, or past flat, is refused.
-        assert!(state.clone().apply([state.time; 2], Change::Reduction { side: 1, command: 9, filled_lots: 3, cost_ticks: 0.0 }).is_err());
-        state.apply([state.time; 2], Change::Reduction { side: 1, command: 9, filled_lots: 1, cost_ticks: 0.5 }).unwrap();
+        assert!(state.clone().apply([state.time; 2], Change::Reduction { side: 1, command: 9, filled_lots: 3, cost_ticks: Interval::point(0.0) }).is_err());
+        state.apply([state.time; 2], Change::Reduction { side: 1, command: 9, filled_lots: 1, cost_ticks: Interval::point(0.5) }).unwrap();
         assert_eq!((state.inventory, state.pending[1]), (2, None));
         // A buy reduction of a long position would increase it.
         state.apply([state.time; 2], Change::Send { side: 0, command: reduce(1) }).unwrap();
-        assert!(state.apply([state.time; 2], Change::Reduction { side: 0, command: 9, filled_lots: 1, cost_ticks: 0.0 }).is_err());
+        assert!(state.apply([state.time; 2], Change::Reduction { side: 0, command: 9, filled_lots: 1, cost_ticks: Interval::point(0.0) }).is_err());
     }
 
     /// The kernel's latent-state FIFO is the shared belief primitive on a

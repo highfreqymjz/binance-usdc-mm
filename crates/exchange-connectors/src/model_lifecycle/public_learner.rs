@@ -122,7 +122,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v8", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v9", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
