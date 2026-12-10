@@ -508,10 +508,10 @@ mod tests {
                 if let Some(order) = order {
                     let mut changes = execution(side, order.price_ticks, 1).to_vec();
                     changes.push(Change::EconomicBbo(Some([bid + jump, ask + jump])));
-                    events.push(PredictedEvent { rate: lambda, marks: vec![mark(1.0, changes, true)] });
+                    events.push(PredictedEvent { omitted: 0.0, rate: lambda, marks: vec![mark(1.0, changes, true)] });
                 }
             }
-            events.push(PredictedEvent { rate: mu, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + 1, ask + 1]))], true)] });
+            events.push(PredictedEvent { omitted: 0.0, rate: mu, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + 1, ask + 1]))], true)] });
             Ok(events)
         }))
     }
@@ -586,9 +586,9 @@ mod tests {
                 print.push(Change::Report { side: 0 });
             }
             print.push(Change::EconomicBbo(Some([100, 101])));
-            let mut events = vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, print, true)] }];
+            let mut events = vec![PredictedEvent { omitted: 0.0, rate: lambda, marks: vec![mark(1.0, print, true)] }];
             if order.ahead > 0 {
-                events.push(PredictedEvent { rate: nu, marks: vec![mark(1.0, vec![
+                events.push(PredictedEvent { omitted: 0.0, rate: nu, marks: vec![mark(1.0, vec![
                     Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 },
                 ], true)] });
             }

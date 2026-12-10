@@ -583,10 +583,10 @@ mod tests {
             let [bid, ask] = state.core.economic_bbo_atoms.unwrap();
             let mut events = Vec::new();
             if bid < 120 {
-                events.push(PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + 1, ask + 1]))], true)] });
+                events.push(PredictedEvent { omitted: 0.0, rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + 1, ask + 1]))], true)] });
             }
             if bid > 100 {
-                events.push(PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid - 1, ask - 1]))], true)] });
+                events.push(PredictedEvent { omitted: 0.0, rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid - 1, ask - 1]))], true)] });
             }
             Ok(events)
         }))
@@ -645,7 +645,7 @@ mod tests {
         let law = Law(Box::new(|state: &ModelState| {
             let bid = state.core.economic_bbo_atoms.unwrap()[0];
             Ok(if state.core.market == 0 && bid == 100 {
-                vec![PredictedEvent { rate: 2.0, marks: vec![JointMarkOf::exit()] }]
+                vec![PredictedEvent { omitted: 0.0, rate: 2.0, marks: vec![JointMarkOf::exit()] }]
             } else {
                 Vec::new()
             })
@@ -708,7 +708,7 @@ mod tests {
         let law = Law(Box::new(|state: &ModelState| {
             let bid = state.core.economic_bbo_atoms.unwrap()[0];
             Ok(if state.core.market == 0 && bid == 100 {
-                vec![PredictedEvent { rate: 2.0, marks: vec![JointMarkOf::exit()] }]
+                vec![PredictedEvent { omitted: 0.0, rate: 2.0, marks: vec![JointMarkOf::exit()] }]
             } else {
                 Vec::new()
             })

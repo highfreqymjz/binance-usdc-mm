@@ -4622,7 +4622,23 @@ fn local_mark_risk(
         Ok((response, rejected)) => (Some(response), rejected),
         Err(reason) => (None, Some(reason)),
     };
-    let mark_updates = official_mark.mark_update_statistics(through.sequence)?;
+    // Published truncated at δ (`mark_risk::truncation_tolerance`): the
+    // tail share of the release budget (one money unit per lot and tick)
+    // over 2·rate·horizon·span, span that of the release in force; with
+    // none yet, untruncated.
+    let mark_updates = official_mark.mark_update_statistics(through.sequence)?
+        .map(|statistics| {
+            let contract = &state.config.contract;
+            let units = contract.units();
+            let budget = contract.notional(units.tick, units.lot)? as f64 / 10_f64.powi(i32::from(contract.money_decimals));
+            let span = state.control.as_ref().and_then(|control| control.continuation.released.as_ref())
+                .map_or(0.0, |released| released.value_span());
+            let delta = mm_core::control::mark_risk::truncation_tolerance(
+                budget, statistics.weight / statistics.seconds, horizon_seconds, span,
+            );
+            statistics.truncated(delta)
+        })
+        .transpose()?;
     let law = fingerprint(&(
         "local-conditional-price-response-v8", &law, &price_response,
         &price_response_unavailable, &mark_updates,

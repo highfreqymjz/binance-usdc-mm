@@ -589,6 +589,8 @@ impl ReceiptForgetting {
             without_basis: copy.without_basis.value,
             forgetting_per_second: self.forgetting.per_second(candidate),
             through_sequence: self.through_sequence,
+            omitted: 0.0,
+            tolerance: 0.0,
         })
     }
 }
@@ -1754,6 +1756,11 @@ pub(super) struct Status<'a> {
     conditioning_history_sha256: &'a Option<String>,
     last_missing: &'a Option<String>,
     qualification: &'static str,
+    /// The Learner's own Mark update statistics before the publication's
+    /// truncation: the bases it keeps for scoring and their weight W (the
+    /// published copy, with its δ and omitted weight, is in the evidence).
+    mark_update_bases: usize,
+    mark_update_weight: f64,
 }
 
 impl Learning {
@@ -1833,7 +1840,10 @@ impl Learning {
                     expected_change_ticks_squared: predicted[2],
                 })
             });
+        let learned = self.receipt_forgetting.statistics();
         Status {
+            mark_update_bases: learned.as_ref().map_or(0, |statistics| statistics.bases.len()),
+            mark_update_weight: learned.as_ref().map_or(0.0, |statistics| statistics.weight),
             through: &self.through, observed_updates: self.observed_updates,
             last_observation_sequence: self.last_observation_sequence,
             baseline_updates: self.baseline_updates,

@@ -294,6 +294,12 @@ pub(crate) struct JointMark {
 pub(crate) struct PredictedEvent {
     pub rate: f64,
     pub marks: Vec<JointMark>,
+    /// Probability of the event's full mark law that a known, bounded
+    /// truncation left out (`MarkUpdateLaw`'s omitted bases): `marks` are
+    /// the kept law renormalized, whose total variation from the full law
+    /// is exactly this. Not unresolved mass, which makes the row Unknown
+    /// (`market_events`). Zero for an untruncated law.
+    pub omitted: f64,
 }
 
 /// The prediction interface (final design §1 `predict`): every event
@@ -1282,6 +1288,12 @@ pub(crate) struct JointRows {
     /// private fill price tilt θ_s at the law's θ⁰ (`Counting::tilt_response`),
     /// on the same projection and integration weights as L and L¹.
     pub tilt_response: Option<[TiltCoupling; 2]>,
+    /// Per row: Σ rate·omitted of its events (1/s), the rate at which the
+    /// row departs from the full mark laws its known truncations shortened
+    /// (`PredictedEvent::omitted`). A value read over s seconds then moves
+    /// by at most s·sup_i omitted_i·span(V), which the value solve adds to
+    /// its span error (`value::truncation_span_error`).
+    pub omitted: Vec<f64>,
 }
 
 /// ∂L/∂θ_s (`rate`: off-diagonal on L's pattern, diagonal minus their sum,
@@ -1465,6 +1477,9 @@ pub(crate) struct LeafRow {
     marks: usize,
     /// q_z of each integration point: its rate of leaving its state.
     departure: Vec<(ModelState, f64)>,
+    /// Σ rate·omitted of the row's events (1/s): the rate at which its
+    /// generator departs from the full mark laws (`JointRows::omitted`).
+    omitted: f64,
 }
 
 impl LeafRow {
@@ -1498,6 +1513,7 @@ impl LeafRow {
             outflow: BTreeMap::new(),
             marks: 0,
             departure: Vec::new(),
+            omitted: 0.0,
         }
     }
 
@@ -1541,6 +1557,7 @@ impl LeafRow {
             }
         }
         self.marks = self.marks.saturating_add(point.marks);
+        self.omitted += share * point.omitted;
         Ok(())
     }
 }
@@ -1636,9 +1653,11 @@ fn point_row(
         let mass: f64 = event.marks.iter().map(|mark| mark.probability).sum();
         if event.marks.iter().any(|mark| !(0.0..=1.0).contains(&mark.probability))
             || (mass - 1.0).abs() > 64.0 * f64::EPSILON * event.marks.len().max(1) as f64
+            || !(0.0..1.0).contains(&event.omitted)
         {
             return Err("predicted joint marks are not one normalized law".into());
         }
+        row.omitted += event.rate * event.omitted;
         work.charge(event.marks.len().max(1))?;
         row.marks = row.marks.saturating_add(event.marks.len().max(1));
         if respond {
@@ -2004,6 +2023,7 @@ pub(crate) fn build_rows(
             let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
             TiltCoupling { rate: empty(), increment: empty() }
         })),
+        omitted: Vec::new(),
     };
     let absorbing = (0..stopped.len()).map(|_| Some(Ok(LeafRow::empty())));
     for row in built.into_iter().chain(absorbing) {
@@ -2072,6 +2092,7 @@ pub(crate) fn build_rows(
         }
         rows.reward.push(row.reward);
         rows.components.push(row.components);
+        rows.omitted.push(row.omitted);
         rows.status.push(status);
     }
     rows.validate()?;
@@ -2101,6 +2122,7 @@ impl JointRows {
             status: vec![RowStatus::Built; n],
             stopped: Vec::new(),
             tilt_response: None,
+            omitted: vec![0.0; n],
         };
         rows.validate()?;
         Ok(rows)
@@ -2116,6 +2138,7 @@ impl JointRows {
         let n = self.len();
         if self.row_start.len() != n + 1 || self.reward.len() != n || self.status.len() != n
             || self.components.len() != n || self.column.len() != self.rate.len()
+            || self.omitted.len() != n || self.omitted.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0))
             || self.row_start.last() != Some(&self.column.len())
         {
             return Err("generator CSR shape".into());
@@ -2258,7 +2281,7 @@ pub(crate) mod tests {
                 mark(law(kb, ka), changes, true)
             }).collect::<Vec<_>>();
             let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders == start.core.orders {
-                vec![PredictedEvent { rate: 1.0, marks: marks.clone() }]
+                vec![PredictedEvent { omitted: 0.0, rate: 1.0, marks: marks.clone() }]
             } else {
                 Vec::new()
             })));
@@ -2306,7 +2329,7 @@ pub(crate) mod tests {
                     return Err("Unknown: no command law in this test".into());
                 }
                 Ok(if state.core.orders[0].is_some() && state.core.inventory == 0 {
-                    vec![PredictedEvent { rate: 2.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), observed)] }]
+                    vec![PredictedEvent { omitted: 0.0, rate: 2.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), observed)] }]
                 } else {
                     Vec::new()
                 })
@@ -2346,7 +2369,7 @@ pub(crate) mod tests {
         let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
             Some(working) => {
                 let fill = poisson_at_least(5.0, working.ahead + 1);
-                vec![PredictedEvent { rate: 1.0, marks: vec![
+                vec![PredictedEvent { omitted: 0.0, rate: 1.0, marks: vec![
                     // Service through the queue ahead to the first lot.
                     mark(fill, vec![
                         Change::Serve { side: 0, price_ticks: 100, lots: working.ahead + 1 }, Change::Report { side: 0 },
@@ -2387,15 +2410,15 @@ pub(crate) mod tests {
         let contract = test_contract();
         let economics = economics(&contract, &constraints());
         for (arrivals, exits, expected) in [([1.0, 3.0], [2.0, 6.0], 4.0), ([1.0, 1.0], [10.0, 0.1], 2.0 / 10.1)] {
-            let exit = move |rate: f64| PredictedEvent { rate, marks: vec![JointMark {
+            let exit = move |rate: f64| PredictedEvent { omitted: 0.0, rate, marks: vec![JointMark {
                 probability: 1.0, changes: Vec::new(), condition: 1, phase: None, observed: true,
             }] };
             let law = Law(Box::new(move |state: &ModelState| {
                 let bid = state.core.economic_bbo_atoms.unwrap()[0];
                 Ok(match (state.core.market, state.core.inventory, bid) {
                     (0, 0, _) => vec![
-                        PredictedEvent { rate: arrivals[0], marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
-                        PredictedEvent { rate: arrivals[1], marks: vec![mark(1.0, vec![
+                        PredictedEvent { omitted: 0.0, rate: arrivals[0], marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
+                        PredictedEvent { omitted: 0.0, rate: arrivals[1], marks: vec![mark(1.0, vec![
                             Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::Report { side: 0 },
                             Change::EconomicBbo(Some([101, 102])),
                         ], true)] },
@@ -2483,7 +2506,7 @@ pub(crate) mod tests {
         start.core.orders[0] = Some(order(1, 100, 2));
         let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
             Some(working) if working.remaining == 2 => {
-                vec![PredictedEvent { rate: 3.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] }]
+                vec![PredictedEvent { omitted: 0.0, rate: 3.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] }]
             }
             _ => Vec::new(),
         })));
@@ -2509,6 +2532,7 @@ pub(crate) mod tests {
         let contract = test_contract();
         let economics = economics(&contract, &constraints());
         let law = Law(Box::new(|_: &ModelState| Ok(vec![PredictedEvent {
+            omitted: 0.0,
             rate: 1.0, marks: vec![mark(0.9, vec![Change::EconomicBbo(Some([101, 102]))], true)],
         }])));
         let mut representatives = Representatives::default();
@@ -2538,8 +2562,8 @@ pub(crate) mod tests {
             let [bid, ask] = state.core.economic_bbo_atoms.unwrap();
             let shift = if bid == 100 { 1 } else { -1 };
             Ok(vec![
-                PredictedEvent { rate: move_rate, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + shift, ask + shift]))], true)] },
-                PredictedEvent { rate: fill_rate, marks: vec![mark(1.0, execution(0, 99, 1).to_vec(), true)] },
+                PredictedEvent { omitted: 0.0, rate: move_rate, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + shift, ask + shift]))], true)] },
+                PredictedEvent { omitted: 0.0, rate: fill_rate, marks: vec![mark(1.0, execution(0, 99, 1).to_vec(), true)] },
             ])
         }));
         let counting = Counting::one(0, key, 1, StopRule::Horizon);
@@ -2684,7 +2708,7 @@ pub(crate) mod tests {
             outcome: joint_fill::CommandOutcome::Installed, outcome_support_ns: [0; 2],
         });
         let law = Law(Box::new(|state: &ModelState| Ok(if state.core.economic_bbo_atoms == Some([100, 101]) {
-            vec![PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)] }]
+            vec![PredictedEvent { omitted: 0.0, rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)] }]
         } else {
             Vec::new()
         })));
@@ -2800,13 +2824,13 @@ pub(crate) mod tests {
             let bid = state.core.economic_bbo_atoms.unwrap()[0];
             Ok(match (state.core.market, state.core.inventory, bid) {
                 (0, 0, _) => vec![
-                    PredictedEvent { rate: 1.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
-                    PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![
+                    PredictedEvent { omitted: 0.0, rate: 1.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
+                    PredictedEvent { omitted: 0.0, rate: 1.0, marks: vec![mark(1.0, vec![
                         Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::Report { side: 0 },
                         Change::EconomicBbo(Some([101, 102])),
                     ], true)] },
                 ],
-                (0, 1, 100) => vec![PredictedEvent { rate: 10.0, marks: vec![JointMark {
+                (0, 1, 100) => vec![PredictedEvent { omitted: 0.0, rate: 10.0, marks: vec![JointMark {
                     probability: 1.0, changes: Vec::new(), condition: 1, phase: None, observed: true,
                 }] }],
                 _ => Vec::new(),
@@ -2904,17 +2928,17 @@ pub(crate) mod tests {
                 let bid = state.core.economic_bbo_atoms.unwrap()[0];
                 Ok(match (state.core.market, state.core.inventory, bid) {
                     (0, 0, _) => vec![
-                        PredictedEvent { rate: unit, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
-                        PredictedEvent { rate: unit, marks: vec![mark(1.0, vec![
+                        PredictedEvent { omitted: 0.0, rate: unit, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] },
+                        PredictedEvent { omitted: 0.0, rate: unit, marks: vec![mark(1.0, vec![
                             Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::Report { side: 0 },
                             Change::EconomicBbo(Some([101, 102])),
                         ], true)] },
                     ],
                     (0, 1, 100) => vec![
-                        PredictedEvent { rate: 10.0 * unit, marks: vec![JointMark {
+                        PredictedEvent { omitted: 0.0, rate: 10.0 * unit, marks: vec![JointMark {
                             probability: 1.0, changes: Vec::new(), condition: 1, phase: None, observed: true,
                         }] },
-                        PredictedEvent { rate: 5.0 * unit, marks: vec![mark(1.0, Vec::new(), false)] },
+                        PredictedEvent { omitted: 0.0, rate: 5.0 * unit, marks: vec![mark(1.0, Vec::new(), false)] },
                     ],
                     _ => Vec::new(),
                 })

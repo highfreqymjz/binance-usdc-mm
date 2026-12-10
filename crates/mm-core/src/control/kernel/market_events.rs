@@ -16,6 +16,16 @@
 //!   away (the own lots stay displayed): those marks are structurally
 //!   impossible there and their rate is removed, the rest keep theirs.
 //!   Unresolved frames make the shift law Unknown;
+//! * Official Mark updates (`MarkUpdateLaw`): the published bases of the
+//!   discounted receipt statistics. A known, bounded truncation is not
+//!   unresolved mass: the publication drops the lightest bases within a
+//!   tolerance and states their weight (`MarkUpdateStatistics::omitted`);
+//!   the event carries it as its omitted probability
+//!   (`PredictedEvent::omitted`), the kept law renormalized, and the value
+//!   solve adds its total-variation error to the span error
+//!   (`value::truncation_span_error`). Unresolved mass — a share whose
+//!   successor is not known, like a receipt without its BBO — still makes
+//!   the row Unknown;
 //! * commands in flight: the finite-phase answer law of the operation at
 //!   the side's phase (answer by outcome → resolution at the receipt,
 //!   ageing → next phase, unobserved).
@@ -80,8 +90,12 @@ impl ShiftLaw {
 pub(crate) struct MarkUpdateLaw {
     pub rate: f64,
     /// Doubled basis in units of 10^-MARK_EXACT_SCALE price atoms, with
-    /// its share.
+    /// its share among the published bases.
     pub bases: Vec<(i128, f64)>,
+    /// Share of the based weight the publication truncated away
+    /// (`MarkUpdateStatistics::omitted`): the Mark event's omitted
+    /// probability (`PredictedEvent::omitted`).
+    pub omitted: f64,
 }
 
 impl MarkUpdateLaw {
@@ -97,6 +111,7 @@ impl MarkUpdateLaw {
         Ok(Self {
             rate: statistics.weight / statistics.seconds,
             bases: statistics.bases.iter().map(|&(basis, weight)| (basis, weight / based)).collect(),
+            omitted: statistics.omitted / (based + statistics.omitted),
         })
     }
 
@@ -119,7 +134,7 @@ impl MarkUpdateLaw {
             });
         }
         normalize(&mut marks)?;
-        Ok(PredictedEvent { rate: self.rate, marks })
+        Ok(PredictedEvent { omitted: self.omitted, rate: self.rate, marks })
     }
 }
 
@@ -333,18 +348,19 @@ impl ProductionLaw<'_> {
         let accept = current.answer[0] + current.answer[1];
         if accept > 0.0 {
             out.push(PredictedEvent {
+                omitted: 0.0,
                 rate: accept,
                 marks: reduction_marks(state, self.disposal, self.touch, self.tick_atoms, self.report, work)?,
             });
         }
         if current.answer[2] > 0.0 {
-            out.push(PredictedEvent { rate: current.answer[2], marks: vec![mark(vec![Change::Resolve {
+            out.push(PredictedEvent { omitted: 0.0, rate: current.answer[2], marks: vec![mark(vec![Change::Resolve {
                 side: reduce.side, command: reduce.command.id, effect: Effect::Reject,
             }], true)] });
         }
         if current.advance > 0.0 {
             let phase = reduce.phase.checked_add(1).ok_or("reduction phase overflow")?;
-            out.push(PredictedEvent { rate: current.advance, marks: vec![mark(vec![Change::ReducePhase { phase }], false)] });
+            out.push(PredictedEvent { omitted: 0.0, rate: current.advance, marks: vec![mark(vec![Change::ReducePhase { phase }], false)] });
         }
         Ok(())
     }
@@ -497,7 +513,7 @@ pub(crate) fn reduction_settlement(
     let Some(rate) = law.rate() else {
         return Err("an executed reduction awaits a report the law always gives at once".into());
     };
-    Ok(Some(PredictedEvent { rate, marks: vec![JointMark {
+    Ok(Some(PredictedEvent { omitted: 0.0, rate, marks: vec![JointMark {
         probability: 1.0,
         changes: vec![Change::Receipt { side, command: command.id }],
         condition: state.core.market,
@@ -827,7 +843,7 @@ impl ProductionLaw<'_> {
                 event_marks.append(&mut marks);
             }
             normalize(&mut event_marks)?;
-            out.push(PredictedEvent { rate: transition.rate, marks: event_marks });
+            out.push(PredictedEvent { omitted: 0.0, rate: transition.rate, marks: event_marks });
         }
         Ok(())
     }
@@ -864,7 +880,7 @@ impl ProductionLaw<'_> {
                 mark.probability /= kept;
             }
             normalize(&mut marks)?;
-            out.push(PredictedEvent { rate: law.rate * kept, marks });
+            out.push(PredictedEvent { omitted: 0.0, rate: law.rate * kept, marks });
         }
         Ok(())
     }
@@ -906,7 +922,7 @@ impl ProductionLaw<'_> {
             }
             if rate > 0.0 {
                 let (from_ahead, _) = super::joint_fill::lot_removal_split(order.ahead, 0, law.ahead_odds)?;
-                out.push(PredictedEvent { rate, marks: vec![JointMark {
+                out.push(PredictedEvent { omitted: 0.0, rate, marks: vec![JointMark {
                     probability: from_ahead,
                     changes: vec![Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 }],
                     condition: state.core.market,
@@ -943,7 +959,7 @@ impl ProductionLaw<'_> {
                 if rate > 0.0 {
                     let mut phases = state.phase;
                     phases[side] = 0;
-                    events.push(PredictedEvent { rate, marks: vec![JointMark {
+                    events.push(PredictedEvent { omitted: 0.0, rate, marks: vec![JointMark {
                         probability: 1.0,
                         changes: vec![Change::Receipt { side, command: command.id }],
                         condition: state.core.market,
@@ -954,7 +970,7 @@ impl ProductionLaw<'_> {
                 if current.advance > 0.0 {
                     let mut phases = state.phase;
                     phases[side] = u8::try_from(phase + 1).map_err(|_| "command phase overflow")?;
-                    events.push(PredictedEvent { rate: current.advance, marks: vec![JointMark {
+                    events.push(PredictedEvent { omitted: 0.0, rate: current.advance, marks: vec![JointMark {
                         probability: 1.0, changes: Vec::new(), condition: state.core.market, phase: Some(phases), observed: false,
                     }] });
                 }
@@ -980,14 +996,14 @@ impl ProductionLaw<'_> {
                         let marks = law.into_iter().map(|(changes, probability)| JointMark {
                             probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
                         }).collect();
-                        events.push(PredictedEvent { rate, marks });
+                        events.push(PredictedEvent { omitted: 0.0, rate, marks });
                         continue;
                     }
                     _ => unreachable!(),
                 };
                 let mut phases = state.phase;
                 phases[side] = 0;
-                events.push(PredictedEvent { rate, marks: vec![JointMark {
+                events.push(PredictedEvent { omitted: 0.0, rate, marks: vec![JointMark {
                     probability: 1.0,
                     changes: vec![Change::Resolve { side, command: command.id, effect }],
                     condition: state.core.market,
@@ -998,7 +1014,7 @@ impl ProductionLaw<'_> {
             if current.advance > 0.0 {
                 let mut phases = state.phase;
                 phases[side] = u8::try_from(phase + 1).map_err(|_| "command phase overflow")?;
-                events.push(PredictedEvent { rate: current.advance, marks: vec![JointMark {
+                events.push(PredictedEvent { omitted: 0.0, rate: current.advance, marks: vec![JointMark {
                     probability: 1.0, changes: Vec::new(), condition: state.core.market, phase: Some(phases), observed: false,
                 }] });
             }
@@ -1159,7 +1175,7 @@ impl ProductionLaw<'_> {
             }
             let law = self.report.ok_or("Unknown: no fill report clock")?;
             let rate = law.rate().ok_or("an unreported fill under a law whose reports all come with the print")?;
-            out.push(PredictedEvent { rate, marks: vec![JointMark {
+            out.push(PredictedEvent { omitted: 0.0, rate, marks: vec![JointMark {
                 probability: 1.0, changes: vec![Change::Report { side }], condition: state.core.market, phase: None, observed: true,
             }] });
         }
@@ -1249,7 +1265,7 @@ impl ProductionLaw<'_> {
                 probability: 1.0, changes, condition: state.core.market, phase: None, observed: true,
             };
             if addition > 0.0 {
-                out.push(PredictedEvent { rate: addition, marks: vec![mark(vec![Change::LevelAdd { side, lots: 1 }])] });
+                out.push(PredictedEvent { omitted: 0.0, rate: addition, marks: vec![mark(vec![Change::LevelAdd { side, lots: 1 }])] });
             }
             let own = state.core.orders[side].filter(|order| order.price_ticks == bbo[side]);
             if let Some(order) = own {
@@ -1271,10 +1287,10 @@ impl ProductionLaw<'_> {
                     if from_behind > 0.0 {
                         marks.push(JointMark { probability: from_behind, ..mark(vec![Change::LevelRemove { side, lots: 1 }]) });
                     }
-                    out.push(PredictedEvent { rate: removal * level as f64, marks });
+                    out.push(PredictedEvent { omitted: 0.0, rate: removal * level as f64, marks });
                 }
             } else if level >= 2 && removal > 0.0 {
-                out.push(PredictedEvent { rate: removal * (level - 1) as f64, marks: vec![mark(vec![Change::LevelRemove { side, lots: 1 }])] });
+                out.push(PredictedEvent { omitted: 0.0, rate: removal * (level - 1) as f64, marks: vec![mark(vec![Change::LevelRemove { side, lots: 1 }])] });
             }
         }
         Ok(())
@@ -1304,7 +1320,7 @@ impl ProductionLaw<'_> {
                 probability: 1.0, changes, condition: state.core.market, phase: None, observed: true,
             };
             if addition > 0.0 {
-                out.push(PredictedEvent { rate: addition, marks: vec![mark(vec![Change::OwnLevelAdd { side, lots: 1 }])] });
+                out.push(PredictedEvent { omitted: 0.0, rate: addition, marks: vec![mark(vec![Change::OwnLevelAdd { side, lots: 1 }])] });
             }
             if removal == 0.0 || level.lots == 0 {
                 continue;
@@ -1327,9 +1343,9 @@ impl ProductionLaw<'_> {
                     if from_behind > 0.0 {
                         marks.push(JointMark { probability: from_behind, ..mark(vec![Change::OwnLevelRemove { side, lots: 1 }]) });
                     }
-                    out.push(PredictedEvent { rate: removal * total, marks });
+                    out.push(PredictedEvent { omitted: 0.0, rate: removal * total, marks });
                 }
-                None => out.push(PredictedEvent { rate: removal * total, marks: vec![mark(vec![Change::OwnLevelRemove { side, lots: 1 }])] }),
+                None => out.push(PredictedEvent { omitted: 0.0, rate: removal * total, marks: vec![mark(vec![Change::OwnLevelRemove { side, lots: 1 }])] }),
             }
         }
         Ok(())
@@ -1534,7 +1550,7 @@ impl EventLaw for ProductionLaw<'_> {
         }
         self.trades(state, row, out, work)?;
         for &(successor, rate) in decay {
-            out.push(PredictedEvent { rate, marks: vec![JointMark {
+            out.push(PredictedEvent { omitted: 0.0, rate, marks: vec![JointMark {
                 probability: 1.0, changes: Vec::new(), condition: successor, phase: None, observed: false,
             }] });
         }
@@ -1584,15 +1600,69 @@ pub(crate) mod tests {
         use crate::control::mark_risk::MarkUpdateStatistics;
         let statistics = MarkUpdateStatistics {
             weight: 1.5, seconds: 3.0, bases: vec![(0, 0.5), (2, 1.0)], without_basis: 0.0,
-            forgetting_per_second: 0.1, through_sequence: 4,
+            forgetting_per_second: 0.1, through_sequence: 4, omitted: 0.0, tolerance: 0.0,
         };
         let law = MarkUpdateLaw::of(Some(&statistics)).unwrap();
+        assert_eq!(law.omitted, 0.0);
         assert!((law.rate - 0.5).abs() < 1e-12);
         assert_eq!(law.bases.len(), 2);
         assert!((law.bases[1].1 - 2.0 / 3.0).abs() < 1e-12);
-        let unbased = MarkUpdateStatistics { without_basis: 0.25, weight: 1.75, ..statistics };
+        let unbased = MarkUpdateStatistics { without_basis: 0.25, weight: 1.75, ..statistics.clone() };
         assert!(MarkUpdateLaw::of(Some(&unbased)).unwrap_err().starts_with("Unknown"));
         assert!(MarkUpdateLaw::of(None).is_err());
+        // A truncated publication: the omitted weight is the event's
+        // omitted probability, the kept bases renormalized.
+        let truncated = statistics.clone().truncated(0.4).unwrap();
+        assert_eq!(truncated.bases, vec![(2, 1.0)]);
+        let law = MarkUpdateLaw::of(Some(&truncated)).unwrap();
+        assert!((law.omitted - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(law.bases, vec![(2, 1.0)]);
+        let event = law.event([100, 102], 0).unwrap();
+        assert!((event.omitted - 1.0 / 3.0).abs() < 1e-12);
+    }
+
+    /// Uniform weights (η = 0, every pair weighs one): δ bounds the bases
+    /// that stay to N − ⌊δN⌋, each kept basis outweighs every omitted
+    /// one, the omitted weight stays within δ, and δ = 0 publishes the
+    /// statistics unchanged, bit for bit.
+    #[test]
+    fn the_mark_publication_truncates_within_its_tolerance() {
+        use crate::control::mark_risk::MarkUpdateStatistics;
+        let n = 1000;
+        let statistics = MarkUpdateStatistics {
+            weight: n as f64, seconds: n as f64, bases: (0..n).map(|basis| (2 * basis as i128, 1.0)).collect(),
+            without_basis: 0.0, forgetting_per_second: 0.0, through_sequence: 1, omitted: 0.0, tolerance: 0.0,
+        };
+        assert_eq!(statistics.clone().truncated(0.0).unwrap(), statistics);
+        let delta = 0.25;
+        let truncated = statistics.clone().truncated(delta).unwrap();
+        truncated.validate(1).unwrap();
+        assert_eq!(truncated.bases.len(), n - 250);
+        assert!((truncated.omitted - 250.0).abs() < 1e-9);
+        // Ties leave from the lower basis.
+        assert_eq!(truncated.bases[0].0, 500);
+        // Geometric weights (η > 0): the omitted tail is the oldest pairs,
+        // the kept ones all heavier than δ of the based weight over the
+        // omitted count plus one.
+        let geometric = MarkUpdateStatistics {
+            bases: (0..n).map(|basis| (2 * basis as i128, 0.99_f64.powi(basis as i32))).collect(),
+            weight: (0..n).map(|basis| 0.99_f64.powi(basis as i32)).sum(),
+            ..statistics
+        };
+        let delta = 1e-3;
+        let truncated = geometric.clone().truncated(delta).unwrap();
+        truncated.validate(1).unwrap();
+        let removed = n - truncated.bases.len();
+        let lightest = truncated.bases.iter().map(|(_, weight)| *weight).fold(f64::INFINITY, f64::min);
+        assert!(lightest > delta * geometric.weight / (removed as f64 + 1.0));
+        assert!(truncated.omitted <= delta * geometric.weight);
+        assert!(truncated.bases.len() < 700, "{}", truncated.bases.len());
+        // A tolerance is never relaxed.
+        assert!(truncated.truncated(0.0).is_err());
+        // δ: the tail share of the budget over 2·rate·seconds·span.
+        let delta = crate::control::mark_risk::truncation_tolerance(8.0, 2.0, 10.0, 5.0);
+        assert!((delta - 2.0 / 200.0).abs() < 1e-15);
+        assert_eq!(crate::control::mark_risk::truncation_tolerance(8.0, 2.0, 10.0, 0.0), 0.0);
     }
 
     /// The unbounded tail is carried by the observed prints whose ordinary
