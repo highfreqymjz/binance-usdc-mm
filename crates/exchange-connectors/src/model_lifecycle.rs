@@ -133,6 +133,11 @@ pub struct Status {
     /// diagnostic): each piece's own row of largest reward half-width, and
     /// the disposal's, with their contributions.
     pub release_enclosure: Vec<mm_core::control::EnclosureSource>,
+    /// The private fill price tilt the installed model's event law applies
+    /// (`ProductionLaw::fill_tilt`, the same in publication, refresh, live
+    /// decisions and fill forecasts); None without an installed model. The
+    /// Learner's current fit is `learning.price_tilt`.
+    pub installed_fill_tilt: Option<mm_core::control::model::FillPriceResidualLaw>,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -359,6 +364,7 @@ impl Lifecycle {
                 queue_filter_refusals: 0,
                 queue_filter_refusing_orders: 0,
                 release_enclosure: Vec::new(),
+                installed_fill_tilt: None,
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -581,6 +587,9 @@ impl Lifecycle {
                                 ("forecast_unknown_work", i128::from(forecast.unknown_work.saturating_sub(seen.unknown_work))),
                                 ("forecast_unknown_memory", i128::from(forecast.unknown_memory.saturating_sub(seen.unknown_memory))),
                                 ("forecast_unknown_law", i128::from(forecast.unknown_law.saturating_sub(seen.unknown_law))),
+                                ("forecast_response_unknown_work", i128::from(forecast.response_unknown_work.saturating_sub(seen.response_unknown_work))),
+                                ("forecast_response_unknown_memory", i128::from(forecast.response_unknown_memory.saturating_sub(seen.response_unknown_memory))),
+                                ("forecast_response_unknown_law", i128::from(forecast.response_unknown_law.saturating_sub(seen.response_unknown_law))),
                             ],
                         });
                         self.forecasts_recorded = Some(forecast.clone());
@@ -1004,6 +1013,7 @@ impl Lifecycle {
             self.status.phase = phase;
         }
         self.status.epoch = state.model_epoch;
+        self.status.installed_fill_tilt = state.model.as_ref().map(|model| model.execution.price_residual);
         self.status.queue_filter_states_binding = resource_pressure::queue_filter_states_binding();
         self.status.queue_filter_ns_per_entry = resource_pressure::queue_filter_ns_per_unit();
         self.status.queue_filter_other_apply_p99_ns = crate::runlog::apply_besides_queue_filter_p99_ns();

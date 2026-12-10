@@ -1839,6 +1839,11 @@ pub(crate) struct ForecastCounts {
     pub(crate) unknown_work: u64,
     pub(crate) unknown_memory: u64,
     pub(crate) unknown_law: u64,
+    /// Orders whose corrected forecast stands without its tilt response
+    /// (no window response for the price tilt fit), by cause.
+    pub(crate) response_unknown_work: u64,
+    pub(crate) response_unknown_memory: u64,
+    pub(crate) response_unknown_law: u64,
     /// ⌈log₂ L⌉ → [orders, Unknown].
     pub(crate) by_leaves: BTreeMap<u32, [u64; 2]>,
 }
@@ -1862,6 +1867,14 @@ impl ForecastCounts {
             };
             *count = count.saturating_add(orders);
             entry[1] = entry[1].saturating_add(orders);
+        }
+        if let Some(refusal) = outcome.response_refusal {
+            let count = match refusal {
+                ForecastRefusal::Work => &mut self.response_unknown_work,
+                ForecastRefusal::Memory => &mut self.response_unknown_memory,
+                ForecastRefusal::Law => &mut self.response_unknown_law,
+            };
+            *count = count.saturating_add(orders);
         }
     }
 }
@@ -3148,12 +3161,21 @@ impl DecisionLabels {
     /// The fill price tilt θ the event law applies (`tilt_fill_marks`):
     /// zero, the public law, until the window fit is identified.
     pub(super) fn price_residual_law(&self) -> mm_core::control::model::FillPriceResidualLaw {
+        self.price_tilt_reading().0
+    }
+
+    /// The fill price tilt the next publication carries, with the fit's θ̂
+    /// before shrinkage (the operator's reading of its size).
+    pub(super) fn price_tilt_reading(&self) -> (mm_core::control::model::FillPriceResidualLaw, Option<[f64; 2]>) {
         let fit = self.price.fit();
-        mm_core::control::model::FillPriceResidualLaw {
-            tilt: fit.tilt,
-            labels: self.price.labels_per_side(),
-            identified: fit.identified,
-        }
+        (
+            mm_core::control::model::FillPriceResidualLaw {
+                tilt: fit.tilt,
+                labels: self.price.labels_per_side(),
+                identified: fit.identified,
+            },
+            fit.raw,
+        )
     }
 
     pub(super) fn status(&self, queue_forgetting: &Forgetting) -> DecisionLabelStatus<'_> {
@@ -3687,7 +3709,7 @@ mod forecast_count_tests {
         };
         FillForecastOutcome {
             orders: vec![order; orders], joint: None, corrected_error: refusal.map(|_| "Unknown".to_string()),
-            base_error: None, corrected_refusal: refusal, base_refusal: None, exact_leaves: leaves,
+            base_error: None, corrected_refusal: refusal, base_refusal: None, response_refusal: None, exact_leaves: leaves,
         }
     }
 

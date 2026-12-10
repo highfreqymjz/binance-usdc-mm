@@ -58,7 +58,7 @@ use std::{
     time::Instant,
 };
 
-const CHECKPOINT: &str = "trader-learning-v16.json.gz";
+const CHECKPOINT: &str = "trader-learning-v17.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and
@@ -168,7 +168,7 @@ fn identity(config: &ConfigFile) -> Result<String> {
     let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     mm_core::joint::controller::fingerprint(&(
-        "trader-learning-v16",
+        "trader-learning-v17",
         super::learner::identity(policy, &config.binding)?,
         public_learner::identity(public, &config.binding)?,
     ))
@@ -1063,8 +1063,21 @@ pub struct LearningStatus {
     pub last_release_refresh: Option<mm_core::engine::RefreshOutcome>,
     pub release_refreshes: BTreeMap<String, u64>,
     /// The fill forecast counts of the statistics at the last pass (by
-    /// cause and exact queue leaves; cumulative).
+    /// cause and exact queue leaves; cumulative), with the orders whose
+    /// corrected forecast stood without its tilt response.
     pub(crate) forecast: super::learner::ForecastCounts,
+    /// The private fill price tilt of the statistics at the last pass.
+    pub price_tilt: PriceTiltReading,
+}
+
+/// The private fill price tilt as the Learner holds it (final design §3,
+/// `learner::price_tilt`): what the next publication carries (θ per side,
+/// 1/(lot·tick), zero until the window fit is identified; the matured
+/// labels per side behind it) and θ̂ before shrinkage.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PriceTiltReading {
+    pub fitted: Option<mm_core::control::model::FillPriceResidualLaw>,
+    pub raw: Option<[f64; 2]>,
 }
 
 /// The control solve requests the host has not started, and what the next
@@ -1733,6 +1746,8 @@ impl Driver {
         self.status.solve_running = self.solving;
         self.status.cost = self.learning.cost;
         self.status.forecast = self.learning.control.forecast_counts();
+        let (fitted, raw) = self.learning.control.price_tilt_reading();
+        self.status.price_tilt = PriceTiltReading { fitted: Some(fitted), raw };
         self.status.background.solve_requests_merged = self.requests.merged;
         self.flow.solve_pending_since_ns.store(
             self.requests.pending.map_or(0, |(_, since)| since.saturating_add(1)), Ordering::Release,
