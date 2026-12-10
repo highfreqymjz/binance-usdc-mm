@@ -762,12 +762,12 @@ struct Dependencies {
 
 impl Dependencies {
     fn at(
-        state: &State, learning: &Learning, confidence: f64, touch_evaluated: Option<super::learner::TouchEvidence>,
+        state: &State, learning: &Learning, touch_evaluated: Option<super::learner::TouchEvidence>,
         pending: Option<&Publication>,
     ) -> Result<Self> {
         let current = learning.control.touch_evidence();
         let touch_due = match touch_evaluated {
-            Some(evaluated) if evaluated.refuted_by(&current, confidence)? => Some(evaluated),
+            Some(evaluated) if evaluated.refuted_by(&current)? => Some(evaluated),
             _ => None,
         };
         Ok(Self {
@@ -1616,7 +1616,7 @@ impl Driver {
     fn start_due(&mut self) -> Result<()> {
         let policy = self.config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         if self.learning.failure.is_none() {
-            match self.learning.public.publish(policy) {
+            match self.learning.public.publish() {
                 Ok(changed) => self.decided |= changed,
                 Err(reason) => {
                     self.learning.failure.get_or_insert(format!("public adaptive law: {reason}"));
@@ -1645,7 +1645,7 @@ impl Driver {
             let judging = Instant::now();
             let now_ns = state.clock_ns;
             let dependencies = Dependencies::at(
-                &state, &self.learning, policy.statistical_confidence, self.touch_evaluated, self.latest.as_deref(),
+                &state, &self.learning, self.touch_evaluated, self.latest.as_deref(),
             )?;
             let installed = state.applicable_installed_control(now_ns);
             let reference = Reference::at(&state, &installed, self.latest.as_deref());
@@ -1735,9 +1735,7 @@ impl Driver {
         if self.status_written.is_none_or(|at| at.elapsed() >= public_learner::STATUS_INTERVAL) {
             self.status_written = Some(Instant::now());
             let started = Instant::now();
-            let confidence = self.config.public_learning.as_ref()
-                .ok_or("learning requires the public policy")?.statistical_confidence;
-            let encoded = self.learning.public.status(&self.contract, &self.learning.recovery, confidence);
+            let encoded = self.learning.public.status(&self.contract, &self.learning.recovery);
             self.learning.note_status_encoding(started);
             if let Ok(bytes) = encoded {
                 let path = crate::daemon::state_dir(&self.config).join(public_learner::STATUS);

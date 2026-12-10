@@ -344,7 +344,6 @@ pub(crate) fn queue_filter_budget(
     other_apply_p99_ns: Option<u64>,
     published: Option<mm_core::control::model::QueueFilterBudget>,
     refusals: impl Iterator<Item = (mm_core::joint::control::OrderKey, u64)>,
-    confidence: f64,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::model::QueueFilterBudget;
     let bytes = u64::try_from(QueueFilterBudget::bytes_per_state()).ok().filter(|b| *b > 0)?;
@@ -415,8 +414,10 @@ pub(crate) fn queue_filter_budget(
         samples.since = (Moments::EMPTY, Moments::EMPTY);
         return Some(published);
     }
-    let Ok(z2) = mm_core::joint::statistics::chi_squared_quantile(confidence, 1) else { return Some(published) };
-    let z = z2.sqrt();
+    // One standard error: a single standardized departure identifies a
+    // moved measurement exactly when its square exceeds its expectation 1
+    // (`statistics::departure_identified`, the moment estimate), no level.
+    let z = 1.0;
     // The work the current share leaves at the reference's lowest credible
     // ns per entry.
     let credible_ns = reference.0.mean()

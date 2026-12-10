@@ -295,13 +295,12 @@ impl ScoreTest {
         Ok(())
     }
 
-    /// Whether some response refutes the law at `confidence`, Bonferroni
-    /// over the responses. Checked again as rows arrive, the χ² quantile
-    /// is a refreeze heuristic, not a test level (`public_learner` module
-    /// documentation). A coordinate whose pivot is negligible next to
-    /// the factor's scale is not identified by the rows and leaves the test.
-    fn refutes(&self, confidence: f64) -> Result<bool> {
-        let level = 1.0 - (1.0 - confidence) / RESPONSES as f64;
+    /// Whether some response refutes the law: its squared standardized
+    /// score departures exceed their number, the moment estimate of a
+    /// positive between-law variance (`statistics::departure_identified`).
+    /// A coordinate whose pivot is negligible next to the factor's scale is
+    /// not identified by the rows and leaves the sum.
+    fn refutes(&self) -> Result<bool> {
         for (triangular, transformed) in self.triangular.iter().zip(&self.transformed) {
             let scale = triangular.iter().flatten().map(|value| value.abs()).fold(0.0, f64::max);
             let tolerance = scale * f64::EPSILON * COORDINATES as f64;
@@ -310,7 +309,7 @@ impl ScoreTest {
                 .fold((0.0, 0), |(statistic, degrees), column| {
                     (statistic + transformed[column] * transformed[column], degrees + 1)
                 });
-            if degrees > 0 && statistic > mm_core::joint::statistics::chi_squared_quantile(level, degrees)? {
+            if mm_core::joint::statistics::departure_identified(statistic, degrees) {
                 return Ok(true);
             }
         }
@@ -333,8 +332,8 @@ mod score_test_tests {
             unbiased.observe(&x, &identified, &[sign, -sign, sign]).unwrap();
             biased.observe(&x, &identified, &[sign + 0.5, -sign, sign]).unwrap();
         }
-        assert!(!unbiased.refutes(0.99).unwrap());
-        assert!(biased.refutes(0.99).unwrap());
+        assert!(!unbiased.refutes().unwrap());
+        assert!(biased.refutes().unwrap());
     }
 }
 
@@ -2228,8 +2227,8 @@ impl Learning {
         // refrozen when what followed it refutes it: more coordinates became
         // identified, it could not predict an observed increment (outside
         // its coordinate box, or no renewal moments there), or its score
-        // test on the increments it predicted rejects it at
-        // `statistical_confidence` (`ScoreTest`). No increment count paces it.
+        // departures on the increments it predicted identify a moved law
+        // (`ScoreTest::refutes`). No increment count paces it.
         let identified = self.moments.identified();
         let due = match (&identified, &self.frozen) {
             (None, _) => false,
@@ -2237,7 +2236,7 @@ impl Learning {
             (Some((coordinates, _)), Some(law)) => {
                 coordinates.iter().zip(&law.identified).any(|(now, before)| *now && !before)
                     || law.prospective.unsupported_predictions > 0
-                    || law.departure.refutes(policy.statistical_confidence)?
+                    || law.departure.refutes()?
             }
         };
         if due && let Some((identified, coefficients)) = identified {

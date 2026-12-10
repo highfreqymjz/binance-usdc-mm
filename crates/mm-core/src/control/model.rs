@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 54;
+pub const MODEL_SCHEMA_VERSION: u32 = 55;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -93,13 +93,15 @@ pub struct MarketQualification {
     pub scored_through: Watermark,
 }
 
-/// A confidence bound on omitted prehistory, on the model's receipt clock.
+/// A deterministic bound on the expected memory of omitted prehistory, on
+/// the model's receipt clock.
 /// Each entry bounds every source channel for that decay under the declared
 /// stationary subcritical Hawkes assumption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryResidualMethod {
-    StationarySubcriticalHawkesMarkov,
+    /// The stationary subcritical law's expected memory, rounded outward.
+    StationarySubcriticalHawkesExpectation,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -113,8 +115,6 @@ pub struct MemoryInitializationBound {
     pub formed_from_ns: u64,
     pub formed_through_ns: u64,
     pub upper_by_decay: Vec<f64>,
-    /// Joint coverage confidence for the residual coordinates under `method`.
-    pub confidence: f64,
     pub method: MemoryResidualMethod,
 }
 impl MemoryInitializationBound {
@@ -125,19 +125,16 @@ impl MemoryInitializationBound {
             || self.formed_from_ns > self.formed_through_ns
             || self.upper_by_decay.is_empty()
             || self.upper_by_decay.iter().any(|bound| !bound.is_finite() || *bound < 0.0)
-            || !self.confidence.is_finite()
-            || !(0.0..1.0).contains(&self.confidence)
         {
             return Err("invalid initial market memory bound evidence".into());
         }
         let expected = crate::joint::controller::fingerprint(&(
-            "memory-residual-bound-v3",
+            "memory-residual-bound-v4",
             self.method,
             &self.assumption_parameters_sha256,
             &self.through,
             self.formed_from_ns,
             self.formed_through_ns,
-            self.confidence,
             &self.upper_by_decay,
         ))?;
         if expected != self.evidence_sha256 {
@@ -556,17 +553,15 @@ mod memory_tests {
             formed_from_ns: formed,
             formed_through_ns: formed,
             upper_by_decay: vec![2.0, 4.0],
-            confidence: 0.999,
-            method: MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+            method: MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
         };
         proof.evidence_sha256 = crate::joint::controller::fingerprint(&(
-            "memory-residual-bound-v3",
+            "memory-residual-bound-v4",
             proof.method,
             &proof.assumption_parameters_sha256,
             &proof.through,
             proof.formed_from_ns,
             proof.formed_through_ns,
-            proof.confidence,
             &proof.upper_by_decay,
         ))?;
         law.memory_initialization_bound = Some(proof);

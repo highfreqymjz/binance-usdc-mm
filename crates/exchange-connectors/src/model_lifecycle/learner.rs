@@ -1001,20 +1001,19 @@ impl TouchEvidence {
     }
 
     /// Whether what has been counted since this evidence (`current`)
-    /// refutes the touch laws estimated from it, at `confidence`: the score
+    /// refutes the touch laws estimated from it: the score
     /// test of the published laws on the later counts alone, predicted
     /// before they were observed. Per side the shift count over the later
     /// exposure ΔE is Poisson with mean r ΔE, r = n/E, and its improving
     /// shifts are binomial with share u = up/n; the statistic
     /// Σ (Δn − r ΔE)²/(r ΔE) + Σ (Δup − u Δn)²/(Δn u (1 − u)) is
-    /// asymptotically χ² on the terms with data. A count the published
+    /// a sum of squared standardized departures on the terms with data,
+    /// refuting when it exceeds their number (the moment estimate of a
+    /// positive between-law variance, `statistics::departure_identified`).
+    /// A count the published
     /// laws give no probability (r = 0 or u ∈ {0, 1} contradicted), or
     /// counts that restarted below the published ones, refute them outright.
-    /// Checked again at every cut, the χ² quantile is a re-estimation
-    /// heuristic, not a test level: repeated looks and a misspecified count
-    /// law leave its error rate unbounded (`public_learner` module
-    /// documentation).
-    pub(super) fn refuted_by(&self, current: &Self, confidence: f64) -> Result<bool> {
+    pub(super) fn refuted_by(&self, current: &Self) -> Result<bool> {
         let elapsed = current.exposure_seconds - self.exposure_seconds;
         if !(elapsed >= 0.0) || !(self.exposure_seconds > 0.0) {
             return Ok(true);
@@ -1049,7 +1048,7 @@ impl TouchEvidence {
                 }
             }
         }
-        Ok(degrees > 0 && statistic > mm_core::joint::statistics::chi_squared_quantile(confidence, degrees)?)
+        Ok(mm_core::joint::statistics::departure_identified(statistic, degrees))
     }
 }
 
@@ -1143,17 +1142,17 @@ mod touch_evidence_tests {
     fn later_counts_refute_touch_laws_only_beyond_their_sampling_error() {
         let published = TouchEvidence { shifts: [100, 100], up: [50, 50], exposure_seconds: 100.0 };
         let same = TouchEvidence { shifts: [200, 200], up: [100, 100], exposure_seconds: 200.0 };
-        assert!(!published.refuted_by(&same, 0.99).unwrap());
-        assert!(!published.refuted_by(&published, 0.99).unwrap());
+        assert!(!published.refuted_by(&same).unwrap());
+        assert!(!published.refuted_by(&published).unwrap());
         let faster = TouchEvidence { shifts: [400, 200], up: [200, 100], exposure_seconds: 200.0 };
-        assert!(published.refuted_by(&faster, 0.99).unwrap());
+        assert!(published.refuted_by(&faster).unwrap());
         let one_sided = TouchEvidence { shifts: [200, 200], up: [190, 100], exposure_seconds: 200.0 };
-        assert!(published.refuted_by(&one_sided, 0.99).unwrap());
+        assert!(published.refuted_by(&one_sided).unwrap());
         let silent = TouchEvidence { shifts: [0, 100], up: [0, 50], exposure_seconds: 100.0 };
         let first = TouchEvidence { shifts: [1, 100], up: [0, 50], exposure_seconds: 101.0 };
-        assert!(silent.refuted_by(&first, 0.99).unwrap());
+        assert!(silent.refuted_by(&first).unwrap());
         let restarted = TouchEvidence { shifts: [10, 10], up: [5, 5], exposure_seconds: 10.0 };
-        assert!(published.refuted_by(&restarted, 0.99).unwrap());
+        assert!(published.refuted_by(&restarted).unwrap());
     }
 }
 
@@ -4558,7 +4557,7 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
+    state: &State, model: &Model, through: &Watermark, end: u64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::OfficialMarkRiskEvidence;
     let law = official_mark.coverage_at_cut(state, &model.market, through)?;
@@ -4579,9 +4578,9 @@ fn local_mark_risk(
                 return Err("conditional price response operator has no finite defect".into());
             }
             response.prospective = scores.clone();
-            if let Some(score) = scores.iter().find(|score| score.rejects(confidence, scores.len())) {
+            if let Some(score) = scores.iter().find(|score| score.rejects()) {
                 return Ok((response, Some(format!(
-                    "prospective score rejects the conditional price response over {} Official Mark receipts ({:.3} s): squared error exceeds the zero forecast by {:e} ticks² (mean squared excess {:e}) over {:.1} effective intervals, {} lengths tested at confidence {confidence}",
+                    "prospective score prefers the zero forecast to the conditional price response over {} Official Mark receipts ({:.3} s): squared error exceeds it by {:e} ticks² (mean squared excess {:e}) over {:.1} effective intervals, {} lengths scored",
                     score.receipts, score.seconds, score.excess_ticks_squared, score.excess_second_moment,
                     score.effective_intervals, scores.len(),
                 ))));
@@ -5334,15 +5333,16 @@ fn market_law(
     }
 }
 
+/// The omitted prehistory's memory under the stationary subcritical law:
+/// a deterministic upper bound on its expectation, coordinate by coordinate
+/// (the stationary rate times the decays it feeds), with every operation
+/// rounded outward. No confidence level divides it: it is the expected
+/// residual the release carries, not a tail bound.
 fn stationary_memory_bound(
     law: &MarketLaw,
     through: &Watermark,
-    confidence: f64,
     formed_ns: u64,
 ) -> Result<MemoryInitializationBound> {
-    if !(confidence.is_finite() && confidence > 0.0 && confidence < 1.0) {
-        return Err("invalid stationary memory residual confidence".into());
-    }
     let branching = law.parameters.integrated()?;
     let (rho, witness) = mm_core::joint::numeric::stability_certificate(
         &branching, 0.0, 10_000,
@@ -5361,12 +5361,13 @@ fn stationary_memory_bound(
         return Err("stationary Hawkes residual is not finitely bounded".into());
     }
     let stationary_rate = ((baseline_scale * witness_mass).next_up() / subcritical_gap).next_up();
-    let failure_probability = (1.0 - confidence).next_down();
-    let coordinate_count = law.parameters.beta.len() as f64;
     // Each event adds beta * g(mark) to h, so integrating the decayed
-    // contribution beta * exp(-beta * age) gives at most one event-rate unit.
+    // contribution beta * exp(-beta * age) gives at most one event-rate unit:
+    // each coordinate's expected memory is at most the stationary rate (the
+    // former division by a failure probability, split over the coordinates,
+    // made it a Markov tail bound at a chosen level; none is chosen now).
     let upper_by_decay = law.parameters.beta.iter().map(|_| {
-        let upper = ((stationary_rate * coordinate_count).next_up() / failure_probability).next_up();
+        let upper = stationary_rate;
         if !upper.is_finite() || upper < 0.0 {
             return Err("stationary Hawkes residual bound overflow".into());
         }
@@ -5374,13 +5375,12 @@ fn stationary_memory_bound(
     }).collect::<Result<Vec<_>>>()?;
     let through = through.clone();
     let evidence_sha256 = fingerprint(&(
-        "memory-residual-bound-v3",
-        MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+        "memory-residual-bound-v4",
+        MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
         &law.parameters_sha256,
         &through,
         formed_ns,
         formed_ns,
-        confidence,
         &upper_by_decay,
     ))?;
     Ok(MemoryInitializationBound {
@@ -5390,8 +5390,7 @@ fn stationary_memory_bound(
         formed_from_ns: formed_ns,
         formed_through_ns: formed_ns,
         upper_by_decay,
-        confidence,
-        method: MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+        method: MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
     })
 }
 
@@ -5537,7 +5536,7 @@ fn public_base<'a>(
 /// missing (cold start): the Core then rejects every expansion and the
 /// queue law is Unknown.
 fn queue_filter_budget_at(
-    state: &State, published: Option<mm_core::control::model::QueueFilterBudget>, confidence: f64,
+    state: &State, published: Option<mm_core::control::model::QueueFilterBudget>,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::inventory::thread_cpu_ns;
     use super::resource_pressure;
@@ -5578,20 +5577,19 @@ fn queue_filter_budget_at(
         resource_pressure::record_queue_filter_probe(units, cpu_ns);
     }
     let refusals = state.execution.filter_refusals().map(|(key, count)| (*key, count));
-    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, refusals, confidence)
+    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, refusals)
 }
 
 /// The public service layer to publish (#801 C1): the installed layer while
-/// `later`, the accumulated evidence, does not refute it at `confidence`
+/// `later`, the accumulated evidence, does not refute it
 /// (`PublicServiceLaw::refuted_by`), else `later`. The evidence keeps
 /// accumulating either way; only its publication waits for a refutation.
 fn public_layer(
     installed: Option<&mm_core::control::model::PublicServiceLaw>,
     later: mm_core::control::model::PublicServiceLaw,
-    confidence: f64,
 ) -> Result<mm_core::control::model::PublicServiceLaw> {
     match installed {
-        Some(installed) if !installed.refuted_by(&later, confidence)? => Ok(installed.clone()),
+        Some(installed) if !installed.refuted_by(&later)? => Ok(installed.clone()),
         _ => Ok(later),
     }
 }
@@ -5800,7 +5798,7 @@ impl ControlSolver {
                 .unwrap_or(state.clock_ns)
                 .max(market.time_origin_ns);
             market.memory_initialization_bound = Some(stationary_memory_bound(
-                market, through, public.statistical_confidence, residual_ns,
+                market, through, residual_ns,
             )?);
             Ok(())
         };
@@ -5862,7 +5860,6 @@ impl ControlSolver {
                         market.memory_initialization_bound = Some(stationary_memory_bound(
                             &market,
                             &through,
-                            public.statistical_confidence,
                             formed_ns,
                         )?);
                     }
@@ -5894,15 +5891,15 @@ impl ControlSolver {
         // The installed execution law this pass keeps, and what the
         // statistics lack of it.
         // The public FIFO service layer this pass publishes: the one last
-        // published while the accumulated evidence does not refute it at the
-        // statistical confidence, else the accumulated one (#801 C1, C2). It
+        // published while the accumulated evidence does not refute it
+        // (`PublicServiceLaw::refuted_by`), else the accumulated one. It
         // is the layer the rebuild decision below compares with (the last
         // published model, installed or not), so a closed block alone
         // rebuilds nothing, also while a publication awaits installation.
         let installed_law = market.zip(current.position.as_ref())
             .and_then(|(market, (_, _, state))| installed_law_in_force(state, market));
         let base_public = public_base(previous_model.map(|model| &model.execution), installed_law);
-        let public_service = public_layer(base_public, public_service, public.statistical_confidence)?;
+        let public_service = public_layer(base_public, public_service)?;
         let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
             let installed = installed_law_in_force(state, market)?;
             Some((installed.clone(), current.execution.missing_from(installed, true)?))
@@ -5984,7 +5981,7 @@ impl ControlSolver {
                     // at this cut, the memory headroom and the rest of an
                     // event's application within the 5 ms SLO.
                     let queue_filter_budget = queue_filter_budget_at(
-                        state, previous_model.and_then(|previous| previous.queue_filter_budget), public.statistical_confidence,
+                        state, previous_model.and_then(|previous| previous.queue_filter_budget),
                     );
                     let unchanged = revised_market.is_none() && match previous_model {
                         Some(previous) => {
@@ -6004,7 +6001,6 @@ impl ControlSolver {
                                         == prior.queue_removal.as_ref().map(|law| law.ahead_odds)
                                     && !TouchEvidence::of(&prior.evidence).refuted_by(
                                         &TouchEvidence::of(&execution.evidence),
-                                        public.statistical_confidence,
                                     )?))
                         }
                         None => false,
@@ -6127,7 +6123,7 @@ impl ControlSolver {
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
                 let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions);
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
                     funding,
@@ -6604,15 +6600,15 @@ mod public_layer_tests {
         let installed = layer(5.0, 10.0, 10.0);
         let in_force = law_with(installed.clone());
         for (served, ordinary, blocks) in [(6.0, 12.0, 12.0), (8.0, 16.0, 16.0), (10.0, 20.0, 20.0)] {
-            let published = public_layer(Some(&installed), layer(served, ordinary, blocks), 0.99).unwrap();
+            let published = public_layer(Some(&installed), layer(served, ordinary, blocks)).unwrap();
             assert!(in_force.same_command_parameters(&law_with(published)));
         }
         let refuting = layer(20.0, 20.0, 20.0);
-        let published = public_layer(Some(&installed), refuting.clone(), 0.99).unwrap();
+        let published = public_layer(Some(&installed), refuting.clone()).unwrap();
         assert_eq!(published, refuting);
         assert!(!in_force.same_command_parameters(&law_with(published)));
         // Nothing installed: the accumulated layer is published.
-        assert_eq!(public_layer(None, installed.clone(), 0.99).unwrap(), installed);
+        assert_eq!(public_layer(None, installed.clone()).unwrap(), installed);
     }
 
     /// #801 C2: L1 refuted the installed L0 and was published, the Core has
@@ -6627,8 +6623,8 @@ mod public_layer_tests {
         let base = public_base(Some(&published), Some(&l0));
         assert_eq!(base, Some(&l1));
         let later = layer(30.0, 30.0, 30.0);
-        assert!(l0.service.public.as_ref().unwrap().refuted_by(&later, 0.99).unwrap());
-        let kept = public_layer(base, later, 0.99).unwrap();
+        assert!(l0.service.public.as_ref().unwrap().refuted_by(&later).unwrap());
+        let kept = public_layer(base, later).unwrap();
         assert!(published.same_command_parameters(&law_with(kept)));
         // Nothing published in this run: the installed layer is the base.
         assert_eq!(public_base(None, Some(&l0)), l0.service.public.as_ref());

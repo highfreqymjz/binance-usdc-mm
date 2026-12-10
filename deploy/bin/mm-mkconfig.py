@@ -25,7 +25,6 @@ Rule freshness is local. Runtime official reads fetch and validate current rules
 """
 import argparse
 import decimal
-import math
 import re
 import shutil
 import subprocess
@@ -378,7 +377,6 @@ def initialize_public_learning(config, rules, origin):
             "maximum_inventory_lots": maximum_lots,
         },
         "maximum_market_age_ns": maximum_age,
-        "statistical_confidence": 0.99,
     }
 
 
@@ -388,10 +386,10 @@ def check_learning_contract(lifecycle, public):
         raise Refused("model lifecycle requires a public learning policy: control learning consumes the market law")
     if public is None:
         return
-    confidence = public.get("statistical_confidence")
-    if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
-            or not math.isfinite(confidence) or not 0 < confidence < 1):
-        raise Refused("public learning requires statistical_confidence in (0, 1)")
+    if "statistical_confidence" in public:
+        # Retired: the learners decide by prospective scores and moment
+        # estimates, not a confidence level (final closeout §6).
+        raise Refused("public learning no longer takes statistical_confidence; regenerate the policy")
 
 
 def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):

@@ -6,27 +6,19 @@
 //! not a qualification for ordinary quotes (final design §7). The published
 //! law is then scored prospectively, every later observation predicted
 //! before it is observed, against its Poisson reduction (no excitation, the
-//! fitted rates). The prospective log-likelihood ratio of the two compares
-//! the models: at −ln(1/α) (α = 1 − `statistical_confidence`) the Poisson
-//! reduction is published in place of the fitted law and the observations
-//! held by then are fitted again; at +ln(1/α) the comparison ends and the
-//! window is released; between the bounds nothing waits. The law in force
-//! learns incrementally; the estimate is published again when its Wald
-//! distance from that law, in the estimator's information metric, exceeds
-//! the χ² quantile at `statistical_confidence` (final design §3, §6.3,
-//! #409 M0). No record count paces any of it.
-//!
-//! These rules only decide model updates. They are model-comparison
-//! heuristics, not tests with a guaranteed error rate: Ville's bound
-//! P(ratio ever ≥ ln(1/α)) ≤ α holds only under a correctly specified
-//! conditional null with a predictable ratio and a composite null handled as
-//! such. Here neither law is known to be the market's (the Poisson reduction
-//! takes its rates from the fit, the trainer's law is learned from the same
-//! stream) and a refuted fit starts a new comparison, so neither bound is
-//! claimed anytime-valid; nor is the χ² quantile, an asymptotic reference
-//! under the estimate's own information, a level. None of them qualifies a
-//! law for quoting (§7), and no comparison clears a law in force without a
-//! law to publish in its place.
+//! fitted rates). The prospective log-likelihood ratio of the two decides
+//! by its sign alone (final closeout §6, Gneiting–Raftery): while the
+//! reduction scores better the reduction is published in place of the
+//! fitted law and the observations held by then are fitted again; once the
+//! fitted law scores better the comparison ends and the window is released.
+//! The law in force learns incrementally; the estimate is published again
+//! when its Wald distance from that law, in the estimator's information
+//! metric, exceeds its degrees of freedom: the moment estimate of a positive
+//! between-estimate variance (`statistics::departure_identified`), below
+//! which the law in force is the shrinkage estimate. No record count and no
+//! confidence level paces any of it. None of these rules qualifies a law for
+//! quoting (§7), and no comparison clears a law in force without a law to
+//! publish in its place.
 use super::*;
 use crate::learning_window::{PublicEvent, PublicRun, Spec};
 use mm_core::{
@@ -36,7 +28,7 @@ use mm_core::{
         fitting,
         hawkes::{EventKind, Parameters},
         online::OnlineFilter,
-        statistics::chi_squared_quantile,
+        statistics::departure_identified,
     },
 };
 
@@ -67,35 +59,15 @@ pub struct PublicLearning {
     /// observed receipt clock resolution as the decay floor.
     #[serde(default)]
     pub execution_latency_seconds: Option<f64>,
-    /// Confidence of the stationary-memory bounds, and the nominal level
-    /// that sets the thresholds of the public laws' update heuristics (the
-    /// prospective likelihood-ratio comparison of a fitted law, the Wald
-    /// distance of a learned one, the Official-Mark and touch laws'
-    /// prospective score checks). For those it is a threshold, not an error
-    /// rate (module documentation).
-    pub statistical_confidence: f64,
-}
-
-/// ln(1/α), α = 1 − confidence: the log-likelihood-ratio bound of the
-/// prospective model comparison. Under a correctly specified simple null and
-/// a predictable alternative Ville's inequality would make α the chance the
-/// ratio ever reaches it; that is not established here (module
-/// documentation), so it is a decision bound only.
-pub(super) fn comparison_bound(confidence: f64) -> f64 {
-    -(1.0 - confidence).ln()
 }
 
 impl PublicLearning {
     pub fn validate(&self) -> Result<()> {
         if self.maximum_market_age_ns == 0
             || self.execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0)
-            || !(self.statistical_confidence.is_finite()
-                && self.statistical_confidence > 0.0
-                && self.statistical_confidence < 1.0)
         {
             return Err(
-                "invalid public learning policy: positive levels and age bound, a positive \
-                 latency and a confidence in (0, 1)"
+                "invalid public learning policy: a positive age bound and a positive latency"
                     .into(),
             );
         }
@@ -305,7 +277,6 @@ mod evidence_tests {
             },
             maximum_market_age_ns: 1_000_000_000,
             execution_latency_seconds: None,
-            statistical_confidence: 0.99,
         };
         // Exponential gaps at two events a second (a fixed LCG stream).
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
@@ -347,7 +318,7 @@ mod evidence_tests {
         assert_eq!(state.parameter_publications, 1);
         assert!(!state.qualified);
         // The trial in progress blocks neither the law in force nor publication.
-        assert!(!state.publish(&policy).unwrap());
+        assert!(!state.publish().unwrap());
         assert_eq!(state.incumbent().map(|law| &law.parameters_sha256), Some(&published.parameters_sha256));
         assert!(state.start_fit(&policy, "contract", "SOLUSDC").is_none());
         state.refute_trial("test".into()).unwrap();
@@ -811,7 +782,6 @@ struct Status<'a> {
     /// either way (replaced below, released above); the law serves
     /// meanwhile. A model-comparison heuristic, not an anytime-valid test.
     trial_log_likelihood_ratio: Option<f64>,
-    trial_threshold: f64,
     trainer_online: Option<&'a mm_core::joint::online::OnlineStats>,
     /// The public layer of the own-service allocation: the learner's
     /// counters and the identified services the Official-Mark learner could
@@ -1292,26 +1262,24 @@ impl PublicState {
     /// Trial (until it ends): the log-likelihood ratio of the trainer's
     /// predictions against the Poisson reduction of its fit, on every
     /// observation after the fit's cut, each predicted before it is
-    /// observed and scored once on the same batch likelihood. At
-    /// −ln(1/α) (`comparison_bound`), or on an observation the trainer gives
-    /// no likelihood, the fitted law is replaced by its Poisson reduction
-    /// (`refute_trial`). At +ln(1/α) the trial ends and the window is
-    /// released. In between the law in force serves. A model-comparison
-    /// heuristic, not an anytime-valid test (module documentation).
+    /// observed and scored once on the same batch likelihood. Its sign
+    /// decides: negative (the reduction predicted better), or an
+    /// observation the trainer gives no likelihood, replaces the fitted law
+    /// by its Poisson reduction (`refute_trial`); positive (the fitted law
+    /// predicted better) ends the trial and releases the window; zero, no
+    /// evidence either way, keeps the law in force.
     ///
     /// Learning: the learned estimate replaces the law in force when its
     /// Wald distance from it in the estimator's information metric exceeds
-    /// the χ² quantile at `statistical_confidence`
-    /// (`ProjectedNaturalGradient::information_distance`): a smaller change
-    /// is taken as within the estimate's own sampling error. The quantile is
-    /// an asymptotic reference under a correctly specified law, a
-    /// republication heuristic rather than a test level.
-    pub(super) fn publish(&mut self, policy: &PublicLearning) -> Result<bool> {
+    /// its degrees of freedom (`ProjectedNaturalGradient::information_distance`,
+    /// `statistics::departure_identified`): the moment estimate of a
+    /// positive between-estimate variance; at or below it the law in force
+    /// is the shrinkage estimate.
+    pub(super) fn publish(&mut self) -> Result<bool> {
         let (Some((seed, _)), Some((sequence, hash))) = (&self.trainer, &self.position) else {
             return Ok(false);
         };
         let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
-        let threshold = comparison_bound(policy.statistical_confidence);
         if !self.qualified && seed.score.filter.stats.unsupported_events != 0 {
             let reason = format!("warmup law {} gave a later observation no likelihood", seed.candidate.parameters_sha256);
             return self.refute_trial(reason).map(|()| true);
@@ -1319,20 +1287,20 @@ impl PublicState {
         let prospective = self.prospective_evidence(&cut)?;
         if !self.qualified && let Some(evidence) = &prospective {
             let ratio = evidence.log_likelihood - evidence.poisson_log_likelihood;
-            if ratio <= -threshold {
+            if ratio < 0.0 {
                 let reason = format!(
-                    "warmup law {} fell to the comparison bound against its Poisson reduction (prospective log-likelihood ratio {ratio:e})",
+                    "warmup law {} predicted later observations worse than its Poisson reduction (prospective log-likelihood ratio {ratio:e})",
                     seed.candidate.parameters_sha256,
                 );
                 return self.refute_trial(reason).map(|()| true);
             }
-            if ratio >= threshold {
+            if ratio > 0.0 {
                 self.qualified = true;
                 self.runs.clear();
                 self.held = 0;
                 self.aggressors = [0; 2];
                 self.last_decision = Some(format!(
-                    "warmup law {} reached the comparison bound over its Poisson reduction (prospective log-likelihood ratio {ratio:e}); window released",
+                    "warmup law {} predicted later observations better than its Poisson reduction (prospective log-likelihood ratio {ratio:e}); window released",
                     seed.candidate.parameters_sha256,
                 ));
             }
@@ -1346,7 +1314,7 @@ impl PublicState {
             return Ok(false);
         };
         let (distance, degrees) = estimator.information_distance(learned, &incumbent.candidate.parameters)?;
-        if distance <= chi_squared_quantile(policy.statistical_confidence, degrees)? {
+        if !departure_identified(distance, degrees) {
             return Ok(false);
         }
         let identity = fingerprint(learned)?;
@@ -1591,7 +1559,7 @@ impl PublicState {
     }
     /// The operator status, encoded on the event thread; the background
     /// thread writes it.
-    pub(super) fn status(&self, contract: &str, recovery: &Recovery, confidence: f64) -> Result<Vec<u8>> {
+    pub(super) fn status(&self, contract: &str, recovery: &Recovery) -> Result<Vec<u8>> {
         let fit_running = self.fit_running();
         let trial_log_likelihood_ratio = self.trainer.as_ref()
             .filter(|_| !self.qualified)
@@ -1651,7 +1619,6 @@ impl PublicState {
                     .as_ref()
                     .map(|incumbent| &incumbent.candidate),
                 trial_log_likelihood_ratio,
-                trial_threshold: comparison_bound(confidence),
                 trainer_online: self
                     .trainer
                     .as_ref()
