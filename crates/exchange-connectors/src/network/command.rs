@@ -835,8 +835,10 @@ impl CommandIo {
     /// its first event is then awaited with `wait`. The caller must call
     /// `wait` for every Handoff (an event never awaited stays in the
     /// waiting table), and admits the write first: the ORDERS and weight
-    /// of an ordinary command are the Core's request budget
-    /// (`ws_command_costs`, #814), charged at the Attempt before `send`;
+    /// of an ordinary command are the Core's request budget (its kind,
+    /// `Intent::cost_kind`, priced by the configured `command_costs` that
+    /// `validate_capability_costs` checks), charged at the Attempt before
+    /// `send`;
     /// this channel keeps no balance of its own.
     pub(crate) fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
         let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;

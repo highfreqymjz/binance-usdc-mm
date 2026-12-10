@@ -39,8 +39,9 @@ impl CommandSender for crate::network::command::CommandIo {
 /// The ws-fapi request of a durable ordinary command (`execution::prepare`
 /// on the ws path): its method and parameters, the REST parameters of the
 /// same command plus `newOrderRespType=ACK` on a place. None: the command
-/// is protective and goes by REST. A pure function, for the protocol
-/// counterexamples (A5).
+/// is protective and goes by REST. A pure function for the protocol
+/// counterexamples (tests only).
+#[cfg(test)]
 pub(crate) fn ws_request(
     binding: &crate::execution::Binding, state: &mm_core::engine::State, command: &mm_core::joint::control::Command,
 ) -> crate::Result<Option<(crate::network::command::WsMethod, BTreeMap<String, String>)>> {
@@ -54,7 +55,9 @@ pub(crate) fn ws_request(
 /// dispatch applies it): the command's receipt when the answer proves an
 /// acceptance or a refusal (`execution::receipt_of`, the REST rules), Err
 /// with the reason when the outcome is unknown and the command stays
-/// unknown until reconciliation. For the protocol counterexamples (A5).
+/// unknown until reconciliation. For the protocol counterexamples (tests
+/// only).
+#[cfg(test)]
 pub(crate) fn ws_receipt(
     binding: &crate::execution::Binding, state: &mm_core::engine::State, id: u64, event: Option<CommandEvent>,
 ) -> crate::Result<mm_core::engine::Receipt> {
