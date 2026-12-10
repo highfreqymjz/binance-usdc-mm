@@ -247,7 +247,7 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
 /// * Every covered observation enters the likelihood: the law's quality is
 ///   scored on what follows its cut, predicted before it is observed.
 pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
-    fit_hawkes_observations(request, None, || {})
+    fit_hawkes_observations(request, None, || {}, &mut || None)
 }
 
 /// Fit on explicitly covered intervals. Endpoints are parallel to windows
@@ -255,10 +255,13 @@ pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
 /// changes inside a covered window must lie on batch endpoints.
 /// `between_evaluations` is called before each evaluation of the training
 /// objective: a caller that fits in the background may stand still there.
+/// `stop`, read before each evaluation, ends the search at its best point
+/// (`numeric::Termination`).
 pub fn fit_hawkes_batches(
     request: &HawkesRequest,
     endpoints: &[Vec<f64>],
     between_evaluations: fn(),
+    stop: &mut dyn FnMut() -> Option<super::numeric::Termination>,
 ) -> Result<HawkesFit> {
     if endpoints.len() != request.windows.len() {
         return Err("batch endpoints do not match observation windows".into());
@@ -279,13 +282,14 @@ pub fn fit_hawkes_batches(
             return Err("invalid covered batch endpoints or covariate boundary".into());
         }
     }
-    fit_hawkes_observations(request, Some(endpoints), between_evaluations)
+    fit_hawkes_observations(request, Some(endpoints), between_evaluations, stop)
 }
 
 fn fit_hawkes_observations(
     request: &HawkesRequest,
     batch_endpoints: Option<&[Vec<f64>]>,
     between_evaluations: fn(),
+    stop: &mut dyn FnMut() -> Option<super::numeric::Termination>,
 ) -> Result<HawkesFit> {
     let n = request.kinds.len();
     if n == 0 {
@@ -472,7 +476,7 @@ fn fit_hawkes_observations(
     // of its magnitude (`minimize`).
     let terms: usize = parts.iter().map(|part| part.events.len() + part.warmup.len() + part.changes.len()).sum::<usize>()
         + batch_endpoints.map_or(0, |rows| rows.iter().map(Vec::len).sum::<usize>());
-    let fit = minimize(&start, f64::EPSILON * terms.max(1) as f64, |x| {
+    let fit = minimize(&start, f64::EPSILON * terms.max(1) as f64, stop, |x| {
         between_evaluations();
         nll(&decode(x)?)
     })?;

@@ -31,23 +31,36 @@ pub struct Fit {
     pub parameters: Vec<f64>,
     pub objective: f64,
     pub evaluations: usize,
+    pub termination: Termination,
+}
+/// Why a search ended. A search stopped early returns its best point, a
+/// valid law like any other, marked as not converged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Termination {
+    /// The step no longer moves any coordinate representably.
+    Converged,
+    /// The caller's time budget ran out.
+    Deadline,
+    /// A resource other than CPU was refused (memory).
+    ResourceRefused,
 }
 /// Derivative-free constrained pattern search; never claims global optimality.
 /// Invalid candidates are rejected by the actual model/domain validator.
 ///
-/// It runs to the arithmetic's own level, with no iteration budget (the
-/// caller admits the work: the public fit runs on a background thread that
-/// yields to the foreground before every evaluation). Coordinates are log or
-/// logit scales, so the first step is one unit of them (an e-fold of a rate
-/// or of an odds). A sweep that lowers the objective by no more than its
-/// rounding — `objective_resolution` (relative: unit roundoff times the
-/// number of terms the objective sums) times its magnitude — halves the
-/// step; the search ends once the step no longer moves any coordinate
-/// representably (below one unit roundoff of the largest coordinate,
-/// at least of one).
+/// It runs to the arithmetic's own level or until `stop` (read before every
+/// evaluation) ends it. Coordinates are log or logit scales, so the first
+/// step is one unit of them (an e-fold of a rate or of an odds). A move is
+/// taken only when it lowers the objective by more than its rounding —
+/// `objective_resolution` (relative: unit roundoff times the number of
+/// terms the objective sums) times its magnitude — so a flat direction
+/// stays where the data started it instead of drifting on rounding noise;
+/// a sweep that takes no move halves the step, and the search ends once
+/// the step no longer moves any coordinate representably (below one unit
+/// roundoff of the largest coordinate, at least of one).
 pub fn minimize(
     start: &[f64],
     objective_resolution: f64,
+    mut stop: impl FnMut() -> Option<Termination>,
     mut objective: impl FnMut(&[f64]) -> Result<f64>,
 ) -> Result<Fit> {
     if start.is_empty()
@@ -63,34 +76,39 @@ pub fn minimize(
     }
     let mut step = 1.0;
     let mut evaluations = 1;
-    loop {
-        let before = best;
+    let termination = 'search: loop {
+        let mut moved = false;
         for j in 0..x.len() {
             for sign in [-1.0, 1.0] {
+                if let Some(reason) = stop() {
+                    break 'search reason;
+                }
                 let mut candidate = x.clone();
                 candidate[j] += sign * step;
                 evaluations += 1;
                 if let Ok(v) = objective(&candidate)
                     && v.is_finite()
-                    && v < best
+                    && v < best - objective_resolution * best.abs()
                 {
                     x = candidate;
                     best = v;
+                    moved = true;
                 }
             }
         }
-        if before - best <= objective_resolution * before.abs().max(best.abs()) {
+        if !moved {
             step *= 0.5;
         }
         let scale = x.iter().fold(1.0_f64, |largest, value| largest.max(value.abs()));
         if step <= f64::EPSILON * scale {
-            break;
+            break Termination::Converged;
         }
-    }
+    };
     Ok(Fit {
         parameters: x,
         objective: best,
         evaluations,
+        termination,
     })
 }
 

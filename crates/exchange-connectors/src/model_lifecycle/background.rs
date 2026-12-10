@@ -104,7 +104,7 @@ impl Shortage {
 
     /// The host delivered too little CPU to the unit: more of it, not a
     /// different unit, is what a new attempt needs.
-    fn is_cpu(self) -> bool {
+    pub(crate) fn is_cpu(self) -> bool {
         matches!(self, Self::IngressBacklog | Self::ObservationBacklog | Self::ForegroundCpu | Self::Steal | Self::CpuQuota)
     }
 }

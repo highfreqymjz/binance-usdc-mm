@@ -1438,7 +1438,7 @@ impl TradeImpacts {
                         && class.sums[WEIGHT] > 0.0
                     {
                         class.observe_aligned(mm_core::joint::response::AlignedTradeMark {
-                            total_lots, ordinary_lots, event_offset_ms: 0,
+                            total_lots, ordinary_lots,
                             price_offset_ticks, bid_change_ticks, ask_change_ticks,
                             touch_quantities: if single {
                                 before.3.zip(at.3).map(|(before, after)| {

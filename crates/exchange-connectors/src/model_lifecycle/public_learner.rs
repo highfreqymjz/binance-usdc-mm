@@ -47,7 +47,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 29;
+const CANDIDATE_VERSION: u32 = 30;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -174,6 +174,14 @@ pub struct WarmupEvidence {
     note: String,
     /// The mark bins of this fit and the evidence that chose them.
     mark_bins: MarkBins,
+    /// The fit's objective evaluations, the CPU time its thread spent on it
+    /// (ns; None where the host gives no thread clock) and why its search
+    /// ended: converged, at its time budget (`FitJob::deadline`), or on a
+    /// refused resource. A fit stopped early is its best point, a valid law
+    /// that goes through the same trial as any other.
+    fit_evaluations: usize,
+    fit_cpu_ns: Option<u64>,
+    fit_termination: mm_core::joint::numeric::Termination,
 }
 
 /// The mark law's bins (final design §3, §7: no fixed bins). Each fit
@@ -699,13 +707,26 @@ pub(super) struct FitJob {
     mark_bins: MarkBins,
     mark_forgetting_per_second: f64,
     imbalance_levels: usize,
+    /// When the fit's search must end (`with_budget`); None without an
+    /// authorization end to weigh it against.
+    deadline: Option<std::time::Instant>,
 }
 
 impl FitJob {
+    /// The fit's time budget: the background solves' one rule
+    /// (`ResourceLimitedWork::budget`), half of the time the law it forms is
+    /// used, from the cut at `now_ns` to the authorization end `until_ns`.
+    pub(super) fn with_budget(mut self, now_ns: u64, until_ns: Option<u64>) -> Self {
+        self.deadline = until_ns.and_then(|until_ns| std::time::Instant::now()
+            .checked_add(mm_core::control::inventory::ResourceLimitedWork::budget(now_ns, until_ns)));
+        self
+    }
+
     pub(super) fn run(self) -> Result<Scored> {
         fit(
             &self.policy, &self.contract, &self.instrument, self.runs, self.window_evicted_records,
             self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second, self.imbalance_levels,
+            self.deadline,
         )
     }
 }
@@ -1164,6 +1185,7 @@ impl PublicState {
                 .and_then(|(trainer, _)| trainer.score.filter.stats.estimator.as_ref())
                 .map_or(0.0, |estimator| estimator.forgetting.rate),
             imbalance_levels: self.gate.as_ref().map_or(self.depth_levels.in_force, crate::learning_window::Assembler::levels),
+            deadline: None,
         })
     }
 
@@ -1682,6 +1704,7 @@ fn fit_public_market(
     last_run_open: bool,
     trade_lots: &[i64],
     execution_latency_seconds: Option<f64>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<PublicMarketFit> {
     let plan = aggressor_hawkes_plan(trade_lots, execution_latency_seconds)?;
     let mut windows = Vec::new();
@@ -1756,7 +1779,16 @@ fn fit_public_market(
     };
     // The fit stands still between objective evaluations while the event
     // thread has a backlog.
-    let fit = fitting::fit_hawkes_batches(&request, &endpoints, super::background::yield_to_foreground)?;
+    // It ends at its time budget, or when the host refuses memory, at its
+    // best point.
+    let mut stop = || {
+        use mm_core::joint::numeric::Termination;
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Some(Termination::Deadline);
+        }
+        super::resource_pressure::host_shortage().filter(|cause| !cause.is_cpu()).map(|_| Termination::ResourceRefused)
+    };
+    let fit = fitting::fit_hawkes_batches(&request, &endpoints, super::background::yield_to_foreground, &mut stop)?;
     let open_segment = open_window_index
         .map(|index| &request.windows[index])
         .or(open_zero_duration.as_ref());
@@ -1816,17 +1848,21 @@ fn fit(
     mark_bins: &MarkBins,
     mark_forgetting_per_second: f64,
     imbalance_levels: usize,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
     let window_sha256 =
         mm_core::joint::controller::fingerprint(&(WINDOW_FORMAT, policy.time_origin_ns, &runs))?;
     let mark_bins = mark_bins.select(&runs, mark_forgetting_per_second)?;
+    let cpu_started = super::resource_pressure::thread_cpu_ns();
     let fitted = fit_public_market(
         &runs,
         last_run_serial.is_some(),
         &mark_bins.edges,
         policy.execution_latency_seconds,
+        deadline,
     )?;
+    let fit_cpu_ns = cpu_started.zip(super::resource_pressure::thread_cpu_ns()).map(|(from, to)| to.saturating_sub(from));
     let mut fit = fitted.fit;
     let parameters = fit
         .parameters
@@ -1841,6 +1877,8 @@ fn fit(
     {
         return Err("public Hawkes fit lacks its covered events or Poisson reference".into());
     }
+    let search = fit.fit.as_ref().ok_or("public Hawkes fit lacks its search")?;
+    let (fit_evaluations, fit_termination) = (search.evaluations, search.termination);
     let candidate = MarketCandidate {
         version: CANDIDATE_VERSION,
         instrument: instrument.into(),
@@ -1861,6 +1899,9 @@ fn fit(
             poisson_rates: fit.poisson_rates,
             note: fit.note,
             mark_bins,
+            fit_evaluations,
+            fit_cpu_ns,
+            fit_termination,
         }),
     };
     let filter = match fitted.seed {

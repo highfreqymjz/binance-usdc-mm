@@ -1606,7 +1606,7 @@ pub(crate) mod tests {
         state.core.orders[0] = Some(super::super::joint_fill::Order { ahead: 3, ..super::super::generator::tests::order(1, 100, 2) });
         state.core.touch_lots = [Some(4), None];
         let print = |total, ordinary, bid| AlignedTradeMark {
-            total_lots: total, ordinary_lots: Some(ordinary), event_offset_ms: 0,
+            total_lots: total, ordinary_lots: Some(ordinary),
             price_offset_ticks: 0, bid_change_ticks: bid, ask_change_ticks: 0, touch_quantities: None,
         };
         let shares = |marks: Vec<(AlignedTradeMark, f64)>| AlignedTradeShares {
@@ -1646,7 +1646,7 @@ pub(crate) mod tests {
             ..ConditionalServiceLaw::default()
         };
         let mark = crate::joint::response::AlignedTradeMark {
-            total_lots: 11, ordinary_lots: Some(10), event_offset_ms: 0,
+            total_lots: 11, ordinary_lots: Some(10),
             price_offset_ticks: 0, bid_change_ticks: 0, ask_change_ticks: 0, touch_quantities: None,
         };
         let tail = marks.quantity_interval_mass(0, 12, None).unwrap();

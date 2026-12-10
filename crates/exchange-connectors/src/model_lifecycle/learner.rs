@@ -5367,8 +5367,10 @@ fn stationary_memory_bound(
     let (rho, witness) = mm_core::joint::numeric::stability_certificate(
         &branching, 0.0, 10_000,
     )?;
+    // The baseline's supremum over the covariate domain, not its cap.
     let baseline_scale = law.parameters.channels.iter().zip(&witness)
-        .map(|(channel, weight)| (channel.cap / weight).next_up())
+        .map(|(channel, weight)| Ok((channel.baseline_supremum()? / weight).next_up()))
+        .collect::<Result<Vec<f64>>>()?.into_iter()
         .fold(0.0f64, f64::max);
     let witness_mass = witness.iter().try_fold(0.0f64, |sum, weight| {
         let total = (sum + weight).next_up();
