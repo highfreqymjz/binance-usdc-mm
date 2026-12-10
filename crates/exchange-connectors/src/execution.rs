@@ -144,7 +144,9 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
 }
 
 /// The parameters of a durable command, named as both transports name them.
-fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Result<BTreeMap<String, String>> {
+/// Crate-visible for the protocol counterexamples (the same order on either
+/// transport).
+pub(crate) fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Result<BTreeMap<String, String>> {
     binding.check_state(state)?;
     let intent = state
         .commands
