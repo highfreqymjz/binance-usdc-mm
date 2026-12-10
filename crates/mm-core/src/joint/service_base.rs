@@ -144,6 +144,8 @@ pub struct PublicServiceLearner {
     dropped_blocks: u64,
     /// Blocks or cells refused memory.
     refused_blocks: u64,
+    /// Cells evicted because they stated only the prior.
+    evicted_cells: u64,
     forward_log_score: f64,
 }
 
@@ -157,6 +159,10 @@ pub struct PublicServiceStatus {
     pub unscorable_blocks: u64,
     pub dropped_blocks: u64,
     pub refused_blocks: u64,
+    pub evicted_cells: u64,
+    /// A strength is identified but no cell is retained: the published
+    /// layer states the prior everywhere.
+    pub only_prior: bool,
     pub forward_log_score: f64,
 }
 
@@ -221,6 +227,8 @@ impl PublicServiceLearner {
             unscorable_blocks: self.unscorable_blocks,
             dropped_blocks: self.dropped_blocks,
             refused_blocks: self.refused_blocks,
+            evicted_cells: self.evicted_cells,
+            only_prior: self.log_strength.is_some() && self.cells.is_empty(),
             forward_log_score: self.forward_log_score,
         }
     }
@@ -273,6 +281,13 @@ impl PublicServiceLearner {
             terms.push((served as f64, ordinary as f64, big_s, big_n, d_s, d_n));
         }
         if let Some(u) = self.log_strength {
+            // The strength is held to the range f64 resolves at the cells it
+            // is scored against before the step starts from it.
+            let u = match self.strength_bounds() {
+                Some((low, high)) => u.clamp(low, high),
+                None => u,
+            };
+            self.log_strength = Some(u);
             self.score(&terms, u, now_ns);
         } else {
             self.unscorable_blocks += 1;
@@ -304,7 +319,9 @@ impl PublicServiceLearner {
         if let Some(u) = self.log_strength {
             let s = u.exp();
             // A cell with N ≤ ε·s publishes the prior to f64 resolution.
+            let before = self.cells.len();
             self.cells.retain(|cell| cell.ordinary.value > f64::EPSILON * s);
+            self.evicted_cells += (before - self.cells.len()) as u64;
             let retained = self.cells.iter().fold(Discounted::default(), |mut total, cell| {
                 total.value += cell.ordinary.value;
                 total.d_value += cell.ordinary.d_value;
@@ -314,6 +331,15 @@ impl PublicServiceLearner {
             self.forgetting.register(MEMBER, now_ns, retained, if ratio.is_finite() { ratio } else { 0.0 });
         }
         Ok(())
+    }
+
+    /// [ln(ε·min N), ln(max N/ε)] over the retained cells, where f64 still
+    /// resolves p̃ between the data and the prior; None without a cell.
+    fn strength_bounds(&self) -> Option<(f64, f64)> {
+        let (least, most) = self.cells.iter().map(|cell| cell.ordinary.value).filter(|n| *n > 0.0)
+            .fold((f64::INFINITY, 0.0_f64), |(least, most), n| (least.min(n), most.max(n)));
+        let bounds = ((f64::EPSILON * least).ln(), (most / f64::EPSILON).ln());
+        (bounds.0.is_finite() && bounds.1.is_finite() && bounds.0 <= bounds.1).then_some(bounds)
     }
 
     /// The block's one forward score at u = ln s, and the s and η steps.
@@ -363,11 +389,8 @@ impl PublicServiceLearner {
         // u stays where f64 still resolves p̃ from the data and the prior:
         // s ≥ ε·min N (below it p̃ = S/N to f64) and s ≤ max N/ε (above it
         // p̃ = 1 to f64, the eviction rule).
-        let (least, most) = self.cells.iter().map(|cell| cell.ordinary.value).filter(|n| *n > 0.0)
-            .fold((f64::INFINITY, 0.0_f64), |(least, most), n| (least.min(n), most.max(n)));
-        let bounds = ((f64::EPSILON * least).ln(), (most / f64::EPSILON).ln());
         if self.strength_information > 0.0 && self.strength_information.is_finite()
-            && bounds.0.is_finite() && bounds.1.is_finite() && bounds.0 <= bounds.1
+            && let Some(bounds) = self.strength_bounds()
         {
             let radius = 1.0 / self.strength_information.sqrt();
             if let crate::learning::Step::Moved(next) = crate::learning::trust_region_step(
@@ -500,6 +523,36 @@ mod tests {
         let s = law.strength.unwrap();
         let n = law.cells[0].ordinary;
         assert!(s.is_finite() && s >= f64::EPSILON * n && s <= n / f64::EPSILON, "{s} {n}");
+    }
+
+    /// H1: a strength outside the range its cells resolve is projected into
+    /// it before the step; a cell that states only the prior under the
+    /// strength is evicted and counted; with every cell gone the status
+    /// reports that the layer states only the prior.
+    #[test]
+    fn the_strength_is_projected_and_eviction_is_reported() {
+        let mut learner = PublicServiceLearner::default();
+        learner.observe(print(1, 100, 2, 1)).unwrap();
+        learner.best_moved(0, 0, 2).unwrap();
+        learner.log_strength = Some(-1e6);
+        learner.observe(print(3, 101, 2, 1)).unwrap();
+        learner.best_moved(0, 0, 4).unwrap();
+        let u = learner.log_strength.unwrap();
+        assert!(u >= (f64::EPSILON * 2.0).ln() - 1e-9, "{u}");
+        // A large cell on the asks lets s reach where the small bid cell
+        // states only the prior: that cell is evicted, the other kept.
+        learner.observe(ServiceObservation { receive_ns: 5, resting_side: 1, price_ticks: 200, ordinary_lots: 3, served_lots: 3 }).unwrap();
+        learner.best_moved(1, 0, 6).unwrap();
+        learner.cells.iter_mut().filter(|cell| cell.side == 1).for_each(|cell| cell.ordinary.value = 1e6);
+        learner.log_strength = Some((1e6 / f64::EPSILON).ln() - 1e-6);
+        learner.observe(ServiceObservation { receive_ns: 7, resting_side: 1, price_ticks: 201, ordinary_lots: 3, served_lots: 3 }).unwrap();
+        learner.best_moved(1, 0, 8).unwrap();
+        let status = learner.status();
+        assert!(status.evicted_cells >= 1 && !status.only_prior);
+        assert!(learner.cells.iter().all(|cell| cell.side == 1));
+        // Every cell gone under an identified strength: only the prior.
+        learner.cells.clear();
+        assert!(learner.status().only_prior);
     }
 
     #[test]
