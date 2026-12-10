@@ -904,7 +904,13 @@ pub(crate) fn fill_forecasts_of_decision(
     // the decision (`State::label_endpoint_ns`), not the review time.
     let seconds = endpoint_ns.checked_sub(inputs.now_ns).filter(|span| *span > 0)
         .ok_or("the label endpoint does not follow the decision")? as f64 / 1e9;
-    order_fill_forecasts(&states, targets, bbo, &corrected, &base, inputs.tick_atoms, seconds, endpoint_ns, work)
+    // The forecast's rows are priced by the release's one constructor
+    // (`RowEconomics::ordinary`, as `release_from_facts`) at the release's
+    // own instant: its continuation's valid_from, the cut it was solved at.
+    let (economics, _fee_schedule_until_ns) = super::kernel::generator::RowEconomics::ordinary(
+        inputs.contract, model, &table.constraints, inputs.tick_atoms, continuation.valid_from_ns,
+    )?;
+    order_fill_forecasts(&states, targets, bbo, &corrected, &base, &economics, seconds, endpoint_ns, work)
 }
 
 /// Optimize one executable command against Wait or Keep using one live review.
@@ -1243,10 +1249,16 @@ fn order_fill_forecasts(
     targets: [Option<(crate::joint::control::OrderKey, i64, u64)>; 2],
     [bid, ask]: [i64; 2],
     corrected: &dyn super::kernel::generator::EventLaw, base: &dyn super::kernel::generator::EventLaw,
-    tick_atoms: i64, seconds: f64, endpoint_ns: u64, work: &mut dyn super::inventory::SolverWork,
+    economics: &super::kernel::generator::RowEconomics<'_>, seconds: f64, endpoint_ns: u64,
+    work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
-    // The forecast's numerical resolution, in lots (and lots × ticks).
-    const RESOLUTION: f64 = 1e-9;
+    let tick_atoms = economics.tick_atoms;
+    // The value columns' resolution (probabilities, lots, lots²): the
+    // Learner's realizability checks admit 1e-9·(1 + q²) per moment
+    // (`private_calibration::Forecast::realizable`); 1e-9, the q = 0 end of
+    // it, is the strictest, so a realizable forecast is never rejected for
+    // solver error. One bound for the three columns: the strictest.
+    const MOMENT_RESOLUTION: f64 = 1e-9;
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
     let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
         order.filter(|&(_, _, lots)| lots > 0).map(|(key, price, lots)| (side, key, price, lots))
@@ -1254,9 +1266,14 @@ fn order_fill_forecasts(
     if working.is_empty() {
         return Ok(FillForecastOutcome { orders: Vec::new(), joint: None, corrected_error: None, base_error: None });
     }
-    let orders: Vec<_> = working.iter().map(|&(side, key, ..)| (side, key)).collect();
+    let orders: Vec<_> = working.iter().map(|&(side, key, _, lots)| (side, key, lots)).collect();
+    // The X companions' resolution (lots × ticks): the same resolution on the
+    // smallest move a lot can carry, half a tick of the mid, for one lot —
+    // the strictest of the companion columns (the 1{F > 0} column, ticks),
+    // so every companion is resolved at least that finely.
+    let price_resolution = MOMENT_RESOLUTION * 0.5;
     let solve = |law: &dyn super::kernel::generator::EventLaw, work: &mut dyn super::inventory::SolverWork| {
-        super::forecast::step_forecast(law, states, &orders, seconds, tick_atoms, RESOLUTION, work)
+        super::forecast::fill_forecast(law, states, &orders, seconds, economics, MOMENT_RESOLUTION, price_resolution, work)
     };
     let (corrected, corrected_error) = match solve(corrected, work) {
         Ok(forecast) => (Some(forecast), None),
