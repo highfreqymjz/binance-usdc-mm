@@ -19,7 +19,8 @@ pub enum StatusSemantic {
     /// 且最近一次决策仍绑定当前模型与快照。
     ModelSupported,
     /// ModelSupported 成立、账户已核账、费率可用、预算 ready、
-    /// 最近决策的计划在决策的合法域内（check_live_plan）。
+    /// 最近决策的计划仍成立：已提交的命令仍有效且风险门通过，未提交的
+    /// 计划在决策的合法域内（check_decision_plan_now）。
     ExecutionAuthorized,
     /// ExecutionAuthorized 成立、快照资格允许经济动作、无 halt：
     /// 可以正常新增做市风险。
@@ -147,7 +148,7 @@ fn evaluate_semantic_at(
         && state.check_risk(now_ns).is_ok()
         && (record.plan.commands.is_empty()
             || state
-                .check_live_plan_now(&record.plan, now_ns, record.review_ns)
+                .check_decision_plan_now(&record.plan, now_ns, record.review_ns)
                 .is_ok())
         && safety.healthy(state.config.contract.identity.rules_version)
         && safety.armed();

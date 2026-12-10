@@ -272,6 +272,33 @@ def command_dispatch_summary(events):
     }
 
 
+FORECAST_COUNTS = ("opened", "unknown_decisions", "unsent_decisions", "without_point_forecast",
+                   "corrected_forecast_failures", "base_forecast_failures", "forecast_setup_failures",
+                   "exposure_setup_failures", "unrealizable_forecasts")
+
+
+def forecast_summary(control):
+    """Fill forecasts that ended Unknown, from the Learner's cumulative label
+    counts (control-learner.json decision_labels.counts): each failure count,
+    and its share of the labels opened. Cumulative since the statistics were
+    formed (status file), not per window; the causes are not structured yet
+    (work, memory and law Unknown are one string error), so none is split."""
+    labels = control.get("decision_labels") if isinstance(control, dict) else None
+    counts = labels.get("counts") if isinstance(labels, dict) else None
+    if not isinstance(counts, dict):
+        return None
+    out = {name: counts.get(name) for name in FORECAST_COUNTS}
+    opened = out.get("opened")
+    for name in ("without_point_forecast", "corrected_forecast_failures", "base_forecast_failures",
+                 "forecast_setup_failures"):
+        value = out.get(name)
+        out[name + "_share_of_opened"] = (value / opened if isinstance(value, int) and isinstance(opened, int)
+                                          and opened > 0 else None)
+    for name in ("last_corrected_forecast_error", "last_base_forecast_error", "last_forecast_setup_error"):
+        out[name] = counts.get(name)
+    return out
+
+
 def learning_summary(run):
     lifecycle = read_json(os.path.join(run, "model_lifecycle.json"), {}) or {}
     control = read_json(os.path.join(run, "control-learner.json"))
@@ -295,6 +322,7 @@ def learning_summary(run):
                                    "inventory_exits", "execution_law_withheld",
                                    "statistics_began_without_history", "last_refusal")),
         "public": worker(public, ("collected_records", "parameter_publications", "fit_running", "last_refusal")),
+        "fill_forecasts": forecast_summary(control),
         "trader": {field: lifecycle.get(field) for field in (
             "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",
             "installs", "control_installs", "publication_lag_records", "last_control_cut_to_install_ns",

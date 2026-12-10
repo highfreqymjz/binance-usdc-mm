@@ -1316,6 +1316,13 @@ struct Closed {
     served_lots: Option<i64>,
     service_condition: Option<mm_core::control::model::ServiceCondition>,
     other_service_condition: Option<mm_core::control::model::ServiceCondition>,
+    /// The Trader's belief over the external lots ahead of each order just
+    /// before the ending print (lots, mass): the conditional belief the
+    /// service observation is paired with, never a hidden true queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_ahead: Option<mm_core::control::execution::QueueBelief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_service_ahead: Option<mm_core::control::execution::QueueBelief>,
     /// The ending frame contained exactly one public print.
     single_service_print: bool,
     /// The order was confirmed resting when the step ended.
@@ -1695,12 +1702,56 @@ struct ClassScores {
     corrected: ForecastErrors,
 }
 
+/// Fill forecasts of decision orders (#754): the orders whose corrected
+/// forecast was solved, those that came out Unknown by cause
+/// (`select::ForecastRefusal`: solver work or deadline, memory admission,
+/// the law), and both per ⌈log₂ L⌉ of the exact leaves L =
+/// Π (ahead + 1)(remaining + 1) of the counted orders' queue axes. The bins
+/// are a diagnostic only: nothing decides on them. Forecasts that never
+/// reached the solve (`forecast_setup_failures`) are counted apart.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForecastCounts {
+    pub(crate) orders: u64,
+    pub(crate) unknown_work: u64,
+    pub(crate) unknown_memory: u64,
+    pub(crate) unknown_law: u64,
+    /// ⌈log₂ L⌉ → [orders, Unknown].
+    pub(crate) by_leaves: BTreeMap<u32, [u64; 2]>,
+}
+
+impl ForecastCounts {
+    fn record(&mut self, outcome: &mm_core::control::select::FillForecastOutcome) {
+        use mm_core::control::select::ForecastRefusal;
+        let orders = outcome.orders.len() as u64;
+        if orders == 0 {
+            return;
+        }
+        self.orders = self.orders.saturating_add(orders);
+        let bin = u64::BITS - outcome.exact_leaves.saturating_sub(1).leading_zeros();
+        let entry = self.by_leaves.entry(bin).or_default();
+        entry[0] = entry[0].saturating_add(orders);
+        if let Some(refusal) = outcome.corrected_refusal {
+            let count = match refusal {
+                ForecastRefusal::Work => &mut self.unknown_work,
+                ForecastRefusal::Memory => &mut self.unknown_memory,
+                ForecastRefusal::Law => &mut self.unknown_law,
+            };
+            *count = count.saturating_add(orders);
+            entry[1] = entry[1].saturating_add(orders);
+        }
+    }
+}
+
 /// Every opened label ends in exactly one of `matured` (by class) or the
 /// unscored counts; `immature` is what is still open.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LabelCounts {
     opened: u64,
+    /// The decision orders whose fill forecast was solved, and the Unknown
+    /// ones by cause and by size of the exact queue leaves.
+    forecast: ForecastCounts,
     /// Decisions that chose to keep an order whose step label was still
     /// open: the same exposure, not a further independent label.
     overlapping_decisions: u64,
@@ -2019,16 +2070,17 @@ impl DecisionLabels {
     /// Consume one matured label, once: its forward errors, its fees and
     /// its price residual.
     fn mature(&mut self, label: DecisionLabel, state: &State, queue_forgetting: &mut Forgetting) {
-        if label.front && label.action == LabelAction::Keep
+        if label.action == LabelAction::Keep
             && !label.endpoint_interrupted
             && let Some(closed) = &label.closed
             && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
             && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
             && let Some(condition) = closed.service_condition
+            && let Some(ahead) = closed.service_ahead.as_ref()
             && let Ok(filled) = u64::try_from(label.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled, closed.observed_ns, queue_forgetting,
+            self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
                 control.active_continuation().inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
@@ -2037,12 +2089,12 @@ impl DecisionLabels {
             && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
             && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
             && let Some(condition) = closed.other_service_condition
+            && let Some(ahead) = closed.other_service_ahead.as_ref()
             && let Some(other) = &label.other
-            && other.front
             && let Ok(filled) = u64::try_from(other.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled, closed.observed_ns, queue_forgetting,
+            self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
                 control.active_continuation().inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
@@ -2470,6 +2522,7 @@ impl DecisionLabels {
             before.decision_fill_forecasts(decision, crate::model_lifecycle::resource_pressure::check_solver_memory)
         }) {
             Ok(formed) => {
+                self.counts.forecast.record(&formed);
                 if let Some(error) = formed.corrected_error {
                     self.counts.corrected_forecast_failures = self.counts.corrected_forecast_failures.saturating_add(1);
                     self.counts.last_corrected_forecast_error = Some(error);
@@ -2608,8 +2661,10 @@ impl DecisionLabels {
                     sequence
                 }
             };
-            let endpoint_ns = before.config.mandate.expires_ns
-                .map_or(frozen.endpoint_ns, |operating_end| frozen.endpoint_ns.min(operating_end));
+            // The Core froze the label's endpoint with the forecast
+            // (`State::label_endpoint_ns`: the review node or the
+            // authorization's end): one definition, not repeated here.
+            let endpoint_ns = frozen.endpoint_ns;
             self.labels.push(DecisionLabel {
                 decision_sequence: sequence,
                 core_cut_sequence: Some(before.sequence),
@@ -2828,10 +2883,10 @@ impl DecisionLabels {
                     let price_atoms = self.labels[index].price_ticks.saturating_mul(units.tick);
                     let print = matches!(&end, StepEnd::Print(_));
                     let side = self.labels[index].side;
-                    let service_condition = |side: i8, price_ticks: i64, lots: i64, front: bool| {
+                    let service_condition = |side: i8, price_ticks: i64, lots: i64, kept: bool| {
                         // The production service condition belongs to one
                         // public print, not to a sum of prints in a frame.
-                        if !print || print_count != 1 || served.len() != 1 || !front { return None; }
+                        if !print || print_count != 1 || served.len() != 1 || !kept { return None; }
                         let previous = before.last_ticker.as_ref()?;
                         let [bid, ask] = [previous.bid, previous.ask];
                         if bid <= 0 || ask <= bid || [bid, ask].iter().any(|price| price % units.tick != 0) {
@@ -2848,10 +2903,20 @@ impl DecisionLabels {
                         })
                     };
                     let label = &self.labels[index];
-                    let main_condition = service_condition(side, label.price_ticks, label.lots,
-                        label.front && label.action == LabelAction::Keep);
+                    // The Trader's queue belief of the resting generation
+                    // just before the print (`before` is the state the
+                    // print is applied to).
+                    let belief = |order_id: u64, generation: Option<u64>| -> Option<mm_core::control::execution::QueueBelief> {
+                        let key = mm_core::joint::control::OrderKey { id: order_id, generation: generation? };
+                        let order = before.execution.orders.get(&key).filter(|order| order.resting)?;
+                        order.queue_ahead.clone()
+                    };
+                    let main_ahead = (label.action == LabelAction::Keep)
+                        .then(|| belief(label.order_id, label.generation)).flatten();
+                    let other_ahead = label.other.as_ref().and_then(|other| belief(other.order_id, other.generation));
+                    let main_condition = service_condition(side, label.price_ticks, label.lots, main_ahead.is_some());
                     let other_condition = label.other.as_ref().and_then(|other| {
-                        service_condition(-side, other.price_ticks?, other.max_lots, other.front)
+                        service_condition(-side, other.price_ticks?, other.max_lots, other_ahead.is_some())
                     });
                     self.labels[index].closed = Some(Closed {
                         end,
@@ -2864,6 +2929,8 @@ impl DecisionLabels {
                         needs_history: false,
                         served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -side)
                             .map_or(Some(0), |entry| entry.2),
+                        service_ahead: main_condition.and(main_ahead),
+                        other_service_ahead: other_condition.and(other_ahead),
                         service_condition: main_condition,
                         other_service_condition: other_condition,
                         single_service_print: print && print_count == 1,
@@ -2983,6 +3050,7 @@ impl DecisionLabels {
             fees: &self.fees,
             fees_awaiting: self.fees.awaiting.len(),
             price_tilt: self.price.status(),
+            service: self.service.status(),
         }
     }
 }
@@ -3095,6 +3163,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     fees: &'a FeeScores,
     fees_awaiting: usize,
     price_tilt: super::price_tilt::PriceTiltStatus,
+    service: super::service::ServiceStatus,
 }
 
 #[cfg(test)]
@@ -3287,10 +3356,10 @@ mod forgetting_member_tests {
         let mut service = super::super::service::ServiceCalibration::default();
         let mut forgetting = Forgetting::default();
         for (at, filled) in [(0, 1), (1, 2), (2, 3)] {
-            service.observe(condition, filled, at, &mut forgetting, usize::MAX, usize::MAX);
+            service.observe(condition, filled, &mm_core::control::execution::QueueBelief::point(0), at, &mut forgetting, usize::MAX, usize::MAX);
         }
         assert!(forgetting.per_second().is_finite());
-        service.observe(condition, 1, 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
+        service.observe(condition, 1, &mm_core::control::execution::QueueBelief::point(0), 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
         assert!(forgetting.per_second() <= 3.0_f64.ln() / 1e-3 + 1e-6, "{}", forgetting.per_second());
         // The three cluster labels kept at least one observation's weight
         // across the gap, plus the new one.
@@ -3331,5 +3400,37 @@ mod forgetting_member_tests {
         let (registered, retired) = (trace(false), trace(true));
         assert_eq!(registered, retired);
         assert!(registered.iter().any(|&bits| f64::from_bits(bits) > 0.0), "A's switches move η");
+    }
+}
+
+#[cfg(test)]
+mod forecast_count_tests {
+    use super::*;
+    use mm_core::control::select::{FillForecastOutcome, ForecastRefusal, OrderFillForecast};
+
+    fn outcome(orders: usize, leaves: u64, refusal: Option<ForecastRefusal>) -> FillForecastOutcome {
+        let order = OrderFillForecast {
+            side: 1, order_id: 1, generation: 1, price_ticks: 100, lots: 1, reference_ticks: 100.5,
+            endpoint_ns: 10, corrected: None, base: None,
+        };
+        FillForecastOutcome {
+            orders: vec![order; orders], joint: None, corrected_error: refusal.map(|_| "Unknown".to_string()),
+            base_error: None, corrected_refusal: refusal, base_refusal: None, exact_leaves: leaves,
+        }
+    }
+
+    /// Orders are counted per solve, Unknown ones by cause, both per
+    /// ⌈log₂ L⌉; a solve without orders counts nothing.
+    #[test]
+    fn forecasts_are_counted_by_cause_and_leaves() {
+        let mut counts = ForecastCounts::default();
+        counts.record(&outcome(2, 1, None));
+        counts.record(&outcome(1, 4, Some(ForecastRefusal::Memory)));
+        counts.record(&outcome(2, 5, Some(ForecastRefusal::Work)));
+        counts.record(&outcome(1, 3, Some(ForecastRefusal::Law)));
+        counts.record(&outcome(0, 9, Some(ForecastRefusal::Law)));
+        assert_eq!(counts.orders, 6);
+        assert_eq!((counts.unknown_work, counts.unknown_memory, counts.unknown_law), (2, 1, 1));
+        assert_eq!(counts.by_leaves, BTreeMap::from([(0, [2, 0]), (2, [2, 2]), (3, [2, 2])]));
     }
 }
