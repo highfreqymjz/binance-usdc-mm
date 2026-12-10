@@ -4259,13 +4259,29 @@ impl State {
         let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
         let next_command_id = self.next_command_id()?;
         let next_order_id = self.next_order_id()?;
+        let economic_bbo = self.economic_bbo_at(now_ns)?;
+        let economic_wealth = account.funded_account.as_ref().map(|(health, _, _)| {
+            use crate::control::{interval::Interval, reward::{AccountingMark, EconomicPrice, inventory_basis}};
+            let equity = Interval::from_integer(health.equity)
+                .div_positive(Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals))))?;
+            let x = economic_bbo.map(|ticker| EconomicPrice::from_bbo_atoms(ticker.bid, ticker.ask)).transpose()?;
+            // AccountHealth equity uses its price-atom Mark. Convert that
+            // same valuation to the model's BBO coordinate exactly once.
+            let exact_mark = i128::from(health.mark_price)
+                .checked_mul(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)))
+                .ok_or("account Mark scale overflow")?;
+            let mark = AccountingMark::from_exact_atoms(exact_mark)?;
+            let basis = inventory_basis(contract, self.ledger.position, x, Some(mark))?;
+            crate::control::kernel::generator::WealthKey::new(equity.add(basis)?)
+        }).transpose()?;
         Ok(ControlInputs {
             now_ns,
+            economic_wealth,
             official_mark: mark,
             mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,
             touch,
-            economic_bbo: self.economic_bbo_at(now_ns)?,
+            economic_bbo,
             book: &self.book,
             contract,
             tick_atoms: units.tick,

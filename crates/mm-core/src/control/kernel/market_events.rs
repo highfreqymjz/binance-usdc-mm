@@ -1392,7 +1392,7 @@ impl Levels<'_> {
             }
         }
         let before = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
-        let after = bbo_ticks(&ModelState { core: next, phase: state.phase }, self.tick_atoms, "a displayed level")?;
+        let after = bbo_ticks(&ModelState::normalized(next, state.phase, None), self.tick_atoms, "a displayed level")?;
         for side in 0..2 {
             // The own price behind the best and the best (§3): a best that
             // falls back to the own level takes that level; a best that

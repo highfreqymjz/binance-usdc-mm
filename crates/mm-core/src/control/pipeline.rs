@@ -737,10 +737,10 @@ impl StageCut {
             if let Some(reduce) = &mut core.reduce {
                 reduce.phase = reduce_phase;
             }
-            states.push((ModelState { core, phase }, mass));
+            states.push((ModelState { core, phase, wealth: cut.economic_wealth }, mass));
         }
         }
-        let states = immediate_answers(states, sent_now, phases, cut.tick_atoms, send_ns, work)?;
+        let states = immediate_answers(states, sent_now, phases, cut.contract, send_ns, work)?;
         // Identical physical successors (e.g. every queue atom of an order
         // an immediate answer removed) are one state of the law.
         let mut merged: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
@@ -762,7 +762,7 @@ impl StageCut {
 /// of its generation in the visible queue (`market_events::installation`).
 pub(crate) fn immediate_answers(
     mut states: Vec<(ModelState, f64)>, sent_now: [Option<joint_fill::PendingCommand>; 2],
-    phases: &CommandPhases<'_>, tick_atoms: i64, send_ns: [u64; 2],
+    phases: &CommandPhases<'_>, contract: &crate::contracts::Contract, send_ns: [u64; 2],
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     for side in 0..2 {
@@ -798,12 +798,24 @@ pub(crate) fn immediate_answers(
                         // behind the best, the level the cut's covered book
                         // shows there (`track_own_levels`), never a model law.
                         let pending = state.core.pending[side].ok_or("staged command is not in flight")?;
-                        let law = super::kernel::market_events::installation(&state.core, side, pending, tick_atoms, None, work)?;
+                        let law = super::kernel::market_events::installation(&state.core, side, pending, contract.units().tick, None, work)?;
                         let [(changes, certain)] = <[_; 1]>::try_from(law)
                             .map_err(|_| "a staged installation is not one certain change list")?;
                         let mut answered_state = state;
                         for change in changes {
                             if let joint_fill::Change::EconomicBbo(bbo) = change {
+                                if answered_state.wealth.is_some() && answered_state.core.inventory != 0 {
+                                    use super::reward::{EconomicPrice, economic_quote_change};
+                                    let price = |book: Option<[i64; 2]>| {
+                                        book.map(|[bid, ask]| EconomicPrice::from_bbo_atoms(bid, ask)).transpose()
+                                    };
+                                    let position = answered_state.core.inventory.checked_mul(contract.units().lot)
+                                        .ok_or("immediate answer inventory overflow")?;
+                                    let (change, _) = economic_quote_change(
+                                        contract, position, price(answered_state.core.economic_bbo_atoms)?, price(bbo)?,
+                                    )?;
+                                    answered_state.advance_wealth(change)?;
+                                }
                                 answered_state.core.economic_bbo_atoms = bbo;
                             } else {
                                 answered_state.core.apply_change(send_ns, change)?;

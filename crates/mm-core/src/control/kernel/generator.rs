@@ -39,15 +39,33 @@ use crate::control::reward::{CAPITAL_SECONDS, EconomicPrice, OperatingConstraint
 use crate::joint::control::OrderKey;
 use std::collections::BTreeMap;
 
-/// The model state of a representative: the private and public
-/// coordinates of `joint_fill::State` with absolute time, cumulative fills
-/// and accrued cash removed (they are not state axes), and the phase of
-/// each side's command clock (finite phase approximation of its answer
-/// law, supplied by the event law).
+/// Exact key of a strictly positive, outward-rounded wealth enclosure in
+/// settlement currency. Positive binary64 bit order is numeric order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WealthKey([u64; 2]);
+
+impl WealthKey {
+    pub(crate) fn new(wealth: Interval) -> Result<Self> {
+        wealth.validate()?;
+        if wealth.lower <= 0.0 {
+            return Err("Unknown: nonpositive economic wealth".into());
+        }
+        Ok(Self([wealth.lower.to_bits(), wealth.upper.to_bits()]))
+    }
+
+    pub(crate) fn interval(self) -> Interval {
+        let [lower, upper] = self.0.map(f64::from_bits);
+        Interval { lower, upper }
+    }
+}
+
+/// The model state's order and market coordinates, command phases and
+/// wealth enclosure. Forecasts that do not value wealth strip its axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ModelState {
     pub core: State,
     pub phase: [u8; 2],
+    pub wealth: Option<WealthKey>,
 }
 
 impl ModelState {
@@ -67,14 +85,26 @@ impl ModelState {
         core.time = 0;
         core.fills = counts.map(|count| count.unwrap_or(0));
         core.sent_ns = [None; 2];
-        Self { core, phase }
+        Self { core, phase, wealth: None }
+    }
+
+    /// Remove transient clocks and forecast counts without losing wealth.
+    pub(crate) fn without_transient(self) -> Self {
+        let mut normalized = Self::normalized(self.core, self.phase, None);
+        normalized.wealth = self.wealth;
+        normalized
+    }
+
+    pub(crate) fn advance_wealth(&mut self, change: Interval) -> Result<()> {
+        self.wealth = self.wealth.map(|wealth| WealthKey::new(wealth.interval().add(change)?)).transpose()?;
+        Ok(())
     }
 
     /// The exact identity of this state after generation renaming without
     /// counting anchors (`canonical_generations`): the form a canonical
     /// representation and a release table index it by.
     pub(crate) fn canonical(&self) -> Self {
-        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase }
+        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, wealth: self.wealth }
     }
 
     /// SHA-256 of the canonical state's complete coordinates (its derived
@@ -335,8 +365,8 @@ impl Observable {
     /// so at the cut (`pipeline::core_cut_state`) its bound is converted by
     /// subtracting the order's own displayed remainder.
     pub(crate) fn observe(before: &State, core: &mut State, tick_atoms: i64) {
-        let seen_before = Self::of(&ModelState { core: *before, phase: [0; 2] }).orders;
-        let view = Self::of(&ModelState { core: *core, phase: [0; 2] });
+        let seen_before = Self::of(&ModelState::normalized(*before, [0; 2], None)).orders;
+        let view = Self::of(&ModelState::normalized(*core, [0; 2], None));
         // The known remainder: a shown order's; under a Cancel or Amend in
         // flight, the last one less the fills reported since (every fill
         // waits unreported until its report, `Change::Report`, or the
@@ -1116,6 +1146,9 @@ impl Representatives {
         if self.canonical && let Some(&leaf) = self.by_state.get(&state.canonical()) {
             return Ok(Projection::Leaf(leaf));
         }
+        if state.wealth.is_some() {
+            return Ok(Projection::NewClass);
+        }
         let point = features(state, tick_atoms)?;
         let Some(leaves) = self.by_class.get(&(ClassKey::of(state), self.exact_key(&point)?)) else {
             return Ok(Projection::NewClass);
@@ -1150,7 +1183,7 @@ impl Representatives {
             let refused = work.refusals();
             match reserve_solver_items::<Leaf>(work, 1) {
                 Ok(()) => return self.add_canonical(state),
-                Err(_) if work.refused_since(refused) => {
+                Err(_) if state.wealth.is_none() && work.refused_since(refused) => {
                     work.recovered();
                     self.canonical_exhausted = true;
                 }
@@ -1165,6 +1198,9 @@ impl Representatives {
 
     /// The coarse leaf of a new class, covering its whole feature space.
     fn add_class(&mut self, state: &ModelState, tick_atoms: i64) -> Result<usize> {
+        if state.wealth.is_some() {
+            return Err("Unknown: no certified projection for a wealth state".into());
+        }
         let class = ClassKey::of(state);
         let exact = self.exact_key(&features(state, tick_atoms)?)?;
         let key = (class, exact);
@@ -1195,7 +1231,9 @@ impl Representatives {
         if !(weight.is_finite() && weight > 0.0) {
             return Err("generator exposure weight must be positive and finite".into());
         }
-        if state != ModelState::normalized_counts(state.core, state.phase, state.core.fills.map(Some)) {
+        let mut normalized = ModelState::normalized_counts(state.core, state.phase, state.core.fills.map(Some));
+        normalized.wealth = state.wealth;
+        if state != normalized {
             return Err("generator exposure point carries coordinates that are not state axes".into());
         }
         let leaf = if self.canonical {
@@ -1639,7 +1677,10 @@ fn apply_mark(
         _ => [None; 2],
     };
     let next = canonical_generations(next, &identity_anchors(counting));
-    Ok(Successor { state: ModelState::normalized_counts(next, phase, counts), reward, x_increment })
+    let mut state = ModelState::normalized_counts(next, phase, counts);
+    state.wealth = from.wealth;
+    state.advance_wealth(reward.profit)?;
+    Ok(Successor { state, reward, x_increment })
 }
 
 /// The successor of one mark under a reaction policy and its reward, as
@@ -1840,7 +1881,7 @@ fn point_row(
 ) -> Result<(LeafRow, f64)> {
     let mut row = LeafRow::empty();
     let mut departure = 0.0;
-    let canonical_self = ModelState { core: canonical_generations(state.core, &identity_anchors(counting)), phase: state.phase };
+    let canonical_self = ModelState { core: canonical_generations(state.core, &identity_anchors(counting)), phase: state.phase, wealth: state.wealth };
     events.clear();
     law.predict(state, events, work)?;
     // Running capital time of the point's actual orders.
@@ -2447,7 +2488,7 @@ pub(crate) mod tests {
             inventory: 0,
             reduce: None,
         };
-        ModelState { core, phase: [0; 2] }
+        ModelState::normalized(core, [0; 2], None)
     }
 
     /// The forward Mark law's whole-atom bases (`mark_risk::quantized_basis`)

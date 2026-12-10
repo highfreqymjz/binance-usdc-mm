@@ -401,7 +401,7 @@ impl StagedPlan {
 fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn SolverWork) -> Result<(Observable, CandidateDomain, [u64; 2])> {
     let (mut core, _) = core_cut_state(cut)?;
     core.market = law.condition;
-    let observed = Observable::of(&ModelState { core, phase: [0; 2] });
+    let observed = Observable::of(&ModelState::normalized(core, [0; 2], None));
     let working = [1i8, -1].map(|side| cut.orders.iter()
         .find(|order| order.side == side && order.resting && order.remaining_lots > 0));
     let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
@@ -643,7 +643,7 @@ fn visit_staged(
                     match stage_cut.stage(cut, (!keep).then_some(&candidate.plan), law.phases, work) {
                         Ok(mut staged) => {
                             for (state, _) in &mut staged.states {
-                                *state = ModelState::normalized(state.core, state.phase, None);
+                                *state = state.without_transient();
                             }
                             all.push(staged);
                         }
@@ -1014,7 +1014,7 @@ fn quantity_intervals(at: &BreakpointCut<'_, '_>, work: &mut dyn SolverWork) -> 
                 match stage_cut.stage(cut, Some(&resized.plan), at.law.phases, work) {
                     Ok(mut staged) => {
                         for (state, _) in &mut staged.states {
-                            *state = ModelState::normalized(state.core, state.phase, None);
+                            *state = state.without_transient();
                         }
                         laws.push(staged);
                     }
@@ -1274,7 +1274,7 @@ pub(crate) fn refresh_candidates(
         let renewed = new_cut.stage(cut, (!keep).then_some(&candidate.plan), new.phases, work)
             .map(|mut staged| {
                 for (state, _) in &mut staged.states {
-                    *state = ModelState::normalized(state.core, state.phase, None);
+                    *state = state.without_transient();
                 }
                 staged
             })

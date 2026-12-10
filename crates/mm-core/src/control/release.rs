@@ -239,7 +239,7 @@ impl Switch {
                         }
                         next.core.apply_change([0; 2], change)?;
                     }
-                    let next = ModelState::normalized(next.core, next.phase, None);
+                    let next = next.without_transient();
                     let mut value = ValueVector::zero();
                     value.resources[REQUESTS] = Interval::point(f64::from(requests));
                     scored = scored.add(constraints.score(&value)?.scale(share)?)?;
