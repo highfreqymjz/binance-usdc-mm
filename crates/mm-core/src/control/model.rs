@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, ServiceConditio
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 48;
+pub const MODEL_SCHEMA_VERSION: u32 = 49;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -771,22 +771,29 @@ impl FeeResidualLaw {
     }
 }
 
-/// The private residual δ of the reference (mid) change carried by own
-/// filled lots, per side (own bids, own asks), in ticks per filled lot
-/// (final design §12): the shrunk block mean of matured decision labels'
-/// realized change minus the frozen base forecast E[F·ΔM]/E[F]. The event
-/// value is diagnostic until a parameter is fitted against the full frozen
-/// exposure response under the joint event law.
+/// The private conditional price response of own fills (final design §3
+/// price, §6.3): θ per side (0 own bids, 1 own asks), 1/(lot·tick), of the
+/// support-preserving exponential tilt the event law applies to each
+/// event's joint mark law, p_θ(m) ∝ p(m)·exp(θ_b f_b ΔM + θ_a f_a ΔM) with
+/// f_s the own lots the mark fills on side s and ΔM its mid change in
+/// ticks (`control::forecast::tilt_fill_marks`). The event's rate is not
+/// changed and no separate return term exists: the tilted marks carry the
+/// price change, so nothing is added to the public drift. Fitted at the
+/// window level against matured private labels and their frozen exposure
+/// response; zero (the public law) unless that fit is identified.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillPriceResidualLaw {
-    pub ticks: [f64; 2],
-    /// Independent blocks of overlapping labels behind each side.
-    pub blocks: [u64; 2],
+    pub tilt: [f64; 2],
+    /// Matured window labels of each side behind the fit.
+    pub labels: [u64; 2],
+    /// The hierarchical fit is identified (module `price_tilt` of the
+    /// Learner); without it `tilt` is zero.
+    pub identified: bool,
 }
 
 impl FillPriceResidualLaw {
-    pub const ZERO: Self = Self { ticks: [0.0; 2], blocks: [0; 2] };
+    pub const ZERO: Self = Self { tilt: [0.0; 2], labels: [0; 2], identified: false };
 
     fn no_observations() -> Self {
         Self::ZERO
@@ -797,13 +804,14 @@ impl FillPriceResidualLaw {
     }
 
     pub fn validate(&self) -> Result<()> {
-        for side in 0..2 {
-            if !self.ticks[side].is_finite() {
-                return Err("fill price residual is not finite".into());
-            }
-            if self.blocks[side] == 0 && self.ticks[side] != 0.0 {
-                return Err("fill price residual exists without matured label blocks".into());
-            }
+        if self.tilt.iter().any(|value| !value.is_finite()) {
+            return Err("fill price tilt is not finite".into());
+        }
+        if !self.identified && self.tilt != [0.0; 2] {
+            return Err("fill price tilt exists without an identified fit".into());
+        }
+        if self.identified && self.labels.contains(&0) {
+            return Err("fill price tilt is identified without labels of both sides".into());
         }
         Ok(())
     }
@@ -909,8 +917,9 @@ pub struct ExecutionLaw {
     /// (Unknown) until the public depth has covered exposure.
     #[serde(deserialize_with = "Option::deserialize")]
     pub queue_removal: Option<QueueRemovalLaw>,
-    /// Private residual of the fill-conditional price change; zero without
-    /// matured labels: the public conditional response alone (the base law).
+    /// The private tilt of the fill-conditional price response; zero
+    /// unless identified: the public conditional response alone (the base
+    /// law).
     #[serde(default = "FillPriceResidualLaw::no_observations", skip_serializing_if = "FillPriceResidualLaw::is_zero")]
     pub price_residual: FillPriceResidualLaw,
     /// Matured private fee feedback, applied around the current official
@@ -1725,8 +1734,11 @@ impl Model {
 /// run: the maintainer allows `cargo check` only), with the rig's cut of
 /// zero inventory, a covered book of about 5 lots at a two-tick spread,
 /// the Official-Mark evidence holding `PriceResponse::test_quoting` with
-/// no unavailability and nonempty receipt pairs (each with its closing
-/// BBO and positive coverage), and a fee and μ under which half a spread
+/// no unavailability, a `maximum_seconds` of at least the evidence's
+/// operating span (`OfficialMarkRiskEvidence::validate`: the response must
+/// cover `(operating_end_ns − valid_from_ns)/1e9`), and nonempty receipt
+/// pairs (each with its closing BBO and positive coverage), and a fee and
+/// μ under which half a spread
 /// per fill is worth more than its fee and risk:
 /// 1. `ProductionLaw::from_model`: `built_through` covers the exposure cut
 ///    (both are `through`); `condition::build_evidence_rows` gets one
