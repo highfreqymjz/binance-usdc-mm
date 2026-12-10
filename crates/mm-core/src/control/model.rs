@@ -1725,8 +1725,11 @@ impl Model {
 /// run: the maintainer allows `cargo check` only), with the rig's cut of
 /// zero inventory, a covered book of about 5 lots at a two-tick spread,
 /// the Official-Mark evidence holding `PriceResponse::test_quoting` with
-/// no unavailability and nonempty receipt pairs (each with its closing
-/// BBO and positive coverage), and a fee and μ under which half a spread
+/// no unavailability, a `maximum_seconds` of at least the evidence's
+/// operating span (`OfficialMarkRiskEvidence::validate`: the response must
+/// cover `(operating_end_ns − valid_from_ns)/1e9`), and nonempty receipt
+/// pairs (each with its closing BBO and positive coverage), and a fee and
+/// μ under which half a spread
 /// per fill is worth more than its fee and risk:
 /// 1. `ProductionLaw::from_model`: `built_through` covers the exposure cut
 ///    (both are `through`); `condition::build_evidence_rows` gets one

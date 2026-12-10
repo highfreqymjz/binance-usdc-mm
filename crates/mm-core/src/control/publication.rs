@@ -2179,4 +2179,45 @@ mod tests {
         assert!(refresh.may_change(&[with_error]));
         assert!(!refresh.may_change(&[RefreshCandidate { error_change: 0.0, ..with_error }]));
     }
+
+    /// A Regular Funding settlement exactly at T belongs to the ordinary
+    /// piece ending at T (half-open (start, end]) and only to it: the
+    /// disposal range (T, T_g] leaves it out, so the chained propagation
+    /// charges it once. Row 0 holds one long lot (cash −q·M·f), row 1 none.
+    #[test]
+    fn a_settlement_at_t_is_charged_once_in_the_ordinary_piece() {
+        let contract = crate::control::kernel::joint_fill::tests::test_contract();
+        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
+        let rows = chain(2, &[(0, 1, 0.5), (1, 0, 0.5)], &[0.0, 0.0]);
+        let mut representatives = Representatives::default();
+        for inventory in [1, 0] {
+            let mut state = crate::control::kernel::generator::tests::base();
+            state.core.inventory = inventory;
+            let mut leaf = Leaf::whole(ClassKey::of(&state));
+            leaf.exposure = vec![(state, 1.0)];
+            representatives.leaves.push(leaf);
+        }
+        let operating_end_ns = 2_000_000_000;
+        let cutoff_ns = 3_000_000_000;
+        let settlement = FundingSettlement { at_ns: operating_end_ns, window_ns: 0, rate: Interval::point(1e-4), point_rate: 1e-4 };
+        let terminal = || Terminal { values: vec![0.0, 0.0], available: vec![true, true], span_error: 0.0, enclosure: 0.0 };
+        let run = |start: u64, end: u64, from: Terminal, funding: &[FundingSettlement]| {
+            propagate(&rows, &representatives, from, start, end, funding, &contract, &constraints, 1e-9, None, &mut usize::MAX.clone())
+                .unwrap().0
+        };
+        let gap = |terminal: &Terminal| terminal.values[0] - terminal.values[1];
+        // The disposal range (T, T_g] does not apply it.
+        let disposal_with = run(operating_end_ns, cutoff_ns, terminal(), &[settlement]);
+        let disposal_without = run(operating_end_ns, cutoff_ns, terminal(), &[]);
+        assert_eq!(disposal_with.values, disposal_without.values);
+        // The ordinary piece ending at T applies it, once.
+        let ordinary_with = run(0, operating_end_ns, disposal_with.clone(), &[settlement]);
+        let ordinary_without = run(0, operating_end_ns, disposal_without, &[]);
+        let (cash, _) = funding_jump(&[vec![(representatives.leaves[0].exposure[0].0, 1.0)]], &contract, settlement.rate, &constraints).unwrap();
+        let charged = gap(&ordinary_with) - gap(&ordinary_without);
+        // e^{sL} shrinks a row gap by e^{−s·(0.5+0.5)} over the 2 s piece.
+        let expected = cash[0].midpoint() * (-2.0_f64).exp();
+        assert!(cash[0].midpoint() != 0.0);
+        assert!((charged - expected).abs() <= 1e-9 + 1e-9 * expected.abs(), "{charged} vs {expected}");
+    }
 }
