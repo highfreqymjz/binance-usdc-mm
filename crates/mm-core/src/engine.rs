@@ -3241,7 +3241,7 @@ impl State {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                 funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-                domain, reference: self.previous_reference(model, tick, partition)?,
+                domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
                 comparisons: &comparisons.points,
             };
             let published = if finest {
@@ -3306,7 +3306,7 @@ impl State {
                     law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                     exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                     funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-                    domain, reference: incumbent.table.reference_policy(),
+                    domain, depth_law: law.queue, reference: incumbent.table.reference_policy(),
                     comparisons: &[],
                 };
                 let Some(evidence) = incumbent.solve.published.refresh_evidence(&inputs, now_ns, work)? else {
