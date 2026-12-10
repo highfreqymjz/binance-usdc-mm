@@ -129,7 +129,7 @@ pub struct ExecutionBelief {
     /// update no later than the print (`observe_trade`), not a book that
     /// already holds updates after it. Bounded by the published budget's
     /// live entries; the oldest leaves first.
-    best_by_depth: std::collections::VecDeque<(u64, [Option<i64>; 2])>,
+    best_by_depth: imbl::Vector<(u64, [Option<i64>; 2])>,
     /// Work units (`QueueFilterBudget::work`'s unit) the filter has formed
     /// since this belief was built: a runtime count, not state. A replay
     /// forms the same expansions and counts them again.
@@ -233,7 +233,8 @@ impl ExecutionBelief {
             while !self.best_by_depth.is_empty() && !work.has_room(self.best_by_depth.len()) {
                 self.best_by_depth.pop_front();
             }
-            if work.has_room(self.best_by_depth.len()) && self.best_by_depth.try_reserve(1).is_ok() {
+            // One retained entry, charged to the event that records it.
+            if work.has_room(self.best_by_depth.len()) && work.admit(1).is_some() {
                 self.best_by_depth.push_back((ms, best));
             }
         }
@@ -643,7 +644,7 @@ impl ExecutionBelief {
             _ => current,
         };
         if let Some(print) = self.print_ms {
-            while self.best_by_depth.len() > 1 && self.best_by_depth[1].0 <= print {
+            while self.best_by_depth.len() > 1 && self.best_by_depth.get(1).is_some_and(|entry| entry.0 <= print) {
                 self.best_by_depth.pop_front();
             }
         }
@@ -846,7 +847,7 @@ impl QueueEntry {
                 // Admit the memory of this state's successors before
                 // forming them.
                 let additional = arrivals.len().checked_mul(draws.len().max(1))?;
-                work.admit(next.len(), additional)?;
+                work.admit(additional)?;
                 next.try_reserve(additional).ok()?;
                 for (added, probability) in arrivals {
                     let remaining = remaining - added;
@@ -872,6 +873,8 @@ impl QueueEntry {
             previous = ms;
             states = next;
         }
+        // The entry and queue laws copy every final state twice.
+        work.admit(states.len().checked_mul(2)?)?;
         let (mut entry_atoms, mut settled_atoms) = (Vec::new(), Vec::new());
         for ((_, entry, _, service_left, served_after), mass) in states {
             let (Some(ahead), 0) = (entry, service_left) else { continue };
@@ -932,7 +935,7 @@ impl QueueEntry {
             else { return Ok(QueueRest::Unknown) };
         let (early_totals, late_totals) = (early.total(), late.total());
         let Some(pairs) = early_totals.len().checked_mul(late_totals.len()) else { return Ok(QueueRest::Unknown) };
-        if work.admit(0, pairs).is_none() {
+        if work.admit(pairs).is_none() {
             return Ok(QueueRest::Unknown);
         }
         let (mut atoms, mut removals) = (Vec::new(), AheadRemovals::default());
@@ -951,6 +954,10 @@ impl QueueEntry {
                         Some(None) => continue,
                         Some(Some(laws)) => laws,
                     };
+                    // The mixture keeps copies of both laws to the end.
+                    if work.admit(placed.atoms.len() + final_queue.atoms.len()).is_none() {
+                        return Ok(QueueRest::Unknown);
+                    }
                     entry.atoms.extend(placed.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
                     atoms.extend(final_queue.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
                 } else {
@@ -966,6 +973,9 @@ impl QueueEntry {
                         let Some((belief, added)) = window.settle(odds_at(to), Some(late_served), work)?
                         else { return Ok(QueueRest::Unknown) };
                         let weight = pair * weight;
+                        if work.admit(belief.atoms.len() + 1).is_none() {
+                            return Ok(QueueRest::Unknown);
+                        }
                         entry.atoms.push((at_effect, weight));
                         removals = removals.plus(added.scaled(weight));
                         atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
@@ -1065,6 +1075,9 @@ impl QueueWindow {
         let mut states: BTreeMap<(i64, i64, i64), (f64, QueueBelief)> = BTreeMap::new();
         for (total, mass) in totals {
             let removed = (self.fall_lots - total).max(0);
+            if work.admit(self.before.atoms.len()).is_none() {
+                return Ok(None);
+            }
             merge_state(&mut states, (removed, total, self.level_before_lots), mass, &self.before);
         }
         let mut exposure = AheadRemovals::default();
@@ -1082,11 +1095,18 @@ impl QueueWindow {
                 for (count, probability) in binomial(remaining, fraction) {
                     let branch = mass * probability;
                     if branch == 0.0 { continue; }
+                    // The copy, and the removal's allocation over its k ≤
+                    // count for every atom, before either is done.
+                    let Some(removal) = belief.atoms.len().checked_mul(usize::try_from(count).unwrap_or(usize::MAX).saturating_add(2))
+                        else { return Ok(None) };
+                    if work.admit(removal).is_none() {
+                        return Ok(None);
+                    }
                     let mut after = belief.clone();
                     exposure = exposure.plus(remove(&mut after, count, population)?.scaled(branch));
                     // Admit the memory of these successors before forming them.
                     let Some(additional) = after.atoms.len().checked_mul(draws.len()) else { return Ok(None) };
-                    if work.admit(next.len(), additional).is_none() || next.try_reserve(additional).is_err() {
+                    if work.admit(additional).is_none() || next.try_reserve(additional).is_err() {
                         return Ok(None);
                     }
                     for &(served, weight) in &draws {
@@ -1096,6 +1116,10 @@ impl QueueWindow {
                 }
             }
             next.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            // The regrouping copies every entry into the next states.
+            if work.admit(next.len()).is_none() {
+                return Ok(None);
+            }
             states = BTreeMap::new();
             for group in next.chunk_by(|a, b| a.0 == b.0) {
                 let mass = group.iter().map(|entry| entry.2).sum::<f64>();
@@ -1104,6 +1128,9 @@ impl QueueWindow {
                 states.insert(group[0].0, (mass, belief));
             }
             previous = ms;
+        }
+        if work.admit(states.values().map(|(_, belief)| belief.atoms.len()).sum()).is_none() {
+            return Ok(None);
         }
         let atoms: Vec<(i64, f64)> = states.into_iter()
             .filter(|((remaining, service_left, _), _)| *remaining == 0 && *service_left == 0)
@@ -1271,7 +1298,7 @@ impl QueueBelief {
         }
         let law = binomial(lots, allocation);
         let branches = self.atoms.len().checked_mul(law.len())?;
-        work.admit(self.atoms.len(), branches)?;
+        work.admit(branches)?;
         let mut atoms = Vec::new();
         atoms.try_reserve_exact(branches).ok()?;
         for &(ahead, weight) in &self.atoms {
@@ -1510,9 +1537,10 @@ pub type Print = (u64, i64, f64);
 
 /// The admission of one event's conditional FIFO expansions against the
 /// published `QueueFilterBudget` (final design §7). Every expansion states
-/// the entries it would form, and the entries alive with them, before it
-/// forms them; past either bound the expansion is refused and the order's
-/// queue law is Unknown. The count is deterministic, so a WAL replay under
+/// the entries it would form, copy or touch before it does so; the event's
+/// cumulative count bounds both its live memory (`states`, an upper bound
+/// of the peak: nothing is credited back) and its work (`work`). Past
+/// either the expansion is refused and the order's queue law is Unknown. The count is deterministic, so a WAL replay under
 /// the same model expands the same way; `try_reserve` remains only the
 /// second guard against the allocator.
 #[derive(Debug, Clone)]
@@ -1533,14 +1561,17 @@ impl FilterWork {
         Self { states: u64::MAX, work: u64::MAX, charged: 0 }
     }
 
-    /// Admit `additional` entries formed while `live` are alive.
-    fn admit(&mut self, live: usize, additional: usize) -> Option<()> {
-        let (live, additional) = (u64::try_from(live).ok()?, u64::try_from(additional).ok()?);
-        if live.checked_add(additional)? > self.states {
+    /// Admit `additional` entries (formed, copied or touched). Every entry
+    /// the event forms is counted as live until the event ends — an upper
+    /// bound of its peak memory, whatever is dropped before — and as work.
+    fn admit(&mut self, additional: usize) -> Option<()> {
+        let additional = u64::try_from(additional).ok()?;
+        let total = self.charged.checked_add(additional)?;
+        if total > self.states {
             return None;
         }
         self.work = self.work.checked_sub(additional)?;
-        self.charged = self.charged.saturating_add(additional);
+        self.charged = total;
         Some(())
     }
 
@@ -1568,8 +1599,9 @@ impl PrintService {
             let last = suffix.last()?;
             let largest = usize::try_from(law.iter().map(|entry| entry.0).max().unwrap_or(0)).ok()?;
             let width = last.len().checked_add(largest)?;
-            // The convolution forms |last|·|law| terms into `width` cells.
-            work.admit(width, last.len().checked_mul(law.len())?)?;
+            // The convolution forms |last|·|law| terms into `width` cells, all
+            // kept to the end of the expansion.
+            work.admit(last.len().checked_mul(law.len())?.max(width))?;
             let mut next = Vec::new();
             next.try_reserve_exact(width).ok()?;
             next.resize(width, 0.0);
@@ -1821,6 +1853,31 @@ mod tests {
         assert!(window.settle(1.0, None, &mut FilterWork::of(Some(small))).unwrap().is_none());
         assert!(QueueBelief::point(2).serve(2, 0.5, &mut FilterWork::of(None)).is_none());
         assert!(QueueBelief::point(2).serve(2, 0.5, &mut FilterWork::unlimited()).is_some());
+    }
+
+    /// B2: a window with 30 removals and no print charges the removal's
+    /// allocation over every k ≤ 30 before it runs: inside the memory bound
+    /// but past the work bound it is refused; with the work it is admitted.
+    #[test]
+    fn the_removal_is_charged_before_it_runs() {
+        let window = QueueWindow {
+            frozen_odds: Some(1.0), before: QueueBelief::point(20), removals_before: AheadRemovals::default(),
+            level_before_lots: 40, fall_lots: 30, from_ms: 0, to_ms: 10, prints: Vec::new(),
+        };
+        let budget = |work| Some(crate::control::model::QueueFilterBudget { states: 10_000, work });
+        assert!(window.settle(1.0, None, &mut FilterWork::of(budget(20))).unwrap().is_none());
+        assert!(window.settle(1.0, None, &mut FilterWork::of(budget(10_000))).unwrap().is_some());
+    }
+
+    /// B3: entries count as live for the whole event: two admissions that
+    /// each fit but together exceed `states` are refused, as the mixture of
+    /// `rest` accumulating pairs is.
+    #[test]
+    fn live_entries_accumulate_over_the_event() {
+        let mut work = FilterWork::of(Some(crate::control::model::QueueFilterBudget { states: 10, work: 100 }));
+        assert!(work.admit(6).is_some());
+        assert!(work.admit(5).is_none());
+        assert!(work.admit(4).is_some());
     }
 
     /// A tail far below binary64 precision of the mode is kept.
