@@ -1284,6 +1284,10 @@ fn normalize(marks: &mut [JointMark]) -> Result<()> {
 }
 
 impl EventLaw for ProductionLaw<'_> {
+    fn fill_tilt(&self) -> [f64; 2] {
+        self.fill_tilt
+    }
+
     fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
         let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
         let ConditionRow::Built { decay, .. } = row else {

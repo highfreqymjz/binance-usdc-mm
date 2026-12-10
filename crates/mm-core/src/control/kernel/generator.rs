@@ -302,6 +302,12 @@ pub(crate) struct PredictedEvent {
 /// unavailable; it does not stop the other rows.
 pub(crate) trait EventLaw {
     fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()>;
+    /// The private fill price tilt θ⁰ (own bids, own asks; 1/(lot·tick))
+    /// this law's marks already carry (`forecast::tilt_fill_marks`): the
+    /// point a tilt response is taken at. Zero: the public law.
+    fn fill_tilt(&self) -> [f64; 2] {
+        [0.0; 2]
+    }
 }
 
 /// The frozen reference policy: after an observed event, the command
@@ -929,6 +935,9 @@ impl Representatives {
 pub(crate) struct Counting {
     pub targets: [Option<CountTarget>; 2],
     pub stop: StopRule,
+    /// Also build the rows' response to the private fill price tilt at the
+    /// law's θ⁰ (`JointRows::tilt_response`): ∂L/∂θ_s and ∂L¹/∂θ_s.
+    pub tilt_response: bool,
 }
 
 /// One side's counted generation and its cap.
@@ -943,12 +952,17 @@ impl Counting {
     pub(crate) fn one(side: usize, generation: OrderKey, cap: u64, stop: StopRule) -> Self {
         let mut targets = [None; 2];
         targets[side] = Some(CountTarget { generation, cap });
-        Self { targets, stop }
+        Self { targets, stop, tilt_response: false }
     }
 
     /// Both sides' counts (the joint law): only for two real exposures.
     pub(crate) fn both(bid: CountTarget, ask: CountTarget, stop: StopRule) -> Self {
-        Self { targets: [Some(bid), Some(ask)], stop }
+        Self { targets: [Some(bid), Some(ask)], stop, tilt_response: false }
+    }
+
+    /// The same count with the rows' tilt response built too.
+    pub(crate) fn with_tilt_response(self) -> Self {
+        Self { tilt_response: true, ..self }
     }
 }
 
@@ -1088,6 +1102,20 @@ pub(crate) struct JointRows {
     /// The counted pair (bid, ask) of each absorbing stopped row, appended
     /// after the leaf rows (a counting extension with an absorbing stop).
     pub stopped: Vec<[u64; 2]>,
+    /// Per side s (own bids, own asks): the rows' derivatives in the
+    /// private fill price tilt θ_s at the law's θ⁰ (`Counting::tilt_response`),
+    /// on the same projection and integration weights as L and L¹.
+    pub tilt_response: Option<[TiltCoupling; 2]>,
+}
+
+/// ∂L/∂θ_s (`rate`: off-diagonal on L's pattern, diagonal minus their sum,
+/// so its rows sum to zero) and ∂L¹/∂θ_s (`increment`: off-diagonal and the
+/// self-loop diagonal), the couplings of the tilt response chain
+/// (`moments::signed_chain`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TiltCoupling {
+    pub rate: Coupling,
+    pub increment: Coupling,
 }
 
 /// A coupling block K of a signed block system [[L, 0], [K, L]]: CSR
@@ -1240,6 +1268,10 @@ pub(crate) enum Reach {
 pub(crate) struct LeafRow {
     entries: BTreeMap<usize, (f64, f64)>,
     self_increment: f64,
+    /// The tilt response of the entries, per side: (∂rate, ∂rate·ΔX) by
+    /// target, and ∂ of the self-loop increment (a counting extension with
+    /// `tilt_response`).
+    tilt: Option<Box<TiltRow>>,
     components: ValueVector,
     reward: Interval,
     /// Flux ω_z/W κ into each reached successor point, by target leaf.
@@ -1275,6 +1307,7 @@ impl LeafRow {
         Self {
             entries: BTreeMap::new(),
             self_increment: 0.0,
+            tilt: None,
             components: ValueVector::zero(),
             reward: Interval::point(0.0),
             outflow: BTreeMap::new(),
@@ -1291,6 +1324,19 @@ impl LeafRow {
             entry.1 += share * increment;
         }
         self.self_increment += share * point.self_increment;
+        if let Some(point_tilt) = &point.tilt {
+            let tilt = self.tilt.get_or_insert_with(Box::default);
+            for (&target, by_side) in &point_tilt.entries {
+                let entry = tilt.entries.entry(target).or_default();
+                for side in 0..2 {
+                    entry[side].0 += share * by_side[side].0;
+                    entry[side].1 += share * by_side[side].1;
+                }
+            }
+            for side in 0..2 {
+                tilt.self_increment[side] += share * point_tilt.self_increment[side];
+            }
+        }
         self.components = self.components.add(&point.components.scale(Interval::point(share))?)?;
         self.reward = self.reward.add(point.reward.scale(share)?)?;
         for (&target, successors) in &point.outflow {
@@ -1302,6 +1348,13 @@ impl LeafRow {
         self.marks = self.marks.saturating_add(point.marks);
         Ok(())
     }
+}
+
+/// The tilt response of one leaf row (`LeafRow::tilt`).
+#[derive(Clone, Debug, Default)]
+struct TiltRow {
+    entries: BTreeMap<usize, [(f64, f64); 2]>,
+    self_increment: [f64; 2],
 }
 
 /// The row of one integration point with unit weight, and its departure
@@ -1332,6 +1385,9 @@ fn point_row(
     } else if state.core.inventory != 0 || !state.core.settled() {
         return Err("Unknown: a state with exposure has no Official Mark for its capital".into());
     }
+    let respond = counting.is_some_and(|counting| counting.tilt_response);
+    let theta = law.fill_tilt();
+    let mut slopes: Vec<[f64; 2]> = Vec::new();
     for event in events.iter() {
         if !(event.rate.is_finite() && event.rate >= 0.0) {
             return Err("invalid predicted event rate".into());
@@ -1344,7 +1400,12 @@ fn point_row(
         }
         work.charge(event.marks.len().max(1))?;
         row.marks = row.marks.saturating_add(event.marks.len().max(1));
-        for mark in &event.marks {
+        if respond {
+            // ∂p_θ(m)/∂θ_s of the event's (already tilted) marks: the same
+            // grouping and statistic the tilt applies.
+            crate::control::forecast::tilt_slopes(state, &event.marks, theta, economics.tick_atoms, &mut slopes, work)?;
+        }
+        for (position, mark) in event.marks.iter().enumerate() {
             let flux = event.rate * mark.probability;
             if flux == 0.0 {
                 continue;
@@ -1388,6 +1449,20 @@ fn point_row(
                 let entry = row.entries.entry(target).or_insert((0.0, 0.0));
                 entry.0 += flux;
                 entry.1 += flux * successor.x_increment;
+            }
+            if respond {
+                let slope = slopes[position];
+                let tilt = row.tilt.get_or_insert_with(Box::default);
+                for side in 0..2 {
+                    let response = event.rate * slope[side];
+                    if target == index {
+                        tilt.self_increment[side] += response * successor.x_increment;
+                    } else {
+                        let entry = &mut tilt.entries.entry(target).or_default()[side];
+                        entry.0 += response;
+                        entry.1 += response * successor.x_increment;
+                    }
+                }
             }
             // A real self-loop that leaves the state unchanged is no arrival.
             let record = target < STOPPED && successor.state != *state && match reach {
@@ -1598,6 +1673,10 @@ pub(crate) fn build_rows(
         price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
         status: Vec::new(),
         stopped: stopped.clone(),
+        tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
+            let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
+            TiltCoupling { rate: empty(), increment: empty() }
+        })),
     };
     let absorbing = (0..stopped.len()).map(|_| Some(Ok(LeafRow::empty())));
     for row in built.into_iter().chain(absorbing) {
@@ -1607,9 +1686,19 @@ pub(crate) fn build_rows(
             Err(status) => (LeafRow::empty(), status),
         };
         reserve_solver_items::<(usize, f64)>(work, row.entries.len())?;
+        if rows.tilt_response.is_some() {
+            // Two couplings per side on L's pattern, and the placed map.
+            reserve_solver_items::<(usize, f64)>(work, row.entries.len().saturating_mul(5))?;
+        }
         let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
         entries.sort_unstable_by_key(|(target, _)| *target);
         let mut departure = 0.0;
+        // The tilt response on L's pattern (a mark reaching a target with
+        // zero mass has no response): by placed target, per side.
+        let tilt_entries: BTreeMap<usize, [(f64, f64); 2]> = row.tilt.as_ref()
+            .map(|tilt| tilt.entries.iter().map(|(&target, &value)| (place(target), value)).collect())
+            .unwrap_or_default();
+        let mut tilt_departure = [0.0_f64; 2];
         for (target, (rate, increment)) in entries {
             if !(rate.is_finite() && rate >= 0.0 && increment.is_finite()) {
                 return Err("generator row entry is not finite".into());
@@ -1621,12 +1710,38 @@ pub(crate) fn build_rows(
                 coupling.column.push(target);
                 coupling.value.push(increment);
             }
+            if let Some(response) = &mut rows.tilt_response {
+                let by_side = tilt_entries.get(&target).copied().unwrap_or_default();
+                for side in 0..2 {
+                    let (rate, increment) = by_side[side];
+                    if !(rate.is_finite() && increment.is_finite()) {
+                        return Err("generator tilt response is not finite".into());
+                    }
+                    response[side].rate.column.push(target);
+                    response[side].rate.value.push(rate);
+                    response[side].increment.column.push(target);
+                    response[side].increment.value.push(increment);
+                    tilt_departure[side] += rate;
+                }
+            }
+        }
+        if tilt_entries.keys().any(|target| rows.column[rows.row_start[rows.row_start.len() - 1]..].binary_search(target).is_err()) {
+            return Err("a tilt response reaches a target the row does not".into());
         }
         rows.row_start.push(rows.column.len());
         rows.diagonal.push(-departure);
         if let Some(coupling) = &mut rows.price_increment {
             coupling.row_start.push(coupling.column.len());
             coupling.diagonal.push(row.self_increment);
+        }
+        if let Some(response) = &mut rows.tilt_response {
+            let self_increment = row.tilt.as_ref().map_or([0.0; 2], |tilt| tilt.self_increment);
+            for side in 0..2 {
+                response[side].rate.row_start.push(response[side].rate.column.len());
+                response[side].rate.diagonal.push(-tilt_departure[side]);
+                response[side].increment.row_start.push(response[side].increment.column.len());
+                response[side].increment.diagonal.push(self_increment[side]);
+            }
         }
         rows.reward.push(row.reward);
         rows.components.push(row.components);
@@ -1658,6 +1773,7 @@ impl JointRows {
             price_increment: None,
             status: vec![RowStatus::Built; n],
             stopped: Vec::new(),
+            tilt_response: None,
         };
         rows.validate()?;
         Ok(rows)

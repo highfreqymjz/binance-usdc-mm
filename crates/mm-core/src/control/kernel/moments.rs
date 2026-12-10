@@ -39,7 +39,7 @@
 //! built, or that reaches one through L or K, has no value. Only the
 //! requested columns are computed.
 
-use super::generator::{Coupling, JointRows, Representatives, RowStatus};
+use super::generator::{Coupling, JointRows, Representatives, RowStatus, TiltCoupling};
 #[cfg(test)]
 use super::generator::Counting;
 use crate::Result;
@@ -261,6 +261,284 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     }
 }
 
+/// The tilt response chain (final design §5.4, the tilted generator
+/// derivative of C): with u = e^{sL}f, w = E[ΔX f] (coupling L¹), and per
+/// requested tilt side r the couplings D_r = ∂L/∂θ_r and E_r = ∂L¹/∂θ_r,
+///   ∂u_r' = L ∂u_r + D_r u,
+///   ∂w_r' = L ∂w_r + D_r w + E_r u + L¹ ∂u_r,
+/// all from ∂u_r(0) = w(0) = ∂w_r(0) = 0. The block lower-triangular system
+/// is uniformized as one: e^{sA} = Σ Poisson(Λs, n)(I + A/Λ)^n with the
+/// diagonal block P = I + L/Λ and the couplings divided by Λ.
+pub(crate) struct SignedChain<'a> {
+    pub rows: &'a JointRows,
+    /// L¹ (`JointRows::price_increment`).
+    pub price: &'a Coupling,
+    /// Per response: (∂L, ∂L¹) (`JointRows::tilt_response`).
+    pub responses: &'a [&'a TiltCoupling],
+    /// u₀ per column, per row (the counted functionals).
+    pub start: &'a [Vec<f64>],
+    pub seconds: f64,
+    /// Sup-norm budgets of u, ∂u, w, ∂w (their own units).
+    pub budgets: [f64; 4],
+}
+
+/// u, w and, per response, ∂u and ∂w at s, per column, per row, with
+/// sup-norm error bounds (u, ∂u, w, ∂w; the response bounds the largest
+/// over the responses).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SignedChainValue {
+    pub available: Vec<bool>,
+    pub value: Vec<Vec<f64>>,
+    pub companion: Vec<Vec<f64>>,
+    /// [response][column][row].
+    pub value_response: Vec<Vec<Vec<f64>>>,
+    pub companion_response: Vec<Vec<Vec<f64>>>,
+    pub errors: [f64; 4],
+}
+
+fn coupling_norm(coupling: &Coupling, available: &[bool]) -> f64 {
+    (0..available.len()).filter(|&i| available[i]).map(|i| {
+        coupling.diagonal[i].abs() + coupling.value[coupling.row_start[i]..coupling.row_start[i + 1]].iter().map(|v| v.abs()).sum::<f64>()
+    }).fold(0.0, f64::max)
+}
+
+fn coupling_shaped(coupling: &Coupling, n: usize) -> bool {
+    coupling.row_start.len() == n + 1 && coupling.diagonal.len() == n && coupling.column.len() == coupling.value.len()
+        && coupling.row_start.last() == Some(&coupling.column.len()) && coupling.column.iter().all(|&j| j < n)
+        && coupling.value.iter().chain(&coupling.diagonal).all(|v| v.is_finite())
+}
+
+/// next = P v + extra / Λ on the available rows; returns its rounding bound
+/// (`extra` carries its own rounding, added by the caller).
+fn diffuse(rows: &JointRows, available: &[bool], lambda: f64, row_len: f64, v: &[f64], extra: &[f64], next: &mut [f64]) -> f64 {
+    let mut rounding = 0.0_f64;
+    for i in 0..next.len() {
+        if !available[i] {
+            next[i] = 0.0;
+            continue;
+        }
+        let keep = (1.0 + rows.diagonal[i] / lambda).max(0.0);
+        let mut sum = keep * v[i];
+        let mut magnitude = sum.abs();
+        for entry in rows.row_start[i]..rows.row_start[i + 1] {
+            let term = rows.rate[entry] / lambda * v[rows.column[entry]];
+            sum += term;
+            magnitude += term.abs();
+        }
+        next[i] = sum + extra[i] / lambda;
+        rounding = rounding.max((row_len + 4.0) * EPS * (magnitude + extra[i].abs() / lambda));
+    }
+    rounding
+}
+
+/// Propagate one tilt response chain (`SignedChain`).
+pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -> Result<SignedChainValue> {
+    let rows = chain.rows;
+    rows.validate()?;
+    let n = rows.len();
+    let columns = chain.start.len();
+    let r = chain.responses.len();
+    if columns == 0 || r == 0 || chain.start.iter().any(|column| column.len() != n || column.iter().any(|v| !v.is_finite()))
+        || !coupling_shaped(chain.price, n)
+        || chain.responses.iter().any(|response| !coupling_shaped(&response.rate, n) || !coupling_shaped(&response.increment, n))
+        || !(chain.seconds.is_finite() && chain.seconds >= 0.0)
+        || chain.budgets.iter().any(|budget| !(budget.is_finite() && *budget > 0.0))
+    {
+        return Err("invalid signed chain".into());
+    }
+    // Rows with a value: built, reaching only such rows through L or any
+    // coupling of the chain.
+    let mut available = closed_available(rows, chain.price);
+    for response in chain.responses {
+        for coupling in [&response.rate, &response.increment] {
+            let reach = closed_available(rows, coupling);
+            for (a, b) in available.iter_mut().zip(reach) {
+                *a &= b;
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            let couplings = std::iter::once(chain.price).chain(chain.responses.iter().flat_map(|response| [&response.rate, &response.increment]));
+            if available[i] && (rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j])
+                || couplings.clone().any(|coupling| coupling.column[coupling.row_start[i]..coupling.row_start[i + 1]].iter().any(|&j| !available[j])))
+            {
+                available[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Vectors: u, w; per response ∂u, ∂w; their sums; scratch.
+    let vectors = (2 + 2 * r).checked_mul(2).and_then(|count| count.checked_add(6)).ok_or("signed chain size overflow")?;
+    reserve_solver_items::<f64>(work, n.checked_mul(columns).and_then(|size| size.checked_mul(vectors)).ok_or("signed chain size overflow")?)?;
+    let masked: Vec<Vec<f64>> = chain.start.iter()
+        .map(|column| column.iter().zip(&available).map(|(v, a)| if *a { *v } else { 0.0 }).collect()).collect();
+    let zero = || vec![vec![0.0; n]; columns];
+    let s = chain.seconds;
+    let lambda = (0..n).filter(|&i| available[i]).map(|i| -rows.diagonal[i]).fold(0.0, f64::max);
+    let c = coupling_norm(chain.price, &available);
+    let d: Vec<f64> = chain.responses.iter().map(|response| coupling_norm(&response.rate, &available)).collect();
+    let e: Vec<f64> = chain.responses.iter().map(|response| coupling_norm(&response.increment, &available)).collect();
+    let mut scratch = [vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+    if lambda == 0.0 || s == 0.0 {
+        // L = 0 on the available rows: ∂u = s D u₀, w = s K u₀,
+        // ∂w = s E u₀ + s²/2 (D K u₀ + K D u₀).
+        let mut value_response = vec![zero(); r];
+        let mut companion_response = vec![zero(); r];
+        let mut companion = zero();
+        let mut rounding = [0.0_f64; 4];
+        for k in 0..columns {
+            let [ku, dku, kdu, eu] = &mut scratch;
+            rounding[2] = rounding[2].max(couple(chain.price, &available, &masked[k], ku));
+            for i in 0..n {
+                companion[k][i] = s * ku[i];
+            }
+            for (index, response) in chain.responses.iter().enumerate() {
+                let mut du = vec![0.0; n];
+                let du_rounding = couple(&response.rate, &available, &masked[k], &mut du);
+                rounding[1] = rounding[1].max(du_rounding);
+                let dk_rounding = couple(&response.rate, &available, ku, dku);
+                let kd_rounding = couple(chain.price, &available, &du, kdu);
+                let e_rounding = couple(&response.increment, &available, &masked[k], eu);
+                rounding[3] = rounding[3].max(e_rounding + (dk_rounding + kd_rounding + d[index] * rounding[2] + c * du_rounding) * s / 2.0);
+                for i in 0..n {
+                    value_response[index][k][i] = s * du[i];
+                    companion_response[index][k][i] = s * eu[i] + s * s / 2.0 * (dku[i] + kdu[i]);
+                }
+            }
+        }
+        let errors = [
+            0.0,
+            s * rounding[1] + 4.0 * EPS * value_response.iter().map(|table| sup(table, &available)).fold(0.0, f64::max),
+            s * rounding[2] + 4.0 * EPS * sup(&companion, &available),
+            s * rounding[3] + 8.0 * EPS * companion_response.iter().map(|table| sup(table, &available)).fold(0.0, f64::max),
+        ];
+        if errors.iter().zip(&chain.budgets).any(|(error, budget)| error > budget) {
+            return Err("Unknown: the signed chain did not meet its numerical resolution".into());
+        }
+        return Ok(SignedChainValue { available, value: masked, companion, value_response, companion_response, errors });
+    }
+    let x = lambda * s;
+    let (c, d, e): (f64, Vec<f64>, Vec<f64>) = (c / lambda, d.iter().map(|v| v / lambda).collect(), e.iter().map(|v| v / lambda).collect());
+    let row_len = (0..n).map(|i| rows.row_start[i + 1] - rows.row_start[i]).max().unwrap_or(0) as f64;
+    let mut tails = PoissonTails::new(x)?;
+    let mut u = masked;
+    let mut w = zero();
+    let mut du = vec![zero(); r];
+    let mut dw = vec![zero(); r];
+    let mut value = zero();
+    let mut companion = zero();
+    let mut value_response = vec![zero(); r];
+    let mut companion_response = vec![zero(); r];
+    // Rounding sup bounds of the sequences, and of the sums.
+    let (mut iu, mut iw) = (0.0_f64, 0.0_f64);
+    let (mut idu, mut idw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
+    let (mut sum_u, mut sum_w) = (0.0_f64, 0.0_f64);
+    let (mut sum_du, mut sum_dw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
+    let largest = |values: &[f64]| values.iter().copied().fold(0.0, f64::max);
+    let mut m = 0u64;
+    loop {
+        let tail = tails.advance()?;
+        let (p, p_relative) = poisson_pmf(m, x);
+        let at_least = tail.survival + tail.survival_error + p * (1.0 + p_relative);
+        let (m1, m2) = (tail.m1_upper(), tail.m2_upper());
+        let nu = sup(&u, &available);
+        let nw = sup(&w, &available);
+        let ndu: Vec<f64> = du.iter().map(|table| sup(table, &available)).collect();
+        let ndw: Vec<f64> = dw.iter().map(|table| sup(table, &available)).collect();
+        // From m on: ‖w_j‖ ≤ ‖w_m‖ + (j−m)c‖u_m‖; ‖∂u_j‖ ≤ ‖∂u_m‖ +
+        // (j−m)d‖u_m‖; ‖∂w_j‖ ≤ ‖∂w_m‖ + (j−m)(d‖w_m‖ + e‖u_m‖ + c‖∂u_m‖)
+        // + (j−m)(j−m−1)·cd‖u_m‖ (all in units of Λ).
+        let tails_of = [
+            at_least * nu,
+            largest(&(0..r).map(|k| at_least * ndu[k] + m1 * d[k] * nu).collect::<Vec<_>>()),
+            at_least * nw + m1 * c * nu,
+            largest(&(0..r).map(|k| at_least * ndw[k] + m1 * (d[k] * nw + e[k] * nu + c * ndu[k]) + m2 * c * d[k] * nu).collect::<Vec<_>>()),
+        ];
+        let sums = [sum_u, largest(&sum_du), sum_w, largest(&sum_dw)];
+        let errors: [f64; 4] = std::array::from_fn(|level| (tails_of[level] + sums[level]) * (1.0 + 4.0 * EPS));
+        if errors.iter().zip(&chain.budgets).all(|(error, budget)| error <= budget) {
+            return Ok(SignedChainValue { available, value, companion, value_response, companion_response, errors });
+        }
+        if sums.iter().zip(&chain.budgets).any(|(sum, budget)| sum * (1.0 + 4.0 * EPS) > *budget) {
+            return Err("Unknown: the signed chain did not meet its numerical resolution".into());
+        }
+        let couplings_len = chain.price.column.len()
+            + chain.responses.iter().map(|response| response.rate.column.len() + response.increment.column.len()).sum::<usize>();
+        work.charge((rows.column.len() + couplings_len + n).saturating_mul((2 + 3 * r).saturating_mul(columns)))?;
+        for k in 0..columns {
+            for i in 0..n {
+                value[k][i] += p * u[k][i];
+                companion[k][i] += p * w[k][i];
+            }
+            for index in 0..r {
+                for i in 0..n {
+                    value_response[index][k][i] += p * du[index][k][i];
+                    companion_response[index][k][i] += p * dw[index][k][i];
+                }
+            }
+        }
+        sum_u += p * (iu + (p_relative + 2.0 * EPS) * nu);
+        sum_w += p * (iw + (p_relative + 2.0 * EPS) * nw);
+        for index in 0..r {
+            sum_du[index] += p * (idu[index] + (p_relative + 2.0 * EPS) * ndu[index]);
+            sum_dw[index] += p * (idw[index] + (p_relative + 2.0 * EPS) * ndw[index]);
+        }
+        // One step of (I + A/Λ), every right side from the old vectors.
+        let (mut step_u, mut step_w) = (0.0_f64, 0.0_f64);
+        let (mut step_du, mut step_dw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
+        let zeros = vec![0.0; n];
+        for k in 0..columns {
+            let [ku, buffer, other, extra] = &mut scratch;
+            let ku_rounding = couple(chain.price, &available, &u[k], ku);
+            for (index, response) in chain.responses.iter().enumerate() {
+                // ∂w ← P∂w + (D w + E u + K ∂u)/Λ.
+                let dw_rounding = couple(&response.rate, &available, &w[k], buffer)
+                    + couple(&response.increment, &available, &u[k], other)
+                    + {
+                        for i in 0..n {
+                            extra[i] = buffer[i] + other[i];
+                        }
+                        couple(chain.price, &available, &du[index][k], buffer)
+                    };
+                for i in 0..n {
+                    extra[i] += buffer[i];
+                }
+                let mut next = vec![0.0; n];
+                let rounding = diffuse(rows, &available, lambda, row_len, &dw[index][k], extra, &mut next);
+                step_dw[index] = step_dw[index].max(rounding + dw_rounding / lambda);
+                dw[index][k] = next;
+                // ∂u ← P∂u + D u/Λ.
+                let du_rounding = couple(&response.rate, &available, &u[k], extra);
+                let mut next = vec![0.0; n];
+                let rounding = diffuse(rows, &available, lambda, row_len, &du[index][k], extra, &mut next);
+                step_du[index] = step_du[index].max(rounding + du_rounding / lambda);
+                du[index][k] = next;
+            }
+            // w ← Pw + K u/Λ; u ← Pu.
+            let mut next = vec![0.0; n];
+            step_w = step_w.max(diffuse(rows, &available, lambda, row_len, &w[k], ku, &mut next) + ku_rounding / lambda);
+            w[k] = next;
+            let mut next = vec![0.0; n];
+            step_u = step_u.max(diffuse(rows, &available, lambda, row_len, &u[k], &zeros, &mut next));
+            u[k] = next;
+        }
+        // P is non-expansive; each coupling multiplies its source's error.
+        for index in 0..r {
+            let old_du = idu[index];
+            idw[index] += d[index] * iw + e[index] * iu + c * old_du + step_dw[index];
+            idu[index] += d[index] * iu + step_du[index];
+        }
+        iw += c * iu + step_w;
+        iu += step_u;
+        m = m.checked_add(1).ok_or("signed chain iteration overflow")?;
+    }
+}
+
 /// T_k and C_k per row for the requested levels: a reading of
 /// `count_functionals` the tests check the T/C numerics with (production
 /// reads the functionals its consumer needs directly, `forecast::fill_forecast`;
@@ -432,6 +710,102 @@ mod tests {
     }
 
     use super::super::generator::ModelState;
+
+    /// A law whose marks carry the private fill price tilt θ⁰, as the
+    /// production law's do (`forecast::tilt_fill_marks`).
+    struct Tilted<'a> {
+        law: &'a Law,
+        theta: [f64; 2],
+    }
+
+    impl EventLaw for Tilted<'_> {
+        fn fill_tilt(&self) -> [f64; 2] {
+            self.theta
+        }
+
+        fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
+            let first = out.len();
+            self.law.predict(state, out, work)?;
+            for event in &mut out[first..] {
+                crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.theta, 1)?;
+            }
+            Ok(())
+        }
+    }
+
+    use super::super::generator::EventLaw;
+
+    /// The tilt response chain against central differences of the same
+    /// discretization: one own bid of one lot filled at rate λ by either of
+    /// two marks (one own fill group) moving X by `jumps[0]` or `jumps[1]`
+    /// ticks, each with base mass 1/2. At θ the tilted marks give
+    /// E[ΔX·F](s) = T(s)·E_θ[S] with T = 1 − e^{−λs} and S the jump, so
+    /// ∂/∂θ_b = T(s)·Var_θ[S] (closed form), ∂/∂θ_a = 0 (no own ask fills),
+    /// and ∂E[F]/∂θ = 0 (the tilt keeps the group's mass). Rows are built
+    /// at θ − h, θ and θ + h with the same `build_rows`; the analytic
+    /// response at θ meets the central difference within the chain's error,
+    /// the differences' errors over 2h and the truncation h²/6·T·(range S)³.
+    #[test]
+    fn the_tilt_response_is_the_derivative_of_the_tilted_chain() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let key = OrderKey { id: 1, generation: 1 };
+        let mut start = base();
+        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
+        let (lambda, seconds, jumps) = (3.0, 0.4, [2_i64, -1]);
+        let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders[0].is_some() {
+            let marks = jumps.map(|jump| {
+                let mut changes = execution(0, 100, 1).to_vec();
+                changes.push(Change::EconomicBbo(Some([100 + jump, 101 + jump])));
+                mark(0.5, changes, true)
+            });
+            vec![PredictedEvent { rate: lambda, marks: marks.to_vec() }]
+        } else {
+            Vec::new()
+        })));
+        let counting = Counting::one(0, key, 1, StopRule::Horizon);
+        let lots = |pair: [u64; 2]| pair[0] as f64;
+        // E[ΔX·F] at θ, with its error, from the production solve.
+        let companion_at = |theta: [f64; 2]| -> (f64, f64) {
+            let mut representatives = Representatives::default();
+            representatives.add_exposure(start, 1.0, 1).unwrap();
+            let rows = build_rows(&mut representatives, &Tilted { law: &law, theta }, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
+            let solved = count_functionals(&representatives, &rows, &[&lots], seconds, 1e-13, 1e-13, &mut usize::MAX.clone()).unwrap();
+            (solved.companion[0][0], solved.companion_error)
+        };
+        let fill = -(-lambda * seconds).exp_m1();
+        let (h, range) = (1e-4, (jumps[0] - jumps[1]).abs() as f64);
+        for theta_b in [0.0, 0.3, -0.5] {
+            let theta = [theta_b, 0.0];
+            let mut representatives = Representatives::default();
+            representatives.add_exposure(start, 1.0, 1).unwrap();
+            let rows = build_rows(&mut representatives, &Tilted { law: &law, theta }, &Wait, &economics,
+                Some(counting.with_tilt_response()), &mut usize::MAX.clone()).unwrap();
+            let response = rows.tilt_response.as_ref().unwrap();
+            let pairs = counted_pairs(&representatives, &rows, &mut usize::MAX.clone()).unwrap();
+            let start_column: Vec<f64> = pairs.iter().map(|&pair| lots(pair)).collect();
+            let chain = signed_chain(&SignedChain {
+                rows: &rows, price: rows.price_increment.as_ref().unwrap(), responses: &[&response[0], &response[1]],
+                start: std::slice::from_ref(&start_column), seconds, budgets: [1e-13; 4],
+            }, &mut usize::MAX.clone()).unwrap();
+            let analytic = chain.companion_response[0][0][0];
+            let ((plus, plus_error), (minus, minus_error)) = (companion_at([theta_b + h, 0.0]), companion_at([theta_b - h, 0.0]));
+            let central = (plus - minus) / (2.0 * h);
+            let tolerance = chain.errors[3] + (plus_error + minus_error) / (2.0 * h) + h * h / 6.0 * fill * range.powi(3);
+            assert!((analytic - central).abs() <= tolerance, "θ={theta_b}: {analytic} vs {central} (±{tolerance})");
+            // Closed form: T·Var_θ[S].
+            let weights = jumps.map(|jump| (theta_b * jump as f64).exp());
+            let total: f64 = weights.iter().sum();
+            let mean: f64 = jumps.iter().zip(&weights).map(|(&jump, w)| w / total * jump as f64).sum();
+            let variance: f64 = jumps.iter().zip(&weights).map(|(&jump, w)| w / total * (jump as f64 - mean).powi(2)).sum();
+            assert!((analytic - fill * variance).abs() <= chain.errors[3] + 16.0 * EPS * fill * range * range, "θ={theta_b}");
+            // No own ask fills; the tilt keeps the fill law.
+            assert!(chain.companion_response[1][0][0].abs() <= chain.errors[3]);
+            assert!(chain.value_response[0][0][0].abs() <= chain.errors[1]);
+            // u and w are the production solve's.
+            assert!((chain.companion[0][0] - companion_at(theta).0).abs() <= chain.errors[2] + companion_at(theta).1);
+        }
+    }
 
     /// §8: the two-state chain's exact fill probability, for a short and a
     /// long horizon, within the returned error.

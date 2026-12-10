@@ -165,6 +165,65 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
     Ok(())
 }
 
+/// The slope of each mark's probability in the private fill price tilt at
+/// the law's θ⁰, per side (`out[m][s]` = ∂p_θ(m)/∂θ_s): the marks are the
+/// event's law as tilted (`tilt_fill_marks`), grouped by own fill G = (f_b,
+/// f_a) with the statistic S_s(m) = f_s(m)·ΔM(m) in ticks; within a group
+/// with an own fill, ∂p_θ(m)/∂θ_s = p_θ(m)·(S_s(m) − E_{p_θ|G}[S_s]) (the
+/// group's mass is kept, so the slopes of a group sum to zero); a mark with
+/// no own fill, or of zero mass, has none. θ⁰ itself enters only through
+/// the tilted masses.
+pub(crate) fn tilt_slopes(
+    state: &ModelState, marks: &[JointMark], theta: [f64; 2], tick_atoms: i64, out: &mut Vec<[f64; 2]>,
+    work: &mut dyn SolverWork,
+) -> Result<()> {
+    if theta.iter().any(|value| !value.is_finite()) {
+        return Err("invalid fill price tilt".into());
+    }
+    out.clear();
+    super::inventory::reserve_solver_items::<[f64; 2]>(work, marks.len())?;
+    out.try_reserve_exact(marks.len()).map_err(|_| "solver resource exhausted: tilt slopes")?;
+    let mut statistics: Vec<([u64; 2], [f64; 2])> = Vec::new();
+    statistics.try_reserve_exact(marks.len()).map_err(|_| "solver resource exhausted: tilt statistics")?;
+    for mark in marks {
+        let (next, _, sides, _) = apply(state, &mark.changes, state.core.market, None, &[])?;
+        let statistic = if mark.probability > 0.0 && sides != [0; 2] {
+            let jump = mid_ticks(&next.core, tick_atoms)? - mid_ticks(&state.core, tick_atoms)?;
+            [sides[0] as f64 * jump, sides[1] as f64 * jump]
+        } else {
+            [0.0; 2]
+        };
+        if statistic.iter().any(|value| !value.is_finite()) {
+            return Err("fill price tilt statistic is not finite".into());
+        }
+        statistics.push((sides, statistic));
+    }
+    // E_{p_θ|G}[S_s] per own fill group.
+    let mut groups: BTreeMap<[u64; 2], (f64, [f64; 2])> = BTreeMap::new();
+    for (mark, &(group, statistic)) in marks.iter().zip(&statistics) {
+        if mark.probability > 0.0 && group != [0; 2] {
+            let entry = groups.entry(group).or_insert((0.0, [0.0; 2]));
+            entry.0 += mark.probability;
+            for side in 0..2 {
+                entry.1[side] += mark.probability * statistic[side];
+            }
+        }
+    }
+    for (mark, &(group, statistic)) in marks.iter().zip(&statistics) {
+        let slope = match groups.get(&group) {
+            Some(&(mass, weighted)) if mark.probability > 0.0 && group != [0; 2] => {
+                if !(mass.is_finite() && mass > 0.0) {
+                    return Err("fill price tilt group has no mass".into());
+                }
+                [0, 1].map(|side| mark.probability * (statistic[side] - weighted[side] / mass))
+            }
+            _ => [0.0; 2],
+        };
+        out.push(slope);
+    }
+    Ok(())
+}
+
 /// Why a fill forecast is Unknown: the admitted solver work (or its
 /// deadline) ran out, the solver memory admission (or the allocator) refused
 /// a buffer — a refusal the budget gave during this solve
