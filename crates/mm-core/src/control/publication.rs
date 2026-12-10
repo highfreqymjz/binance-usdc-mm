@@ -896,7 +896,9 @@ fn propagate(
             // boundary changes only the calendar cursor.
             let zero_rate = settlement.rate.lower == 0.0 && settlement.rate.upper == 0.0;
             if wealth_rows && settlement.window_ns != 0 && !zero_rate
-                && rows_points.iter().flatten().any(|(state, _)| state.core.inventory != 0)
+                && rows_points.iter().flatten().any(|(state, _)| {
+                    state.wealth.is_some() && state.funding_cursor == ordinal && state.core.inventory != 0
+                })
             {
                 return Err("Unknown: Funding clock window lacks a wealth-transition certificate".into());
             }
@@ -1039,12 +1041,22 @@ fn admit_funding_successors(
     Ok(())
 }
 
+fn operating_cutoff_switch(
+    inputs: &ReleaseInputs<'_>, ordinary: &Representatives, work: &mut dyn SolverWork,
+) -> Result<Switch> {
+    let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.operating_end_ns);
+    Switch::new(
+        ordinary, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints,
+        funding_cursor, work,
+    )
+}
+
 /// Steps 2–4: the disposal rows from the switched points of `ordinary`,
 /// G at T_g, then back to T.
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let constraints = inputs.economics.constraints;
     let tick = inputs.economics.tick_atoms;
-    let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, constraints, work)?;
+    let switch = operating_cutoff_switch(inputs, ordinary, work)?;
     // The disposal rows serve the strip (T, T_g]: their reached points'
     // stay weights are taken over it.
     let mut representatives = Representatives::canonical();
@@ -1098,7 +1110,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
 fn switch_terminal(
     inputs: &ReleaseInputs<'_>, ordinary: &Representatives, disposal: &Disposal, work: &mut dyn SolverWork,
 ) -> Result<(Terminal, Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)?;
+    let switch = operating_cutoff_switch(inputs, ordinary, work)?;
     let successors = switch.successors(&disposal.representatives, inputs.economics.tick_atoms)?;
     let after = disposal.at_operating_end.centered();
     let jumped = calendar_jump(&after, 0, &switch.jump(&successors))?;
@@ -2143,7 +2155,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         // The check is charged to the release's work like any other step.
         let refused = work.refusals();
         let reusable = match disposal_in {
-            Some(disposal) => match Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)
+            Some(disposal) => match operating_cutoff_switch(inputs, &representatives, work)
                 .and_then(|switch| switch.successors(&disposal.representatives, tick))
             {
                 Ok(_) => Some(disposal),

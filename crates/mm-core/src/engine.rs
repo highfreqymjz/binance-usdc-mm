@@ -3241,7 +3241,10 @@ impl State {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // Cursor zero is the committed cut. Its release calendar starts
+        // after that cut and contains only boundaries through T_g.
         let mut settlements: Vec<publication::FundingSettlement> = funding.settlements.iter().chain(&funding.disposal)
+            .filter(|settlement| settlement.latest_ns > now_ns && settlement.latest_ns <= funding.disposal_cutoff_ns)
             .map(|settlement| publication::FundingSettlement {
                 at_ns: settlement.latest_ns,
                 window_ns: settlement.latest_ns - settlement.earliest_ns,

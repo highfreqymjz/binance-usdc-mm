@@ -217,12 +217,15 @@ pub(crate) struct Switch {
 impl Switch {
     pub(crate) fn new(
         ordinary: &Representatives, policy: &dyn ReactivePolicy, constraints: &OperatingConstraints,
-        work: &mut dyn SolverWork,
+        funding_cursor: usize, work: &mut dyn SolverWork,
     ) -> Result<Self> {
         let mut points = Vec::with_capacity(ordinary.leaves.len());
         let mut reward = Vec::with_capacity(ordinary.leaves.len());
         for leaf in &ordinary.leaves {
-            let leaf_points = leaf.points();
+            let mut leaf_points = leaf.points();
+            // At T only paths that have crossed every ordinary Funding
+            // boundary can enter the disposal strip.
+            leaf_points.retain(|(state, _)| state.wealth.is_none() || state.funding_cursor == funding_cursor);
             let total: f64 = leaf_points.iter().map(|(_, weight)| weight).sum();
             work.charge(leaf_points.len().max(1))?;
             reserve_solver_items::<(ModelState, f64)>(work, leaf_points.len())?;
