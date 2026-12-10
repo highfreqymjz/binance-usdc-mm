@@ -97,11 +97,15 @@ pub(crate) struct OwnLevel {
 }
 
 /// The order as the Trader last saw it and the lots of that order (any of
-/// its generations) filled since, unreported.
+/// its generations) filled since, unreported; and the lots of those fills
+/// netted from the requested size of an Amend in flight (`netted[0]`) or
+/// held (`netted[1]`) for the order — physical, but not yet known to the
+/// Trader, who still sees the size it requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Unreported {
     pub view: Order,
     pub lots: u64,
+    pub netted: [u64; 2],
 }
 
 /// A protective reduction in flight: its order side (0 buys, 1 sells), the
@@ -577,7 +581,7 @@ impl State {
                     // a later generation of the same order add to the lots
                     // its next report carries.
                     let view = *working;
-                    let unreported = self.unreported[side].get_or_insert(Unreported { view, lots: 0 });
+                    let unreported = self.unreported[side].get_or_insert(Unreported { view, lots: 0, netted: [0; 2] });
                     if unreported.view.key.id != key.id {
                         return Err("Unknown: fills of two orders unreported on one side".into());
                     }
@@ -590,14 +594,22 @@ impl State {
                     && matches!(command.kind, CommandKind::Amend { previous_generation } if previous_generation == key.generation)
                     && let Some(requested) = &mut command.replacement
                 {
-                    requested.lots = requested.lots.saturating_sub(fill);
+                    let netted = requested.lots.min(fill);
+                    requested.lots -= netted;
+                    if let Some(unreported) = &mut self.unreported[side] {
+                        unreported.netted[0] = unreported.netted[0].saturating_add(netted);
+                    }
                 }
                 if let Some(deferred) = &mut self.deferred[side]
                     && deferred.command.key.id == key.id
                     && matches!(deferred.command.kind, CommandKind::Amend { previous_generation } if previous_generation == key.generation)
                     && let Some(requested) = &mut deferred.command.replacement
                 {
-                    requested.lots = requested.lots.saturating_sub(fill);
+                    let netted = requested.lots.min(fill);
+                    requested.lots -= netted;
+                    if let Some(unreported) = &mut self.unreported[side] {
+                        unreported.netted[1] = unreported.netted[1].saturating_add(netted);
+                    }
                 }
                 self.fills[side] = self.fills[side]
                     .checked_add(fill)

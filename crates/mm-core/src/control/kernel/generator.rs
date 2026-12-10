@@ -163,8 +163,24 @@ impl Observable {
             own_level: core.own_level,
             official_mark_exact_atoms: core.official_mark_exact_atoms,
             orders,
-            in_flight: core.pending,
-            waiting: core.deferred,
+            // An Amend's requested size as the Trader sent it: fills netted
+            // from it are unreported until the report (§4.3).
+            in_flight: std::array::from_fn(|side| core.pending[side].map(|mut command| {
+                if let (Some(unreported), Some(requested)) = (core.unreported[side], command.replacement.as_mut())
+                    && unreported.view.key.id == command.key.id
+                {
+                    requested.lots = requested.lots.saturating_add(unreported.netted[0]);
+                }
+                command
+            })),
+            waiting: std::array::from_fn(|side| core.deferred[side].map(|mut waiting| {
+                if let (Some(unreported), Some(requested)) = (core.unreported[side], waiting.command.replacement.as_mut())
+                    && unreported.view.key.id == waiting.command.key.id
+                {
+                    requested.lots = requested.lots.saturating_add(unreported.netted[1]);
+                }
+                waiting
+            })),
             ahead_bound,
             reducing: core.reduce.is_some(),
             own_remaining: std::array::from_fn(|side| {
@@ -2158,7 +2174,7 @@ pub(crate) mod tests {
         assert_eq!(Observable::of(&state).ahead_bound[0], Some(5));
         // Own unreported fills of 2 at the level: the Trader computes 12 − 2.
         state.core.touch_lots[0] = Some(4);
-        state.core.unreported[0] = Some(joint_fill::Unreported { view: order, lots: 2 });
+        state.core.unreported[0] = Some(joint_fill::Unreported { view: order, lots: 2, netted: [0; 2] });
         Observable::observe(&state.core.clone(), &mut state.core, 1);
         assert_eq!(state.core.ahead_bound[0], Some((order.key, 2)));
         state.core.unreported[0] = None;
@@ -2468,5 +2484,31 @@ pub(crate) mod tests {
         // The absolute exit: an unchanged self-loop counted as an arrival
         // would move it (independently computed 2.27544/s).
         assert!((per_second - 2.27544).abs() < 1e-5, "{per_second}");
+    }
+
+    /// A fill during an Amend in flight nets the new requested size
+    /// physically at once, but the Trader learns it only from the report:
+    /// until then its view is unchanged (the requested size it sent, the
+    /// position before), and after the report it sees the netted size.
+    #[test]
+    fn a_fill_under_an_amend_in_flight_is_unseen_until_its_report() {
+        let mut state = base();
+        let old = joint_fill::Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 3 };
+        state.core.orders[0] = Some(old);
+        state.core.pending[0] = Some(joint_fill::PendingCommand {
+            id: 7,
+            kind: joint_fill::CommandKind::Amend { previous_generation: 1 },
+            key: OrderKey { id: 1, generation: 2 },
+            replacement: Some(joint_fill::RequestedOrder { price_ticks: 100, lots: 3 }),
+        });
+        let before = Observable::of(&state);
+        let fill = state.core.apply_change([0; 2], Change::Serve { side: 0, price_ticks: 100, lots: 1 }).unwrap().unwrap();
+        assert_eq!(fill.lots, 1);
+        assert_eq!(state.core.pending[0].unwrap().replacement.unwrap().lots, 2);
+        assert_eq!(Observable::of(&state), before);
+        state.core.apply_change([0; 2], Change::Report { side: 0 }).unwrap();
+        let after = Observable::of(&state);
+        assert_eq!(after.in_flight[0].unwrap().replacement.unwrap().lots, 2);
+        assert_eq!(after.inventory, before.inventory + 1);
     }
 }
