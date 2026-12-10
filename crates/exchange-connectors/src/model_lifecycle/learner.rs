@@ -6335,3 +6335,46 @@ mod public_layer_tests {
         assert_eq!(public_base(None, Some(&l0)), l0.service.public.as_ref());
     }
 }
+
+#[cfg(test)]
+mod own_book_censoring_tests {
+    use super::*;
+
+    /// A level the venue may or may not show an own order at is censored
+    /// in the public statistics (#816 two bounds): with a buy Post in flight
+    /// (sent, unanswered), the venue's depth at its price grows by the
+    /// Post's lots — own or external, nobody can tell. The public window
+    /// ends its observation there, the touch law counts no move, and the
+    /// disposal depth profile of the bids is not taken; the decision side
+    /// is unchanged (the in-flight effect is the phase law's).
+    #[test]
+    fn a_level_with_a_post_in_flight_enters_no_public_statistic() -> crate::engine_rig::RigResult {
+        use crate::engine_rig::{MARKET_MS, SYMBOL, decide_and_attempt, quoting_rig};
+        let (mut rig, _, now) = quoting_rig("in-flight-level")?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        let &(_, _, _, price, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
+        let before = rig.engine.state().clone();
+        assert!(before.own_display_ambiguous(1, price)?, "a Post in flight may or may not show");
+        let ms = MARKET_MS + 60;
+        rig.stream("testusdc@depth@0ms", serde_json::json!({
+            "e": "depthUpdate", "E": ms, "T": ms, "s": SYMBOL, "U": 102, "u": 102, "pu": 101,
+            "b": [[price.to_string(), lots.to_string()]], "a": []
+        }), now + 1_000_000)?;
+        let after = rig.engine.state().clone();
+        assert_eq!(after.book.bids.get(&price), Some(&lots), "the venue shows the Post's lots at its price");
+        assert!(after.own_display_ambiguous(1, price)?);
+        // The public window: the observation ends at the ambiguous touch.
+        assert!(crate::learning_window::own_ambiguous_within(&after, 1)?);
+        // The touch law: no market move is counted.
+        let mut touch = touch_depth::TouchDepthStatistics::default();
+        touch.observe(&before);
+        touch.observe(&after);
+        let counted: u64 = touch.published().map_or(0, |law| law.observations.iter().flatten().sum());
+        assert_eq!(counted, 0);
+        // The disposal depth: the bids' profile is not taken.
+        let own = after.own_displayed_bounds()?;
+        let [bids, _] = exit_value::ExitDepthLaw::profiles(&after, own, 4);
+        assert!(bids.is_none());
+        Ok(())
+    }
+}

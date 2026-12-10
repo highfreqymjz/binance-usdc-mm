@@ -8,7 +8,10 @@ use super::*;
 /// price on the first committed record after a market move of the best.
 /// A move is a market move only when no own quantity is displayed at the
 /// old or the new best (an own order that sets or leaves the best is an own
-/// action, valued by the model itself). External lots are the level less
+/// action, valued by the model itself), and neither level is ambiguous
+/// between own and external quantity (`State::own_display_ambiguous`: an
+/// order in flight or an unresolved amendment may or may not show there;
+/// such a level is censored, its lots are no external depth). External lots are the level less
 /// the own displayed quantity there, in whole lots rounded up (a displayed
 /// remainder below one lot still holds the level and is ahead of a joiner). Counts are plain
 /// (declared stationary law, no forgetting): every move observed under
@@ -19,8 +22,8 @@ pub(super) struct TouchDepthStatistics {
     revision: u64,
     lot_atoms: Option<i64>,
     counts: [[std::collections::BTreeMap<u64, u64>; 2]; 2],
-    /// The best prices and whether own quantity was displayed there, at the
-    /// last covered record (not saved: a resumed statistic starts at the
+    /// The best prices and whether own quantity was (or may have been)
+    /// displayed there, at the last covered record (not saved: a resumed statistic starts at the
     /// next record).
     #[serde(skip)]
     last: Option<[(i64, bool); 2]>,
@@ -47,12 +50,17 @@ impl TouchDepthStatistics {
             self.last = None;
             return;
         };
-        let level = |owner: i64, (&price, &quantity): (&i64, &i64)| {
+        let level = |owner: i64, (&price, &quantity): (&i64, &i64)| -> mm_core::Result<(i64, bool, u64)> {
             let own_atoms = own.get(&(owner, price)).copied().unwrap_or(0);
             let external = ((i128::from(quantity) - own_atoms).max(0) + i128::from(lot) - 1) / i128::from(lot);
-            (price, own_atoms > 0, u64::try_from(external).unwrap_or(u64::MAX))
+            let own_or_ambiguous = own_atoms > 0 || after.own_display_ambiguous(owner, price)?;
+            Ok((price, own_or_ambiguous, u64::try_from(external).unwrap_or(u64::MAX)))
         };
-        let now = [level(1, bid), level(-1, ask)];
+        let (Ok(bid), Ok(ask)) = (level(1, bid), level(-1, ask)) else {
+            self.last = None;
+            return;
+        };
+        let now = [bid, ask];
         if let Some(last) = self.last {
             for side in 0..2 {
                 let (price, own_now, lots) = now[side];

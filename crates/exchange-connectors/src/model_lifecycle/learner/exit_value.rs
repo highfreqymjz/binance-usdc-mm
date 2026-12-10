@@ -231,6 +231,9 @@ struct Standing {
     since_ns: u64,
     book: (u64, u64),
     own: std::collections::BTreeMap<(i64, i64), i128>,
+    /// The own quantity certainly displayed (the lower bound): where it
+    /// differs from `own` a level is ambiguous.
+    certain: std::collections::BTreeMap<(i64, i64), i128>,
     /// K the profiles were counted up to.
     tracked: usize,
     /// Per side: prefix sums Σ_{j≤m} dist_j, m = 1..=D; None while the side
@@ -433,12 +436,12 @@ impl ExitDepthLaw {
             }
         }
         let book = (after.book.epoch, after.book.sequence);
-        let Ok(own) = after.own_displayed_bounds() else {
+        let (Ok(own), Ok(certain)) = (after.own_displayed_bounds(), after.own_displayed_certain()) else {
             self.standing = None;
             return;
         };
         if let Some(standing) = self.standing.as_mut()
-            && standing.book == book && &standing.own == own
+            && standing.book == book && &standing.own == own && &standing.certain == certain
         {
             standing.since_ns = now;
             return;
@@ -453,7 +456,7 @@ impl ExitDepthLaw {
                 }
             }
         }
-        self.standing = Some(Standing { since_ns: now, book, own: own.clone(), tracked, profiles });
+        self.standing = Some(Standing { since_ns: now, book, own: own.clone(), certain: certain.clone(), tracked, profiles });
     }
 
     /// Score one matured forecast and take the Newton step on κ.
@@ -499,8 +502,11 @@ impl ExitDepthLaw {
 
     /// Distances of the displayed lots from the external mid, ticks, as
     /// prefix sums, for [sell into the bids, buy from the asks]. None for
-    /// both while the book is invalid, uncovered or one-sided.
-    fn profiles(
+    /// both while the book is invalid, uncovered or one-sided, or while a
+    /// level setting the mid is ambiguous between own and external quantity
+    /// (`State::own_display_ambiguous`); None for a side whose profile walks
+    /// through an ambiguous level (its external depth is not known).
+    pub(super) fn profiles(
         state: &State, own: &std::collections::BTreeMap<(i64, i64), i128>, tracked: usize,
     ) -> [Option<Vec<f64>>; 2] {
         let book = &state.book;
@@ -516,17 +522,44 @@ impl ExitDepthLaw {
             .map(|(&price, &quantity)| (price, external(1, price, quantity))).filter(|(_, quantity)| *quantity > 0);
         let asks = || book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling)
             .map(|(&price, &quantity)| (price, external(-1, price, quantity))).filter(|(_, quantity)| *quantity > 0);
+        let ambiguous = |owner: i64, price: i64| state.own_display_ambiguous(owner, price).unwrap_or(true);
+        // The mid's levels: from the best to the first with external depth.
+        let unclear = |owner: i64, levels: &mut dyn Iterator<Item = (&i64, &i64)>, beyond: &dyn Fn(i64) -> bool| {
+            for (&price, &quantity) in levels {
+                if beyond(price) {
+                    return false;
+                }
+                if ambiguous(owner, price) {
+                    return true;
+                }
+                if external(owner, price, quantity) > 0 {
+                    return false;
+                }
+            }
+            false
+        };
+        if unclear(1, &mut book.bids.iter().rev(), &|price| price < coverage.bid_floor)
+            || unclear(-1, &mut book.asks.iter(), &|price| price > coverage.ask_ceiling)
+        {
+            return [None, None];
+        }
         let (Some((bid, _)), Some((ask, _))) = (bids().next(), asks().next()) else { return [None, None] };
         let mid = (bid as f64 + ask as f64) / 2.0;
         let lot = i128::from(units.lot);
         let tick = units.tick as f64;
-        let side = |levels: &mut dyn Iterator<Item = (i64, i128)>, sign: f64| -> Vec<f64> {
+        // Every covered level is read (an ambiguous one may hold external
+        // lots even where the own upper bound covers its quantity).
+        let side = |owner: i64, levels: &mut dyn Iterator<Item = (&i64, &i64)>, sign: f64| -> Option<Vec<f64>> {
             let mut prefix = Vec::new();
             let mut total = 0.0;
             // Atoms still needed to complete the current lot, and its product.
             let mut need = lot;
             let mut product = 0.0;
-            for (price, mut quantity) in levels {
+            for (&price, &displayed) in levels {
+                if ambiguous(owner, price) {
+                    return None;
+                }
+                let mut quantity = external(owner, price, displayed);
                 while quantity > 0 && prefix.len() < tracked {
                     let take = quantity.min(need);
                     product += price as f64 * take as f64;
@@ -543,9 +576,12 @@ impl ExitDepthLaw {
                     break;
                 }
             }
-            prefix
+            Some(prefix)
         };
-        [Some(side(&mut bids(), -1.0)), Some(side(&mut asks(), 1.0))]
+        [
+            side(1, &mut book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor), -1.0),
+            side(-1, &mut book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling), 1.0),
+        ]
     }
 }
 
