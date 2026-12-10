@@ -8,6 +8,7 @@ mod report_delay;
 mod private_calibration;
 mod service;
 mod queue_entry;
+mod price_tilt;
 
 use super::*;
 use crate::daemon::ConfigFile;
@@ -99,7 +100,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v60", policy, binding))
+    fingerprint(&("control-learner-v61", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -1231,6 +1232,10 @@ struct PendingQueueLabel {
 /// J = (s²/μ)(1 − Var(K | support)/μ) and
 /// h_obs = θ̂·J + s(E[K | support] − E[K](θ̂))/μ, which are s²/μ and s·y/μ
 /// when K is exact and nothing when the support excludes nothing.
+/// The removal odds' member key in the queue block; the service cohorts
+/// take the others (`service::member_key`).
+const QUEUE_ODDS_MEMBER: u64 = 0;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct QueueRemovalCalibration {
@@ -1245,6 +1250,8 @@ struct QueueRemovalCalibration {
     odds_score: f64,
     odds_information: f64,
     information: private_calibration::Information,
+    /// η of the queue block (the removal odds ω).
+    forgetting: private_calibration::Forgetting,
     /// Generations whose label was open at a restart, a clock
     /// discontinuity or a public coverage gap: no label.
     interrupted_generations: u64,
@@ -1415,7 +1422,12 @@ impl QueueRemovalCalibration {
         self.informative_generations = self.informative_generations.saturating_add(1);
         self.odds_score += vector;
         self.odds_information += observed;
-        self.information.consume(now_ns, prior, slope * innovation / mean, fisher, observed, vector);
+        // The label's weighted least-squares quasi-likelihood in θ:
+        // ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score at θ̂.
+        let held = self.log_odds();
+        let score = slope * innovation / mean;
+        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, score, fisher, observed, vector,
+            |theta| 0.5 * fisher * (theta - held - score / fisher).powi(2));
     }
 
     fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
@@ -1430,7 +1442,7 @@ impl QueueRemovalCalibration {
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
             interrupted_generations: self.interrupted_generations,
-            information: self.information.published(self.prior()),
+            information: self.information.published(self.prior(), &self.forgetting),
             forward_labels: self.forward_labels,
             forward_log_likelihood_base: self.forward_log_likelihood_base,
             forward_log_likelihood_corrected: self.forward_log_likelihood_corrected,
@@ -1681,8 +1693,8 @@ pub(super) struct ExecutionInputs {
     report_delay_revision: u64,
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
-    /// Matured blocks of the fill price residual, per side.
-    price_residual_blocks: [u64; 2],
+    /// Matured window labels of the fill price tilt, per side.
+    price_residual_labels: [u64; 2],
     /// Booked fees consumed by the fee residual (including late commissions).
     fee_residual_observations: u64,
     /// The official schedule currently active for a new frozen fee law.
@@ -2015,7 +2027,7 @@ impl ExecutionStatistics {
             report_delay_revision: 0,
             depth_levels_revision: 0,
             best_level_evidence: [[0; 2]; 4],
-            price_residual_blocks: self.labels.price_residual_law().blocks,
+            price_residual_labels: self.labels.price_residual_law().labels,
             fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
             fee_schedule,
         }
@@ -2054,8 +2066,8 @@ impl ExecutionStatistics {
             return Some("booked-fee calibration holds fewer observations than the law in force".into());
         }
         let price = self.labels.price_residual_law();
-        if (0..2).any(|side| price.blocks[side] < law.price_residual.blocks[side]) {
-            return Some("price-residual calibration holds fewer side-specific blocks than the law in force".into());
+        if (0..2).any(|side| price.labels[side] < law.price_residual.labels[side]) {
+            return Some("price-tilt calibration holds fewer side-specific labels than the law in force".into());
         }
         law.confirmation_latency.as_ref().and_then(|latency| {
             ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
@@ -2135,12 +2147,11 @@ impl ExecutionStatistics {
             refreshed.fee_residual = installed.fee_residual;
         }
 
+        // The tilt is one joint parameter of both sides: a history gap that
+        // lost labels of either side keeps the installed fit whole.
         let price = self.labels.price_residual_law();
-        for side in 0..2 {
-            if price.blocks[side] < installed.price_residual.blocks[side] {
-                refreshed.price_residual.blocks[side] = installed.price_residual.blocks[side];
-                refreshed.price_residual.ticks[side] = installed.price_residual.ticks[side];
-            }
+        if (0..2).any(|side| price.labels[side] < installed.price_residual.labels[side]) {
+            refreshed.price_residual = installed.price_residual;
         }
 
         if let Some(old) = &installed.confirmation_latency
@@ -2175,7 +2186,7 @@ impl ExecutionStatistics {
                     informative_generations: self.queue_removal.informative_generations,
                     odds_score: self.queue_removal.odds_score,
                     odds_information: self.queue_removal.odds_information,
-                    information: self.queue_removal.information.published(self.queue_removal.prior()),
+                    information: self.queue_removal.information.published(self.queue_removal.prior(), &self.queue_removal.forgetting),
                 },
             }
         });
@@ -4874,7 +4885,7 @@ impl LearnerState {
         // booked in the unobserved span was not seen arriving: the trades
         // waiting for it are settled from the ledger when it next changes.
         self.execution.entry.invalidate_decision_fill_history();
-        self.execution.labels.resume_after_gap(state, &self.execution.entry)?;
+        self.execution.labels.resume_after_gap(state, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
@@ -5034,7 +5045,7 @@ impl LearnerState {
         execution.queue_removal.observe(
             before, event, after, &execution.entry, &fills, &zero_fill_terminals,
         );
-        execution.labels.observe(sequence, before, event, after, cut.as_deref(), &execution.entry)?;
+        execution.labels.observe(sequence, before, event, after, cut.as_deref(), &execution.entry, &mut execution.queue_removal.forgetting)?;
         execution.commands.observe_channel(event);
         let recent = &mut execution.decision_cuts;
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {

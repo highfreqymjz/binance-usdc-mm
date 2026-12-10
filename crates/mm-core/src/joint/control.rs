@@ -42,12 +42,17 @@ impl Plan {
         self.validate_after(&BTreeSet::new())
     }
 
+    /// The plan's command order is a DAG over `prior` (identities already
+    /// known) and its own earlier commands, with no duplicate identity or
+    /// dependency. Read in place (a plan is a few commands): allocates
+    /// nothing, for the live decision's legal domain (`State::check_live_plan`).
     pub(crate) fn validate_after(&self, prior: &BTreeSet<u64>) -> Result<()> {
-        let mut seen = prior.clone();
-        for c in &self.commands {
-            if !c.after_ack.iter().all(|id| seen.contains(id))
-                || c.after_ack.iter().collect::<BTreeSet<_>>().len() != c.after_ack.len()
-                || !seen.insert(c.id)
+        for (at, c) in self.commands.iter().enumerate() {
+            let earlier = &self.commands[..at];
+            let seen = |id: u64| prior.contains(&id) || earlier.iter().any(|command| command.id == id);
+            if !c.after_ack.iter().all(|&id| seen(id))
+                || c.after_ack.iter().enumerate().any(|(i, id)| c.after_ack[..i].contains(id))
+                || seen(c.id)
             {
                 return Err("command DAG is cyclic, unordered or duplicates ids".into());
             }
