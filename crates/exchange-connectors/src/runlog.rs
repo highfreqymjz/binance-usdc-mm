@@ -295,7 +295,8 @@ pub enum Reason {
     /// expansion (A0 records it: total − filter units × measured ns/unit).
     LatencyApplyBesidesQueueFilter,
     /// Socket handoff → the response read (a receipt, not venue effect).
-    LatencySendToAck,
+    LatencySendToAckWs,
+    LatencySendToAckRest,
     /// Socket handoff of a post → its order's first fill seen, its full
     /// fill, or its end without a full fill (cancelled or expired).
     LatencySendToFirstFill,
@@ -1249,7 +1250,8 @@ pub enum Stage {
     DecisionToAttempt,
     AttemptToDurable,
     AttemptToSend,
-    SendToAck,
+    /// Send to answer of a ws-fapi write (the ordinary command connection).
+    SendToAckWs,
     SendToFirstFill,
     SendToFilled,
     SendToCancelled,
@@ -1270,6 +1272,8 @@ pub enum Stage {
     /// Applying one record less its queue filter expansion (the rest of the
     /// event that shares the 5 ms SLO with it; #819 QueueFilterBudget).
     ApplyBesidesQueueFilter,
+    /// Send to answer of a REST write (protection, disposal).
+    SendToAckRest,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1294,7 +1298,7 @@ impl Stage {
             Self::DecisionToAttempt => 15,
             Self::AttemptToDurable => 16,
             Self::AttemptToSend => 17,
-            Self::SendToAck => 18,
+            Self::SendToAckWs => 18,
             Self::SendToFirstFill => 19,
             Self::SendToFilled => 20,
             Self::SendToCancelled => 21,
@@ -1311,6 +1315,7 @@ impl Stage {
             Self::IngressToSend => 32,
             Self::LifecycleTick => 33,
             Self::ApplyBesidesQueueFilter => 34,
+            Self::SendToAckRest => 35,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1349,7 +1354,7 @@ macro_rules! segment {
     };
 }
 /// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 35] = [
+const STAGES: [(Stage, Reason, Option<Segment>); 36] = [
     (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
     (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
     (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
@@ -1368,7 +1373,7 @@ const STAGES: [(Stage, Reason, Option<Segment>); 35] = [
     (Stage::DecisionToAttempt, Reason::LatencyDecisionToAttempt, segment!("decision_to_attempt")),
     (Stage::AttemptToDurable, Reason::LatencyAttemptToDurable, segment!("attempt_to_durable")),
     (Stage::AttemptToSend, Reason::LatencyAttemptToSend, segment!("attempt_to_send")),
-    (Stage::SendToAck, Reason::LatencySendToAck, segment!("send_to_ack")),
+    (Stage::SendToAckWs, Reason::LatencySendToAckWs, segment!("send_to_ack_ws")),
     (Stage::SendToFirstFill, Reason::LatencySendToFirstFill, segment!("send_to_first_fill")),
     (Stage::SendToFilled, Reason::LatencySendToFilled, segment!("send_to_filled")),
     (Stage::SendToCancelled, Reason::LatencySendToCancelled, segment!("send_to_cancelled")),
@@ -1385,6 +1390,7 @@ const STAGES: [(Stage, Reason, Option<Segment>); 35] = [
     (Stage::IngressToSend, Reason::LatencyIngressToSend, segment!("ingress_to_send")),
     (Stage::LifecycleTick, Reason::LatencyLifecycleTick, segment!("lifecycle_tick")),
     (Stage::ApplyBesidesQueueFilter, Reason::LatencyApplyBesidesQueueFilter, segment!("apply_besides_queue_filter")),
+    (Stage::SendToAckRest, Reason::LatencySendToAckRest, segment!("send_to_ack_rest")),
 ];
 
 /// The P99 (ns) of `Stage::ApplyBesidesQueueFilter` in the last closed

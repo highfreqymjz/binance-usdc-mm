@@ -2077,6 +2077,7 @@ pub(crate) fn run_stoppable(
                             record.body,
                             stream::Body::Public(_) | stream::Body::Heartbeat { private: false }
                         );
+                        let filter_units_before = engine.state().queue_filter_units_total();
                         let applying = Instant::now();
                         // A venue frame arrives decoded by its stream worker
                         // and is handed to the Core as it is.
@@ -2112,7 +2113,16 @@ pub(crate) fn run_stoppable(
                                 )
                                 .map(|_| ()),
                         };
-                        latency.record_since(Stage::SessionApply, applying);
+                        let apply_ns = u64::try_from(applying.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        latency.record(Stage::SessionApply, apply_ns);
+                        // The same application less its queue filter
+                        // expansion (the Core's cumulative count of
+                        // entries formed, before and after), once the
+                        // Learner has measured the filter's rate.
+                        let units = engine.state().queue_filter_units_total().saturating_sub(filter_units_before);
+                        if let Some(besides) = crate::model_lifecycle::resource_pressure::apply_besides_queue_filter_ns(apply_ns, units) {
+                            latency.record(Stage::ApplyBesidesQueueFilter, besides);
+                        }
                         emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
                         if public_alive
                             && public_resubscribe_required(engine.state(), record.receive_ns)
