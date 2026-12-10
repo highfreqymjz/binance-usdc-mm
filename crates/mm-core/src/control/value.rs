@@ -559,7 +559,8 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReductionMemo {
     pub(super) refused: std::collections::BTreeMap<(Vec<bool>, u64), ReductionRefusal>,
-    pub(super) unreduced_work_per_second: Option<f64>,
+    /// Measured work per second, per (available set, strip length).
+    pub(super) measured: std::collections::BTreeMap<(Vec<bool>, u64), reduction::Measured>,
 }
 
 impl ReductionMemo {
@@ -567,24 +568,42 @@ impl ReductionMemo {
         let mask = segment.terminal_available.map_or_else(|| vec![true; segment.rows.len()], <[bool]>::to_vec);
         (mask, segment.nodes[segment.nodes.len() - 1].to_bits())
     }
+
+    /// Keep the larger of the old and new rates (the costlier piece).
+    fn record(slot: &mut Option<f64>, used: usize, seconds: f64) {
+        if seconds > 0.0 && used > 0 {
+            let rate = used as f64 / seconds;
+            *slot = Some(slot.map_or(rate, |old| old.max(rate)));
+        }
+    }
 }
 
 /// `evaluate` with the memo of earlier pieces on the same rows.
 pub(crate) fn evaluate_with(segment: &Segment<'_>, memo: &mut ReductionMemo, work: &mut dyn SolverWork) -> Result<CenteredValues> {
     let checked = check_segment(segment, None)?;
     let key = ReductionMemo::key(segment);
+    let seconds = segment.nodes[segment.nodes.len() - 1];
+    let measured = memo.measured.get(&key).copied().unwrap_or_default();
     let (refusal, unreduced) = match memo.refused.get(&key) {
         Some(&refusal) => (refusal, None),
-        None => match reduction::evaluate_reduced(segment, &checked, memo.unreduced_work_per_second, work)? {
-            Ok(reduced) => return Ok(reduced),
-            Err(refused) => {
-                if refused.settled {
+        None => {
+            let remaining = work.remaining();
+            match reduction::evaluate_reduced(segment, &checked, measured, work)? {
+                Ok(reduced) => {
+                    let used = remaining.saturating_sub(work.remaining());
                     super::inventory::reserve_solver_items::<bool>(work, key.0.len())?;
-                    memo.refused.insert(key, refused.refusal);
+                    ReductionMemo::record(&mut memo.measured.entry(key).or_default().reduced, used, seconds);
+                    return Ok(reduced);
                 }
-                (refused.refusal, refused.unreduced)
+                Err(refused) => {
+                    if refused.settled {
+                        super::inventory::reserve_solver_items::<bool>(work, key.0.len())?;
+                        memo.refused.insert(key.clone(), refused.refusal);
+                    }
+                    (refused.refusal, refused.unreduced)
+                }
             }
-        },
+        }
     };
     let mut values = match unreduced {
         // A boundary-layer attempt that found no room already solved the
@@ -592,14 +611,11 @@ pub(crate) fn evaluate_with(segment: &Segment<'_>, memo: &mut ReductionMemo, wor
         // solve. Its work is not a plain solve's, so no rate is measured.
         Some(values) => values,
         None => {
-            let seconds = segment.nodes[segment.nodes.len() - 1];
             let remaining = work.remaining();
             let values = evaluate_columns(segment, checked, None, work)?.pop().ok_or("missing value column")?;
             let used = remaining.saturating_sub(work.remaining());
-            if seconds > 0.0 && used > 0 {
-                let rate = used as f64 / seconds;
-                memo.unreduced_work_per_second = Some(memo.unreduced_work_per_second.map_or(rate, |old| old.max(rate)));
-            }
+            super::inventory::reserve_solver_items::<bool>(work, key.0.len())?;
+            ReductionMemo::record(&mut memo.measured.entry(key).or_default().unreduced, used, seconds);
             values
         }
     };
@@ -1542,7 +1558,7 @@ pub(super) mod tests {
         let mut first = usize::MAX / 2;
         let a = evaluate_with(&seg, &mut memo, &mut first).unwrap();
         assert_eq!(memo.refused.values().copied().collect::<Vec<_>>(), vec![ReductionRefusal::NoTimeScaleEvidence]);
-        assert!(memo.unreduced_work_per_second.is_some_and(|rate| rate > 0.0));
+        assert!(memo.measured.values().any(|rates| rates.unreduced.is_some_and(|rate| rate > 0.0)));
         let mut second = usize::MAX / 2;
         let b = evaluate_with(&seg, &mut memo, &mut second).unwrap();
         assert!(second > first, "the second piece repeated the attempt");
@@ -1570,6 +1586,27 @@ pub(super) mod tests {
         let mask = [true, true];
         let other = Segment { terminal_available: Some(&mask), ..segment(&rows, &terminal, &short, 1e-9) };
         assert_eq!(ReductionMemo::key(&other).0, vec![true, true]);
+    }
+
+    /// Review of #789: a refusal settled on one available set is retried
+    /// on another. With all three rows, the pair 0 ↔ 1 cannot leave the
+    /// candidate set (row 2 is absorbing but unreached): NoTransientBlock,
+    /// settled. Without row 2 there is no absorbing state and one rate:
+    /// NoTimeScaleEvidence — so the second set was attempted, not served
+    /// the first set's refusal.
+    #[test]
+    fn a_refusal_settled_on_one_available_set_is_retried_on_another() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let terminal = [0.0; 3];
+        let nodes = [0.0, 2.0];
+        let mut memo = ReductionMemo::default();
+        let all = evaluate_with(&segment(&rows, &terminal, &nodes, 1e-9), &mut memo, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(all.reduction, ReductionOutcome::Refused(ReductionRefusal::NoTransientBlock));
+        let mask = [true, true, false];
+        let narrowed = Segment { terminal_available: Some(&mask), ..segment(&rows, &terminal, &nodes, 1e-9) };
+        let part = evaluate_with(&narrowed, &mut memo, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(part.reduction, ReductionOutcome::Refused(ReductionRefusal::NoTimeScaleEvidence));
+        assert_eq!(memo.refused.len(), 2);
     }
 
     /// §5.0 across a Funding settlement: two reduced pieces joined by a
