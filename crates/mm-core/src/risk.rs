@@ -16,7 +16,6 @@ fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
     pub capital_authorization: CapitalAuthorization,
-    pub protected_product_atoms: i128,
     /// The approved weights of the net reward (`OperatingAuthorization`).
     /// Absent: no ordinary operating risk is eligible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,7 +104,7 @@ impl OperatingAuthorization {
     }
 
     /// The weights of one compatible release. `operating_equity` is W* in
-    /// settlement currency (`RiskMandate::operating_equity`), frozen with
+    /// settlement currency, frozen with
     /// the release; only a relative preference reads it. A relative
     /// preference without a positive W* has no approved μ: Unknown, never a
     /// default.
@@ -147,7 +146,6 @@ impl RiskMandate {
             operating.validate()?;
         }
         if self.provenance.is_empty()
-            || self.protected_product_atoms < 0
             || self.operating_start_not_before_ns.is_some_and(|start| {
                 self.operating.is_none() || self.expires_ns.is_none_or(|end| start >= end)
             })
@@ -180,22 +178,6 @@ impl RiskMandate {
         }
         Ok(())
     }
-    /// W*: the reconciled account equity this authorization lets operate,
-    /// net of the protected equity, in settlement currency. The capital
-    /// dedicated account supplies the capital. A non-positive value leaves
-    /// nothing to operate.
-    pub fn operating_equity(&self, account_equity_atoms: i128, money_decimals: u8) -> Result<f64> {
-        self.validate()?;
-        let atoms = self.operating_equity_atoms(account_equity_atoms)?;
-        let scale = 10_f64.powi(i32::from(money_decimals));
-        Ok(atoms as f64 / scale)
-    }
-
-    pub(crate) fn operating_equity_atoms(&self, account_equity: i128) -> Result<i128> {
-        account_equity.checked_sub(self.protected_product_atoms)
-            .ok_or_else(|| "operating equity overflow".into())
-    }
-
     /// Whether the mandate lets `side` (positive: bids) be quoted.
     pub fn allows_side(&self, side: i64) -> bool {
         self.quote_sides
@@ -366,7 +348,6 @@ mod tests {
     fn mandate() -> RiskMandate {
         RiskMandate {
             capital_authorization: CapitalAuthorization::DedicatedAccountEquity,
-            protected_product_atoms: 20_000_000,
             operating: Some(authorization(RiskPreference::Relative { gamma: 1.0 })),
             operating_start_not_before_ns: None,
             provenance: "test".into(),
@@ -375,20 +356,6 @@ mod tests {
             quote_sides: Some(QuoteSides { bid: true, ask: true }),
             exit_policy: Some("reduce".into()),
         }
-    }
-
-    /// W* is the reconciled equity the capital basis admits, net of the
-    /// protected equity: a dedicated amount caps it, account growth does
-    /// not widen it, a loss below protection leaves nothing to operate.
-    #[test]
-    fn operating_equity_follows_the_capital_basis_net_of_protection() {
-        let account = mandate();
-        assert_eq!(account.operating_equity(90_000_000, 6).unwrap(), 70.0);
-        assert!(account.operating_equity(15_000_000, 6).unwrap() < 0.0);
-        let relative = account.operating.unwrap();
-        let equity = account.operating_equity(15_000_000, 6).unwrap();
-        assert!(relative.constraints(Some(equity)).is_err());
-        assert_eq!(relative.constraints(Some(account.operating_equity(70_000_000, 6).unwrap())).unwrap().running_risk, 0.02);
     }
 
     #[test]

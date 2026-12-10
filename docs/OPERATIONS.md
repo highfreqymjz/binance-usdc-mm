@@ -377,7 +377,7 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   sudo install -m 0600 -o mm -g mm /etc/mm/OLD.env /etc/mm/NEW.env
   ```
 
-- [ ] 生成策略：复用已批准的账户、保护权益（如有）、经营权重、压力价格情景和退出政策，并核对账户起始时间。确认该账户专用于 SOLUSDC 和动态经营权益。经营开始时刻、T 与 T_g 使用批准的绝对纳秒。
+- [ ] 生成策略：复用已批准的账户、经营权重、压力价格情景和退出政策，并核对账户起始时间。确认该账户专用于 SOLUSDC 和动态经营权益。经营开始时刻、T 与 T_g 使用批准的绝对纳秒。
 
   ```sh
   sudo python3 -I /opt/mm/current/bin/mm-mkpolicy.py --from-config /var/lib/mm/OLD/config.json \

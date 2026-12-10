@@ -192,6 +192,30 @@ pub(crate) fn wealth_change(
     closing_inventory.sub(opening_inventory)?.add(net_trading_cash)
 }
 
+/// Apply one capital-neutral change to net wealth, carrying both the
+/// successor and the utility enclosure in the same wealth units. Actual
+/// capital transfers belong to a separate accounting boundary.
+pub fn log_wealth_transition(wealth: Interval, change: Interval) -> Result<(Interval, Interval)> {
+    wealth.validate()?;
+    change.validate()?;
+    if wealth.lower <= 0.0 {
+        return Err("Unknown: nonpositive starting wealth in log utility".into());
+    }
+    let successor = wealth.add(change)?;
+    if successor.lower <= 0.0 {
+        return Err("Unknown: nonpositive successor wealth in log utility".into());
+    }
+    let growth = match change.div_positive(wealth) {
+        Ok(relative) if relative.lower > -0.5 => relative.ln_1p()?,
+        _ => {
+            // Near ruin use the successor directly: 1 + relative can
+            // round to zero even when the successor is strictly positive.
+            successor.ln_positive()?.sub(wealth.ln_positive()?)?
+        }
+    };
+    Ok((successor, growth))
+}
+
 /// Intersect two calculations of the same change in X-denominated wealth.
 pub(crate) fn reconcile_wealth_change(
     direct_x: Interval, marked_change: Interval, opening_basis: Interval, closing_basis: Interval,
@@ -582,6 +606,22 @@ mod tests {
     //! price atoms × quantity atoms is 1/100 USDC.
     use super::*;
     use crate::control::kernel::joint_fill::tests::test_contract;
+
+    #[test]
+    fn log_wealth_telescopes_across_joint_cash_moves() {
+        let mut wealth = Interval::point(100.0);
+        let mut growth = Interval::point(0.0);
+        for delta in [4.0, -5.0, 0.5] {
+            let (next, utility) = log_wealth_transition(wealth, Interval::point(delta)).unwrap();
+            growth = growth.add(utility).unwrap();
+            wealth = next;
+        }
+        assert!(wealth.contains(99.5));
+        assert!(growth.contains((-0.005_f64).ln_1p()));
+        assert!(log_wealth_transition(wealth, Interval::point(-100.0)).is_err());
+        let (_, tiny) = log_wealth_transition(Interval::point(1.0), Interval::point(1e-17)).unwrap();
+        assert!(tiny.lower > 0.0 && tiny.contains(1e-17_f64.ln_1p()));
+    }
 
     fn x(bid: i64, ask: i64) -> EconomicPrice {
         EconomicPrice::from_bbo_atoms(bid, ask).unwrap()

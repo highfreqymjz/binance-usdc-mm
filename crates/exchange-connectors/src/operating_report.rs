@@ -59,6 +59,9 @@ pub struct Report {
     pub opening_marked_position_18: i128,
     pub closing_marked_position_18: i128,
     pub trading_wealth_change_18: i128,
+    /// Observed log growth on fully settled, capital-flow-free periods.
+    /// Absent if any required endpoint wealth is unresolved or nonpositive.
+    pub settled_log_wealth_growth: Option<mm_core::control::interval::Interval>,
     /// Each cut's ledger against the venue account read at it, item by
     /// item (cash; position value and equity once the account health of
     /// that read is committed), with the residuals as they are.
@@ -301,6 +304,20 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     } else {
         0.0
     };
+    let settled_log_wealth_growth = if capital_receipts == 0 && closing.position == 0 {
+        let opening_wealth = opening.venue.ledger_cash_18.checked_add(opening.marked_position_18)
+            .ok_or("opening equity overflow")?;
+        if opening.venue.equity.is_some() && closing.venue.equity.is_some() {
+            let scale = mm_core::control::reward::booked_money;
+            mm_core::control::reward::log_wealth_transition(
+                scale(opening_wealth)?, scale(period.trading_wealth_change_18)?,
+            ).ok().map(|(_, growth)| growth)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let (commands, command_totals) = command_rows(
         closing_state,
         opened_ns,
@@ -344,6 +361,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         opening_marked_position_18: opening.marked_position_18,
         closing_marked_position_18: closing.marked_position_18,
         trading_wealth_change_18: period.trading_wealth_change_18,
+        settled_log_wealth_growth,
         opening_venue: opening.venue.clone(),
         closing_venue: closing.venue.clone(),
         observed_marked_drawdown_18: projection.observed_drawdown.as_ref()
@@ -533,7 +551,6 @@ mod tests {
             },
             "mandate": {
                 "capital_authorization": CapitalAuthorization::DedicatedAccountEquity,
-                "protected_product_atoms": 0,
                 "provenance": "report test",
                 "expires_ns": null, "quote_sides": null, "exit_policy": null
             },

@@ -300,8 +300,8 @@ impl ControlAccountCut {
 }
 
 impl AccountMargin {
-    fn at_position(health: &AccountHealth, held_atoms: i64, mandate: &RiskMandate) -> Self {
-        let eligible = health.equity.saturating_sub(mandate.protected_product_atoms).max(0);
+    fn at_position(health: &AccountHealth, held_atoms: i64) -> Self {
+        let eligible = health.equity.max(0);
         Self {
             equity: eligible,
             free_margin: health.free_margin.min(eligible),
@@ -692,7 +692,7 @@ impl ExitTier {
     /// risk; an operator flattens with `TripReduce`.
     pub fn of(reason: &str) -> Self {
         match reason {
-            "risk_budget_exceeded"
+            MARGIN_COVERAGE_HALT
             | "session_expired"
             | "watchdog_takeover" => Self::Reduce,
             _ => Self::CancelOnly,
@@ -1154,6 +1154,8 @@ pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 /// The position's margin buffer crossed zero (own equity below its
 /// requirement): latched, cleared only by the operator after review.
 pub const MARGIN_CROSSING_HALT: &str = "margin_buffer_crossed";
+/// The last committed account cut cannot fund its margin and exit obligations.
+pub const MARGIN_COVERAGE_HALT: &str = "margin_coverage_insufficient";
 /// Real facts remain committed when a derived risk amount is unrepresentable.
 pub const RISK_NUMERIC_HALT: &str = "risk_numeric_unavailable";
 fn required_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
@@ -2147,7 +2149,7 @@ impl State {
         }
         // The strategy ledger records self-financing gains and losses only.
         // Account equity and operating capital come from reconciled exchange
-        // facts under the authorization's reference-equity contract.
+        // facts of the dedicated account.
         let ledger = Ledger::with_contract(&config.contract, 0)?;
         let requests = config.requests.clone();
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
@@ -2486,7 +2488,7 @@ impl State {
                 }
                 let decimals = self.config.contract.money_decimals;
                 let equity = self.marked(health)?.equity;
-                Some(self.config.mandate.operating_equity(equity, decimals)?)
+                Some(equity as f64 / 10_f64.powi(i32::from(decimals)))
             }
         };
         authorization.constraints(equity)
@@ -3414,7 +3416,7 @@ impl State {
     ) -> Result<(AccountMargin, i64)> {
         let contract = &self.config.contract;
         let mut margin =
-            AccountMargin::at_position(health, self.ledger.position, &self.config.mandate);
+            AccountMargin::at_position(health, self.ledger.position);
         let mut worst_price = health.mark_price;
         for (id, display) in obligations.iter() {
             let reduce_only = self.orders.get(&id).is_some_and(|order| order.reduce_only);
@@ -3494,7 +3496,7 @@ impl State {
     }
 
     /// The candidate-independent part of the funded-exposure gate at one
-    /// position: its margin, the trading wealth and loss, the stress band
+    /// position: its margin, operating equity, the stress band
     /// and the held position's stress loss. Obligations are added one by
     /// one; the result equals evaluating them all in one pass.
     fn funded_exposure_base(&self, _now: u64, health: &AccountHealth, position: i64) -> Result<FundedExposureBase> {
@@ -3508,7 +3510,7 @@ impl State {
         if own < needed {
             return Err("position equity below its margin requirement".into());
         }
-        let wealth = mandate.operating_equity_atoms(health.equity)?;
+        let wealth = health.equity;
         if wealth <= 0 {
             return Err("no reconciled operating equity".into());
         }
@@ -5963,7 +5965,7 @@ impl State {
     /// the risk mandate on reconciled, usable facts, with official fee eligibility
     /// and the price band at the current book and mark, not crossing the
     /// current canonical book (post-only), with the independent health and
-    /// deadman gate armed and loss budget left. Nothing is reserved again.
+    /// deadman gate armed and margin covered. Nothing is reserved again.
     /// A cancel must still target the same live order generation.
     pub fn attempt_still_admissible(&self, command_id: u64, now_ns: u64) -> Result<()> {
         let intent = self
@@ -7852,7 +7854,7 @@ impl State {
                     if let Some(h) = self.health.clone() {
                         self.safety.health = Some(self.safety_health(&h)?);
                         if self.safety.check_margin().is_err() {
-                            self.halted.insert("risk_budget_exceeded".into());
+                            self.halted.insert(MARGIN_COVERAGE_HALT.into());
                         }
                     } else {
                         self.safety.health = None;
@@ -8330,10 +8332,10 @@ impl State {
                 self.health = Some(h.clone());
                 self.safety.health = Some(self.safety_health(h)?);
                 // Account facts are evidence. A breached margin
-                // budget latches a reduce-tier halt; rejecting the facts
+                // requirement latches a reduce-tier halt; rejecting the facts
                 // would stop the service with the position still open.
                 if self.safety.check_margin().is_err() {
-                    self.halted.insert("risk_budget_exceeded".into());
+                    self.halted.insert(MARGIN_COVERAGE_HALT.into());
                 }
                 if self.official_mark.is_none() {
                     self.official_mark = Some(crate::facts::OfficialMark {

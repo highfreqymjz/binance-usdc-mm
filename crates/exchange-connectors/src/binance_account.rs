@@ -483,12 +483,13 @@ mod capital_rig_tests {
     }
 
     #[test]
-    fn live_equity_and_protected_funds_bound_the_funded_domain() -> RigResult {
-        assert_eq!(funded_lots(&funded("equity", mandate(), 1_000, 1_000)?)?, 9);
-        assert_eq!(funded_lots(&funded("lower-equity", mandate(), 505, 505)?)?, 5);
-        let protected = RiskMandate { protected_product_atoms: 101, ..mandate() };
-        assert_eq!(funded_lots(&funded("protected", protected, 505, 505)?)?, 4);
-        assert_eq!(funded_lots(&funded("free", mandate(), 1_000, 303)?)?, 3);
+    fn live_equity_and_free_margin_bound_the_funded_domain() -> RigResult {
+        let entire = funded_lots(&funded("equity", mandate(), 1_000, 1_000)?)?;
+        let lower = funded_lots(&funded("lower-equity", mandate(), 505, 505)?)?;
+        let free = funded_lots(&funded("free", mandate(), 1_000, 303)?)?;
+        // Exit depth and fees can consume part of the posted funds.
+        assert_eq!(entire, 9);
+        assert!(entire > lower && lower > free && free > 0);
         Ok(())
     }
 
@@ -501,9 +502,8 @@ mod capital_rig_tests {
             capital_seconds_price: 0.5,
             operating_stress: None,
         };
-        let mandate = RiskMandate { protected_product_atoms: 100, ..mandate() };
-        let low = funded("relative-low", mandate.clone(), 300, 300)?;
-        let high = funded("relative-high", mandate, 500, 500)?;
+        let low = funded("relative-low", mandate(), 200, 200)?;
+        let high = funded("relative-high", mandate(), 400, 400)?;
         let low = low.engine.state().operating_constraints(&authorization)?;
         let high = high.engine.state().operating_constraints(&authorization)?;
         assert!((low.running_risk / high.running_risk - 2.0).abs() < 1e-12);

@@ -11,14 +11,10 @@ pub(crate) type RigResult<T = ()> = std::result::Result<T, Box<dyn std::error::E
 
 pub(crate) const SYMBOL: &str = "TESTUSDC";
 
-/// A complete, valid test authorization for the rig's contract
-/// (`RiskMandate::complete`): T and T_g set, both sides quoted, gross from
-/// account resources, an exit policy; account-equity capital with loss
 /// Dedicated-account authorization for the in-process fixtures.
 pub(crate) fn mandate() -> mm_core::risk::RiskMandate {
     mm_core::risk::RiskMandate {
         capital_authorization: mm_core::risk::CapitalAuthorization::DedicatedAccountEquity,
-        protected_product_atoms: 0,
         operating: None,
         operating_start_not_before_ns: None,
         provenance: "engine rig".into(),

@@ -110,7 +110,7 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, command_key
         raise Refused("times must satisfy now <= start < T <= T_g")
     notes = [] if notes is None else notes
     for field in ("maximum_loss_product_atoms", "loss_reference_equity_product_atoms",
-                  "max_absolute_quantity_atoms", "max_gross_quantity_atoms"):
+                  "max_absolute_quantity_atoms", "max_gross_quantity_atoms", "protected_product_atoms"):
         mandate.pop(field, None)
     mandate["capital_authorization"] = "dedicated_account_equity"
     mandate["operating"] = operating_from(mandate["operating"], notes)
