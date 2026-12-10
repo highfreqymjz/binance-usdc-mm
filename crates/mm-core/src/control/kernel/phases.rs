@@ -593,10 +593,20 @@ mod tests {
         assert!((fine - coarse - differences[0].1.iter().sum::<f64>()).abs() < 1e-9);
         // Two formations' samples accumulate; one sample establishes nothing.
         let mut gain = crate::control::model::ScoreGain::default();
-        gain.add(&differences[0].1[..1]);
+        gain.add(1, differences[0].1[0], 0.0);
         assert!(!gain.established());
-        gain.add(&differences[0].1[1..]);
+        for (index, &difference) in differences[0].1[1..].iter().enumerate() {
+            gain.add(2 + index as u64, difference, 0.0);
+        }
         assert!(gain.established());
+        assert!((gain.sum - differences[0].1.iter().sum::<f64>()).abs() < 1e-9);
+        // A learned forgetting rate weighs the old samples down: the
+        // effective sample count falls below the samples taken.
+        let mut forgetting = crate::control::model::ScoreGain::default();
+        for (index, &difference) in differences[0].1.iter().enumerate() {
+            forgetting.add(index as u64 * 1_000_000_000, difference, 0.5);
+        }
+        assert!(forgetting.effective_samples() < differences[0].1.len() as f64);
     }
 
     #[test]

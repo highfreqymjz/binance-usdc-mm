@@ -47,7 +47,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 27;
+const CANDIDATE_VERSION: u32 = 28;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -59,7 +59,6 @@ const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 pub struct PublicLearning {
     /// Fixed origin of the model clock (ns).
     pub time_origin_ns: u64,
-    pub schema: mm_core::observation::Schema,
     /// Book levels per side of the depth imbalance covariate.
     pub imbalance_levels: usize,
     /// Market support of an accepted record (spread, mark and reference
@@ -112,7 +111,6 @@ impl PublicLearning {
             imbalance_levels: self.imbalance_levels,
             support: self.support.clone(),
             maximum_market_age_ns: self.maximum_market_age_ns,
-            schema: self.schema.clone(),
         };
         spec.validate()?;
         Ok(spec)
@@ -122,7 +120,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v9", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v11", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -175,6 +173,84 @@ pub struct WarmupEvidence {
     /// is tested against on what follows its cut.
     poisson_rates: Vec<f64>,
     note: String,
+    /// The mark bins of this fit and the evidence that chose them.
+    mark_bins: MarkBins,
+}
+
+/// The mark law's bins (final design §3, §7: no fixed bins). Each fit
+/// builds the bins of every count from its window's trade quantities,
+/// nested and decided by the data (`fitting::mark_edges_family`). The count
+/// is chosen on prospective evidence: the trades that entered the window
+/// after the previous fit scored it (`scored_through_ns`) are scored once
+/// by the mark laws each count fits on the quantities before, per channel,
+/// against the count in force; their log score differences accumulate
+/// across fits (`gains`, each trade at its receipt, aged at the mark law's
+/// forgetting rate the online estimator learned) until a count's gain is
+/// positive beyond its standard error, which brings that count in force and
+/// starts over. The
+/// first fit takes the finest bins, its tail at the largest observed
+/// quantity: the bound beyond which the kernel's tail is the FIFO-saturated
+/// successor.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkBins {
+    /// The edges in force (empty before the first fit).
+    pub edges: Vec<i64>,
+    pub gains: std::collections::BTreeMap<usize, mm_core::control::model::ScoreGain>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub scored_through_ns: Option<u64>,
+}
+
+impl MarkBins {
+    /// The bins of the fit of `runs`, from the bins in force: the
+    /// prospective trades scored and accumulated, the count chosen, laid on
+    /// the window's own nested bins.
+    fn select(&self, runs: &[PublicRun], per_second: f64) -> Result<Self> {
+        let trades: Vec<(u64, usize, i64)> = runs.iter().flat_map(|run| run.events.iter())
+            .filter_map(|event| event.trade.map(|trade| (event.receive_ns, usize::from(trade.side < 0), trade.lots)))
+            .filter(|(_, _, lots)| *lots >= 1)
+            .collect();
+        let quantities: Vec<i64> = trades.iter().map(|trade| trade.2).collect();
+        let family = fitting::mark_edges_family(&quantities)?;
+        let mut next = self.clone();
+        let mut in_force = if self.edges.is_empty() { family.len() } else { self.edges.len() };
+        if let Some(through) = self.scored_through_ns.filter(|_| !self.edges.is_empty()) {
+            let (before, after): (Vec<&(u64, usize, i64)>, Vec<&(u64, usize, i64)>) = trades.iter().partition(|trade| trade.0 <= through);
+            if !before.is_empty() && !after.is_empty() {
+                let earlier = fitting::mark_edges_family(&before.iter().map(|trade| trade.2).collect::<Vec<_>>())?;
+                let incumbent = in_force.clamp(1, earlier.len()) - 1;
+                let laws = earlier.iter().map(|edges| {
+                    (0..2).map(|channel| {
+                        let channel_quantities: Vec<i64> = before.iter().filter(|trade| trade.1 == channel).map(|trade| trade.2).collect();
+                        fitting::mark_law(&channel_quantities, edges)
+                    }).collect::<Result<Vec<_>>>()
+                }).collect::<Result<Vec<_>>>()?;
+                let score = |law: &mm_core::joint::hawkes::MarkLaw, quantity: i64| {
+                    law.log_probability(&mm_core::joint::hawkes::Mark { quantity, offset: 0 })
+                };
+                for (index, channel_laws) in laws.iter().enumerate().filter(|(index, _)| *index != incumbent) {
+                    let differences: Vec<(u64, f64)> = after.iter()
+                        .map(|trade| (trade.0, score(&channel_laws[trade.1], trade.2) - score(&laws[incumbent][trade.1], trade.2)))
+                        .collect();
+                    if differences.iter().all(|(_, difference)| difference.is_finite()) {
+                        let gain = next.gains.entry(index + 1).or_default();
+                        for (at_ns, difference) in differences {
+                            gain.add(at_ns, difference, per_second);
+                        }
+                    }
+                }
+                let leading = next.gains.iter().filter(|(_, gain)| gain.established())
+                    .max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(count, _)| *count);
+                if let Some(count) = leading {
+                    in_force = count;
+                    next.gains.clear();
+                }
+            }
+        }
+        next.edges = family[in_force.clamp(1, family.len()) - 1].clone();
+        next.scored_through_ns = trades.iter().map(|trade| trade.0).max().or(self.scored_through_ns);
+        Ok(next)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,7 +292,6 @@ mod evidence_tests {
         use crate::learning_window::{PublicEvent, PublicRun, PublicTradeMark};
         let policy = super::PublicLearning {
             time_origin_ns: 0,
-            schema: mm_core::observation::Schema { version: "test".into(), trade_lots: vec![2, 4] },
             imbalance_levels: 1,
             support: mm_core::control::model::MarketSupport {
                 minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 1, maximum_mark_ticks: 10,
@@ -280,6 +355,31 @@ mod evidence_tests {
 
     /// Under a law without excitation at constant rates the online
     /// likelihood is the Poisson reference's: their ratio is exactly zero.
+    /// The first fit takes the finest bins, the tail at the largest
+    /// observed quantity; a later one scores the trades after the first
+    /// fit's scoring against the count in force and accumulates the gains.
+    #[test]
+    fn mark_bins_start_finest_and_accumulate_prospective_gains() {
+        use crate::learning_window::{PublicEvent, PublicRun, PublicTradeMark};
+        let event = |receive_ns: u64, lots: i64| PublicEvent {
+            end: receive_ns as f64, receive_ns, sampled_receive_ns: Some(receive_ns), core_trade_clock_rejected: false,
+            trade: Some(PublicTradeMark {
+                native_sequence: receive_ns, event_ms: None, transaction_ms: None, price_atoms: 100,
+                side: 1, lots, normal_quantity_atoms: None,
+            }),
+            covariates: [0.0; mm_core::control::model::MARKET_COVARIATES],
+        };
+        let run = |events: Vec<PublicEvent>| PublicRun {
+            start: 0.0, start_covariates: None, start_sampled_trade_ns: None, events: std::sync::Arc::new(events.into()),
+        };
+        let first = super::MarkBins::default().select(&[run((1..=6).map(|i| event(i, [1, 2, 2, 3, 5, 1][i as usize - 1])).collect())], 0.0).unwrap();
+        assert_eq!(first.edges, vec![2, 3, 5]);
+        assert_eq!(first.scored_through_ns, Some(6));
+        let second = first.select(&[run((1..=12).map(|i| event(i, [1, 2, 2, 3, 5, 1, 1, 1, 2, 1, 1, 2][i as usize - 1])).collect())], 0.0).unwrap();
+        assert_eq!(second.scored_through_ns, Some(12));
+        assert!(second.gains.values().all(|gain| gain.samples == 6) || second.edges != first.edges);
+    }
+
     #[test]
     fn poisson_reference_equals_the_online_likelihood_of_a_poisson_law() {
         use mm_core::joint::{
@@ -561,6 +661,9 @@ pub(super) struct PublicState {
     parameter_publications: u64,
     last_refusal: Option<String>,
     last_decision: Option<String>,
+    /// The mark bins in force and their accumulated evidence (`MarkBins`),
+    /// as the last adopted fit left them.
+    mark_bins: MarkBins,
 }
 
 #[derive(Serialize)]
@@ -593,13 +696,15 @@ pub(super) struct FitJob {
     window_evicted_records: u64,
     cut: CoreWatermark,
     last_run_serial: Option<u64>,
+    mark_bins: MarkBins,
+    mark_forgetting_per_second: f64,
 }
 
 impl FitJob {
     pub(super) fn run(self) -> Result<Scored> {
         fit(
             &self.policy, &self.contract, &self.instrument, self.runs, self.window_evicted_records,
-            self.cut, self.last_run_serial,
+            self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second,
         )
     }
 }
@@ -998,6 +1103,12 @@ impl PublicState {
             window_evicted_records: self.window_evicted,
             cut,
             last_run_serial,
+            mark_bins: self.mark_bins.clone(),
+            // The mark law's forgetting rate the online estimator learned,
+            // the rate the bins' evidence ages at (0 before one exists).
+            mark_forgetting_per_second: self.trainer.as_ref()
+                .and_then(|(trainer, _)| trainer.score.filter.stats.estimator.as_ref())
+                .map_or(0.0, |estimator| estimator.forgetting.rate),
         })
     }
 
@@ -1038,6 +1149,9 @@ impl PublicState {
             "published warmup law {} fitted through record {}; its prospective trial runs",
             candidate.parameters_sha256, candidate.trained_through.sequence
         ));
+        if let CandidateEvidence::Warmup(warmup) = &candidate.evidence {
+            next.mark_bins = warmup.mark_bins.clone();
+        }
         next.incumbent = Some(Incumbent { candidate });
         next.trainer = Some((trainer, learned));
         // This state's gate refuses whatever the observing state's refused,
@@ -1640,14 +1754,17 @@ fn fit(
     window_evicted_records: u64,
     cut: CoreWatermark,
     last_run_serial: Option<u64>,
+    mark_bins: &MarkBins,
+    mark_forgetting_per_second: f64,
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
     let window_sha256 =
         mm_core::joint::controller::fingerprint(&(WINDOW_FORMAT, policy.time_origin_ns, &runs))?;
+    let mark_bins = mark_bins.select(&runs, mark_forgetting_per_second)?;
     let fitted = fit_public_market(
         &runs,
         last_run_serial.is_some(),
-        &policy.schema.trade_lots,
+        &mark_bins.edges,
         policy.execution_latency_seconds,
     )?;
     let mut fit = fitted.fit;
@@ -1682,6 +1799,7 @@ fn fit(
             train_events: fit.train_events,
             poisson_rates: fit.poisson_rates,
             note: fit.note,
+            mark_bins,
         }),
     };
     let filter = match fitted.seed {
