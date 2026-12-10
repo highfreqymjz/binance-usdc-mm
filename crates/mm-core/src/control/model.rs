@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 53;
+pub const MODEL_SCHEMA_VERSION: u32 = 54;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -1273,23 +1273,85 @@ pub struct ConfirmationLatencyLaw {
     /// the remainder plus one timeout. None without a base law, or when no
     /// round trip of the channel came within the timeout (no bound).
     pub answered_tail_seconds: [Option<f64>; 3],
+    /// Post, Cancel, Amend: the phase breakpoints the production law reads
+    /// (`kernel::phases::PhaseLaw::of`); None is every retained point of
+    /// `answered`. The law's own nested breakpoints (`phase_family`) at the
+    /// phase count chosen by prospective evidence and resource
+    /// (`select_phase_count`), never a fixed count (final design §2).
+    pub phase_breakpoints: [Option<Vec<f64>>; 3],
+    /// Post, Cancel, Amend: the evidence of that choice, None before a
+    /// selection scored any sample.
+    pub phase_selection: [Option<PhaseSelection>; 3],
+    /// The command clock (ns) of the latest matured command the law was
+    /// formed from: commands matured after it are prospective for this law.
+    pub formed_through_ns: u64,
+}
+
+/// The evidence of one phase-count choice (`select_phase_count`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseSelection {
+    /// The breakpoint count chosen.
+    pub phases: usize,
+    /// The prospective commands scored.
+    pub samples: u64,
+    /// The log score gain of the last change over the count it replaced,
+    /// and its standard error (0, 0 when the count in force stood).
+    pub gain: f64,
+    pub standard_error: f64,
 }
 
 impl ConfirmationLatencyLaw {
-    /// The phase breakpoints of `operation` chosen by prospective evidence
-    /// and resource (`kernel::phases::PhaseLaw::select`): among
-    /// `candidates` (increasing retained times ending at the last; None is
-    /// every retained point), the one whose phase law gives the highest log
-    /// score to `samples` matured after this law was formed — (age in s of
-    /// the observed answer, outcome 0 applied / 1 terminated / 2 rejected)
-    /// or (age reached, None) for a command censored unanswered — within
-    /// `work`. Returns the chosen breakpoints and their score.
-    pub fn select_phase_breakpoints(
-        &self, operation: CommandOperation, candidates: &[Option<Vec<f64>>], samples: &[(f64, Option<usize>)],
+    /// The production phase breakpoints of `operation` (None: every
+    /// retained point).
+    pub fn phase_breakpoints(&self, operation: CommandOperation) -> Option<&[f64]> {
+        self.phase_breakpoints[Self::index(operation)].as_deref()
+    }
+
+    /// The breakpoints of `operation` for every phase count, nested and
+    /// decided by the law's own formation data
+    /// (`kernel::phases::PhaseLaw::nested_breakpoints`): element k − 1 holds
+    /// k breakpoints.
+    pub fn phase_family(
+        &self, operation: CommandOperation, work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<Vec<Vec<f64>>> {
+        crate::control::kernel::phases::PhaseLaw::nested_breakpoints(self, operation, work)
+    }
+
+    /// The published breakpoints of `operation` at `phases` breakpoints (at
+    /// most every retained point, which is None).
+    pub fn breakpoints_at(
+        &self, operation: CommandOperation, phases: usize, work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<Option<Vec<f64>>> {
+        let retained = self.answered[Self::index(operation)].len();
+        if phases == 0 || phases >= retained {
+            return Ok(None);
+        }
+        Ok(self.phase_family(operation, work)?.get(phases - 1).cloned())
+    }
+
+    /// The breakpoint count this law publishes for `operation`.
+    pub fn phase_count(&self, operation: CommandOperation) -> usize {
+        self.phase_breakpoints(operation).map_or(self.answered[Self::index(operation)].len(), <[f64]>::len)
+    }
+
+    /// The phase count of `operation` that predicts `samples` — (age in s
+    /// of the observed answer, outcome 0 applied / 1 terminated / 2
+    /// rejected) or (age reached, None) for a censored command, matured
+    /// after this law was formed — best among the law's nested family
+    /// (`phase_family`), against the count it publishes: another count
+    /// replaces it only by a log score gain beyond its standard error
+    /// (`kernel::phases::PhaseLaw::select`), within `work`. Returns the
+    /// chosen count, the gain and its standard error.
+    pub fn select_phase_count(
+        &self, operation: CommandOperation, samples: &[(f64, Option<usize>)],
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(Vec<f64>, f64)> {
-        let (law, score) = crate::control::kernel::phases::PhaseLaw::select(self, operation, candidates, samples, work)?;
-        Ok((law.breakpoints, score))
+    ) -> Result<(usize, f64, f64)> {
+        let family = self.phase_family(operation, work)?;
+        let candidates: Vec<Option<Vec<f64>>> = family.into_iter().map(Some).collect();
+        let incumbent = self.phase_count(operation).clamp(1, candidates.len()) - 1;
+        let (chosen, gain, error) = crate::control::kernel::phases::PhaseLaw::select(self, operation, &candidates, incumbent, samples, work)?;
+        Ok((chosen + 1, gain, error))
     }
 
     /// sup |published − full-sample law| of Post, Cancel, Amend and the
@@ -1372,6 +1434,21 @@ impl ConfirmationLatencyLaw {
         }
         if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {
             return Err("command settlement tail is not a time".into());
+        }
+        if self.phase_selection.iter().flatten().any(|selection| !(selection.phases > 0
+            && selection.gain.is_finite() && selection.gain >= 0.0
+            && selection.standard_error.is_finite() && selection.standard_error >= 0.0))
+        {
+            return Err("phase selection evidence is not a count and a score gain".into());
+        }
+                for (breakpoints, points) in self.phase_breakpoints.iter().zip(&self.answered) {
+            if let Some(times) = breakpoints
+                && (times.windows(2).any(|pair| pair[0] >= pair[1])
+                    || times.iter().any(|time| !points.iter().any(|point| point.seconds == *time))
+                    || times.last() != points.last().map(|point| &point.seconds))
+            {
+                return Err("phase breakpoints must be increasing retained times ending at the last".into());
+            }
         }
         Ok(())
     }

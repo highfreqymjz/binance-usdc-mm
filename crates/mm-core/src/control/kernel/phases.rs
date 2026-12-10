@@ -259,8 +259,14 @@ impl PhaseLaw {
     /// The answer is the exchange's reply as the law defines it (send to
     /// receipt): an effect seen earlier is a different observation and is
     /// never scored as the answer.
+    #[cfg(test)]
     pub(crate) fn log_score(&self, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<f64> {
-        let mut score = 0.0;
+        Ok(self.sample_scores(samples, work)?.iter().sum())
+    }
+
+    /// The log score of each of `samples` (`log_score`).
+    fn sample_scores(&self, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<Vec<f64>> {
+        let mut scores = Vec::with_capacity(samples.len());
         for &(age, outcome) in samples {
             let value = if age == 0.0 {
                 match outcome {
@@ -278,42 +284,119 @@ impl PhaseLaw {
             if !(value > 0.0) {
                 return Err("Unknown: a matured command sample has zero probability under the phase law".into());
             }
-            score += value.ln();
+            scores.push(value.ln());
+        }
+        Ok(scores)
+    }
+
+    /// The weighted log score of the law's own formation data under this
+    /// phase law: each retained point's added answered mass m at the mean
+    /// time c̄ of that mass, scored as an answer (any outcome) at c̄,
+    /// Σ m ln[(1 − Σ immediate) e₁exp(c̄D₀)(Σ_y D_y)1] (an atom at 0: m ln Σ
+    /// immediate).
+    fn formation_score(&self, atoms: &[(f64, f64)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<f64> {
+        let mut score = 0.0;
+        for &(time, mass) in atoms {
+            let value = if time == 0.0 {
+                self.immediate.iter().sum::<f64>()
+            } else {
+                let mut posterior = self.unanswered_posterior(time, work)?;
+                let rates: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum()).collect();
+                posterior.survival * posterior.condition(&rates)?
+            };
+            if !(value > 0.0) {
+                return Err("command phase law gives no density to its own formation mass".into());
+            }
+            score += mass * value.ln();
         }
         Ok(score)
     }
 
-    /// The phase breakpoints with the highest prospective log score
-    /// (`log_score` on samples matured after the law was formed) among
-    /// `candidates` (each a valid argument of `PhaseLaw::of`; None is every
-    /// retained point). Candidates are tried in increasing phase count; a
-    /// candidate the work budget cannot score ends the search with the best
-    /// scored so far, and equal scores keep the fewer phases. The number of
-    /// phases is thus chosen by predictive evidence and resource, never
-    /// fixed.
+    /// The breakpoints of `operation` for every phase count the data allow,
+    /// nested and decided by the law's own formation data: from every
+    /// retained point, the adjacent intervals whose merge loses the least
+    /// formation score (`formation_score`) merge first, one at a time, down
+    /// to one breakpoint (the last, which every law keeps). Element k − 1
+    /// holds k breakpoints. No phase count or spacing is chosen in advance.
+    pub(crate) fn nested_breakpoints(
+        law: &ConfirmationLatencyLaw, operation: CommandOperation, work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<Vec<Vec<f64>>> {
+        let points = &law.answered[index(operation)];
+        let mut held = 0.0;
+        let atoms: Vec<(f64, f64)> = points.iter().filter_map(|point| {
+            let mass = (point.point - held).max(0.0);
+            held = held.max(point.point);
+            (mass > 0.0).then_some((point.mean_seconds, mass))
+        }).collect();
+        let mut current: Vec<f64> = points.iter().map(|point| point.seconds).collect();
+        if current.is_empty() {
+            return Err("Unknown: the command has no resolution clock".into());
+        }
+        let mut family = vec![current.clone()];
+        while current.len() > 1 {
+            let mut best: Option<(f64, Vec<f64>)> = None;
+            for removed in 0..current.len() - 1 {
+                let mut candidate = current.clone();
+                candidate.remove(removed);
+                let Ok(phases) = Self::of(law, operation, Some(&candidate)) else { continue };
+                let score = phases.formation_score(&atoms, work)?;
+                if best.as_ref().is_none_or(|(top, _)| score > *top) {
+                    best = Some((score, candidate));
+                }
+            }
+            let Some((_, merged)) = best else { break };
+            current = merged;
+            family.push(current.clone());
+        }
+        family.reverse();
+        Ok(family)
+    }
+
+    /// The candidate (`candidates`, each a valid argument of `PhaseLaw::of`)
+    /// that predicts `samples` best — commands matured after the law was
+    /// formed — against the `incumbent` candidate: another replaces the
+    /// current choice only when its log score gain on the same samples,
+    /// Σ d_j, exceeds the standard error of that sum, √(n/(n − 1) Σ (d_j −
+    /// d̄)²) (an indistinguishable gain changes nothing). Candidates are
+    /// scored from the fewest phases up; one the work budget cannot score
+    /// ends the search with the choice so far. Returns the chosen index,
+    /// the gain of the last replacement over the choice it replaced, and its
+    /// standard error (0, 0 when the incumbent stands).
     pub(crate) fn select(
         law: &ConfirmationLatencyLaw, operation: CommandOperation, candidates: &[Option<Vec<f64>>],
-        samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(Self, f64)> {
-        let mut laws = Vec::new();
-        for candidate in candidates {
-            laws.push(Self::of(law, operation, candidate.as_deref())?);
-        }
-        laws.sort_by_key(|phases| phases.phases.len());
-        let mut best: Option<(Self, f64)> = None;
-        for phases in laws {
-            let refused = work.refusals();
-            let score = match phases.log_score(samples, work) {
-                Ok(score) => score,
-                // The budget cannot score a larger law: keep the best so far.
-                Err(_) if best.is_some() && work.refused_since(refused) => { work.recovered(); break },
-                Err(reason) => return Err(reason),
-            };
-            if best.as_ref().is_none_or(|(_, top)| score > *top) {
-                best = Some((phases, score));
+        incumbent: usize, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<(usize, f64, f64)> {
+        let base = Self::of(law, operation, candidates.get(incumbent).ok_or("no incumbent phase candidate")?.as_deref())?;
+        let mut best = (incumbent, base.sample_scores(samples, work)?);
+        let (mut gain, mut standard_error) = (0.0, 0.0);
+        let mut order: Vec<(usize, Self)> = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            if index != incumbent {
+                order.push((index, Self::of(law, operation, candidate.as_deref())?));
             }
         }
-        best.ok_or_else(|| "Unknown: no phase law could be scored within the work budget".into())
+        order.sort_by_key(|(_, phases)| phases.phases.len());
+        for (index, phases) in order {
+            let refused = work.refusals();
+            let scores = match phases.sample_scores(samples, work) {
+                Ok(scores) => scores,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
+                Err(reason) => return Err(reason),
+            };
+            let differences: Vec<f64> = scores.iter().zip(&best.1).map(|(new, old)| new - old).collect();
+            let n = differences.len() as f64;
+            let sum: f64 = differences.iter().sum();
+            if differences.len() < 2 || !(sum > 0.0) {
+                continue;
+            }
+            let mean = sum / n;
+            let error = (n / (n - 1.0) * differences.iter().map(|d| (d - mean).powi(2)).sum::<f64>()).sqrt();
+            if sum > error {
+                (gain, standard_error) = (sum, error);
+                best = (index, scores);
+            }
+        }
+        Ok((best.0, gain, standard_error))
     }
 }
 
@@ -408,6 +491,29 @@ mod tests {
         assert!((phase.answer[2] / (phase.answer[0] + phase.answer[2]) - 0.25).abs() < 1e-15);
     }
 
+    /// The family holds every breakpoint count from one to all retained
+    /// points, each a subset of the next (merges are nested), each ending
+    /// at the last retained time and a valid argument of `PhaseLaw::of`;
+    /// a count is laid back onto the law it came from.
+    #[test]
+    fn the_phase_family_is_nested_down_to_one_breakpoint() {
+        let times = [0.01, 0.02, 0.03, 0.04, 0.05];
+        let points = times.iter().enumerate().map(|(i, &t)| point(t, 0.2 * (i + 1) as f64, 0.8 * t)).collect();
+        let law = law(points, Some(0.06), 0.0);
+        let family = law.phase_family(CommandOperation::Post, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(family.len(), times.len());
+        for (k, breakpoints) in family.iter().enumerate() {
+            assert_eq!(breakpoints.len(), k + 1);
+            assert_eq!(breakpoints.last(), Some(&0.05));
+            assert!(PhaseLaw::of(&law, CommandOperation::Post, Some(breakpoints)).is_ok());
+            if let Some(finer) = family.get(k + 1) {
+                assert!(breakpoints.iter().all(|time| finer.contains(time)));
+            }
+        }
+        assert_eq!(law.breakpoints_at(CommandOperation::Post, 2, &mut usize::MAX.clone()).unwrap(), Some(family[1].clone()));
+        assert_eq!(law.breakpoints_at(CommandOperation::Post, 5, &mut usize::MAX.clone()).unwrap(), None);
+    }
+
     /// Coarser breakpoints merge masses and means exactly; the answered
     /// probability over the merged span equals the product form of the fine
     /// phases.
@@ -477,19 +583,24 @@ mod tests {
         assert!(first_only.condition(&phases.answer_rates(2).unwrap()).is_err());
     }
 
-    /// The selected phase count maximizes the prospective score: answers
-    /// that cluster at the first retained time favour the fine law.
+    /// Answers that cluster at the first retained time favour the fine law
+    /// over the coarse incumbent by more than the gain's standard error;
+    /// the coarse law, as incumbent, is kept against itself.
     #[test]
     fn the_phase_count_follows_the_prospective_score() {
         let points = vec![point(0.01, 0.5, 0.009), point(0.02, 0.6, 0.015), point(0.05, 1.0, 0.03)];
         let law = law(points, None, 0.0);
         let samples: Vec<(f64, Option<usize>)> = (0..20).map(|i| (0.008 + 0.0001 * i as f64, Some(0))).collect();
         let candidates = [Some(vec![0.05]), None];
-        let (chosen, score) = PhaseLaw::select(&law, CommandOperation::Post, &candidates, &samples, &mut usize::MAX.clone()).unwrap();
+        let (index, gain, standard_error) = PhaseLaw::select(&law, CommandOperation::Post, &candidates, 0, &samples, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(index, 1);
+        assert!(gain > standard_error);
+        let fine = PhaseLaw::of(&law, CommandOperation::Post, None).unwrap().log_score(&samples, &mut usize::MAX.clone()).unwrap();
         let coarse = PhaseLaw::of(&law, CommandOperation::Post, Some(&[0.05])).unwrap()
             .log_score(&samples, &mut usize::MAX.clone()).unwrap();
-        assert!(score >= coarse);
-        assert_eq!(chosen.phases.len(), 3);
+        assert!((fine - coarse - gain).abs() < 1e-9);
+        let (kept, gain, _) = PhaseLaw::select(&law, CommandOperation::Post, &[Some(vec![0.05])], 0, &samples, &mut usize::MAX.clone()).unwrap();
+        assert_eq!((kept, gain), (0, 0.0));
     }
 
     #[test]
