@@ -146,6 +146,11 @@ pub(crate) fn materialize(observed: &Observable, plan: &[RelativeCommand], tick_
             }
             RelativeCommand::Amend { improve_ticks, lots, .. } => {
                 let order = observed.orders[side].ok_or("a reference Amend with no order")?;
+                // An amendment requests a working order: zero lots is no
+                // order (a Cancel removes one), exactly as for a Post.
+                if lots == 0 {
+                    return Err("a reference Amend to zero lots".into());
+                }
                 PendingCommand {
                     id: REFERENCE_COMMAND_IDS[side],
                     kind: CommandKind::Amend { previous_generation: order.key.generation },

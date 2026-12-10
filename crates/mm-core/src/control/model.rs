@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 55;
+pub const MODEL_SCHEMA_VERSION: u32 = 56;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -93,52 +93,50 @@ pub struct MarketQualification {
     pub scored_through: Watermark,
 }
 
-/// A deterministic bound on the expected memory of omitted prehistory, on
-/// the model's receipt clock.
-/// Each entry bounds every source channel for that decay under the declared
-/// stationary subcritical Hawkes assumption.
+/// How the memory of prehistory omitted before a formation cut starts. Its
+/// realization is random and unobserved: only its expectation enters, as an
+/// initial condition (`MarketState::omitted_prehistory_from_ns`), never as a
+/// deterministic bound on the realized memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MemoryResidualMethod {
-    /// The stationary subcritical law's expected memory, rounded outward.
-    StationarySubcriticalHawkesExpectation,
+pub enum PrehistoryInitialization {
+    /// The stationary conditional mean of the subcritical law at the
+    /// covariates first observed after the cut
+    /// (`Parameters::stationary_mean_memory`), decayed from the cut.
+    StationaryConditionalMean,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MemoryInitializationBound {
+pub struct PrehistoryCut {
     pub evidence_sha256: String,
-    /// Parameter identity used for the stationary process dominating the
-    /// omitted prehistory. A reused bound keeps its original assumption.
+    /// Parameter identity whose stationary conditional mean initializes the
+    /// omitted prehistory. A reused cut keeps its original parameters.
     pub assumption_parameters_sha256: String,
     pub through: Watermark,
     pub formed_from_ns: u64,
     pub formed_through_ns: u64,
-    pub upper_by_decay: Vec<f64>,
-    pub method: MemoryResidualMethod,
+    pub method: PrehistoryInitialization,
 }
-impl MemoryInitializationBound {
+impl PrehistoryCut {
     pub fn validate(&self) -> Result<()> {
         self.through.validate()?;
         if !is_sha256(&self.evidence_sha256)
             || !is_sha256(&self.assumption_parameters_sha256)
             || self.formed_from_ns > self.formed_through_ns
-            || self.upper_by_decay.is_empty()
-            || self.upper_by_decay.iter().any(|bound| !bound.is_finite() || *bound < 0.0)
         {
-            return Err("invalid initial market memory bound evidence".into());
+            return Err("invalid market prehistory cut evidence".into());
         }
         let expected = crate::joint::controller::fingerprint(&(
-            "memory-residual-bound-v4",
+            "market-prehistory-cut-v5",
             self.method,
             &self.assumption_parameters_sha256,
             &self.through,
             self.formed_from_ns,
             self.formed_through_ns,
-            &self.upper_by_decay,
         ))?;
         if expected != self.evidence_sha256 {
-            return Err("initial market memory bound digest mismatch".into());
+            return Err("market prehistory cut digest mismatch".into());
         }
         Ok(())
     }
@@ -212,7 +210,7 @@ pub struct MarketLaw {
     pub qualification: Option<MarketQualification>,
     pub memory_initialization: Option<MarketMemoryInitialization>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_initialization_bound: Option<MemoryInitializationBound>,
+    pub prehistory_cut: Option<PrehistoryCut>,
 }
 
 /// One observed market condition and the covered seconds spent there.
@@ -378,11 +376,8 @@ impl MarketLaw {
                 self.time_origin_ns,
             )?;
         }
-        if let Some(bound) = &self.memory_initialization_bound {
-            bound.validate()?;
-            if bound.upper_by_decay.len() != self.parameters.beta.len() {
-                return Err("initial memory bound does not match the market law".into());
-            }
+        if let Some(cut) = &self.prehistory_cut {
+            cut.validate()?;
         }
         if self.parameters.channels[0].weights.len() != self.features.len()
             || self.features.len() != MARKET_COVARIATES + 1
@@ -432,35 +427,21 @@ impl MarketLaw {
         model_time(self.time_origin_ns, at_ns)
     }
 
-    /// Upper residual in each decay coordinate at this cut. The memory was
-    /// formed from rest, so omitted history contributes only nonnegative mass.
-    pub fn memory_error_at(&self, formed_ns: Option<u64>, now_ns: u64) -> Result<Vec<f64>> {
-        let p = &self.parameters;
+    /// Whether the market memory formed at `formed_ns` has its prehistory
+    /// cut evidence and `now_ns` is a valid cut after it: the omitted
+    /// prehistory then starts at its stationary conditional mean
+    /// (`PrehistoryInitialization`).
+    pub fn prehistory_cut_at(&self, formed_ns: Option<u64>, now_ns: u64) -> Result<()> {
         let formed_ns = formed_ns.ok_or("market memory formation cut is unknown")?;
-        let proof = self.memory_initialization_bound.as_ref()
-            .filter(|proof| (proof.formed_from_ns..=proof.formed_through_ns).contains(&formed_ns))
-            .ok_or("market memory has no absolute initialization bound at its formation cut")?;
+        self.prehistory_cut.as_ref()
+            .filter(|cut| (cut.formed_from_ns..=cut.formed_through_ns).contains(&formed_ns))
+            .ok_or("market memory has no prehistory cut at its formation cut")?;
         if now_ns < formed_ns {
             return Err("decision precedes market memory formation".into());
         }
         self.model_time(now_ns)?;
         self.model_time(formed_ns)?;
-        let age_ns = now_ns.checked_sub(formed_ns)
-            .ok_or("decision precedes market memory formation")?;
-        let age = if age_ns == 0 {
-            Interval::point(0.0)
-        } else {
-            // Enclose division rounding so the residual bound stays conservative.
-            let seconds = age_ns as f64 / 1e9;
-            Interval::new(seconds.next_down().max(0.0), seconds.next_up())?
-        };
-        proof.upper_by_decay.iter().zip(&p.beta).map(|(&bound, &beta)| {
-            if bound == 0.0 || now_ns == formed_ns {
-                return Ok(bound);
-            }
-            let decay = age.scale(-beta)?.exp()?.probability()?;
-            Ok(decay.scale(bound)?.upper.min(bound))
-        }).collect()
+        Ok(())
     }
 }
 
@@ -505,7 +486,7 @@ mod memory_tests {
     }
 
     #[test]
-    fn memory_residual_bound_is_formation_cut_scoped() -> Result<()> {
+    fn prehistory_cut_is_formation_cut_scoped() -> Result<()> {
         let origin = 1_000_000_000;
         let formed = origin + 1_000_000_000;
         let parameters_sha256 = "1".repeat(64);
@@ -540,34 +521,32 @@ mod memory_tests {
             trained_through: Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
             qualification: None,
             memory_initialization: None,
-            memory_initialization_bound: None,
+            prehistory_cut: None,
         };
         law.validate()?;
         let late = formed + 60_000_000_000;
-        assert!(law.memory_error_at(Some(formed), late).is_err());
+        assert!(law.prehistory_cut_at(Some(formed), late).is_err());
 
-        let mut proof = MemoryInitializationBound {
+        let mut proof = PrehistoryCut {
             evidence_sha256: "4".repeat(64),
             assumption_parameters_sha256: parameters_sha256.clone(),
             through: Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
             formed_from_ns: formed,
             formed_through_ns: formed,
-            upper_by_decay: vec![2.0, 4.0],
-            method: MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
+            method: PrehistoryInitialization::StationaryConditionalMean,
         };
         proof.evidence_sha256 = crate::joint::controller::fingerprint(&(
-            "memory-residual-bound-v4",
+            "market-prehistory-cut-v5",
             proof.method,
             &proof.assumption_parameters_sha256,
             &proof.through,
             proof.formed_from_ns,
             proof.formed_through_ns,
-            &proof.upper_by_decay,
         ))?;
-        law.memory_initialization_bound = Some(proof);
+        law.prehistory_cut = Some(proof);
         law.validate()?;
-        assert!(law.memory_error_at(Some(formed + 1), late).is_err());
-        assert_eq!(law.memory_error_at(Some(formed), formed)?, vec![2.0, 4.0]);
+        assert!(law.prehistory_cut_at(Some(formed + 1), late).is_err());
+        law.prehistory_cut_at(Some(formed), formed)?;
 
         Ok(())
     }
@@ -1814,7 +1793,7 @@ impl Model {
         {
             return Err("model evidence follows its publication cut".into());
         }
-        if self.market.memory_initialization_bound.as_ref().is_some_and(|bound| {
+        if self.market.prehistory_cut.as_ref().is_some_and(|bound| {
             !self.built_through.covers(&bound.through)
         }) {
             return Err("model residual bound follows its publication cut".into());
@@ -1899,7 +1878,7 @@ impl Model {
             trained_through: through.clone(),
             qualification: None,
             memory_initialization: None,
-            memory_initialization_bound: None,
+            prehistory_cut: None,
         };
         let execution = ExecutionLaw {
             service: ConditionalServiceLaw::default(),

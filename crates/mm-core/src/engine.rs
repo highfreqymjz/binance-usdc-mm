@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 199;
+pub const STATE_VERSION: u32 = 200;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -574,6 +574,10 @@ pub struct CarriedMemory {
     pub formed_ns: u64,
     pub trades: u64,
     pub last_trade_receive_ns: Option<u64>,
+    /// The omitted prehistory's cut while its mean is not yet in `h`
+    /// (`MarketState::omitted_prehistory_from_ns`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_prehistory_from_ns: Option<u64>,
 }
 impl CarriedMemory {
     /// Whether `law` shares the basis the memory was formed under.
@@ -6034,7 +6038,7 @@ impl State {
         }
         self.check_maker_commitment(intent, now_ns)?;
         let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
-        model.market.memory_error_at(self.model_since_ns, now_ns)?;
+        model.market.prehistory_cut_at(self.model_since_ns, now_ns)?;
         self.check_maker_send_risk(action, now_ns)?;
         let mut safety = self.safety.clone();
         safety.tick(now_ns / 1_000_000)?;
@@ -8108,6 +8112,7 @@ impl State {
                     )?;
                     market.trades = carried.trades;
                     market.last_trade_receive_ns = carried.last_trade_receive_ns;
+                    market.omitted_prehistory_from_ns = carried.omitted_prehistory_from_ns;
                     formed_ns = carried.formed_ns.min(*now_ns);
                 } else if let Some(initial) = model.market.memory_initialization.as_ref() {
                     // The Learner formed this memory at an earlier committed
@@ -8138,16 +8143,22 @@ impl State {
                         market.observe_trade(&model.market, trade, lot)?;
                     }
                     market.advance(&model.market, *now_ns)?;
-                    formed_ns = model.market.memory_initialization_bound.as_ref()
+                    formed_ns = model.market.prehistory_cut.as_ref()
                         .filter(|bound| bound.formed_from_ns <= initial.formed_ns)
                         .map_or(initial.formed_ns, |bound| bound.formed_from_ns);
-                } else if let Some(bound) = model.market.memory_initialization_bound.as_ref()
+                    // The reconstruction is exact from its first retained
+                    // trade; history before the cut starts at its mean.
+                    market.omitted_prehistory_from_ns = model.market.prehistory_cut.as_ref()
+                        .map(|cut| cut.formed_from_ns.min(initial.formed_ns));
+                } else if let Some(bound) = model.market.prehistory_cut.as_ref()
                     && bound.formed_from_ns <= *now_ns
                     && let Some((_, later)) = memory_cut.and_then(|cut| self.public_trade_bridge.since(cut))
                 {
-                    // No recoverable history before the cut: the memory starts
-                    // from rest there under the bound's residual, and the
-                    // trades applied since excite it.
+                    // No recoverable history before the cut: the observed
+                    // memory starts from rest there, the trades applied since
+                    // excite it, and the omitted prehistory starts at its
+                    // stationary conditional mean (`MarketState::
+                    // omitted_prehistory_from_ns`).
                     market.memory = crate::joint::hawkes::Memory::empty(
                         &model.market.parameters,
                         model.model_time(bound.formed_from_ns)?,
@@ -8157,6 +8168,7 @@ impl State {
                     }
                     market.advance(&model.market, *now_ns)?;
                     formed_ns = bound.formed_from_ns;
+                    market.omitted_prehistory_from_ns = Some(bound.formed_from_ns);
                 }
                 self.public_trade_bridge.restart(self.sequence.saturating_add(1), None);
                 self.model_epoch = self
@@ -8298,6 +8310,7 @@ impl State {
                             formed_ns,
                             trades: market.trades,
                             last_trade_receive_ns: market.last_trade_receive_ns,
+                            omitted_prehistory_from_ns: market.omitted_prehistory_from_ns,
                         })
                     }
                     _ => None,
@@ -10043,7 +10056,7 @@ pub fn model_publication_cuts(model: &Model) -> Vec<&crate::control::model::Wate
     if let Some(initialization) = &model.market.memory_initialization {
         cuts.push(&initialization.through);
     }
-    if let Some(bound) = &model.market.memory_initialization_bound {
+    if let Some(bound) = &model.market.prehistory_cut {
         cuts.push(&bound.through);
     }
     cuts
@@ -10216,7 +10229,7 @@ fn check_decision_cut(
 fn installation_memory_watermark(event: &Event) -> Option<(&crate::control::model::Watermark, Option<u64>)> {
     let Event::InstallModel { model, memory_cut, .. } = event else { return None };
     model.market.memory_initialization.as_ref().map(|initial| &initial.through)
-        .or_else(|| model.market.memory_initialization_bound.as_ref().map(|bound| &bound.through))
+        .or_else(|| model.market.prehistory_cut.as_ref().map(|bound| &bound.through))
         .map(|through| (through, *memory_cut))
 }
 

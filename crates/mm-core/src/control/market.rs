@@ -26,6 +26,15 @@ pub struct MarketState {
     pub last_trade_receive_ns: Option<u64>,
     /// Aggregate trades excited since the state was formed.
     pub trades: u64,
+    /// The cut before which public history was omitted, while its memory
+    /// is not yet initialized: the omitted prehistory's expectation is the
+    /// law's stationary conditional mean at the covariates, which exist
+    /// only once the book is observed. The first observation adds that
+    /// mean, decayed from this cut, to the memory and clears it
+    /// (`model::PrehistoryInitialization`). None: nothing omitted, or
+    /// already initialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_prehistory_from_ns: Option<u64>,
 }
 impl MarketState {
     /// A state formed at `now_ns` from rest: the memory is empty until real
@@ -40,7 +49,33 @@ impl MarketState {
             degraded: Some("market covariates not yet observed".into()),
             last_trade_receive_ns: None,
             trades: 0,
+            omitted_prehistory_from_ns: None,
         })
+    }
+
+    /// Add the omitted prehistory's expectation once the covariates exist:
+    /// E[h_jk] at the cut (`Parameters::stationary_mean_memory`), decayed by
+    /// e^{−β_k(t − t_cut)} to the memory's time t. Excitation is linear in
+    /// h, so the expectation of the memory given the observed trades and
+    /// an omitted stationary prehistory is the observed memory plus this
+    /// decayed mean.
+    fn initialize_prehistory(&mut self, law: &MarketLaw) -> Result<()> {
+        let Some(cut_ns) = self.omitted_prehistory_from_ns else { return Ok(()) };
+        let cut = law.model_time(cut_ns)?;
+        if cut > self.memory.time {
+            return Err("omitted prehistory cut follows the market memory".into());
+        }
+        let mean = law.parameters.stationary_mean_memory(&self.features)?;
+        let elapsed = self.memory.time - cut;
+        let mut h = self.memory.h.clone();
+        for (channel, means) in h.iter_mut().zip(&mean) {
+            for ((value, mean), beta) in channel.iter_mut().zip(means).zip(&law.parameters.beta) {
+                *value += mean * (-beta * elapsed).exp();
+            }
+        }
+        self.memory = Memory::from_state(&law.parameters, self.memory.time, h)?;
+        self.omitted_prehistory_from_ns = None;
+        Ok(())
     }
     /// Advance the memory's decay to `now_ns` without an event.
     pub fn advance(&mut self, law: &MarketLaw, now_ns: u64) -> Result<()> {
@@ -117,6 +152,7 @@ impl MarketState {
             }
         }
         self.features = features;
+        self.initialize_prehistory(law)?;
         self.degraded = None;
         Ok(frontier)
     }

@@ -47,7 +47,7 @@ use super::generator::{Coupling, JointRows, Representatives, RowStatus, TiltCoup
 use super::generator::Counting;
 use crate::Result;
 use crate::control::inventory::{SolverWork, reserve_solver_items};
-use crate::control::value::{PoissonTails, poisson_pmf};
+use crate::control::value::PoissonTails;
 
 const EPS: f64 = f64::EPSILON;
 
@@ -260,7 +260,7 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     let mut m = 0u64;
     loop {
         let tail = tails.advance()?;
-        let (p, p_relative) = poisson_pmf(m, x);
+        let (p, p_relative) = tails.pmf(m);
         let at_least = tail.survival + tail.survival_error + p * (1.0 + p_relative);
         let (nu, nw, nfu, nfw) = (sup(&u, &available), sup(&w, &available), sup(&fu, &available), sup(&fw, &available));
         let value_tail = at_least * nu + nfu * tail.m1_upper() / lambda;
@@ -479,7 +479,7 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
     let mut m = 0u64;
     loop {
         let tail = tails.advance()?;
-        let (p, p_relative) = poisson_pmf(m, x);
+        let (p, p_relative) = tails.pmf(m);
         let at_least = tail.survival + tail.survival_error + p * (1.0 + p_relative);
         let (m1, m2) = (tail.m1_upper(), tail.m2_upper());
         let nu = sup(&u, &available);

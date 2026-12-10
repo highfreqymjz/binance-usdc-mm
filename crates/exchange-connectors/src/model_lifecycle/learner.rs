@@ -19,7 +19,7 @@ use mm_core::{
         model::{
             ExecutionEvidence, ExecutionLaw,
             MarketFeature, MarketLaw, MarketQualification,
-            MarketMemoryInitialization, MemoryInitializationBound, MemoryResidualMethod,
+            MarketMemoryInitialization, PrehistoryCut, PrehistoryInitialization,
             Model, Watermark,
         },
         reward::{EconomicPrice, OperatingConstraints, booked_money},
@@ -5377,68 +5377,39 @@ fn market_law(
         },
         qualification,
         memory_initialization: None,
-        memory_initialization_bound: None,
+        prehistory_cut: None,
     }
 }
 
-/// The omitted prehistory's memory under the stationary subcritical law:
-/// a deterministic upper bound on its expectation, coordinate by coordinate
-/// (the stationary rate times the decays it feeds), with every operation
-/// rounded outward. No confidence level divides it: it is the expected
-/// residual the release carries, not a tail bound.
-fn stationary_memory_bound(
+/// The cut before which public history is omitted: the memory's omitted
+/// prehistory starts there at the law's stationary conditional mean
+/// (`PrehistoryInitialization`), added when the epoch first observes its
+/// covariates. No bound on the realized prehistory is claimed.
+fn prehistory_cut(
     law: &MarketLaw,
     through: &Watermark,
     formed_ns: u64,
-) -> Result<MemoryInitializationBound> {
+) -> Result<PrehistoryCut> {
+    // The mean exists only for a subcritical law: refuse here rather than
+    // at installation.
     let branching = law.parameters.integrated()?;
-    let (rho, witness) = mm_core::joint::numeric::stability_certificate(
-        &branching, 0.0, 10_000,
-    )?;
-    // The baseline's supremum over the covariate domain, not its cap.
-    let baseline_scale = law.parameters.channels.iter().zip(&witness)
-        .map(|(channel, weight)| Ok((channel.baseline_supremum()? / weight).next_up()))
-        .collect::<Result<Vec<f64>>>()?.into_iter()
-        .fold(0.0f64, f64::max);
-    let witness_mass = witness.iter().try_fold(0.0f64, |sum, weight| {
-        let total = (sum + weight).next_up();
-        total.is_finite().then_some(total).ok_or("stationary Hawkes witness mass overflow")
-    })?;
-    let subcritical_gap = (1.0 - rho).next_down();
-    if !baseline_scale.is_finite() || subcritical_gap <= 0.0 {
-        return Err("stationary Hawkes residual is not finitely bounded".into());
-    }
-    let stationary_rate = ((baseline_scale * witness_mass).next_up() / subcritical_gap).next_up();
-    // Each event adds beta * g(mark) to h, so integrating the decayed
-    // contribution beta * exp(-beta * age) gives at most one event-rate unit:
-    // each coordinate's expected memory is at most the stationary rate (the
-    // former division by a failure probability, split over the coordinates,
-    // made it a Markov tail bound at a chosen level; none is chosen now).
-    let upper_by_decay = law.parameters.beta.iter().map(|_| {
-        let upper = stationary_rate;
-        if !upper.is_finite() || upper < 0.0 {
-            return Err("stationary Hawkes residual bound overflow".into());
-        }
-        Ok(upper)
-    }).collect::<Result<Vec<_>>>()?;
+    mm_core::joint::numeric::stability_certificate(&branching, 0.0, 10_000)?;
     let through = through.clone();
     let evidence_sha256 = fingerprint(&(
-        "memory-residual-bound-v4",
-        MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
+        "market-prehistory-cut-v5",
+        PrehistoryInitialization::StationaryConditionalMean,
         &law.parameters_sha256,
         &through,
         formed_ns,
         formed_ns,
-        &upper_by_decay,
     ))?;
-    Ok(MemoryInitializationBound {
+    Ok(PrehistoryCut {
         evidence_sha256,
         assumption_parameters_sha256: law.parameters_sha256.clone(),
         through,
         formed_from_ns: formed_ns,
         formed_through_ns: formed_ns,
-        upper_by_decay,
-        method: MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
+        method: PrehistoryInitialization::StationaryConditionalMean,
     })
 }
 
@@ -5829,7 +5800,7 @@ impl ControlSolver {
         let mut revised_market = None;
         // The model whose control this pass solves.
         let cold_start_needs_memory = |market: &MarketLaw, sequence: u64, state: &State| {
-            let memory_watermark = market.memory_initialization_bound.as_ref().map(|bound| {
+            let memory_watermark = market.prehistory_cut.as_ref().map(|bound| {
                 market.memory_initialization.as_ref().map_or(&bound.through, |initialization| &initialization.through)
             });
             !(pending_memory_cut.is_some_and(|cut| state.public_trade_bridge.covers(cut))
@@ -5845,7 +5816,7 @@ impl ControlSolver {
                 .and_then(|initial| initial.last_recovery_ns)
                 .unwrap_or(state.clock_ns)
                 .max(market.time_origin_ns);
-            market.memory_initialization_bound = Some(stationary_memory_bound(
+            market.prehistory_cut = Some(prehistory_cut(
                 market, through, residual_ns,
             )?);
             Ok(())
@@ -5866,7 +5837,7 @@ impl ControlSolver {
                             state.model_unavailable.is_none()
                                 && m.market.shares_memory_basis(&installed.market)
                                 && state.model_since_ns.is_some_and(|formed_ns| {
-                                    m.market.memory_initialization_bound.as_ref().is_none_or(|bound| {
+                                    m.market.prehistory_cut.as_ref().is_none_or(|bound| {
                                         !(bound.formed_from_ns..=bound.formed_through_ns).contains(&formed_ns)
                                     })
                                 })
@@ -5891,11 +5862,11 @@ impl ControlSolver {
                             let formed_ns = state.model_since_ns
                                 .filter(|_| state.model_unavailable.is_none() && state.model_fault.is_none())
                                 .ok_or("compatible market memory has no covered formation cut")?;
-                            market.memory_initialization_bound = installed.market.memory_initialization_bound
+                            market.prehistory_cut = installed.market.prehistory_cut
                                 .as_ref().filter(|bound| {
                                     (bound.formed_from_ns..=bound.formed_through_ns).contains(&formed_ns)
                                 }).cloned();
-                            market.memory_initialization_bound.is_none().then_some(formed_ns)
+                            market.prehistory_cut.is_none().then_some(formed_ns)
                         } else {
                             // This publication requests retirement. Its installation cut is still in the future.
                             None
@@ -5905,7 +5876,7 @@ impl ControlSolver {
                         None
                     };
                     if let Some(formed_ns) = residual_from_ns {
-                        market.memory_initialization_bound = Some(stationary_memory_bound(
+                        market.prehistory_cut = Some(prehistory_cut(
                             &market,
                             &through,
                             formed_ns,
@@ -5923,7 +5894,7 @@ impl ControlSolver {
             && state.model.is_none()
             && state.model_fault.is_none()
             && state.clock_ns < pending.expires_ns
-            && (pending.market.memory_initialization_bound.is_none() || pending_memory_cut.is_some()
+            && (pending.market.prehistory_cut.is_none() || pending_memory_cut.is_some()
                 || replacement.is_some())
             && cold_start_needs_memory(&pending.market, *sequence, state)
         {

@@ -203,7 +203,7 @@ impl PhaseLaw {
         let mut n: u64 = 0;
         loop {
             work.charge(k)?;
-            let (weight, _) = crate::control::value::poisson_pmf(n, mean);
+            let (weight, _) = tails.pmf(n);
             let tail = tails.advance()?;
             for (target, value) in accumulated.iter_mut().zip(&current) {
                 *target += weight * value;

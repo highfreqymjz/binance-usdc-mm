@@ -70,6 +70,22 @@ impl ModelState {
         Self { core, phase }
     }
 
+    /// The exact identity of this state after generation renaming without
+    /// counting anchors (`canonical_generations`): the form a canonical
+    /// representation and a release table index it by.
+    pub(crate) fn canonical(&self) -> Self {
+        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase }
+    }
+
+    /// SHA-256 of the canonical state's complete coordinates (its derived
+    /// `Debug` form lists every field): the release table's exact key of a
+    /// canonical row. Equal digests are equal canonical states.
+    pub(crate) fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let text = format!("{:?}", self.canonical());
+        Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     /// The counted fills of each side without the frozen bit, and whether
     /// the count is frozen.
     pub(crate) fn counts(&self) -> ([u64; 2], bool) {
@@ -678,6 +694,10 @@ pub(crate) struct Leaf {
     pub parent_departure_tilt: BTreeMap<usize, TiltSlope>,
     /// The horizon their stay weights were taken over.
     pub horizon_seconds: Option<f64>,
+    /// A canonical row (`Representatives::canonical`): the one exact state
+    /// it is, integrated with weight one (its row is that state's row; no
+    /// arrival flux, stay weight or occupation enters it).
+    pub point: Option<ModelState>,
 }
 
 /// The integration points of a row: stay weights given, or arrival flux
@@ -957,6 +977,9 @@ impl Leaf {
         if !self.exposure.is_empty() {
             return Integration::Stay(self.exposure.clone());
         }
+        if let Some(point) = self.point {
+            return Integration::Stay(vec![(point, 1.0)]);
+        }
         Integration::Arrival(self.arrivals.iter()
             .map(|(state, by_parent)| (*state, by_parent.iter()
                 .filter(|(_, flux)| **flux > 0.0)
@@ -984,6 +1007,7 @@ impl Leaf {
             arrival_tilt: BTreeMap::new(),
             parent_departure_tilt: BTreeMap::new(),
             horizon_seconds: None,
+            point: None,
         }
     }
 }
@@ -1001,6 +1025,13 @@ pub(crate) struct Representatives {
     /// `build_rows` refuses any other): the horizon of the reached points'
     /// stay weights (`Leaf`). None: the long-run weights.
     pub horizon_seconds: Option<f64>,
+    /// Canonical rows (`canonical`): each exact canonical state reached is
+    /// its own row, by state.
+    canonical: bool,
+    by_state: BTreeMap<ModelState, usize>,
+    /// The resources refused a further canonical row: states not yet rows
+    /// fall in their class's certified aggregate leaves from then on.
+    pub(crate) canonical_exhausted: bool,
 }
 
 impl Representatives {
@@ -1009,7 +1040,8 @@ impl Representatives {
     /// (`inventory::btree_heap`), nested heaps included.
     pub(crate) fn heap_bytes(&self) -> u64 {
         use crate::control::inventory::{btree_heap, vec_heap};
-        let mut bytes = vec_heap(&self.leaves).saturating_add(vec_heap(&self.exact_axes)).saturating_add(btree_heap(&self.by_class));
+        let mut bytes = vec_heap(&self.leaves).saturating_add(vec_heap(&self.exact_axes)).saturating_add(btree_heap(&self.by_class))
+            .saturating_add(btree_heap(&self.by_state));
         for ((_, values), rows) in &self.by_class {
             bytes = bytes.saturating_add(vec_heap(values)).saturating_add(vec_heap(rows));
         }
@@ -1052,6 +1084,23 @@ impl Representatives {
         Ok(self)
     }
 
+    /// The canonical representation (final design: the canonical sparse
+    /// Markov reward process): every canonical state reached from the
+    /// exposure is its own row, built once from its own events; states are
+    /// identified exactly after generation renaming (`ModelState::
+    /// canonical`). The rows are the canonical generator itself, solved
+    /// directly: no occupation, stay weight or aggregation enters. Only
+    /// when the resources refuse a further row (`canonical_exhausted`) do
+    /// later states fall in their class's aggregate leaves, whose error the
+    /// residual refinement certifies.
+    pub(crate) fn canonical() -> Self {
+        Self { canonical: true, ..Self::default() }
+    }
+
+    pub(crate) fn is_canonical(&self) -> bool {
+        self.canonical
+    }
+
     /// The exact axes' integer values of a feature point.
     fn exact_key(&self, point: &[f64; FEATURES]) -> Result<Vec<i64>> {
         self.exact_axes.iter().map(|&axis| {
@@ -1064,6 +1113,9 @@ impl Representatives {
     }
 
     pub(crate) fn project(&self, state: &ModelState, tick_atoms: i64) -> Result<Projection> {
+        if self.canonical && let Some(&leaf) = self.by_state.get(&state.canonical()) {
+            return Ok(Projection::Leaf(leaf));
+        }
         let point = features(state, tick_atoms)?;
         let Some(leaves) = self.by_class.get(&(ClassKey::of(state), self.exact_key(&point)?)) else {
             return Ok(Projection::NewClass);
@@ -1074,6 +1126,41 @@ impl Representatives {
             return Err("generator class leaves overlap".into());
         }
         Ok(Projection::Leaf(leaf))
+    }
+
+    /// A new canonical row for `state` (not yet a row).
+    fn add_canonical(&mut self, state: &ModelState) -> Result<usize> {
+        let state = state.canonical();
+        if self.by_state.contains_key(&state) {
+            return Err("canonical state already has its row".into());
+        }
+        let index = self.leaves.len();
+        let mut leaf = Leaf::whole(ClassKey::of(&state));
+        leaf.point = Some(state);
+        self.leaves.push(leaf);
+        self.by_state.insert(state, index);
+        Ok(index)
+    }
+
+    /// A state reached by a row's expansion that is no row yet: its own
+    /// canonical row while the resources admit one, else its class's
+    /// aggregate leaf (opened if the class has none).
+    pub(crate) fn admit(&mut self, state: &ModelState, tick_atoms: i64, work: &mut dyn SolverWork) -> Result<usize> {
+        if self.canonical && !self.canonical_exhausted {
+            let refused = work.refusals();
+            match reserve_solver_items::<Leaf>(work, 1) {
+                Ok(()) => return self.add_canonical(state),
+                Err(_) if work.refused_since(refused) => {
+                    work.recovered();
+                    self.canonical_exhausted = true;
+                }
+                Err(reason) => return Err(reason),
+            }
+        }
+        match self.project(state, tick_atoms)? {
+            Projection::Leaf(leaf) => Ok(leaf),
+            Projection::NewClass => self.add_class(state, tick_atoms),
+        }
     }
 
     /// The coarse leaf of a new class, covering its whole feature space.
@@ -1111,10 +1198,19 @@ impl Representatives {
         if state != ModelState::normalized_counts(state.core, state.phase, state.core.fills.map(Some)) {
             return Err("generator exposure point carries coordinates that are not state axes".into());
         }
-        let leaf = match self.project(&state, tick_atoms)? {
-            Projection::Leaf(leaf) => leaf,
-            Projection::NewClass => self.add_class(&state, tick_atoms)?,
+        let leaf = if self.canonical {
+            let state = state.canonical();
+            match self.by_state.get(&state) {
+                Some(&leaf) => leaf,
+                None => self.add_canonical(&state)?,
+            }
+        } else {
+            match self.project(&state, tick_atoms)? {
+                Projection::Leaf(leaf) => leaf,
+                Projection::NewClass => self.add_class(&state, tick_atoms)?,
+            }
         };
+        let state = if self.canonical { state.canonical() } else { state };
         let points = &mut self.leaves[leaf].exposure;
         match points.iter_mut().find(|(point, _)| *point == state) {
             Some((_, existing)) => *existing += weight,
@@ -1125,6 +1221,9 @@ impl Representatives {
 
     pub(crate) fn split(&mut self, index: usize, axis: usize, boundary: f64, tick: i64) -> Result<()> {
         let leaf = &self.leaves[index];
+        if leaf.point.is_some() {
+            return Err("a canonical row is one state: nothing to split".into());
+        }
         if !(leaf.lower[axis] < boundary && boundary < leaf.upper[axis]) {
             return Err("economic refinement boundary outside its leaf".into());
         }
@@ -1187,6 +1286,9 @@ impl Representatives {
     /// name parent rows, which the rebuild that must follow recomputes.
     /// Leaf indices above `absorbed` move down by one.
     pub(crate) fn merge(&mut self, kept: usize, absorbed: usize) -> Result<()> {
+        if self.leaves[kept].point.is_some() || self.leaves[absorbed].point.is_some() {
+            return Err("canonical rows are exact states: they are never merged".into());
+        }
         let axis = self.sibling_axis(kept, absorbed).ok_or("merged leaves are not siblings of one class")?;
         let other = self.leaves[absorbed].clone();
         if self.leaves[kept].exposure.is_empty() != other.exposure.is_empty() {
@@ -1772,7 +1874,18 @@ fn point_row(
             let target = if let Some(counting) = stopped {
                 stopped_index(successor.state.counts().0, &counting)?
             } else {
-                match representatives.project(&successor.state, economics.tick_atoms)? {
+                let projected = representatives.project(&successor.state, economics.tick_atoms)?;
+                let exact = matches!(projected, Projection::Leaf(target) if representatives.leaves[target].point.is_some());
+                if representatives.is_canonical() && !exact && reach == Reach::Expand {
+                    // A canonical state first reached: its own row while the
+                    // resources admit it (`Representatives::admit`).
+                    let added = representatives.admit(&successor.state, economics.tick_atoms, work)?;
+                    if added >= STOPPED {
+                        return Err("generator leaf count overflow".into());
+                    }
+                    added
+                } else {
+                match projected {
                     Projection::Leaf(target) => target,
                     Projection::NewClass if reach == Reach::Expand => {
                         let refused = work.refusals();
@@ -1792,6 +1905,7 @@ fn point_row(
                         added
                     }
                     Projection::NewClass => return Err("Unknown: residual point reaches an unpublished class".into()),
+                }
                 }
             };
             // Compared up to identity renaming: an exposure point keeps the
@@ -1826,7 +1940,9 @@ fn point_row(
             // A real self-loop that leaves the state unchanged is no arrival.
             let record = target < STOPPED && successor.state != *state && match reach {
                 // Only arrivals into another leaf become its points (`Leaf`).
-                Reach::Expand => target != index && representatives.leaves[target].exposure.is_empty(),
+                // A canonical row is its own state: no arrival weights.
+                Reach::Expand => target != index && representatives.leaves[target].exposure.is_empty()
+                    && representatives.leaves[target].point.is_none(),
                 Reach::Closed => false,
                 Reach::Record => true,
             };
@@ -2047,7 +2163,11 @@ pub(crate) fn build_rows(
             continue;
         }
         let refused = work.refusals();
+        let before = representatives.leaves.len();
         let row = leaf_row(representatives, index, &points, law, policy, economics, counting, work, Reach::Expand);
+        // Rows opened by this expansion: a canonical row is built once from
+        // its own state; an aggregate leaf waits for its arrivals.
+        dirty.extend(before..representatives.leaves.len());
         let row = match row {
             Ok(row) => Ok(row),
             Err(_) if work.refused_since(refused) => {
@@ -2080,7 +2200,7 @@ pub(crate) fn build_rows(
             scale: tilt.entries.values().map(|by_side| by_side[0].0.abs().max(by_side[1].0.abs())).sum::<f64>(),
         });
         for target in 0..representatives.leaves.len() {
-            if target == index || !representatives.leaves[target].exposure.is_empty() {
+            if target == index || !representatives.leaves[target].exposure.is_empty() || representatives.leaves[target].point.is_some() {
                 continue;
             }
             let sent = ParentArrivals {

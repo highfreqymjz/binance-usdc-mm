@@ -1574,7 +1574,7 @@ mod tests {
             for above in [false, true] {
                 let (mut lower, mut upper) = (vec![None; FEATURES], vec![None; FEATURES]);
                 if above { lower[axis] = Some(threshold) } else { upper[axis] = Some(threshold) }
-                leaves.push(ReleasedLeaf { class, lower, upper });
+                leaves.push(ReleasedLeaf { state: None, class, lower, upper });
                 values.push(value(&class, above));
             }
         }
@@ -1621,7 +1621,7 @@ mod tests {
                 let (mut lower, mut upper) = (vec![None; FEATURES], vec![None; FEATURES]);
                 if band > 0 { lower[axis] = Some(thresholds[band - 1]) }
                 if band < thresholds.len() { upper[axis] = Some(thresholds[band]) }
-                leaves.push(ReleasedLeaf { class, lower, upper });
+                leaves.push(ReleasedLeaf { state: None, class, lower, upper });
                 values.push(value(&class, band));
             }
         }
