@@ -366,6 +366,61 @@ def forecast_windows(events):
     return {"windows": windows, "totals": totals}
 
 
+# learning_window.rs OWN_AMBIGUOUS: a learning window broken because the
+# own display was ambiguous at the touch or the imbalance levels.
+OWN_AMBIGUOUS = "own display ambiguous at the touch or the imbalance levels"
+
+
+def _find(value, key):
+    """The first value under `key` anywhere in a JSON document."""
+    if isinstance(value, dict):
+        if key in value:
+            return value[key]
+        for item in value.values():
+            found = _find(item, key)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _find(item, key)
+            if found is not None:
+                return found
+    return None
+
+
+def censoring_summary(control, public):
+    """Observations the own-versus-external ambiguity censored (#816/#831),
+    per side [ask/sell, bid/buy] as the Learner reports them: the disposal
+    depth's profiles not taken and forecasts at T dropped unscored (with the
+    unscored share of the forecasts at T), the touch law's moves censored,
+    and the learning windows broken by OWN_AMBIGUOUS (with its share of all
+    window breaks). Cumulative since the statistics were formed; records
+    only."""
+    out = {}
+    if isinstance(control, dict):
+        exit_censored = control.get("exit_depth_censored")
+        if isinstance(exit_censored, dict):
+            out["exit_depth_ambiguous"] = exit_censored.get("ambiguous")
+            unscored = exit_censored.get("unscored")
+            out["exit_depth_unscored"] = unscored
+            scores = control.get("exit_depth_scores")
+            if isinstance(unscored, list) and isinstance(scores, list) and len(unscored) == len(scores):
+                shares = []
+                for dropped, score in zip(unscored, scores):
+                    scored = score.get("scored") if isinstance(score, dict) else None
+                    total = (dropped + scored) if isinstance(dropped, int) and isinstance(scored, int) else None
+                    shares.append(dropped / total if total else None)
+                out["exit_depth_unscored_share"] = shares
+        out["touch_depth_censored"] = control.get("touch_depth_censored")
+    breaks = _find(public, "window_breaks")
+    if isinstance(breaks, dict):
+        ambiguous = int(breaks.get(OWN_AMBIGUOUS, 0) or 0)
+        total = sum(int(v or 0) for v in breaks.values())
+        out["window_breaks_own_ambiguous"] = ambiguous
+        out["window_breaks_own_ambiguous_share"] = ambiguous / total if total else None
+    return out or None
+
+
 def learning_summary(run):
     lifecycle = read_json(os.path.join(run, "model_lifecycle.json"), {}) or {}
     control = read_json(os.path.join(run, "control-learner.json"))
@@ -390,6 +445,7 @@ def learning_summary(run):
                                    "statistics_began_without_history", "last_refusal")),
         "public": worker(public, ("collected_records", "parameter_publications", "fit_running", "last_refusal")),
         "fill_forecasts": forecast_summary(control),
+        "censoring": censoring_summary(control, public),
         "public_service": public_service_summary(public),
         "trader": {field: lifecycle.get(field) for field in (
             "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",

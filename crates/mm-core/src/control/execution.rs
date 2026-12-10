@@ -134,7 +134,6 @@ pub struct ExecutionBelief {
     /// update no later than the print (`observe_trade`), not a book that
     /// already holds updates after it. Bounded by the published budget's
     /// live entries; the oldest leaves first.
-    #[serde(skip)]
     best_by_depth: imbl::Vector<(u64, [Option<i64>; 2])>,
     /// Work units (`QueueFilterBudget::work`'s unit) the filter has formed
     /// since this belief was built: a runtime count, not state. A replay
@@ -661,7 +660,8 @@ impl ExecutionBelief {
     /// prints — at allocation `allocation`. It expands until done, until its
     /// live entries would pass `states` (the caller's measured memory share
     /// over `QueueFilterBudget::bytes_per_state`), or until `stop` says the
-    /// caller's time slice is spent, whichever is first. Returns the entries
+    /// caller's time slice is spent (read each time the entries formed
+    /// double), whichever is first. Returns the entries
     /// formed and whether the expansion completed; writes nothing. Entries
     /// over the measured time give the throughput, complete or not.
     pub fn queue_filter_probe(
@@ -671,7 +671,7 @@ impl ExecutionBelief {
         if lot <= 0 || !(0.0..=1.0).contains(&allocation) {
             return Err("invalid queue filter probe".into());
         }
-        let mut work = FilterWork { states, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop) };
+        let mut work = FilterWork { states, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
         for side in 0..2 {
             let best = if side == 0 { book.bids.last_key_value() } else { book.asks.first_key_value() };
             let Some((_, &quantity)) = best else { continue };
@@ -724,17 +724,24 @@ impl ExecutionBelief {
     /// The throughput probe of the published budget (A4 times it on the
     /// Learner thread at a real cut): the entries the hot path's expansions
     /// form for every tracked order — serving its pending prints and
-    /// settling its last window again — without a bound.
-    pub fn queue_filter_work(&self) -> Result<u64> {
-        let mut work = FilterWork::unlimited();
+    /// settling its last window again — bounded like `queue_filter_probe`
+    /// by the caller's `states` and `stop` (a track formed under a larger
+    /// earlier budget is not replayed without a bound). Returns the entries
+    /// formed and whether every expansion completed.
+    pub fn queue_filter_work(&self, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
+        let mut work = FilterWork { states, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
         for order in self.orders.values() {
             let Some(track) = &order.queue_track else { continue };
-            track.view(track.others_level_lots, &mut work);
-            if let Some(window) = &track.last_window {
-                window.settle(window.frozen_odds.unwrap_or(1.0), None, &mut work)?;
+            if track.view(track.others_level_lots, &mut work).is_none() {
+                return Ok((work.charged, false));
+            }
+            if let Some(window) = &track.last_window
+                && window.settle(window.frozen_odds.unwrap_or(1.0), None, &mut work)?.is_none()
+            {
+                return Ok((work.charged, false));
             }
         }
-        Ok(work.charged)
+        Ok((work.charged, work.refusals == 0))
     }
 }
 
@@ -1625,27 +1632,34 @@ pub struct FilterWork<'a> {
     charged: u64,
     /// Admissions refused in the event.
     refusals: u64,
-    /// The probe's caller-side stop (a CPU-time slice): checked at every
-    /// admission; never set on the hot path.
+    /// The probe's caller-side stop (a CPU-time slice), never set on the
+    /// hot path. It is read when the entries formed reach `next_stop_check`,
+    /// which then doubles: O(log n) reads for n entries, and an overshoot of
+    /// the slice of at most the work done before the last read.
     stop: Option<&'a mut dyn FnMut() -> bool>,
+    next_stop_check: u64,
 }
 
 impl<'a> FilterWork<'a> {
     /// The budget of the installed model; without one nothing is admitted.
     pub fn of(budget: Option<super::model::QueueFilterBudget>) -> Self {
         let (states, work) = budget.map_or((0, 0), |budget| (budget.states, budget.work));
-        Self { states, work, charged: 0, refusals: 0, stop: None }
+        Self { states, work, charged: 0, refusals: 0, stop: None, next_stop_check: 0 }
     }
 
+    #[cfg(test)]
     fn unlimited() -> Self {
-        Self { states: u64::MAX, work: u64::MAX, charged: 0, refusals: 0, stop: None }
+        Self { states: u64::MAX, work: u64::MAX, charged: 0, refusals: 0, stop: None, next_stop_check: 0 }
     }
 
     /// Admit `additional` entries (formed, copied or touched). Every entry
     /// the event forms is counted as live until the event ends — an upper
     /// bound of its peak memory, whatever is dropped before — and as work.
     fn admit(&mut self, additional: usize) -> Option<()> {
-        let stopped = self.stop.as_mut().is_some_and(|stop| stop());
+        let stopped = self.charged >= self.next_stop_check && self.stop.as_mut().is_some_and(|stop| {
+            self.next_stop_check = self.charged.saturating_mul(2).max(1);
+            stop()
+        });
         let admitted = u64::try_from(additional).ok().filter(|_| !stopped).and_then(|additional| {
             let total = self.charged.checked_add(additional)?;
             let left = self.work.checked_sub(additional)?;

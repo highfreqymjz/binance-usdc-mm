@@ -63,6 +63,11 @@ pub(super) struct ExitDepthLaw {
     /// solve, when nothing is observed.
     needed: Option<usize>,
     sides: [DepthSide; 2],
+    /// Censoring per reducing side [sell, buy]: profiles not taken while a
+    /// level they walk (or the mid's) was ambiguous between own and
+    /// external quantity, and forecasts that came due with no profile to
+    /// score.
+    censored: ExitCensoring,
     /// κ, 1/s.
     rate: f64,
     /// Discounted Fisher information of the forward score along κ (s²).
@@ -226,11 +231,24 @@ pub(super) struct DepthScore {
     pub persisted: u64,
 }
 
+/// The disposal depth law's censoring (`ExitDepthLaw::censored`).
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExitCensoring {
+    /// New standing profiles not taken: a level was ambiguous.
+    pub ambiguous: [u64; 2],
+    /// Forecasts at T dropped unscored: no profile stood at T.
+    pub unscored: [u64; 2],
+}
+
 #[derive(Clone)]
 struct Standing {
     since_ns: u64,
     book: (u64, u64),
     own: std::collections::BTreeMap<(i64, i64), i128>,
+    /// The own quantity certainly displayed (the lower bound): where it
+    /// differs from `own` a level is ambiguous.
+    certain: std::collections::BTreeMap<(i64, i64), i128>,
     /// K the profiles were counted up to.
     tracked: usize,
     /// Per side: prefix sums Σ_{j≤m} dist_j, m = 1..=D; None while the side
@@ -323,6 +341,10 @@ impl ExitDepthLaw {
         [self.sides[0].score, self.sides[1].score]
     }
 
+    pub(super) fn censored(&self) -> ExitCensoring {
+        self.censored
+    }
+
     pub(super) fn rate(&self) -> f64 {
         self.rate
     }
@@ -413,7 +435,10 @@ impl ExitDepthLaw {
                     continue;
                 }
                 let Some(forecast) = self.sides[index].forecast.take() else { continue };
-                let Some(realized) = standing.profiles[index].as_ref().map(Vec::len) else { continue };
+                let Some(realized) = standing.profiles[index].as_ref().map(Vec::len) else {
+                    self.censored.unscored[index] = self.censored.unscored[index].saturating_add(1);
+                    continue;
+                };
                 self.score_forecast(index, &forecast, realized, now);
             }
             self.standing = Some(standing);
@@ -433,17 +458,20 @@ impl ExitDepthLaw {
             }
         }
         let book = (after.book.epoch, after.book.sequence);
-        let Ok(own) = after.own_displayed_bounds() else {
+        let (Ok(own), Ok(certain)) = (after.own_displayed_bounds(), after.own_displayed_certain()) else {
             self.standing = None;
             return;
         };
         if let Some(standing) = self.standing.as_mut()
-            && standing.book == book && &standing.own == own
+            && standing.book == book && &standing.own == own && &standing.certain == certain
         {
             standing.since_ns = now;
             return;
         }
-        let profiles = Self::profiles(after, own, tracked);
+        let (profiles, ambiguous) = Self::profiles(after, own, tracked);
+        for (count, censored) in self.censored.ambiguous.iter_mut().zip(ambiguous) {
+            *count = count.saturating_add(u64::from(censored));
+        }
         if let Some(standing) = &self.standing {
             let at = self.offset(now);
             let weight = (self.rate * at).exp();
@@ -453,7 +481,7 @@ impl ExitDepthLaw {
                 }
             }
         }
-        self.standing = Some(Standing { since_ns: now, book, own: own.clone(), tracked, profiles });
+        self.standing = Some(Standing { since_ns: now, book, own: own.clone(), certain: certain.clone(), tracked, profiles });
     }
 
     /// Score one matured forecast and take the Newton step on κ.
@@ -499,15 +527,18 @@ impl ExitDepthLaw {
 
     /// Distances of the displayed lots from the external mid, ticks, as
     /// prefix sums, for [sell into the bids, buy from the asks]. None for
-    /// both while the book is invalid, uncovered or one-sided.
-    fn profiles(
+    /// both while the book is invalid, uncovered or one-sided, or while a
+    /// level setting the mid is ambiguous between own and external quantity
+    /// (`State::own_display_ambiguous`); None for a side whose profile walks
+    /// through an ambiguous level (its external depth is not known).
+    pub(super) fn profiles(
         state: &State, own: &std::collections::BTreeMap<(i64, i64), i128>, tracked: usize,
-    ) -> [Option<Vec<f64>>; 2] {
+    ) -> ([Option<Vec<f64>>; 2], [bool; 2]) {
         let book = &state.book;
         let units = state.config.contract.units();
-        let (Some(coverage), None) = (book.coverage.as_ref(), book.invalid.as_ref()) else { return [None, None] };
+        let (Some(coverage), None) = (book.coverage.as_ref(), book.invalid.as_ref()) else { return ([None, None], [false; 2]) };
         if units.tick <= 0 || units.lot <= 0 {
-            return [None, None];
+            return ([None, None], [false; 2]);
         }
         let external = |owner: i64, price: i64, quantity: i64| {
             (i128::from(quantity) - own.get(&(owner, price)).copied().unwrap_or(0)).max(0)
@@ -516,17 +547,44 @@ impl ExitDepthLaw {
             .map(|(&price, &quantity)| (price, external(1, price, quantity))).filter(|(_, quantity)| *quantity > 0);
         let asks = || book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling)
             .map(|(&price, &quantity)| (price, external(-1, price, quantity))).filter(|(_, quantity)| *quantity > 0);
-        let (Some((bid, _)), Some((ask, _))) = (bids().next(), asks().next()) else { return [None, None] };
+        let ambiguous = |owner: i64, price: i64| state.own_display_ambiguous(owner, price).unwrap_or(true);
+        // The mid's levels: from the best to the first with external depth.
+        let unclear = |owner: i64, levels: &mut dyn Iterator<Item = (&i64, &i64)>, beyond: &dyn Fn(i64) -> bool| {
+            for (&price, &quantity) in levels {
+                if beyond(price) {
+                    return false;
+                }
+                if ambiguous(owner, price) {
+                    return true;
+                }
+                if external(owner, price, quantity) > 0 {
+                    return false;
+                }
+            }
+            false
+        };
+        if unclear(1, &mut book.bids.iter().rev(), &|price| price < coverage.bid_floor)
+            || unclear(-1, &mut book.asks.iter(), &|price| price > coverage.ask_ceiling)
+        {
+            return ([None, None], [true; 2]);
+        }
+        let (Some((bid, _)), Some((ask, _))) = (bids().next(), asks().next()) else { return ([None, None], [false; 2]) };
         let mid = (bid as f64 + ask as f64) / 2.0;
         let lot = i128::from(units.lot);
         let tick = units.tick as f64;
-        let side = |levels: &mut dyn Iterator<Item = (i64, i128)>, sign: f64| -> Vec<f64> {
+        // Every covered level is read (an ambiguous one may hold external
+        // lots even where the own upper bound covers its quantity).
+        let side = |owner: i64, levels: &mut dyn Iterator<Item = (&i64, &i64)>, sign: f64| -> Option<Vec<f64>> {
             let mut prefix = Vec::new();
             let mut total = 0.0;
             // Atoms still needed to complete the current lot, and its product.
             let mut need = lot;
             let mut product = 0.0;
-            for (price, mut quantity) in levels {
+            for (&price, &displayed) in levels {
+                if ambiguous(owner, price) {
+                    return None;
+                }
+                let mut quantity = external(owner, price, displayed);
                 while quantity > 0 && prefix.len() < tracked {
                     let take = quantity.min(need);
                     product += price as f64 * take as f64;
@@ -543,9 +601,15 @@ impl ExitDepthLaw {
                     break;
                 }
             }
-            prefix
+            Some(prefix)
         };
-        [Some(side(&mut bids(), -1.0)), Some(side(&mut asks(), 1.0))]
+        let profiles = [
+            side(1, &mut book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor), -1.0),
+            side(-1, &mut book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling), 1.0),
+        ];
+        // A side's profile is None here only for an ambiguous level.
+        let ambiguous = [profiles[0].is_none(), profiles[1].is_none()];
+        (profiles, ambiguous)
     }
 }
 

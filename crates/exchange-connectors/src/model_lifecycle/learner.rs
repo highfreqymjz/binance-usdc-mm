@@ -5314,6 +5314,11 @@ struct Status<'a> {
     /// reducing side [sell, buy] (#407 K4/K6).
     exit_depth_forgetting_rate: f64,
     exit_depth_scores: [exit_value::DepthScore; 2],
+    /// Censoring by levels ambiguous between own and external quantity
+    /// (#816 two bounds): the disposal depth's profiles and unscored
+    /// forecasts per reducing side, the touch law's moves per side.
+    exit_depth_censored: exit_value::ExitCensoring,
+    touch_depth_censored: [u64; 2],
     inventory_exits: &'a InventoryExitStatistics,
     latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
     terminal_disposal: Option<TerminalDisposalStatus<'a>>,
@@ -6136,6 +6141,8 @@ impl ControlSolver {
                 latest_funding_forecast_pair: current.funding_forecast_calibration.latest.as_ref(),
                 exit_depth_forgetting_rate: current.exit_depth.rate(),
                 exit_depth_scores: current.exit_depth.score(),
+                exit_depth_censored: current.exit_depth.censored(),
+                touch_depth_censored: current.touch_depth.censored(),
                 inventory_exits: &current.inventory_exits,
                 latest_zero_time_observation: current.latest_zero_time_observation.as_ref(),
                 terminal_disposal: current.terminal_disposal.as_ref()
@@ -6425,5 +6432,77 @@ mod public_layer_tests {
         assert!(published.same_command_parameters(&law_with(kept)));
         // Nothing published in this run: the installed layer is the base.
         assert_eq!(public_base(None, Some(&l0)), l0.service.public.as_ref());
+    }
+}
+
+#[cfg(test)]
+mod own_book_censoring_tests {
+    use super::*;
+
+    /// A level the venue may or may not show an own order at is censored
+    /// in the public statistics (#816 two bounds): with a buy Post in flight
+    /// (sent, unanswered), the venue's depth at its price grows by the
+    /// Post's lots — own or external, nobody can tell. The public window
+    /// ends its observation there, the touch law counts no move, and the
+    /// disposal depth profile of the bids is not taken; the decision side
+    /// is unchanged (the in-flight effect is the phase law's).
+    #[test]
+    fn a_level_with_a_post_in_flight_enters_no_public_statistic() -> crate::engine_rig::RigResult {
+        use crate::engine_rig::{MARKET_MS, SYMBOL, decide_and_attempt, quoting_rig};
+        let (mut rig, _, now) = quoting_rig("in-flight-level")?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        let &(_, _, _, price, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
+        let before = rig.engine.state().clone();
+        assert!(before.own_display_ambiguous(1, price)?, "a Post in flight may or may not show");
+        let ms = MARKET_MS + 60;
+        rig.stream("testusdc@depth@0ms", serde_json::json!({
+            "e": "depthUpdate", "E": ms, "T": ms, "s": SYMBOL, "U": 102, "u": 102, "pu": 101,
+            "b": [[price.to_string(), lots.to_string()]], "a": []
+        }), now + 1_000_000)?;
+        let after = rig.engine.state().clone();
+        assert_eq!(after.book.bids.get(&price), Some(&lots), "the venue shows the Post's lots at its price");
+        assert!(after.own_display_ambiguous(1, price)?);
+        // The public window: the receipt's observation ends at the ambiguous
+        // touch, with that reason.
+        assert!(crate::learning_window::own_ambiguous_within(&after, 1)?);
+        let spec = crate::learning_window::Spec {
+            time_origin_ns: 0, imbalance_levels: 1,
+            support: mm_core::control::model::MarketSupport {
+                minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 1, maximum_mark_ticks: 10,
+                maximum_market_age_ns: 1_000_000_000, maximum_order_lots: 10, maximum_inventory_lots: 10,
+            },
+            maximum_market_age_ns: 1_000_000_000,
+            schema: mm_core::observation::Schema { version: "test".into(), trade_lots: vec![1] },
+        };
+        let mut window = crate::learning_window::Assembler::new(spec)?;
+        let frame = mm_core::input::Frame {
+            run_id: "rig".into(),
+            identity: mm_core::joint::controller::Identity {
+                venue: "binance".into(), account: "rig".into(), instrument: SYMBOL.into(), reference_market: None,
+                settlement_currency: "USDC".into(), rules_version: 1, model_version: 1, mandate_version: 1,
+            },
+            source: "public/depth".into(), epoch: 1, sequence: 1, receive_ns: after.clock_ns, wall_time_ns: 0,
+            exchange_time_ns: None, evidence_hash: "0".repeat(64), facts: Vec::new(),
+        };
+        let receipt = crate::session::LearningReceipt {
+            before_state: &before, applied_state: &after, frame: &frame, training_exclusion: None,
+            apply_ns: after.clock_ns, causal_gap: None, record_sequence: 1,
+        };
+        assert!(window.push_public(&after, &receipt, false, false)?.is_none());
+        assert_eq!(window.breaks().get(crate::learning_window::OWN_AMBIGUOUS), Some(&1));
+        // The touch law: the move to the new best is censored, not counted.
+        let old_best = before.book.bids.keys().next_back().copied().ok_or("no bid before")?;
+        assert!(price > old_best, "the Post improves the bid ({price} over {old_best}): the best moves");
+        let mut touch = touch_depth::TouchDepthStatistics::default();
+        touch.observe(&before);
+        touch.observe(&after);
+        assert_eq!(touch.censored(), [1, 0]);
+        let counted: u64 = touch.published().map_or(0, |law| law.observations.iter().flatten().sum());
+        assert_eq!(counted, 0);
+        // The disposal depth: the bids' profile is not taken, for ambiguity.
+        let own = after.own_displayed_bounds()?;
+        let ([bids, _], ambiguous) = exit_value::ExitDepthLaw::profiles(&after, own, 4);
+        assert!(bids.is_none() && ambiguous[0]);
+        Ok(())
     }
 }
