@@ -569,6 +569,19 @@ impl ReductionMemo {
         (mask, segment.nodes[segment.nodes.len() - 1].to_bits())
     }
 
+    /// The rates slot of `key`, admitting a new entry's memory first; None
+    /// (nothing recorded) when the admission refuses it: a measurement is
+    /// never worth failing the values already computed.
+    fn slot<'a>(
+        measured: &'a mut std::collections::BTreeMap<(Vec<bool>, u64), reduction::Measured>, key: &(Vec<bool>, u64),
+        work: &mut dyn SolverWork,
+    ) -> Option<&'a mut reduction::Measured> {
+        if !measured.contains_key(key) && super::inventory::reserve_solver_items::<bool>(work, key.0.len()).is_err() {
+            return None;
+        }
+        Some(measured.entry(key.clone()).or_default())
+    }
+
     /// Keep the larger of the old and new rates (the costlier piece).
     fn record(slot: &mut Option<f64>, used: usize, seconds: f64) {
         if seconds > 0.0 && used > 0 {
@@ -591,13 +604,21 @@ pub(crate) fn evaluate_with(segment: &Segment<'_>, memo: &mut ReductionMemo, wor
             match reduction::evaluate_reduced(segment, &checked, measured, work)? {
                 Ok(reduced) => {
                     let used = remaining.saturating_sub(work.remaining());
-                    super::inventory::reserve_solver_items::<bool>(work, key.0.len())?;
-                    ReductionMemo::record(&mut memo.measured.entry(key).or_default().reduced, used, seconds);
+                    // Only the static path's cost is the cost of reducing
+                    // these rows: a boundary layer's full part depends on
+                    // the piece's terminal, so it is not recorded.
+                    let static_path = matches!(&reduced.reduction, ReductionOutcome::Used(report) if report.handoff_seconds == 0.0);
+                    if static_path
+                        && let Some(slot) = ReductionMemo::slot(&mut memo.measured, &key, work)
+                    {
+                        ReductionMemo::record(&mut slot.reduced, used, seconds);
+                    }
                     return Ok(reduced);
                 }
                 Err(refused) => {
-                    if refused.settled {
-                        super::inventory::reserve_solver_items::<bool>(work, key.0.len())?;
+                    if refused.settled
+                        && super::inventory::reserve_solver_items::<bool>(work, key.0.len()).is_ok()
+                    {
                         memo.refused.insert(key.clone(), refused.refusal);
                     }
                     (refused.refusal, refused.unreduced)
@@ -614,8 +635,9 @@ pub(crate) fn evaluate_with(segment: &Segment<'_>, memo: &mut ReductionMemo, wor
             let remaining = work.remaining();
             let values = evaluate_columns(segment, checked, None, work)?.pop().ok_or("missing value column")?;
             let used = remaining.saturating_sub(work.remaining());
-            super::inventory::reserve_solver_items::<bool>(work, key.0.len())?;
-            ReductionMemo::record(&mut memo.measured.entry(key).or_default().unreduced, used, seconds);
+            if let Some(slot) = ReductionMemo::slot(&mut memo.measured, &key, work) {
+                ReductionMemo::record(&mut slot.unreduced, used, seconds);
+            }
             values
         }
     };
@@ -1607,6 +1629,26 @@ pub(super) mod tests {
         let part = evaluate_with(&narrowed, &mut memo, &mut usize::MAX.clone()).unwrap();
         assert_eq!(part.reduction, ReductionOutcome::Refused(ReductionRefusal::NoTimeScaleEvidence));
         assert_eq!(memo.refused.len(), 2);
+    }
+
+    /// Review of #802 F2: when the memory admission refuses the memo's own
+    /// small entry, the values already computed stand; only the record is
+    /// skipped. (The admission here refuses requests below 16 bytes: the
+    /// memo key of three rows, never the solver's buffers.)
+    #[test]
+    fn a_refused_memo_record_does_not_fail_the_values() {
+        fn small_refused(bytes: usize) -> Result<()> {
+            if bytes < 16 { Err("no headroom".into()) } else { Ok(()) }
+        }
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1.0), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let terminal = [0.0; 3];
+        let seg = segment(&rows, &terminal, &[0.0, 2.0], 1e-9);
+        let mut memo = ReductionMemo::default();
+        let start = std::time::Instant::now();
+        let mut work = crate::control::inventory::ResourceLimitedWork::new(usize::MAX, small_refused, start, std::time::Duration::from_secs(3600)).unwrap();
+        let values = evaluate_with(&seg, &mut memo, &mut work).unwrap();
+        assert_eq!(values.nodes.len(), 2);
+        assert!(memo.measured.is_empty() && memo.refused.is_empty());
     }
 
     /// §5.0 across a Funding settlement: two reduced pieces joined by a

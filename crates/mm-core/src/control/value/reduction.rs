@@ -555,8 +555,11 @@ fn attempt(
         let slow_nonzeros = (0..d).filter(|&i| !fast[i])
             .map(|i| (sub.row_start[i]..sub.row_start[i + 1]).filter(|&entry| !fast[sub.column[entry]]).count())
             .sum::<usize>();
+        // The same measured basis as the unreduced side: a whole reduced
+        // evaluation of these rows already measured caps the formula.
         let cheapest = if slow_departure == 0.0 { 0.0 } else {
-            solve_work(super::minimal_safe_rate(slow_departure)?, seconds, slow_nonzeros, d - fast_count, nodes)
+            let formula = solve_work(super::minimal_safe_rate(slow_departure)?, seconds, slow_nonzeros, d - fast_count, nodes);
+            measured.reduced.map_or(formula, |rate| formula.min(rate * seconds))
         };
         if spent + cheapest >= unreduced {
             rows_only = false;
@@ -578,18 +581,22 @@ fn attempt(
             continue;
         };
         if let Some(found) = verified(
-            segment, &sub, &elimination, &exit_law, &prepared, half, &terminal, checked, unreduced, &mut spent, &mut this, work,
+            segment, &sub, &elimination, &exit_law, &prepared, half, &terminal, checked, unreduced, measured.reduced, &mut spent,
+            &mut this, work,
         )? {
             return Ok(Some(found));
         }
         stage(this, refusal);
-        // A failed check (X, ℓ, residuals) is the rows'; economy and the
-        // bound depend on the strip and its terminal.
-        rows_only &= this == ReductionRefusal::ChecksFailed;
+        // `verified` refused on economy or the bound, which depend on the
+        // strip and its terminal, not on the rows alone.
+        rows_only = false;
         // Only this candidate's own bound, at the terminal, calls for the
         // boundary layer (not a stage another candidate reached).
         if this == ReductionRefusal::BoundOverBudget {
-            match handoff(segment, &sub, &elimination, &exit_law, &prepared, &reward, half, threshold, checked, unreduced, &mut spent, work)? {
+            match handoff(
+                segment, &sub, &elimination, &exit_law, &prepared, &reward, half, threshold, checked, unreduced, measured.reduced,
+                &mut spent, work,
+            )? {
                 Handoff::Handed(values, report) => return Ok(Some((values, report))),
                 Handoff::Unreduced(values) => {
                     *unreduced_values = Some(values);
@@ -712,8 +719,8 @@ fn prepare(
 #[allow(clippy::too_many_arguments)]
 fn verified(
     segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
-    prepared: &Prepared, half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, spent: &mut f64,
-    refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
+    prepared: &Prepared, half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, measured_reduced: Option<f64>,
+    spent: &mut f64, refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
     let mut stage = |at: ReductionRefusal| *refusal = (*refusal).max(at);
     let d = sub.index.len();
@@ -727,7 +734,11 @@ fn verified(
     let reduced_solve = if reduced_departure == 0.0 { 0.0 } else {
         solve_work(super::minimal_safe_rate(reduced_departure)?, seconds, slow.rows.column.len(), slow.states.len(), nodes_count)
     };
-    if !(*spent + reduced_solve + recovery < unreduced) {
+    // The measured basis of the unreduced side, here too: a whole reduced
+    // evaluation of these rows already measured caps the formula.
+    let reduced_total = *spent + reduced_solve + recovery;
+    let reduced_total = measured_reduced.map_or(reduced_total, |rate| reduced_total.min(rate * seconds));
+    if !(reduced_total < unreduced) {
         return Ok(None);
     }
     stage(ReductionRefusal::ChecksFailed);
@@ -852,8 +863,8 @@ enum Handoff {
 #[allow(clippy::too_many_arguments)]
 fn handoff(
     segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
-    prepared: &Prepared, reward: &[f64], half: f64, threshold: f64, checked: &Checked, unreduced: f64, spent: &mut f64,
-    work: &mut dyn SolverWork,
+    prepared: &Prepared, reward: &[f64], half: f64, threshold: f64, checked: &Checked, unreduced: f64,
+    measured_reduced: Option<f64>, spent: &mut f64, work: &mut dyn SolverWork,
 ) -> Result<Handoff> {
     let d = sub.index.len();
     let rows = segment.rows.len();
@@ -927,7 +938,8 @@ fn handoff(
         // A work stop inside the check keeps the full solve advanced so far:
         // it is carried on below as the unreduced solve.
         let found = match verified(
-            &reduced_segment, sub, elimination, exit_law, prepared, half, &current, checked, unreduced, spent, &mut this, work,
+            &reduced_segment, sub, elimination, exit_law, prepared, half, &current, checked, unreduced, measured_reduced, spent,
+            &mut this, work,
         ) {
             Ok(found) => found,
             Err(reason) if solver_resource_exhausted(&reason) => break,
@@ -946,9 +958,33 @@ fn handoff(
     if at == 0.0 {
         return Ok(Handoff::None);
     }
-    // No handoff: carry the full solve on to the end, to the budget.
+    // No handoff: carry the full solve on to the end, to the budget. When
+    // the resources refuse that, the solve advanced so far is kept as a
+    // partial value: from V(at), span(V(s) − V(at)) ≤ (s − at)·span(b + L V(at))
+    // (V' = b + LV and e^{uL} is span non-expansive), so each later node
+    // reads V(at) with that drift added to its error.
     if at < seconds {
-        advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work)?;
+        match advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work) {
+            Ok(_) => {}
+            Err(reason) if solver_resource_exhausted(&reason) => {
+                let (flow, flow_error) = generator_apply(sub, &current);
+                let drift: Vec<f64> = flow.iter().zip(reward).map(|(a, b)| a + b).collect();
+                let drift_span = super::span(&drift) + 2.0 * flow_error + 2.0 * half;
+                // V(at) on the full rows (the solve's last time, which is a
+                // candidate and not necessarily an original node).
+                let mut held = vec![0.0; rows];
+                for (compact, &row) in sub.index.iter().enumerate() {
+                    held[row] = current[compact];
+                }
+                for &later in segment.nodes.iter().filter(|&&s| s > at) {
+                    collected.push(NodeValue {
+                        seconds: later, values: held.clone(),
+                        span_error: (carried + (later - at) * drift_span) * (1.0 + 4.0 * EPS),
+                    });
+                }
+            }
+            Err(reason) => return Err(reason),
+        }
     }
     Ok(Handoff::Unreduced(CenteredValues {
         available: mask, nodes: collected, reduction: ReductionOutcome::Refused(ReductionRefusal::BoundOverBudget),
@@ -993,7 +1029,7 @@ mod tests {
         let exit_law = elimination.exit_law(2, &mut spent, &mut work).unwrap();
         let prepared = prepare(&sub, &elimination, &exit_law, &[0.0, 0.0], 2, &mut spent, &mut work).unwrap().unwrap();
         let (values, report) = verified(
-            &segment, &sub, &elimination, &exit_law, &prepared, 0.0, &terminal, &checked, f64::INFINITY, &mut spent, &mut ReductionRefusal::NotApplicable, &mut work,
+            &segment, &sub, &elimination, &exit_law, &prepared, 0.0, &terminal, &checked, f64::INFINITY, None, &mut spent, &mut ReductionRefusal::NotApplicable, &mut work,
         ).unwrap().unwrap();
         let node = &values.nodes[1];
         let static_difference = node.values[0] - node.values[1];
