@@ -101,7 +101,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v66", policy, binding))
+    fingerprint(&("control-learner-v67", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -6690,7 +6690,6 @@ mod own_book_censoring_tests {
                 maximum_market_age_ns: 1_000_000_000, maximum_order_lots: 10, maximum_inventory_lots: 10,
             },
             maximum_market_age_ns: 1_000_000_000,
-            schema: mm_core::observation::Schema { version: "test".into(), trade_lots: vec![1] },
         };
         let mut window = crate::learning_window::Assembler::new(spec)?;
         let frame = mm_core::input::Frame {

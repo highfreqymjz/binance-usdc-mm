@@ -661,6 +661,11 @@ pub(super) struct CommandCalibration {
     prospective: [Vec<(u64, f64, Option<usize>)>; 3],
     /// The command clock of the latest matured command consumed.
     latest_ns: u64,
+    /// Post, Cancel, Amend: the phase count in force and, per other count,
+    /// its accumulated log score gain over it (`ScoreGain`), sample by
+    /// sample as each formation scored the commands matured under the law
+    /// then in force; cleared when the count in force changes.
+    phase_gains: [(usize, BTreeMap<usize, mm_core::control::model::ScoreGain>); 3],
 }
 
 /// One answer at the base law.
@@ -1188,16 +1193,17 @@ impl CommandCalibration {
 
     /// The phase breakpoints of `law`, a new formation, per operation
     /// (final design §2: the phase count by predictive comparison and
-    /// resource): the installed law's phase counts are compared on the
-    /// commands matured after it was formed (`select_phase_count` within
-    /// `work`, a change only by a gain beyond its standard error), and the
-    /// chosen count is laid on the new law's own nested breakpoints
-    /// (`breakpoints_at`). Without a prospective command the installed count
-    /// stands; a selection that cannot score keeps it as well and says so.
-    /// Without an installed law the new law publishes every retained point.
-    /// The samples kept are only those after the law in force (or, without
-    /// one, after the new law) was formed: none is scored twice and the
-    /// buffer holds no more than the commands since that formation.
+    /// resource). The commands matured since the last formation are scored
+    /// once under the law in force (`phase_score_differences` within
+    /// `work`): every count of its nested family against the count in force,
+    /// sample by sample, accumulated across formations (`phase_gains`). A
+    /// count whose accumulated gain is positive beyond its standard error
+    /// comes in force (the largest such gain), and the accumulation starts
+    /// over; otherwise the count in force stands. The count is laid on the
+    /// new law's own nested breakpoints (`breakpoints_at`). Without an
+    /// installed law the new law publishes every retained point. Scored
+    /// samples are consumed: none is scored twice, and the buffer holds the
+    /// commands since the last scoring.
     pub(super) fn select_phases(
         &mut self, law: &mut ConfirmationLatencyLaw, installed: Option<&ConfirmationLatencyLaw>,
         work: &mut dyn mm_core::control::inventory::SolverWork,
@@ -1210,22 +1216,39 @@ impl CommandCalibration {
             let Some(installed) = installed else {
                 law.phase_breakpoints[index] = None;
                 law.phase_selection[index] = None;
+                self.phase_gains[index] = (0, BTreeMap::new());
                 continue;
             };
-            let kept = (installed.phase_count(operation), installed.phase_selection[index]);
+            let in_force = installed.phase_count(operation);
+            if self.phase_gains[index].0 != in_force {
+                self.phase_gains[index] = (in_force, BTreeMap::new());
+            }
             let samples: Vec<(f64, Option<usize>)> = self.prospective[index].iter().map(|sample| (sample.1, sample.2)).collect();
-            let (phases, selection) = if samples.is_empty() {
-                kept
-            } else {
-                match installed.select_phase_count(operation, &samples, work) {
-                    Ok((phases, gain, standard_error)) => (phases, Some(PhaseSelection {
-                        phases, samples: samples.len() as u64, gain, standard_error,
-                    })),
-                    Err(reason) => {
-                        unscored.push(format!("{operation:?} phase selection: {reason}"));
-                        kept
+            if !samples.is_empty() {
+                match installed.phase_score_differences(operation, &samples, work) {
+                    Ok(differences) => {
+                        for (phases, differences) in differences {
+                            self.phase_gains[index].1.entry(phases).or_default().add(&differences);
+                        }
+                        self.prospective[index].clear();
                     }
+                    Err(reason) => unscored.push(format!("{operation:?} phase selection: {reason}")),
                 }
+            }
+            let gains = &self.phase_gains[index].1;
+            let leading = gains.iter().max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(phases, gain)| (*phases, *gain));
+            let selection = |phases: usize, gain: Option<mm_core::control::model::ScoreGain>| PhaseSelection {
+                phases,
+                samples: gain.map_or(0, |gain| gain.samples),
+                gain: gain.map_or(0.0, |gain| gain.sum.max(0.0)),
+                standard_error: gain.and_then(|gain| gain.standard_error()).unwrap_or(0.0),
+            };
+            let (phases, published) = match leading.filter(|(_, gain)| gain.established()) {
+                Some((phases, gain)) => {
+                    self.phase_gains[index] = (phases, BTreeMap::new());
+                    (phases, selection(phases, Some(gain)))
+                }
+                None => (in_force, selection(in_force, leading.map(|(_, gain)| gain))),
             };
             law.phase_breakpoints[index] = match law.breakpoints_at(operation, phases, work) {
                 Ok(breakpoints) => breakpoints,
@@ -1234,7 +1257,7 @@ impl CommandCalibration {
                     None
                 }
             };
-            law.phase_selection[index] = selection;
+            law.phase_selection[index] = Some(published);
         }
         unscored
     }
