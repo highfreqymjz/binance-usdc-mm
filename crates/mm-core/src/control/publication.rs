@@ -1800,6 +1800,184 @@ impl PublishedValue {
     }
 }
 
+impl PublishedValue {
+    /// The compatible incremental release (final design "R4 最终收尾 / A2
+    /// 参考策略与增量发布"): on the same frozen states, the same band
+    /// references, units and calendar (the checks of `refresh_evidence`),
+    /// the new model's value is V_new = V̂_old + δV with
+    ///
+    ///   δV' = L_new δV + f(s),  f = (b_new − b_old) + (L_new − L_old) V̂_old(s),
+    ///   δV(0) = G_new − G_old,
+    ///
+    /// the old approximation's own defect carried in its node errors. The
+    /// forcing varies with s; on each interval of the published strip it is
+    /// held at its value at the interval's start and the same sparse
+    /// propagation (`value::evaluate_with`) solves δV over the interval. Its
+    /// variation is charged: span(f(u) − f_k) ≤ span(f_{k+1} − f_k) +
+    /// 2‖ΔL‖₁(E_old + interpolation), ‖ΔL‖₁ the largest row ℓ¹ norm of the
+    /// off-diagonal change (a constant in V cancels). A Funding jump of the
+    /// same law carries δV non-expansively with the cash change Δr. Each
+    /// node's error is the old node's plus δV's. Used only when every node
+    /// meets the budget and the work actually spent is below what the old
+    /// pieces' solves actually took; otherwise None (the full release).
+    /// The references are kept (improvement waits for a full release).
+    pub(crate) fn incremental(&self, inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<Option<PublishedValue>> {
+        let Some(first) = self.bands.first() else { return Ok(None) };
+        if inputs.operating_end_ns != self.operating_end_ns || inputs.now_ns < first.start_ns {
+            return Ok(None);
+        }
+        let calendar: Vec<FundingSettlement> = inputs.funding.iter().copied()
+            .filter(|settlement| settlement.at_ns > first.start_ns && settlement.at_ns <= inputs.cutoff_ns).collect();
+        let published: Vec<FundingSettlement> = self.funding.iter().copied().filter(|settlement| settlement.at_ns > first.start_ns).collect();
+        if calendar.len() != published.len()
+            || calendar.iter().zip(&published).any(|(new, old)| (new.at_ns, new.window_ns) != (old.at_ns, old.window_ns))
+            || *inputs.economics.constraints != self.constraints
+            || crate::joint::controller::fingerprint(inputs.contract)? != self.contract_sha256
+        {
+            return Ok(None);
+        }
+        let started = work.remaining();
+        let full_work: usize = self.pieces.iter().map(|piece| piece.solve_work).fold(0, usize::saturating_add);
+        let representatives = frozen(&self.representatives);
+        let n = representatives.leaves.len();
+        // δG at T: the new disposal and switch on the same switched points.
+        let new_disposal = disposal(inputs, &representatives, inputs.budget / 4.0, work)?;
+        let (switched, _, _) = switch_terminal(inputs, &representatives, &new_disposal, work)?;
+        let old = &self.switched;
+        if switched.values.len() != n || (0..n).any(|i| old.available[i] && !switched.available[i]) {
+            return Ok(None);
+        }
+        let mut delta = Terminal {
+            values: (0..n).map(|i| if old.available[i] { switched.values[i] - old.values[i] } else { 0.0 }).collect(),
+            available: old.available.clone(),
+            span_error: switched.span_error + old.span_error,
+            enclosure: switched.enclosure,
+        };
+        let rows_points = points(&representatives);
+        let mut bands = Vec::with_capacity(self.bands.len());
+        let mut pieces = Vec::with_capacity(self.pieces.len());
+        for band in self.bands.iter().rev() {
+            let mut scratch = representatives.clone();
+            let new_rows = build_rows(&mut scratch, inputs.law, &band.policy, inputs.economics, None, work)?;
+            if scratch.leaves.len() != n || new_rows.len() != n {
+                return Ok(None);
+            }
+            let (old_rows, mid) = (midpoint(&band.rows), midpoint(&new_rows));
+            // ‖ΔL‖₁: the largest row ℓ¹ norm of the off-diagonal change.
+            let mut change_norm = 0.0_f64;
+            for i in 0..n {
+                let mut row: BTreeMap<usize, f64> = BTreeMap::new();
+                for entry in mid.row_start[i]..mid.row_start[i + 1] {
+                    *row.entry(mid.column[entry]).or_insert(0.0) += mid.rate[entry];
+                }
+                for entry in old_rows.row_start[i]..old_rows.row_start[i + 1] {
+                    *row.entry(old_rows.column[entry]).or_insert(0.0) -= old_rows.rate[entry];
+                }
+                change_norm = change_norm.max(row.values().map(|value| value.abs()).sum::<f64>());
+            }
+            let forcing = |values: &[f64], available: &[bool]| -> Vec<f64> {
+                (0..n).map(|i| {
+                    if !available[i] || mid.status[i] != RowStatus::Built {
+                        return 0.0;
+                    }
+                    let mut sum = mid.reward[i].midpoint() - old_rows.reward[i].midpoint();
+                    for entry in mid.row_start[i]..mid.row_start[i + 1] {
+                        sum += mid.rate[entry] * (values[mid.column[entry]] - values[i]);
+                    }
+                    for entry in old_rows.row_start[i]..old_rows.row_start[i + 1] {
+                        sum -= old_rows.rate[entry] * (values[old_rows.column[entry]] - values[i]);
+                    }
+                    sum
+                }).collect()
+            };
+            let mut memo = super::value::ReductionMemo::default();
+            for piece in self.pieces.iter().filter(|piece| piece.start_ns >= band.start_ns && piece.end_ns <= band.end_ns) {
+                let before = work.remaining();
+                // A settlement at the piece's end (in the band's (start, end]):
+                // δV(t⁻) = J δV(t⁺) + Δr, J the same normalized law.
+                for (new, old) in calendar.iter().zip(&published)
+                    .filter(|(new, _)| new.at_ns == piece.end_ns && new.at_ns > band.start_ns && new.at_ns <= band.end_ns)
+                {
+                    let jump = |rate: f64| funding_jump(&rows_points, inputs.contract, Interval::point(rate), inputs.economics.constraints);
+                    let ((new_cash, successors), (old_cash, _)) = (jump(new.point_rate)?, jump(old.point_rate)?);
+                    let change: Vec<Interval> = new_cash.iter().zip(&old_cash).map(|(a, b)| {
+                        if a.lower.is_finite() && a.upper.is_finite() && b.lower.is_finite() && b.upper.is_finite() {
+                            Interval::point(a.midpoint() - b.midpoint())
+                        } else {
+                            Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY }
+                        }
+                    }).collect();
+                    let jumped = calendar_jump(&delta.centered(), 0, &CalendarJump { reward: &change, successors: &successors })?;
+                    delta = Terminal { values: jumped.values, available: jumped.available, span_error: jumped.span_error, enclosure: delta.enclosure };
+                }
+                let old_nodes = &piece.values.nodes;
+                let available: Vec<bool> = (0..n).map(|i| piece.values.available[i] && delta.available[i]).collect();
+                if available.iter().all(|a| !a) {
+                    return Ok(None);
+                }
+                let mut nodes = Vec::with_capacity(old_nodes.len());
+                let combine = |old: &NodeValue, delta: &Terminal| NodeValue {
+                    seconds: old.seconds,
+                    values: old.values.iter().zip(&delta.values).map(|(a, b)| a + b).collect(),
+                    span_error: (old.span_error + delta.span_error) * (1.0 + 4.0 * EPS),
+                };
+                nodes.push(combine(&old_nodes[0], &delta));
+                for k in 0..old_nodes.len() - 1 {
+                    let (from, to) = (&old_nodes[k], &old_nodes[k + 1]);
+                    let width = to.seconds - from.seconds;
+                    let start_forcing = forcing(&from.values, &available);
+                    let end_forcing = forcing(&to.values, &available);
+                    let variation = super::value::span_of(
+                        &end_forcing.iter().zip(&start_forcing).map(|(a, b)| a - b).collect::<Vec<_>>(), &available,
+                    ) + 2.0 * change_norm * (from.span_error.max(to.span_error) + piece.interpolation_error);
+                    let mut rows = mid.clone();
+                    rows.reward = start_forcing.iter().map(|&value| Interval::point(value)).collect();
+                    let step = [0.0, width];
+                    let solved = super::value::evaluate_with(&Segment {
+                        rows: &rows, terminal: &delta.values, terminal_span_error: delta.span_error,
+                        terminal_available: Some(&available), nodes: &step, budget: inputs.budget,
+                    }, &mut memo, work)?;
+                    let end = solved.nodes.last().ok_or("missing increment node")?;
+                    delta = Terminal {
+                        values: end.values.clone(), available: solved.available.clone(),
+                        span_error: (end.span_error + width * variation) * (1.0 + 4.0 * EPS), enclosure: delta.enclosure,
+                    };
+                    let node = combine(to, &delta);
+                    if !(node.span_error <= inputs.budget) {
+                        return Ok(None);
+                    }
+                    nodes.push(node);
+                }
+                let values = CenteredValues {
+                    available: (0..n).map(|i| available[i] && delta.available[i]).collect(), nodes,
+                    reduction: super::value::ReductionOutcome::Refused(super::value::ReductionRefusal::NotApplicable),
+                };
+                let terminal_values: Vec<f64> = values.nodes[0].values.clone();
+                let spacing = values.nodes.windows(2).map(|pair| pair[1].seconds - pair[0].seconds).fold(0.0, f64::max);
+                let interpolation_error = interpolation_span_error(&mid, &terminal_values, spacing, &closed(&mid, &values.available))?;
+                pieces.push(PublishedPiece {
+                    start_ns: piece.start_ns, end_ns: piece.end_ns, values, interpolation_error,
+                    enclosure: piece.enclosure + delta.enclosure, solve_work: before.saturating_sub(work.remaining()),
+                });
+            }
+            bands.push(Band { rows: new_rows, ..band.clone() });
+        }
+        bands.reverse();
+        // Only a real saving: the work actually spent against what the old
+        // pieces' solves actually took.
+        if !(started.saturating_sub(work.remaining()) < full_work) {
+            return Ok(None);
+        }
+        Ok(Some(PublishedValue {
+            representatives: self.representatives.clone(), bands, pieces, operating_end_ns: self.operating_end_ns,
+            improvements: self.improvements, proposal_weights: self.proposal_weights,
+            switched, funding: inputs.funding.iter().copied()
+                .filter(|settlement| settlement.at_ns > inputs.now_ns && settlement.at_ns <= inputs.cutoff_ns).collect(),
+            constraints: inputs.economics.constraints.clone(), contract_sha256: self.contract_sha256.clone(),
+        }))
+    }
+}
+
 /// Build the release (module doc).
 /// The release at the finest span budget the resources reach (§5:
 /// "误差预算按实际动作差分辨率、算术精度和计算资源决定"). The first build

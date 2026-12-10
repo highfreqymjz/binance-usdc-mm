@@ -1743,6 +1743,58 @@ pub(super) mod tests {
         }
     }
 
+    /// The compatible incremental update (publication::incremental): on the
+    /// same states, V_new = V̂_old + δV with δV' = L_new δV + f(s),
+    /// f = Δb + ΔL V̂_old(s), the forcing held at each strip interval's start
+    /// and its variation charged as width·(span(f_{k+1} − f_k) + 2‖ΔL‖₁·E).
+    /// The sum agrees with a direct solve of the new chain within the
+    /// charged errors at every node.
+    #[test]
+    fn incremental_update_matches_the_new_solve_within_its_charged_errors() {
+        let old = chain(3, &[(0, 1, 1.0), (1, 2, 0.5), (2, 0, 2.0), (0, 2, 0.3)], &[0.2, 1.0, -0.4]);
+        let new = chain(3, &[(0, 1, 1.1), (1, 2, 0.5), (2, 0, 1.9), (0, 2, 0.3)], &[0.21, 1.0, -0.38]);
+        let terminal = [0.0, 1.0, 0.0];
+        let nodes: Vec<f64> = (0..=40).map(|k| f64::from(k) * 0.25).collect();
+        let budget = 1e-6;
+        let old_values = evaluate(&segment(&old, &terminal, &nodes, budget), &mut usize::MAX.clone()).unwrap();
+        let direct = evaluate(&segment(&new, &terminal, &nodes, budget), &mut usize::MAX.clone()).unwrap();
+        // ‖ΔL‖₁ by row: |1.1−1.0| (0→1), |1.9−2.0| (2→0).
+        let change_norm: f64 = 0.1;
+        let forcing = |values: &[f64]| -> Vec<f64> {
+            (0..3).map(|i| {
+                let mut sum = new.reward[i].midpoint() - old.reward[i].midpoint();
+                for e in new.row_start[i]..new.row_start[i + 1] { sum += new.rate[e] * (values[new.column[e]] - values[i]); }
+                for e in old.row_start[i]..old.row_start[i + 1] { sum -= old.rate[e] * (values[old.column[e]] - values[i]); }
+                sum
+            }).collect()
+        };
+        let interpolation = interpolation_span_error(&old, &terminal, 0.25, &[true; 3]).unwrap();
+        let mut delta = vec![0.0; 3];
+        let mut delta_error = 0.0;
+        for k in 0..nodes.len() - 1 {
+            let (from, to) = (&old_values.nodes[k], &old_values.nodes[k + 1]);
+            let start = forcing(&from.values);
+            let end = forcing(&to.values);
+            let variation = span(&end.iter().zip(&start).map(|(a, b)| a - b).collect::<Vec<_>>())
+                + 2.0 * change_norm * (from.span_error.max(to.span_error) + interpolation);
+            let mut rows = new.clone();
+            rows.reward = start.iter().map(|&value| Interval::point(value)).collect();
+            let step = [0.0, 0.25];
+            let seg = Segment { rows: &rows, terminal: &delta, terminal_span_error: delta_error, terminal_available: None, nodes: &step, budget };
+            let solved = evaluate(&seg, &mut usize::MAX.clone()).unwrap();
+            let end_node = &solved.nodes[1];
+            delta = end_node.values.clone();
+            delta_error = end_node.span_error + 0.25 * variation;
+            let updated: Vec<f64> = to.values.iter().zip(&delta).map(|(a, b)| a + b).collect();
+            let error = to.span_error + delta_error;
+            let truth = &direct.nodes[k + 1];
+            for i in 0..3 {
+                let gap = (updated[i] - updated[0]) - (truth.values[i] - truth.values[0]);
+                assert!(gap.abs() <= error + truth.span_error, "node {} row {i}: {gap} > {}", k + 1, error);
+            }
+        }
+    }
+
     /// A closed class inside the fast candidate set (two fast states that
     /// only swap) makes A singular: they stay slow, nothing is eliminated.
     #[test]
