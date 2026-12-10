@@ -71,6 +71,16 @@ use crate::control::inventory::SolverWork;
 use crate::Result;
 use std::collections::BTreeMap;
 
+/// Measured sparse work per second of earlier pieces on the same rows,
+/// available set and strip length (`value::ReductionMemo`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Measured {
+    /// A plain unreduced solve's.
+    pub unreduced: Option<f64>,
+    /// A whole reduced evaluation's.
+    pub reduced: Option<f64>,
+}
+
 /// What a used reduction did: kept with the published piece.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -439,7 +449,7 @@ pub(super) struct Refused {
 }
 
 pub(super) fn evaluate_reduced(
-    segment: &Segment<'_>, checked: &Checked, measured: Option<f64>, work: &mut dyn SolverWork,
+    segment: &Segment<'_>, checked: &Checked, measured: Measured, work: &mut dyn SolverWork,
 ) -> Result<std::result::Result<CenteredValues, Refused>> {
     let mut refusal = ReductionRefusal::NotApplicable;
     let mut settled = false;
@@ -464,19 +474,22 @@ pub(super) fn evaluate_reduced(
 pub(super) fn try_reduce(
     segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
-    attempt(segment, checked, None, &mut ReductionRefusal::NotApplicable, &mut false, &mut None, work)
+    attempt(segment, checked, Measured::default(), &mut ReductionRefusal::NotApplicable, &mut false, &mut None, work)
 }
 
-/// `measured`: the sparse work per second an unreduced solve of these rows
-/// actually took (an earlier piece; `value::ReductionMemo`): the
-/// unreduced estimate is the smaller of the uncontracted Λs·(…) and it,
-/// so a reduction must save against what the solve really costs.
+/// `measured`: the sparse work per second earlier pieces of these rows on
+/// the same available set and strip length actually took
+/// (`value::ReductionMemo`): an unreduced solve's makes the unreduced
+/// estimate the smaller of the uncontracted Λs·(…) and it (a reduction
+/// must save against what the solve really costs); a whole reduced
+/// evaluation's (attempt, elimination, checks, reduced solve, recovery)
+/// that already reached the unreduced cost means no attempt.
 ///
 /// `settled` is set when every candidate was tried and each failed on the
 /// rows alone (or there was none): the refusal then holds for the same
 /// rows, available set and strip length.
 fn attempt(
-    segment: &Segment<'_>, checked: &Checked, measured: Option<f64>, refusal: &mut ReductionRefusal,
+    segment: &Segment<'_>, checked: &Checked, measured: Measured, refusal: &mut ReductionRefusal,
     settled: &mut bool, unreduced_values: &mut Option<CenteredValues>, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
     *settled = false;
@@ -495,7 +508,11 @@ fn attempt(
     }
     let nodes = segment.nodes.len();
     let estimate = solve_work(super::minimal_safe_rate(largest)?, seconds, nonzeros, n, nodes);
-    let unreduced = measured.map_or(estimate, |rate| estimate.min(rate * seconds));
+    let unreduced = measured.unreduced.map_or(estimate, |rate| estimate.min(rate * seconds));
+    if measured.reduced.is_some_and(|rate| rate * seconds >= unreduced) {
+        *refusal = ReductionRefusal::NotEconomic;
+        return Ok(None);
+    }
     let mut spent = (nonzeros + n) as f64;
     if spent >= unreduced {
         *refusal = ReductionRefusal::CheaperUnreduced;
@@ -555,8 +572,13 @@ fn attempt(
         }
         let exit_law = elimination.exit_law(d, &mut spent, work)?;
         let mut this = ReductionRefusal::NotApplicable;
+        let Some(prepared) = prepare(&sub, &elimination, &exit_law, &reward, n, &mut spent, work)? else {
+            // A failed check of X̂, ℓ̂ or the residuals: the rows' refusal.
+            stage(ReductionRefusal::ChecksFailed, refusal);
+            continue;
+        };
         if let Some(found) = verified(
-            segment, &sub, &elimination, &exit_law, &reward, half, &terminal, checked, unreduced, &mut spent, &mut this, work,
+            segment, &sub, &elimination, &exit_law, &prepared, half, &terminal, checked, unreduced, &mut spent, &mut this, work,
         )? {
             return Ok(Some(found));
         }
@@ -567,7 +589,7 @@ fn attempt(
         // Only this candidate's own bound, at the terminal, calls for the
         // boundary layer (not a stage another candidate reached).
         if this == ReductionRefusal::BoundOverBudget {
-            match handoff(segment, &sub, &elimination, &exit_law, &reward, half, threshold, checked, unreduced, &mut spent, work)? {
+            match handoff(segment, &sub, &elimination, &exit_law, &prepared, &reward, half, threshold, checked, unreduced, &mut spent, work)? {
                 Handoff::Handed(values, report) => return Ok(Some((values, report))),
                 Handoff::Unreduced(values) => {
                     *unreduced_values = Some(values);
@@ -629,12 +651,26 @@ fn residuals(sub: &Available, fast: &[bool], exit_law: &[Vec<(usize, f64)>], acc
 /// economy check, the reduced solve and the recovery. None: the bound or
 /// the work leaves no room.
 #[allow(clippy::too_many_arguments)]
-fn verified(
-    segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
-    reward: &[f64], half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, spent: &mut f64,
-    refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
-) -> Result<Option<(CenteredValues, ReductionReport)>> {
-    let mut stage = |at: ReductionRefusal| *refusal = (*refusal).max(at);
+/// What a candidate's checks give independently of any terminal or strip:
+/// ℓ̂ and ŷ, the residual bounds and the slow chain. Computed once per
+/// candidate and read by every handoff time (`handoff`).
+struct Prepared {
+    stay: Vec<f64>,
+    accrued: Vec<f64>,
+    residual_x: f64,
+    residual_y: f64,
+    mass_defect: f64,
+    stay_scale: f64,
+    slow: Slow,
+    replay: usize,
+}
+
+/// The candidate's terminal-free checks (X̂ ≥ 0, ℓ̂ ≥ 0, residuals) and its
+/// slow chain; None when a check fails (a refusal of the rows).
+fn prepare(
+    sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>], reward: &[f64], rows: usize,
+    spent: &mut f64, work: &mut dyn SolverWork,
+) -> Result<Option<Prepared>> {
     let d = sub.index.len();
     let fast = &elimination.fast;
     let ones: Vec<f64> = (0..d).map(|i| if fast[i] { 1.0 } else { 0.0 }).collect();
@@ -650,7 +686,6 @@ fn verified(
         if exit_law[i].iter().any(|&(_, mass)| !(mass.is_finite() && mass >= 0.0)) || !(stay[i].is_finite() && stay[i] >= 0.0)
             || !accrued[i].is_finite()
         {
-            stage(ReductionRefusal::ChecksFailed);
             return Ok(None);
         }
         let cost = sub.row_start[i + 1] - sub.row_start[i] + exit_law[i].len() + 1;
@@ -663,12 +698,28 @@ fn verified(
         mass_defect = mass_defect.max(sigma);
     }
     if !(residual_l < 1.0 && mass_defect < 1.0) {
-        stage(ReductionRefusal::ChecksFailed);
         return Ok(None);
     }
     // ℓ ≤ ℓ̂/(1 − sup|r_ℓ|) componentwise (module doc).
     let stay_scale = 1.0 / (1.0 - residual_l) * (1.0 + 4.0 * EPS);
-    let slow = slow_chain(sub, fast, exit_law, &accrued, &stay, reward, segment.rows.len(), spent, work)?;
+    let slow = slow_chain(sub, fast, exit_law, &accrued, &stay, reward, rows, spent, work)?;
+    Ok(Some(Prepared { stay, accrued, residual_x, residual_y, mass_defect, stay_scale, slow, replay }))
+}
+
+/// The terminal-dependent part of §5.0 on one prepared candidate: the
+/// economy, the structural bounds, the reduced solve and the recovery.
+/// None: the work or the bound leaves no room.
+#[allow(clippy::too_many_arguments)]
+fn verified(
+    segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
+    prepared: &Prepared, half: f64, terminal: &[f64], checked: &Checked, unreduced: f64, spent: &mut f64,
+    refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
+) -> Result<Option<(CenteredValues, ReductionReport)>> {
+    let mut stage = |at: ReductionRefusal| *refusal = (*refusal).max(at);
+    let d = sub.index.len();
+    let fast = &elimination.fast;
+    let Prepared { stay, accrued, residual_x, residual_y, mass_defect, stay_scale, slow, replay } = prepared;
+    let (residual_x, residual_y, mass_defect, stay_scale, replay) = (*residual_x, *residual_y, *mass_defect, *stay_scale, *replay);
     let nodes_count = segment.nodes.len();
     let seconds = segment.nodes[nodes_count - 1];
     let reduced_departure = slow.rows.diagonal.iter().map(|value| -value).fold(0.0_f64, f64::max);
@@ -801,7 +852,7 @@ enum Handoff {
 #[allow(clippy::too_many_arguments)]
 fn handoff(
     segment: &Segment<'_>, sub: &Available, elimination: &Elimination, exit_law: &[Vec<(usize, f64)>],
-    reward: &[f64], half: f64, threshold: f64, checked: &Checked, unreduced: f64, spent: &mut f64,
+    prepared: &Prepared, reward: &[f64], half: f64, threshold: f64, checked: &Checked, unreduced: f64, spent: &mut f64,
     work: &mut dyn SolverWork,
 ) -> Result<Handoff> {
     let d = sub.index.len();
@@ -852,8 +903,11 @@ fn handoff(
     while j * unit < seconds {
         let t = j * unit;
         j *= 2.0;
-        // Stop trying once the full part alone would leave no work to save.
-        if !(*spent + solve_work(rate, t - at, sub.column.len(), d, 2) < unreduced) {
+        // Stop trying once the full part alone would leave no work to save:
+        // its nodes are the original ones in (at, t] and t itself.
+        let increment_nodes = segment.nodes.iter().filter(|&&s| s > at && s <= t).count() + 1
+            + usize::from(at == 0.0 && segment.nodes[0] == 0.0);
+        if !(*spent + solve_work(rate, t - at, sub.column.len(), d, increment_nodes) < unreduced) {
             break;
         }
         let Some(boundary) = advance(t, true, &mut collected, &mut at, &mut current, &mut carried, spent, work)? else { break };
@@ -870,9 +924,16 @@ fn handoff(
             terminal_available: Some(&mask), nodes: &later, budget: segment.budget,
         };
         let mut this = ReductionRefusal::NotApplicable;
-        if let Some((tail, mut report)) = verified(
-            &reduced_segment, sub, elimination, exit_law, reward, half, &current, checked, unreduced, spent, &mut this, work,
-        )? {
+        // A work stop inside the check keeps the full solve advanced so far:
+        // it is carried on below as the unreduced solve.
+        let found = match verified(
+            &reduced_segment, sub, elimination, exit_law, prepared, half, &current, checked, unreduced, spent, &mut this, work,
+        ) {
+            Ok(found) => found,
+            Err(reason) if solver_resource_exhausted(&reason) => break,
+            Err(reason) => return Err(reason),
+        };
+        if let Some((tail, mut report)) = found {
             let mut nodes = collected;
             for (node, &k) in tail.nodes.into_iter().zip(&later_index) {
                 nodes.push(NodeValue { seconds: segment.nodes[k], ..node });
@@ -930,8 +991,9 @@ mod tests {
         let mut work = usize::MAX;
         let elimination = eliminate(&sub, &fast, f64::INFINITY, &mut spent, &mut work).unwrap().unwrap();
         let exit_law = elimination.exit_law(2, &mut spent, &mut work).unwrap();
+        let prepared = prepare(&sub, &elimination, &exit_law, &[0.0, 0.0], 2, &mut spent, &mut work).unwrap().unwrap();
         let (values, report) = verified(
-            &segment, &sub, &elimination, &exit_law, &[0.0, 0.0], 0.0, &terminal, &checked, f64::INFINITY, &mut spent, &mut ReductionRefusal::NotApplicable, &mut work,
+            &segment, &sub, &elimination, &exit_law, &prepared, 0.0, &terminal, &checked, f64::INFINITY, &mut spent, &mut ReductionRefusal::NotApplicable, &mut work,
         ).unwrap().unwrap();
         let node = &values.nodes[1];
         let static_difference = node.values[0] - node.values[1];
