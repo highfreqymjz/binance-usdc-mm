@@ -939,7 +939,7 @@ pub(crate) mod tests {
             maintenance: vec![crate::risk::Bracket {
                 floor: 0, cap: i128::MAX, rate_numerator: 0, rate_denominator: 1, cumulative: 0,
             }],
-            exit_reserve_numerator: 0, exit_reserve_denominator: 1, price_band: None,
+            price_band: None,
             fee_schedule: Some(FeeSchedule {
                 venue: "venue".into(), instrument: "pair".into(), account: "account".into(),
                 source: "test".into(), version: 1, effective_ms: 1, expires_ms: None,

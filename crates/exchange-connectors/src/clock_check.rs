@@ -162,6 +162,7 @@ impl ClockCheck {
         let spawned = std::thread::Builder::new()
             .name("clock-check".into())
             .spawn(move || {
+                crate::model_lifecycle::placement::leave_event_core();
                 let result = if Instant::now() >= permit_deadline {
                     Err("clock request permit expired before dispatch".into())
                 } else {

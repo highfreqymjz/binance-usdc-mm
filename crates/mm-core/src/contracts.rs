@@ -47,7 +47,10 @@ impl AccountPolicy {
         Ok(())
     }
 }
+/// A configuration carrying a retired field (the owner's exit reserve
+/// ratio, replaced by `State::exit_liability`) is refused, not ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
     pub identity: Identity,
     pub limits: LimitRules,
@@ -62,20 +65,11 @@ pub struct Contract {
     /// (`Contract::initial_margin_rate`), never configured separately.
     pub account_policy: AccountPolicy,
     pub maintenance: Vec<crate::risk::Bracket>,
-    /// Exit and fee reserve per notional, numerator/denominator. Owner
-    /// authorization: the account owner's live policy file sets it
-    /// (`exit_reserve_numerator`/`exit_reserve_denominator`, required by
-    /// `deploy/bin/mm-mkconfig.py` and carried by `mm-mkpolicy.py`; see
-    /// `deploy/README.md`), never a code default. Core adds it to every
-    /// margin requirement (`required_margin`) and to the isolated position's
-    /// maintenance check.
-    pub exit_reserve_numerator: i128,
-    pub exit_reserve_denominator: i128,
     /// 版本化费率表，绑定产品/账户、来源、有效期与费用舍入。
     pub fee_schedule: Option<FeeSchedule>,
     /// The venue's price band around the official mark (Binance
     /// `PERCENT_PRICE`), checked by the kernel before a post or amend is
-    /// sent (`engine::PriceBandGate`). `None` where the venue has none
+    /// sent (`State::price_band_gate`). `None` where the venue has none
     /// a venue); then it is not serialized, so contracts without it keep
     /// their fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,8 +89,6 @@ impl Contract {
             || self.multiplier_numerator <= 0
             || self.multiplier_denominator <= 0
             || self.money_decimals > 18
-            || self.exit_reserve_numerator < 0
-            || self.exit_reserve_denominator <= 0
         {
             return Err("invalid exact linear-contract/account rules".into());
         }
@@ -277,14 +269,6 @@ impl Contract {
         let maintenance = crate::risk::maintenance(notional, &self.maintenance)?;
         Ok(initial.max(maintenance))
     }
-    pub(crate) fn exit_reserve(&self, notional: i128) -> Result<i128> {
-        ratio_ceil(notional, self.exit_reserve_numerator, self.exit_reserve_denominator)
-    }
-    pub fn required_margin(&self, notional: i128) -> Result<i128> {
-        self.margin_requirement(notional)?
-            .checked_add(self.exit_reserve(notional)?)
-            .ok_or_else(|| "margin reserve overflow".into())
-    }
 
     pub fn position_margin_at_mark(&self, position: i64, mark: i64) -> Result<i128> {
         let held = position.checked_abs().ok_or("economic position overflow")?;
@@ -306,18 +290,6 @@ impl Contract {
             - self.margin_requirement(self.notional(price, before)?)?).max(0))
     }
 
-}
-impl Contract {
-    /// Maintenance margin plus the exit reserve of `notional`: what the
-    /// own equity of an isolated position must cover. The venue liquidates
-    /// it at maintenance; the reserve pays its exit. Initial margin is
-    /// capital spent to open, checked against free margin, not a floor the
-    /// open position must keep.
-    pub fn maintenance_and_exit(&self, notional: i128) -> Result<i128> {
-        crate::risk::maintenance(notional, &self.maintenance)?
-            .checked_add(self.exit_reserve(notional)?)
-            .ok_or_else(|| "margin reserve overflow".into())
-    }
 }
 pub fn ratio_ceil(value: i128, numerator: i128, denominator: i128) -> Result<i128> {
     if value < 0 || numerator < 0 || denominator <= 0 {

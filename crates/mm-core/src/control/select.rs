@@ -732,7 +732,7 @@ pub struct Decision {
     /// The winner's full action-advantage interval under the shared model.
     #[serde(deserialize_with = "Option::deserialize")]
     pub advantage: Option<AdvantageBound>,
-    /// The live selection's state labels (R3 §11, `LiveStatus`); None
+    /// The live selection's state labels (final design §6.1, `LiveStatus`); None
     /// where no live scan ran.
     #[serde(deserialize_with = "Option::deserialize")]
     pub live_status: Option<LiveStatus>,
@@ -749,7 +749,7 @@ pub struct AdvantageBound {
     pub upper_bound: f64,
 }
 
-/// The state labels of one live selection (R3 §11). A positive advantage
+/// The state labels of one live selection (final design §6.1). A positive advantage
 /// can stand with an unproven global ranking and with an incomplete
 /// search; uncovered candidates or an advantage whose sign the error
 /// cannot fix are never reported as no positive edge.
@@ -1490,7 +1490,7 @@ mod tests {
             order_id, generation: 1, side, price_ticks, remaining_lots,
             queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: None,
             queue_ahead: Some(QueueBelief::point(ahead)), queue_track: None, queue_entry: None, amend_entry: None,
-            queue_entering: false, filter_refusals: Default::default(), filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
+            queue_entering: false, filter_refusals: Default::default(), filter_evaluations: Default::default(), filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
         }
     }
 
@@ -1603,6 +1603,64 @@ mod tests {
         };
         table.validate().unwrap();
         table
+    }
+
+    /// A release whose leaves split `axis` at every one of `thresholds`
+    /// (ascending): band 0 below the first, band k between thresholds k−1
+    /// and k, the last above the last. `value(class, band)`.
+    fn release_bands(
+        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, laws: &[crate::Result<PhaseLaw>; 3],
+        constraints: &OperatingConstraints, axis: usize, thresholds: &[f64], value: &dyn Fn(&ClassKey, usize) -> f64,
+    ) -> ReleasedTable {
+        assert!(!thresholds.is_empty() && thresholds.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut table = release(cut, law, laws, constraints, axis, thresholds[0], &|class, above| value(class, usize::from(above)));
+        let classes: std::collections::BTreeSet<ClassKey> = table.leaves.iter().map(|leaf| leaf.class).collect();
+        let (mut leaves, mut values) = (Vec::new(), Vec::new());
+        for class in classes {
+            for band in 0..=thresholds.len() {
+                let (mut lower, mut upper) = (vec![None; FEATURES], vec![None; FEATURES]);
+                if band > 0 { lower[axis] = Some(thresholds[band - 1]) }
+                if band < thresholds.len() { upper[axis] = Some(thresholds[band]) }
+                leaves.push(ReleasedLeaf { class, lower, upper });
+                values.push(value(&class, band));
+            }
+        }
+        let n = leaves.len();
+        table.leaves = leaves;
+        table.rows_by_class = (0..n).collect();
+        for piece in &mut table.pieces {
+            piece.available = vec![true; n];
+            for node in &mut piece.nodes {
+                node.values = values.clone();
+            }
+        }
+        table.validate().unwrap();
+        table
+    }
+
+    /// The breakpoint search and the lot-by-lot enumeration on one table:
+    /// the same choice with the same A and ε bit for bit, the same set of
+    /// valued bounds, and the same accounting of the domain.
+    fn breakpoints_agree_with_every_lots(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, table: &ReleasedTable) -> (Selection, Selection) {
+        let mut work = usize::MAX;
+        let proven = decide::decide(cut, law, table, None, &|_, _| Ok(()), true, &mut work).unwrap();
+        let mut work = usize::MAX;
+        let every = decide::decide_lot_by_lot(cut, law, table, &|_, _| Ok(()), &mut work).unwrap();
+        assert!(proven.search_ended.is_none() && every.search_ended.is_none());
+        match (proven.choice, every.choice) {
+            (Some(chosen), Some(reference)) => {
+                let (chosen, reference) = (&proven.valued[chosen], &every.valued[reference]);
+                assert_eq!(chosen.candidate, reference.candidate);
+                assert_eq!((chosen.advantage.to_bits(), chosen.error.to_bits()), (reference.advantage.to_bits(), reference.error.to_bits()));
+            }
+            (None, None) => {}
+            other => panic!("the two searches disagree on whether any plan is chosen: {other:?}"),
+        }
+        assert_eq!(proven.coverage.valued + proven.coverage.proven + proven.coverage.refused, every.coverage.valued + every.coverage.refused);
+        assert_eq!((proven.coverage.visited, every.coverage.visited), (proven.coverage.plans, every.coverage.plans));
+        let bound = |selection: &Selection| selection.valued.iter().map(|valued| valued.bound().to_bits()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(bound(&proven), bound(&every));
+        (proven, every)
     }
 
     fn working(class: &ClassKey) -> [bool; 2] {
@@ -1752,6 +1810,114 @@ mod tests {
         // search valued for a plan of the same shape.
         let bound = |selection: &Selection| selection.valued.iter().map(|valued| valued.bound().to_bits()).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(bound(&proven), bound(&every));
+    }
+
+    /// A non-convex value in the bid size: three bands split at 2.5 and
+    /// 4.5 bid lots, the middle band worth most to a two-sided book. The
+    /// best bid size is interior (3 or 4 lots), neither end; the breakpoint
+    /// search passes over lots only inside a band and finds what valuing
+    /// every lots finds.
+    #[test]
+    fn an_interior_quantity_optimum_is_found_as_lot_by_lot_finds_it() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.bid_lots = Some(6);
+        cut.ask_lots = Some(6);
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let bid_lots = crate::control::kernel::generator::axis::REMAINING[0];
+        let table = release_bands(&cut, &law, &laws, &constraints, bid_lots, &[2.5, 4.5], &|class, band| match (working(class), band) {
+            ([true, true], 1) => 0.00045,
+            ([true, true], _) => 0.00012,
+            ([true, false], 1) => 0.00009,
+            ([true, false], _) | ([false, true], _) => 0.00005,
+            _ => 0.0,
+        });
+        let (proven, _) = breakpoints_agree_with_every_lots(&cut, &law, &table);
+        let legs = legs(&proven);
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, lots, .. } if (3..=4).contains(lots))), "{legs:?}");
+        assert!(proven.coverage.proven > 0);
+    }
+
+    /// The best size is the deepest: ask bands split at 1.5 and 5.5 ask
+    /// lots, worth most above 5.5. The proven intervals end at the band
+    /// boundaries, so the last lot is valued, not passed over.
+    #[test]
+    fn the_largest_size_is_valued_at_its_boundary() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.bid_lots = Some(6);
+        cut.ask_lots = Some(6);
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let ask_lots = crate::control::kernel::generator::axis::REMAINING[1];
+        let table = release_bands(&cut, &law, &laws, &constraints, ask_lots, &[1.5, 5.5], &|class, band| match (working(class), band) {
+            ([true, true], 2) => 0.00050,
+            ([true, true], 1) => 0.00015,
+            ([true, true], _) | ([false, true], _) | ([true, false], _) => 0.00005,
+            _ => 0.0,
+        });
+        let (proven, _) = breakpoints_agree_with_every_lots(&cut, &law, &table);
+        let legs = legs(&proven);
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: -1, lots: 6, .. })), "{legs:?}");
+    }
+
+    /// A search cut short by its work budget: whatever it chose is a plan
+    /// with positive B that the complete enumeration also valued with the
+    /// same bound, and it never reports no positive edge for a domain it
+    /// did not finish.
+    #[test]
+    fn a_truncated_search_keeps_a_positive_plan_it_valued() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.bid_lots = Some(6);
+        cut.ask_lots = Some(6);
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let bid_lots = crate::control::kernel::generator::axis::REMAINING[0];
+        let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| match (working(class), above) {
+            ([true, true], true) => 0.00040,
+            ([true, true], false) => 0.00010,
+            ([true, false], _) | ([false, true], _) => 0.00005,
+            _ => 0.0,
+        });
+        let mut work = usize::MAX;
+        let every = decide::decide_lot_by_lot(&cut, &law, &table, &|_, _| Ok(()), &mut work).unwrap();
+        let complete: std::collections::BTreeSet<u64> = every.valued.iter().map(|valued| valued.bound().to_bits()).collect();
+        let mut truncated_once = false;
+        for budget in [1usize, 4, 16, 64, 256, 1024, 4096] {
+            let mut work = budget;
+            let Ok(selection) = decide::decide(&cut, &law, &table, None, &|_, _| Ok(()), true, &mut work) else { continue };
+            if selection.search_ended.is_none() {
+                continue;
+            }
+            truncated_once = true;
+            for valued in &selection.valued {
+                assert!(complete.contains(&valued.bound().to_bits()), "a truncated search valued a plan the complete one did not");
+            }
+            if let Some(choice) = selection.choice {
+                assert!(selection.valued[choice].bound() > 0.0);
+            }
+        }
+        assert!(truncated_once, "no budget truncated the search");
     }
 
     /// The breakpoint invariant at interior points (`breakpoints` module

@@ -752,6 +752,7 @@ impl AsyncDispatch {
         let spawned = std::thread::Builder::new()
             .name("order-write".into())
             .spawn(move || {
+                crate::model_lifecycle::placement::leave_event_core();
                 let result = (|| loop {
                     use std::sync::atomic::Ordering;
                     let after = worker_clock.now_ns()?;

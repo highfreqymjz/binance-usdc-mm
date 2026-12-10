@@ -98,6 +98,11 @@ pub struct OrderBelief {
     /// status, not state; a replay counts again.
     #[serde(skip)]
     pub filter_refusals: RuntimeCount,
+    /// Events whose shared filter budget evaluated this order (the
+    /// denominator of the refusal rate, #408 §9): a runtime count like
+    /// `filter_refusals`.
+    #[serde(skip)]
+    pub filter_evaluations: RuntimeCount,
     pub filled_lots: i64,
     /// The order is confirmed resting at the venue (a placement that is
     /// still pending or unknown is reachable exposure, not a resting quote).
@@ -279,6 +284,7 @@ impl ExecutionBelief {
             let level = covered_depth_lots(book, fact.side, fact.price_atoms, lot);
             let prior = self.orders.get(&key);
             let prior_refusals = prior.map_or(0, |prior| prior.filter_refusals.0);
+            let prior_evaluations = prior.map_or(0, |prior| prior.filter_evaluations.0);
             // At the order's own price the level bounds the external queue
             // ahead from above, and that bound never rises for one
             // generation: later arrivals join behind it.
@@ -487,6 +493,7 @@ impl ExecutionBelief {
                     amend_entry,
                     queue_entering,
                     filter_refusals: RuntimeCount(prior_refusals.saturating_add(u64::from(work.refusals > refusals_before))),
+                    filter_evaluations: RuntimeCount(prior_evaluations.saturating_add(1)),
                     filled_lots,
                     resting: fact.resting,
                     command_pending: fact.command_pending,
@@ -508,6 +515,12 @@ impl ExecutionBelief {
     /// Per order, the events whose filter budget refused its expansions.
     pub fn filter_refusals(&self) -> impl Iterator<Item = (&OrderKey, u64)> {
         self.orders.iter().map(|(key, order)| (key, order.filter_refusals.0))
+    }
+
+    /// Per tracked order: (refusals, evaluations) of the shared filter
+    /// budget, runtime counts since this process formed the order.
+    pub fn filter_counts(&self) -> impl Iterator<Item = (&OrderKey, u64, u64)> {
+        self.orders.iter().map(|(key, order)| (key, order.filter_refusals.0, order.filter_evaluations.0))
     }
 
     /// The work units formed so far (`units_total`): read before and after
@@ -642,6 +655,7 @@ impl ExecutionBelief {
                 }
                 order.queue_ahead = track.view(track.others_level_lots, &mut work);
             }
+            order.filter_evaluations.0 = order.filter_evaluations.0.saturating_add(1);
             if work.refusals > refusals_before {
                 order.filter_refusals.0 = order.filter_refusals.0.saturating_add(1);
             }

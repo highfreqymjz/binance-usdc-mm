@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 54;
+pub const MODEL_SCHEMA_VERSION: u32 = 55;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -56,6 +56,31 @@ pub enum MarketFeature {
     DepthImbalance { levels: usize },
 }
 
+impl MarketFeature {
+    /// The market law's features in the order `Channel::weights` multiply
+    /// them: the intercept, then the `MARKET_COVARIATES` covariates. The one
+    /// list the Learner publishes and test fixtures are built from, so its
+    /// length is `MARKET_COVARIATES + 1` by construction.
+    pub fn law(imbalance_levels: usize) -> [MarketFeature; MARKET_COVARIATES + 1] {
+        [MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels }]
+    }
+
+    /// Test support: the law's feature values at a balanced book (the
+    /// intercept 1, every covariate 0), as long as `law` by construction.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn test_values() -> Vec<f64> {
+        let mut values = vec![0.0; MARKET_COVARIATES + 1];
+        values[0] = 1.0;
+        values
+    }
+
+    /// Test support: zero baseline weights, one per feature of `law`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn test_weights() -> Vec<f64> {
+        vec![0.0; MARKET_COVARIATES + 1]
+    }
+}
+
 /// Prospective evidence of the market law on real observations after it was
 /// frozen, as the public Learner scored it against its reference.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,13 +93,15 @@ pub struct MarketQualification {
     pub scored_through: Watermark,
 }
 
-/// A confidence bound on omitted prehistory, on the model's receipt clock.
+/// A deterministic bound on the expected memory of omitted prehistory, on
+/// the model's receipt clock.
 /// Each entry bounds every source channel for that decay under the declared
 /// stationary subcritical Hawkes assumption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryResidualMethod {
-    StationarySubcriticalHawkesMarkov,
+    /// The stationary subcritical law's expected memory, rounded outward.
+    StationarySubcriticalHawkesExpectation,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,8 +115,6 @@ pub struct MemoryInitializationBound {
     pub formed_from_ns: u64,
     pub formed_through_ns: u64,
     pub upper_by_decay: Vec<f64>,
-    /// Joint coverage confidence for the residual coordinates under `method`.
-    pub confidence: f64,
     pub method: MemoryResidualMethod,
 }
 impl MemoryInitializationBound {
@@ -100,19 +125,16 @@ impl MemoryInitializationBound {
             || self.formed_from_ns > self.formed_through_ns
             || self.upper_by_decay.is_empty()
             || self.upper_by_decay.iter().any(|bound| !bound.is_finite() || *bound < 0.0)
-            || !self.confidence.is_finite()
-            || !(0.0..1.0).contains(&self.confidence)
         {
             return Err("invalid initial market memory bound evidence".into());
         }
         let expected = crate::joint::controller::fingerprint(&(
-            "memory-residual-bound-v3",
+            "memory-residual-bound-v4",
             self.method,
             &self.assumption_parameters_sha256,
             &self.through,
             self.formed_from_ns,
             self.formed_through_ns,
-            self.confidence,
             &self.upper_by_decay,
         ))?;
         if expected != self.evidence_sha256 {
@@ -497,7 +519,7 @@ mod memory_tests {
                     .map(|kind| Channel {
                         kind,
                         cap: 1.0,
-                        weights: vec![0.0],
+                        weights: MarketFeature::test_weights(),
                         mark_scale: 1.0,
                         marks: MarkLaw {
                             bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 1.0 }],
@@ -514,7 +536,7 @@ mod memory_tests {
                 parameters_sha256.clone(),
                 Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
             ),
-            features: vec![MarketFeature::Intercept],
+            features: MarketFeature::law(1).to_vec(),
             trained_through: Watermark { sequence: 1, chain_sha256: "2".repeat(64) },
             qualification: None,
             memory_initialization: None,
@@ -531,17 +553,15 @@ mod memory_tests {
             formed_from_ns: formed,
             formed_through_ns: formed,
             upper_by_decay: vec![2.0, 4.0],
-            confidence: 0.999,
-            method: MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+            method: MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
         };
         proof.evidence_sha256 = crate::joint::controller::fingerprint(&(
-            "memory-residual-bound-v3",
+            "memory-residual-bound-v4",
             proof.method,
             &proof.assumption_parameters_sha256,
             &proof.through,
             proof.formed_from_ns,
             proof.formed_through_ns,
-            proof.confidence,
             &proof.upper_by_decay,
         ))?;
         law.memory_initialization_bound = Some(proof);
@@ -1856,10 +1876,11 @@ impl Model {
 /// public fields they test. Kept in step with `Model` by its owner (A6).
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Model {
-    pub fn test_minimal(contract_sha256: String, time_origin_ns: u64, expires_ns: u64, through: Watermark) -> Result<Self> {
+    pub fn test_minimal(contract_sha256: String, instrument: &str, time_origin_ns: u64, expires_ns: u64, through: Watermark) -> Result<Self> {
         use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
+        let features = MarketFeature::law(1).to_vec();
         let channel = |kind| Channel {
-            kind, cap: 1.0, weights: vec![0.0], mark_scale: 1.0,
+            kind, cap: 1.0, weights: MarketFeature::test_weights(), mark_scale: 1.0,
             marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let parameters = Parameters {
@@ -1870,11 +1891,11 @@ impl Model {
         let parameters_sha256 = crate::joint::controller::fingerprint(&parameters)?;
         let market = MarketLaw {
             time_origin_ns,
-            instrument: "TEST".into(),
+            instrument: instrument.into(),
             conditional_exposure: ConditionalExposureEvidence::empty(parameters_sha256.clone(), through.clone()),
             parameters,
             parameters_sha256,
-            features: vec![MarketFeature::Intercept],
+            features,
             trained_through: through.clone(),
             qualification: None,
             memory_initialization: None,
@@ -1974,16 +1995,16 @@ impl Model {
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Model {
     pub fn test_quoting(
-        contract_sha256: String, time_origin_ns: u64, expires_ns: u64, through: Watermark, tick_atoms: i64, lot_atoms: i64,
+        contract_sha256: String, instrument: &str, time_origin_ns: u64, expires_ns: u64, through: Watermark, tick_atoms: i64, lot_atoms: i64,
     ) -> Result<Self> {
         use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
         if tick_atoms <= 0 || lot_atoms <= 0 {
             return Err("fixture units must be positive".into());
         }
-        let mut model = Self::test_minimal(contract_sha256, time_origin_ns, expires_ns, through.clone())?;
+        let mut model = Self::test_minimal(contract_sha256, instrument, time_origin_ns, expires_ns, through.clone())?;
         // One-lot prints, no tail; baseline cap 2/s gives λ = 2·σ(0) = 1/s.
         let channel = |kind| Channel {
-            kind, cap: 2.0, weights: vec![0.0], mark_scale: 1.0,
+            kind, cap: 2.0, weights: MarketFeature::test_weights(), mark_scale: 1.0,
             marks: MarkLaw {
                 bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 1.0 }],
                 tail_start: 2, tail_probability: 0.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
@@ -1998,7 +2019,7 @@ impl Model {
             covered_seconds: 1000.0,
             complete: true,
             points: vec![ConditionExposurePoint {
-                memory: vec![vec![0.0]; 2], features: vec![1.0], seconds: 1000.0, events: Vec::new(),
+                memory: vec![vec![0.0]; 2], features: MarketFeature::test_values(), seconds: 1000.0, events: Vec::new(),
             }],
         };
         // Every command answered: half by 10 ms, all by 50 ms; no refusal.
@@ -2068,10 +2089,10 @@ mod fixture_tests {
     #[test]
     fn the_minimal_model_validates() {
         let through = Watermark { sequence: 1, chain_sha256: "0".repeat(64) };
-        let model = Model::test_minimal("a".repeat(64), 1_000, 2_000_000_000, through.clone()).unwrap();
+        let model = Model::test_minimal("a".repeat(64), "TEST", 1_000, 2_000_000_000, through.clone()).unwrap();
         model.validate().unwrap();
         assert!(is_sha256(&model.sha256().unwrap()));
-        let quoting = Model::test_quoting("a".repeat(64), 1_000, 2_000_000_000, through, 10, 1_000).unwrap();
+        let quoting = Model::test_quoting("a".repeat(64), "TEST", 1_000, 2_000_000_000, through, 10, 1_000).unwrap();
         quoting.validate().unwrap();
         assert!(quoting.execution.confirmation_latency.is_some() && quoting.execution.touch_depth.is_some());
     }

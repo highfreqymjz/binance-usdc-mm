@@ -115,19 +115,19 @@ impl PublicServiceLaw {
             .unwrap_or(PUBLIC_FIFO_ALLOCATION)
     }
 
-    /// Whether the later public layer `later` refutes this installed one at
-    /// `confidence` (the evidence-driven refresh of the published model):
+    /// Whether the later public layer `later` refutes this installed one
+    /// (the evidence-driven refresh of the published model):
     /// a strength identified only in `later` refutes it; otherwise, over the
     /// cells of either layer, Σ (p̃_later − p̃_installed)² / v with
     /// v = p̃_later (1 − p̃_later) / B_later, B the cell's effective blocks
-    /// (the block, not the lot, is the unit of evidence), is compared with
-    /// the χ² quantile at `confidence` on as many degrees as cells tested
-    /// (one joint test, no per-cell correction). A cell whose later p̃ has no
+    /// (the block, not the lot, is the unit of evidence), refutes it when it
+    /// exceeds the number of cells tested: the moment estimate of a positive
+    /// between-layer variance (`statistics::departure_identified`). A cell whose later p̃ has no
     /// variance (p̃ = 1, or no blocks) refutes when the two differ beyond
     /// the relative f64 resolution of the shares (4ε of the larger, the
     /// rounding of their few operations). Without any cell to test nothing
     /// is refuted.
-    pub fn refuted_by(&self, later: &Self, confidence: f64) -> Result<bool> {
+    pub fn refuted_by(&self, later: &Self) -> Result<bool> {
         match (self.strength, later.strength) {
             (None, None) => return Ok(false),
             (None, Some(_)) => return Ok(true),
@@ -150,7 +150,7 @@ impl PublicServiceLaw {
                 return Ok(true);
             }
         }
-        Ok(degrees > 0 && statistic > crate::joint::statistics::chi_squared_quantile(confidence, degrees)?)
+        Ok(crate::joint::statistics::departure_identified(statistic, degrees))
     }
 
     /// p̃ at the condition's side and ordinary lots, distance 0 only; None
@@ -301,13 +301,13 @@ mod tests {
         let installed = law.public.clone().unwrap();
         let near = PublicServiceLaw { strength: Some(2.0), cells: vec![PublicServiceCell {
             side: 0, ordinary_lots: 5, served: 6.1, ordinary: 10.0, effective_blocks: 3.0 }] };
-        assert!(!installed.refuted_by(&near, 0.99).unwrap());
+        assert!(!installed.refuted_by(&near).unwrap());
         let far = PublicServiceLaw { strength: Some(2.0), cells: vec![PublicServiceCell {
             side: 0, ordinary_lots: 5, served: 10.0, ordinary: 400.0, effective_blocks: 300.0 }] };
-        assert!(installed.refuted_by(&far, 0.99).unwrap());
+        assert!(installed.refuted_by(&far).unwrap());
         let unidentified = PublicServiceLaw { strength: None, cells: Vec::new() };
-        assert!(unidentified.refuted_by(&installed, 0.99).unwrap());
-        assert!(!unidentified.refuted_by(&unidentified, 0.99).unwrap());
+        assert!(unidentified.refuted_by(&installed).unwrap());
+        assert!(!unidentified.refuted_by(&unidentified).unwrap());
         law.rows = vec![ServiceRow { condition, allocation_probability: 0.7, observations: 3, censored: 0 }];
         assert_eq!(law.allocation_probability(condition), 0.7);
     }

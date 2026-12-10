@@ -1064,7 +1064,20 @@ fn band_rows(
         {
             return Ok(rows);
         }
-        *representatives = frozen(representatives);
+        let next = frozen(representatives);
+        // Also stable: freezing adds no point. A reached leaf whose row is
+        // Unknown has no stay weights (`Leaf::points`), so its arrivals
+        // never become points; its row stays Missing (no value) in these
+        // rows, and building them again would reproduce them exactly.
+        if representatives.leaves.len() == leaves && rows.iter().all(|rows| rows.len() == leaves)
+            && next.leaves.iter().zip(&representatives.leaves).all(|(after, before)| {
+                (after.exposure.is_empty() && before.exposure.is_empty())
+                    || (!before.exposure.is_empty() && after.exposure == before.exposure)
+            })
+        {
+            return Ok(rows);
+        }
+        *representatives = next;
     }
 }
 

@@ -492,6 +492,7 @@ impl Driver {
             let worker_io = std::sync::Arc::clone(&io);
             let waker = self.waker.clone();
             std::thread::Builder::new().name("order-identity".into()).spawn(move || {
+                crate::model_lifecycle::placement::leave_event_core();
                 let answer = match worker_io.send(write) {
                     Ok(handoff) => crate::command_link::response_of(worker_io.wait(&handoff, until)),
                     Err(refused) => Err(format!("identity check not sent: {refused:?}")),

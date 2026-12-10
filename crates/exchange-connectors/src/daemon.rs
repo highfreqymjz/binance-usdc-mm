@@ -25,8 +25,8 @@ use std::{
 /// worker ended (`private`, reason) after its last record.
 type Handed = std::result::Result<stream::Record, (bool, String)>;
 
-/// The two streams' ingress queues, taken in receive order (R3 §1: the
-/// local receive sequence defines the processing order). Each queue is
+/// The two streams' ingress queues, taken in receive order (SYSTEM_INVARIANTS:
+/// the local receive sequence defines the processing order). Each queue is
 /// bounded on its own, so a full public queue never refuses a private
 /// record; each keeps its stream's order (one worker per queue). The record
 /// taken next is the earlier received of the two queue heads, the private
@@ -258,6 +258,10 @@ pub struct ConfigFile {
     /// `model_lifecycle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
+    /// A predecessor's learning evidence, offered once to a new ledger's
+    /// first formation (`model_lifecycle::evidence_import`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_import: Option<crate::model_lifecycle::evidence_import::LearningImport>,
     /// The key type the ordinary command connection (ws-fapi) signs with.
     pub command_key: crate::auth::CommandKey,
     #[serde(default = "default_wal_bytes")]
@@ -1202,6 +1206,10 @@ pub(crate) fn run_stoppable(
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
+    // Decided before any thread is spawned: every thread inherits the CPUs
+    // off the event core; the event thread takes its core when its loop
+    // starts (`placement`).
+    crate::model_lifecycle::placement::begin();
     let execution = &config.execution;
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
     // A resumed WAL's deployment binding is part of its persisted identity.
@@ -1715,6 +1723,7 @@ pub(crate) fn run_stoppable(
         }
     };
     let mut last_status: Option<Instant> = None;
+    crate::model_lifecycle::placement::enter_event_thread();
     let result = (|| -> Result<()> {
         loop {
             if let Some(driver) = &mut driver { driver.begin_mutation_turn(); }

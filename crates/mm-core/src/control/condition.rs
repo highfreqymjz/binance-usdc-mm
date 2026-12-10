@@ -651,12 +651,12 @@ pub(crate) mod tests {
         Parameters {
             beta: vec![2.0],
             excitation: vec![vec![vec![excitation]]],
-            channels: vec![Channel { kind: EventKind::ConsumeBid, cap: 1.0, weights: vec![0.0], mark_scale: 4.0, marks }],
+            channels: vec![Channel { kind: EventKind::ConsumeBid, cap: 1.0, weights: crate::control::model::MarketFeature::test_weights(), mark_scale: 4.0, marks }],
         }
     }
 
     fn point(h: f64, seconds: f64) -> ConditionStay {
-        ConditionStay { memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new() }
+        ConditionStay { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds, events: Vec::new() }
     }
 
     /// Baseline μ = sigmoid(0) = 0.5. Leaves split at λ = 1 and 2.
@@ -730,7 +730,7 @@ pub(crate) mod tests {
         let mut evidence = ConditionalExposureEvidence::empty("cd".repeat(32), Watermark { sequence: 1, chain_sha256: "ab".repeat(32) });
         // λ = 0.5 + 0.5 h: 0.8 (3 s), 1.7 (1 s), 2.5 (1 s).
         for (h, seconds) in [(0.6, 3.0), (2.4, 1.0), (4.0, 1.0)] {
-            evidence.points.push(ConditionExposurePoint { memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new() });
+            evidence.points.push(ConditionExposurePoint { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds, events: Vec::new() });
         }
         evidence.covered_seconds = 5.0;
         let coarse = ConditionPartition::coarse(1);

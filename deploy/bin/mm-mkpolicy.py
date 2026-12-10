@@ -176,8 +176,6 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, command_key
         "money_decimals": contract["money_decimals"],
         "quantity_decimals": contract["limits"]["units"]["quantity_decimals"],
         "fee_rounding_scale": contract["fee_schedule"]["rounding_scale"],
-        "exit_reserve_numerator": contract["exit_reserve_numerator"],
-        "exit_reserve_denominator": contract["exit_reserve_denominator"],
         "command_key": command_key,
     }
 

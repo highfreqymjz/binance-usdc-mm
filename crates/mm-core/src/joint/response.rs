@@ -365,26 +365,15 @@ pub struct ResponseScore {
 }
 
 impl ResponseScore {
-    /// Whether the intervals reject the forecast at `confidence` when
-    /// `tests` interval lengths are tested together.
-    ///
-    /// One-sided test of E[δ] ≤ 0 at level α = (1 − confidence)/tests
-    /// (Bonferroni over the lengths tested at this cut): reject when
-    ///   mean δ > k·√(mean δ² / n),   k = √((1 − α)/α)   (Cantelli),
-    /// n the effective intervals. The raw second moment bounds the variance
-    /// from above without estimating a centre, and since mean δ ≤ √(mean δ²)
-    /// the statistic is at most √n: with n ≤ k² = (1 − α)/α intervals no
-    /// sample can reject, so a level is never rejected on fewer effective
-    /// intervals than the confidence requires. With n ≤ 1 nothing rejects.
-    /// δ is unbounded, so no finite-sample bound holds for every
-    /// distribution; this is the conservative one that needs no constant.
-    pub fn rejects(&self, confidence: f64, tests: usize) -> bool {
-        if !(confidence > 0.0 && confidence < 1.0) || tests == 0 || !(self.effective_intervals > 1.0) {
-            return false;
-        }
-        let alpha = (1.0 - confidence) / tests as f64;
-        let k = ((1.0 - alpha) / alpha).sqrt();
-        self.excess_ticks_squared > k * (self.excess_second_moment / self.effective_intervals).sqrt()
+    /// Whether the intervals' prospective score prefers the zero forecast:
+    /// the mean excess squared error δ = (y − f)² − y² of the forecast,
+    /// frozen before each interval was observed, is positive. A comparison
+    /// of prospective scores (Gneiting–Raftery), not a test at a chosen
+    /// level: whichever forecast scored better on the later intervals is
+    /// the one used. With at most one effective interval nothing is
+    /// compared.
+    pub fn rejects(&self) -> bool {
+        self.effective_intervals > 1.0 && self.excess_ticks_squared > 0.0
     }
 
     fn valid(&self) -> bool {

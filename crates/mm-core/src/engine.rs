@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 198;
+pub const STATE_VERSION: u32 = 199;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -82,42 +82,6 @@ pub struct Config {
     pub maximum_commands: usize,
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
-    /// Venue price band check on quote admission (`Contract::price_band`).
-    #[serde(default)]
-    pub price_band_gate: PriceBandGate,
-}
-/// With a contract price band (Binance `PERCENT_PRICE`), a post or amend is
-/// admitted, and sent, only while its price lies inside the band around the
-/// official mark, exactly as the venue computes it (`PriceBand::quote_bounds`),
-/// and that mark was received at most `maximum_mark_age_ms` before. The
-/// venue checks the band at its own current Mark; a quote the Mark has moved
-/// past since is rejected by the venue, a real recorded outcome, not a loss.
-/// No margin is added: none has a venue rule or measured law behind it. Otherwise it is withheld like a
-/// quote that loses its official eligibility: it waits and lapses unsent, or, prepared,
-/// is withdrawn. Cancels and reduces are never gated; a contract without a
-/// band is not gated.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct PriceBandGate {
-    /// Oldest official mark the band is computed from.
-    pub maximum_mark_age_ms: u64,
-}
-impl Default for PriceBandGate {
-    fn default() -> Self {
-        Self {
-            maximum_mark_age_ms: 3_000,
-        }
-    }
-}
-impl PriceBandGate {
-    pub fn validate(&self) -> Result<()> {
-        if self.maximum_mark_age_ms == 0
-            || self.maximum_mark_age_ms.checked_mul(1_000_000).is_none()
-        {
-            return Err("invalid price band gate".into());
-        }
-        Ok(())
-    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountHealth {
@@ -310,6 +274,19 @@ struct CompatibleRelease<'a> {
     control: &'a ControlSnapshot,
 }
 
+/// A safety exit liability (`State::exit_liability`), money atoms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ExitLiability {
+    pub slippage: i128,
+    pub fee: i128,
+}
+
+impl ExitLiability {
+    pub(crate) fn total(self) -> Result<i128> {
+        self.slippage.checked_add(self.fee).ok_or_else(|| "exit liability overflow".into())
+    }
+}
+
 struct ControlAccountCut {
     obligations: BTreeMap<u64, OwnDisplay>,
     reachable: (i64, i64),
@@ -352,24 +329,30 @@ impl AccountMargin {
         Ok(())
     }
 
+    /// Whether the account carries the reachable obligations: their margin
+    /// at `margin_price` on `gross_atoms` plus the safety exit liability of
+    /// the reachable inventory (`exit[0]`, `State::exit_liability`) against
+    /// equity, and the margin added beyond the held position plus the exit
+    /// liability added beyond the held position's own (`exit[1]`) against
+    /// free margin. The sweep cost is convex in the quantity, so the
+    /// difference of the two liabilities is the marginal one, never less
+    /// than the liability of the added quantity alone.
     fn check_obligations(
         &self,
         contract: &Contract,
         margin_price: i64,
         gross_atoms: i64,
-        exit_price: i64,
-        net_atoms: i64,
+        exit: [i128; 2],
     ) -> Result<()> {
-        let required = |gross, net| -> Result<i128> {
+        let [reachable_exit, held_exit] = exit;
+        let added_exit = reachable_exit.checked_sub(held_exit).ok_or("exit liability overflow")?.max(0);
+        let required = |gross, exit: i128| -> Result<i128> {
             contract.margin_requirement(contract.notional(margin_price, gross)?)?
-                .checked_add(contract.exit_reserve(contract.notional(exit_price, net)?)?)
+                .checked_add(exit)
                 .ok_or_else(|| "margin reserve overflow".into())
         };
-        let margin = required(gross_atoms, net_atoms)?;
-        let added_margin = required(
-            gross_atoms.saturating_sub(self.held_atoms).max(0),
-            net_atoms.saturating_sub(self.held_atoms).max(0),
-        )?;
+        let margin = required(gross_atoms, reachable_exit)?;
+        let added_margin = required(gross_atoms.saturating_sub(self.held_atoms).max(0), added_exit)?;
         if margin > self.equity || added_margin > self.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
@@ -2161,7 +2144,6 @@ impl State {
     pub fn new(config: Config) -> Result<Self> {
         config.contract.validate()?;
         config.mandate.validate()?;
-        config.price_band_gate.validate()?;
         if config.maximum_orders == 0
             || config.maximum_commands == 0
             || config.maximum_frame_facts == 0
@@ -2421,10 +2403,13 @@ impl State {
             .position
             .checked_abs()
             .ok_or("position overflow")?;
+        // The venue's margin of the held position moves with the Mark; the
+        // safety exit liability is the observed book's, charged where the
+        // health is checked (`State::safety_health`), not in free margin.
         let margin = |price| -> Result<i128> {
             self.config
                 .contract
-                .required_margin(self.config.contract.notional(price, held)?)
+                .margin_requirement(self.config.contract.notional(price, held)?)
         };
         let rise = margin(mark)?
             .checked_sub(margin(h.mark_price)?)
@@ -2453,7 +2438,18 @@ impl State {
                 .checked_abs()
                 .ok_or("position overflow")?,
         )?;
-        let (isolated_equity, maintenance_and_exit) = self.position_margin(&marked, notional)?;
+        // Account facts are evidence and are never refused here: a held
+        // position whose exit liability is not certifiable on the observed
+        // book (`State::exit_liability`) leaves the interlock unhealthy, so
+        // no new risk is sent, while cancels and reductions go on.
+        let (isolated_equity, margin) = self.position_margin_without_exit(&marked, notional)?;
+        let maintenance_and_exit = match self.exit_liability(
+            self.ledger.position, marked.mark_price, marked.mark_price, h.observed_ns,
+        ) {
+            Ok(exit) => Some(margin.checked_add(exit.total()?).ok_or("margin reserve overflow")?),
+            Err(reason) if reason.starts_with("Unknown") => None,
+            Err(reason) => return Err(reason),
+        };
         Ok(crate::safety::Health {
             observed_at_ms: h.observed_ns / 1_000_000,
             public_valid_until_ms: h.public_valid_until_ns / 1_000_000,
@@ -2805,12 +2801,29 @@ impl State {
         }
         let capacity = net_cap.min(gross_cap.saturating_sub(outstanding).max(0))
             .min(i64::MAX / lot - outstanding);
+        // The exit liability of a reachable inventory of `net` atoms in
+        // every direction the inventory can take: long where buying is
+        // authorized or a long is held, short likewise. Uncertifiable
+        // liability funds nothing new.
+        let position = self.ledger.position;
+        let directions: Vec<i64> = [1_i64, -1].into_iter()
+            .filter(|&direction| mandate.allows_side(direction) || position.signum() == direction)
+            .collect();
+        let held_exit = self.exit_liability(position, price, price, now_ns).and_then(ExitLiability::total);
+        let exit = |net: i64| -> Result<[i128; 2]> {
+            let mut reachable = 0_i128;
+            for &direction in &directions {
+                let signed = net.checked_mul(direction).ok_or("exit quantity overflow")?;
+                reachable = reachable.max(self.exit_liability(signed, price, price, now_ns)?.total()?);
+            }
+            Ok([reachable, *held_exit.as_ref().map_err(|reason| reason.to_string())?])
+        };
         let (mut funded, mut upper) = (0, capacity);
         while funded < upper {
             let middle = upper - (upper - funded) / 2;
             let gross = (middle + outstanding) * lot;
             let net = (middle + net_extension) * lot;
-            if margin.check_obligations(contract, price, gross, price, net).is_ok() {
+            if exit(net).and_then(|exit| margin.check_obligations(contract, price, gross, exit)).is_ok() {
                 funded = middle;
             } else {
                 upper = middle - 1;
@@ -2826,11 +2839,42 @@ impl State {
         Ok(minimum..=maximum)
     }
 
+    /// The safety exit liability of the signed inventory `position`
+    /// (quantity atoms; final closeout §4): what reducing it now costs
+    /// beyond its value at `reference` (price atoms, the Mark the check
+    /// values the inventory at), in money atoms. Its slippage is the adverse
+    /// part of sweeping |position| through the authoritative covered book
+    /// on the reducing side, the maximum own displayed quantity excluded
+    /// (`Book::sweep_prefix`); its fee the reduce-only taker fee reserve at
+    /// `fee_price`. It is a liability on the observed depth, not an
+    /// expectation: the expected exit cost under the conditional disposal
+    /// depth law, command latency and price evolution is valued once, in V
+    /// (the disposal terminal G); the authorized stress price move is
+    /// charged by the stress check, and the slippage is measured against
+    /// the book the move would carry with it. Err (Unknown) when the book
+    /// is not valid or its covered depth does not absorb the quantity: the
+    /// liability is then not certifiable and whatever new risk depends on
+    /// it is refused. Cancels and reductions never read it.
+    pub(crate) fn exit_liability(&self, position: i64, reference: i64, fee_price: i64, now_ns: u64) -> Result<ExitLiability> {
+        if position == 0 {
+            return Ok(ExitLiability::default());
+        }
+        let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
+        let side = if position > 0 { -1 } else { 1 };
+        let contract = &self.config.contract;
+        let prefix = self.book.sweep_prefix(side, quantity, None, self.own_displayed_bounds()?)
+            .map_err(|reason| format!("Unknown: exit liability: {reason}"))?;
+        let slippage = prefix.adverse_product(side, reference)?
+            .checked_mul(contract.notional_multiplier()?).ok_or("exit slippage overflow")?;
+        let fee = contract.execution_fee_reserve(fee_price, quantity, true, now_ns)?;
+        Ok(ExitLiability { slippage, fee })
+    }
+
     /// Price the currently selected protective reduction on the observed book.
     /// The same exit policy supplies IOC limits, quantities, refusal/backoff and
     /// outstanding-obligation gates. Receipt and future liquidity uncertainty
     /// still belong to the conditional execution kernel.
-    pub fn terminal_disposal_depth(&self, maximum_age_ns: u64) -> Result<Option<TerminalDisposalDepth>> {
+    pub fn terminal_disposal_depth(&self) -> Result<Option<TerminalDisposalDepth>> {
         let Some((exit, plan)) = self.protective_exit_plan(self.clock_ns, 0)? else {
             return Ok(None);
         };
@@ -2842,19 +2886,19 @@ impl State {
                     exit.residual_reason.as_deref().unwrap_or("an applicable reduction")))
             };
         };
-        self.terminal_reduction_depth_at(action, self.clock_ns, maximum_age_ns)
+        self.terminal_reduction_depth_at(action, self.clock_ns)
             .map(|(depth, _)| Some(depth))
     }
 
     /// Price an admitted reduce-only request on its pre-attempt facts.
     /// This returns displayed depth at the request limit and signed fee terms.
     pub fn terminal_reduction_depth_at(
-        &self, action: &Action, now_ns: u64, maximum_age_ns: u64,
+        &self, action: &Action, now_ns: u64,
     ) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
-        self.reduction_depth_for_position(action, now_ns, maximum_age_ns, self.ledger.position)
+        self.reduction_depth_for_position(action, now_ns, self.ledger.position)
     }
 
-    fn reduction_depth_for_position(&self, action: &Action, now_ns: u64, maximum_age_ns: u64,
+    fn reduction_depth_for_position(&self, action: &Action, now_ns: u64,
         position: i64) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
         use crate::control::interval::Interval;
         let Action::Reduce { side, lots, limit } = action else {
@@ -2863,11 +2907,15 @@ impl State {
         if now_ns < self.clock_ns || i64::from(*side) != -position.signum() || *lots <= 0 {
             return Err("Unknown: terminal depth request does not reduce the pre-attempt position".into());
         }
-        let mark = self.official_mark.as_ref().ok_or("Unknown: terminal depth lacks Official Mark")?;
-        if [self.book.receive_ns, mark.receive_ns].into_iter().any(|received| {
-            now_ns.checked_sub(received).is_none_or(|age| age > maximum_age_ns)
-        }) {
-            return Err("Unknown: terminal depth book/Mark cut is stale or in the future".into());
+        // Current authoritative facts, not a fixed age: the Mark of the
+        // stream's gap-free run and the depth of a book with no identified
+        // gap, neither received after `now_ns`.
+        let mark = self.current_official_mark()
+            .ok_or("Unknown: terminal depth lacks a current Official Mark")?;
+        let depth_covered = self.public_sources.get(crate::input::PublicStream::DepthDelta.source())
+            .is_some_and(|cursor| !cursor.identified_gap());
+        if !depth_covered || [self.book.receive_ns, mark.receive_ns].into_iter().any(|received| received > now_ns) {
+            return Err("Unknown: terminal depth book/Mark cut is not current or is in the future".into());
         }
         let contract = &self.config.contract;
         let fees = contract.fee_schedule.as_ref()
@@ -3525,13 +3573,24 @@ impl State {
     }
 
     /// The equity that margins the open position and what it must cover:
-    /// an isolated position's own equity against maintenance plus the exit
-    /// reserve, or (cross margin) the account equity against the required
-    /// margin.
+    /// an isolated position's own equity against maintenance, or (cross
+    /// margin) the account equity against the margin requirement, each
+    /// plus the safety exit liability of the held position at the Mark
+    /// (`State::exit_liability`, slippage on the observed book and the
+    /// reduce-only fee). Err (Unknown) while that liability is not
+    /// certifiable.
     fn position_margin(&self, h: &AccountHealth, notional: i128) -> Result<(i128, i128)> {
+        let (equity, margin) = self.position_margin_without_exit(h, notional)?;
+        let exit = self.exit_liability(self.ledger.position, h.mark_price, h.mark_price, h.observed_ns)?.total()?;
+        Ok((equity, margin.checked_add(exit).ok_or("margin reserve overflow")?))
+    }
+
+    /// `position_margin` before the exit liability.
+    fn position_margin_without_exit(&self, h: &AccountHealth, notional: i128) -> Result<(i128, i128)> {
+        let contract = &self.config.contract;
         Ok(match h.position_equity {
-            Some(own) => (own, self.config.contract.maintenance_and_exit(notional)?),
-            None => (h.equity, self.config.contract.required_margin(notional)?),
+            Some(own) => (own, crate::risk::maintenance(notional, &contract.maintenance)?),
+            None => (h.equity, contract.margin_requirement(notional)?),
         })
     }
     pub fn next_command_id(&self) -> Result<u64> {
@@ -5469,7 +5528,7 @@ impl State {
             Action::Cancel { .. } | Action::Reduce { .. } => None,
         })
     }
-    /// The venue price band (`PriceBandGate`) for a post or amend at its
+    /// The venue price band (`State::venue_quote_bounds_atoms`) for a post or amend at its
     /// price, against the official mark as of `now_ns`.
     pub fn price_band_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         if self.config.contract.price_band.is_none() {
@@ -5489,23 +5548,35 @@ impl State {
         Ok(())
     }
 
+    /// The venue band (Binance `PERCENT_PRICE`) around the current Official
+    /// Mark (`State::current_official_mark`). No fixed Mark age and no
+    /// margin: a quote inside the band at the latest Mark that the venue's
+    /// own Mark has moved past by the time it arrives is refused (-4016,
+    /// -4024, a definite "not placed"), a real outcome of the conditional
+    /// command law whose cost V carries, not a loss to guard here.
     fn venue_quote_bounds_atoms(&self, now_ns: u64) -> Result<[i128; 2]> {
         let Some(band) = &self.config.contract.price_band else {
             return Ok([1, i128::from(i64::MAX)]);
         };
-        let gate = &self.config.price_band_gate;
         let mark = self
-            .official_mark
-            .as_ref()
-            .ok_or("no official mark for the price band: new quotes withheld")?;
-        let maximum_age_ns = gate
-            .maximum_mark_age_ms
-            .checked_mul(1_000_000)
-            .ok_or("price band mark age overflow")?;
-        if now_ns.checked_sub(mark.receive_ns).is_none_or(|age| age > maximum_age_ns) {
-            return Err("official mark too old for the price band: new quotes withheld".into());
-        }
+            .current_official_mark()
+            .filter(|mark| mark.receive_ns <= now_ns)
+            .ok_or("no current official mark for the price band: new quotes withheld")?;
         band.quote_bounds(mark.price_atoms)
+    }
+
+    /// The Official Mark as a current authoritative fact: the latest
+    /// receipt of the Mark stream on its current run, which has no
+    /// identified gap. No fixed age: the venue publishes it on its own
+    /// period, a silent connection is the transport and account health's
+    /// to judge (`safety_policy`), and a decision's market freshness is the
+    /// model support's (`maximum_market_age_ns`). A Mark taken from account
+    /// evidence before any stream receipt is not current.
+    pub fn current_official_mark(&self) -> Option<&crate::facts::OfficialMark> {
+        let mark = self.official_mark.as_ref()?;
+        self.public_sources.get(crate::input::PublicStream::Mark.source())
+            .is_some_and(|cursor| !cursor.identified_gap() && cursor.last_receive_ns == mark.receive_ns)
+            .then_some(mark)
     }
 
     fn passive_quote_eligibility_from(
@@ -6349,8 +6420,8 @@ impl State {
     }
 
     /// Capital-neutral trading wealth of the ledger at `at_ns`: the exact
-    /// trading cash, and the position valued at an Official Mark received no
-    /// later than `at_ns` and no older than the price-band gate allows. A
+    /// trading cash, and the position valued at the current Official Mark
+    /// (`State::current_official_mark`) received no later than `at_ns`. A
     /// flat ledger needs no Mark. None without a confirmed position, with a
     /// fee still unknown, or without a qualified Mark for an open position.
     pub fn marked_trading_wealth(&self, at_ns: u64) -> Option<MarkedWealth> {
@@ -6363,11 +6434,7 @@ impl State {
         let mark = if position == 0 {
             None
         } else {
-            let mark = self.official_mark.as_ref()?;
-            let maximum_age_ns = self.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
-            if at_ns.checked_sub(mark.receive_ns)? > maximum_age_ns {
-                return None;
-            }
+            let mark = self.current_official_mark().filter(|mark| mark.receive_ns <= at_ns)?;
             Some(OperatingMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns })
         };
         let marked_position_18 = match &mark {
@@ -6398,11 +6465,7 @@ impl State {
         }
         let Some(bbo) = self.economic_bbo_at(at_ns)? else { return Ok(None) };
         let x = EconomicPrice::from_bbo_atoms(bbo.bid, bbo.ask)?;
-        let maximum_age_ns = self.config.price_band_gate.maximum_mark_age_ms
-            .checked_mul(1_000_000).ok_or("Official Mark TTL overflow")?;
-        let mark_observation = self.official_mark.as_ref().filter(|mark| {
-            at_ns.checked_sub(mark.receive_ns).is_some_and(|age| age <= maximum_age_ns)
-        });
+        let mark_observation = self.current_official_mark().filter(|mark| mark.receive_ns <= at_ns);
         let mark = mark_observation.map(AccountingMark::from_observation).transpose()?;
         EconomicWealth::from_inventory(
             cash, Some(bbo.receive_ns), mark_observation.map(|mark| mark.receive_ns),
@@ -7034,17 +7097,17 @@ impl State {
                     .loss_reference_equity_product_atoms
                     .checked_sub(wealth)
                     .ok_or("loss overflow")?;
-                let quantity = self
-                    .ledger
-                    .position
-                    .checked_abs()
-                    .ok_or("position overflow")?;
-                let notional = contract.notional(price, quantity)?;
-                let exit = crate::contracts::ratio_ceil(
-                    notional,
-                    contract.exit_reserve_numerator,
-                    contract.exit_reserve_denominator,
-                )?;
+                // The loss of exiting now: the marked loss plus the safety
+                // exit liability of the held position on the observed book.
+                // Not certifiable (Unknown) while the book is not valid or
+                // too shallow: the marked loss alone is compared then, and
+                // the interlock is unhealthy (`State::safety_health`), so
+                // no new risk is sent until the book certifies the exit.
+                let exit = match self.exit_liability(self.ledger.position, price, price, self.clock_ns) {
+                    Ok(exit) => exit.total()?,
+                    Err(reason) if reason.starts_with("Unknown") => 0,
+                    Err(reason) => return Err(reason),
+                };
                 loss.max(0)
                     .checked_add(exit)
                     .ok_or_else(|| "liquidation loss overflow".into())
@@ -12540,7 +12603,15 @@ impl FundedExposureBase {
         let margin_price = upper_mark.max(price);
         let maximum_inventory = low.checked_abs().ok_or("stress inventory overflow")?
             .max(high.checked_abs().ok_or("stress inventory overflow")?);
-        let exit = contract.exit_reserve(contract.notional(upper_mark, maximum_inventory)?)?;
+        // The safety exit slippage of each reachable extreme on the
+        // observed book against the Mark (`State::exit_liability`; the
+        // stress move is in the endpoint losses, the reduce-only fee of the
+        // largest reachable inventory in `disposal_fee`).
+        let slippage = |position: i64| -> Result<i128> {
+            Ok(state.exit_liability(position, mark, upper_mark, now)?.slippage)
+        };
+        let exit = slippage(low.min(0))?.max(slippage(high.max(0))?);
+        let held_exit = slippage(self.position)?;
         let disposal_fee = contract.execution_fee_reserve(upper_mark, maximum_inventory, true, now)?;
         let disposal = exit.checked_add(disposal_fee).ok_or("stress disposal overflow")?;
         let loss = endpoint_loss[0].max(endpoint_loss[1]).checked_add(disposal)
@@ -12558,14 +12629,17 @@ impl FundedExposureBase {
             let reachable_notional = contract.notional(upper_mark, maximum_inventory)?;
             (
                 own.checked_add(posted).ok_or("isolated equity overflow")?,
-                contract.maintenance_and_exit(reachable_notional)?,
-                contract.exit_reserve(reachable_notional)?,
+                crate::risk::maintenance(reachable_notional, &contract.maintenance)?
+                    .checked_add(exit).ok_or("margin reserve overflow")?,
+                exit,
             )
         } else {
-            let (equity, required) = state.position_margin(health, held_notional)?;
-            (equity, required, contract.exit_reserve(held_notional)?)
+            let required = contract.margin_requirement(held_notional)?
+                .checked_add(held_exit).ok_or("margin reserve overflow")?;
+            (health.equity, required, held_exit)
         };
-        // Account margin already reserves exit slippage and the Maker fees.
+        // The obligations check charges the exit slippage; the price loss of
+        // filled orders and the reduce-only fee are reserved here.
         let additional_funding = endpoint_price_loss[0].max(endpoint_price_loss[1])
             .checked_add(disposal_fee).ok_or("stress funding overflow")?;
         funding.reserve_fee(additional_funding)?;
@@ -12587,7 +12661,7 @@ impl FundedExposureBase {
         {
             return Err("contingent loss exceeds authorized resources".into());
         }
-        funding.check_obligations(contract, margin_price, gross, upper_mark, maximum_inventory)?;
+        funding.check_obligations(contract, margin_price, gross, [exit, held_exit])?;
         state.safety.check_budget_with_loss(mandate, current_loss, loss)
     }
 }

@@ -299,7 +299,10 @@ impl OperatingLedger {
         }
         let mark = before.official_mark.as_ref().ok_or("capital exposure lacks an official mark")?;
         let contract = &before.config.contract;
-        let margin = contract.required_margin(contract.notional(mark.price_atoms, quantity)?)?;
+        // Capital the exposure occupies: its margin. The expected exit cost is
+        // valued in V and the safety exit liability is a hard check, neither
+        // capital spent.
+        let margin = contract.margin_requirement(contract.notional(mark.price_atoms, quantity)?)?;
         self.capital_atom_ns = margin
             .checked_mul(i128::from(elapsed_ns))
             .and_then(|slice| self.capital_atom_ns.checked_add(slice))

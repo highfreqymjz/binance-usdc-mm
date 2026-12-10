@@ -447,7 +447,10 @@ impl AsyncReads {
             }
             std::thread::Builder::new()
                 .name("recovery-read".into())
-                .spawn(worker)
+                .spawn(move || {
+                    crate::model_lifecycle::placement::leave_event_core();
+                    worker()
+                })
                 .map_err(|_| "unable to start recovery read worker")?;
             self.pending.push(PendingRead {
                 abandoned: false,
@@ -565,7 +568,10 @@ impl AsyncReads {
         };
         std::thread::Builder::new()
             .name("account-read-ws".into())
-            .spawn(worker)
+            .spawn(move || {
+                crate::model_lifecycle::placement::leave_event_core();
+                worker()
+            })
             .map_err(|_| "unable to start recovery read worker")?;
         self.pending.push(PendingRead {
             abandoned: false,

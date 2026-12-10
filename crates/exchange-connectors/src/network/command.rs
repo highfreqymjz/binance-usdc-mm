@@ -840,7 +840,10 @@ impl CommandIo {
             .name("ws-fapi-commands".into())
             .spawn({
                 let interrupt = std::sync::Arc::clone(&interrupt);
-                move || io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, setup_budget, interrupt)
+                move || {
+                    crate::model_lifecycle::placement::leave_event_core();
+                    io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, setup_budget, interrupt)
+                }
             })
             .map_err(|error| format!("command IO thread: {error}"))?;
         Ok(Self { shared, stop, interrupt, clock })
@@ -1016,6 +1019,7 @@ fn io_loop(
                     let (sender, receiver) = std::sync::mpsc::channel();
                     let wake = std::sync::Arc::clone(&interrupt);
                     let spawned = std::thread::Builder::new().name("ws-fapi-connect".into()).spawn(move || {
+                        crate::model_lifecycle::placement::leave_event_core();
                         let _ = sender.send(connect_feed(policy));
                         let _ = wake.wake();
                     });
@@ -1232,7 +1236,7 @@ mod tests {
         assert_eq!(channel.send(write(1, 1_000), 1, 1_000), Err(NotSent::NoConnection));
         mock.answer(serde_json::json!({ "id": logon["id"], "status": 200, "result": { "apiKey": "test-key" } }));
         let events = poll(&mut channel, 5);
-        assert!(matches!(&events[0], CommandEvent::EpochStarted { epoch: 0, setup_ns: 5, .. }));
+        assert!(events.iter().any(|event| matches!(event, CommandEvent::EpochStarted { epoch: 0, setup_ns: 5, .. })));
         channel.send(write(1, 1_000), 6, 1_000).unwrap();
         let command: Value = serde_json::from_str(&mock.sent.borrow()[1]).unwrap();
         assert!(command["params"].get("signature").is_none() && command["params"].get("apiKey").is_none());

@@ -1001,20 +1001,19 @@ impl TouchEvidence {
     }
 
     /// Whether what has been counted since this evidence (`current`)
-    /// refutes the touch laws estimated from it, at `confidence`: the score
+    /// refutes the touch laws estimated from it: the score
     /// test of the published laws on the later counts alone, predicted
     /// before they were observed. Per side the shift count over the later
     /// exposure ΔE is Poisson with mean r ΔE, r = n/E, and its improving
     /// shifts are binomial with share u = up/n; the statistic
     /// Σ (Δn − r ΔE)²/(r ΔE) + Σ (Δup − u Δn)²/(Δn u (1 − u)) is
-    /// asymptotically χ² on the terms with data. A count the published
+    /// a sum of squared standardized departures on the terms with data,
+    /// refuting when it exceeds their number (the moment estimate of a
+    /// positive between-law variance, `statistics::departure_identified`).
+    /// A count the published
     /// laws give no probability (r = 0 or u ∈ {0, 1} contradicted), or
     /// counts that restarted below the published ones, refute them outright.
-    /// Checked again at every cut, the χ² quantile is a re-estimation
-    /// heuristic, not a test level: repeated looks and a misspecified count
-    /// law leave its error rate unbounded (`public_learner` module
-    /// documentation).
-    pub(super) fn refuted_by(&self, current: &Self, confidence: f64) -> Result<bool> {
+    pub(super) fn refuted_by(&self, current: &Self) -> Result<bool> {
         let elapsed = current.exposure_seconds - self.exposure_seconds;
         if !(elapsed >= 0.0) || !(self.exposure_seconds > 0.0) {
             return Ok(true);
@@ -1049,7 +1048,7 @@ impl TouchEvidence {
                 }
             }
         }
-        Ok(degrees > 0 && statistic > mm_core::joint::statistics::chi_squared_quantile(confidence, degrees)?)
+        Ok(mm_core::joint::statistics::departure_identified(statistic, degrees))
     }
 }
 
@@ -1082,7 +1081,7 @@ mod touch_evidence_tests {
     #[test]
     fn condition_exposure_keeps_the_recent_window() {
         let point = |seconds: f64, h: f64| mm_core::control::model::ConditionExposurePoint {
-            memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new(),
+            memory: vec![vec![h]], features: mm_core::control::model::MarketFeature::test_values(), seconds, events: Vec::new(),
         };
         let mut statistics = super::ConditionExposureStatistics {
             parameters_sha256: Some("a".repeat(64)), complete: true, ..Default::default()
@@ -1143,17 +1142,17 @@ mod touch_evidence_tests {
     fn later_counts_refute_touch_laws_only_beyond_their_sampling_error() {
         let published = TouchEvidence { shifts: [100, 100], up: [50, 50], exposure_seconds: 100.0 };
         let same = TouchEvidence { shifts: [200, 200], up: [100, 100], exposure_seconds: 200.0 };
-        assert!(!published.refuted_by(&same, 0.99).unwrap());
-        assert!(!published.refuted_by(&published, 0.99).unwrap());
+        assert!(!published.refuted_by(&same).unwrap());
+        assert!(!published.refuted_by(&published).unwrap());
         let faster = TouchEvidence { shifts: [400, 200], up: [200, 100], exposure_seconds: 200.0 };
-        assert!(published.refuted_by(&faster, 0.99).unwrap());
+        assert!(published.refuted_by(&faster).unwrap());
         let one_sided = TouchEvidence { shifts: [200, 200], up: [190, 100], exposure_seconds: 200.0 };
-        assert!(published.refuted_by(&one_sided, 0.99).unwrap());
+        assert!(published.refuted_by(&one_sided).unwrap());
         let silent = TouchEvidence { shifts: [0, 100], up: [0, 50], exposure_seconds: 100.0 };
         let first = TouchEvidence { shifts: [1, 100], up: [0, 50], exposure_seconds: 101.0 };
-        assert!(silent.refuted_by(&first, 0.99).unwrap());
+        assert!(silent.refuted_by(&first).unwrap());
         let restarted = TouchEvidence { shifts: [10, 10], up: [5, 5], exposure_seconds: 10.0 };
-        assert!(published.refuted_by(&restarted, 0.99).unwrap());
+        assert!(published.refuted_by(&restarted).unwrap());
     }
 }
 
@@ -2883,11 +2882,7 @@ impl TerminalReductions {
             && let Some(order) = after.orders.get(command_id).filter(|order| order.reduce_only)
             && lots.checked_mul(after.config.contract.units().lot) == Some(order.order.total)
         {
-            let depth = before.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)
-                .ok_or_else(|| "terminal depth maximum market age overflow".to_owned())
-                .and_then(|maximum| before.terminal_reduction_depth_at(
-                    &intent.command.action, *now_ns, maximum,
-                ));
+            let depth = before.terminal_reduction_depth_at(&intent.command.action, *now_ns);
             let (depth, sweep) = match depth {
                 Ok((depth, sweep)) => (Ok(depth), sweep),
                 Err(reason) => (Err(reason), None),
@@ -3221,12 +3216,11 @@ impl TerminalDisposalObservation {
                             ))
                     });
                     let marked_inventory_change_18 = (|| {
-                        let (_, _, state) = cut?;
-                        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+                        cut?;
                         let flows = cash_flows?;
                         let closing_cash = (*booked_trading_cash_18)?;
                         let inventory_change = flows.marked_inventory_change(
-                            self.qualified_opening_wealth(maximum_age_ns)?,
+                            self.qualified_opening_wealth()?,
                             (*marked_trading_wealth_18)?, closing_cash,
                         )?;
                         let cash_change = closing_cash.checked_sub(flows.opening_trading_cash_18)?;
@@ -3254,8 +3248,7 @@ impl TerminalDisposalObservation {
                         {
                             return None;
                         }
-                        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
-                        closing.trading_cash_18.checked_sub(self.qualified_opening_wealth(maximum_age_ns)?)
+                        closing.trading_cash_18.checked_sub(self.qualified_opening_wealth()?)
                     })();
                     TerminalCutoffStatus::Observed {
                         through,
@@ -3323,12 +3316,7 @@ impl TerminalDisposalObservation {
                 {
                     return None;
                 }
-                let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms
-                    .checked_mul(1_000_000);
-                let mark = state.official_mark.as_ref().filter(|mark| {
-                    state.clock_ns.checked_sub(mark.receive_ns).zip(maximum_age_ns)
-                        .is_some_and(|(age, maximum)| age <= maximum)
-                });
+                let mark = state.current_official_mark().filter(|mark| mark.receive_ns <= state.clock_ns);
                 let decimals = state.config.contract.money_decimals;
                 let booked_cash = state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
                 let position_confirmed = Self::position_confirmed_at(state, state.clock_ns);
@@ -3346,14 +3334,12 @@ impl TerminalDisposalObservation {
                     mark_receive_ns: mark.map(|mark| mark.receive_ns),
                     booked_trading_cash_18: booked_cash,
                     marked_trading_wealth_18: wealth,
-                    marked_change_from_opening_18: wealth.zip(maximum_age_ns)
-                        .and_then(|(wealth, maximum)| wealth.checked_sub(self.qualified_opening_wealth(maximum)?)),
+                    marked_change_from_opening_18: wealth
+                        .and_then(|wealth| wealth.checked_sub(self.qualified_opening_wealth()?)),
                     economic_wealth,
                     economic_change_from_opening: self.economic_change(economic_wealth),
                     basis_change_from_opening: self.basis_change(economic_wealth),
-                    next_reduce_depth: maximum_age_ns
-                        .ok_or_else(|| "terminal depth maximum market age overflow".to_owned())
-                        .and_then(|maximum| state.terminal_disposal_depth(maximum)),
+                    next_reduce_depth: state.terminal_disposal_depth(),
                     session_settled: state.session_settled() && position_confirmed,
                 })
             }),
@@ -3390,7 +3376,10 @@ impl TerminalDisposalObservation {
         closing?.basis?.sub(self.qualified_opening_economic_wealth()?.basis?).ok()
     }
 
-    fn qualified_opening_wealth(&self, maximum_age_ns: u64) -> Option<i128> {
+    /// The opening wealth when it was marked at the current Official Mark
+    /// of its cut (`State::current_official_mark`, as `observed_wealth`
+    /// read it): the window is uninterrupted and opened by `operating_end`.
+    fn qualified_opening_wealth(&self) -> Option<i128> {
         let observation_ns = if self.opening_position_atoms == 0 {
             self.opening_cut_ns
         } else {
@@ -3399,7 +3388,6 @@ impl TerminalDisposalObservation {
         if self.interrupted || self.opening_through.is_none()
             || self.opening_cut_ns > self.operating_end_ns
             || observation_ns > self.opening_cut_ns
-            || self.operating_end_ns.checked_sub(observation_ns)? > maximum_age_ns
         {
             return None;
         }
@@ -3746,11 +3734,7 @@ impl TerminalDisposalObservation {
     }
 
     fn capture_cutoff(&self, sequence: u64, hash: [u8; 32], state: &State, cutoff_ns: u64) -> TerminalCutoff {
-        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000);
-        let mark = state.official_mark.as_ref().filter(|mark| {
-            cutoff_ns.checked_sub(mark.receive_ns).zip(maximum_age_ns)
-                .is_some_and(|(age, maximum)| age <= maximum)
-        });
+        let mark = state.current_official_mark().filter(|mark| mark.receive_ns <= cutoff_ns);
         let position_confirmed = Self::position_confirmed_at(state, cutoff_ns);
         let decimals = state.config.contract.money_decimals;
         let cash = state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
@@ -3766,8 +3750,8 @@ impl TerminalDisposalObservation {
             booked_trading_cash_18: cash,
             mark_receive_ns: mark.map(|mark| mark.receive_ns),
             marked_trading_wealth_18: wealth,
-            marked_change_from_opening_18: wealth.zip(maximum_age_ns)
-                .and_then(|(wealth, maximum)| wealth.checked_sub(self.qualified_opening_wealth(maximum)?)),
+            marked_change_from_opening_18: wealth
+                .and_then(|wealth| wealth.checked_sub(self.qualified_opening_wealth()?)),
             economic_wealth: Self::observed_economic_wealth(state, cutoff_ns),
         }
     }
@@ -3916,11 +3900,8 @@ fn committed_capital_seconds(state: &State, start_ns: u64, end_ns: u64) -> Resul
     if state.position_confirmed && state.ledger.position == 0 && state.execution_settled() {
         return Ok(Some(Interval::point(0.0)));
     }
-    let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)
-        .ok_or("capital Mark age overflow")?;
-    let Some(mark) = state.official_mark.as_ref().filter(|mark| {
-        mark.receive_ns <= start_ns && end_ns - mark.receive_ns <= maximum_age_ns
-    }) else {
+    // The current Official Mark held over the whole interval.
+    let Some(mark) = state.current_official_mark().filter(|mark| mark.receive_ns <= start_ns) else {
         return Ok(None);
     };
     let Some(margin) = state.occupied_margin_at(mark.margin_atoms()?)? else {
@@ -4576,7 +4557,7 @@ impl OperatingWindows {
 
 fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
-    state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
+    state: &State, model: &Model, through: &Watermark, end: u64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
     use mm_core::control::mark_risk::OfficialMarkRiskEvidence;
     let law = official_mark.coverage_at_cut(state, &model.market, through)?;
@@ -4597,9 +4578,9 @@ fn local_mark_risk(
                 return Err("conditional price response operator has no finite defect".into());
             }
             response.prospective = scores.clone();
-            if let Some(score) = scores.iter().find(|score| score.rejects(confidence, scores.len())) {
+            if let Some(score) = scores.iter().find(|score| score.rejects()) {
                 return Ok((response, Some(format!(
-                    "prospective score rejects the conditional price response over {} Official Mark receipts ({:.3} s): squared error exceeds the zero forecast by {:e} ticks² (mean squared excess {:e}) over {:.1} effective intervals, {} lengths tested at confidence {confidence}",
+                    "prospective score prefers the zero forecast to the conditional price response over {} Official Mark receipts ({:.3} s): squared error exceeds it by {:e} ticks² (mean squared excess {:e}) over {:.1} effective intervals, {} lengths scored",
                     score.receipts, score.seconds, score.excess_ticks_squared, score.excess_second_moment,
                     score.effective_intervals, scores.len(),
                 ))));
@@ -5032,9 +5013,57 @@ pub(super) struct LearnerState {
     constraints_of: Option<mm_core::risk::OperatingAuthorization>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
+    /// The predecessor's evidence these statistics began from, once
+    /// (`evidence_import`); saved so a later formation never imports again
+    /// what its own checkpoint already holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported: Option<super::evidence_import::ImportRecord>,
 }
 
 impl LearnerState {
+    /// Statistics selected from a predecessor: nothing in them is bound to
+    /// a cut of this ledger yet; what is open in them is closed on the first
+    /// record observed (`close_import`).
+    pub(super) fn adopt_import(&mut self, record: super::evidence_import::ImportRecord) {
+        self.position = None;
+        self.previous = None;
+        self.constraints = None;
+        self.constraints_of = None;
+        self.terminal_disposal = None;
+        self.last_refusal = None;
+        self.imported = Some(record);
+    }
+
+    /// Close what imported statistics hold open, as a restart closes it
+    /// (`resume_after_gap`, without a cut of this ledger to bind): immature
+    /// labels interrupted, open queue generations and the open inventory
+    /// episode censored, sent commands interrupted, the open operating
+    /// window dropped. `state` is the state before this ledger's first
+    /// observed record.
+    pub(super) fn close_import(&mut self, state: &Arc<State>) -> Result<()> {
+        self.memory_continuity_interrupted = true;
+        let interruption = Event::Restart;
+        let records = mm_core::learning::execution_increments(state, &interruption, state)?;
+        for record in &records {
+            self.execution.consume(record);
+        }
+        self.execution.queue_removal.interrupt_unobserved_span();
+        self.execution.entry.invalidate_decision_fill_history();
+        self.execution.labels.resume_after_gap(state, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
+        self.execution.interrupt(state);
+        for track in self.execution.tracks.values_mut() {
+            track.resting_ns = None;
+        }
+        self.statistics.observe(state, state, &interruption);
+        self.inventory_exits.observe(state, state, &interruption);
+        self.windows.interrupt();
+        Ok(())
+    }
+
+    pub(super) fn imported(&self) -> Option<&super::evidence_import::ImportRecord> {
+        self.imported.as_ref()
+    }
+
     /// The fill forecast counts of the decision labels (by cause and exact
     /// queue leaves), for the run log's per-window deltas (A4).
     pub(super) fn forecast_counts(&self) -> ForecastCounts {
@@ -5341,9 +5370,7 @@ fn market_law(
         parameters: candidate.parameters.clone(),
         parameters_sha256: candidate.parameters_sha256.clone(),
         conditional_exposure,
-        features: vec![
-            MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels },
-        ],
+        features: MarketFeature::law(imbalance_levels).to_vec(),
         trained_through: Watermark {
             sequence: candidate.trained_through.sequence,
             chain_sha256: candidate.trained_through.chain_hash.clone(),
@@ -5354,15 +5381,16 @@ fn market_law(
     }
 }
 
+/// The omitted prehistory's memory under the stationary subcritical law:
+/// a deterministic upper bound on its expectation, coordinate by coordinate
+/// (the stationary rate times the decays it feeds), with every operation
+/// rounded outward. No confidence level divides it: it is the expected
+/// residual the release carries, not a tail bound.
 fn stationary_memory_bound(
     law: &MarketLaw,
     through: &Watermark,
-    confidence: f64,
     formed_ns: u64,
 ) -> Result<MemoryInitializationBound> {
-    if !(confidence.is_finite() && confidence > 0.0 && confidence < 1.0) {
-        return Err("invalid stationary memory residual confidence".into());
-    }
     let branching = law.parameters.integrated()?;
     let (rho, witness) = mm_core::joint::numeric::stability_certificate(
         &branching, 0.0, 10_000,
@@ -5381,12 +5409,13 @@ fn stationary_memory_bound(
         return Err("stationary Hawkes residual is not finitely bounded".into());
     }
     let stationary_rate = ((baseline_scale * witness_mass).next_up() / subcritical_gap).next_up();
-    let failure_probability = (1.0 - confidence).next_down();
-    let coordinate_count = law.parameters.beta.len() as f64;
     // Each event adds beta * g(mark) to h, so integrating the decayed
-    // contribution beta * exp(-beta * age) gives at most one event-rate unit.
+    // contribution beta * exp(-beta * age) gives at most one event-rate unit:
+    // each coordinate's expected memory is at most the stationary rate (the
+    // former division by a failure probability, split over the coordinates,
+    // made it a Markov tail bound at a chosen level; none is chosen now).
     let upper_by_decay = law.parameters.beta.iter().map(|_| {
-        let upper = ((stationary_rate * coordinate_count).next_up() / failure_probability).next_up();
+        let upper = stationary_rate;
         if !upper.is_finite() || upper < 0.0 {
             return Err("stationary Hawkes residual bound overflow".into());
         }
@@ -5394,13 +5423,12 @@ fn stationary_memory_bound(
     }).collect::<Result<Vec<_>>>()?;
     let through = through.clone();
     let evidence_sha256 = fingerprint(&(
-        "memory-residual-bound-v3",
-        MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+        "memory-residual-bound-v4",
+        MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
         &law.parameters_sha256,
         &through,
         formed_ns,
         formed_ns,
-        confidence,
         &upper_by_decay,
     ))?;
     Ok(MemoryInitializationBound {
@@ -5410,8 +5438,7 @@ fn stationary_memory_bound(
         formed_from_ns: formed_ns,
         formed_through_ns: formed_ns,
         upper_by_decay,
-        confidence,
-        method: MemoryResidualMethod::StationarySubcriticalHawkesMarkov,
+        method: MemoryResidualMethod::StationarySubcriticalHawkesExpectation,
     })
 }
 
@@ -5557,7 +5584,7 @@ fn public_base<'a>(
 /// missing (cold start): the Core then rejects every expansion and the
 /// queue law is Unknown.
 fn queue_filter_budget_at(
-    state: &State, published: Option<mm_core::control::model::QueueFilterBudget>, confidence: f64,
+    state: &State, published: Option<mm_core::control::model::QueueFilterBudget>,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::inventory::thread_cpu_ns;
     use super::resource_pressure;
@@ -5597,21 +5624,20 @@ fn queue_filter_budget_at(
     if let Some((units, cpu_ns)) = measured {
         resource_pressure::record_queue_filter_probe(units, cpu_ns);
     }
-    let refusals = state.execution.filter_refusals().map(|(key, count)| (*key, count));
-    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, refusals, confidence)
+    let counts = state.execution.filter_counts().map(|(key, refusals, evaluations)| (*key, refusals, evaluations));
+    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, counts)
 }
 
 /// The public service layer to publish (#801 C1): the installed layer while
-/// `later`, the accumulated evidence, does not refute it at `confidence`
+/// `later`, the accumulated evidence, does not refute it
 /// (`PublicServiceLaw::refuted_by`), else `later`. The evidence keeps
 /// accumulating either way; only its publication waits for a refutation.
 fn public_layer(
     installed: Option<&mm_core::control::model::PublicServiceLaw>,
     later: mm_core::control::model::PublicServiceLaw,
-    confidence: f64,
 ) -> Result<mm_core::control::model::PublicServiceLaw> {
     match installed {
-        Some(installed) if !installed.refuted_by(&later, confidence)? => Ok(installed.clone()),
+        Some(installed) if !installed.refuted_by(&later)? => Ok(installed.clone()),
         _ => Ok(later),
     }
 }
@@ -5820,7 +5846,7 @@ impl ControlSolver {
                 .unwrap_or(state.clock_ns)
                 .max(market.time_origin_ns);
             market.memory_initialization_bound = Some(stationary_memory_bound(
-                market, through, public.statistical_confidence, residual_ns,
+                market, through, residual_ns,
             )?);
             Ok(())
         };
@@ -5882,7 +5908,6 @@ impl ControlSolver {
                         market.memory_initialization_bound = Some(stationary_memory_bound(
                             &market,
                             &through,
-                            public.statistical_confidence,
                             formed_ns,
                         )?);
                     }
@@ -5914,15 +5939,15 @@ impl ControlSolver {
         // The installed execution law this pass keeps, and what the
         // statistics lack of it.
         // The public FIFO service layer this pass publishes: the one last
-        // published while the accumulated evidence does not refute it at the
-        // statistical confidence, else the accumulated one (#801 C1, C2). It
+        // published while the accumulated evidence does not refute it
+        // (`PublicServiceLaw::refuted_by`), else the accumulated one. It
         // is the layer the rebuild decision below compares with (the last
         // published model, installed or not), so a closed block alone
         // rebuilds nothing, also while a publication awaits installation.
         let installed_law = market.zip(current.position.as_ref())
             .and_then(|(market, (_, _, state))| installed_law_in_force(state, market));
         let base_public = public_base(previous_model.map(|model| &model.execution), installed_law);
-        let public_service = public_layer(base_public, public_service, public.statistical_confidence)?;
+        let public_service = public_layer(base_public, public_service)?;
         let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
             let installed = installed_law_in_force(state, market)?;
             Some((installed.clone(), current.execution.missing_from(installed, true)?))
@@ -6004,7 +6029,7 @@ impl ControlSolver {
                     // at this cut, the memory headroom and the rest of an
                     // event's application within the 5 ms SLO.
                     let queue_filter_budget = queue_filter_budget_at(
-                        state, previous_model.and_then(|previous| previous.queue_filter_budget), public.statistical_confidence,
+                        state, previous_model.and_then(|previous| previous.queue_filter_budget),
                     );
                     let unchanged = revised_market.is_none() && match previous_model {
                         Some(previous) => {
@@ -6024,7 +6049,6 @@ impl ControlSolver {
                                         == prior.queue_removal.as_ref().map(|law| law.ahead_odds)
                                     && !TouchEvidence::of(&prior.evidence).refuted_by(
                                         &TouchEvidence::of(&execution.evidence),
-                                        public.statistical_confidence,
                                     )?))
                         }
                         None => false,
@@ -6147,7 +6171,7 @@ impl ControlSolver {
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
                 let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions);
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
-                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns, public.statistical_confidence));
+                    local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
                     funding,
@@ -6607,7 +6631,7 @@ mod public_layer_tests {
 
     fn law_with(public: PublicServiceLaw) -> ExecutionLaw {
         let through = Watermark { sequence: 1, chain_sha256: "0".repeat(64) };
-        let mut law = mm_core::control::model::Model::test_minimal("0".repeat(64), 1, 10_000_000_000, through)
+        let mut law = mm_core::control::model::Model::test_minimal("0".repeat(64), "TEST", 1, 10_000_000_000, through)
             .unwrap()
             .execution;
         law.service.public = Some(public);
@@ -6624,15 +6648,15 @@ mod public_layer_tests {
         let installed = layer(5.0, 10.0, 10.0);
         let in_force = law_with(installed.clone());
         for (served, ordinary, blocks) in [(6.0, 12.0, 12.0), (8.0, 16.0, 16.0), (10.0, 20.0, 20.0)] {
-            let published = public_layer(Some(&installed), layer(served, ordinary, blocks), 0.99).unwrap();
+            let published = public_layer(Some(&installed), layer(served, ordinary, blocks)).unwrap();
             assert!(in_force.same_command_parameters(&law_with(published)));
         }
         let refuting = layer(20.0, 20.0, 20.0);
-        let published = public_layer(Some(&installed), refuting.clone(), 0.99).unwrap();
+        let published = public_layer(Some(&installed), refuting.clone()).unwrap();
         assert_eq!(published, refuting);
         assert!(!in_force.same_command_parameters(&law_with(published)));
         // Nothing installed: the accumulated layer is published.
-        assert_eq!(public_layer(None, installed.clone(), 0.99).unwrap(), installed);
+        assert_eq!(public_layer(None, installed.clone()).unwrap(), installed);
     }
 
     /// #801 C2: L1 refuted the installed L0 and was published, the Core has
@@ -6647,8 +6671,8 @@ mod public_layer_tests {
         let base = public_base(Some(&published), Some(&l0));
         assert_eq!(base, Some(&l1));
         let later = layer(30.0, 30.0, 30.0);
-        assert!(l0.service.public.as_ref().unwrap().refuted_by(&later, 0.99).unwrap());
-        let kept = public_layer(base, later, 0.99).unwrap();
+        assert!(l0.service.public.as_ref().unwrap().refuted_by(&later).unwrap());
+        let kept = public_layer(base, later).unwrap();
         assert!(published.same_command_parameters(&law_with(kept)));
         // Nothing published in this run: the installed layer is the base.
         assert_eq!(public_base(None, Some(&l0)), l0.service.public.as_ref());

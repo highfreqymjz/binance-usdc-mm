@@ -25,7 +25,6 @@ Rule freshness is local. Runtime official reads fetch and validate current rules
 """
 import argparse
 import decimal
-import math
 import re
 import shutil
 import subprocess
@@ -361,7 +360,10 @@ def initialize_public_learning(config, rules, origin):
     last_tick = (rules["max_price"] or I64) // tick
     maximum_lots = rules["max_quantity"] // lot
     core = config["core"]
-    maximum_age = core.get("price_band_gate", {}).get("maximum_mark_age_ms", 3000) * 1_000_000
+    # The oldest market a released model may decide on: three of the venue's
+    # one-second reference/Mark publication periods, the bound the daemon
+    # enforces with execution (daemon.rs MAXIMUM_EXECUTION_MARKET_AGE_NS).
+    maximum_age = 3 * 1_000 * 1_000_000
     config["model_lifecycle"] = {}
     config["public_learning"] = {
         "time_origin_ns": origin,
@@ -375,7 +377,6 @@ def initialize_public_learning(config, rules, origin):
             "maximum_inventory_lots": maximum_lots,
         },
         "maximum_market_age_ns": maximum_age,
-        "statistical_confidence": 0.99,
     }
 
 
@@ -385,10 +386,10 @@ def check_learning_contract(lifecycle, public):
         raise Refused("model lifecycle requires a public learning policy: control learning consumes the market law")
     if public is None:
         return
-    confidence = public.get("statistical_confidence")
-    if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
-            or not math.isfinite(confidence) or not 0 < confidence < 1):
-        raise Refused("public learning requires statistical_confidence in (0, 1)")
+    if "statistical_confidence" in public:
+        # Retired: the learners decide by prospective scores and moment
+        # estimates, not a confidence level (final closeout §6).
+        raise Refused("public learning no longer takes statistical_confidence; regenerate the policy")
 
 
 def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):
@@ -431,8 +432,7 @@ def publish_config(directory, config, binary, venue, symbol):
 
 def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity):
     required = {"deployment", "account", "account_policy", "account_product_access_confirmed", "money_decimals",
-                "quantity_decimals", "exit_reserve_numerator", "exit_reserve_denominator",
-                "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
+                "quantity_decimals", "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
     if not isinstance(policy, dict) or set(policy) != required:
         raise Refused("Live policy requires " + ", ".join(sorted(required)))
     # The ws-fapi command connection's key type, declared by the approver in
@@ -488,8 +488,7 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                           ("--money-decimals", str(money)))["normalized"]
     if tiers.get("money_decimals") != money or not tiers.get("maintenance"):
         raise Refused("missing account maintenance brackets in the authorized settlement scale")
-    contract = {key: policy[key] for key in ("money_decimals", "account_policy",
-                                            "exit_reserve_numerator", "exit_reserve_denominator", "capabilities")}
+    contract = {key: policy[key] for key in ("money_decimals", "account_policy", "capabilities")}
     contract.update(
         identity={"venue": args.venue, "instrument": args.symbol, "account": policy["account"],
                   **identity, "rules_version": 1, "model_version": 1, "mandate_version": 1},
@@ -568,7 +567,24 @@ def prepare_live(args, directory):
     rebuild_request_limits(config["core"]["requests"], limits)
     config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"],
                                                       config["timeout_ms"], args.server_uncertainty_ms))
-    initialize_public_learning(config, rules, time.time_ns())
+    origin = time.time_ns()
+    if args.learning_import_config is not None:
+        # The predecessor's evidence is in its model clock: an import needs
+        # the same origin, or every public-law block is another policy's.
+        with open(args.learning_import_config) as source:
+            predecessor = json.load(source)
+        public = predecessor.get("public_learning") or {}
+        if not isinstance(public.get("time_origin_ns"), int):
+            raise Refused("the predecessor configuration has no public learning clock origin")
+        identity = (predecessor.get("binding") or {}).get("contract", {}).get("identity", {})
+        if identity.get("instrument") != args.symbol:
+            raise Refused("the predecessor learned another instrument; nothing would be imported")
+        origin = public["time_origin_ns"]
+        config["learning_import"] = {
+            "source_config": os.path.realpath(args.learning_import_config),
+            "source_checkpoint": os.path.realpath(args.learning_import_checkpoint),
+        }
+    initialize_public_learning(config, rules, origin)
     check_learning_contract(config["model_lifecycle"], config["public_learning"])
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
@@ -592,8 +608,12 @@ def main(argv=None):
                     help="operator-declared server clock uncertainty bound, verified at runtime")
     ap.add_argument("--exclusive-request-scopes", action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
+    ap.add_argument("--learning-import-config", help="predecessor's config.json, offered once to the new ledger")
+    ap.add_argument("--learning-import-checkpoint", help="predecessor's trader-learning-v*.json.gz")
     a = ap.parse_args(argv)
     try:
+        if (a.learning_import_config is None) != (a.learning_import_checkpoint is None):
+            raise Refused("a learning import needs both the predecessor's config and its checkpoint")
         if not a.exclusive_request_scopes or a.server_uncertainty_ms <= 0:
             raise Refused("Live first install needs exclusive request scopes and positive clock uncertainty")
         out = os.path.abspath(a.out)

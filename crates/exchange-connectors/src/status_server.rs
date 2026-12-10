@@ -314,6 +314,7 @@ pub fn spawn_worker(
 ) -> std::io::Result<thread::JoinHandle<std::result::Result<(), String>>> {
     thread::Builder::new().name("status-server".into()).spawn(
         move || -> std::result::Result<(), String> {
+            crate::model_lifecycle::placement::leave_event_core();
             while !stop.load(Ordering::Relaxed) {
                 let _ = server.poll_once();
                 thread::sleep(Duration::from_millis(5));
