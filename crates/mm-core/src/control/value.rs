@@ -214,6 +214,125 @@ pub(crate) struct CenteredValues {
     /// The verified fast–slow reduction these values came from (§5.0), or
     /// why F = ∅.
     pub reduction: ReductionOutcome,
+    /// How the uniformization that produced them mixed (`Mixing`).
+    pub mixing: Mixing,
+}
+
+/// How a piece's centered uniformization mixed (§5.1: "慢混合或周期性仍可能
+/// 使 m 接近 Λs"; #408 慢混合): the sparse steps m the propagations took
+/// (both kernels while they raced), Σ Λ·s over the propagations whose
+/// values were returned (each one's rate times its longest remaining time),
+/// and m₀ (`baseline_steps`): the steps the returned propagations would
+/// need without stopping early, i.e. if span(d_k) never contracted below
+/// its first value — the first m whose Poisson(Λs) drop tail
+/// M1(m)·span(d₀), with the node's carried input, meets the strip budget
+/// (to the rounding level on a boundary-layer strip). m / m₀ is the
+/// mixing reading: one means no early stop at all (slow mixing or a
+/// periodic kernel), well below one the increments contracted; unlike
+/// m / (Λ s) it does not depend on Λs, so short pieces (before T or a
+/// Funding jump, boundary-layer strips) do not dominate it. None when the
+/// budget is out of reach of the drop tail. Whether a propagation observed
+/// alternation or stagnation of span(P d − d), whether the lazy kernel
+/// Λ = 2·max departure won, and whether every node met its budget (false:
+/// a deadline left a certified partial value). A reading of the solve; it
+/// changes nothing in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mixing {
+    pub steps: u64,
+    pub poisson_mean: f64,
+    pub baseline_steps: Option<u64>,
+    pub alternating: bool,
+    pub lazy: bool,
+    pub complete: bool,
+}
+
+impl Mixing {
+    /// No propagation: the exact L = 0 branch or a value carried as given.
+    pub(crate) const EXACT: Self = Self {
+        steps: 0, poisson_mean: 0.0, baseline_steps: Some(0), alternating: false, lazy: false, complete: true,
+    };
+
+    /// Two propagations run one after the other on the same piece (a
+    /// boundary layer, then the reduced or full remainder).
+    pub(crate) fn then(self, next: Self) -> Self {
+        Self {
+            steps: self.steps.saturating_add(next.steps),
+            poisson_mean: self.poisson_mean + next.poisson_mean,
+            baseline_steps: self.baseline_steps.zip(next.baseline_steps).map(|(a, b)| a.saturating_add(b)),
+            alternating: self.alternating || next.alternating,
+            lazy: self.lazy || next.lazy,
+            complete: self.complete && next.complete,
+        }
+    }
+
+    /// m / m₀; None without a positive m₀.
+    pub fn ratio(&self) -> Option<f64> {
+        self.baseline_steps.filter(|&baseline| baseline > 0).map(|baseline| self.steps as f64 / baseline as f64)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(self.poisson_mean.is_finite() && self.poisson_mean >= 0.0) {
+            return Err("invalid released mixing reading".into());
+        }
+        Ok(())
+    }
+}
+
+/// M1(m) = E[(N − m)₊] for N ~ Poisson(x), as a plain reading (no
+/// certificate): above the mean summed upward from p_m, below it as
+/// (x − m)·S(m) + x·p_m with S(m) = 1 − Σ_{j≤m} p_j summed downward from
+/// p_m; each sum stops once its terms no longer change it.
+fn poisson_m1_reading(x: f64, m: u64) -> f64 {
+    let p = poisson_pmf(m, x).0;
+    let mf = m as f64;
+    if mf >= x {
+        let (mut total, mut term, mut j) = (0.0, p, m);
+        loop {
+            j += 1;
+            term *= x / j as f64;
+            let add = (j - m) as f64 * term;
+            if add <= f64::EPSILON * total || term == 0.0 {
+                return total;
+            }
+            total += add;
+        }
+    }
+    let (mut lower, mut term, mut j) = (p, p, m);
+    while j > 0 {
+        term *= j as f64 / x;
+        j -= 1;
+        if term <= f64::EPSILON * lower {
+            break;
+        }
+        lower += term;
+    }
+    (x - mf) * (1.0 - lower).max(0.0) + x * p
+}
+
+/// m₀ (`Mixing::baseline_steps`): the steps after which the drop tail with
+/// an uncontracted increment span `span` meets `room` (the budget less the
+/// node's carried input), at Poisson mean `x`. M1 is decreasing in m, so
+/// a doubling then bisection finds the first m; the stop comes at step
+/// m + 1. None when the room is not positive.
+fn baseline_steps(x: f64, span: f64, room: f64) -> Option<u64> {
+    if !(room > 0.0 && x.is_finite() && x >= 0.0 && span.is_finite()) {
+        return None;
+    }
+    let fits = |m: u64| poisson_m1_reading(x, m) * span <= room;
+    if x == 0.0 || span == 0.0 || fits(0) {
+        return Some(1);
+    }
+    let mut high = (x.ceil() as u64).max(1);
+    while !fits(high) {
+        high = high.checked_mul(2)?;
+    }
+    let mut low = 0u64;
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if fits(middle) { high = middle } else { low = middle }
+    }
+    high.checked_add(1)
 }
 
 /// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
@@ -377,6 +496,15 @@ struct Propagation {
     tails: Vec<PoissonTails>,
     columns: Vec<ColumnState>,
     work: usize,
+    /// Steps taken, an observed alternating mode, and whether this is the
+    /// lazy kernel (`Mixing`).
+    steps: u64,
+    alternating: bool,
+    lazy: bool,
+    /// Per column, the first increment's span with its error and the last
+    /// node's carried input and starting accumulation, and its starting
+    /// rounding level (`Mixing::baseline_steps`).
+    baseline: Vec<(f64, f64, f64)>,
 }
 
 impl Propagation {
@@ -384,7 +512,7 @@ impl Propagation {
         segment: &Strip<'_>, sub: &Available, uniform: f64,
         increments: &[(Vec<f64>, f64, f64)], terminal: &[f64], terminal_error: f64,
     ) -> Result<Self> {
-        let columns = increments.iter().map(|(increment, error, reward_half)| {
+        let columns: Vec<ColumnState> = increments.iter().map(|(increment, error, reward_half)| {
             let increment: Vec<_> = increment.iter().map(|value| value / uniform).collect();
             ColumnState {
                 increment_error: error / uniform + 2.0 * EPS * sup(&increment),
@@ -404,8 +532,19 @@ impl Propagation {
             uniform,
             stay: sub.diagonal.iter().map(|diagonal| 1.0 + diagonal / uniform).collect(),
             tails: segment.nodes.iter().map(|seconds| PoissonTails::new(uniform * seconds)).collect::<Result<_>>()?,
+            baseline: columns.iter().map(|column: &ColumnState| {
+                let last = column.nodes.last();
+                (
+                    span(&column.increment) + column.increment_error,
+                    last.map_or(0.0, |node| 2.0 * node.accumulation + node.carried + node.input),
+                    last.map_or(0.0, |node| (2.0 * node.accumulation + node.carried).max(EPS * sup(&node.value))),
+                )
+            }).collect(),
             columns,
             work: 0,
+            steps: 0,
+            alternating: false,
+            lazy: false,
         })
     }
 
@@ -422,6 +561,7 @@ impl Propagation {
             .and_then(|cost| cost.checked_mul(active)).ok_or("value propagation work overflow")?;
         work.charge(cost)?;
         self.work = self.work.saturating_add(cost);
+        self.steps = self.steps.saturating_add(1);
         // Load each CSR entry once and apply it to every active column.
         for i in 0..sub.index.len() {
             for column in &mut self.columns {
@@ -501,12 +641,30 @@ impl Propagation {
             std::mem::swap(&mut column.increment, &mut column.next);
             column.increment_error = next_error;
         }
+        self.alternating |= alternating;
         Ok(alternating)
     }
 
     /// If a resource deadline interrupts the solve, retain each column's
     /// certified partial sum and its actual remaining drop-tail error.
     fn finish(mut self, sub: &Available, segment: &Strip<'_>) -> Result<Vec<CenteredValues>> {
+        let x = self.uniform * segment.nodes.last().copied().unwrap_or(0.0);
+        // A boundary-layer strip also stops at the rounding level (the drop
+        // tail no larger than the accumulated rounding): its baseline room
+        // is the smaller of the budget's and the starting rounding level.
+        let baseline_steps = self.baseline.iter().map(|&(span, base, rounding)| {
+            let budget = segment.budget / (1.0 + 4.0 * EPS) - base;
+            let room = if segment.to_rounding { budget.min(rounding) } else { budget };
+            baseline_steps(x, span, room)
+        }).try_fold(0u64, |most, steps| steps.map(|steps| most.max(steps)));
+        let mixing = Mixing {
+            steps: self.steps,
+            poisson_mean: x,
+            baseline_steps,
+            alternating: self.alternating,
+            lazy: self.lazy,
+            complete: self.complete(),
+        };
         let tails = if self.complete() { Vec::new() } else {
             self.tails.iter_mut().map(PoissonTails::advance).collect::<Result<Vec<_>>>()?
         };
@@ -528,7 +686,7 @@ impl Propagation {
                 }
                 NodeValue { seconds: compact.seconds, values, span_error: compact.span_error }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) })
+            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable), mixing })
         }).collect()
     }
 }
@@ -760,7 +918,7 @@ pub(super) fn propagate_compact(
                         + 8.0 * EPS * (sup(terminal) + seconds * sup(&reward)),
                 }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) })
+            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable), mixing: Mixing::EXACT })
         }).collect();
     }
     let uniform = minimal_safe_rate(departure)?;
@@ -782,10 +940,16 @@ pub(super) fn propagate_compact(
                 Err(reason) => return Err(reason),
             }
             if candidate.complete() && (!primary.complete() || candidate.work < primary.work) {
-                return lazy.take().ok_or("missing lazy propagation")?.finish(sub, strip);
+                // The race's steps and the primary's alternation belong to
+                // this solve's reading (`Mixing`).
+                let mut winner = lazy.take().ok_or("missing lazy propagation")?;
+                winner.steps = winner.steps.saturating_add(primary.steps);
+                winner.alternating |= primary.alternating;
+                return winner.finish(sub, strip);
             }
         }
         if primary.complete() {
+            primary.steps = primary.steps.saturating_add(lazy.as_ref().map_or(0, |candidate| candidate.steps));
             return primary.finish(sub, strip);
         }
         if alternating && !compared {
@@ -797,7 +961,11 @@ pub(super) fn propagate_compact(
                 // tail probe is used to predict the winning kernel.
                 let refused = work.refusals();
                 match reserve_solver_items::<f64>(work, items) {
-                    Ok(()) => lazy = Some(Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
+                    Ok(()) => {
+                        let mut candidate = Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?;
+                        candidate.lazy = true;
+                        lazy = Some(candidate);
+                    }
                     Err(_) if work.refused_since(refused) => work.recovered(),
                     Err(reason) => return Err(reason),
                 }
@@ -805,6 +973,7 @@ pub(super) fn propagate_compact(
         }
     }
     // A deadline preserves the completed/partial primary with its bound.
+    primary.steps = primary.steps.saturating_add(lazy.as_ref().map_or(0, |candidate| candidate.steps));
     primary.finish(sub, strip)
 }
 
@@ -1273,6 +1442,7 @@ pub(super) mod tests {
                 available: vec![true; n],
                 nodes: vec![NodeValue { seconds: 0.0, values: values.to_vec(), span_error: 0.0 }],
                 reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable),
+                mixing: Mixing::EXACT,
             }, 0, &CalendarJump { reward: &reward, successors: &successors }).unwrap();
             let (a, b) = (jump(&terminal), jump(&other));
             let before: Vec<f64> = terminal.iter().zip(&other).map(|(x, y)| x - y).collect();
@@ -1409,6 +1579,7 @@ pub(super) mod tests {
             available: vec![true, true],
             nodes: vec![NodeValue { seconds: 0.0, values: vec![0.0, 2.0], span_error: 0.25 }],
             reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable),
+            mixing: Mixing::EXACT,
         };
         let reward = [Interval::point(1.0), Interval::new(-0.5, -0.3).unwrap()];
         let successors = [vec![(0, 0.5), (1, 0.5)], vec![(1, 1.0)]];
