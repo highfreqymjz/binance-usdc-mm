@@ -598,13 +598,13 @@ mod capital_rig_tests {
 }
 
 /// "Switching the command protocol does not change the account's rules"
-/// (#410): the same durable Core command, encoded for REST
-/// (`execution::command_parameters`, the parameters both transports name the
-/// same; a quote and an amendment have only the ws-fapi form) and for
-/// ws-fapi (`command_link::ws_request`),
-/// and the same venue answers read back through each
-/// (`execution::receipt_of` / `command_link::ws_receipt`), give the same
-/// order, the same receipts and the same unknowns.
+/// (#410): a durable Core command's ws-fapi request
+/// (`command_link::ws_request`; a quote and an amendment have no REST form,
+/// a protective cancel and a disposal only it), checked against literals
+/// from the decision and the contract; the same venue answers, read back
+/// through REST's rules (`execution::receipt_of`) and ws-fapi's
+/// (`command_link::ws_receipt`), give the same receipts and the same
+/// unknowns.
 #[cfg(test)]
 mod protocol_counterexamples {
     use crate::command_link::{UNKNOWN_PREFIX, ws_receipt, ws_request};
@@ -664,8 +664,12 @@ mod protocol_counterexamples {
         let command = state.commands.get(&id).ok_or("Post not durable")?.command.clone();
         let parameters = command_parameters(binding, state, &command)?;
         // The ws request as prepare makes it: a LIMIT GTX buy of the decided
-        // lots at the decided price (the rig's tick and lot are one atom,
-        // no decimals), under the order's own client id, acknowledged only.
+        // lots at the decided price, under the order's own client id,
+        // acknowledged only. The literals come from the decision and the
+        // contract units (the rig's: integral atoms, no decimals).
+        let units = *binding.contract.units();
+        assert_eq!((units.price_decimals, units.quantity_decimals), (0, 0));
+        let (price, lots) = (price * units.tick, lots * units.lot);
         match crate::execution::prepare(binding, state, &command)? {
             crate::execution::Wire::Ws { method, params } => {
                 assert_eq!(method, WsMethod::Place);
@@ -684,13 +688,8 @@ mod protocol_counterexamples {
         // LIMIT, GTX, the same price, quantity (decimal strings) and client
         // order id as the venue's order parameters; the ws request only asks
         // for the acknowledgement. (A quote has no REST form since #835.)
-        assert_eq!(method, WsMethod::Place);
-        let mut acknowledged = parameters.clone();
-        acknowledged.insert("newOrderRespType".into(), "ACK".into());
-        assert_eq!(ws, acknowledged);
-        assert_eq!((parameters["type"].as_str(), parameters["timeInForce"].as_str()), ("LIMIT", "GTX"));
+        assert_eq!((method, ws.get("newOrderRespType").map(String::as_str)), (WsMethod::Place, Some("ACK")));
         let client_id = binding.client_id(order_id)?;
-        assert_eq!(parameters["newClientOrderId"], client_id);
         // A GTX that would execute at once (-5022): refused on both, never
         // turned into a taker order.
         let rest_refusal = receipt_of(binding, state, id, &rest_answer(400, serde_json::json!({ "code": -5022, "msg": "refused" })), "rest")?;
@@ -750,12 +749,13 @@ mod protocol_counterexamples {
         let mut intent = post.clone();
         intent.command = command.clone();
         state.commands.insert(id, intent);
-        let parameters = command_parameters(&binding, &state, &command)?;
         let (method, ws) = ws_request(&binding, &state, &command)?.ok_or("an ordinary amendment goes by ws-fapi")?;
         assert_eq!(method, WsMethod::Modify);
-        assert_eq!(ws, parameters);
+        // Literals from the decision and the contract units (one tick lower).
+        let units = *binding.contract.units();
+        assert_eq!((units.price_decimals, units.quantity_decimals), (0, 0));
         for (field, value) in [
-            ("price", (price - 1).to_string()), ("quantity", lots.to_string()), ("side", "BUY".to_string()),
+            ("price", ((price - 1) * units.tick).to_string()), ("quantity", (lots * units.lot).to_string()), ("side", "BUY".to_string()),
             ("origClientOrderId", binding.client_id(key.id)?), ("modifyId", id.to_string()),
         ] {
             assert_eq!(ws.get(field), Some(&value), "{field}");
@@ -901,11 +901,23 @@ mod protocol_counterexamples {
         }
         assert_eq!(configured["place"], costs(&[(ORDERS, 1)]));
         assert_eq!(configured["ws_cancel"], costs(&[(WS, 1)]));
-        // Counterexample: a REST cancel not counted in the WebSocket pool
-        // is refused by the floors.
-        let mut lax = configured;
-        lax.insert("cancel".to_string(), costs(&[(REST, 1)]));
-        assert!(crate::binance_request_load::validate_capability_costs(&ManagedRequests::new(1, limits, lax, 64, 8)?).is_err());
+        // Counterexamples: any one cost lowered by one (to nothing where it
+        // was one) is refused, by the budget's own construction or by the
+        // floors.
+        for (kind, entries) in &configured {
+            for (dimension, cost) in entries {
+                let mut lowered = configured.clone();
+                let target = lowered.get_mut(kind).ok_or("kind missing")?;
+                if *cost == 1 {
+                    target.remove(dimension);
+                } else {
+                    target.insert(dimension.clone(), cost - 1);
+                }
+                let refused = ManagedRequests::new(1, limits.clone(), lowered, 64, 8)
+                    .and_then(|requests| crate::binance_request_load::validate_capability_costs(&requests));
+                assert!(refused.is_err(), "{kind}/{dimension} lowered to {} was accepted", cost - 1);
+            }
+        }
         Ok(())
     }
 

@@ -1235,8 +1235,9 @@ mod command_pool_tests {
     const WS_WEIGHT: &str = "ws-fapi-used-weight-1m";
 
     /// The three pools a command can draw on, with the official per-kind
-    /// costs (`binance_request_load::validate_capability_costs`,
-    /// `ws_command_costs`): place, amend and reduce count one order and no
+    /// costs (each command's `Intent::cost_kind` priced by the configured
+    /// `command_costs`, checked by `validate_capability_costs`): place,
+    /// amend and reduce count one order and no
     /// IP weight on either transport; an ordinary cancel (ws-fapi
     /// `order.cancel`) one WebSocket weight; a protective REST cancel one
     /// REST weight and one WebSocket weight (REST order requests count
