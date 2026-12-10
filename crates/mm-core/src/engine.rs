@@ -4017,7 +4017,7 @@ impl State {
             let review_ns = self.market_applicable_until_ns(model).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
-                |plan, review_ns, _work| {
+                |plan, review_ns, work| {
                     if plan.commands.is_empty() {
                         return Err("live plan has no executable command".into());
                     }
@@ -4048,8 +4048,12 @@ impl State {
                     // `FundedExposureBase::check`), so a plan the Core would
                     // refuse to send is truly illegal here, never chosen
                     // over a sendable one.
+                    // Its work, counted in the search budget: one pass over
+                    // the own obligations (orders and commands) per command.
+                    let obligations = preview.active_orders().count() + preview.pending_commands().count();
                     for command in &plan.commands {
                         if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+                            work.charge(obligations.max(1))?;
                             preview.check_maker_send_risk(&command.action, now_ns)?;
                         }
                     }
