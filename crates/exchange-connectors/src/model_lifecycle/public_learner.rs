@@ -573,6 +573,13 @@ pub(super) struct PublicState {
     last_decision: Option<String>,
 }
 
+#[derive(Serialize)]
+struct PublicServiceReport {
+    #[serde(flatten)]
+    learner: mm_core::joint::service_base::PublicServiceStatus,
+    identified_services_refused: u64,
+}
+
 /// What the operator reads (`public-learner.json`).
 #[derive(Serialize)]
 pub(super) struct Recovery {
@@ -672,6 +679,10 @@ struct Status<'a> {
     trial_log_likelihood_ratio: Option<f64>,
     trial_threshold: f64,
     trainer_online: Option<&'a mm_core::joint::online::OnlineStats>,
+    /// The public layer of the own-service allocation: the learner's
+    /// counters and the identified services the Official-Mark learner could
+    /// not record.
+    public_service: PublicServiceReport,
     /// None of this is an order outcome or an economic qualification.
     economic_qualification: &'static str,
 }
@@ -1430,6 +1441,10 @@ impl PublicState {
                     .trainer
                     .as_ref()
                     .map(|(trainer, _)| &trainer.score.filter.stats),
+                public_service: PublicServiceReport {
+                    learner: self.public_service.status(),
+                    identified_services_refused: self.official_mark.identified_services_refused(),
+                },
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },
         ).map_err(|error| error.to_string())
