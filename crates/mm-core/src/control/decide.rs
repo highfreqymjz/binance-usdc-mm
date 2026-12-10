@@ -76,12 +76,20 @@ pub(crate) struct PlanValue {
     pub rounding: f64,
 }
 
+fn immediate_value(constraints: &OperatingConstraints, staged: &Staged) -> Result<Interval> {
+    if staged.states.first().is_some_and(|(state, _)| state.wealth.is_some()) {
+        staged.immediate.profit.validate()?;
+        Ok(staged.immediate.profit)
+    } else {
+        constraints.score(&staged.immediate)
+    }
+}
+
 /// Q(a) of a staged plan read on the release (pure).
 pub(crate) fn score(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<PlanValue> {
     // Invalid weights are the decision's; a request reward that does not
     // score is this plan's arithmetic.
-    constraints.validate()?;
-    let immediate = constraints.score(&staged.immediate)
+    let immediate = immediate_value(constraints, staged)
         .map_err(|reason| format!("Unknown: numerically unresolved: the plan's request reward: {reason}"))?;
     let q = immediate.midpoint() + read.value;
     let truncation = staged.error * read.span;
@@ -1172,7 +1180,7 @@ struct SplitValue {
 fn split_value(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<SplitValue> {
     let read_value = read.value;
     let value = score(constraints, staged, read)?;
-    let j = constraints.score(&staged.immediate)?.midpoint();
+    let j = immediate_value(constraints, staged)?.midpoint();
     Ok(SplitValue { j, read: read_value, value, mass_error: staged.error })
 }
 

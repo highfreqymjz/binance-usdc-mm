@@ -737,7 +737,7 @@ impl StageCut {
             if let Some(reduce) = &mut core.reduce {
                 reduce.phase = reduce_phase;
             }
-            states.push((ModelState { core, phase, wealth: cut.economic_wealth }, mass));
+            states.push((ModelState { core, phase, wealth: cut.economic_wealth, funding_cursor: 0 }, mass));
         }
         }
         let states = immediate_answers(states, sent_now, phases, cut.contract, send_ns, work)?;
@@ -751,7 +751,17 @@ impl StageCut {
         if !(total > 0.0) {
             return Err("staged state law has no mass".into());
         }
-        let states = merged.into_iter().map(|(state, mass)| (state, mass / total)).collect();
+        let states: Vec<_> = merged.into_iter().map(|(state, mass)| (state, mass / total)).collect();
+        if let Some(opening) = cut.economic_wealth {
+            immediate = ValueVector::zero();
+            for &(state, probability) in &states {
+                let next = state.wealth.ok_or("Unknown: staged candidate lost its wealth")?;
+                if next != opening {
+                    let growth = next.interval().ln_positive()?.sub(opening.interval().ln_positive()?)?;
+                    immediate.profit = immediate.profit.add(growth.scale(probability)?)?;
+                }
+            }
+        }
         Ok(Staged { states, immediate, error: self.probability_tv })
     }
 }

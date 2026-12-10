@@ -828,8 +828,8 @@ struct Dependencies {
     /// probe's input), so a pass that formed none is retried once a new
     /// trade arrives; once a probe has, it holds None.
     queue_filter_budget_due: Option<Option<u64>>,
-    /// The operating constraint prices (multipliers).
-    constraints: Option<mm_core::control::reward::OperatingConstraints>,
+    /// Equity of the current reconciled BBO cut.
+    wealth: Option<mm_core::control::interval::Interval>,
 }
 
 impl Dependencies {
@@ -856,7 +856,7 @@ impl Dependencies {
                 && super::resource_pressure::queue_filter_share_ns(crate::runlog::apply_besides_queue_filter_p99_ns()).is_some())
                 .then(|| (super::resource_pressure::queue_filter_probes() == 0)
                     .then(|| state.last_public_trade.as_ref().map(|trade| trade.receive_ns)).flatten()),
-            constraints: learning.control.constraints().cloned(),
+            wealth: state.reconciled_economic_wealth().ok(),
         })
     }
 
@@ -873,7 +873,7 @@ impl Dependencies {
             // or installed) changes nothing the pass would rebuild.
             (later.queue_filter_budget_due.is_some() && self.queue_filter_budget_due != later.queue_filter_budget_due,
              "queue_filter_budget"),
-            (self.constraints != later.constraints, "constraint_prices"),
+            (self.wealth != later.wealth, "operating_wealth"),
         ].into_iter().find_map(|(differs, name)| differs.then_some(name))
     }
 }

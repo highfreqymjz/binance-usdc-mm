@@ -24,7 +24,6 @@ The source config is read only. Credentials are never read: they live in
 """
 import argparse
 import json
-import math
 import os
 import re
 import sys
@@ -51,47 +50,16 @@ def unique_object(pairs):
     return value
 
 
-CURRENT_OPERATING = ("risk_preference", "request_price", "capital_seconds_price",
-                     "operating_stress")
-
-
-def finite_weight(value, name):
-    """An approved weight: a finite nonnegative number (JSON Infinity/NaN refused)."""
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        raise Refused("%s must be a finite nonnegative number, got %r" % (name, value))
-    return float(value)
-
-
-def operating_from(old, notes):
-    """Carry only explicitly recorded preference and resource weights."""
+def operating_from(old):
+    """Carry only a previously authorized stress move, not retired prices."""
     if not isinstance(old, dict):
         raise Refused("source operating authorization is not an object")
-    if "risk_preference" in old:
-        old = dict(old)
-        if "review_seconds" in old:
-            notes.append("review_seconds = %r not carried: #727 removed it from the operating "
-                         "authorization; it is not an authorized number" % old.pop("review_seconds"))
-        unknown = sorted(set(old) - set(CURRENT_OPERATING))
-        if unknown:
-            raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
-        preference = old["risk_preference"]
-        if not isinstance(preference, dict):
-            raise Refused("source risk_preference is not an object")
-        if preference.get("basis") == "absolute":
-            finite_weight(preference.get("mu"), "risk_preference.mu")
-        elif preference.get("basis") == "relative":
-            finite_weight(preference.get("gamma"), "risk_preference.gamma")
-        else:
-            raise Refused("source risk_preference has an unknown basis")
-        finite_weight(old.get("request_price"), "request_price")
-        finite_weight(old.get("capital_seconds_price"), "capital_seconds_price")
-        if old.get("operating_stress") is not None:
-            stress = dict(old["operating_stress"])
-            stress.pop("maximum_incremental_loss_product_atoms", None)
-            old["operating_stress"] = stress
-        return old
-    raise Refused("source must record approved risk_preference, request_price and capital_seconds_price")
-
+    stress = old.get("operating_stress")
+    if stress is None:
+        return {}
+    if not isinstance(stress, dict) or type(stress.get("price_move_bps")) is not int:
+        raise Refused("source operating stress has no valid price move")
+    return {"operating_stress": {"price_move_bps": stress["price_move_bps"]}}
 
 
 def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, command_key, notes=None):
@@ -104,16 +72,15 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, command_key
     if deployment == binding["deployment"]:
         raise Refused("a fresh instance needs a new deployment identity")
     mandate = dict(core["mandate"])
-    if not mandate.get("operating"):
+    if not isinstance(mandate.get("operating"), dict):
         raise Refused("source mandate carries no operating authorization")
     if not time.time_ns() <= start_ns < expires_ns <= cutoff_ns <= U64:
         raise Refused("times must satisfy now <= start < T <= T_g")
-    notes = [] if notes is None else notes
     for field in ("maximum_loss_product_atoms", "loss_reference_equity_product_atoms",
                   "max_absolute_quantity_atoms", "max_gross_quantity_atoms", "protected_product_atoms"):
         mandate.pop(field, None)
     mandate["capital_authorization"] = "dedicated_account_equity"
-    mandate["operating"] = operating_from(mandate["operating"], notes)
+    mandate["operating"] = operating_from(mandate["operating"])
     mandate["operating_start_not_before_ns"] = start_ns
     mandate["expires_ns"] = expires_ns
     mandate["disposal_cutoff_ns"] = cutoff_ns

@@ -623,6 +623,9 @@ impl ReleasedTable {
                 return Ok(Some(row));
             }
         }
+        if state.wealth.is_some() {
+            return Ok(None);
+        }
         // Otherwise the aggregate leaf whose box holds it.
         let mut found = self.rows_by_class[first..last].iter().copied().filter(|&row| {
             let leaf = &self.leaves[row];
@@ -867,11 +870,12 @@ fn propagate(
     funding: &[FundingSettlement], contract: &crate::contracts::Contract, constraints: &OperatingConstraints,
     tail_budget: f64, interpolation_budget: Option<f64>, work: &mut dyn SolverWork,
 ) -> Result<(Terminal, Vec<PublishedPiece>)> {
-    let mut boundaries: Vec<FundingSettlement> =
-        funding.iter().copied().filter(|settlement| settlement.at_ns > start_ns && settlement.at_ns <= end_ns).collect();
-    boundaries.sort_by_key(|settlement| std::cmp::Reverse(settlement.at_ns));
+    let mut boundaries: Vec<_> = funding.iter().copied().enumerate()
+        .filter(|(_, settlement)| settlement.at_ns > start_ns && settlement.at_ns <= end_ns).collect();
+    boundaries.sort_by_key(|(ordinal, settlement)| std::cmp::Reverse((settlement.at_ns, *ordinal)));
     let total_seconds = (end_ns - start_ns) as f64 / 1e9;
     let rows_points = points(representatives);
+    let wealth_rows = rows_points.iter().flatten().any(|(state, _)| state.wealth.is_some());
     let interval_rows = rows;
     let mid = midpoint(rows);
     let rows = &mid;
@@ -882,16 +886,22 @@ fn propagate(
     let mut index = 0;
     loop {
         // Settlements at the piece's end apply before (in backward time) it.
-        while index < boundaries.len() && boundaries[index].at_ns == piece_end {
-            let settlement = boundaries[index];
+        while index < boundaries.len() && boundaries[index].1.at_ns == piece_end {
+            let (ordinal, settlement) = boundaries[index];
             if !settlement.rate.contains(settlement.point_rate) {
                 return Err("Funding mean rate outside its support".into());
             }
             // The model jumps by the cash at the conditional mean rate; the
             // cash over the rate support is the enclosure: twice the largest
             // distance of a support end from the point.
-            let (reward, successors) = funding_jump(&rows_points, contract, Interval::point(settlement.point_rate), constraints)?;
-            let (support, _) = funding_jump(&rows_points, contract, settlement.rate, constraints)?;
+            if wealth_rows && settlement.window_ns != 0
+                && rows_points.iter().flatten().any(|(state, _)| state.core.inventory != 0)
+            {
+                return Err("Unknown: Funding clock window lacks a wealth-transition certificate".into());
+            }
+            let transition_rate = if wealth_rows { settlement.rate } else { Interval::point(settlement.point_rate) };
+            let (reward, successors) = funding_jump(&rows_points, contract, transition_rate, ordinal, constraints)?;
+            let (support, _) = funding_jump(&rows_points, contract, settlement.rate, ordinal, constraints)?;
             let (reward, rounding) = midpoint_jump(&reward);
             let width = reward.iter().zip(&support).filter(|(point, _)| point.lower.is_finite())
                 .map(|(point, support)| 2.0 * (support.upper - point.lower).max(point.lower - support.lower))
@@ -910,7 +920,7 @@ fn propagate(
             };
             index += 1;
         }
-        let piece_start = boundaries.get(index).map_or(start_ns, |settlement| settlement.at_ns.max(start_ns));
+        let piece_start = boundaries.get(index).map_or(start_ns, |(_, settlement)| settlement.at_ns.max(start_ns));
         let seconds = (piece_end - piece_start) as f64 / 1e9;
         if seconds > 0.0 {
             let reward = reward_half(interval_rows, &terminal.available).term(seconds);
@@ -995,6 +1005,39 @@ fn strip_seconds(start_ns: u64, end_ns: u64) -> Option<f64> {
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
+/// Materialize each supported calendar jump once, from its valid phase.
+/// New wealth rows are then closed under the same joint generator.
+fn admit_funding_successors(
+    representatives: &mut Representatives, contract: &crate::contracts::Contract,
+    funding: &[FundingSettlement], start_ns: u64, end_ns: u64, tick: i64,
+    work: &mut dyn SolverWork,
+) -> Result<()> {
+    let present = representatives.leaves.len();
+    for row in 0..present {
+        let Some(point) = representatives.leaves[row].point else { continue };
+        if point.wealth.is_none() {
+            continue;
+        }
+        let ordinal = point.funding_cursor;
+        let Some(event) = funding.get(ordinal) else { continue };
+        if event.at_ns <= start_ns || event.at_ns > end_ns {
+            continue;
+        }
+        work.charge(1)?;
+        let next = super::release::funding_cash(&point, contract, event.rate)
+            .and_then(|cash| super::release::funded_calendar_successor(point, ordinal, cash));
+        let successor = match next {
+            Ok(successor) => successor,
+            Err(reason) if reason.starts_with("Unknown") => continue,
+            Err(reason) => return Err(reason),
+        };
+        if matches!(representatives.project(&successor, tick)?, Projection::NewClass) {
+            representatives.admit(&successor, tick, work)?;
+        }
+    }
+    Ok(())
+}
+
 /// Steps 2–4: the disposal rows from the switched points of `ordinary`,
 /// G at T_g, then back to T.
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
@@ -1006,17 +1049,42 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     let mut representatives = Representatives::canonical();
     representatives.horizon_seconds = strip_seconds(inputs.operating_end_ns, inputs.cutoff_ns);
     switch.add_points(&mut representatives, tick)?;
-    let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
+    let rows = loop {
+        let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
+        admit_funding_successors(&mut representatives, inputs.contract, inputs.funding, inputs.operating_end_ns, inputs.cutoff_ns, tick, work)?;
+        if rows.len() == representatives.leaves.len() {
+            break rows;
+        }
+    };
     let settled_rows: Vec<bool> = representatives.leaves.iter().map(|leaf| settled(&leaf.class)).collect();
-    let g = settle_until_flat(&midpoint(&rows), &settled_rows, budget / 2.0, inputs.after_cutoff, work)?;
-    // The enclosure carried by the same transience factor N/(1 − ρ).
-    let factor = if g.block == 0 { 0.0 } else { g.block as f64 / (1.0 - g.contraction) };
-    let departure = (0..rows.len()).filter(|&i| g.available[i] && !settled_rows[i])
-        .map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
-    let half = reward_half(&rows, &g.available);
-    let reward = half.term(if departure > 0.0 { factor / departure } else { 0.0 });
-    let enclosure = reward.contribution;
-    let at_cutoff = Terminal { values: g.values, available: g.available, span_error: g.span_error, enclosure };
+    let wealth_rows = ordinary.leaves.iter().any(|leaf| leaf.points().iter().any(|(state, _)| state.wealth.is_some()));
+    let (at_cutoff, reward) = if wealth_rows {
+        // At T_g already settled wealth has no further log increment.
+        // Unsettled liabilities require a terminal wealth enclosure.
+        let terminal = Terminal {
+            values: vec![0.0; rows.len()],
+            available: settled_rows.into_iter().zip(&representatives.leaves).map(|(settled, leaf)| {
+                settled && leaf.point.is_some_and(|state| {
+                    state.funding_cursor == inputs.funding.partition_point(|event| event.at_ns <= inputs.cutoff_ns)
+                })
+            }).collect(),
+            span_error: 0.0,
+            enclosure: 0.0,
+        };
+        let reward = reward_half(&rows, &terminal.available).term(0.0);
+        (terminal, reward)
+    } else {
+        let g = settle_until_flat(&midpoint(&rows), &settled_rows, budget / 2.0, inputs.after_cutoff, work)?;
+        // The enclosure carried by the same transience factor N/(1 − ρ).
+        let factor = if g.block == 0 { 0.0 } else { g.block as f64 / (1.0 - g.contraction) };
+        let departure = (0..rows.len()).filter(|&i| g.available[i] && !settled_rows[i])
+            .map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
+        let half = reward_half(&rows, &g.available);
+        let reward = half.term(if departure > 0.0 { factor / departure } else { 0.0 });
+        let enclosure = reward.contribution;
+        let at_cutoff = Terminal { values: g.values, available: g.available, span_error: g.span_error, enclosure };
+        (at_cutoff, reward)
+    };
     let (at_operating_end, _) = propagate(
         &rows, &representatives, at_cutoff, inputs.operating_end_ns, inputs.cutoff_ns, inputs.funding,
         inputs.contract, constraints, budget / 2.0, None, work,
@@ -1073,6 +1141,7 @@ fn band_rows(
         let rows = policies.iter()
             .map(|policy| build_rows(representatives, inputs.law, *policy, inputs.economics, None, work))
             .collect::<Result<Vec<_>>>()?;
+        admit_funding_successors(representatives, inputs.contract, inputs.funding, inputs.now_ns, inputs.operating_end_ns, inputs.economics.tick_atoms, work)?;
         // Stable: no new leaf and no arrival (every point is a frozen one).
         if representatives.leaves.len() == leaves && rows.iter().all(|rows| rows.len() == leaves)
             && representatives.leaves.iter().all(|leaf| leaf.arrivals.is_empty())
@@ -1370,7 +1439,9 @@ fn improved(
 fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork) -> Result<Vec<Option<(Vec<f64>, f64)>>> {
     let tick = inputs.economics.tick_atoms;
     let n = evaluated.representatives.leaves.len();
+    let wealth_rows = inputs.exposure.iter().any(|(state, _)| state.wealth.is_some());
     let mut out = vec![None; evaluated.bands.len()];
+    if wealth_rows { return Ok(out); }
     let mut law = vec![0.0; n];
     for (state, weight) in inputs.exposure {
         if let Projection::Leaf(row) = evaluated.representatives.project(state, tick)? {
@@ -1418,13 +1489,15 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
                 at = until;
             }
             if let Some(settlement) = settlement {
-                let (_, successors) = funding_jump(&rows_points, inputs.contract, Interval::point(settlement.point_rate), inputs.economics.constraints)?;
+                let transition_rate = if wealth_rows { settlement.rate } else { Interval::point(settlement.point_rate) };
+                let (_, successors) = funding_jump(&rows_points, inputs.contract, transition_rate, 0, inputs.economics.constraints)?;
                 let mut moved = vec![0.0; n];
                 for (row, mass) in law.iter().enumerate() {
                     match successors.get(row).filter(|list| !list.is_empty()) {
                         Some(list) => for &(target, weight) in list {
                             moved[target] += mass * weight;
                         },
+                        None if wealth_rows && *mass > 0.0 => return Ok(out),
                         None => moved[row] += mass,
                     }
                 }
@@ -1870,6 +1943,11 @@ impl PublishedValue {
     pub(crate) fn refresh_evidence(
         &self, inputs: &ReleaseInputs<'_>, at_ns: u64, work: &mut dyn SolverWork,
     ) -> Result<Option<RefreshEvidence>> {
+        // A certified reuse must compare the same wealth-coordinate cash
+        // successors. The monetary refresh defect does not certify this.
+        if inputs.exposure.iter().any(|(state, _)| state.wealth.is_some()) {
+            return Ok(None);
+        }
         if !(inputs.now_ns <= at_ns && at_ns < self.operating_end_ns) || inputs.operating_end_ns != self.operating_end_ns {
             return Ok(None);
         }
@@ -1897,7 +1975,7 @@ impl PublishedValue {
             if new.point_rate == old.point_rate {
                 continue;
             }
-            let jump = |rate: f64| funding_jump(&rows_points, inputs.contract, Interval::point(rate), inputs.economics.constraints);
+            let jump = |rate: f64| funding_jump(&rows_points, inputs.contract, Interval::point(rate), 0, inputs.economics.constraints);
             let ((new_reward, new_successors), (old_reward, old_successors)) = (jump(new.point_rate)?, jump(old.point_rate)?);
             if new_successors != old_successors {
                 return Ok(None);
@@ -2589,7 +2667,7 @@ mod tests {
         // The ordinary piece ending at T applies it, once.
         let ordinary_with = run(0, operating_end_ns, disposal_with.clone(), &[settlement]);
         let ordinary_without = run(0, operating_end_ns, disposal_without, &[]);
-        let (cash, _) = funding_jump(&[vec![(representatives.leaves[0].exposure[0].0, 1.0)]], &contract, settlement.rate, &constraints).unwrap();
+        let (cash, _) = funding_jump(&[vec![(representatives.leaves[0].exposure[0].0, 1.0)]], &contract, settlement.rate, 0, &constraints).unwrap();
         let charged = gap(&ordinary_with) - gap(&ordinary_without);
         // e^{sL} shrinks a row gap by e^{−s·(0.5+0.5)} over the 2 s piece.
         let expected = cash[0].midpoint() * (-2.0_f64).exp();

@@ -66,6 +66,7 @@ pub(crate) struct ModelState {
     pub core: State,
     pub phase: [u8; 2],
     pub wealth: Option<WealthKey>,
+    pub funding_cursor: usize,
 }
 
 impl ModelState {
@@ -85,13 +86,14 @@ impl ModelState {
         core.time = 0;
         core.fills = counts.map(|count| count.unwrap_or(0));
         core.sent_ns = [None; 2];
-        Self { core, phase, wealth: None }
+        Self { core, phase, wealth: None, funding_cursor: 0 }
     }
 
     /// Remove transient clocks and forecast counts without losing wealth.
     pub(crate) fn without_transient(self) -> Self {
         let mut normalized = Self::normalized(self.core, self.phase, None);
         normalized.wealth = self.wealth;
+        normalized.funding_cursor = self.funding_cursor;
         normalized
     }
 
@@ -104,7 +106,7 @@ impl ModelState {
     /// counting anchors (`canonical_generations`): the form a canonical
     /// representation and a release table index it by.
     pub(crate) fn canonical(&self) -> Self {
-        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, wealth: self.wealth }
+        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, wealth: self.wealth, funding_cursor: self.funding_cursor }
     }
 
     /// SHA-256 of the canonical state's complete coordinates (its derived
@@ -1233,6 +1235,7 @@ impl Representatives {
         }
         let mut normalized = ModelState::normalized_counts(state.core, state.phase, state.core.fills.map(Some));
         normalized.wealth = state.wealth;
+        normalized.funding_cursor = state.funding_cursor;
         if state != normalized {
             return Err("generator exposure point carries coordinates that are not state axes".into());
         }
@@ -1679,6 +1682,7 @@ fn apply_mark(
     let next = canonical_generations(next, &identity_anchors(counting));
     let mut state = ModelState::normalized_counts(next, phase, counts);
     state.wealth = from.wealth;
+    state.funding_cursor = from.funding_cursor;
     state.advance_wealth(reward.profit)?;
     Ok(Successor { state, reward, x_increment })
 }
@@ -1690,7 +1694,13 @@ pub(crate) fn mark_successor(
     from: &ModelState, mark: &JointMark, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
 ) -> Result<(ModelState, ValueVector)> {
     let successor = apply_mark(from, mark, policy, economics, None)?;
-    Ok((successor.state, successor.reward))
+    let mut reward = successor.reward;
+    if let Some(wealth) = from.wealth {
+        let (_, growth) = crate::control::reward::log_wealth_transition(wealth.interval(), reward.profit)?;
+        reward = ValueVector::zero();
+        reward.profit = growth;
+    }
+    Ok((successor.state, reward))
 }
 
 fn unknown(error: &str) -> bool {
@@ -1881,17 +1891,20 @@ fn point_row(
 ) -> Result<(LeafRow, f64)> {
     let mut row = LeafRow::empty();
     let mut departure = 0.0;
-    let canonical_self = ModelState { core: canonical_generations(state.core, &identity_anchors(counting)), phase: state.phase, wealth: state.wealth };
+    let canonical_self = ModelState { core: canonical_generations(state.core, &identity_anchors(counting)), phase: state.phase, wealth: state.wealth, funding_cursor: state.funding_cursor };
     events.clear();
     law.predict(state, events, work)?;
-    // Running capital time of the point's actual orders.
-    if let Some(mark) = margin_mark_atoms(&state.core)? {
-        let hold = economics.pricing.hold(&state.core, mark, Interval::point(1.0), economics.segment_ns)?;
-        row.components.resources[CAPITAL_SECONDS] = row.components.resources[CAPITAL_SECONDS]
-            .add(hold.resources[CAPITAL_SECONDS])?;
-        row.reward = row.reward.add(economics.constraints.score(&hold)?)?;
-    } else if state.core.inventory != 0 || !state.core.settled() {
-        return Err("Unknown: a state with exposure has no Official Mark for its capital".into());
+    if state.wealth.is_none() {
+        // Legacy non-wealth fixtures and statistical reads keep their
+        // diagnostic resource accounting.
+        if let Some(mark) = margin_mark_atoms(&state.core)? {
+            let hold = economics.pricing.hold(&state.core, mark, Interval::point(1.0), economics.segment_ns)?;
+            row.components.resources[CAPITAL_SECONDS] = row.components.resources[CAPITAL_SECONDS]
+                .add(hold.resources[CAPITAL_SECONDS])?;
+            row.reward = row.reward.add(economics.constraints.score(&hold)?)?;
+        } else if state.core.inventory != 0 || !state.core.settled() {
+            return Err("Unknown: a state with exposure has no Official Mark for its capital".into());
+        }
     }
     let respond = counting.is_some_and(|counting| counting.tilt_response);
     if respond {
@@ -1927,7 +1940,11 @@ fn point_row(
                 continue;
             }
             let successor = apply_mark(state, mark, policy, economics, counting)?;
-            let scored = economics.constraints.score(&successor.reward)?;
+            let scored = if let Some(wealth) = state.wealth {
+                crate::control::reward::log_wealth_transition(wealth.interval(), successor.reward.profit)?.1
+            } else {
+                economics.constraints.score(&successor.reward)?
+            };
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));

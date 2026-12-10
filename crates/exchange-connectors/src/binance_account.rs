@@ -494,20 +494,12 @@ mod capital_rig_tests {
     }
 
     #[test]
-    fn relative_risk_reads_operating_equity_at_the_core_cut() -> RigResult {
-        use mm_core::risk::{OperatingAuthorization, RiskPreference};
-        let authorization = OperatingAuthorization {
-            risk_preference: RiskPreference::Relative { gamma: 2.0 },
-            request_price: 1.0,
-            capital_seconds_price: 0.5,
-            operating_stress: None,
-        };
-        let low = funded("relative-low", mandate(), 200, 200)?;
-        let high = funded("relative-high", mandate(), 400, 400)?;
-        let low = low.engine.state().operating_constraints(&authorization)?;
-        let high = high.engine.state().operating_constraints(&authorization)?;
-        assert!((low.running_risk / high.running_risk - 2.0).abs() < 1e-12);
-        assert_eq!(low.resources, high.resources);
+    fn the_wealth_axis_reads_equity_at_the_core_cut() -> RigResult {
+        let low = funded("wealth-low", mandate(), 200, 200)?;
+        let high = funded("wealth-high", mandate(), 400, 400)?;
+        let low = low.engine.state().reconciled_economic_wealth()?;
+        let high = high.engine.state().reconciled_economic_wealth()?;
+        assert!(high.contains(2.0 * low.midpoint()));
         Ok(())
     }
 

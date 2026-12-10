@@ -378,8 +378,7 @@ pub(crate) fn quoting_rig_with(
     mandate.expires_ns = Some(600_000_000_000);
     mandate.disposal_cutoff_ns = Some(900_000_000_000);
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {
-        risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
-        request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
+        operating_stress: None,
     });
     edit(&mut mandate);
     let mut rig = Rig::with_mandate(name, mandate)?;
@@ -416,7 +415,7 @@ pub(crate) fn quoting_rig_with(
         contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through.clone(), units.tick, units.lot,
     )?);
     rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, None)?;
-    let constraints = rig.engine.state().config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(Some(10_000.0))?;
+    let constraints = rig.engine.state().config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
     let (continuation, _, _, through) = solve_quoting_release(&rig, &model, constraints.clone(), None)?;
     let continuation = std::sync::Arc::new(continuation);
     let state = rig.engine.state();
@@ -624,8 +623,7 @@ mod tests {
     fn flat_release_rig_with(name: &str, adjust: impl FnOnce(&mut Config)) -> RigResult<(Rig, u64)> {
         let mut mandate = mandate();
         mandate.operating = Some(mm_core::risk::OperatingAuthorization {
-            risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
-            request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
+            operating_stress: None,
         });
         let mut config = config_with(mandate)?;
         adjust(&mut config);
@@ -668,7 +666,7 @@ mod tests {
         let (sequence, chain_sha256) = rig.engine.committed_watermark();
         let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
         let state = rig.engine.state();
-        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(None)?;
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
         let inputs = mm_core::control::snapshot::ContinuationInputs {
             official_mark: Err("flat: not read".into()),
             funding: Err("flat: not read".into()),
@@ -714,7 +712,7 @@ mod tests {
         other.operating_end_ns -= 1;
         let (sequence, chain_sha256) = rig.engine.committed_watermark();
         let state = rig.engine.state();
-        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(None)?;
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
         let refused = state.control_snapshot(
             &model, std::sync::Arc::new(other), constraints, mm_core::control::model::Watermark { sequence, chain_sha256 },
         );
@@ -846,34 +844,6 @@ mod tests {
         let (state, cut) = rig.engine.shared_cut()?;
         let record = state.decide(later, cut, |_| Ok(()))?;
         assert!(record.plan.commands.is_empty(), "{:?}", record.plan.commands);
-        Ok(())
-    }
-
-    /// #406 no opportunity: an authorized request price above anything one
-    /// lot at half the 2-tick spread can earn (1 000 USDC per request)
-    /// leaves no plan with a positive certified B, so the decision sends
-    /// nothing (Keep, Wait with no order). Paired control: the same rig
-    /// with only the request price at 0 decides Posts with a certified
-    /// positive B, so the Keep comes from the request price and not from
-    /// an earlier Unknown in the chain (`quoting_rig`).
-    #[test]
-    fn no_positive_opportunity_keeps() -> RigResult {
-        let decide_at = |request_price: f64, name: &str| -> RigResult<mm_core::engine::DecisionRecord> {
-            let (rig, _, now) = quoting_rig_with(name, |mandate| {
-                if let Some(operating) = mandate.operating.as_mut() {
-                    operating.request_price = request_price;
-                }
-            })?;
-            let (state, cut) = rig.engine.shared_cut()?;
-            Ok(state.decide(now, cut, |_| Ok(()))?)
-        };
-        let control = decide_at(0.0, "edge")?;
-        assert!(control.plan.commands.iter().any(|command| matches!(command.action, mm_core::joint::control::Action::Post { .. })),
-            "{:?}", control.plan.commands);
-        assert!(control.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0), "{:?}", control.decision.advantage);
-        let record = decide_at(1_000.0, "no-edge")?;
-        assert!(record.plan.commands.is_empty(), "{:?}", record.plan.commands);
-        assert!(record.certificate.is_none());
         Ok(())
     }
 
@@ -1034,33 +1004,22 @@ mod tests {
     }
 
 
-    /// #485 §6.2 refresh, both ways. The quoting release is solved at the
-    /// rig's cut; the cut then moves 1 ms on (a fresh account fact).
-    /// - Same model and constraint prices: the refresh either bounds no
-    ///   change of the decision (Reused: the table in force is returned as
-    ///   it is) or finds it may change (MayChange: solved anew, its pieces
-    ///   starting at the new cut, a different table); never anything else.
-    /// - Another request price (the economics the table was scored with):
-    ///   `refresh_evidence` compares the constraint prices and gives no
-    ///   bound (Unbounded), so the release is solved anew.
+    /// An existing value with exact wealth coordinates must be rebuilt
+    /// until there is a proof that it covers the new economic cut.
     #[test]
     fn a_release_is_reused_only_while_the_refresh_bounds_its_change() -> RigResult {
         use mm_core::engine::RefreshOutcome;
         let (mut rig, model, now) = quoting_rig("refresh")?;
         let operating = rig.engine.state().config.mandate.operating.clone().ok_or("no operating authorization")?;
-        let constraints = operating.constraints(Some(10_000.0))?;
+        let constraints = operating.constraints()?;
         let (first, solve, _, _) = solve_quoting_release(&rig, &model, constraints.clone(), None)?;
         let solve = solve.ok_or("the quoting release is the flat policy")?;
         let table = first.released.clone().ok_or("no released table")?;
         rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let incumbent = || mm_core::engine::IncumbentRelease { model: &model, solve: &solve, table: &table };
         let (again, _, refresh, _) = solve_quoting_release(&rig, &model, constraints, Some(incumbent()))?;
-        assert!(matches!(refresh, Some(RefreshOutcome::Reused | RefreshOutcome::MayChange)), "{refresh:?}");
-        assert_eq!(refresh == Some(RefreshOutcome::Reused), again.released.as_ref() == Some(&table), "{refresh:?}");
-        let priced = mm_core::risk::OperatingAuthorization { request_price: 1.0, ..operating };
-        let (resolved, _, refresh, _) = solve_quoting_release(&rig, &model, priced.constraints(Some(10_000.0))?, Some(incumbent()))?;
         assert_eq!(refresh, Some(RefreshOutcome::Unbounded));
-        assert!(resolved.released.as_ref().is_some_and(|released| released != &table));
+        assert_eq!(refresh == Some(RefreshOutcome::Reused), again.released.as_ref() == Some(&table), "{refresh:?}");
         Ok(())
     }
 

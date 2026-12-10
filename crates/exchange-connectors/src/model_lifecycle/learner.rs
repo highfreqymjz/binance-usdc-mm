@@ -5218,10 +5218,6 @@ impl LearnerState {
     }
 
     /// The operating constraint prices the next control is solved under.
-    pub(super) fn constraints(&self) -> Option<&OperatingConstraints> {
-        self.constraints.as_ref()
-    }
-
     /// A copy for the background solver at the latest observed record,
     /// whose Core state is `state`.
     pub(super) fn snapshot_at(&self, state: Arc<State>) -> Result<Self> {
@@ -5322,7 +5318,7 @@ impl LearnerState {
         self.previous = Some((sequence, hash));
         self.statistics.observe(before, after, event);
         if let Some(authorization) = authorization {
-            self.constraints = match after.operating_constraints(authorization) {
+            self.constraints = match authorization.constraints() {
                 Ok(constraints) => Some(constraints),
                 Err(reason) => {
                     self.last_refusal = Some(reason);
@@ -6107,6 +6103,7 @@ impl ControlSolver {
             // no continuation, no reference rows (K5: the reference is
             // updated on its actual dependencies, not at every cut).
             let serving = authorization.is_some()
+                && solve_cut.as_ref().is_none_or(|(_, _, state)| state.reconciled_economic_wealth().is_err())
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
                     let now_ns = state.clock_ns;
                     reference.active_model_sha256() == sha.as_str()

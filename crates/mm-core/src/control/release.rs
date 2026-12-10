@@ -242,7 +242,9 @@ impl Switch {
                     let next = next.without_transient();
                     let mut value = ValueVector::zero();
                     value.resources[REQUESTS] = Interval::point(f64::from(requests));
-                    scored = scored.add(constraints.score(&value)?.scale(share)?)?;
+                    if state.wealth.is_none() {
+                        scored = scored.add(constraints.score(&value)?.scale(share)?)?;
+                    }
                     switched.push((next, share));
                 }
             }
@@ -511,40 +513,85 @@ pub(crate) fn settle_until_flat(
 /// below it, the reward enclosure carrying that error. `rows_points` are the
 /// rows' integration points; a row without a Mark for an exposed point is
 /// unavailable (an infinite reward).
+pub(crate) fn funding_cash(
+    state: &ModelState, contract: &crate::contracts::Contract, rate: Interval,
+) -> Result<Interval> {
+    if state.core.inventory == 0 {
+        return Ok(Interval::point(0.0));
+    }
+    let mark = state.core.official_mark_exact_atoms.ok_or("Unknown: Funding needs an Official Mark")?;
+    let atoms = state.core.inventory.checked_mul(contract.units().lot).ok_or("Funding position overflow")?;
+    let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
+    let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
+    let money = |value| super::reward::AccountingMark::from_exact_atoms(value)?.funding_cash(contract, atoms, rate);
+    Ok(money(mark)?.hull(money(below)?))
+}
+
+pub(crate) fn funded_calendar_successor(
+    state: ModelState, ordinal: usize, cash: Interval,
+) -> Result<ModelState> {
+    if state.wealth.is_none() || state.funding_cursor != ordinal {
+        return Err("Unknown: wealth state is outside this Funding boundary".into());
+    }
+    let mut successor = state;
+    successor.advance_wealth(cash)?;
+    successor.funding_cursor = ordinal.checked_add(1).ok_or("Funding cursor overflow")?;
+    Ok(successor)
+}
+
 pub(crate) fn funding_jump(
     rows_points: &[Vec<(ModelState, f64)>], contract: &crate::contracts::Contract, rate: Interval,
-    constraints: &OperatingConstraints,
+    ordinal: usize, constraints: &OperatingConstraints,
 ) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let mut reward = Vec::with_capacity(rows_points.len());
-    for points in rows_points {
+    let exact: std::collections::BTreeMap<_, _> = rows_points.iter().enumerate()
+        .filter_map(|(row, points)| match points.as_slice() {
+            [(state, _)] if state.wealth.is_some() => Some((state.canonical(), row)),
+            _ => None,
+        }).collect();
+    let mut rewards = Vec::with_capacity(rows_points.len());
+    let mut successors = Vec::with_capacity(rows_points.len());
+    for (row, points) in rows_points.iter().enumerate() {
         let total: f64 = points.iter().map(|(_, weight)| weight).sum();
         let mut scored = Interval::point(0.0);
-        let mut missing = !(total > 0.0 && total.is_finite());
-        for (state, weight) in points {
-            if missing {
-                break;
+        let mut targets = Vec::with_capacity(points.len());
+        if total > 0.0 && total.is_finite() {
+            for &(state, weight) in points {
+                let cash = match funding_cash(&state, contract, rate) {
+                    Ok(cash) => cash,
+                    Err(reason) if reason.starts_with("Unknown") => break,
+                    Err(reason) => return Err(reason),
+                };
+                let target = if state.wealth.is_some() {
+                    let successor = match funded_calendar_successor(state, ordinal, cash) {
+                        Ok(successor) => successor,
+                        Err(reason) if reason.starts_with("Unknown") => break,
+                        Err(reason) => return Err(reason),
+                    };
+                    let Some(&target) = exact.get(&successor.canonical()) else { break };
+                    target
+                } else {
+                    row
+                };
+                let share = weight / total;
+                let value = if let Some(wealth) = state.wealth {
+                    super::reward::log_wealth_transition(wealth.interval(), cash)?.1
+                } else {
+                    let mut value = ValueVector::zero();
+                    value.profit = cash;
+                    constraints.score(&value)?
+                };
+                scored = scored.add(value.scale(share)?)?;
+                targets.push((target, share));
             }
-            if state.core.inventory == 0 {
-                continue;
-            }
-            let Some(mark) = state.core.official_mark_exact_atoms else {
-                missing = true;
-                break;
-            };
-            let atoms = i64::try_from(i128::from(state.core.inventory) * i128::from(contract.units().lot))
-                .map_err(|_| "Funding position overflow")?;
-            let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
-            let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
-            let cash = super::reward::AccountingMark::from_exact_atoms(mark)?.funding_cash(contract, atoms, rate)?
-                .hull(super::reward::AccountingMark::from_exact_atoms(below)?.funding_cash(contract, atoms, rate)?);
-            let mut value = ValueVector::zero();
-            value.profit = cash;
-            scored = scored.add(constraints.score(&value)?.scale(weight / total)?)?;
         }
-        reward.push(if missing { Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY } } else { scored });
+        if targets.is_empty() || targets.len() != points.len() {
+            targets.clear();
+            scored = Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY };
+        }
+        rewards.push(scored);
+        successors.push(targets);
     }
-    let successors = (0..rows_points.len()).map(|row| vec![(row, 1.0)]).collect();
-    Ok((reward, successors))
+    Ok((rewards, successors))
 }
 
 #[cfg(test)]

@@ -377,7 +377,7 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   sudo install -m 0600 -o mm -g mm /etc/mm/OLD.env /etc/mm/NEW.env
   ```
 
-- [ ] 生成策略：复用已批准的账户、经营权重、压力价格情景和退出政策，并核对账户起始时间。确认该账户专用于 SOLUSDC 和动态经营权益。经营开始时刻、T 与 T_g 使用批准的绝对纳秒。
+- [ ] 生成策略：复用已批准的账户、压力价格情景和退出政策，并核对账户起始时间。确认该账户专用于 SOLUSDC 和动态经营权益。经营开始时刻、T 与 T_g 使用批准的绝对纳秒。
 
   ```sh
   sudo python3 -I /opt/mm/current/bin/mm-mkpolicy.py --from-config /var/lib/mm/OLD/config.json \
@@ -388,7 +388,7 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   sudo chgrp mm /etc/mm/NEW.policy.json
   ```
 
-  `COMMAND_KEY` 由维护者声明：该账户已有获授权的 Ed25519 密钥时取 `ed25519`（优先），否则取 `hmac`（工具会打印复核提示）。工具不新建、不变更、不读取密钥。已有 absolute μ 时沿用。已有 relative γ 时以发布切面的 W* 计算 μ；缺少明确的批准数值或资源权重时先补授权。
+  `COMMAND_KEY` 由维护者声明：该账户已有获授权的 Ed25519 密钥时取 `ed25519`（优先），否则取 `hmac`（工具会打印复核提示）。工具不新建、不变更、不读取密钥。迁移器只继承已批准的压力情景及适用的账户、退出授权。
 
   策略不含凭据；工具拒绝相同部署身份、缺少经营授权或不满足 now ≤ 开始 < T ≤ T_g 的输入，不推导任何时间、金额或比率。
 

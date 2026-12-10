@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 202;
+pub const STATE_VERSION: u32 = 203;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -2475,26 +2475,29 @@ impl State {
         Ok(())
     }
 
-    /// Approved operating weights at this committed private-account cut.
-    pub fn operating_constraints(
-        &self, authorization: &crate::risk::OperatingAuthorization,
-    ) -> Result<crate::control::reward::OperatingConstraints> {
-        let equity = match authorization.risk_preference {
-            crate::risk::RiskPreference::Absolute { .. } => None,
-            crate::risk::RiskPreference::Relative { .. } => {
-                let health = self.reconciled(self.clock_ns)?;
-                if !self.position_confirmed || self.clock_ns >= health.private_valid_until_ns {
-                    return Err("Unknown: operating equity needs current reconciled private evidence".into());
-                }
-                let decimals = self.config.contract.money_decimals;
-                if self.ledger.position != 0 && self.current_official_mark().is_none() {
-                    return Err("Unknown: operating equity needs a current Official Mark".into());
-                }
-                let equity = self.marked(health)?.equity;
-                Some(equity as f64 / 10_f64.powi(i32::from(decimals)))
-            }
-        };
-        authorization.constraints(equity)
+    /// Dedicated account equity in the BBO coordinate, from the current
+    /// committed private cut. Used to invalidate an incompatible publication.
+    pub fn reconciled_economic_wealth(&self) -> Result<crate::control::interval::Interval> {
+        let health = self.marked(self.reconciled(self.clock_ns)?)?;
+        self.economic_equity_at_account(&health, self.economic_bbo_at(self.clock_ns)?)
+    }
+
+    fn economic_equity_at_account(
+        &self, health: &AccountHealth, bbo: Option<&crate::facts::Ticker>,
+    ) -> Result<crate::control::interval::Interval> {
+        use crate::control::{interval::Interval, reward::{AccountingMark, EconomicPrice, inventory_basis}};
+        if !self.position_confirmed || self.clock_ns >= health.private_valid_until_ns {
+            return Err("Unknown: operating wealth needs current reconciled private evidence".into());
+        }
+        let contract = &self.config.contract;
+        let equity = Interval::from_integer(health.equity)
+            .div_positive(Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals))))?;
+        let x = bbo.map(|ticker| EconomicPrice::from_bbo_atoms(ticker.bid, ticker.ask)).transpose()?;
+        let exact_mark = i128::from(health.mark_price)
+            .checked_mul(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)))
+            .ok_or("account Mark scale overflow")?;
+        let mark = AccountingMark::from_exact_atoms(exact_mark)?;
+        equity.add(inventory_basis(contract, self.ledger.position, x, Some(mark))?)
     }
 
     /// Upper bound on our visible size at each price. An unresolved amend
@@ -3211,6 +3214,14 @@ impl State {
             .ok_or("Unknown: the release lacks covered market memory")?;
         let account = self.control_account_cut(now_ns)?;
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        let resolution = match cut.economic_wealth {
+            Some(wealth) => crate::control::interval::Interval::point(cut.money_per_lot_tick)
+                .div_positive(wealth.interval())?.ln_1p()?.lower,
+            None => cut.money_per_lot_tick,
+        };
+        if !(resolution.is_finite() && resolution > 0.0) {
+            return Err("Unknown: the wealth valuation resolution is not positive".into());
+        }
         let tick = cut.tick_atoms;
         // The venue's size rule: reference reactions in the release and
         // live decisions admit the same legal sizes.
@@ -3276,12 +3287,12 @@ impl State {
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
-                funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
+                funding: &settlements, after_cutoff: Some(after_cutoff), budget: resolution,
                 domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
                 comparisons: &comparisons.points,
             };
             let published = if finest {
-                publication::refine(inputs, cut.money_per_lot_tick, work)?
+                publication::refine(inputs, resolution, work)?
             } else {
                 publication::build(&inputs, work)?
             };
@@ -3342,7 +3353,7 @@ impl State {
                 let inputs = publication::ReleaseInputs {
                     law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                     exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
-                    funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
+                    funding: &settlements, after_cutoff: Some(after_cutoff), budget: resolution,
                     domain, depth_law: law.queue, reference: incumbent.table.reference_policy(),
                     comparisons: &[],
                 };
@@ -4261,18 +4272,8 @@ impl State {
         let next_order_id = self.next_order_id()?;
         let economic_bbo = self.economic_bbo_at(now_ns)?;
         let economic_wealth = account.funded_account.as_ref().map(|(health, _, _)| {
-            use crate::control::{interval::Interval, reward::{AccountingMark, EconomicPrice, inventory_basis}};
-            let equity = Interval::from_integer(health.equity)
-                .div_positive(Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals))))?;
-            let x = economic_bbo.map(|ticker| EconomicPrice::from_bbo_atoms(ticker.bid, ticker.ask)).transpose()?;
-            // AccountHealth equity uses its price-atom Mark. Convert that
-            // same valuation to the model's BBO coordinate exactly once.
-            let exact_mark = i128::from(health.mark_price)
-                .checked_mul(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)))
-                .ok_or("account Mark scale overflow")?;
-            let mark = AccountingMark::from_exact_atoms(exact_mark)?;
-            let basis = inventory_basis(contract, self.ledger.position, x, Some(mark))?;
-            crate::control::kernel::generator::WealthKey::new(equity.add(basis)?)
+            self.economic_equity_at_account(health, economic_bbo)
+                .and_then(crate::control::kernel::generator::WealthKey::new)
         }).transpose()?;
         Ok(ControlInputs {
             now_ns,

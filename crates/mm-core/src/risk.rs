@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    control::reward::{CAPITAL_SECONDS, OperatingConstraints, REQUESTS, RESOURCE_COUNT},
+    control::reward::{OperatingConstraints, RESOURCE_COUNT},
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,27 +41,11 @@ pub struct RiskMandate {
     pub exit_policy: Option<String>,
 }
 
-/// The owner's approved weights of the one net reward (final design §2):
-///
-///   r = D_X − μ R_X − ν_req c_req − ν_cap c_cap,
-///
-/// D_X the self-financing X wealth change, R_X = Σ (u q_−)² (ΔX)² the
-/// approved BBO exposure proxy (USDC²), c_req the priced venue requests and
-/// c_cap the capital money·seconds (USDC·s). Every weight is an owner
-/// authorization: none is learned, stepped or capped by the system, and no
-/// profit floor or rate limit is part of the objective.
-/// Hard constraints (margin, request windows, stress coverage and protection) bound the legal domain separately and are
-/// never priced a second time here.
+/// Permission to operate under the dynamic funds domain, with an optional
+/// approved stress scenario. Production valuation uses net wealth growth.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingAuthorization {
-    pub risk_preference: RiskPreference,
-    /// ν_req: settlement currency per priced venue request (Post, Amend,
-    /// Cancel). Protective reductions use the separate safety budget.
-    pub request_price: f64,
-    /// ν_cap: settlement currency per settlement-currency second of capital
-    /// occupied (s⁻¹).
-    pub capital_seconds_price: f64,
     /// Approved deterministic price scenario for the funds and exit coverage checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating_stress: Option<OperatingStress>,
@@ -73,58 +57,17 @@ pub struct OperatingStress {
     pub price_move_bps: u32,
 }
 
-/// How μ is approved. A relative γ is converted once per compatible
-/// release against the reconciled authorized operating equity W* frozen
-/// with it; an absolute μ is used as approved.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "basis", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RiskPreference {
-    /// μ in inverse settlement currency (USDC⁻¹).
-    Absolute { mu: f64 },
-    /// Dimensionless γ ≥ 0; μ = γ / W* (USDC⁻¹).
-    Relative { gamma: f64 },
-}
-
 impl OperatingAuthorization {
     pub fn validate(&self) -> Result<()> {
-        let weight = match self.risk_preference {
-            RiskPreference::Absolute { mu } => mu,
-            RiskPreference::Relative { gamma } => gamma,
-        };
-        if [weight, self.request_price, self.capital_seconds_price]
-            .iter()
-            .any(|x| !x.is_finite() || *x < 0.0)
-            || self.operating_stress.is_some_and(|stress| {
-                !(1..10_000).contains(&stress.price_move_bps)
-            })
-        {
-            return Err("invalid operating authorization".into());
+        if self.operating_stress.is_some_and(|stress| !(1..10_000).contains(&stress.price_move_bps)) {
+            return Err("invalid operating stress move".into());
         }
         Ok(())
     }
 
-    /// The weights of one compatible release. `operating_equity` is W* in
-    /// settlement currency, frozen with
-    /// the release; only a relative preference reads it. A relative
-    /// preference without a positive W* has no approved μ: Unknown, never a
-    /// default.
-    pub fn constraints(&self, operating_equity: Option<f64>) -> Result<OperatingConstraints> {
+    pub fn constraints(&self) -> Result<OperatingConstraints> {
         self.validate()?;
-        let running_risk = match self.risk_preference {
-            RiskPreference::Absolute { mu } => mu,
-            RiskPreference::Relative { gamma } => {
-                let equity = operating_equity.filter(|w| w.is_finite() && *w > 0.0).ok_or(
-                    "Unknown: a relative risk preference needs a positive reconciled operating equity W*",
-                )?;
-                gamma / equity
-            }
-        };
-        let mut resources = vec![0.0; RESOURCE_COUNT];
-        resources[REQUESTS] = self.request_price;
-        resources[CAPITAL_SECONDS] = self.capital_seconds_price;
-        let constraints = OperatingConstraints { running_risk, resources };
-        constraints.validate()?;
-        Ok(constraints)
+        Ok(OperatingConstraints { running_risk: 0.0, resources: vec![0.0; RESOURCE_COUNT] })
     }
 }
 
@@ -272,83 +215,20 @@ pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
 mod tests {
     use super::*;
 
-    fn authorization(risk_preference: RiskPreference) -> OperatingAuthorization {
-        OperatingAuthorization {
-            risk_preference, request_price: 0.0001, capital_seconds_price: 2e-9,
-            operating_stress: Some(OperatingStress {
-                price_move_bps: 500,
-            }),
-        }
-    }
-
-    /// An absolute μ is used as approved; W* is not read.
     #[test]
-    fn absolute_mu_is_the_approved_weight_whatever_the_equity() {
-        let approved = authorization(RiskPreference::Absolute { mu: 0.25 });
-        for equity in [None, Some(10.0), Some(1e6)] {
-            let constraints = approved.constraints(equity).unwrap();
-            assert_eq!(constraints.running_risk, 0.25);
-            assert_eq!(constraints.resources[REQUESTS], 0.0001);
-            assert_eq!(constraints.resources[CAPITAL_SECONDS], 2e-9);
-        }
-    }
-
-    /// μ = γ / W* with W* frozen per release; without a positive W* there
-    /// is no approved μ (Unknown), never a default.
-    #[test]
-    fn relative_gamma_freezes_mu_against_the_operating_equity() {
-        let approved = authorization(RiskPreference::Relative { gamma: 2.0 });
-        assert_eq!(approved.constraints(Some(50.0)).unwrap().running_risk, 0.04);
-        assert_eq!(approved.constraints(Some(200.0)).unwrap().running_risk, 0.01);
-        for equity in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
-            assert!(approved.constraints(equity).unwrap_err().to_string().starts_with("Unknown"));
-        }
-    }
-
-    #[test]
-    fn negative_or_non_finite_weights_are_not_authorizations() {
-        for bad in [
-            authorization(RiskPreference::Absolute { mu: -1e-9 }),
-            authorization(RiskPreference::Relative { gamma: f64::INFINITY }),
-            OperatingAuthorization { request_price: -1.0, ..authorization(RiskPreference::Absolute { mu: 0.0 }) },
-            OperatingAuthorization { capital_seconds_price: f64::NAN, ..authorization(RiskPreference::Absolute { mu: 0.0 }) },
-            OperatingAuthorization {
-                operating_stress: Some(OperatingStress { price_move_bps: 0 }),
-                ..authorization(RiskPreference::Absolute { mu: 0.0 })
-            },
-        ] {
-            assert!(bad.validate().is_err());
-            assert!(bad.constraints(Some(50.0)).is_err());
-        }
-    }
-
-    /// The retired dual controller (multiplier steps, caps, profit floor,
-    /// rate limits, evidence window) is not an accepted encoding: each
-    /// retired field added to an otherwise valid authorization is refused.
-    #[test]
-    fn the_retired_multiplier_controller_is_rejected() {
-        let current = r#""risk_preference":{"basis":"absolute","mu":0.5},"request_price":0.0,"capital_seconds_price":0.0"#;
-        let parse = |extra: &str| serde_json::from_str::<OperatingAuthorization>(&format!("{{{current}{extra}}}"));
-        assert_eq!(parse("").unwrap().risk_preference, RiskPreference::Absolute { mu: 0.5 });
-        // The stress scenario supplies the Mark and risk coverage domain.
-        let stressed = parse(r#","operating_stress":{"price_move_bps":500}"#).unwrap();
-        assert!(stressed.operating_stress.is_some());
-        for retired in [
-            r#","minimum_profit_rate":0.0"#, r#","running_risk_rate_limit":1.0"#, r#","request_rate_limit":1.0"#,
-            r#","capital_limit":50.0"#, r#","risk_multiplier_step":0.1"#, r#","request_multiplier_step":0.1"#,
-            r#","capital_multiplier_step":0.1"#, r#","risk_multiplier_cap":1.0"#, r#","request_multiplier_cap":1.0"#,
-            r#","capital_multiplier_cap":1.0"#, r#","maximum_multiplier_step":0.1"#, r#","signal_noise_floor":0.1"#,
-            r#","initial_risk_multiplier":0.5"#, r#","evidence_window_seconds":60.0"#,
-        ] {
-            let refused = parse(retired).unwrap_err().to_string();
-            assert!(refused.contains("unknown field"), "{retired}: {refused}");
-        }
+    fn the_operating_authorization_rejects_retired_economic_weights() {
+        assert!(serde_json::from_str::<OperatingAuthorization>(
+            r#"{"operating_stress":{"price_move_bps":500}}"#,
+        ).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<OperatingAuthorization>(
+            r#"{"request_price":1.0}"#,
+        ).is_err());
     }
 
     fn mandate() -> RiskMandate {
         RiskMandate {
             capital_authorization: CapitalAuthorization::DedicatedAccountEquity,
-            operating: Some(authorization(RiskPreference::Relative { gamma: 1.0 })),
+            operating: Some(OperatingAuthorization { operating_stress: None }),
             operating_start_not_before_ns: None,
             provenance: "test".into(),
             expires_ns: Some(10),
