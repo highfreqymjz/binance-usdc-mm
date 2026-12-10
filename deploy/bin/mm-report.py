@@ -279,10 +279,11 @@ FORECAST_COUNTS = ("opened", "unknown_decisions", "unsent_decisions", "without_p
 
 def forecast_summary(control):
     """Fill forecasts that ended Unknown, from the Learner's cumulative label
-    counts (control-learner.json decision_labels.counts): each failure count,
-    and its share of the labels opened. Cumulative since the statistics were
-    formed (status file), not per window; the causes are not structured yet
-    (work, memory and law Unknown are one string error), so none is split."""
+    counts (control-learner.json decision_labels.counts), since the statistics
+    were formed: each failure count and its share of the labels opened, and
+    (`forecast`, #810) the orders forecast, their Unknown by cause (work,
+    memory, law) and by exact queue leaves (ceil(log2 L) bucket -> orders,
+    Unknown, share). The per-window split is `forecast_windows`."""
     labels = control.get("decision_labels") if isinstance(control, dict) else None
     counts = labels.get("counts") if isinstance(labels, dict) else None
     if not isinstance(counts, dict):
@@ -296,7 +297,66 @@ def forecast_summary(control):
                                           and opened > 0 else None)
     for name in ("last_corrected_forecast_error", "last_base_forecast_error", "last_forecast_setup_error"):
         out[name] = counts.get(name)
+    forecast = counts.get("forecast")
+    if isinstance(forecast, dict):
+        orders = forecast.get("orders")
+        block = {name: forecast.get(name) for name in ("orders", "unknown_work", "unknown_memory", "unknown_law")}
+        for name in ("unknown_work", "unknown_memory", "unknown_law"):
+            value = block.get(name)
+            block[name + "_share"] = (value / orders if isinstance(value, int) and isinstance(orders, int)
+                                      and orders > 0 else None)
+        leaves = []
+        for bucket, pair in sorted((forecast.get("by_leaves") or {}).items(), key=lambda item: int(item[0])):
+            if isinstance(pair, list) and len(pair) == 2 and all(isinstance(v, int) for v in pair):
+                leaves.append({"log2_leaves": int(bucket), "orders": pair[0], "unknown": pair[1],
+                               "unknown_share": pair[1] / pair[0] if pair[0] > 0 else None})
+        block["by_leaves"] = leaves
+        out["forecast"] = block
     return out
+
+
+def public_service_summary(public):
+    """The public FIFO service layer's learner (public-learner.json
+    public_service): its strength, forgetting and blocks, the identified
+    services refused, and the lone prints at the resting best whose
+    millisecond had no quote (not identified, never counted as zero service).
+    Records only."""
+    service = public.get("public_service") if isinstance(public, dict) else None
+    if not isinstance(service, dict):
+        return None
+    out = {name: service.get(name) for name in (
+        "strength", "forgetting_per_second", "scored_blocks", "unscorable_blocks", "dropped_blocks",
+        "refused_blocks", "forward_log_score", "identified_services_refused", "identified_without_quote",
+        "last_identified_ms")}
+    # `cells` is the number of (side, ordinary lots) cells the layer holds.
+    out["cells"] = service.get("cells")
+    return out
+
+
+def forecast_windows(events):
+    """The fill forecasts of decision labels per operating window, from the
+    run log's model_lifecycle records (forecast_orders and
+    forecast_unknown_work/memory/law, differences of the Learner's counts):
+    each record counts in the window whose operating_window record follows
+    it. Records only, not a pass."""
+    fields = ("forecast_orders", "forecast_unknown_work", "forecast_unknown_memory", "forecast_unknown_law")
+    windows, current = [], dict.fromkeys(fields, 0)
+    for event in events:
+        values = event.get("values")
+        if event.get("reason") == "model_lifecycle" and isinstance(values, dict) and "forecast_orders" in values:
+            for name in fields:
+                current[name] += int(values.get(name, 0) or 0)
+        elif event.get("reason") == "operating_window":
+            item = dict(current)
+            item["wall_ms"] = event.get("wall_ms")
+            unknown = sum(item[name] for name in fields[1:])
+            item["unknown_share"] = unknown / item["forecast_orders"] if item["forecast_orders"] > 0 else None
+            windows.append(item)
+            current = dict.fromkeys(fields, 0)
+    totals = {name: sum(window[name] for window in windows) for name in fields}
+    unknown = sum(totals[name] for name in fields[1:])
+    totals["unknown_share"] = unknown / totals["forecast_orders"] if totals["forecast_orders"] > 0 else None
+    return {"windows": windows, "totals": totals}
 
 
 def learning_summary(run):
@@ -323,6 +383,7 @@ def learning_summary(run):
                                    "statistics_began_without_history", "last_refusal")),
         "public": worker(public, ("collected_records", "parameter_publications", "fit_running", "last_refusal")),
         "fill_forecasts": forecast_summary(control),
+        "public_service": public_service_summary(public),
         "trader": {field: lifecycle.get(field) for field in (
             "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",
             "installs", "control_installs", "publication_lag_records", "last_control_cut_to_install_ns",
@@ -356,6 +417,7 @@ def runtime_summary(run, status, last_report, events):
         "command_dispatch": command_dispatch_summary(events),
         "ingress_batch": ingress_batch_summary(events),
         "operating_quotes": operating_quote_summary(events),
+        "forecast_windows": forecast_windows(events),
         "release_reduction": release_reduction_summary(events),
         "control_renewals": control_renewal_summary(events),
         "latency": latency_summary(events),
