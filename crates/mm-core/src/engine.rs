@@ -82,42 +82,6 @@ pub struct Config {
     pub maximum_commands: usize,
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
-    /// Venue price band check on quote admission (`Contract::price_band`).
-    #[serde(default)]
-    pub price_band_gate: PriceBandGate,
-}
-/// With a contract price band (Binance `PERCENT_PRICE`), a post or amend is
-/// admitted, and sent, only while its price lies inside the band around the
-/// official mark, exactly as the venue computes it (`PriceBand::quote_bounds`),
-/// and that mark was received at most `maximum_mark_age_ms` before. The
-/// venue checks the band at its own current Mark; a quote the Mark has moved
-/// past since is rejected by the venue, a real recorded outcome, not a loss.
-/// No margin is added: none has a venue rule or measured law behind it. Otherwise it is withheld like a
-/// quote that loses its official eligibility: it waits and lapses unsent, or, prepared,
-/// is withdrawn. Cancels and reduces are never gated; a contract without a
-/// band is not gated.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct PriceBandGate {
-    /// Oldest official mark the band is computed from.
-    pub maximum_mark_age_ms: u64,
-}
-impl Default for PriceBandGate {
-    fn default() -> Self {
-        Self {
-            maximum_mark_age_ms: 3_000,
-        }
-    }
-}
-impl PriceBandGate {
-    pub fn validate(&self) -> Result<()> {
-        if self.maximum_mark_age_ms == 0
-            || self.maximum_mark_age_ms.checked_mul(1_000_000).is_none()
-        {
-            return Err("invalid price band gate".into());
-        }
-        Ok(())
-    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountHealth {
@@ -2180,7 +2144,6 @@ impl State {
     pub fn new(config: Config) -> Result<Self> {
         config.contract.validate()?;
         config.mandate.validate()?;
-        config.price_band_gate.validate()?;
         if config.maximum_orders == 0
             || config.maximum_commands == 0
             || config.maximum_frame_facts == 0
@@ -2911,7 +2874,7 @@ impl State {
     /// The same exit policy supplies IOC limits, quantities, refusal/backoff and
     /// outstanding-obligation gates. Receipt and future liquidity uncertainty
     /// still belong to the conditional execution kernel.
-    pub fn terminal_disposal_depth(&self, maximum_age_ns: u64) -> Result<Option<TerminalDisposalDepth>> {
+    pub fn terminal_disposal_depth(&self) -> Result<Option<TerminalDisposalDepth>> {
         let Some((exit, plan)) = self.protective_exit_plan(self.clock_ns, 0)? else {
             return Ok(None);
         };
@@ -2923,19 +2886,19 @@ impl State {
                     exit.residual_reason.as_deref().unwrap_or("an applicable reduction")))
             };
         };
-        self.terminal_reduction_depth_at(action, self.clock_ns, maximum_age_ns)
+        self.terminal_reduction_depth_at(action, self.clock_ns)
             .map(|(depth, _)| Some(depth))
     }
 
     /// Price an admitted reduce-only request on its pre-attempt facts.
     /// This returns displayed depth at the request limit and signed fee terms.
     pub fn terminal_reduction_depth_at(
-        &self, action: &Action, now_ns: u64, maximum_age_ns: u64,
+        &self, action: &Action, now_ns: u64,
     ) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
-        self.reduction_depth_for_position(action, now_ns, maximum_age_ns, self.ledger.position)
+        self.reduction_depth_for_position(action, now_ns, self.ledger.position)
     }
 
-    fn reduction_depth_for_position(&self, action: &Action, now_ns: u64, maximum_age_ns: u64,
+    fn reduction_depth_for_position(&self, action: &Action, now_ns: u64,
         position: i64) -> Result<(TerminalDisposalDepth, Option<TerminalSweepEvidence>)> {
         use crate::control::interval::Interval;
         let Action::Reduce { side, lots, limit } = action else {
@@ -2944,11 +2907,15 @@ impl State {
         if now_ns < self.clock_ns || i64::from(*side) != -position.signum() || *lots <= 0 {
             return Err("Unknown: terminal depth request does not reduce the pre-attempt position".into());
         }
-        let mark = self.official_mark.as_ref().ok_or("Unknown: terminal depth lacks Official Mark")?;
-        if [self.book.receive_ns, mark.receive_ns].into_iter().any(|received| {
-            now_ns.checked_sub(received).is_none_or(|age| age > maximum_age_ns)
-        }) {
-            return Err("Unknown: terminal depth book/Mark cut is stale or in the future".into());
+        // Current authoritative facts, not a fixed age: the Mark of the
+        // stream's gap-free run and the depth of a book with no identified
+        // gap, neither received after `now_ns`.
+        let mark = self.current_official_mark()
+            .ok_or("Unknown: terminal depth lacks a current Official Mark")?;
+        let depth_covered = self.public_sources.get(crate::input::PublicStream::DepthDelta.source())
+            .is_some_and(|cursor| !cursor.identified_gap());
+        if !depth_covered || [self.book.receive_ns, mark.receive_ns].into_iter().any(|received| received > now_ns) {
+            return Err("Unknown: terminal depth book/Mark cut is not current or is in the future".into());
         }
         let contract = &self.config.contract;
         let fees = contract.fee_schedule.as_ref()
@@ -5561,7 +5528,7 @@ impl State {
             Action::Cancel { .. } | Action::Reduce { .. } => None,
         })
     }
-    /// The venue price band (`PriceBandGate`) for a post or amend at its
+    /// The venue price band (`State::venue_quote_bounds_atoms`) for a post or amend at its
     /// price, against the official mark as of `now_ns`.
     pub fn price_band_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
         if self.config.contract.price_band.is_none() {
@@ -5581,23 +5548,35 @@ impl State {
         Ok(())
     }
 
+    /// The venue band (Binance `PERCENT_PRICE`) around the current Official
+    /// Mark (`State::current_official_mark`). No fixed Mark age and no
+    /// margin: a quote inside the band at the latest Mark that the venue's
+    /// own Mark has moved past by the time it arrives is refused (-4016,
+    /// -4024, a definite "not placed"), a real outcome of the conditional
+    /// command law whose cost V carries, not a loss to guard here.
     fn venue_quote_bounds_atoms(&self, now_ns: u64) -> Result<[i128; 2]> {
         let Some(band) = &self.config.contract.price_band else {
             return Ok([1, i128::from(i64::MAX)]);
         };
-        let gate = &self.config.price_band_gate;
         let mark = self
-            .official_mark
-            .as_ref()
-            .ok_or("no official mark for the price band: new quotes withheld")?;
-        let maximum_age_ns = gate
-            .maximum_mark_age_ms
-            .checked_mul(1_000_000)
-            .ok_or("price band mark age overflow")?;
-        if now_ns.checked_sub(mark.receive_ns).is_none_or(|age| age > maximum_age_ns) {
-            return Err("official mark too old for the price band: new quotes withheld".into());
-        }
+            .current_official_mark()
+            .filter(|mark| mark.receive_ns <= now_ns)
+            .ok_or("no current official mark for the price band: new quotes withheld")?;
         band.quote_bounds(mark.price_atoms)
+    }
+
+    /// The Official Mark as a current authoritative fact: the latest
+    /// receipt of the Mark stream on its current run, which has no
+    /// identified gap. No fixed age: the venue publishes it on its own
+    /// period, a silent connection is the transport and account health's
+    /// to judge (`safety_policy`), and a decision's market freshness is the
+    /// model support's (`maximum_market_age_ns`). A Mark taken from account
+    /// evidence before any stream receipt is not current.
+    pub fn current_official_mark(&self) -> Option<&crate::facts::OfficialMark> {
+        let mark = self.official_mark.as_ref()?;
+        self.public_sources.get(crate::input::PublicStream::Mark.source())
+            .is_some_and(|cursor| !cursor.identified_gap() && cursor.last_receive_ns == mark.receive_ns)
+            .then_some(mark)
     }
 
     fn passive_quote_eligibility_from(
@@ -6441,8 +6420,8 @@ impl State {
     }
 
     /// Capital-neutral trading wealth of the ledger at `at_ns`: the exact
-    /// trading cash, and the position valued at an Official Mark received no
-    /// later than `at_ns` and no older than the price-band gate allows. A
+    /// trading cash, and the position valued at the current Official Mark
+    /// (`State::current_official_mark`) received no later than `at_ns`. A
     /// flat ledger needs no Mark. None without a confirmed position, with a
     /// fee still unknown, or without a qualified Mark for an open position.
     pub fn marked_trading_wealth(&self, at_ns: u64) -> Option<MarkedWealth> {
@@ -6455,11 +6434,7 @@ impl State {
         let mark = if position == 0 {
             None
         } else {
-            let mark = self.official_mark.as_ref()?;
-            let maximum_age_ns = self.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
-            if at_ns.checked_sub(mark.receive_ns)? > maximum_age_ns {
-                return None;
-            }
+            let mark = self.current_official_mark().filter(|mark| mark.receive_ns <= at_ns)?;
             Some(OperatingMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns })
         };
         let marked_position_18 = match &mark {
@@ -6490,11 +6465,7 @@ impl State {
         }
         let Some(bbo) = self.economic_bbo_at(at_ns)? else { return Ok(None) };
         let x = EconomicPrice::from_bbo_atoms(bbo.bid, bbo.ask)?;
-        let maximum_age_ns = self.config.price_band_gate.maximum_mark_age_ms
-            .checked_mul(1_000_000).ok_or("Official Mark TTL overflow")?;
-        let mark_observation = self.official_mark.as_ref().filter(|mark| {
-            at_ns.checked_sub(mark.receive_ns).is_some_and(|age| age <= maximum_age_ns)
-        });
+        let mark_observation = self.current_official_mark().filter(|mark| mark.receive_ns <= at_ns);
         let mark = mark_observation.map(AccountingMark::from_observation).transpose()?;
         EconomicWealth::from_inventory(
             cash, Some(bbo.receive_ns), mark_observation.map(|mark| mark.receive_ns),

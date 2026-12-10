@@ -361,7 +361,10 @@ def initialize_public_learning(config, rules, origin):
     last_tick = (rules["max_price"] or I64) // tick
     maximum_lots = rules["max_quantity"] // lot
     core = config["core"]
-    maximum_age = core.get("price_band_gate", {}).get("maximum_mark_age_ms", 3000) * 1_000_000
+    # The oldest market a released model may decide on: three of the venue's
+    # one-second reference/Mark publication periods, the bound the daemon
+    # enforces with execution (daemon.rs MAXIMUM_EXECUTION_MARKET_AGE_NS).
+    maximum_age = 3 * 1_000 * 1_000_000
     config["model_lifecycle"] = {}
     config["public_learning"] = {
         "time_origin_ns": origin,

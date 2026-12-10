@@ -2883,11 +2883,7 @@ impl TerminalReductions {
             && let Some(order) = after.orders.get(command_id).filter(|order| order.reduce_only)
             && lots.checked_mul(after.config.contract.units().lot) == Some(order.order.total)
         {
-            let depth = before.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)
-                .ok_or_else(|| "terminal depth maximum market age overflow".to_owned())
-                .and_then(|maximum| before.terminal_reduction_depth_at(
-                    &intent.command.action, *now_ns, maximum,
-                ));
+            let depth = before.terminal_reduction_depth_at(&intent.command.action, *now_ns);
             let (depth, sweep) = match depth {
                 Ok((depth, sweep)) => (Ok(depth), sweep),
                 Err(reason) => (Err(reason), None),
@@ -3221,12 +3217,11 @@ impl TerminalDisposalObservation {
                             ))
                     });
                     let marked_inventory_change_18 = (|| {
-                        let (_, _, state) = cut?;
-                        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
+                        cut?;
                         let flows = cash_flows?;
                         let closing_cash = (*booked_trading_cash_18)?;
                         let inventory_change = flows.marked_inventory_change(
-                            self.qualified_opening_wealth(maximum_age_ns)?,
+                            self.qualified_opening_wealth()?,
                             (*marked_trading_wealth_18)?, closing_cash,
                         )?;
                         let cash_change = closing_cash.checked_sub(flows.opening_trading_cash_18)?;
@@ -3254,8 +3249,7 @@ impl TerminalDisposalObservation {
                         {
                             return None;
                         }
-                        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)?;
-                        closing.trading_cash_18.checked_sub(self.qualified_opening_wealth(maximum_age_ns)?)
+                        closing.trading_cash_18.checked_sub(self.qualified_opening_wealth()?)
                     })();
                     TerminalCutoffStatus::Observed {
                         through,
@@ -3323,12 +3317,7 @@ impl TerminalDisposalObservation {
                 {
                     return None;
                 }
-                let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms
-                    .checked_mul(1_000_000);
-                let mark = state.official_mark.as_ref().filter(|mark| {
-                    state.clock_ns.checked_sub(mark.receive_ns).zip(maximum_age_ns)
-                        .is_some_and(|(age, maximum)| age <= maximum)
-                });
+                let mark = state.current_official_mark().filter(|mark| mark.receive_ns <= state.clock_ns);
                 let decimals = state.config.contract.money_decimals;
                 let booked_cash = state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
                 let position_confirmed = Self::position_confirmed_at(state, state.clock_ns);
@@ -3346,14 +3335,12 @@ impl TerminalDisposalObservation {
                     mark_receive_ns: mark.map(|mark| mark.receive_ns),
                     booked_trading_cash_18: booked_cash,
                     marked_trading_wealth_18: wealth,
-                    marked_change_from_opening_18: wealth.zip(maximum_age_ns)
-                        .and_then(|(wealth, maximum)| wealth.checked_sub(self.qualified_opening_wealth(maximum)?)),
+                    marked_change_from_opening_18: wealth
+                        .and_then(|wealth| wealth.checked_sub(self.qualified_opening_wealth()?)),
                     economic_wealth,
                     economic_change_from_opening: self.economic_change(economic_wealth),
                     basis_change_from_opening: self.basis_change(economic_wealth),
-                    next_reduce_depth: maximum_age_ns
-                        .ok_or_else(|| "terminal depth maximum market age overflow".to_owned())
-                        .and_then(|maximum| state.terminal_disposal_depth(maximum)),
+                    next_reduce_depth: state.terminal_disposal_depth(),
                     session_settled: state.session_settled() && position_confirmed,
                 })
             }),
@@ -3390,7 +3377,10 @@ impl TerminalDisposalObservation {
         closing?.basis?.sub(self.qualified_opening_economic_wealth()?.basis?).ok()
     }
 
-    fn qualified_opening_wealth(&self, maximum_age_ns: u64) -> Option<i128> {
+    /// The opening wealth when it was marked at the current Official Mark
+    /// of its cut (`State::current_official_mark`, as `observed_wealth`
+    /// read it): the window is uninterrupted and opened by `operating_end`.
+    fn qualified_opening_wealth(&self) -> Option<i128> {
         let observation_ns = if self.opening_position_atoms == 0 {
             self.opening_cut_ns
         } else {
@@ -3399,7 +3389,6 @@ impl TerminalDisposalObservation {
         if self.interrupted || self.opening_through.is_none()
             || self.opening_cut_ns > self.operating_end_ns
             || observation_ns > self.opening_cut_ns
-            || self.operating_end_ns.checked_sub(observation_ns)? > maximum_age_ns
         {
             return None;
         }
@@ -3746,11 +3735,7 @@ impl TerminalDisposalObservation {
     }
 
     fn capture_cutoff(&self, sequence: u64, hash: [u8; 32], state: &State, cutoff_ns: u64) -> TerminalCutoff {
-        let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000);
-        let mark = state.official_mark.as_ref().filter(|mark| {
-            cutoff_ns.checked_sub(mark.receive_ns).zip(maximum_age_ns)
-                .is_some_and(|(age, maximum)| age <= maximum)
-        });
+        let mark = state.current_official_mark().filter(|mark| mark.receive_ns <= cutoff_ns);
         let position_confirmed = Self::position_confirmed_at(state, cutoff_ns);
         let decimals = state.config.contract.money_decimals;
         let cash = state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash);
@@ -3766,8 +3751,8 @@ impl TerminalDisposalObservation {
             booked_trading_cash_18: cash,
             mark_receive_ns: mark.map(|mark| mark.receive_ns),
             marked_trading_wealth_18: wealth,
-            marked_change_from_opening_18: wealth.zip(maximum_age_ns)
-                .and_then(|(wealth, maximum)| wealth.checked_sub(self.qualified_opening_wealth(maximum)?)),
+            marked_change_from_opening_18: wealth
+                .and_then(|wealth| wealth.checked_sub(self.qualified_opening_wealth()?)),
             economic_wealth: Self::observed_economic_wealth(state, cutoff_ns),
         }
     }
@@ -3916,11 +3901,8 @@ fn committed_capital_seconds(state: &State, start_ns: u64, end_ns: u64) -> Resul
     if state.position_confirmed && state.ledger.position == 0 && state.execution_settled() {
         return Ok(Some(Interval::point(0.0)));
     }
-    let maximum_age_ns = state.config.price_band_gate.maximum_mark_age_ms.checked_mul(1_000_000)
-        .ok_or("capital Mark age overflow")?;
-    let Some(mark) = state.official_mark.as_ref().filter(|mark| {
-        mark.receive_ns <= start_ns && end_ns - mark.receive_ns <= maximum_age_ns
-    }) else {
+    // The current Official Mark held over the whole interval.
+    let Some(mark) = state.current_official_mark().filter(|mark| mark.receive_ns <= start_ns) else {
         return Ok(None);
     };
     let Some(margin) = state.occupied_margin_at(mark.margin_atoms()?)? else {

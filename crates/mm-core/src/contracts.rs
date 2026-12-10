@@ -69,7 +69,7 @@ pub struct Contract {
     pub fee_schedule: Option<FeeSchedule>,
     /// The venue's price band around the official mark (Binance
     /// `PERCENT_PRICE`), checked by the kernel before a post or amend is
-    /// sent (`engine::PriceBandGate`). `None` where the venue has none
+    /// sent (`State::price_band_gate`). `None` where the venue has none
     /// a venue); then it is not serialized, so contracts without it keep
     /// their fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
