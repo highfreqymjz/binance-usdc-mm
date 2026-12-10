@@ -1715,7 +1715,7 @@ mod tests {
         let key = OrderKey { id: 100, generation: 0 };
         let sized = Sized { side: 0, command: 200, key };
         let staged = |lots: i64| {
-            let plan = Plan { commands: vec![Command { id: 200, after_ack: Vec::new(), action: Action::Post { key, side: 1, price: 101, lots } }] };
+            let plan = Plan { commands: vec![Command { id: 200, action: Action::Post { key, side: 1, price: 101, lots } }] };
             let mut staged = stage_cut.stage(&cut, Some(&plan), &phases, &mut usize::MAX.clone()).unwrap();
             for (state, _) in &mut staged.states {
                 *state = crate::control::kernel::generator::ModelState::normalized(state.core, state.phase, None);
