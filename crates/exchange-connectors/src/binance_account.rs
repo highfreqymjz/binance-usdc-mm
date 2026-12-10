@@ -564,8 +564,11 @@ mod capital_rig_tests {
     }
 
     /// The authorized stress loss limit is part of the legal domain of the
-    /// decision (#791): a Post the scenario cannot cover is refused there,
-    /// with its reason, instead of being chosen and refused at the send. A
+    /// decision: the live legal check previews each plan (`preview_plan` →
+    /// `activate_maker_order` → `check_risk` → `FundedExposureBase::check`),
+    /// the stressed Post is abandoned there, and the candidate is omitted
+    /// as unable to activate (the stress reason stays in the previewed
+    /// command's evidence). A
     /// 10% Mark move at 101 is ⌈10.1⌉ = 11 atoms: a buy at 100 loses 10 per
     /// lot at the stressed Mark 90 (a sell at 102 loses 10 at 112), above
     /// the limit 5. The control is the same quoting rig without the
@@ -588,7 +591,7 @@ mod capital_rig_tests {
         let record = decide(&stressed, now)?;
         assert_eq!(posts(&record), 0, "{:?}", record.plan.commands);
         assert!(record.decision.omissions.iter()
-            .any(|omission| omission.reason().contains("contingent loss exceeds authorized resources")),
+            .any(|omission| omission.reason().contains("candidate command could not activate under current order obligations")),
             "{:?}", record.decision.omissions.iter().map(|omission| omission.reason()).collect::<Vec<_>>());
         Ok(())
     }
