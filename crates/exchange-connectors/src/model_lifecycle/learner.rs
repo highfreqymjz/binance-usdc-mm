@@ -6198,6 +6198,79 @@ mod operating_window_tests {
         // The next window opens at the boundary under the new release.
         assert_eq!(windows.window_start_ns, Some(9 * SECOND));
     }
+
+    /// A window that holds inventory across one BBO jump (#410): its
+    /// marked-to-X wealth rate is the position's revaluation over the
+    /// window, q·ΔX per second, and its BBO risk proxy is Σ(u q)²ΔX² per
+    /// second over the window — for a constant position, the one jump's
+    /// squared revaluation. The paired diagnostics of the approved weights
+    /// against realized wealth, on a real Core: one Post filled (fee booked),
+    /// the other cancelled, the account reconciled, then the book ticker
+    /// moves up two ticks on both sides.
+    #[test]
+    fn a_window_holding_inventory_across_a_jump_marks_its_wealth_and_risk() -> crate::engine_rig::RigResult {
+        use crate::engine_rig::{MARKET_MS, SYMBOL, decide_and_attempt, quoting_rig};
+        use mm_core::control::reward::{EconomicPrice, economic_quote_change};
+        let (mut rig, _, now) = quoting_rig("window-jump")?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        let &(_, buy, _, buy_price, buy_lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
+        let &(_, sell, _, sell_price, sell_lots) = posts.iter().find(|post| post.2 == "SELL").ok_or("no sell Post")?;
+        let ms = MARKET_MS + 60;
+        let (bp, bl, sp, sl) = (buy_price.to_string(), buy_lots.to_string(), sell_price.to_string(), sell_lots.to_string());
+        rig.order_update(ms, buy, 9_101, "BUY", &bp, &bl, "0", "NEW", "NEW", None, now + 1_000_000)?;
+        rig.order_update(ms + 1, sell, 9_102, "SELL", &sp, &sl, "0", "NEW", "NEW", None, now + 2_000_000)?;
+        rig.order_update(ms + 2, buy, 9_101, "BUY", &bp, &bl, &bl, "TRADE", "FILLED",
+            Some((88, &bl, &bp, Some("0"))), now + 3_000_000)?;
+        rig.order_update(ms + 3, sell, 9_102, "SELL", &sp, &sl, "0", "CANCELED", "CANCELED", None, now + 4_000_000)?;
+        let position = rig.engine.state().ledger.position;
+        let cash = rig.engine.state().ledger.cash_product_atoms;
+        rig.reconcile_private(now + 5_000_000, now + 6_000_000, position, cash)?;
+        let ticker = |rig: &mut crate::engine_rig::Rig, u: u64, bid: &str, ask: &str, t: u64, receive_ns: u64| {
+            rig.stream("testusdc@bookTicker", serde_json::json!({
+                "e": "bookTicker", "u": u, "s": SYMBOL, "b": bid, "B": "6", "a": ask, "A": "4", "T": t, "E": t
+            }), receive_ns)
+        };
+        ticker(&mut rig, 103, "100", "102", ms + 7, now + 7_000_000)?;
+        let opening = rig.engine.shared_cut()?.0;
+        ticker(&mut rig, 104, "102", "104", ms + 8, now + 8_000_000)?;
+        let jumped = rig.engine.shared_cut()?.0;
+        assert!(opening.position_confirmed && opening.execution_settled() && position == buy_lots, "{position}");
+        // The release boundary (a model install) at the jump's clock.
+        let mut installed = (*jumped).clone();
+        installed.model_epoch += 1;
+
+        let event = tick(opening.clock_ns);
+        let mut windows = OperatingWindows::default();
+        windows.observe(&opening, &opening, &event, 1.0).unwrap();
+        windows.observe(&opening, &jumped, &event, 1.0).unwrap();
+        assert_eq!(windows.completed_count, 0);
+        windows.observe(&jumped, &installed, &event, 1.0).unwrap();
+        let completed = windows.latest_completed.as_ref().ok_or("the window did not close")?;
+        let duration = jumped.clock_ns - opening.clock_ns;
+        assert_eq!((completed.start_ns, completed.end_ns, completed.fills), (opening.clock_ns, jumped.clock_ns, 0));
+
+        let price = |state: &State| -> mm_core::Result<EconomicPrice> {
+            let bbo = state.economic_bbo_at(state.clock_ns)?.ok_or("no economic BBO")?;
+            EconomicPrice::from_bbo_atoms(bbo.bid, bbo.ask)
+        };
+        let (revaluation, squared) = economic_quote_change(
+            &opening.config.contract, position, Some(price(&opening)?), Some(price(&jumped)?),
+        )?;
+        let rate = |total: Interval| -> mm_core::Result<Interval> {
+            total.mul(Interval::point(1_000_000_000.0))?.div_positive(Interval::from_integer(i128::from(duration)))
+        };
+        assert!(revaluation.lower > 0.0, "a long position gains on an up-jump: {revaluation:?}");
+        // q·ΔX per second: the wealth rate encloses the revaluation's rate
+        // (the cash did not move inside the window).
+        let profit = completed.profit_rate_x.ok_or("no wealth rate")?;
+        let expected = rate(revaluation)?;
+        assert!(profit.lower <= expected.upper && expected.lower <= profit.upper, "{profit:?} {expected:?}");
+        // Σ(u q)²ΔX² per second: one jump at a constant position, summed
+        // from zero as the window sums it.
+        let risk = Interval::point(0.0).add(squared)?.max(Interval::point(0.0));
+        assert_eq!(completed.risk_rate_x, Some(rate(risk)?));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
