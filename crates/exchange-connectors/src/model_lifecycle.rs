@@ -184,6 +184,8 @@ pub struct Lifecycle {
     /// stopped units, their wall and CPU time): each newer pass is recorded
     /// once, by the difference.
     solves_recorded: Option<(u64, u64, u64, u64)>,
+    /// The fill forecast counts last recorded in the run log.
+    forecasts_recorded: Option<learner::ForecastCounts>,
     /// The journal encoding of the control snapshot in force, kept from
     /// its installation or being made on a thread of its own
     /// (`installed_control_encoded`).
@@ -334,6 +336,7 @@ impl Lifecycle {
             observed_ns: 0,
             reduction_of: None,
             solves_recorded: None,
+            forecasts_recorded: None,
             control_encoding: None,
         })
     }
@@ -504,6 +507,29 @@ impl Lifecycle {
                     }
                     Some(_) => {}
                     None => self.solves_recorded = Some(totals),
+                }
+                // The fill forecasts of decision labels since the last
+                // record (#754): orders forecast and Unknown by cause, as
+                // differences of the cumulative counts. The leaf buckets
+                // stay cumulative in control-learner.json.
+                let forecast = &learning.status().forecast;
+                match &self.forecasts_recorded {
+                    Some(seen) if seen != forecast => {
+                        notes.push(Note {
+                            phase: self.status.phase,
+                            detail: "fill forecasts of decision labels".into(),
+                            model_sha256: None,
+                            values: vec![
+                                ("forecast_orders", i128::from(forecast.orders.saturating_sub(seen.orders))),
+                                ("forecast_unknown_work", i128::from(forecast.unknown_work.saturating_sub(seen.unknown_work))),
+                                ("forecast_unknown_memory", i128::from(forecast.unknown_memory.saturating_sub(seen.unknown_memory))),
+                                ("forecast_unknown_law", i128::from(forecast.unknown_law.saturating_sub(seen.unknown_law))),
+                            ],
+                        });
+                        self.forecasts_recorded = Some(forecast.clone());
+                    }
+                    Some(_) => {}
+                    None => self.forecasts_recorded = Some(forecast.clone()),
                 }
                 // Changes in what background work waits for and in what the
                 // fast path is served by, for the run log.
