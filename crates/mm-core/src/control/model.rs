@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 50;
+pub const MODEL_SCHEMA_VERSION: u32 = 51;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -1507,6 +1507,47 @@ pub struct Model {
     /// The authorization end T the model was built under (ns).
     pub expires_ns: u64,
     pub built_through: Watermark,
+    /// The Core's admission of its FIFO filter expansions, measured when the
+    /// model was published (`QueueFilterBudget`); None before a measurement:
+    /// every expansion is then refused and queue laws are Unknown.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub queue_filter_budget: Option<QueueFilterBudget>,
+}
+
+/// The resources the Core may spend on the conditional FIFO expansions of
+/// one event (`control::execution`, final design §7: budgets from measured
+/// resources, checked before allocation, frozen with the published model so
+/// a WAL replay expands the same way). The unit of both is one successor
+/// entry of an expansion (`bytes_per_state` bytes):
+/// * `states`: entries alive at once, floor(B / bytes_per_state()) for the
+///   Core's measured memory share B;
+/// * `work`: entries formed per event, the measured expansion throughput
+///   (entries per CPU second) times the event's share of the decision
+///   latency objective.
+/// An expansion whose size, computed before it is formed, exceeds either
+/// leaves that order's queue law Unknown; nothing is truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueFilterBudget {
+    pub states: u64,
+    pub work: u64,
+}
+
+impl QueueFilterBudget {
+    /// Bytes of one successor entry: the largest entry any expansion forms
+    /// (the window enumeration's (state, queue ahead, mass) and the entry
+    /// bridge's (state, mass)).
+    pub fn bytes_per_state() -> usize {
+        std::mem::size_of::<((i64, i64, i64), i64, f64)>()
+            .max(std::mem::size_of::<((i64, Option<i64>, i64, i64, i64), f64)>())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.states == 0 || self.work == 0 {
+            return Err("queue filter budget without room".into());
+        }
+        Ok(())
+    }
 }
 impl PartialEq for Model {
     fn eq(&self, other: &Self) -> bool {
@@ -1517,6 +1558,7 @@ impl PartialEq for Model {
             && self.support == other.support
             && self.expires_ns == other.expires_ns
             && self.built_through == other.built_through
+            && self.queue_filter_budget == other.queue_filter_budget
     }
 }
 impl Model {
@@ -1574,6 +1616,7 @@ impl Model {
             support,
             expires_ns,
             built_through,
+            queue_filter_budget: None,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -1589,6 +1632,9 @@ impl Model {
         self.execution.validate()?;
         self.support.validate()?;
         self.built_through.validate()?;
+        if let Some(budget) = &self.queue_filter_budget {
+            budget.validate()?;
+        }
         if !self.built_through.covers(&self.market.trained_through)
             || !self.built_through.covers(&self.market.conditional_exposure.through)
             || !self.built_through.covers(&self.execution.evidence.through)
@@ -1856,6 +1902,9 @@ impl Model {
             ([-tick_atoms, 0], 1), ([0, -tick_atoms], 1), ([0, tick_atoms], 1), ([tick_atoms, 0], 1),
         ];
         model.execution.evidence.touch_shift_marks.sort();
+        // The FIFO filter admits every expansion: a fixture, not a measured
+        // budget.
+        model.queue_filter_budget = Some(QueueFilterBudget { states: u64::MAX, work: u64::MAX });
         model.validate()?;
         Ok(model)
     }

@@ -3821,8 +3821,11 @@ impl State {
         // uniform base allocation without a released law (final design §6).
         let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
             .map_or(1.0, |law| law.ahead_odds);
+        // The installed model's admission of the FIFO expansions (none
+        // before a measured one: queue laws Unknown).
+        let budget = self.model.as_ref().and_then(|model| model.queue_filter_budget);
         self.execution
-            .condition(facts, &self.book, units.tick, units.lot, removal_odds)?;
+            .condition(facts, &self.book, units.tick, units.lot, removal_odds, budget)?;
         self.execution_inputs = Some(ExecutionInputs {
             continuous_prints: self.execution.continuous_prints,
             depth_ms: self.execution.depth_ms,
@@ -7749,6 +7752,7 @@ impl State {
                             trade.side, trade.price / units.tick,
                             trade.normal_quantity.map(|quantity| quantity / units.lot), removal_odds,
                             service, resting_best,
+                            self.model.as_ref().and_then(|model| model.queue_filter_budget),
                         )?;
                     }
                 }
