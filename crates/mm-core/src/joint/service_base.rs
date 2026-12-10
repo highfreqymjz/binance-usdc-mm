@@ -12,9 +12,12 @@
 //!
 //! Dependence: prints that consume the same displayed queue are not
 //! independent. A time block is one stay of the resting best on a side at
-//! one price: it closes when a print on that side arrives at another best.
-//! The block, not the print or the lot, is the unit of evidence: each
-//! block's score is its per-lot mean log score.
+//! one price: it closes when that side's best moves (`best_moved`) or a
+//! print on that side arrives at another best. A break of the trade or
+//! quote stream (`interrupt`) drops the open blocks unscored: prints may
+//! have been missed inside them. The block, not the print, the size or the
+//! lot, is the unit of evidence: each block contributes one score, its
+//! per-lot mean over all its print sizes.
 //!
 //! Estimate, per (resting side, ordinary lots) cell with discounted served
 //! and ordinary lots S, N of its closed blocks:
@@ -34,20 +37,29 @@
 //! data it is set against) and moves on u = ln s by the forward score.
 //!
 //! Forward score: each closed block, before its data is added, is scored
-//! under the cells' statistics: ℓ = [S_b ln p̃ + (N_b − S_b) ln(1 − p̃)]/N_b.
-//! A cell with p̃ = 1 (no shortfall retained) cannot score a shortfall
-//! block (ℓ = −∞ for every s) and does not inform s: it is counted
-//! unscorable. With p = p̃, ∂p/∂u = s(N − S)/(s + N)², the gradient of the
-//! loss −ℓ is −(S_b/p − (N_b − S_b)/(1 − p))/N_b · ∂p/∂u and its Fisher
-//! curvature (∂p/∂u)²/(p(1 − p)). u takes a Gauss–Newton step with
+//! under the cells' statistics, with p = (s + S)/(s + N) and the shortfall
+//! share q = (N − S)/(s + N) computed directly (1 − p rounds to 0 once s
+//! dwarfs N − S): ℓ = Σ_k [S_k ln p_k + (N_k − S_k) ln q_k] / Σ_k N_k over
+//! the block's sizes k. A block with a shortfall at a cell whose q is 0 (no
+//! shortfall retained, or below f64 resolution) has ℓ = −∞ for every s and
+//! does not inform s: it is counted unscorable, as is any block whose score
+//! or derivatives are not finite. With ∂p/∂u = s q/(s + N) = −∂q/∂u, the
+//! loss −ℓ has gradient −Σ_k (S_k/p_k − (N_k − S_k)/q_k) ∂p_k/∂u / Σ N_k and
+//! Fisher curvature Σ_k N_k (∂p_k/∂u)²/(p_k q_k) / Σ N_k. u takes a Gauss–Newton step with
 //! backtracking (`learning::trust_region_step`) within the radius
 //! 1/√I_u, I_u the discounted Fisher information of u: one standard error
 //! of u, the range the local quadratic of the score supports.
 //!
 //! Forgetting: S, N and the block counts are `learning::Discounted` with
 //! the block's own η (`learning::ForgettingRate`, one member: the retained
-//! ordinary lots, retained ratio N/s), learned from the same forward losses
-//! through ∂p/∂η = (∂S (s + N) − (s + S) ∂N)/(s + N)².
+//! ordinary lots, its retained ratio the least N_c/s over the cells, so η
+//! rises only while every cell still outweighs the prior), learned from the
+//! same forward losses through ∂p/∂η = (∂S (s + N) − (s + S) ∂N)/(s + N)².
+//!
+//! Size: a cell whose retained ordinary lots fall to N ≤ ε·s (ε the f64
+//! resolution) publishes p̃ = 1 to the resolution of f64, the prior itself,
+//! and is evicted; a new cell or block entry reserves its memory first and
+//! a refusal drops the block unscored (`refused_blocks`).
 use crate::Result;
 use crate::control::model::{PublicServiceCell, PublicServiceLaw};
 use crate::learning::{Discounted, ForgettingRate};
@@ -119,8 +131,25 @@ pub struct PublicServiceLearner {
     strength_information: f64,
     forgetting: ForgettingRate,
     clock_ns: Option<u64>,
+    scored_blocks: u64,
+    unscorable_blocks: u64,
+    /// Open blocks dropped by a stream break.
+    dropped_blocks: u64,
+    /// Blocks or cells refused memory.
+    refused_blocks: u64,
+    forward_log_score: f64,
+}
+
+/// The learner's counters, for the public learner's status.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct PublicServiceStatus {
+    pub strength: Option<f64>,
+    pub forgetting_per_second: f64,
+    pub cells: usize,
     pub scored_blocks: u64,
     pub unscorable_blocks: u64,
+    pub dropped_blocks: u64,
+    pub refused_blocks: u64,
     pub forward_log_score: f64,
 }
 
@@ -141,15 +170,47 @@ impl PublicServiceLearner {
                 entry.1 = entry.1.checked_add(observation.served_lots).ok_or("service count overflow")?;
                 entry.2 = entry.2.checked_add(observation.ordinary_lots).ok_or("service count overflow")?;
             }
-            Err(index) => block.sizes.insert(index, (observation.ordinary_lots, observation.served_lots, observation.ordinary_lots)),
+            Err(index) => {
+                if block.sizes.try_reserve(1).is_err() {
+                    self.open[side] = None;
+                    self.refused_blocks += 1;
+                    return Ok(());
+                }
+                block.sizes.insert(index, (observation.ordinary_lots, observation.served_lots, observation.ordinary_lots));
+            }
         }
         Ok(())
     }
 
-    /// A break in the trade or quote coverage: the open blocks may have
-    /// missed prints and are dropped unscored, never closed.
+    /// The resting best of `side` moved at `now_ns`: its stay ends.
+    pub fn best_moved(&mut self, side: usize, now_ns: u64) -> Result<()> {
+        if side > 1 {
+            return Err("invalid resting side".into());
+        }
+        self.close(side, now_ns)
+    }
+
+    /// A break of the trade or quote stream: the open blocks may have missed
+    /// prints and are dropped unscored, never closed.
     pub fn interrupt(&mut self) {
-        self.open = [None, None];
+        for block in &mut self.open {
+            if block.take().is_some() {
+                self.dropped_blocks += 1;
+            }
+        }
+    }
+
+    pub fn status(&self) -> PublicServiceStatus {
+        PublicServiceStatus {
+            strength: self.log_strength.map(f64::exp),
+            forgetting_per_second: self.forgetting.per_second(),
+            cells: self.cells.len(),
+            scored_blocks: self.scored_blocks,
+            unscorable_blocks: self.unscorable_blocks,
+            dropped_blocks: self.dropped_blocks,
+            refused_blocks: self.refused_blocks,
+            forward_log_score: self.forward_log_score,
+        }
     }
 
     fn discount_to(&mut self, now_ns: u64) {
@@ -175,18 +236,45 @@ impl PublicServiceLearner {
         self.clock_ns = Some(now_ns);
     }
 
-    /// Close the open block of `side` at `now_ns`: score it, learn s and η,
-    /// then add its data.
+    fn cell_index(&self, side: usize, lots: u64) -> std::result::Result<usize, usize> {
+        self.cells.binary_search_by_key(&(side, lots), |cell| (cell.side, cell.ordinary_lots))
+    }
+
+    /// Close the open block of `side` at `now_ns`: score it once, learn s
+    /// and η, add its data, evict cells that only state the prior.
     fn close(&mut self, side: usize, now_ns: u64) -> Result<()> {
         let Some(block) = self.open[side].take() else { return Ok(()) };
         self.discount_to(now_ns);
-        let (mut gradient_u, mut information_u, mut gradient_eta, mut information_eta) = (0.0, 0.0, 0.0, 0.0);
-        // (S_b, N_b, S, N, ∂S, ∂N) of each scorable size, for the losses.
-        let mut scored = Vec::new();
+        // (S_k, N_k, S, N, ∂S, ∂N) of the block's sizes at their cells.
+        let mut terms = Vec::new();
+        if terms.try_reserve(block.sizes.len()).is_err() {
+            self.refused_blocks += 1;
+            return Ok(());
+        }
         for &(lots, served, ordinary) in &block.sizes {
-            let index = match self.cells.binary_search_by_key(&(side, lots), |cell| (cell.side, cell.ordinary_lots)) {
+            let (big_s, big_n, d_s, d_n) = match self.cell_index(side, lots) {
+                Ok(index) => {
+                    let cell = &self.cells[index];
+                    (cell.served.value, cell.ordinary.value, cell.served.d_value, cell.ordinary.d_value)
+                }
+                Err(_) => (0.0, 0.0, 0.0, 0.0),
+            };
+            terms.push((served as f64, ordinary as f64, big_s, big_n, d_s, d_n));
+        }
+        if let Some(u) = self.log_strength {
+            self.score(&terms, u, now_ns);
+        } else {
+            self.unscorable_blocks += 1;
+        }
+        // Add the block's data, reserving each new cell first.
+        for &(lots, served, ordinary) in &block.sizes {
+            let index = match self.cell_index(side, lots) {
                 Ok(index) => index,
                 Err(index) => {
+                    if self.cells.try_reserve(1).is_err() {
+                        self.refused_blocks += 1;
+                        continue;
+                    }
                     self.cells.insert(index, Cell {
                         side, ordinary_lots: lots, served: Discounted::default(),
                         ordinary: Discounted::default(), blocks: Discounted::default(),
@@ -194,54 +282,6 @@ impl PublicServiceLearner {
                     index
                 }
             };
-            let cell = &self.cells[index];
-            let (s_b, n_b) = (served as f64, ordinary as f64);
-            match self.log_strength {
-                Some(u) if cell.ordinary.value > cell.served.value => {
-                    let s = u.exp();
-                    let (big_s, big_n) = (cell.served.value, cell.ordinary.value);
-                    let p = (s + big_s) / (s + big_n);
-                    let score = block_score(p, s_b, n_b);
-                    self.forward_log_score += score;
-                    self.scored_blocks += 1;
-                    let dl_dp = (s_b / p - (n_b - s_b) / (1.0 - p)) / n_b;
-                    let dp_du = s * (big_n - big_s) / (s + big_n).powi(2);
-                    let dp_deta = (cell.served.d_value * (s + big_n) - (s + big_s) * cell.ordinary.d_value) / (s + big_n).powi(2);
-                    let fisher = 1.0 / (p * (1.0 - p));
-                    gradient_u -= dl_dp * dp_du;
-                    information_u += dp_du * dp_du * fisher;
-                    gradient_eta -= dl_dp * dp_deta;
-                    information_eta += dp_deta * dp_deta * fisher;
-                    scored.push((s_b, n_b, big_s, big_n, cell.served.d_value, cell.ordinary.d_value));
-                }
-                _ => self.unscorable_blocks += 1,
-            }
-        }
-        if let Some(u) = self.log_strength
-            && !scored.is_empty()
-        {
-            let loss_at = |s: f64, shift_eta: f64| -> f64 {
-                scored.iter().map(|&(s_b, n_b, big_s, big_n, d_s, d_n)| {
-                    let (big_s, big_n) = (big_s + shift_eta * d_s, big_n + shift_eta * d_n);
-                    -block_score(((s + big_s) / (s + big_n)).min(1.0), s_b, n_b)
-                }).sum()
-            };
-            let s = u.exp();
-            self.forgetting.learn(MEMBER, now_ns, gradient_eta, information_eta, |delta| loss_at(s, delta));
-            self.strength_information += information_u;
-            if self.strength_information > 0.0 {
-                let radius = 1.0 / self.strength_information.sqrt();
-                if let crate::learning::Step::Moved(next) = crate::learning::trust_region_step(
-                    u, gradient_u, self.strength_information, radius, (f64::NEG_INFINITY, f64::INFINITY),
-                    |delta| loss_at((u + delta).exp(), 0.0),
-                ) {
-                    self.log_strength = Some(next);
-                }
-            }
-        }
-        for &(lots, served, ordinary) in &block.sizes {
-            let index = self.cells.binary_search_by_key(&(side, lots), |cell| (cell.side, cell.ordinary_lots))
-                .map_err(|_| "service cell lost")?;
             let cell = &mut self.cells[index];
             cell.served.add(served as f64);
             cell.ordinary.add(ordinary as f64);
@@ -250,21 +290,77 @@ impl PublicServiceLearner {
                 self.log_strength = Some(cell.ordinary.value.ln());
             }
         }
-        // The block's one member for η: its retained ordinary lots and
-        // their ratio to the prior strength s (what the shrinkage needs to
-        // stay informed by data rather than by the prior).
         if let Some(u) = self.log_strength {
+            let s = u.exp();
+            // A cell with N ≤ ε·s publishes the prior to f64 resolution.
+            self.cells.retain(|cell| cell.ordinary.value > f64::EPSILON * s);
             let retained = self.cells.iter().fold(Discounted::default(), |mut total, cell| {
                 total.value += cell.ordinary.value;
                 total.d_value += cell.ordinary.d_value;
                 total
             });
-            self.forgetting.register(MEMBER, now_ns, retained, retained.value / u.exp());
+            let ratio = self.cells.iter().map(|cell| cell.ordinary.value / s).fold(f64::INFINITY, f64::min);
+            self.forgetting.register(MEMBER, now_ns, retained, if ratio.is_finite() { ratio } else { 0.0 });
         }
         Ok(())
     }
 
-    /// The published law: the closed blocks' cells and the strength.
+    /// The block's one forward score at u = ln s, and the s and η steps.
+    fn score(&mut self, terms: &[(f64, f64, f64, f64, f64, f64)], u: f64, now_ns: u64) {
+        let s = u.exp();
+        let lots: f64 = terms.iter().map(|term| term.1).sum();
+        let shares = |s: f64, big_s: f64, big_n: f64| ((s + big_s) / (s + big_n), (big_n - big_s) / (s + big_n));
+        let loss_at = |s: f64, shift: f64| -> f64 {
+            let mut total = 0.0;
+            for &(s_k, n_k, big_s, big_n, d_s, d_n) in terms {
+                let (p, q) = shares(s, big_s + shift * d_s, big_n + shift * d_n);
+                let served = if s_k > 0.0 { s_k * p.ln() } else { 0.0 };
+                let short = if n_k > s_k { (n_k - s_k) * q.ln() } else { 0.0 };
+                total -= served + short;
+            }
+            let loss = total / lots;
+            if loss.is_finite() { loss } else { f64::INFINITY }
+        };
+        let (mut score, mut gradient_u, mut information_u, mut gradient_eta, mut information_eta) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(s_k, n_k, big_s, big_n, d_s, d_n) in terms {
+            let (p, q) = shares(s, big_s, big_n);
+            if (n_k > s_k && !(q > 0.0)) || (s_k > 0.0 && !(p > 0.0)) {
+                self.unscorable_blocks += 1;
+                return;
+            }
+            score += if s_k > 0.0 { s_k * p.ln() } else { 0.0 } + if n_k > s_k { (n_k - s_k) * q.ln() } else { 0.0 };
+            let dp_du = s * q / (s + big_n);
+            let dp_deta = (d_s * (s + big_n) - (s + big_s) * d_n) / (s + big_n).powi(2);
+            let dl_dp = if s_k > 0.0 { s_k / p } else { 0.0 } - if n_k > s_k { (n_k - s_k) / q } else { 0.0 };
+            gradient_u -= dl_dp * dp_du;
+            gradient_eta -= dl_dp * dp_deta;
+            if p > 0.0 && q > 0.0 {
+                information_u += n_k * dp_du * dp_du / (p * q);
+                information_eta += n_k * dp_deta * dp_deta / (p * q);
+            }
+        }
+        let (score, gradient_u, information_u, gradient_eta, information_eta) =
+            (score / lots, gradient_u / lots, information_u / lots, gradient_eta / lots, information_eta / lots);
+        if ![score, gradient_u, information_u, gradient_eta, information_eta].iter().all(|value| value.is_finite()) {
+            self.unscorable_blocks += 1;
+            return;
+        }
+        self.forward_log_score += score;
+        self.scored_blocks += 1;
+        self.forgetting.learn(MEMBER, now_ns, gradient_eta, information_eta, |delta| loss_at(s, delta));
+        self.strength_information += information_u;
+        if self.strength_information > 0.0 && self.strength_information.is_finite() {
+            let radius = 1.0 / self.strength_information.sqrt();
+            if let crate::learning::Step::Moved(next) = crate::learning::trust_region_step(
+                u, gradient_u, self.strength_information, radius, (f64::NEG_INFINITY, f64::INFINITY),
+                |delta| loss_at((u + delta).exp(), 0.0),
+            ) && next.is_finite() {
+                self.log_strength = Some(next);
+            }
+        }
+    }
+
+    /// The published law: the retained cells and the strength.
     pub fn law(&self) -> PublicServiceLaw {
         PublicServiceLaw {
             strength: self.log_strength.map(f64::exp),
@@ -279,14 +375,6 @@ impl PublicServiceLearner {
                 .collect(),
         }
     }
-}
-
-/// Per-lot mean log score of a block of `n` ordinary lots, `s` served,
-/// under the share p (0 ln 0 = 0).
-fn block_score(p: f64, s: f64, n: f64) -> f64 {
-    let served = if s > 0.0 { s * p.ln() } else { 0.0 };
-    let short = if n > s { (n - s) * (1.0 - p).ln() } else { 0.0 };
-    (served + short) / n
 }
 
 #[cfg(test)]
@@ -315,7 +403,60 @@ mod tests {
         let cell = &law.cells[0];
         assert_eq!((cell.served, cell.ordinary, cell.blocks), (7.0, 8.0, 3.0));
         assert_eq!(law.strength, Some(8.0));
-        assert_eq!(learner.unscorable_blocks, 3);
+        assert_eq!(learner.status().unscorable_blocks, 3);
+    }
+
+    /// A stream break drops the open block unscored; a move of the best
+    /// closes it.
+    #[test]
+    fn breaks_drop_and_moves_close_the_open_block() {
+        let mut learner = PublicServiceLearner::default();
+        learner.observe(print(1, 100, 2, 1)).unwrap();
+        learner.interrupt();
+        learner.observe(print(2, 99, 2, 2)).unwrap(); // a new block, nothing closed
+        assert!(learner.law().cells.is_empty());
+        assert_eq!(learner.status().dropped_blocks, 1);
+        learner.observe(print(3, 99, 2, 1)).unwrap();
+        learner.best_moved(0, 4).unwrap();
+        let law = learner.law();
+        assert_eq!((law.cells[0].served, law.cells[0].ordinary), (3.0, 4.0));
+        assert_eq!(law.strength, Some(4.0));
+    }
+
+    /// B2: with s dwarfing N − S, 1 − p rounds to 0 but q = (N − S)/(s + N)
+    /// does not; full and short blocks keep every statistic finite.
+    #[test]
+    fn a_huge_strength_keeps_the_scores_finite() {
+        let mut learner = PublicServiceLearner::default();
+        learner.observe(print(1, 100, 1, 0)).unwrap();
+        learner.best_moved(0, 2).unwrap();
+        learner.log_strength = Some(40.0);
+        learner.cells[0].served.value = 1e3;
+        learner.cells[0].ordinary.value = 1e3 + 1.0;
+        assert_eq!((40f64.exp() + 1e3) / (40f64.exp() + 1e3 + 1.0), 1.0);
+        for (ns, served) in [(3, 1), (5, 0), (7, 1)] {
+            learner.observe(print(ns, 100 + ns as i64, 1, served)).unwrap();
+            learner.best_moved(0, ns + 1).unwrap();
+        }
+        let status = learner.status();
+        assert!(status.forward_log_score.is_finite() && learner.strength_information.is_finite());
+        assert!(learner.log_strength.unwrap().is_finite());
+        assert_eq!(status.scored_blocks, 3);
+    }
+
+    /// The forward score moves u toward the data: retained share ½ shrunk to
+    /// ¾ by s = 100 and a block served at ½ lower s.
+    #[test]
+    fn the_strength_step_follows_the_forward_score() {
+        let mut learner = PublicServiceLearner::default();
+        learner.observe(print(1, 100, 10, 5)).unwrap();
+        learner.best_moved(0, 2).unwrap();
+        learner.log_strength = Some(100f64.ln());
+        learner.cells[0].served.value = 50.0;
+        learner.cells[0].ordinary.value = 100.0;
+        learner.observe(print(3, 101, 10, 5)).unwrap();
+        learner.best_moved(0, 4).unwrap();
+        assert!(learner.log_strength.unwrap() < 100f64.ln());
     }
 
     #[test]

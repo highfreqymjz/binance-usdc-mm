@@ -102,6 +102,49 @@ impl PublicServiceLaw {
         Ok(())
     }
 
+    /// p̃ of the cell at (side, ordinary lots), the prior 1 without a cell
+    /// or an identified strength.
+    fn share(&self, side: usize, ordinary_lots: u64) -> f64 {
+        self.probability(ServiceCondition { side, distance_ticks: 0, order_lots: 1, ordinary_lots })
+            .unwrap_or(PUBLIC_FIFO_ALLOCATION)
+    }
+
+    /// Whether the later public layer `later` refutes this installed one at
+    /// `confidence` (the evidence-driven refresh of the published model):
+    /// a strength identified only in `later` refutes it; otherwise, over the
+    /// cells of either layer, Σ (p̃_later − p̃_installed)² / v with
+    /// v = p̃_later (1 − p̃_later) / B_later, B the cell's discounted blocks
+    /// (the block, not the lot, is the unit of evidence), is compared with
+    /// the χ² quantile at `confidence` on as many degrees as cells tested
+    /// (one joint test, no per-cell correction). A cell whose later p̃ has no
+    /// variance (p̃ = 1, or no blocks) refutes when the two differ beyond
+    /// f64 resolution. Without any cell to test nothing is refuted.
+    pub fn refuted_by(&self, later: &Self, confidence: f64) -> Result<bool> {
+        match (self.strength, later.strength) {
+            (None, None) => return Ok(false),
+            (None, Some(_)) => return Ok(true),
+            _ => {}
+        }
+        let mut keys: Vec<(usize, u64)> = self.cells.iter().chain(&later.cells)
+            .map(|cell| (cell.side, cell.ordinary_lots)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let (mut statistic, mut degrees) = (0.0, 0usize);
+        for (side, lots) in keys {
+            let (installed, current) = (self.share(side, lots), later.share(side, lots));
+            let blocks = later.cells.iter().find(|cell| (cell.side, cell.ordinary_lots) == (side, lots))
+                .map_or(0.0, |cell| cell.blocks);
+            let variance = current * (1.0 - current) / blocks;
+            if variance.is_finite() && variance > 0.0 {
+                statistic += (current - installed).powi(2) / variance;
+                degrees += 1;
+            } else if (current - installed).abs() > f64::EPSILON {
+                return Ok(true);
+            }
+        }
+        Ok(degrees > 0 && statistic > crate::joint::statistics::chi_squared_quantile(confidence, degrees)?)
+    }
+
     /// p̃ at the condition's side and ordinary lots, distance 0 only; None
     /// where the public layer does not apply (no identified strength, no
     /// cell, off the touch).
@@ -226,6 +269,18 @@ mod tests {
         law.public = Some(PublicServiceLaw { strength: Some(2.0), cells: vec![cell] });
         assert!((law.allocation_probability(condition) - 8.0 / 12.0).abs() < 1e-15);
         assert_eq!(law.allocation_probability(ServiceCondition { distance_ticks: 1, ..condition }), PUBLIC_FIFO_ALLOCATION);
+        // The installed layer stands against a later one inside its
+        // confidence region and falls when the later share moves far.
+        let installed = law.public.clone().unwrap();
+        let near = PublicServiceLaw { strength: Some(2.0), cells: vec![PublicServiceCell {
+            side: 0, ordinary_lots: 5, served: 6.1, ordinary: 10.0, blocks: 3.0 }] };
+        assert!(!installed.refuted_by(&near, 0.99).unwrap());
+        let far = PublicServiceLaw { strength: Some(2.0), cells: vec![PublicServiceCell {
+            side: 0, ordinary_lots: 5, served: 10.0, ordinary: 400.0, blocks: 300.0 }] };
+        assert!(installed.refuted_by(&far, 0.99).unwrap());
+        let unidentified = PublicServiceLaw { strength: None, cells: Vec::new() };
+        assert!(unidentified.refuted_by(&installed, 0.99).unwrap());
+        assert!(!unidentified.refuted_by(&unidentified, 0.99).unwrap());
         law.rows = vec![ServiceRow { condition, allocation_probability: 0.7, observations: 3, censored: 0 }];
         assert_eq!(law.allocation_probability(condition), 0.7);
     }
