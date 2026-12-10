@@ -457,22 +457,20 @@ impl ExecutionBelief {
         Ok(())
     }
 
-    /// One committed aggregate trade print (final design §6): its ordinary
-    /// (non-RPI) lots at one price serve the same-price queue of an own
-    /// resting order on the passive side from the front, A' = max(A − V, 0),
-    /// in the window its exchange time (`print_ms`) puts it in. Without an
-    /// ordinary quantity or an exchange time the print is no identifiable
-    /// service node: the total quantity q is market activity, not V, so the
-    /// queue belief of the orders it could have served is dropped. The
-    /// order's own fill arrives on the private stream and sets A = 0 there;
-    /// a print never fills an order here.
-    /// One aggregate print. `service` is the allocation law of the model
+    /// One committed aggregate trade print (final design §6): of its
+    /// ordinary (non-RPI) lots V at one price, S ~ Binomial(V, p_c) serve the
+    /// same-price queue of an own resting order on the passive side from the
+    /// front, A' = max(A − S, 0), in the window its exchange time
+    /// (`print_ms`) puts it in. `service` is the allocation law of the model
     /// installed when the print is observed and `resting_best_ticks` the
-    /// resting side's best price then: each print records the allocation
-    /// probability p_c of its condition for every own order it reaches
-    /// (`ConditionalServiceLaw::allocation_probability`), so a later model
-    /// never re-weighs it. Without the resting best the condition is not
-    /// known and the queue law of the orders it reaches is dropped.
+    /// resting side's best price then: the print records p_c
+    /// (`ConditionalServiceLaw::allocation_probability` of its condition) for
+    /// every own order it reaches, so a later model never re-weighs it.
+    /// Without an ordinary quantity, an exchange time or the resting best the
+    /// print is no identifiable service node (the total quantity q is market
+    /// activity, not V) and the queue belief of the orders it could have
+    /// served is dropped. The order's own fill arrives on the private stream
+    /// and sets A = 0 there; a print never fills an order here.
     pub fn observe_trade(
         &mut self, aggressor: i8, price_ticks: i64, ordinary_lots: Option<i64>, removal_ahead_odds: f64,
         service: &super::model::ConditionalServiceLaw, resting_best_ticks: Option<i64>,
@@ -733,7 +731,7 @@ impl QueueEntry {
     fn entry_with_joins(
         from: u64, to: u64, effect: u64, initial: i64, joins: i64,
         earlier: &[Print], later: &[Print], totals: (i64, i64),
-    ) -> Option<(QueueBelief, QueueBelief)> {
+    ) -> Option<Option<(QueueBelief, QueueBelief)>> {
         let groups = [PrintService::new(earlier)?, PrintService::new(later)?];
         // (ms, kind, index): kind 0 a print before the effect, 1 the effect,
         // 2 a print after it. Tied prints precede entry in this structural
@@ -793,12 +791,13 @@ impl QueueEntry {
                 settled_atoms.push(((ahead - served_after).max(0), mass));
             }
         }
-        if entry_atoms.is_empty() { return None; }
+        // No path can serve these totals: zero likelihood, not a refusal.
+        if entry_atoms.is_empty() { return Some(None); }
         let mut entry = QueueBelief { atoms: entry_atoms };
         entry.settle();
         let mut settled = QueueBelief { atoms: settled_atoms };
         settled.settle();
-        Some((entry, settled))
+        Some(Some((entry, settled)))
     }
 
     /// Place the generation at its effect time E, with `own_lots` resting.
@@ -850,9 +849,15 @@ impl QueueEntry {
                 let pair = early_mass * late_mass;
                 let unattributed = before_level - after_level - early_served - late_served;
                 if unattributed < 0 {
-                    let Some((placed, final_queue)) = Self::entry_with_joins(from, to, effective_ms, before_level,
-                        -unattributed, &earlier, &later, (early_served, late_served))
-                    else { return Ok(QueueRest::Unknown) };
+                    let (placed, final_queue) = match Self::entry_with_joins(from, to, effective_ms, before_level,
+                        -unattributed, &earlier, &later, (early_served, late_served)) {
+                        // Refused its resources: the queue law is Unknown.
+                        None => return Ok(QueueRest::Unknown),
+                        // These totals cannot be served on any path: the pair
+                        // has zero likelihood and leaves the mixture.
+                        Some(None) => continue,
+                        Some(Some(laws)) => laws,
+                    };
                     entry.atoms.extend(placed.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
                     atoms.extend(final_queue.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
                 } else {
@@ -874,6 +879,11 @@ impl QueueEntry {
                     }
                 }
             }
+        }
+        if entry.atoms.is_empty() {
+            // No pair of totals is feasible: the facts have zero likelihood
+            // under the allocation law.
+            return Ok(QueueRest::Unknown);
         }
         entry.settle();
         let mut settled = QueueBelief { atoms };
@@ -1580,6 +1590,67 @@ mod tests {
             assert_eq!(got.0, want.0);
             assert!((got.1 - want.1).abs() < 1e-14);
         }
+    }
+
+    /// Two prints of one lot each, allocation ½, with removals spread over
+    /// the window around them, against an independent enumeration: for each
+    /// (S₁, S₂) the removals C = max(fall − ΣS, 0) split into the three
+    /// intervals multinomially (conditional binomials), applied in time
+    /// order with the population each interval sees.
+    #[test]
+    fn interleaved_removals_and_allocated_prints_match_an_enumeration() {
+        let window = QueueWindow {
+            frozen_odds: Some(1.0), before: QueueBelief::point(3), removals_before: AheadRemovals::default(),
+            level_before_lots: 6, fall_lots: 3, from_ms: 0, to_ms: 10, prints: vec![(4, 1, 0.5), (8, 1, 0.5)],
+        };
+        let (belief, _) = window.settle(1.0, None).unwrap().unwrap();
+        let remove = |belief: &mut QueueBelief, lots: i64, population: i64| {
+            if lots > 0 && population > 0 {
+                belief.remove(lots, population, 1.0).unwrap();
+            }
+        };
+        let mut atoms = Vec::new();
+        for (first, p1) in [(0, 0.5), (1, 0.5)] {
+            for (second, p2) in [(0, 0.5), (1, 0.5)] {
+                let removed = (3 - first - second).max(0);
+                for (c1, q1) in binomial(removed, 0.4) {
+                    for (c2, q2) in binomial(removed - c1, 4.0 / 6.0) {
+                        let c3 = removed - c1 - c2;
+                        let mut path = QueueBelief::point(3);
+                        remove(&mut path, c1, 6);
+                        path.serve(first, 1.0).unwrap();
+                        remove(&mut path, c2, 6 - c1 - first);
+                        path.serve(second, 1.0).unwrap();
+                        remove(&mut path, c3, 6 - c1 - first - c2 - second);
+                        let mass = p1 * p2 * q1 * q2;
+                        atoms.extend(path.atoms.iter().map(|&(ahead, w)| (ahead, mass * w)));
+                    }
+                }
+            }
+        }
+        let mut expected = QueueBelief { atoms };
+        expected.settle();
+        assert_eq!(belief.atoms().len(), expected.atoms().len());
+        for (got, want) in belief.atoms().iter().zip(expected.atoms()) {
+            assert_eq!(got.0, want.0);
+            assert!((got.1 - want.1).abs() < 1e-13, "{got:?} {want:?}");
+        }
+    }
+
+    /// The entry bridge with an allocated print: 2 lots before, one join
+    /// uniform over (0, 10], a one-lot print at 2 (allocation ½) conditioned
+    /// to serve 1, the effect at 5. The join arrives before the print with
+    /// 0.2, between print and effect with 0.8·3/8: the entry depth is 2 with
+    /// ½ and 1 with ½. A total the print cannot serve has zero likelihood
+    /// (`Some(None)`), not a refusal (`None`).
+    #[test]
+    fn the_entry_bridge_conditions_allocated_prints_on_their_totals() {
+        let (entry, settled) = QueueEntry::entry_with_joins(0, 10, 5, 2, 1, &[(2, 1, 0.5)], &[], (1, 0))
+            .unwrap().unwrap();
+        assert_eq!(entry.atoms().len(), 2);
+        assert!((entry.atoms()[0].1 - 0.5).abs() < 1e-15 && entry.atoms()[0].0 == 1);
+        assert_eq!(settled, entry);
+        assert_eq!(QueueEntry::entry_with_joins(0, 10, 5, 2, 1, &[(2, 1, 0.5)], &[], (2, 0)), Some(None));
     }
 
     /// A tail far below binary64 precision of the mode is kept.
