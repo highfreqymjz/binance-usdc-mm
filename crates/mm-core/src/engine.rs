@@ -3258,7 +3258,7 @@ impl State {
             let table = published.table(tick, constraints, partition, law.phases.clone())?;
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
-            let selection = decide::decide(&cut, &decision_law, &table, &|_, _| Ok(()), false, work)?;
+            let selection = decide::decide(&cut, &decision_law, &table, None, &|_, _| Ok(()), false, work)?;
             Ok((table, selection, law.chain.0.clone(), published))
         };
         // The release in force, reused when the new law provably changes no
@@ -4593,8 +4593,14 @@ impl State {
             let overlay = std::cell::RefCell::new((
                 Vec::with_capacity(self.config.maximum_commands), Vec::with_capacity(self.config.maximum_commands),
             ));
+            // The previous winner (R4 A3 "仍相容上一赢家"): the last
+            // committed decision's chosen plan, searched first where still
+            // compatible.
+            let previous_winner = self.last_decision.as_deref()
+                .and_then(|record| record.decision.chosen())
+                .map(|chosen| &chosen.candidate);
             let decision = crate::control::select::optimize_live_quotes(
-                &inputs, model, control, review_ns, started, check_solver_resources,
+                &inputs, model, control, review_ns, started, check_solver_resources, previous_winner,
                 |plan, review_ns, work| {
                     let mut buffers = overlay.borrow_mut();
                     let (overlay, certain) = &mut *buffers;
