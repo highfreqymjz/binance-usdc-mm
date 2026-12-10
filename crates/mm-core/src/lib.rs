@@ -17,7 +17,6 @@ pub mod joint;
 pub mod journal;
 mod history_file;
 pub mod ledger;
-pub mod observation;
 pub mod operating_ledger;
 pub mod orders;
 pub mod request_budget;

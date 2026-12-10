@@ -365,8 +365,6 @@ def initialize_public_learning(config, rules, origin):
     config["model_lifecycle"] = {}
     config["public_learning"] = {
         "time_origin_ns": origin,
-        "schema": {"version": "public-aggressor-lot-powers-of-two-v1",
-                   "trade_lots": [2, 4, 8, 16, 32, 64, 128, 256]},
         "imbalance_levels": min(5, core["maximum_book_levels"]),
         "support": {
             "minimum_spread_ticks": 1,
