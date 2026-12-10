@@ -2897,8 +2897,8 @@ impl State {
             let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
-            let exposure = decide::exposure(&cut, &decision_law, &|_| Ok(()), work)?;
-            let comparisons = decide::comparisons(&cut, &decision_law, &|_| Ok(()), work)?;
+            let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
+            let comparisons = decide::comparisons(&cut, &decision_law, &|_, _| Ok(()), work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
@@ -2914,7 +2914,7 @@ impl State {
             let table = published.table(tick, constraints, partition, law.phases.clone())?;
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
-            let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), false, work)?;
+            let selection = decide::decide(&cut, &decision_law, &table, &|_, _| Ok(()), false, work)?;
             Ok((table, selection, law.chain.0.clone()))
         };
         // §4 step 3, residual refinement (`decide::refine_condition_partition`),
@@ -4017,7 +4017,7 @@ impl State {
             let review_ns = self.market_applicable_until_ns(model).min(deadline);
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
-                |plan, review_ns| {
+                |plan, review_ns, _work| {
                     if plan.commands.is_empty() {
                         return Err("live plan has no executable command".into());
                     }
