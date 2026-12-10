@@ -1921,9 +1921,17 @@ pub(crate) fn build_rows(
     }
     let mut built: Vec<Option<std::result::Result<LeafRow, RowStatus>>> = Vec::new();
     let mut dirty: std::collections::BTreeSet<usize> = (0..representatives.leaves.len()).collect();
+    // Leaves whose row was Unknown in this build. Missing is absorbing: a
+    // row that built would send the flux that brought the point making it
+    // Unknown, so only Missing is consistent; rebuilding it after the
+    // retraction would alternate the two forever.
+    let mut missing: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut exhausted = false;
     while let Some(index) = dirty.pop_first() {
         built.resize_with(representatives.leaves.len(), || None);
+        if missing.contains(&index) {
+            continue;
+        }
         let points = representatives.leaves[index].integration();
         if points.is_empty() {
             // Reached by nothing yet: built when arrivals come.
@@ -1939,7 +1947,10 @@ pub(crate) fn build_rows(
                 dirty.insert(index);
                 break;
             }
-            Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
+            Err(error) if unknown(&error) => {
+                missing.insert(index);
+                Err(RowStatus::Missing(error))
+            }
             Err(error) => return Err(error),
         };
         if let Ok(row) = &row

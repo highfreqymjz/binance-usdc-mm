@@ -850,7 +850,11 @@ impl ProductionLaw<'_> {
                 continue;
             }
             if next[0] <= 0 || next[1] <= next[0] {
-                return Err("Unknown: a touch shift mark crosses the book at this BBO".into());
+                // The book cannot cross (or leave the positive prices): at
+                // this BBO the mark is impossible and the shift's law is
+                // conditioned on the others, as moves past an own order are
+                // above and impossible prints are in `trades`.
+                continue;
             }
             kept += share;
             marks.push(JointMark {
