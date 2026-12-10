@@ -13,7 +13,7 @@ use crate::control::{
     interval::Interval,
     reward::{
         CAPITAL_SECONDS, EconomicPrice, MakerFee, ValueVector, capital_money_seconds, economic_execution,
-        economic_margin_atoms, economic_opening_order_reserve_atoms, economic_quote_change,
+        economic_margin_atoms, economic_opening_order_reserve_atoms,
         execution_cash,
     },
 };
@@ -714,11 +714,12 @@ impl EventPricing<'_> {
             .map_err(|_| "joint quantity atoms overflow".into())
     }
 
+    #[cfg(test)]
     pub(crate) fn price_move(
         &self, value: &mut ValueVector, inventory: i64,
         from: Option<EconomicPrice>, to: Option<EconomicPrice>,
     ) -> Result<()> {
-        let (profit, risk) = economic_quote_change(
+        let (profit, risk) = crate::control::reward::economic_quote_change(
             self.contract, self.quantity_atoms(inventory)?, from, to,
         )?;
         value.profit = value.profit.add(profit)?;

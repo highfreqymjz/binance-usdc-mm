@@ -1551,15 +1551,19 @@ fn apply_mark(
 ) -> Result<Successor> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
+    let mut cash = Interval::point(0.0);
     let (start_counts, frozen) = from.counts();
     let mut counted = counting.map(|_| start_counts);
     let x_before = x_ticks(&from.core, economics.tick_atoms);
-    let apply = |next: &mut State, change: Change, reward: &mut ValueVector, counted: &mut Option<[u64; 2]>| -> Result<()> {
+    let mut apply = |next: &mut State, change: Change, reward: &mut ValueVector, counted: &mut Option<[u64; 2]>| -> Result<()> {
         match change {
             Change::EconomicBbo(bbo) => {
                 let before = price(next)?;
                 next.economic_bbo_atoms = bbo;
-                economics.pricing.price_move(reward, next.inventory, before, price(next)?)?;
+                let (_, risk) = crate::control::reward::economic_quote_change(
+                    economics.pricing.contract, economics.pricing.quantity_atoms(next.inventory)?, before, price(next)?,
+                )?;
+                reward.running_risk = reward.running_risk.add(risk)?;
             }
             Change::OfficialMark { exact_atoms } => {
                 crate::control::reward::AccountingMark::from_exact_atoms(exact_atoms)?;
@@ -1569,16 +1573,16 @@ fn apply_mark(
                 // Priced against X before the position moves.
                 let x = price(next)?;
                 next.apply_change([0; 2], change)?;
-                let (profit, _) = economics.pricing.taker_reduction(x, side, filled_lots, cost_ticks)?;
-                reward.profit = reward.profit.add(profit)?;
+                let (_, net_cash) = economics.pricing.taker_reduction(x, side, filled_lots, cost_ticks)?;
+                cash = cash.add(net_cash)?;
             }
             change => {
                 if matches!(change, Change::Send { .. }) {
                     reward.resources[REQUESTS] = reward.resources[REQUESTS].add(Interval::point(1.0))?;
                 }
                 if let Some(fill) = next.apply_change([0; 2], change)? {
-                    let (profit, _) = economics.pricing.maker_execution(price(next)?, fill)?;
-                    reward.profit = reward.profit.add(profit)?;
+                    let (_, net_cash) = economics.pricing.maker_execution(price(next)?, fill)?;
+                    cash = cash.add(net_cash)?;
                     if let (Some(counting), Some(counts)) = (counting, counted.as_mut())
                         && !frozen
                         && let Some(target) = counting.targets[fill.side]
@@ -1605,6 +1609,21 @@ fn apply_mark(
             }
             apply(&mut next, change, &mut reward, &mut counted)?;
         }
+    }
+    // Price the combined event once from self-financing cash and the
+    // marked inventory on its two cuts. In particular a simultaneous fill
+    // and price move uses the closing price for the fill's inventory.
+    if from.core.inventory != next.inventory || from.core.economic_bbo_atoms != next.economic_bbo_atoms {
+        let inventory_value = |state: &State| -> Result<Interval> {
+            if state.inventory == 0 {
+                return Ok(Interval::point(0.0));
+            }
+            price(state)?.ok_or_else(|| "Unknown: joint event inventory lacks its economic BBO".to_string())?
+                .inventory_value(economics.pricing.contract, economics.pricing.quantity_atoms(state.inventory)?)
+        };
+        reward.profit = crate::control::reward::wealth_change(inventory_value(&from.core)?, inventory_value(&next)?, cash)?;
+    } else {
+        reward.profit = cash;
     }
     let x_after = x_ticks(&next, economics.tick_atoms);
     let x_increment = match (x_before, x_after) {
@@ -2788,6 +2807,28 @@ pub(crate) mod tests {
         let row_profit = rows.components[0].profit;
         assert!((row_profit.midpoint() - expected.midpoint()).abs() <= 1e-12 * expected.midpoint().abs().max(1.0));
         assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
+    }
+
+    #[test]
+    fn a_joint_fill_and_price_move_value_the_fill_at_the_closing_bbo() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let mut start = base();
+        start.core.inventory = 1;
+        start.core.economic_bbo_atoms = Some([100, 102]);
+        start.core.orders[0] = Some(order(1, 100, 2));
+        let mut changes = execution(0, 100, 1).to_vec();
+        changes.push(Change::EconomicBbo(Some([102, 104])));
+        let outcome = apply_mark(&start, &mark(1.0, changes, true), &Wait, &economics, None).unwrap();
+        assert_eq!(outcome.state.core.inventory, 2);
+        let fill = joint_fill::Fill { side: 0, key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, lots: 1 };
+        let initial = price(&start.core).unwrap();
+        let final_price = price(&outcome.state.core).unwrap();
+        let (execution, _) = economics.pricing.maker_execution(final_price, fill).unwrap();
+        let (inventory, _) = crate::control::reward::economic_quote_change(
+            &contract, economics.pricing.quantity_atoms(1_i64).unwrap(), initial, final_price,
+        ).unwrap();
+        assert!((outcome.reward.profit.midpoint() - execution.add(inventory).unwrap().midpoint()).abs() < 1e-12);
     }
 
     /// A mark law whose probabilities do not sum to one is refused, not
