@@ -521,7 +521,7 @@ impl ProductionLaw<'_> {
                     work.charge(count)?;
                     crate::control::inventory::reserve_solver_items::<i64>(work, count)?;
                     let mut quantities = Vec::new();
-                    quantities.try_reserve_exact(count).map_err(|_| "solver resource exhausted: trade quantities")?;
+                    quantities.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade quantities"))?;
                     quantities.extend(lower..=upper);
                     quantities
                 }
@@ -536,7 +536,7 @@ impl ProductionLaw<'_> {
             // of the mark); the unidentified share is not a mark.
             crate::control::inventory::reserve_solver_items::<(i64, crate::joint::response::AlignedTradeShares, f64)>(work, quantities.len())?;
             let mut resolved = Vec::new();
-            resolved.try_reserve_exact(quantities.len()).map_err(|_| "solver resource exhausted: resolved trades")?;
+            resolved.try_reserve_exact(quantities.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
             let mut resolved_mass = 0.0;
             for lots in quantities {
                 let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
@@ -600,13 +600,13 @@ impl ProductionLaw<'_> {
                             work.charge(count)?;
                             crate::control::inventory::reserve_solver_items::<(u64, f64)>(work,
                                 count.checked_mul(2).ok_or("service distribution size overflow")?)?;
-                            crate::control::model::service_distribution(ordinary, p)?
+                            crate::control::model::service_distribution(ordinary, p, work)?
                         }
                         None => vec![(ordinary, 1.0)],
                     }};
                     let required = marks.len().checked_add(service.len()).ok_or("service mark count overflow")?;
                     crate::control::inventory::reserve_solver_items::<JointMark>(work, required)?;
-                    marks.try_reserve(service.len()).map_err(|_| "solver resource exhausted: trade marks")?;
+                    marks.try_reserve(service.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade marks"))?;
                     for (served, service_probability) in service {
                     let mut changes = Vec::new();
                     // Price-time priority: a print at the own price serves its
@@ -684,7 +684,7 @@ impl ProductionLaw<'_> {
                     mark.probability *= share / identified;
                 }
                 crate::control::inventory::reserve_solver_items::<JointMark>(work, event_marks.len().saturating_add(marks.len()))?;
-                event_marks.try_reserve(marks.len()).map_err(|_| "solver resource exhausted: trade marks")?;
+                event_marks.try_reserve(marks.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade marks"))?;
                 event_marks.append(&mut marks);
             }
             normalize(&mut event_marks)?;

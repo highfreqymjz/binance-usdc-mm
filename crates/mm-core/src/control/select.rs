@@ -1096,7 +1096,7 @@ pub(crate) fn optimize_live_quotes(
         decision.evaluated.clear();
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
-            .map_err(|_| "solver resource exhausted: evaluated plans")?;
+            .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
         let numerical_unresolved = selection.valued.iter().skip(1)
             .any(|valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0);
         for valued in &selection.valued {
@@ -1470,6 +1470,7 @@ mod tests {
             operating_end_ns: END_NS,
             improvements: 0,
             proposal_weights: None,
+            disposal_reward: None,
             reference: Vec::new(),
             condition_partition: ConditionPartition::coarse(0),
             command_phases: laws.clone(),
@@ -1478,6 +1479,7 @@ mod tests {
             pieces: vec![ReleasedPiece {
                 start_ns: 0, end_ns: END_NS, available: vec![true; n],
                 nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0,
+                reward: crate::control::EnclosureTerm { row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 },
                 reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
                 solve_work: 0,
             }],
@@ -1536,6 +1538,31 @@ mod tests {
     /// bid alone .0019, an ask alone .00105, both .00395 (Q − Q(Wait) =
     /// .0018, .00095, .00375 after the requests). Production chooses both
     /// sides; ties among equal-valued prices go to the first legal one.
+    /// The refresh's coverage (`ReleasedTable::covers`): every state the
+    /// cut's plans reach reads a row of a release built on them; a state
+    /// holding 5 lots, outside its rows, does not.
+    #[test]
+    fn coverage_reads_the_released_rows() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
+        let mut work = usize::MAX;
+        let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
+        assert!(!exposure.is_empty());
+        assert!(table.covers(0, &exposure).unwrap());
+        let mut far = exposure[0].0;
+        far.core.inventory = 5;
+        assert!(!table.covers(0, &[(far, 1.0)]).unwrap());
+    }
+
     #[test]
     fn positive_opportunity_quotes_both_sides() {
         let venue = venue(100, 103, &[(100, 4), (103, 4)]);
@@ -1722,7 +1749,7 @@ mod tests {
         }
         // One unit short of the whole enumeration's work: it ends at the
         // last plan, after the baseline.
-        let mut short = usize::MAX - work - 1;
+        let mut short = crate::control::inventory::WorkUnits::new(usize::MAX - work - 1);
         let some = decide::comparisons(&cut, &law, &|_, _| Ok(()), &mut short).unwrap();
         assert!(some.search_ended.is_some());
         assert!(some.points.len() < all.points.len() && !some.points.is_empty());
@@ -1867,7 +1894,7 @@ mod tests {
         // A budget one unit short of the whole: unbounded, never partial.
         let mut probe = usize::MAX;
         decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut probe).unwrap().unwrap();
-        let mut short = usize::MAX - probe - 1;
+        let mut short = crate::control::inventory::WorkUnits::new(usize::MAX - probe - 1);
         assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut short).unwrap().is_none());
     }
 

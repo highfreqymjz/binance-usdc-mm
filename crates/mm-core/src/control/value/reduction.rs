@@ -65,9 +65,9 @@
 
 use super::{
     Available, CenteredValues, Checked, EPS, NodeValue, Segment, Strip, available, gamma_bound, propagate_compact,
-    reserve_solver_items, solver_resource_exhausted, sup,
+    reserve_solver_items, sup,
 };
-use crate::control::inventory::SolverWork;
+use crate::control::inventory::{ResourceRefusal, SolverWork};
 use crate::Result;
 use std::collections::BTreeMap;
 
@@ -457,6 +457,7 @@ pub(super) fn evaluate_reduced(
     let mut refusal = ReductionRefusal::NotApplicable;
     let mut settled = false;
     let mut unreduced = None;
+    let refused = work.refusals();
     match attempt(segment, checked, measured, &mut refusal, &mut settled, &mut unreduced, work) {
         Ok(Some((mut values, report))) => {
             values.reduction = ReductionOutcome::Used(report);
@@ -467,8 +468,12 @@ pub(super) fn evaluate_reduced(
         // solve shares that budget; the release keeps its last complete
         // result). A memory refusal with work and time left refused a
         // buffer only the attempt needs: the unreduced solve runs.
-        Err(reason) if solver_resource_exhausted(&reason) => {
-            if work.remaining() > 0 && work.time_left().is_none_or(|left| !left.is_zero()) {
+        Err(reason) if work.refused_since(refused) => {
+            if work.refusals().since(refused) == Some(ResourceRefusal::Memory)
+                && work.remaining() > 0 && work.time_left().is_none_or(|left| !left.is_zero())
+            {
+                // The unreduced solve runs: this refusal is dealt with.
+                work.recovered();
                 Ok(Err(Refused { refusal: ReductionRefusal::AttemptMemory, settled: false, unreduced: None }))
             } else {
                 Err(reason)
@@ -951,12 +956,13 @@ fn handoff(
         let mut this = ReductionRefusal::NotApplicable;
         // A work stop inside the check keeps the full solve advanced so far:
         // it is carried on below as the unreduced solve.
+        let refused = work.refusals();
         let found = match verified(
             &reduced_segment, sub, elimination, exit_law, prepared, half, &current, checked, unreduced, measured_reduced, spent,
             &mut this, work,
         ) {
             Ok(found) => found,
-            Err(reason) if solver_resource_exhausted(&reason) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(reason) => return Err(reason),
         };
         if let Some((tail, mut report)) = found {
@@ -978,9 +984,11 @@ fn handoff(
     // (V' = b + LV and e^{uL} is span non-expansive), so each later node
     // reads V(at) with that drift added to its error.
     if at < seconds {
+        let refused = work.refusals();
         match advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work) {
             Ok(_) => {}
-            Err(reason) if solver_resource_exhausted(&reason) => {
+            Err(_) if work.refused_since(refused) => {
+                work.recovered();
                 let later: Vec<f64> = segment.nodes.iter().copied().filter(|&s| s > at).collect();
                 collected.extend(held_partial(sub, &current, reward, half, at, carried, &later, rows, work)?);
             }

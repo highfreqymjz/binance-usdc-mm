@@ -234,8 +234,9 @@ pub fn truncated_service_mean(n: u64, p: f64, lower: u64, upper: u64) -> f64 {
 }
 
 /// Entire finite support, normalized from the mode. Resource admission is
-/// the caller's responsibility. No probability tail is intentionally cut.
-pub(crate) fn service_distribution(n: u64, p: f64) -> Result<Vec<(u64, f64)>> {
+/// the caller's responsibility (`work` records an allocation the allocator
+/// refuses). No probability tail is intentionally cut.
+pub(crate) fn service_distribution(n: u64, p: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Vec<(u64, f64)>> {
     let count = usize::try_from(n).ok().and_then(|n| n.checked_add(1))
         .ok_or("conditional service support overflow")?;
     if !(p.is_finite() && (0.0..=1.0).contains(&p)) || n > (1u64 << 53) {
@@ -244,7 +245,8 @@ pub(crate) fn service_distribution(n: u64, p: f64) -> Result<Vec<(u64, f64)>> {
     if p == 0.0 { return Ok(vec![(0, 1.0)]); }
     if p == 1.0 { return Ok(vec![(n, 1.0)]); }
     let mut weights = Vec::new();
-    weights.try_reserve_exact(count).map_err(|_| "solver resource exhausted: service distribution")?;
+    weights.try_reserve_exact(count)
+        .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: service distribution"))?;
     weights.resize(count, 0.0);
     let mode = (((n as f64 + 1.0) * p).floor() as u64).min(n);
     weights[mode as usize] = 1.0;

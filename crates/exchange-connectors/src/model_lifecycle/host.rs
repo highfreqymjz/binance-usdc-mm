@@ -917,6 +917,9 @@ enum Outcome {
         reconciliation: Option<(u64, CommandReconciliation)>,
         /// The lots the disposal depth law must track (#407 K4/K6).
         exit_depth_required: Option<usize>,
+        /// `ControlSolver::take_release_refresh` after the pass: how the
+        /// release in force was refreshed (reused, or why it was solved anew).
+        release_refresh: Option<mm_core::engine::RefreshOutcome>,
     },
 }
 
@@ -967,6 +970,7 @@ fn work(
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
                     reconciliation: solver.take_reconciliation().map(|reconciliation| (generation, reconciliation)),
                     exit_depth_required: solver.take_exit_depth_required(),
+                    release_refresh: solver.take_release_refresh(),
                 }
             }
             Job::Status => {
@@ -1033,6 +1037,11 @@ pub struct LearningStatus {
     pub background: BackgroundStatus,
     /// When the control solver ran, and what served the fast path meanwhile.
     pub reference: ReferenceStatus,
+    /// How the last pass refreshed the release in force, and the passes by
+    /// refresh outcome (`RefreshOutcome`: Reused, MayChange, CoverageMiss,
+    /// Unbounded, Capped), since start.
+    pub last_release_refresh: Option<mm_core::engine::RefreshOutcome>,
+    pub release_refreshes: BTreeMap<String, u64>,
     /// The fill forecast counts of the statistics at the last pass (by
     /// cause and exact queue leaves; cumulative).
     pub(crate) forecast: super::learner::ForecastCounts,
@@ -1419,7 +1428,7 @@ impl Driver {
             }
             Outcome::Solved {
                 publication, refusal, awaits, measured,
-                touch_evaluated, unreleased_model, reconciliation, exit_depth_required,
+                touch_evaluated, unreleased_model, reconciliation, exit_depth_required, release_refresh,
             } => {
                 self.solving = false;
                 self.status.solves += 1;
@@ -1447,6 +1456,12 @@ impl Driver {
                 self.learning.control.note_refusal(refusal);
                 // The disposal depth law observes on these statistics, not
                 // on the solve's copy: the funded domain it needs comes back.
+                // The refresh of the release in force, once per pass: the
+                // lifecycle writes it into its per-solve run log record.
+                if let Some(refresh) = release_refresh {
+                    self.status.last_release_refresh = Some(refresh);
+                    *self.status.release_refreshes.entry(format!("{refresh:?}")).or_default() += 1;
+                }
                 if let Some(lots) = exit_depth_required {
                     self.learning.control.require_exit_depth(lots);
                 }

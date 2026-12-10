@@ -834,7 +834,7 @@ impl PriceResponse {
         work.charge(count)?;
         crate::control::inventory::reserve_solver_items::<i64>(work, count)?;
         let mut totals = Vec::new();
-        totals.try_reserve_exact(count).map_err(|_| "solver resource exhausted: aligned trade support")?;
+        totals.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: aligned trade support"))?;
         totals.extend(classes.iter().flat_map(|class| class.aligned_marks.iter())
             .filter(|(mark, _)| mark.event_offset_ms == Some(0) && mark.total_lots >= lower_lots)
             .map(|(mark, _)| mark.total_lots));

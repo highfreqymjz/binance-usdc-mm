@@ -74,7 +74,7 @@ pub mod mark_risk;
 pub(crate) mod pipeline;
 pub(crate) mod publication;
 /// The release readings the run log and status read (A4).
-pub use publication::{ProposalWeights, ReductionSummary, ReleasedRowValue};
+pub use publication::{EnclosureSource, EnclosureTerm, ProposalWeights, ReductionSummary, ReleasedRowValue};
 pub(crate) mod reference;
 pub(crate) mod release;
 pub mod market;
