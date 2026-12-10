@@ -184,6 +184,8 @@ pub struct Lifecycle {
     /// stopped units, their wall and CPU time): each newer pass is recorded
     /// once, by the difference.
     solves_recorded: Option<(u64, u64, u64, u64)>,
+    /// The release refresh counts (by `RefreshOutcome`) last recorded.
+    refreshes_recorded: Option<std::collections::BTreeMap<String, u64>>,
     /// The fill forecast counts last recorded in the run log.
     forecasts_recorded: Option<learner::ForecastCounts>,
     /// The journal encoding of the control snapshot in force, kept from
@@ -337,6 +339,7 @@ impl Lifecycle {
             reduction_of: None,
             solves_recorded: None,
             forecasts_recorded: None,
+            refreshes_recorded: None,
             control_encoding: None,
         })
     }
@@ -507,6 +510,30 @@ impl Lifecycle {
                     }
                     Some(_) => {}
                     None => self.solves_recorded = Some(totals),
+                }
+                // How each solve refreshed the release in force (§6.2,
+                // `RefreshOutcome`): one record per outcome whose count grew
+                // since the last record, named in the detail (an enum name)
+                // with the number of passes. The host's report carries the
+                // counts, so a pass is recorded once whenever it is seen.
+                let refreshes = &learning.status().release_refreshes;
+                match &self.refreshes_recorded {
+                    Some(seen) if seen != refreshes => {
+                        for (outcome, count) in refreshes {
+                            let passes = count.saturating_sub(seen.get(outcome).copied().unwrap_or(0));
+                            if passes > 0 {
+                                notes.push(Note {
+                                    phase: self.status.phase,
+                                    detail: format!("release refresh {outcome}"),
+                                    model_sha256: None,
+                                    values: vec![("release_refresh_passes", i128::from(passes))],
+                                });
+                            }
+                        }
+                        self.refreshes_recorded = Some(refreshes.clone());
+                    }
+                    Some(_) => {}
+                    None => self.refreshes_recorded = Some(refreshes.clone()),
                 }
                 // The fill forecasts of decision labels since the last
                 // record (#754): orders forecast and Unknown by cause, as
