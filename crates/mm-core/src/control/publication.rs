@@ -97,6 +97,10 @@ pub(crate) struct ReleaseInputs<'a> {
     pub budget: f64,
     /// The legal relative domain of the reference's reactions.
     pub domain: Domain<'a>,
+    /// The depth queue law of `law` (`ProductionLaw::queue`): the deep
+    /// levels of the reference's reactions on model states
+    /// (`Domain::depth_in_model`).
+    pub depth_law: Option<&'a super::model::QueueRemovalLaw>,
     /// The reference to start from (the previous release's, or Keep).
     pub reference: ReferencePolicy,
     /// The decision's comparison points at the cut (`decide::comparisons`):
@@ -1239,8 +1243,12 @@ fn improved(
                     let (index, entry) = scores.entry(key).or_default();
                     // An observation of the model state carries no displayed
                     // level behind the best but its own order's: a reaction
-                    // there has no depth law (`Domain::depth_at_cut`).
-                    let domain = Domain { depth: None, ..inputs.domain };
+                    // there quotes every distance the depth law has exposure
+                    // at, and its order joins that distance's level law at
+                    // its effect (`Domain::depth_in_model`), where the live
+                    // decision reads the cut's covered book
+                    // (`Domain::depth_at_cut`).
+                    let domain = Domain { depth: Domain::depth_in_model(inputs.depth_law), ..inputs.domain };
                     for_each_candidate(&observed, &domain, tick, work, &mut |plan, work| {
                         let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
                         let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, span, economics)? {
