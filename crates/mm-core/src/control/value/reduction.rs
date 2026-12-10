@@ -134,8 +134,6 @@ pub(crate) enum ReductionRefusal {
     ChecksFailed,
     /// The structural bound leaves no room in the span budget.
     BoundOverBudget,
-    /// The resources ended the attempt.
-    Resources,
     /// A row or value the attempt read was Unknown (a numerically
     /// unresolved or unsupported input), apart from the resources.
     Unknown,
@@ -460,9 +458,10 @@ pub(super) fn evaluate_reduced(
             Ok(Ok(values))
         }
         Ok(None) => Ok(Err(Refused { refusal, settled: settled && unreduced.is_none(), unreduced })),
-        Err(reason) if solver_resource_exhausted(&reason) => {
-            Ok(Err(Refused { refusal: ReductionRefusal::Resources, settled: false, unreduced: None }))
-        }
+        // Exhausted resources end the segment's solve: an unreduced solve
+        // after it would be refused the same admission (the release keeps
+        // its last complete result).
+        Err(reason) if solver_resource_exhausted(&reason) => Err(reason),
         Err(reason) if reason.starts_with("Unknown") => {
             Ok(Err(Refused { refusal: ReductionRefusal::Unknown, settled: false, unreduced: None }))
         }
@@ -1011,7 +1010,8 @@ fn held_partial(
         rounding = rounding.max(gamma_bound(sub.row_start[i + 1] - sub.row_start[i] + 3) * magnitude);
     }
     let drift_span = (high - low).max(0.0) + 2.0 * rounding + 2.0 * half;
-    work.reserve_memory(later.len().saturating_mul(rows).saturating_mul(std::mem::size_of::<f64>()))?;
+    // The later nodes' values and the one held vector they are copied from.
+    work.reserve_memory(later.len().saturating_add(1).saturating_mul(rows).saturating_mul(std::mem::size_of::<f64>()))?;
     let mut held = vec![0.0; rows];
     for (compact, &row) in sub.index.iter().enumerate() {
         held[row] = current[compact];
