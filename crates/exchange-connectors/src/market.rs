@@ -119,9 +119,7 @@ impl MarketAdapter {
                 PublicStream::DepthDelta => format!("delta:{id}"),
                 PublicStream::AggregateTrade => format!("trade:{id}"),
                 PublicStream::Mark => format!("mark:{id}"),
-                PublicStream::BookTicker | PublicStream::ReferenceBookTicker => {
-                    format!("ticker:{id}")
-                }
+                PublicStream::BookTicker => format!("ticker:{id}"),
             },
             native_sequence: Some(id),
             native_parent,

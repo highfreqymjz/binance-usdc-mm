@@ -51,7 +51,7 @@ fn identity_comparison_ignores_only_model_version() {
         venue: format!("venue-{venue}"),
         account: "account".into(),
         instrument: "instrument".into(),
-        reference_market: None,
+       
         settlement_currency: "USDC".into(),
         rules_version: rules,
         model_version: 0,

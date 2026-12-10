@@ -176,20 +176,8 @@ def linear_assets(row):
 
 def market_identity(body, symbol):
     rows = body["symbols"]
-    base, quote = linear_assets(one(rows, symbol, "symbol"))
-    references = []
-    for row in rows:
-        if not isinstance(row, dict) or row.get("baseAsset") != base or row.get("symbol") == symbol:
-            continue
-        try:
-            rules, *_ = binance(body, row["symbol"])
-            check_rules(rules)
-        except (Refused, KeyError, TypeError):
-            continue
-        references.append({"symbol": row["symbol"], "units": rules["units"]})
-    if len(references) > 1:
-        raise Refused("ambiguous reference instrument")
-    return {"settlement_currency": quote, "reference_market": next(iter(references), None)}
+    _, quote = linear_assets(one(rows, symbol, "symbol"))
+    return {"settlement_currency": quote}
 
 
 def binance(body, symbol):
@@ -303,7 +291,11 @@ def rebuild_request_limits(requests, live):
                 "place": (0, 1, 0), "amend": (0, 1, 0), "reduce": (0, 1, 0),
                 "ws_command_handshake": (0, 0, 5), "ws_command_logon": (0, 0, 2),
                 # order.status, "IP Weight 1" (Query-Order page, 2026-12-10).
-                "ws_order_status": (0, 0, 1)}
+                "ws_order_status": (0, 0, 1),
+                # A light refresh's v2/account.status or v2/account.position,
+                # "Weight: 5" each (Account-Information-V2, Position-Info-V2
+                # pages, 2026-12-09; docs/OPERATIONS.md REST audit).
+                "ws_account_read": (0, 0, 5)}
     command_costs = requests["command_costs"]
     for command in command_costs.keys() | protocol.keys():
         costs = command_costs.setdefault(command, {})
@@ -446,8 +438,19 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                 "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
     if not isinstance(policy, dict) or set(policy) != required:
         raise Refused("Live policy requires " + ", ".join(sorted(required)))
+    # The ws-fapi command connection's key type, declared by the approver in
+    # the policy (mm-mkpolicy.py --command-key). Selection (final design R4
+    # closing line 12): an already authorized Ed25519 key of this account is
+    # preferred (ed25519: one session.logon per connection; every command
+    # still carries timestamp and recvWindow); hmac only when the account has
+    # no authorized Ed25519 key. This tool never creates, changes or reads a
+    # key, nor opens a key file or the instance environment to choose.
     if policy["command_key"] not in ("hmac", "ed25519"):
         raise Refused("command_key must be hmac or ed25519 (the key type of the ws-fapi command connection)")
+    if policy["command_key"] == "hmac":
+        print("mm-mkconfig: review: command_key hmac: confirm this account has no already authorized "
+              "Ed25519 API key; an existing authorized Ed25519 key is preferred (command_key ed25519, "
+              "session.logon). No key is created or changed for this.", file=sys.stderr)
     if policy["account_product_access_confirmed"] is not True:
         raise Refused("account product eligibility must be confirmed")
     mandate = policy["mandate"]

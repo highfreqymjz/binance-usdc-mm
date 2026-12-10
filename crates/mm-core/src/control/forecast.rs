@@ -43,6 +43,9 @@ pub(crate) struct StepForecast {
     /// lots² × ticks²: the window response the private price tilt is
     /// fitted against (a forecast asked for it).
     pub lot_mark_sensitivity: Option<[f64; 2]>,
+    /// The solve's sup-norm error bound of the value columns (probability,
+    /// lots, lots²) it reports, at most the budget asked for.
+    pub error: f64,
 }
 
 /// The forecasts of the orders of one step (at most one per side), and
@@ -443,14 +446,14 @@ fn solve(
             Err(_) => response_refusal = Some(decline(work, refused)),
         }
     }
-    let (available, value, companion, companion_response) = match chain {
-        Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response)),
+    let (available, value, companion, companion_response, error) = match chain {
+        Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response), solved.errors[0]),
         None => {
             let solved = count_functionals(&representatives, &rows, &functionals, seconds, probability_budget, price_budget, work)?;
             if solved.value_error > probability_budget || solved.companion_error > price_budget {
                 return Err("Unknown: the fill forecast did not meet its numerical resolution".into());
             }
-            (solved.available, solved.value, solved.companion, None)
+            (solved.available, solved.value, solved.companion, None, solved.value_error)
         }
     };
     let total: f64 = start.values().sum();
@@ -465,6 +468,7 @@ fn solve(
             lots_squared: read(&value, 3 * k + 2),
             lot_mark_ticks: read(&companion, 3 * k + 1),
             lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
+            error,
         }).collect(),
         joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
         applied_tilt: companion_response.is_some().then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta)),

@@ -103,10 +103,6 @@ fn evaluate_semantic_at(
             .get(source)
             .is_some_and(|cursor| cursor.last_receive_ns <= now_ns && !cursor.identified_gap())
     }) && state.book.invalid.is_none()
-        && state.model.as_ref().is_none_or(|model| {
-            !model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-                || state.reference_imbalance(now_ns, model.support.maximum_market_age_ns).is_some()
-        })
         && state
             .public_sources
             .get("public/depth")
@@ -332,8 +328,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
             "public/markPrice",
         ]
         .into_iter()
-        .chain((state.config.contract.identity.reference_market.is_some())
-            .then_some(crate::input::PublicStream::ReferenceBookTicker.source()))
         .filter(|source| !state.public_sources.contains_key(*source))
         .map(str::to_owned)
         .collect(),

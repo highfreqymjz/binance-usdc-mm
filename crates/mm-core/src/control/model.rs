@@ -39,6 +39,12 @@ pub(crate) fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The baseline covariates of the queue-reactive Hawkes law besides the
+/// intercept: the depth imbalance of the traded contract's own book (final
+/// design §2: only its own public streams). The one count the learning
+/// window, the fit and the Official-Mark coordinates are built from.
+pub const MARKET_COVARIATES: usize = 1;
+
 /// A baseline covariate of the queue-reactive Hawkes law, in the order the
 /// fitted `Channel::weights` multiply them. The first is the intercept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,8 +54,6 @@ pub enum MarketFeature {
     /// Signed depth imbalance of the canonical book over `levels` price
     /// levels per side, without own orders: (bid − ask) / (bid + ask).
     DepthImbalance { levels: usize },
-    ReferenceImbalance,
-    DisabledReference,
 }
 
 /// Prospective evidence of the market law on real observations after it was
@@ -358,17 +362,13 @@ impl MarketLaw {
                 return Err("initial memory bound does not match the market law".into());
             }
         }
-        if self.parameters.channels[0].weights.len() != self.features.len() {
+        if self.parameters.channels[0].weights.len() != self.features.len()
+            || self.features.len() != MARKET_COVARIATES + 1
+        {
             return Err("market law weights do not match its covariates".into());
         }
         if self.channel_for_aggressor(1).is_err() || self.channel_for_aggressor(-1).is_err() {
             return Err("market law lacks an aggressor channel".into());
-        }
-        for (index, feature) in self.features.iter().enumerate() {
-            if *feature == MarketFeature::DisabledReference
-                && self.parameters.channels.iter().any(|channel| channel.weights.get(index) != Some(&0.0)) {
-                return Err("disabled reference has a nonzero weight".into());
-            }
         }
         self.trained_through.validate()?;
         if let Some(q) = &self.qualification {
@@ -603,7 +603,8 @@ pub struct ExecutionEvidence {
 /// ahead of an own order leaves relative to one behind it. This one ω is
 /// the odds of the removal allocation of the queue belief (Fisher's
 /// noncentral hypergeometric law, `QueueBelief::remove`), the rate ratio of
-/// the forward law (`ahead_rate`) and the parameter the labels estimate
+/// the forward law (a lot of a ahead in a level of L leaves at
+/// ωκL/(ωa + L − a)) and the parameter the labels estimate
 /// (`AheadRemovals`), from the removals ahead of own resting generations
 /// that their fills and the prints identify. ω = 1 without own evidence:
 /// the base law itself.
@@ -839,28 +840,6 @@ impl QueueRemovalLaw {
             return Err("Unknown: the displayed level this far behind the best lacks exposure".into());
         }
         Ok((evidence.removed_lots[side] / lot_seconds, evidence.added_lots[side] / seconds))
-    }
-
-    /// The rate at which one of `ahead` lots ahead of an own order leaves
-    /// a level of `level` external lots whose base removal rate is `rate`
-    /// per lot: ωκL/(ωa + L − a), as `ahead_rate` at the best.
-    pub fn ahead_rate_at(&self, rate: f64, ahead: u64, level: u64) -> f64 {
-        let ahead = ahead as f64;
-        let level = (level as f64).max(ahead);
-        if level <= 0.0 {
-            return rate * self.ahead_odds;
-        }
-        rate * self.ahead_odds * level / (self.ahead_odds * ahead + level - ahead)
-    }
-
-    pub fn ahead_rate(&self, side: i8, ahead: i64, level: i64) -> f64 {
-        let ahead = ahead.max(0) as f64;
-        let level = (level.max(0) as f64).max(ahead);
-        let rate = self.per_lot_second[usize::from(side < 0)];
-        if level <= 0.0 {
-            return rate * self.ahead_odds;
-        }
-        rate * self.ahead_odds * level / (self.ahead_odds * ahead + level - ahead)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1222,7 +1201,8 @@ pub enum ShareSource {
 /// resolution clock (`answered`) and p_c the outcome's share.
 ///
 /// A command is settled by the venue's answer within the request timeout
-/// or, past it, by a query of the order by its identity (§11, §16.3), so R
+/// or, past it, by a query of the order by its identity (final design §3
+/// 命令, R4 最终收尾 A0/A4), so R
 /// tends to one. Its base law is the observed response clock of real
 /// requests on the same order-entry channel on [0, timeout], calibrated by
 /// proportional hazards on the operation's own matured commands, with the

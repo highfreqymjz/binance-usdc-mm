@@ -222,7 +222,7 @@ pub(crate) fn publish(
                     venue: String::new(),
                     account: String::new(),
                     instrument: String::new(),
-                    reference_market: None,
+                   
                     settlement_currency: String::new(),
                     rules_version: 0,
                     model_version: 0,

@@ -538,7 +538,8 @@ impl OwnClock {
 /// operation is settled within s of its decision cut: answered by the
 /// venue within the request timeout T (the actual HTTP timeout of the
 /// order-entry client), or, past it, settled by a query of the order by
-/// its identity (final design §11, §16.3). An abandoned observation keeps
+/// its identity (final design §3 命令, R4 最终收尾 A0/A4: 已发未决命令先按
+/// 身份查证). An abandoned observation keeps
 /// unresolved mass in R. The unknown obligation is carried until settled.
 ///
 /// Base law (final design §6, cold start): the observed response clock of
@@ -608,8 +609,8 @@ pub(super) struct CommandCalibration {
     post_rejection: Information,
     /// Sent Posts the Core gave up without a definitive answer. The Core
     /// gives up only commands never sent (Waiting, Prepared): a sent one is
-    /// carried as Unknown until a query settles it (final design §11,
-    /// §16.3), so the answered Posts are every sent Post and their share is
+    /// carried as Unknown until a query settles it (final design §3 命令,
+    /// R4 最终收尾 A0/A4), so the answered Posts are every sent Post and their share is
     /// the share of a new Post. One such record would break that, and the
     /// rejection share is then Unknown (its outcome is not observed).
     posts_unanswered_after_attempt: u64,
@@ -676,6 +677,18 @@ const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
     "admission) and -1021/-1102/-1111 (defects of the request) refuse with the order left in the book ",
     "(outcome::BINANCE_REQUEST_REFUSED); -2011/-2013 are terminal; every other code leaves the command unknown, ",
     "and no decision is made until a query settles it; ends with the first refused Cancel observed",
+);
+/// What the window labels a step ended by an own command rest on (final
+/// design §1 A6 cancel censoring).
+const OWN_ACTION_CENSORING: &str = concat!(
+    "a step whose exposure an own command ended before its endpoint is cut at that command's effect, not its ",
+    "send (truncated_by_own_action; unordered_command_effect when the effect cannot be ordered against the step, ",
+    "awaiting_command_effect while it is pending), and is not scored: the frozen forecast is of the whole step, so ",
+    "no zero fill and no shortened label is recorded for it. The calibrations therefore rest on the steps the policy ",
+    "left to their endpoint; that is unbiased only if, given the frozen forecast state, the own cancellation is ",
+    "ignorable for the potential fill. The data cannot identify this: a deterministic cancel leaves no support for ",
+    "the continued exposure it ended, so the counterfactual of keeping the order is not estimated and the counts ",
+    "of excluded steps are reported beside it",
 );
 const OUTCOME_HYPOTHESIS: &str =
     "the answer's outcome (applied, rejected, terminated) has the same share at every answer time";
@@ -1312,6 +1325,9 @@ struct Forecast {
     /// (the base law's): such a label is scored but enters no tilt fit.
     lot_mark_sensitivity: Option<[f64; 2]>,
     applied_tilt: Option<[f64; 2]>,
+    /// The solve's error bound of the probability, lots and lots²
+    /// (`FillForecastMoments::error`).
+    error: f64,
 }
 
 impl Forecast {
@@ -1321,15 +1337,19 @@ impl Forecast {
             lots_squared: moments.lots_squared, lot_mark_ticks: moments.lot_mark_ticks,
             lot_mark_sensitivity: moments.lot_mark_sensitivity,
             applied_tilt: moments.applied_tilt,
+            error: moments.error,
         }
     }
 
     /// Inside the realizable domain of F ∈ {0, …, q}: P ≤ E[F] ≤ qP,
-    /// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the solver's
-    /// span resolution (1e-9, `select::order_fill_forecasts`).
+    /// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the error
+    /// bound e its solve reports per moment (`error`): each side of an
+    /// inequality moves by at most e(1 + q), and E[F]² by 2qe + e², so
+    /// e(2 + 2q + e) covers every one.
     fn realizable(&self, lots: i64) -> bool {
         let q = lots as f64;
-        let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + 1e-9 * (1.0 + q * q);
+        let error = self.error.max(0.0);
+        let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + error * (2.0 + 2.0 * q + error);
         self.lot_mark_ticks.is_finite()
             && self.lot_mark_sensitivity.is_none_or(|response| response.iter().all(|value| value.is_finite()))
             && (-slack..=1.0 + slack).contains(&self.probability)
@@ -2765,13 +2785,16 @@ impl DecisionLabels {
         if let Some(joint) = joint_fill_forecast {
             let valid = if forecasts.len() == 2 {
                 forecasts[0].corrected.zip(forecasts[1].corrected).is_some_and(|(first, second)| {
-                    let slack = 64.0 * f64::EPSILON + 1e-9;
+                    // Rounding, and the error bounds the solves report: of
+                    // the joint moments and of each side's probability.
+                    let rounding = 64.0 * f64::EPSILON;
+                    let (joint_error, sides_error) = (joint.error.max(0.0), first.error.max(0.0) + second.error.max(0.0));
                     let maximum_lots = forecasts[0].lots as f64 * forecasts[1].lots as f64;
                     joint.probability.is_finite() && joint.lots.is_finite()
-                        && joint.probability >= (first.probability + second.probability - 1.0).max(0.0) - slack
-                        && joint.probability <= first.probability.min(second.probability) + slack
-                        && joint.lots + slack * (1.0 + maximum_lots) >= joint.probability
-                        && joint.lots <= maximum_lots * joint.probability + slack * (1.0 + maximum_lots)
+                        && joint.probability >= (first.probability + second.probability - 1.0).max(0.0) - rounding - joint_error - sides_error
+                        && joint.probability <= first.probability.min(second.probability) + rounding + joint_error + sides_error
+                        && joint.lots + rounding * (1.0 + maximum_lots) + 2.0 * joint_error >= joint.probability
+                        && joint.lots <= maximum_lots * joint.probability + (rounding + joint_error) * (1.0 + maximum_lots)
                 })
             } else {
                 false
@@ -3262,6 +3285,7 @@ impl DecisionLabels {
             price_tilt: self.price.status(),
             service: self.service.status(queue_forgetting),
             queue_forgetting: queue_forgetting.status(),
+            own_action_censoring: OWN_ACTION_CENSORING,
         }
     }
 }
@@ -3379,6 +3403,8 @@ pub(super) struct DecisionLabelStatus<'a> {
     service: super::service::ServiceStatus,
     /// The queue block's candidate η and split (removal odds and service).
     queue_forgetting: mm_core::learning::ForgettingStatus,
+    /// What the steps ended by own commands rest on (`OWN_ACTION_CENSORING`).
+    own_action_censoring: &'static str,
 }
 
 #[cfg(test)]
@@ -3480,7 +3506,7 @@ mod price_label_tests {
 
     fn forecast(lot_mark_ticks: f64, response: Option<[f64; 2]>) -> Forecast {
         Forecast { probability: 0.5, lots: 0.5, lots_squared: 0.5, lot_mark_ticks, lot_mark_sensitivity: response,
-            applied_tilt: response.map(|_| [0.1, -0.1]) }
+            applied_tilt: response.map(|_| [0.1, -0.1]), error: 0.0 }
     }
 
     fn label(state: &State, decided_ns: u64, filled_lots: i64, change: f64, corrected: Forecast) -> DecisionLabel {

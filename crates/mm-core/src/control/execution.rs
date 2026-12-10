@@ -1339,8 +1339,8 @@ impl QueueBelief {
     /// With a ahead, every lot ahead stays with probability `survival(a)`,
     /// independently: each atom a becomes Binomial(a, survival(a)), exactly
     /// (final design §6: removals before the service of the event; the
-    /// rate of a lot ahead depends on how many are ahead,
-    /// `QueueRemovalLaw::ahead_rate`). Only binomial terms that underflow
+    /// rate of a lot ahead depends on how many are ahead, ωκL/(ωa + L − a)
+    /// under `QueueRemovalLaw`). Only binomial terms that underflow
     /// binary64 leave the support (`binomial`).
     pub fn thinned(&self, survival: impl Fn(i64) -> f64) -> Self {
         let mut atoms = Vec::new();

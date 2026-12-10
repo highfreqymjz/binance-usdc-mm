@@ -114,8 +114,16 @@ impl Valued {
 /// the same baseline, in a stable legal order, the index of the first
 /// candidate of the largest positive B = A − ε; None: the baseline stands.
 /// Every B is computed before the largest is taken, so a candidate whose
-/// error leaves its B nonpositive never blocks another's positive B; ties
-/// go to the earlier candidate; a NaN B is never positive. Pure.
+/// error leaves its B nonpositive never blocks another's positive B; a
+/// NaN B is never positive. Pure.
+///
+/// Ties of the largest B go to the earlier candidate in the search order
+/// (`reference::CandidateDomain::for_each_from`): after the baseline, the
+/// live decision visits the previous winner first where it is still
+/// compatible (`previous_plan`), then the reference plan, so a tie keeps
+/// the previous winner (§2 "并列按稳定合法顺序/保留现任处理"; R4 A3
+/// "仍相容上一赢家与参考计划优先"). The order is a proposal priority,
+/// never an economic threshold.
 pub(crate) fn choose_by_advantage(items: impl IntoIterator<Item = (f64, f64)>) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
     for (index, (advantage, error)) in items.into_iter().enumerate() {
@@ -373,7 +381,8 @@ impl StagedPlan {
 
 /// The observable state and legal domain of a cut under a law (the
 /// enumeration's domain, `CandidateDomain::of` with the cut's sizes).
-fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn SolverWork) -> Result<(Observable, CandidateDomain)> {
+/// Also returns the lots each side's working order has filled.
+fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn SolverWork) -> Result<(Observable, CandidateDomain, [u64; 2])> {
     let (mut core, _) = core_cut_state(cut)?;
     core.market = law.condition;
     let observed = Observable::of(&ModelState { core, phase: [0; 2] });
@@ -382,7 +391,7 @@ fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn Sol
     let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
     let remaining = working.map(|order| order.map_or(0, |order| u64::try_from(order.remaining_lots.max(0)).unwrap_or(0)));
     let domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, &CutSizes { cut, filled, remaining }, work)?;
-    Ok((observed, domain))
+    Ok((observed, domain, filled))
 }
 
 /// Per side, per level of the domain: legal sizes, and the one-sided plans
@@ -446,9 +455,51 @@ impl LevelTally {
     }
 }
 
+/// The previous decision's winner as a relative plan at this observation
+/// (R4 A3 "仍相容上一赢家"): each Post at the same absolute price and
+/// lots on its side; each Cancel or Amend of the same Core order, still
+/// working here, an Amend at the same absolute price with the
+/// replacement's remaining lots (its total less what the order has
+/// filled, `filled`). An Amend whose order already rests at its price and
+/// total is in effect: that side keeps (no command). None when a leg names
+/// no order working here, a price or size does not map, or no command is
+/// left; whether the domain holds the plan is `for_each_from`'s.
+pub(crate) fn previous_plan(
+    observed: &Observable, filled: [u64; 2], winner: &Candidate, tick_atoms: i64,
+) -> Option<Vec<RelativeCommand>> {
+    let CandidateKind::Joint { legs } = &winner.kind else { return None };
+    let best = super::reference::best_ticks(observed, tick_atoms).ok()?;
+    let inside = |side: usize, price_ticks: i64| if side == 0 { price_ticks - best[0] } else { best[1] - price_ticks };
+    let working = |order_id: u64| (0..2).find(|&side| observed.orders[side].is_some_and(|order| order.key.id == order_id));
+    let mut plan = Vec::with_capacity(legs.len());
+    for leg in legs {
+        match *leg {
+            JointLeg::Post { side, price_ticks, lots } => {
+                let side = match side { 1 => 0, -1 => 1, _ => return None };
+                plan.push(RelativeCommand::Post { side, improve_ticks: inside(side, price_ticks), lots: u64::try_from(lots).ok()? });
+            }
+            JointLeg::Cancel { order_id } => plan.push(RelativeCommand::Cancel { side: working(order_id)? }),
+            JointLeg::Amend { order_id, price_ticks, total_lots } => {
+                let side = working(order_id)?;
+                let order = observed.orders[side]?;
+                let lots = u64::try_from(total_lots).ok()?.checked_sub(filled[side]).filter(|&lots| lots > 0)?;
+                if order.price_ticks == price_ticks && order.remaining == lots {
+                    continue;
+                }
+                plan.push(RelativeCommand::Amend { side, improve_ticks: inside(side, price_ticks), lots });
+            }
+        }
+    }
+    plan.sort_by_key(|command| command.side());
+    (!plan.is_empty()).then_some(plan)
+}
+
 /// Every legal joint plan at the cut, staged one at a time at each cut of
 /// `cuts` (the inventories of the unbooked support, all else equal) and
-/// handed to `visit` (the baseline first; a plan whose staging is Unknown
+/// handed to `visit` in the search priority of
+/// `CandidateDomain::for_each_from` (the baseline first, then `previous`,
+/// the last decision's winner, where still compatible, and the reference
+/// plan of `known` at this observation; a plan whose staging is Unknown
 /// at any of them, or that is not legal at every one, is omitted with the
 /// reason; the baseline's Unknown is the decision's). `visit` tells
 /// whether the plan was valued. Returns the resource that ended the
@@ -463,7 +514,8 @@ impl LevelTally {
 /// resource state, a coordinate the state does not carry yet, so they are
 /// neither bounded by this instant's quota nor need its windows readable.
 fn visit_staged(
-    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, previous: Option<&Candidate>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
@@ -472,9 +524,11 @@ fn visit_staged(
         return Err(format!("Unknown: request windows unavailable at the decision cut: {reason}"));
     }
     let tick = cut.tick_atoms;
-    let (observed, domain) = cut_domain(cut, law, work)?;
-    // The known opportunity: the release's reference plan at this
-    // observation, visited right after the baseline.
+    let (observed, domain, filled) = cut_domain(cut, law, work)?;
+    // The previous winner still compatible here, then the release's
+    // reference plan at this observation: visited right after the
+    // baseline (R4 A3, `CandidateDomain::for_each_from`).
+    let previous = previous.and_then(|winner| previous_plan(&observed, filled, winner, tick));
     let known = match known {
         Some(table) => match super::reference::DecisionKey::of(&observed, tick) {
             Ok(key) => table.reference.binary_search_by(|(entry, _)| entry.cmp(&key)).ok()
@@ -486,7 +540,7 @@ fn visit_staged(
     // The other inventories of the support: a plan must be legal at each.
     super::inventory::reserve_solver_items::<CandidateDomain>(work, cuts.len() - 1)?;
     let others = cuts[1..].iter()
-        .map(|other| cut_domain(other, law, work).map(|(_, domain)| domain))
+        .map(|other| cut_domain(other, law, work).map(|(_, domain, _)| domain))
         .collect::<Result<Vec<_>>>()?;
     let mut coverage = Coverage {
         plans: u64::try_from(domain.count()).unwrap_or(u64::MAX),
@@ -505,7 +559,8 @@ fn visit_staged(
     let mut keep_visited = false;
     let mut ended = None;
     let search_refused = work.refusals();
-    let result = domain.for_each_from(known, work, &mut |plan, work| {
+    let prior: [&[RelativeCommand]; 2] = [previous.as_deref().unwrap_or(&[]), known];
+    let result = domain.for_each_from(&prior, work, &mut |plan, work| {
         coverage.visited = coverage.visited.saturating_add(1);
         if let Some(level) = tally.level(&domain, plan) {
             level.reached += 1;
@@ -632,7 +687,7 @@ pub(crate) fn comparisons(
 ) -> Result<Comparisons> {
     let mut out = Comparisons::default();
     let mut baseline: Option<Vec<(ModelState, f64)>> = None;
-    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, legal, false, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 let extra = candidate_heap_bytes(&candidate) + reason.capacity();
@@ -670,7 +725,7 @@ pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, legal, false, work, &mut |plan, work| {
+    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
         if let StagedPlan::Staged(_, staged) = plan {
             for staged in staged {
                 let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
@@ -793,6 +848,9 @@ impl Selector {
 }
 
 /// Value every legal joint plan at the cut and select (module doc).
+/// `previous`: the last committed decision's winner (`Decision::chosen`),
+/// visited right after the baseline where still compatible
+/// (`previous_plan`); the order only, never the domain.
 /// `send_now`: the winner is sent at this cut (the live decision), so the
 /// cut's request windows must be readable and bound the plans; a decision
 /// on a release's own cut (its refinement comparison) sends nothing and
@@ -801,11 +859,12 @@ pub(crate) fn decide(
     cut: &ControlInputs<'_>,
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
+    previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
-    decide_over_support(std::slice::from_ref(cut), law, table, legal, send_now, work)
+    decide_over_support(std::slice::from_ref(cut), law, table, previous, legal, send_now, work)
 }
 
 /// `decide` at a cut whose inventory is known only within the support
@@ -816,6 +875,7 @@ pub(crate) fn decide_over_support(
     cuts: &[ControlInputs<'_>],
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
+    previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool,
     work: &mut dyn SolverWork,
@@ -829,7 +889,7 @@ pub(crate) fn decide_over_support(
     }
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), legal, send_now, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &mut |plan, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
@@ -1026,8 +1086,8 @@ pub(crate) fn refresh_candidates(
     // The same legal domain under both laws (a deeper level with a law
     // under one only is a plan the other cannot stand for).
     let refused = work.refusals();
-    let same_domain = cut_domain(cut, old, work).and_then(|(_, old_domain)| {
-        cut_domain(cut, new, work).map(|(_, new_domain)| old_domain == new_domain)
+    let same_domain = cut_domain(cut, old, work).and_then(|(_, old_domain, _)| {
+        cut_domain(cut, new, work).map(|(_, new_domain, _)| old_domain == new_domain)
     });
     match same_domain {
         Ok(true) => {}
@@ -1067,7 +1127,7 @@ pub(crate) fn refresh_candidates(
     let mut unbounded = false;
     const UNBOUNDED: &str = "refresh: the change is not bounded on the published candidates";
     let visit_refused = work.refusals();
-    let visited = visit_staged(std::slice::from_ref(cut), old, None, legal, false, work, &mut |plan, work| {
+    let visited = visit_staged(std::slice::from_ref(cut), old, None, None, legal, false, work, &mut |plan, work| {
         let (candidate, published) = match plan {
             StagedPlan::Refused(..) => return Ok(false),
             StagedPlan::Unvalued(candidate, _) => (candidate, None),
@@ -1479,7 +1539,7 @@ mod tests {
         let visit = |known: &[RelativeCommand]| {
             let mut plans: Vec<Vec<RelativeCommand>> = Vec::new();
             let mut budget = usize::MAX;
-            candidates.for_each_from(known, &mut budget, &mut |plan, _| {
+            candidates.for_each_from(&[known], &mut budget, &mut |plan, _| {
                 plans.push(plan.to_vec());
                 Ok(())
             }).unwrap();
@@ -1503,6 +1563,147 @@ mod tests {
             RelativeCommand::Post { side: 1, improve_ticks: 3, lots: 1 },
         ];
         assert_eq!(visit(&crossing), plain);
+    }
+
+    /// R4 A3 "仍相容上一赢家与参考计划优先": the previous winner, still in
+    /// the domain, is visited right after the baseline and before the
+    /// reference plan, each once; the domain is unchanged. The Core winner
+    /// maps back to its relative plan at this observation; an Amend in
+    /// effect keeps, and a leg on an order no longer working drops it.
+    #[test]
+    fn previous_winner_first() {
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let observed = Observable::of(&state);
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        let mut work = usize::MAX;
+        let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
+        let visit = |prior: &[&[RelativeCommand]]| {
+            let mut plans: Vec<Vec<RelativeCommand>> = Vec::new();
+            let mut budget = usize::MAX;
+            candidates.for_each_from(prior, &mut budget, &mut |plan, _| {
+                plans.push(plan.to_vec());
+                Ok(())
+            }).unwrap();
+            plans
+        };
+        let plain = visit(&[]);
+        // The winner of the last decision: a bid Post at 102 for 2 lots.
+        let winner = joint(vec![JointLeg::Post { side: 1, price_ticks: 102, lots: 2 }]);
+        let previous = previous_plan(&observed, [0, 0], &winner, 1).unwrap();
+        assert_eq!(previous, vec![RelativeCommand::Post { side: 0, improve_ticks: 2, lots: 2 }]);
+        let reference = [
+            RelativeCommand::Post { side: 0, improve_ticks: 1, lots: 1 },
+            RelativeCommand::Post { side: 1, improve_ticks: 1, lots: 3 },
+        ];
+        let ordered = visit(&[&previous, &reference]);
+        assert!(ordered[0].is_empty());
+        assert_eq!(ordered[1], previous);
+        assert_eq!(ordered[2], reference.to_vec());
+        assert_eq!(ordered.len(), plain.len());
+        assert_eq!(ordered.iter().cloned().collect::<BTreeSet<_>>(), plain.iter().cloned().collect::<BTreeSet<_>>());
+        // A winner the domain no longer holds (1 lot under the 2-lot venue
+        // minimum at 102) leaves the reference plan first.
+        let stale = [RelativeCommand::Post { side: 0, improve_ticks: 2, lots: 1 }];
+        assert_eq!(visit(&[&stale, &reference])[1], reference.to_vec());
+        // With a working bid (order 9 at 101, 1 lot left): an Amend already
+        // in effect keeps; one to another price maps to the relative Amend;
+        // a Cancel of an order not working here maps to nothing.
+        state.core.orders[0] = Some(joint_fill::Order {
+            key: OrderKey { id: 9, generation: 1 }, price_ticks: 101, ahead: 0, remaining: 1,
+        });
+        let working = Observable::of(&state);
+        let in_effect = joint(vec![JointLeg::Amend { order_id: 9, price_ticks: 101, total_lots: 1 }]);
+        assert_eq!(previous_plan(&working, [0, 0], &in_effect, 1), None);
+        let moved = joint(vec![JointLeg::Amend { order_id: 9, price_ticks: 102, total_lots: 3 }]);
+        assert_eq!(previous_plan(&working, [1, 0], &moved, 1),
+            Some(vec![RelativeCommand::Amend { side: 0, improve_ticks: 2, lots: 2 }]));
+        let gone = joint(vec![JointLeg::Cancel { order_id: 7 }]);
+        assert_eq!(previous_plan(&working, [0, 0], &gone, 1), None);
+    }
+
+    /// The priority search, with a previous winner and a reference plan
+    /// first, visits exactly the independent brute-force domain
+    /// (`exhaustive`: Keep/Wait, every one-sided command of each side, and
+    /// every pair of one bid and one ask command whose prices do not
+    /// cross), item by item, each plan once, its count the domain's; with
+    /// and without a working order, at several inventories.
+    #[test]
+    fn priority_search_matches_brute_force() {
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        for inventory in [-2i64, 0, 1] {
+            for working_bid in [false, true] {
+                let mut state = base();
+                state.core.economic_bbo_atoms = Some([100, 104]);
+                state.core.inventory = inventory;
+                if working_bid {
+                    state.core.orders[0] = Some(joint_fill::Order {
+                        key: OrderKey { id: 9, generation: 1 }, price_ticks: 101, ahead: 0, remaining: 1,
+                    });
+                }
+                let observed = Observable::of(&state);
+                let mut work = usize::MAX;
+                let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
+                let (previous, reference) = if working_bid {
+                    (vec![RelativeCommand::Amend { side: 0, improve_ticks: 2, lots: 2 }],
+                     vec![RelativeCommand::Cancel { side: 0 }, RelativeCommand::Post { side: 1, improve_ticks: 0, lots: 2 }])
+                } else {
+                    (vec![RelativeCommand::Post { side: 0, improve_ticks: 1, lots: 1 }],
+                     vec![RelativeCommand::Post { side: 0, improve_ticks: 0, lots: 1 }, RelativeCommand::Post { side: 1, improve_ticks: 1, lots: 2 }])
+                };
+                let mut plans: Vec<Vec<Leg>> = Vec::new();
+                let mut budget = usize::MAX;
+                candidates.for_each_from(&[&previous, &reference], &mut budget, &mut |plan, _| {
+                    let changes = materialize(&observed, plan, 1)?;
+                    plans.push(changes.iter().map(|change| leg(&observed, change)).collect());
+                    Ok(())
+                }).unwrap();
+                assert_eq!(plans.first(), Some(&Vec::new()));
+                let expected = exhaustive(&observed, 3);
+                let visited: BTreeSet<_> = plans.iter().cloned().collect();
+                assert_eq!(visited.len(), plans.len(), "a plan is visited twice");
+                for plan in &expected {
+                    assert!(visited.contains(plan), "not visited: {plan:?}");
+                }
+                for plan in &visited {
+                    assert!(expected.contains(plan), "outside the domain: {plan:?}");
+                }
+                assert_eq!(candidates.count(), plans.len() as u128);
+            }
+        }
+    }
+
+    /// R4 A3 "避免先遍历全单侧数量才开始双侧": a budget for a few plans
+    /// reaches one-sided plans of both sides and two-sided plans, the
+    /// first shell being the best's least sizes on each side and their
+    /// pair; the plans reached before the budget ends are kept.
+    #[test]
+    fn budget_truncation_reaches_one_and_two_sided_plans() {
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let observed = Observable::of(&state);
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        let mut work = usize::MAX;
+        let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
+        let mut budget = 8usize;
+        let mut plans: Vec<Vec<RelativeCommand>> = Vec::new();
+        let ended = candidates.for_each(&mut budget, &mut |plan, _| {
+            plans.push(plan.to_vec());
+            Ok(())
+        });
+        assert!(ended.is_err(), "the budget ends the search");
+        assert_eq!(plans.len(), 8);
+        let post = |side, improve_ticks, lots| RelativeCommand::Post { side, improve_ticks, lots };
+        assert_eq!(plans[1], vec![post(0, 0, 1)]);
+        assert_eq!(plans[2], vec![post(1, 0, 2)]);
+        assert_eq!(plans[3], vec![post(0, 0, 1), post(1, 0, 2)]);
+        let one_sided = |side: usize| plans.iter().filter(|plan| plan.len() == 1 && plan[0].side() == side).count();
+        let two_sided = plans.iter().filter(|plan| plan.len() == 2).count();
+        assert!(one_sided(0) >= 2 && one_sided(1) >= 2);
+        assert!(two_sided >= 3, "two-sided plans are reached before every one-sided size");
+        // The one-sided plans of the domain outnumber the budget: the old
+        // order (all one-sided first) would have reached no pair.
+        assert!(candidates.sides[0].count() + candidates.sides[1].count() > 7);
     }
 
     /// A work budget with a deadline far away and unbounded units; a solve

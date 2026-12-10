@@ -347,6 +347,8 @@ pub struct Evaluated {
 pub struct JointFillForecast {
     pub probability: f64,
     pub lots: f64,
+    /// The solve's error bound of both (`FillForecastMoments::error`).
+    pub error: f64,
 }
 
 /// One order's frozen fill forecast at a decision.
@@ -402,6 +404,10 @@ pub struct FillForecastMoments {
     /// production-law (corrected) forecast only.
     pub lot_mark_sensitivity: Option<[f64; 2]>,
     pub applied_tilt: Option<[f64; 2]>,
+    /// The sup-norm error bound the solve reports for the probability, the
+    /// lots and the lots² (at most `order_fill_forecasts`' resolution): the
+    /// Learner's realizability check admits exactly this, besides rounding.
+    pub error: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -707,6 +713,12 @@ pub struct LiveStatus {
     /// empirical estimate and no certificate, or a valuation whose
     /// arithmetic failed.
     pub numerical_unresolved: bool,
+    /// Of `numerical_unresolved`, per side (ask 0, bid 1, as the operating
+    /// report indexes sides): a valued plan posting on that side whose sign
+    /// is not known. Read before the decision keeps only its chosen plan
+    /// (`retain_execution_evidence`), so the per-side no-quote time of §6.3
+    /// 数值未分辨 has a structured source.
+    pub numerical_unresolved_posts: [bool; 2],
     /// Every legal plan of the covered domain was reached and identified,
     /// and none has a possible positive advantage.
     pub no_positive_edge: bool,
@@ -942,6 +954,10 @@ pub(crate) fn optimize_live_quotes(
     latest_review_ns: u64,
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
+    // The last committed decision's winner (`Decision::chosen`): visited
+    // right after Keep/Wait where still compatible (R4 A3,
+    // `decide::previous_plan`).
+    previous_winner: Option<&Candidate>,
     // The engine's send-boundary checks of a plan at the review deadline,
     // charged to the decision's work.
     quote_legal: impl Fn(&Plan, u64, &mut dyn super::inventory::SolverWork) -> Result<()>,
@@ -1079,7 +1095,7 @@ pub(crate) fn optimize_live_quotes(
             cut.inventory_lots = inputs.inventory_lots.checked_add(delta).ok_or("unbooked inventory overflow")?;
             Ok(cut)
         }).collect::<Result<Vec<_>>>()?;
-        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, &legal, true, &mut work)?;
+        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, true, &mut work)?;
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage, selection.search_ended.is_some(),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1107,8 +1123,11 @@ pub(crate) fn optimize_live_quotes(
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
             .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
-        let numerical_unresolved = selection.valued.iter().skip(1)
-            .any(|valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0);
+        let unresolved = |valued: &&super::decide::Valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
+        let numerical_unresolved = selection.valued.iter().skip(1).any(|valued| unresolved(&valued));
+        let numerical_unresolved_posts = [-1i8, 1].map(|side| selection.valued.iter().skip(1).filter(unresolved)
+            .any(|valued| matches!(&valued.candidate.kind, CandidateKind::Joint { legs }
+                if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)))));
         for valued in &selection.valued {
             decision.evaluated.push(Evaluated {
                 candidate: valued.candidate.clone(),
@@ -1142,6 +1161,7 @@ pub(crate) fn optimize_live_quotes(
             search_incomplete,
             model_unidentified,
             numerical_unresolved,
+            numerical_unresolved_posts,
             no_positive_edge: !positive && !search_incomplete && !model_unidentified && !numerical_unresolved,
         });
         Ok(())
@@ -1274,11 +1294,12 @@ fn order_fill_forecasts(
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     let tick_atoms = economics.tick_atoms;
-    // The value columns' resolution (probabilities, lots, lots²): the
-    // Learner's realizability checks admit 1e-9·(1 + q²) per moment
-    // (`private_calibration::Forecast::realizable`); 1e-9, the q = 0 end of
-    // it, is the strictest, so a realizable forecast is never rejected for
-    // solver error. One bound for the three columns: the strictest.
+    // The resolution the solve works to for the value columns
+    // (probabilities, lots, lots²), one bound for the three. It is a work
+    // target: a solve that cannot meet it is Unknown, and the bound the
+    // solve actually reaches is reported with the moments
+    // (`FillForecastMoments::error`), which is what the Learner's
+    // realizability check admits — never this target.
     const MOMENT_RESOLUTION: f64 = 1e-9;
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
     let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
@@ -1314,6 +1335,7 @@ fn order_fill_forecasts(
         FillForecastMoments {
             probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
             lot_mark_sensitivity: f.lot_mark_sensitivity, applied_tilt: forecast.applied_tilt,
+            error: f.error,
         }
     };
     let mut forecasts = Vec::with_capacity(working.len());
@@ -1328,8 +1350,10 @@ fn order_fill_forecasts(
         });
     }
     let response_refusal = corrected.as_ref().and_then(|forecast| forecast.response_refusal);
-    let joint = corrected.and_then(|forecast| forecast.joint)
-        .map(|(probability, lots)| JointFillForecast { probability, lots });
+    let joint = corrected.and_then(|forecast| {
+        let error = forecast.orders.iter().map(|order| order.error).fold(0.0, f64::max);
+        forecast.joint.map(|(probability, lots)| JointFillForecast { probability, lots, error })
+    });
     Ok(FillForecastOutcome {
         orders: forecasts, joint,
         corrected_refusal: corrected_failure.as_ref().map(|failure| failure.refusal),
@@ -1532,7 +1556,7 @@ mod tests {
         };
         let table = release(cut, &law, &laws, &constraints, axis, threshold, value);
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, &law, &table, &|_, _| Ok(()), true, &mut work).unwrap();
+        let selection = decide::decide(cut, &law, &table, None, &|_, _| Ok(()), true, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         if let Some(index) = selection.choice {
@@ -1818,12 +1842,12 @@ mod tests {
         cut.request_windows = Err("no server-counter baseline".into());
         let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
-        let unknown = decide::decide(&cut, &law, &table, &|_, _| Ok(()), true, &mut work).unwrap_err();
+        let unknown = decide::decide(&cut, &law, &table, None, &|_, _| Ok(()), true, &mut work).unwrap_err();
         assert!(unknown.starts_with("Unknown: request windows unavailable"), "{unknown}");
         // The release's own-cut decision sends nothing: unreadable windows
         // neither fail it nor bound it.
         let mut work = usize::MAX;
-        let release_cut = decide::decide(&cut, &law, &table, &|_, _| Ok(()), false, &mut work).unwrap();
+        let release_cut = decide::decide(&cut, &law, &table, None, &|_, _| Ok(()), false, &mut work).unwrap();
         assert_eq!(release_cut.coverage.quota_refused, 0);
         assert!(release_cut.valued.iter().any(|plan| plan.candidate.plan.commands.len() == 2));
     }
@@ -1851,7 +1875,7 @@ mod tests {
             if checks.get() == 3 { Err("solver resource exhausted: send-boundary check".into()) } else { Ok(()) }
         };
         let mut work = usize::MAX;
-        let selection = decide::decide(&cut, &law, &table, &legal, true, &mut work).unwrap();
+        let selection = decide::decide(&cut, &law, &table, None, &legal, true, &mut work).unwrap();
         assert!(selection.search_ended.as_deref().is_some_and(|reason| reason.contains("send-boundary")));
         assert_eq!(selection.coverage.refused, 0);
         assert_eq!(selection.valued.len(), 3);
@@ -1892,7 +1916,7 @@ mod tests {
         let mut work = usize::MAX;
         let same = decide::refresh_candidates(&cut, &old, &old, &table, &|_, _| Ok(()), &mut work).unwrap().unwrap();
         let mut work = usize::MAX;
-        let decided = decide::decide(&cut, &old, &table, &|_, _| Ok(()), false, &mut work).unwrap();
+        let decided = decide::decide(&cut, &old, &table, None, &|_, _| Ok(()), false, &mut work).unwrap();
         assert_eq!(same.len(), decided.valued.len() - 1);
         for (candidate, plan) in same.iter().zip(&decided.valued[1..]) {
             assert!((candidate.b - plan.bound()).abs() < 1e-15);
@@ -1939,7 +1963,7 @@ mod tests {
         let table = release_over(&cut, &[&old, &new], &new_laws, &constraints, 4, f64::MAX, &value);
         // The published decision omits the Amends as Unknown.
         let mut work = usize::MAX;
-        let decided = decide::decide(&cut, &old, &table, &|_, _| Ok(()), false, &mut work).unwrap();
+        let decided = decide::decide(&cut, &old, &table, None, &|_, _| Ok(()), false, &mut work).unwrap();
         assert!(decided.omitted.iter().any(|(candidate, reason)| reason.starts_with("Unknown")
             && matches!(&candidate.kind, CandidateKind::Joint { legs } if legs.iter().any(|leg| matches!(leg, JointLeg::Amend { .. })))));
         let mut work = usize::MAX;
