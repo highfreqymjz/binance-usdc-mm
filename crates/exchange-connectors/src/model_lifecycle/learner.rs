@@ -5624,8 +5624,8 @@ fn queue_filter_budget_at(
     if let Some((units, cpu_ns)) = measured {
         resource_pressure::record_queue_filter_probe(units, cpu_ns);
     }
-    let refusals = state.execution.filter_refusals().map(|(key, count)| (*key, count));
-    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, refusals)
+    let counts = state.execution.filter_counts().map(|(key, refusals, evaluations)| (*key, refusals, evaluations));
+    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, counts)
 }
 
 /// The public service layer to publish (#801 C1): the installed layer while

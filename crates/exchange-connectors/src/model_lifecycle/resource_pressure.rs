@@ -217,6 +217,8 @@ struct QueueFilterSamples {
     /// reference was formed, orders that left included.
     refusals_seen: std::collections::BTreeMap<mm_core::joint::control::OrderKey, u64>,
     refusals_since: u64,
+    /// The same for the filter evaluations (`ExecutionBelief::filter_counts`).
+    evaluations_seen: std::collections::BTreeMap<mm_core::joint::control::OrderKey, u64>,
 }
 
 static QUEUE_FILTER_SAMPLES: std::sync::Mutex<QueueFilterSamples> = std::sync::Mutex::new(QueueFilterSamples {
@@ -225,6 +227,7 @@ static QUEUE_FILTER_SAMPLES: std::sync::Mutex<QueueFilterSamples> = std::sync::M
     measured_share: None,
     refusals_seen: std::collections::BTreeMap::new(),
     refusals_since: 0,
+    evaluations_seen: std::collections::BTreeMap::new(),
 });
 
 /// Every expansion refusal the Core reported since this process started,
@@ -234,6 +237,23 @@ static QUEUE_FILTER_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// `QUEUE_FILTER_REFUSALS`, for the lifecycle status.
 pub(crate) fn queue_filter_refusals() -> u64 {
     QUEUE_FILTER_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Every filter evaluation of an order the Core reported since this
+/// process started, summed over orders as they rose: the denominator of
+/// the FIFO resource refusal rate (closeout §9).
+static QUEUE_FILTER_EVALUATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `QUEUE_FILTER_EVALUATIONS`, for the lifecycle status.
+pub(crate) fn queue_filter_evaluations() -> u64 {
+    QUEUE_FILTER_EVALUATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Refusals per evaluation since this process started; None before any
+/// evaluation was reported.
+pub(crate) fn queue_filter_refusal_rate() -> Option<f64> {
+    let evaluations = queue_filter_evaluations();
+    (evaluations > 0).then(|| queue_filter_refusals() as f64 / evaluations as f64)
 }
 
 /// Probes that measured a CPU time per entry since this process started.
@@ -332,10 +352,10 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 ///   counted as they rise, orders that left included) and the
 ///   measurements since are significantly wider (more memory or fewer ns
 ///   per entry).
-/// "Significantly": one-sided, the mean difference beyond z times its
-/// standard error, z² the χ²(1) quantile at `confidence` (the statistical
-/// confidence of the configuration), each standard error on its effective
-/// sample size (`Moments::mean_variance`). It is also formed again when its
+/// "Significantly": one-sided, the mean difference beyond one standard
+/// error (the moment estimate of a moved mean,
+/// `statistics::departure_identified` with one degree), each standard error
+/// on its effective sample size (`Moments::mean_variance`). It is also formed again when its
 /// time share changes source (measured P99 or the SLO). While the reference
 /// has fewer than three samples of either quantity, the samples since join
 /// it and the budget stays. None when the rest of an event's application
@@ -343,7 +363,7 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 pub(crate) fn queue_filter_budget(
     other_apply_p99_ns: Option<u64>,
     published: Option<mm_core::control::model::QueueFilterBudget>,
-    refusals: impl Iterator<Item = (mm_core::joint::control::OrderKey, u64)>,
+    counts: impl Iterator<Item = (mm_core::joint::control::OrderKey, u64, u64)>,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::model::QueueFilterBudget;
     let bytes = u64::try_from(QueueFilterBudget::bytes_per_state()).ok().filter(|b| *b > 0)?;
@@ -371,14 +391,21 @@ pub(crate) fn queue_filter_budget(
     }
     // Refusals per order: each order's rise since the last evaluation.
     let mut seen = std::collections::BTreeMap::new();
+    let mut evaluated = std::collections::BTreeMap::new();
     let mut risen = 0u64;
-    for (key, count) in refusals {
+    let mut evaluations = 0u64;
+    for (key, count, evaluation) in counts {
         risen = risen.saturating_add(count.saturating_sub(samples.refusals_seen.get(&key).copied().unwrap_or(0)));
+        evaluations = evaluations.saturating_add(
+            evaluation.saturating_sub(samples.evaluations_seen.get(&key).copied().unwrap_or(0)));
         seen.insert(key, count);
+        evaluated.insert(key, evaluation);
     }
     samples.refusals_seen = seen;
+    samples.evaluations_seen = evaluated;
     samples.refusals_since = samples.refusals_since.saturating_add(risen);
     QUEUE_FILTER_REFUSALS.fetch_add(risen, std::sync::atomic::Ordering::Relaxed);
+    QUEUE_FILTER_EVALUATIONS.fetch_add(evaluations, std::sync::atomic::Ordering::Relaxed);
     let adopt = |samples: &mut QueueFilterSamples, batch: (Moments, Moments)| {
         let budget = form(&batch)?;
         samples.reference = batch;

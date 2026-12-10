@@ -138,6 +138,13 @@ pub struct Status {
     /// the Core tracks now had any.
     pub queue_filter_refusals: u64,
     pub queue_filter_refusing_orders: u64,
+    /// Filter evaluations of orders since this process started (the same
+    /// accounting), and refusals per evaluation: the FIFO resource refusal
+    /// rate the closeout §9 decision reads. None before any evaluation.
+    #[serde(default)]
+    pub queue_filter_evaluations: u64,
+    #[serde(default)]
+    pub queue_filter_refusal_rate: Option<f64>,
     /// The reward terms of the installed release's enclosures (A5
     /// diagnostic): each piece's own row of largest reward half-width, and
     /// the disposal's, with their contributions.
@@ -385,6 +392,8 @@ impl Lifecycle {
                 queue_filter_share_ns: None,
                 queue_filter_refusals: 0,
                 queue_filter_refusing_orders: 0,
+                queue_filter_evaluations: 0,
+                queue_filter_refusal_rate: None,
                 release_enclosure: Vec::new(),
                 installed_fill_tilt: None,
                 learning: learning.as_ref().map(|host| host.status().clone()),
@@ -1069,6 +1078,8 @@ impl Lifecycle {
         self.status.queue_filter_share_ns = resource_pressure::queue_filter_share_ns(self.status.queue_filter_other_apply_p99_ns);
         // At most a few orders are tracked: one pass, no allocation.
         self.status.queue_filter_refusals = resource_pressure::queue_filter_refusals();
+        self.status.queue_filter_evaluations = resource_pressure::queue_filter_evaluations();
+        self.status.queue_filter_refusal_rate = resource_pressure::queue_filter_refusal_rate();
         self.status.queue_filter_refusing_orders = state.execution.filter_refusals()
             .fold(0u64, |orders, (_, count)| orders + u64::from(count > 0));
         // Read once per installed snapshot: the summary walks the release's
