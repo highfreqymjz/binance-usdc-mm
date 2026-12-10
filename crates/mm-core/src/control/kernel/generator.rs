@@ -1532,6 +1532,7 @@ pub(crate) fn build_rows(
         let row = match leaf_row(representatives, index, &points, law, policy, economics, counting, work, Reach::Expand) {
             Ok(row) => Ok(row),
             Err(_) if work.refused_since(refused) => {
+                work.recovered();
                 exhausted = true;
                 dirty.insert(index);
                 break;

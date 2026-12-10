@@ -596,7 +596,11 @@ fn visit_staged(
     match result {
         Ok(()) => Ok((None, coverage)),
         Err(reason) if keep_visited && (ended.is_some() || exhausted(work)
-            || work.refused_since(search_refused)) => Ok((Some(ended.unwrap_or(reason)), coverage)),
+            || work.refused_since(search_refused)) => {
+            // The search ends on its resources: the plans valued stand.
+            work.recovered();
+            Ok((Some(ended.unwrap_or(reason)), coverage))
+        }
         Err(reason) => Err(reason),
     }
 }
@@ -883,7 +887,7 @@ pub(crate) fn refine_condition_partition(
         let refused = work.refusals();
         let candidates = match leaves.quantile_splits(parameters, work) {
             Ok(candidates) => candidates,
-            Err(_) if work.refused_since(refused) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(reason) => return Err(reason),
         };
         for (leaf, axis, threshold) in candidates {
@@ -904,6 +908,7 @@ pub(crate) fn refine_condition_partition(
             let (refined, refined_leaves) = match solved {
                 Ok(solved) => solved,
                 Err(_) if work.refused_since(refused) => {
+                    work.recovered();
                     stopped = true;
                     break;
                 }
@@ -1023,13 +1028,13 @@ pub(crate) fn refresh_candidates(
     match same_domain {
         Ok(true) => {}
         Ok(false) => return Ok(None),
-        Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => return Ok(None),
+        Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => { work.recovered(); return Ok(None) },
         Err(reason) => return Err(reason),
     }
     let refused = work.refusals();
     let new_cut = match StageCut::new(cut, new.condition, new.phases, work) {
         Ok(stage_cut) => stage_cut,
-        Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => return Ok(None),
+        Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => { work.recovered(); return Ok(None) },
         Err(reason) => return Err(reason),
     };
     // The plan under the new law, read on the published table: Ok(None)
@@ -1126,7 +1131,7 @@ pub(crate) fn refresh_candidates(
     });
     match visited {
         Err(_) if unbounded => Ok(None),
-        Err(_) if work.refused_since(visit_refused) => Ok(None),
+        Err(_) if work.refused_since(visit_refused) => { work.recovered(); Ok(None) },
         Err(reason) => Err(reason),
         Ok((Some(_), _)) => Ok(None),
         Ok((None, _)) if baseline.is_none() => Err("the refresh reached no baseline".into()),
@@ -1489,16 +1494,18 @@ mod tests {
 
     /// A work budget with a deadline far away and unbounded units; a solve
     /// that runs out of resources records it here (`refuse`).
-    struct Timed(Option<super::super::inventory::ResourceRefusal>);
+    struct Timed(super::super::inventory::Refusals);
     impl SolverWork for Timed {
         fn remaining(&self) -> usize { usize::MAX }
         fn charge(&mut self, _: usize) -> Result<()> { Ok(()) }
         fn reserve(&mut self, _: usize) -> Result<()> { Ok(()) }
         fn time_left(&self) -> Option<std::time::Duration> { Some(std::time::Duration::from_secs(3600)) }
-        fn refusals(&self) -> super::super::inventory::Refusals {
-            super::super::inventory::Refusals { count: u64::from(self.0.is_some()), last: self.0 }
+        fn refusals(&self) -> super::super::inventory::Refusals { self.0 }
+        fn refuse(&mut self, refusal: super::super::inventory::ResourceRefusal) {
+            self.0.count += 1;
+            self.0.last = Some(refusal);
         }
-        fn refuse(&mut self, refusal: super::super::inventory::ResourceRefusal) { self.0 = Some(refusal); }
+        fn recovered(&mut self) { self.0.handled = self.0.count; }
     }
 
     /// A candidate solve the resources stop ends the refinement at once with
@@ -1524,7 +1531,7 @@ mod tests {
                     }
                     (Err("Unknown: no law here".to_string()), std::time::Duration::ZERO)
                 },
-                &mut Timed(None),
+                &mut Timed(Default::default()),
             ).unwrap();
             assert_eq!(partition, coarse);
             assert_eq!(calls, solved_expected, "{exhausted}");
@@ -1563,7 +1570,7 @@ mod tests {
                     (Err("solver resource exhausted: test".to_string()), std::time::Duration::ZERO)
                 }
             },
-            &mut Timed(None),
+            &mut Timed(Default::default()),
         ).unwrap();
         assert_eq!(calls, 2);
         assert_eq!(partition, accepted);

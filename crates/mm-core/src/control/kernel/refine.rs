@@ -209,6 +209,7 @@ pub(crate) fn occupation(
         let refused = work.refusals();
         if let Err(reason) = work.charge(rows.column.len() + n) {
             if work.refused_since(refused) {
+                work.recovered();
                 return Ok((out, error));
             }
             return Err(reason);

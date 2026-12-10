@@ -246,12 +246,17 @@ impl crate::control::inventory::SolverWork for CappedWork<'_> {
         let inner = self.inner.refusals();
         crate::control::inventory::Refusals {
             count: self.refused.count.saturating_add(inner.count),
+            handled: self.refused.handled.saturating_add(inner.handled),
             last: self.refused.last.or(inner.last),
         }
     }
     fn refuse(&mut self, refusal: crate::control::inventory::ResourceRefusal) {
         self.refused.count = self.refused.count.saturating_add(1);
         self.refused.last = Some(refusal);
+    }
+    fn recovered(&mut self) {
+        self.refused.handled = self.refused.count;
+        self.inner.recovered();
     }
 }
 

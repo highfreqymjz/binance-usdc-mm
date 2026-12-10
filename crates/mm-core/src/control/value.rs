@@ -771,14 +771,14 @@ pub(super) fn propagate_compact(
         let refused = work.refusals();
         let alternating = match primary.step(sub, strip, work) {
             Ok(alternating) => alternating,
-            Err(_) if work.refused_since(refused) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(reason) => return Err(reason),
         };
         if let Some(candidate) = &mut lazy {
             let refused = work.refusals();
             match candidate.step(sub, strip, work) {
                 Ok(_) => {}
-                Err(_) if work.refused_since(refused) => break,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             }
             if candidate.complete() && (!primary.complete() || candidate.work < primary.work) {
@@ -798,7 +798,7 @@ pub(super) fn propagate_compact(
                 let refused = work.refusals();
                 match reserve_solver_items::<f64>(work, items) {
                     Ok(()) => lazy = Some(Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
-                    Err(_) if work.refused_since(refused) => {}
+                    Err(_) if work.refused_since(refused) => work.recovered(),
                     Err(reason) => return Err(reason),
                 }
             }
@@ -894,7 +894,7 @@ pub(crate) fn occupancy(
         let refused = work.refusals();
         let stop = used.saturating_add(step) > limit || match work.charge(step) {
             Ok(()) => false,
-            Err(_) if work.refused_since(refused) => true,
+            Err(_) if work.refused_since(refused) => { work.recovered(); true },
             Err(reason) => return Err(reason),
         };
         if stop {

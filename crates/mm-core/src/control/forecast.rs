@@ -212,12 +212,16 @@ pub(crate) fn fill_forecast(
 ) -> std::result::Result<JointStepForecast, ForecastFailure> {
     use super::inventory::ResourceRefusal;
     let refused = work.refusals();
-    solve(law, staged, orders, seconds, economics, probability_budget, price_budget, work).map_err(|message| {
+    let solved = solve(law, staged, orders, seconds, economics, probability_budget, price_budget, work);
+    solved.map_err(|message| {
         let refusal = match work.refusals().since(refused) {
             Some(ResourceRefusal::Work) => ForecastRefusal::Work,
             Some(ResourceRefusal::Memory) => ForecastRefusal::Memory,
             None => ForecastRefusal::Law,
         };
+        // The forecast is Unknown with its cause: the refusal is dealt with
+        // here, the caller's next solve is classified on its own.
+        work.recovered();
         ForecastFailure { refusal, message }
     })
 }

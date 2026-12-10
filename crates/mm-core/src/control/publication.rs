@@ -1903,7 +1903,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let refused = work.refusals();
         let mut anchor = match comparison_differences(inputs, evaluated, work) {
             Ok(anchor) => anchor,
-            Err(_) if work.refused_since(refused) => return Ok(false),
+            Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(false) },
             Err(reason) => return Err(reason),
         };
         // Rejected proposals may spend at most one complete solve, as
@@ -1928,14 +1928,14 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 let refused = work.refusals();
                 match super::kernel::refine::propose(&mut representatives, &residual, work) {
                     Ok(report) => report,
-                    Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => break,
+                    Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => { work.recovered(); break },
                     Err(reason) => return Err(reason),
                 }
             };
             let refused = work.refusals();
             let before = match comparison_differences(inputs, evaluated, work) {
                 Ok(before) => before,
-                Err(_) if work.refused_since(refused) => break,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             };
             let mut accepted = false;
@@ -1957,7 +1957,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 let refused = work.refusals();
                 let (next_disposal, next) = match evaluate_bands(refined, ranges, Some(&*disposal), work) {
                     Ok(next) => next,
-                    Err(_) if work.refused_since(refused) => return Ok(changed),
+                    Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(changed) },
                     Err(reason) if reason.starts_with("Unknown") => {
                         // This proposal's rows have an unknown; others may not.
                         rejected_spent = rejected_spent.saturating_add(remaining.saturating_sub(work.remaining()));
@@ -1968,7 +1968,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 let refused = work.refusals();
                 let after = match comparison_differences(inputs, &next, work) {
                     Ok(after) => after,
-                    Err(_) if work.refused_since(refused) => return Ok(changed),
+                    Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(changed) },
                     Err(reason) => return Err(reason),
                 };
                 let reference = if split { &before } else { &anchor };
@@ -2047,7 +2047,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     paired = vec![false; ranges.len()];
                 }
                 Ok(None) => {}
-                Err(error) if work.refused_since(refused) || error.starts_with("Unknown") => break,
+                Err(error) if work.refused_since(refused) || error.starts_with("Unknown") => { work.recovered(); break },
                 Err(error) => return Err(error),
             }
             continue;
@@ -2057,7 +2057,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             .and_then(|occupancy| improved(inputs, band, &evaluated, occupancy, stage, true, work))
         {
             Ok(proposal) => proposal,
-            Err(_) if work.refused_since(refused) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(error) => return Err(error),
         };
         if !outside.is_empty() {
@@ -2077,7 +2077,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             let refused = work.refusals();
             match evaluate_bands(extended, &ranges, None, work) {
                 Ok(next) => (disposal, evaluated) = next,
-                Err(_) if work.refused_since(refused) => break,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(error) => return Err(error),
             }
             refine_economics(&mut disposal, &mut evaluated, &ranges, work)?;
@@ -2138,7 +2138,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 settled_bands[band] = false;
             }
             Ok(None) => settled_bands[band] = true,
-            Err(_) if work.refused_since(refused) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(error) => return Err(error),
         }
     }

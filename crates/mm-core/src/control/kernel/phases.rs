@@ -300,7 +300,7 @@ impl PhaseLaw {
             let score = match phases.log_score(samples, work) {
                 Ok(score) => score,
                 // The budget cannot score a larger law: keep the best so far.
-                Err(_) if best.is_some() && work.refused_since(refused) => break,
+                Err(_) if best.is_some() && work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             };
             if best.as_ref().is_none_or(|(_, top)| score > *top) {

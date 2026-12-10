@@ -472,6 +472,8 @@ pub(super) fn evaluate_reduced(
             if work.refusals().since(refused) == Some(ResourceRefusal::Memory)
                 && work.remaining() > 0 && work.time_left().is_none_or(|left| !left.is_zero())
             {
+                // The unreduced solve runs: this refusal is dealt with.
+                work.recovered();
                 Ok(Err(Refused { refusal: ReductionRefusal::AttemptMemory, settled: false, unreduced: None }))
             } else {
                 Err(reason)
@@ -960,7 +962,7 @@ fn handoff(
             &mut this, work,
         ) {
             Ok(found) => found,
-            Err(_) if work.refused_since(refused) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(reason) => return Err(reason),
         };
         if let Some((tail, mut report)) = found {
@@ -986,6 +988,7 @@ fn handoff(
         match advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work) {
             Ok(_) => {}
             Err(_) if work.refused_since(refused) => {
+                work.recovered();
                 let later: Vec<f64> = segment.nodes.iter().copied().filter(|&s| s > at).collect();
                 collected.extend(held_partial(sub, &current, reward, half, at, carried, &later, rows, work)?);
             }

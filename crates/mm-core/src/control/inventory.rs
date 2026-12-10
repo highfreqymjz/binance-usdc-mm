@@ -11,22 +11,31 @@ pub enum ResourceRefusal {
     Memory,
 }
 
-/// The refusals a budget has given: how many, and the last one's cause.
+/// The refusals a budget has given: how many, how many of them a caller
+/// has recovered from (`SolverWork::recovered`), and the last one's cause.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Refusals {
     pub count: u64,
+    pub handled: u64,
     pub last: Option<ResourceRefusal>,
 }
 
 impl Refusals {
-    /// The cause of a refusal given after `before` was read, if any.
+    /// The cause of a refusal given after `before` was read and not
+    /// recovered from since, if any.
     pub fn since(self, before: Refusals) -> Option<ResourceRefusal> {
-        if self.count > before.count { self.last } else { None }
+        let given = self.count.saturating_sub(before.count);
+        let handled = self.handled.saturating_sub(before.handled);
+        if given > handled { self.last } else { None }
     }
 
     fn record(&mut self, refusal: ResourceRefusal) {
         self.count = self.count.saturating_add(1);
         self.last = Some(refusal);
+    }
+
+    fn recover(&mut self) {
+        self.handled = self.count;
     }
 }
 
@@ -36,8 +45,11 @@ impl Refusals {
 /// A budget counts the refusals it gives (`refusals`). A caller reads the
 /// count before a call and, when the call fails, tells a solve that ran out
 /// of resources from one that failed on its law by whether a refusal was
-/// given since (`refused_since`) — never by the error's text, and never by
-/// an earlier refusal it already recovered from.
+/// given since and not recovered from (`refused_since`) — never by the
+/// error's text. A caller that catches a refusal and carries on (a
+/// partial result, a fallback, a search that ends) marks it recovered
+/// (`recovered`), so a later error of the same compound call is classified
+/// by its own cause and not by the refusal already dealt with.
 pub trait SolverWork {
     fn remaining(&self) -> usize;
     fn charge(&mut self, amount: usize) -> Result<()>;
@@ -52,7 +64,10 @@ pub trait SolverWork {
     /// Record a refusal given outside the budget's own admissions (an
     /// admitted buffer the allocator could not provide).
     fn refuse(&mut self, refusal: ResourceRefusal);
-    /// Whether a refusal was given since `before` (`refusals`) was read.
+    /// The refusals given so far have been dealt with by the caller.
+    fn recovered(&mut self);
+    /// Whether a refusal was given since `before` (`refusals`) was read and
+    /// not recovered from.
     fn refused_since(&self, before: Refusals) -> bool {
         self.refusals().since(before).is_some()
     }
@@ -99,6 +114,7 @@ impl SolverWork for usize {
     fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
     fn refusals(&self) -> Refusals { Refusals::default() }
     fn refuse(&mut self, _refusal: ResourceRefusal) {}
+    fn recovered(&mut self) {}
 }
 
 /// A finite work count that counts its refusals.
@@ -126,6 +142,7 @@ impl SolverWork for WorkUnits {
     fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
     fn refusals(&self) -> Refusals { self.refused }
     fn refuse(&mut self, refusal: ResourceRefusal) { self.refused.record(refusal); }
+    fn recovered(&mut self) { self.refused.recover(); }
 }
 
 /// The caller supplies resource observations from the running deployment.
@@ -278,6 +295,9 @@ impl SolverWork for ResourceLimitedWork {
     }
     fn refuse(&mut self, refusal: ResourceRefusal) {
         self.refused.record(refusal);
+    }
+    fn recovered(&mut self) {
+        self.refused.recover();
     }
 }
 
@@ -469,5 +489,30 @@ mod reservation_tests {
         }
         let payload = 100 * (std::mem::size_of::<u64>() + std::mem::size_of::<f64>()) as u64;
         assert!(btree_heap(&map) >= payload);
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// A compound call that recovers from a memory refusal (a fallback)
+    /// and then fails on its law: the failure is the law's, not a resource
+    /// stop. A refusal after the recovery is classified as one again.
+    #[test]
+    fn a_recovered_refusal_does_not_classify_a_later_error() {
+        let mut work = WorkUnits::new(10);
+        let before = work.refusals();
+        work.refuse(ResourceRefusal::Memory);
+        assert!(work.refused_since(before));
+        work.recovered();
+        // The compound call goes on and fails on its law.
+        assert!(!work.refused_since(before));
+        assert!(work.charge(11).is_err());
+        assert_eq!(work.refusals().since(before), Some(ResourceRefusal::Work));
+        // A refusal read before is not undone by a later caller's read.
+        let inner = work.refusals();
+        assert!(!work.refused_since(inner));
+        assert!(work.refused_since(before));
     }
 }
