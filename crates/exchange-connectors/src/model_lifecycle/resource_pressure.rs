@@ -136,6 +136,15 @@ fn queue_filter_samples() -> std::sync::MutexGuard<'static, (Moments, Moments)> 
     QUEUE_FILTER_SAMPLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Budget evaluations at which the live entries the memory admits bound
+/// the work of one event (`work` clamped to `states`).
+static QUEUE_FILTER_STATES_BINDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `QUEUE_FILTER_STATES_BINDING`, for the lifecycle status.
+pub(crate) fn queue_filter_states_binding() -> u64 {
+    QUEUE_FILTER_STATES_BINDING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Record one probe: `units` entries formed in `cpu_ns` of thread CPU time.
 pub(crate) fn record_queue_filter_probe(units: u64, cpu_ns: u64) {
     if units > 0 && cpu_ns > 0 {
@@ -207,8 +216,13 @@ pub(crate) fn queue_filter_budget(
     let estimate = (|| {
         let share_ns = DECISION_SLO_NS.checked_sub(other_apply_p99_ns?)?;
         let states = memory? / bytes;
-        let work = (share_ns as f64 / queue_filter_ns_per_unit()?).floor();
-        let budget = QueueFilterBudget { states, work: work.min(u64::MAX as f64) as u64 };
+        let work = (share_ns as f64 / queue_filter_ns_per_unit()?).floor().min(u64::MAX as f64) as u64;
+        // One event cannot form more entries than may live at once: where
+        // the memory admits fewer, it binds the work too (counted).
+        if work > states {
+            QUEUE_FILTER_STATES_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let budget = QueueFilterBudget { states, work: work.min(states) };
         budget.validate().ok().map(|()| (budget, share_ns))
     })();
     let Some(published) = published else {

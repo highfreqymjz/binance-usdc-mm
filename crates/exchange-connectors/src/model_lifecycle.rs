@@ -110,6 +110,9 @@ pub struct Status {
     /// bands, bands that fell back to the conditional point law, largest
     /// occupancy error (seconds × probability). None: not computed.
     pub release_proposal_weights: Option<mm_core::control::ProposalWeights>,
+    /// Queue filter budget evaluations at which the memory bound the work
+    /// of one event (states < work; work clamped to states, #828).
+    pub queue_filter_states_binding: u64,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -327,6 +330,7 @@ impl Lifecycle {
                 timings: Timings::default(),
                 release_reduction: None,
                 release_proposal_weights: None,
+                queue_filter_states_binding: 0,
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -947,6 +951,7 @@ impl Lifecycle {
             self.status.phase = phase;
         }
         self.status.epoch = state.model_epoch;
+        self.status.queue_filter_states_binding = resource_pressure::queue_filter_states_binding();
         // Read once per installed snapshot: the summary walks the release's
         // pieces, and its identity is cached on the snapshot.
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
