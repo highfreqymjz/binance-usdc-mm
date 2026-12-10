@@ -601,6 +601,21 @@ def censoring_summary(control, public):
             out["labels_" + name + "_share_of_opened"] = (
                 value / opened if isinstance(value, int) and isinstance(opened, int) and opened > 0 else None)
         out["own_action_censoring"] = labels.get("own_action_censoring")
+        censored = labels.get("own_action_censored")
+        if isinstance(censored, dict):
+            # Truncated steps that never filled, scored as right-censored by
+            # each forecast: mean P(F_tau > 0) and mean log loss -ln(1 - P).
+            block = {"labels": censored.get("labels"), "with_fills": censored.get("with_fills"),
+                     "awaiting_settlement": labels.get("truncated_awaiting_settlement")}
+            for name in ("base", "corrected"):
+                scores = censored.get(name)
+                if isinstance(scores, dict):
+                    count = scores.get("forecasts")
+                    mean = lambda key: (scores.get(key) / count) if isinstance(count, int) and count > 0 else None
+                    block[name] = {"forecasts": count, "mean_probability": mean("probability"),
+                                   "mean_log_loss": mean("log_loss"), "impossible": scores.get("impossible"),
+                                   "largest_omitted": scores.get("largest_omitted")}
+            out["own_action_censored"] = block
     breaks = _find(public, "window_breaks")
     if isinstance(breaks, dict):
         ambiguous = int(breaks.get(OWN_AMBIGUOUS, 0) or 0)

@@ -683,12 +683,13 @@ const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
 const OWN_ACTION_CENSORING: &str = concat!(
     "a step whose exposure an own command ended before its endpoint is cut at that command's effect, not its ",
     "send (truncated_by_own_action; unordered_command_effect when the effect cannot be ordered against the step, ",
-    "awaiting_command_effect while it is pending), and is not scored: the frozen forecast is of the whole step, so ",
-    "no zero fill and no shortened label is recorded for it. The calibrations therefore rest on the steps the policy ",
-    "left to their endpoint; that is unbiased only if, given the frozen forecast state, the own cancellation is ",
-    "ignorable for the potential fill. The data cannot identify this: a deterministic cancel leaves no support for ",
-    "the continued exposure it ended, so the counterfactual of keeping the order is not estimated and the counts ",
-    "of excluded steps are reported beside it",
+    "awaiting_command_effect while it is pending), and is not scored as a whole step. One whose generations never ",
+    "filled is scored as right-censored (own_action_censored): no fill up to the effect's lower bound, P(F_t > 0) ",
+    "from the forecast's traced probability column; one with a fill is excluded (with_fills), as is one the effect ",
+    "cannot be ordered against. The whole-step calibrations rest on the steps the policy left to their endpoint; ",
+    "that is unbiased only if, given the frozen forecast state, the own cancellation is ignorable for the ",
+    "potential fill. The data cannot identify this: a deterministic cancel leaves no support for the continued ",
+    "exposure it ended, so the counterfactual of keeping the order is not estimated",
 );
 const OUTCOME_HYPOTHESIS: &str =
     "the answer's outcome (applied, rejected, terminated) has the same share at every answer time";
@@ -1322,7 +1323,7 @@ struct CommandDelayLawStatus {
 // ---------------------------------------------------------------- decision labels
 
 /// The point moments of one frozen fill forecast.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Forecast {
     probability: f64,
@@ -1341,6 +1342,11 @@ struct Forecast {
     /// The solve's error bound of the probability, lots and lots²
     /// (`FillForecastMoments::error`).
     error: f64,
+    /// P(F > 0) at every horizon up to the endpoint
+    /// (`FillForecastMoments::trace`): the survival of a step an own
+    /// command ends before it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    trace: Option<mm_core::control::select::FillTrace>,
 }
 
 impl Forecast {
@@ -1351,6 +1357,7 @@ impl Forecast {
             lot_mark_sensitivity: moments.lot_mark_sensitivity,
             applied_tilt: moments.applied_tilt,
             error: moments.error,
+            trace: moments.trace.clone(),
         }
     }
 
@@ -1786,7 +1793,9 @@ impl DecisionLabel {
 enum CompetingWrite {
     Clear,
     Pending(Vec<u64>),
-    Effective,
+    /// An own command took effect within the step, not before the local
+    /// instant given (the lower bound of its effect).
+    Effective(u64),
     Unordered,
 }
 
@@ -1832,7 +1841,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
                 });
                 if let Some([lower, upper]) = bounds {
                     if upper <= through_ns {
-                        return CompetingWrite::Effective;
+                        return CompetingWrite::Effective(lower.max(attempt_ns));
                     }
                     if lower > through_ns {
                         continue;
@@ -1845,7 +1854,9 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
                         attempt_ns <= received && received <= through_ns
                     })
                 {
-                    return CompetingWrite::Effective;
+                    // The effect follows the attempt; the answer bounds it
+                    // from above only.
+                    return CompetingWrite::Effective(bounds.map_or(attempt_ns, |[lower, _]| lower.max(attempt_ns)));
                 }
                 unordered = true;
             }
@@ -2071,6 +2082,47 @@ struct FeeScheduleScore {
 
 const FEE_RESIDUAL_PRIOR: (f64, f64) = (0.0, 0.0);
 
+/// The steps an own command ended that never filled, scored as
+/// right-censored by the base and the corrected forecast: no fill up to the
+/// effect's lower bound (`DecisionLabels::resolve_truncated`).
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnActionCensored {
+    labels: u64,
+    /// Truncated steps whose generations filled: not scored.
+    with_fills: u64,
+    base: CensoredScores,
+    corrected: CensoredScores,
+}
+
+/// Σ P, Σ P² and Σ −ln(1 − P) of P(F_τ > 0) on censored zero-fill steps,
+/// with the Poisson mass the traces omitted at the largest.
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CensoredScores {
+    forecasts: u64,
+    probability: f64,
+    probability_squared: f64,
+    log_loss: f64,
+    /// Forecasts that gave the observed survival no mass (P = 1).
+    impossible: u64,
+    largest_omitted: f64,
+}
+
+impl CensoredScores {
+    fn observe(&mut self, probability: f64, omitted: f64) {
+        self.forecasts = self.forecasts.saturating_add(1);
+        self.probability += probability;
+        self.probability_squared += probability * probability;
+        if probability < 1.0 {
+            self.log_loss -= (1.0 - probability).ln();
+        } else {
+            self.impossible = self.impossible.saturating_add(1);
+        }
+        self.largest_omitted = self.largest_omitted.max(omitted);
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DecisionLabels {
@@ -2083,6 +2135,11 @@ pub(super) struct DecisionLabels {
     /// Zero fill, partial fill and full fill (right-censored for service)
     /// under complete exposure to the step's end.
     classes: [ClassScores; 3],
+    /// Steps an own command ended, with the lower bound of its effect,
+    /// awaiting the settlement of their generations (`truncate`).
+    truncated: Vec<(DecisionLabel, u64)>,
+    /// Those of them scored as right-censored (`OwnActionCensored`).
+    own_action_censored: OwnActionCensored,
     fees: FeeScores,
     /// The conditional price response of own fills, both sides.
     price: super::price_tilt::PriceTilt,
@@ -2379,11 +2436,11 @@ impl DecisionLabels {
         // The window label of the main order against its frozen corrected
         // forecast and response; every matured label enters, zero fills
         // with y = 0, so the fit is not conditioned on the fill.
-        match (lot_mark, label.corrected, label.corrected.and_then(|corrected| corrected.lot_mark_sensitivity.zip(corrected.applied_tilt))) {
+        match (lot_mark, label.corrected.as_ref(), label.corrected.as_ref().and_then(|corrected| corrected.lot_mark_sensitivity.zip(corrected.applied_tilt))) {
             (Some(realized), Some(corrected), Some((response, applied))) => {
                 self.price.label(usize::from(label.side < 0), label.decided_ns, label.endpoint_ns,
                     filled as u64, realized, corrected.lot_mark_ticks, response, applied,
-                    label.base.map(|base| base.lot_mark_ticks));
+                    label.base.as_ref().map(|base| base.lot_mark_ticks));
             }
             _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
         }
@@ -2417,6 +2474,56 @@ impl DecisionLabels {
     fn censor(&mut self, index: usize, state: &State) -> mm_core::Result<()> {
         self.settle_label_fees(index, state)?;
         self.drop_label(index);
+        Ok(())
+    }
+
+    /// A step an own command ended, not before `effect_from_ns`: it is not
+    /// scored as a whole step. It waits for its generations to settle: a
+    /// step whose generations never filled saw no fill up to the effect,
+    /// the right-censored observation `resolve_truncated` scores.
+    fn truncate(&mut self, index: usize, effect_from_ns: u64, state: &State) -> mm_core::Result<()> {
+        self.settle_label_fees(index, state)?;
+        let label = self.drop_label(index);
+        // A generation the label does not name never settles for it: such a
+        // step stays excluded, as before.
+        if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some()) {
+            self.truncated.push((label, effect_from_ns));
+        }
+        Ok(())
+    }
+
+    /// The truncated steps whose generations have settled: with no fill at
+    /// all, each forecast that traced its probability scores
+    /// "no fill until the effect" at the effect's lower bound τ (a weaker
+    /// event than the observation, implied by it): P(F_τ > 0) from the
+    /// trace, its log survival ln(1 − P). A generation with any fill
+    /// cannot tell a fill before the effect from one earlier: excluded.
+    fn resolve_truncated(&mut self, state: &State) -> mm_core::Result<()> {
+        let mut index = 0;
+        while index < self.truncated.len() {
+            let (label, effect_from_ns) = &self.truncated[index];
+            if !Self::label_generations_settled(label, state)? {
+                index += 1;
+                continue;
+            }
+            if Self::label_generations_unfilled(label, state)? {
+                let seconds = effect_from_ns.saturating_sub(label.decided_ns) as f64 / 1e9;
+                self.own_action_censored.labels = self.own_action_censored.labels.saturating_add(1);
+                for (forecast, scores) in [
+                    (&label.base, &mut self.own_action_censored.base),
+                    (&label.corrected, &mut self.own_action_censored.corrected),
+                ] {
+                    if let Some((probability, omitted)) = forecast.as_ref()
+                        .and_then(|forecast| forecast.trace.as_ref()?.probability_within(seconds))
+                    {
+                        scores.observe(probability, omitted);
+                    }
+                }
+            } else {
+                self.own_action_censored.with_fills = self.own_action_censored.with_fills.saturating_add(1);
+            }
+            self.truncated.remove(index);
+        }
         Ok(())
     }
 
@@ -2509,13 +2616,17 @@ impl DecisionLabels {
             }) => Some(&mut self.counts.unexecuted_labels),
             _ => match &competing {
                 CompetingWrite::Clear | CompetingWrite::Pending(_) => None,
-                CompetingWrite::Effective => Some(&mut self.counts.truncated_by_own_action),
+                CompetingWrite::Effective(_) => Some(&mut self.counts.truncated_by_own_action),
                 CompetingWrite::Unordered => Some(&mut self.counts.unordered_command_effect),
             },
         };
         if let Some(count) = unscored {
             *count = count.saturating_add(1);
-            self.censor(index, after)?;
+            if let CompetingWrite::Effective(effect_from_ns) = competing {
+                self.truncate(index, effect_from_ns, after)?;
+            } else {
+                self.censor(index, after)?;
+            }
             return Ok(false);
         }
         let closed = self.labels[index].closed.as_mut().expect("closed label");
@@ -2533,6 +2644,7 @@ impl DecisionLabels {
         entry: &super::queue_entry::EntryFeedback,
         queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
+        self.resolve_truncated(state)?;
         let mut index = 0;
         while index < self.labels.len() {
             let label = &self.labels[index];
@@ -2797,7 +2909,7 @@ impl DecisionLabels {
         }
         if let Some(joint) = joint_fill_forecast {
             let valid = if forecasts.len() == 2 {
-                forecasts[0].corrected.zip(forecasts[1].corrected).is_some_and(|(first, second)| {
+                forecasts[0].corrected.as_ref().zip(forecasts[1].corrected.as_ref()).is_some_and(|(first, second)| {
                     // Rounding, and the error bounds the solves report: of
                     // the joint moments and of each side's probability.
                     let rounding = 64.0 * f64::EPSILON;
@@ -2857,7 +2969,7 @@ impl DecisionLabels {
             let (corrected, base) = (frozen.corrected.as_ref().map(Forecast::frozen), frozen.base.as_ref().map(Forecast::frozen));
             let other = other_index.zip(joint_fill_forecast).and_then(|(index, joint)| {
                 let theirs = &forecasts[index];
-                let their_probability = theirs.corrected?.probability;
+                let their_probability = theirs.corrected.as_ref()?.probability;
                 Some(OtherSide {
                     order_id: theirs.order_id, max_lots: theirs.lots,
                     generation: Some(theirs.generation), price_ticks: Some(theirs.price_ticks),
@@ -2865,11 +2977,11 @@ impl DecisionLabels {
                         && order.generation == theirs.generation && order.resting
                         && order.queue_track.as_ref().is_some_and(|queue| queue.reached)),
                     probability: their_probability, joint_probability: joint.probability, joint_lots: joint.lots,
-                    base_lots: theirs.base.map(|forecast| forecast.lots), corrected_lots: theirs.corrected.map(|forecast| forecast.lots),
-                    lot_mark_ticks: theirs.corrected.map(|forecast| forecast.lot_mark_ticks),
+                    base_lots: theirs.base.as_ref().map(|forecast| forecast.lots), corrected_lots: theirs.corrected.as_ref().map(|forecast| forecast.lots),
+                    lot_mark_ticks: theirs.corrected.as_ref().map(|forecast| forecast.lot_mark_ticks),
                     lot_mark_sensitivity: theirs.corrected.as_ref().and_then(|forecast| Forecast::frozen(forecast).lot_mark_sensitivity),
                     applied_tilt: theirs.corrected.as_ref().and_then(|forecast| Forecast::frozen(forecast).applied_tilt),
-                    base_lot_mark_ticks: theirs.base.map(|forecast| forecast.lot_mark_ticks),
+                    base_lot_mark_ticks: theirs.base.as_ref().map(|forecast| forecast.lot_mark_ticks),
                     filled_lots: 0, fills: Vec::new(),
                 })
             });
@@ -3082,12 +3194,13 @@ impl DecisionLabels {
             let competing_commands = match competing_write(&self.labels[index], before, after, event, observed_ns) {
                 CompetingWrite::Clear => Vec::new(),
                 CompetingWrite::Pending(ids) => ids,
-                result => {
-                    let count = match result {
-                        CompetingWrite::Effective => &mut self.counts.truncated_by_own_action,
-                        _ => &mut self.counts.unordered_command_effect,
-                    };
-                    *count = count.saturating_add(1);
+                CompetingWrite::Effective(effect_from_ns) => {
+                    self.counts.truncated_by_own_action = self.counts.truncated_by_own_action.saturating_add(1);
+                    self.truncate(index, effect_from_ns, after)?;
+                    continue;
+                }
+                CompetingWrite::Unordered => {
+                    self.counts.unordered_command_effect = self.counts.unordered_command_effect.saturating_add(1);
                     self.censor(index, after)?;
                     continue;
                 }
@@ -3291,6 +3404,8 @@ impl DecisionLabels {
             }),
             counts: &self.counts,
             zero_fill: &self.classes[0],
+            own_action_censored: &self.own_action_censored,
+            truncated_awaiting_settlement: self.truncated.len(),
             partial_fill: &self.classes[1],
             full_fill_right_censored: &self.classes[2],
             fees: &self.fees,
@@ -3408,6 +3523,10 @@ pub(super) struct DecisionLabelStatus<'a> {
     oldest_immature: Option<DecisionLabelVersion<'a>>,
     counts: &'a LabelCounts,
     zero_fill: &'a ClassScores,
+    /// Steps own commands ended, scored as right-censored, and those still
+    /// awaiting their generations' settlement.
+    own_action_censored: &'a OwnActionCensored,
+    truncated_awaiting_settlement: usize,
     partial_fill: &'a ClassScores,
     full_fill_right_censored: &'a ClassScores,
     fees: &'a FeeScores,
@@ -3519,7 +3638,7 @@ mod price_label_tests {
 
     fn forecast(lot_mark_ticks: f64, response: Option<[f64; 2]>) -> Forecast {
         Forecast { probability: 0.5, lots: 0.5, lots_squared: 0.5, lot_mark_ticks, lot_mark_sensitivity: response,
-            applied_tilt: response.map(|_| [0.1, -0.1]), error: 0.0 }
+            applied_tilt: response.map(|_| [0.1, -0.1]), error: 0.0, trace: None }
     }
 
     fn label(state: &State, decided_ns: u64, filled_lots: i64, change: f64, corrected: Forecast) -> DecisionLabel {

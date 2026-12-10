@@ -24,7 +24,7 @@ use super::kernel::generator::{
     build_rows,
 };
 use super::kernel::joint_fill::Change;
-use super::kernel::moments::{count_functionals, count_functionals_with_response};
+use super::kernel::moments::{TraceRequest, count_functionals, count_functionals_with_response};
 use super::kernel::generator::JointMark;
 use super::kernel::joint_fill::State;
 use crate::Result;
@@ -32,7 +32,7 @@ use crate::joint::control::OrderKey;
 use std::collections::BTreeMap;
 
 /// The four moments of a frozen fill forecast.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StepForecast {
     pub probability: f64,
     pub lots: f64,
@@ -46,6 +46,8 @@ pub(crate) struct StepForecast {
     /// The solve's sup-norm error bound of the value columns (probability,
     /// lots, lots²) it reports, at most the budget asked for.
     pub error: f64,
+    /// P(F > 0) at every horizon up to the solved one (`FillTrace`).
+    pub trace: Option<super::select::FillTrace>,
 }
 
 /// The forecasts of the orders of one step (at most one per side), and
@@ -434,26 +436,33 @@ fn solve(
         functionals.push(&both);
         functionals.push(&product);
     }
+    // The probability column of each order traced at the start
+    // distribution: its value at any horizon up to the label endpoint
+    // (`FillTrace`), the survival of a step an own command ends earlier.
+    let start_total: f64 = start.values().sum();
+    let trace_start: Vec<(usize, f64)> = start.iter().map(|(&row, &mass)| (row, mass / start_total)).collect();
+    let trace_columns: Vec<usize> = (0..orders.len()).map(|k| 3 * k).collect();
+    let trace = Some(TraceRequest { start: &trace_start, columns: &trace_columns });
     // (available, u, w, ∂w per side) of the counted functionals.
     let mut chain = None;
     if rows.tilt_response.is_some() {
         // A unit tilt step resolved as finely as the companion itself.
         let refused = work.refusals();
         match count_functionals_with_response(&representatives, &rows, &functionals, seconds,
-            [probability_budget, price_budget, price_budget], work)
+            [probability_budget, price_budget, price_budget], trace, work)
         {
             Ok(solved) => chain = Some(solved),
             Err(_) => response_refusal = Some(decline(work, refused)),
         }
     }
-    let (available, value, companion, companion_response, error) = match chain {
-        Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response), solved.errors[0]),
+    let (available, value, companion, companion_response, error, traced) = match chain {
+        Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response), solved.errors[0], solved.trace),
         None => {
-            let solved = count_functionals(&representatives, &rows, &functionals, seconds, probability_budget, price_budget, work)?;
+            let solved = count_functionals(&representatives, &rows, &functionals, seconds, probability_budget, price_budget, trace, work)?;
             if solved.value_error > probability_budget || solved.companion_error > price_budget {
                 return Err("Unknown: the fill forecast did not meet its numerical resolution".into());
             }
-            (solved.available, solved.value, solved.companion, None, solved.value_error)
+            (solved.available, solved.value, solved.companion, None, solved.value_error, solved.trace)
         }
     };
     let total: f64 = start.values().sum();
@@ -469,6 +478,9 @@ fn solve(
             lot_mark_ticks: read(&companion, 3 * k + 1),
             lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
             error,
+            trace: traced.as_ref().and_then(|traced| Some(super::select::FillTrace {
+                rate: traced.rate, steps: traced.steps.get(k)?.clone(),
+            })),
         }).collect(),
         joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
         applied_tilt: companion_response.is_some().then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta)),
@@ -522,7 +534,7 @@ mod tests {
         let decay = (-c * seconds).exp();
         let p = lambda / c * (1.0 - decay);
         let drift = mu * lambda * (seconds * (1.0 - decay) / c - (1.0 - decay * (1.0 + c * seconds)) / (c * c));
-        let order = forecast.orders[0];
+        let order = forecast.orders[0].clone();
         for value in [order.probability, order.lots, order.lots_squared] {
             assert!((value - p).abs() < 1e-8, "{value} {p}");
         }
