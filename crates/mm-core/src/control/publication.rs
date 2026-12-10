@@ -293,6 +293,21 @@ impl PublishedValue {
     }
 }
 
+/// One released row at a time (`ReleasedTable::row_values`): its
+/// responsibility class (market condition leaf, inventory in lots, a
+/// working order and a command in flight per side), its centered value
+/// (USDC) and the span error of the read.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReleasedRowValue {
+    pub row: usize,
+    pub condition: usize,
+    pub inventory: i64,
+    pub working: [bool; 2],
+    pub in_flight: [bool; 2],
+    pub value: f64,
+    pub span_error: f64,
+}
+
 /// The released value table (§5 "one value release"): the leaves a state
 /// projects on (class and feature box; ±∞ bounds as None) and, per
 /// ordinary piece, the centered values at its nodes. It is the only value
@@ -496,6 +511,41 @@ impl ReleasedTable {
         Ok(leaf)
     }
 
+    /// Every available row of the release at `at_ns` with its class and
+    /// value (the piece's node or the linear interpolant between its nodes,
+    /// as decisions read it; centered USDC, comparable within one call)
+    /// and the span error of the read: for rig assertions and diagnostics
+    /// (A0 #406), e.g. that two responsibility classes under one market
+    /// condition carry different values and each reads its own row.
+    pub fn row_values(&self, at_ns: u64) -> Result<Vec<ReleasedRowValue>> {
+        let reader = self.reader(at_ns)?;
+        let (left, right) = (reader.left, reader.right);
+        let between = !(right.seconds == reader.remaining || left.seconds == right.seconds);
+        let fraction = if between { (reader.remaining - left.seconds) / (right.seconds - left.seconds) } else { 1.0 };
+        let span_error = if between {
+            left.span_error.max(right.span_error) + reader.piece.interpolation_error
+        } else {
+            right.span_error
+        };
+        Ok((0..self.leaves.len()).filter(|&row| reader.piece.available[row]).map(|row| {
+            let class = &self.leaves[row].class;
+            let value = if between {
+                left.values[row] + fraction * (right.values[row] - left.values[row])
+            } else {
+                right.values[row]
+            };
+            ReleasedRowValue {
+                row,
+                condition: class.condition,
+                inventory: class.inventory,
+                working: [class.duties[0].working, class.duties[1].working],
+                in_flight: [class.duties[0].in_flight.is_some(), class.duties[1].in_flight.is_some()],
+                value,
+                span_error,
+            }
+        }).collect())
+    }
+
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
         let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
         let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
@@ -690,13 +740,23 @@ struct Disposal {
     at_operating_end: Terminal,
 }
 
+/// The remaining seconds of a strip (start, end], positive and finite, or
+/// None for an empty strip (the long-run stay weights).
+fn strip_seconds(start_ns: u64, end_ns: u64) -> Option<f64> {
+    let seconds = end_ns.saturating_sub(start_ns) as f64 / 1e9;
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+}
+
 /// Steps 2–4: the disposal rows from the switched points of `ordinary`,
 /// G at T_g, then back to T.
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let constraints = inputs.economics.constraints;
     let tick = inputs.economics.tick_atoms;
     let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, constraints, work)?;
+    // The disposal rows serve the strip (T, T_g]: their reached points'
+    // stay weights are taken over it.
     let mut representatives = Representatives::default();
+    representatives.horizon_seconds = strip_seconds(inputs.operating_end_ns, inputs.cutoff_ns);
     switch.add_points(&mut representatives, tick)?;
     let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
     let settled_rows: Vec<bool> = representatives.leaves.iter().map(|leaf| settled(&leaf.class)).collect();
@@ -1700,7 +1760,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let tick = inputs.economics.tick_atoms;
     // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
     let (disposal_budget, tail_budget, interpolation_budget) = (inputs.budget / 4.0, inputs.budget / 4.0, inputs.budget / 2.0);
+    // The ordinary rows serve the strip from the cut to T: the reached
+    // points' stay weights are taken over it (A1 #743).
     let mut representatives = Representatives::default();
+    representatives.horizon_seconds = strip_seconds(inputs.now_ns, inputs.operating_end_ns);
     for (state, weight) in inputs.exposure {
         representatives.add_exposure(*state, *weight, tick)?;
     }
@@ -2175,5 +2238,46 @@ mod tests {
         let with_error = RefreshCandidate { b: 0.003, weight_distance: 1.0, other_change: 0.0, error_change: 0.003 };
         assert!(refresh.may_change(&[with_error]));
         assert!(!refresh.may_change(&[RefreshCandidate { error_change: 0.0, ..with_error }]));
+    }
+
+    /// A Regular Funding settlement exactly at T belongs to the ordinary
+    /// piece ending at T (half-open (start, end]) and only to it: the
+    /// disposal range (T, T_g] leaves it out, so the chained propagation
+    /// charges it once. Row 0 holds one long lot (cash −q·M·f), row 1 none.
+    #[test]
+    fn a_settlement_at_t_is_charged_once_in_the_ordinary_piece() {
+        let contract = crate::control::kernel::joint_fill::tests::test_contract();
+        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
+        let rows = chain(2, &[(0, 1, 0.5), (1, 0, 0.5)], &[0.0, 0.0]);
+        let mut representatives = Representatives::default();
+        for inventory in [1, 0] {
+            let mut state = crate::control::kernel::generator::tests::base();
+            state.core.inventory = inventory;
+            let mut leaf = Leaf::whole(ClassKey::of(&state));
+            leaf.exposure = vec![(state, 1.0)];
+            representatives.leaves.push(leaf);
+        }
+        let operating_end_ns = 2_000_000_000;
+        let cutoff_ns = 3_000_000_000;
+        let settlement = FundingSettlement { at_ns: operating_end_ns, window_ns: 0, rate: Interval::point(1e-4), point_rate: 1e-4 };
+        let terminal = || Terminal { values: vec![0.0, 0.0], available: vec![true, true], span_error: 0.0, enclosure: 0.0 };
+        let run = |start: u64, end: u64, from: Terminal, funding: &[FundingSettlement]| {
+            propagate(&rows, &representatives, from, start, end, funding, &contract, &constraints, 1e-9, None, &mut usize::MAX.clone())
+                .unwrap().0
+        };
+        let gap = |terminal: &Terminal| terminal.values[0] - terminal.values[1];
+        // The disposal range (T, T_g] does not apply it.
+        let disposal_with = run(operating_end_ns, cutoff_ns, terminal(), &[settlement]);
+        let disposal_without = run(operating_end_ns, cutoff_ns, terminal(), &[]);
+        assert_eq!(disposal_with.values, disposal_without.values);
+        // The ordinary piece ending at T applies it, once.
+        let ordinary_with = run(0, operating_end_ns, disposal_with.clone(), &[settlement]);
+        let ordinary_without = run(0, operating_end_ns, disposal_without, &[]);
+        let (cash, _) = funding_jump(&[vec![(representatives.leaves[0].exposure[0].0, 1.0)]], &contract, settlement.rate, &constraints).unwrap();
+        let charged = gap(&ordinary_with) - gap(&ordinary_without);
+        // e^{sL} shrinks a row gap by e^{−s·(0.5+0.5)} over the 2 s piece.
+        let expected = cash[0].midpoint() * (-2.0_f64).exp();
+        assert!(cash[0].midpoint() != 0.0);
+        assert!((charged - expected).abs() <= 1e-9 + 1e-9 * expected.abs(), "{charged} vs {expected}");
     }
 }
