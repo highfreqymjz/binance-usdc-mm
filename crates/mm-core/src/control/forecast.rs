@@ -24,7 +24,7 @@ use super::kernel::generator::{
     build_rows,
 };
 use super::kernel::joint_fill::Change;
-use super::kernel::moments::count_functionals;
+use super::kernel::moments::{count_functionals, count_functionals_with_response};
 use super::kernel::generator::JointMark;
 use super::kernel::joint_fill::State;
 use crate::Result;
@@ -39,6 +39,10 @@ pub(crate) struct StepForecast {
     pub lots_squared: f64,
     /// E[F·(X_end − X_cut)], lots × ticks.
     pub lot_mark_ticks: f64,
+    /// ∂E[F·(X_end − X_cut)]/∂θ_s (own bids, own asks) at the law's θ⁰,
+    /// lots² × ticks²: the window response the private price tilt is
+    /// fitted against (a forecast asked for it).
+    pub lot_mark_sensitivity: Option<[f64; 2]>,
 }
 
 /// The forecasts of the orders of one step (at most one per side), and
@@ -47,6 +51,9 @@ pub(crate) struct StepForecast {
 pub(crate) struct JointStepForecast {
     pub orders: Vec<StepForecast>,
     pub joint: Option<(f64, f64)>,
+    /// θ⁰, the fill price tilt the law's marks carry
+    /// (`EventLaw::fill_tilt`), with the response.
+    pub applied_tilt: Option<[f64; 2]>,
 }
 
 /// The decision's commitments held: no reaction. The label measures the
@@ -165,26 +172,52 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
     Ok(())
 }
 
-/// The slope of each mark's probability in the private fill price tilt at
-/// the law's θ⁰, per side (`out[m][s]` = ∂p_θ(m)/∂θ_s): the marks are the
-/// event's law as tilted (`tilt_fill_marks`), grouped by own fill G = (f_b,
-/// f_a) with the statistic S_s(m) = f_s(m)·ΔM(m) in ticks; within a group
-/// with an own fill, ∂p_θ(m)/∂θ_s = p_θ(m)·(S_s(m) − E_{p_θ|G}[S_s]) (the
-/// group's mass is kept, so the slopes of a group sum to zero); a mark with
-/// no own fill, or of zero mass, has none. θ⁰ itself enters only through
-/// the tilted masses.
-pub(crate) fn tilt_slopes(
-    state: &ModelState, marks: &[JointMark], theta: [f64; 2], tick_atoms: i64, out: &mut Vec<[f64; 2]>,
-    work: &mut dyn SolverWork,
-) -> Result<()> {
-    if theta.iter().any(|value| !value.is_finite()) {
-        return Err("invalid fill price tilt".into());
+/// Buffers of `tilt_slopes`, admitted once per row build for the most
+/// marks an event of the row carries (`TiltScratch::admit`).
+#[derive(Default)]
+pub(crate) struct TiltScratch {
+    /// ∂p_θ(m)/∂θ_s per mark, per side.
+    pub slopes: Vec<[f64; 2]>,
+    statistics: Vec<([u64; 2], [f64; 2])>,
+    /// (G, P(G), Σ_{m∈G} p_θ(m) S(m)) per own fill group.
+    groups: Vec<([u64; 2], f64, [f64; 2])>,
+}
+
+impl TiltScratch {
+    /// Room for `marks` marks, admitted by the solver memory budget.
+    pub(crate) fn admit(&mut self, marks: usize, work: &mut dyn SolverWork) -> Result<()> {
+        if self.slopes.capacity() >= marks {
+            return Ok(());
+        }
+        super::inventory::reserve_solver_items::<([f64; 2], ([u64; 2], [f64; 2]), ([u64; 2], f64, [f64; 2]))>(work, marks)?;
+        for reserved in [
+            self.slopes.try_reserve_exact(marks),
+            self.statistics.try_reserve_exact(marks),
+            self.groups.try_reserve_exact(marks),
+        ] {
+            reserved.map_err(|_| "solver resource exhausted: tilt slopes")?;
+        }
+        Ok(())
     }
-    out.clear();
-    super::inventory::reserve_solver_items::<[f64; 2]>(work, marks.len())?;
-    out.try_reserve_exact(marks.len()).map_err(|_| "solver resource exhausted: tilt slopes")?;
-    let mut statistics: Vec<([u64; 2], [f64; 2])> = Vec::new();
-    statistics.try_reserve_exact(marks.len()).map_err(|_| "solver resource exhausted: tilt statistics")?;
+}
+
+/// The slope of each mark's probability in the private fill price tilt at
+/// the law's θ⁰, per side (`scratch.slopes[m][s]` = ∂p_θ(m)/∂θ_s): the
+/// marks are the event's law as tilted (`tilt_fill_marks`), grouped by own
+/// fill G = (f_b, f_a) with the statistic S_s(m) = f_s(m)·ΔM(m) in ticks;
+/// within a group with an own fill, ∂p_θ(m)/∂θ_s = p_θ(m)·(S_s(m) −
+/// E_{p_θ|G}[S_s]) (the group's mass is kept, so the slopes of a group sum
+/// to zero); a mark with no own fill, or of zero mass, has none. θ⁰ itself
+/// enters only through the tilted masses. The buffers are admitted by the
+/// caller (`TiltScratch::admit`).
+pub(crate) fn tilt_slopes(state: &ModelState, marks: &[JointMark], tick_atoms: i64, scratch: &mut TiltScratch) -> Result<()> {
+    if scratch.slopes.capacity() < marks.len() {
+        return Err("tilt slopes were not admitted for this event".into());
+    }
+    let TiltScratch { slopes, statistics, groups } = scratch;
+    slopes.clear();
+    statistics.clear();
+    groups.clear();
     for mark in marks {
         let (next, _, sides, _) = apply(state, &mark.changes, state.core.market, None, &[])?;
         let statistic = if mark.probability > 0.0 && sides != [0; 2] {
@@ -199,19 +232,25 @@ pub(crate) fn tilt_slopes(
         statistics.push((sides, statistic));
     }
     // E_{p_θ|G}[S_s] per own fill group.
-    let mut groups: BTreeMap<[u64; 2], (f64, [f64; 2])> = BTreeMap::new();
-    for (mark, &(group, statistic)) in marks.iter().zip(&statistics) {
+    for (mark, &(group, statistic)) in marks.iter().zip(statistics.iter()) {
         if mark.probability > 0.0 && group != [0; 2] {
-            let entry = groups.entry(group).or_insert((0.0, [0.0; 2]));
-            entry.0 += mark.probability;
+            let position = match groups.iter().position(|(key, _, _)| *key == group) {
+                Some(position) => position,
+                None => {
+                    groups.push((group, 0.0, [0.0; 2]));
+                    groups.len() - 1
+                }
+            };
+            let entry = &mut groups[position];
+            entry.1 += mark.probability;
             for side in 0..2 {
-                entry.1[side] += mark.probability * statistic[side];
+                entry.2[side] += mark.probability * statistic[side];
             }
         }
     }
-    for (mark, &(group, statistic)) in marks.iter().zip(&statistics) {
-        let slope = match groups.get(&group) {
-            Some(&(mass, weighted)) if mark.probability > 0.0 && group != [0; 2] => {
+    for (mark, &(group, statistic)) in marks.iter().zip(statistics.iter()) {
+        let slope = match groups.iter().find(|(key, _, _)| *key == group) {
+            Some(&(_, mass, weighted)) if mark.probability > 0.0 && group != [0; 2] => {
                 if !(mass.is_finite() && mass > 0.0) {
                     return Err("fill price tilt group has no mass".into());
                 }
@@ -219,7 +258,7 @@ pub(crate) fn tilt_slopes(
             }
             _ => [0.0; 2],
         };
-        out.push(slope);
+        slopes.push(slope);
     }
     Ok(())
 }
@@ -262,16 +301,19 @@ pub(crate) fn exact_leaves(staged: &[(ModelState, f64)], orders: &[(usize, Order
 /// to the label endpoint, on rows of `law` built with `economics` and the
 /// counting extension; the value columns (probabilities, lots, lots²) to
 /// `probability_budget`, their X companions to `price_budget` (each the
-/// strictest of its columns, the caller's choice). Unknown with its cause
+/// strictest of its columns, the caller's choice). With `response`, also
+/// the slope of each E[F·ΔX] in the law's fill price tilt at its θ⁰ (rows
+/// with `Counting::with_tilt_response`, `moments::signed_chain`), to
+/// `price_budget` per unit θ, and θ⁰ itself. Unknown with its cause
 /// (`ForecastRefusal`) when it cannot be formed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_forecast(
     law: &dyn EventLaw, staged: &[(ModelState, f64)], orders: &[(usize, OrderKey, u64)], seconds: f64,
-    economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, work: &mut dyn SolverWork,
+    economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, response: bool, work: &mut dyn SolverWork,
 ) -> std::result::Result<JointStepForecast, ForecastFailure> {
     use super::inventory::ResourceRefusal;
     let refused = work.refusals();
-    let solved = solve(law, staged, orders, seconds, economics, probability_budget, price_budget, work);
+    let solved = solve(law, staged, orders, seconds, economics, probability_budget, price_budget, response, work);
     solved.map_err(|message| {
         let refusal = match work.refusals().since(refused) {
             Some(ResourceRefusal::Work) => ForecastRefusal::Work,
@@ -288,7 +330,7 @@ pub(crate) fn fill_forecast(
 #[allow(clippy::too_many_arguments)]
 fn solve(
     law: &dyn EventLaw, staged: &[(ModelState, f64)], orders: &[(usize, OrderKey, u64)], seconds: f64,
-    economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, work: &mut dyn SolverWork,
+    economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, response: bool, work: &mut dyn SolverWork,
 ) -> Result<JointStepForecast> {
     if !(seconds.is_finite() && seconds > 0.0) || staged.is_empty() || orders.is_empty() || orders.len() > 2
         || (orders.len() == 2 && orders[0].0 == orders[1].0)
@@ -332,6 +374,7 @@ fn solve(
         let leaf = representatives.add_exposure(point, mass, economics.tick_atoms)?;
         *start.entry(leaf).or_insert(0.0) += mass;
     }
+    let counting = if response { counting.with_tilt_response() } else { counting };
     let rows = build_rows(&mut representatives, law, &Held, economics, Some(counting), work)?;
     // Per order: 1{F > 0}, F, F²; for two orders 1{both}, F_b F_a.
     let side_functionals: Vec<(Box<dyn Fn([u64; 2]) -> f64>, Box<dyn Fn([u64; 2]) -> f64>, Box<dyn Fn([u64; 2]) -> f64>)> =
@@ -352,23 +395,34 @@ fn solve(
         functionals.push(&both);
         functionals.push(&product);
     }
-    let solved = count_functionals(&representatives, &rows, &functionals, seconds, probability_budget, price_budget, work)?;
-    if solved.value_error > probability_budget || solved.companion_error > price_budget {
-        return Err("Unknown: the fill forecast did not meet its numerical resolution".into());
-    }
+    // (available, u, w, ∂w per side) of the counted functionals.
+    let (available, value, companion, companion_response) = if response {
+        // A unit tilt step resolved as finely as the companion itself.
+        let solved = count_functionals_with_response(&representatives, &rows, &functionals, seconds,
+            [probability_budget, price_budget, price_budget], work)?;
+        (solved.available, solved.value, solved.companion, Some(solved.companion_response))
+    } else {
+        let solved = count_functionals(&representatives, &rows, &functionals, seconds, probability_budget, price_budget, work)?;
+        if solved.value_error > probability_budget || solved.companion_error > price_budget {
+            return Err("Unknown: the fill forecast did not meet its numerical resolution".into());
+        }
+        (solved.available, solved.value, solved.companion, None)
+    };
     let total: f64 = start.values().sum();
-    if start.keys().any(|&row| row >= solved.available.len() || !solved.available[row]) {
+    if start.keys().any(|&row| row >= available.len() || !available[row]) {
         return Err("Unknown: a fill forecast start state has no counted moment".into());
     }
     let read = |table: &[Vec<f64>], column: usize| start.iter().map(|(&row, &mass)| mass / total * table[column][row]).sum::<f64>();
     Ok(JointStepForecast {
         orders: (0..orders.len()).map(|k| StepForecast {
-            probability: read(&solved.value, 3 * k),
-            lots: read(&solved.value, 3 * k + 1),
-            lots_squared: read(&solved.value, 3 * k + 2),
-            lot_mark_ticks: read(&solved.companion, 3 * k + 1),
+            probability: read(&value, 3 * k),
+            lots: read(&value, 3 * k + 1),
+            lots_squared: read(&value, 3 * k + 2),
+            lot_mark_ticks: read(&companion, 3 * k + 1),
+            lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
         }).collect(),
-        joint: (orders.len() == 2).then(|| (read(&solved.value, 6), read(&solved.value, 7))),
+        joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
+        applied_tilt: response.then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta)),
     })
 }
 
@@ -413,7 +467,7 @@ mod tests {
         let mut start = base();
         start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 0, remaining: 1 });
         let forecast = fill_forecast(&law(lambda, mu, jump), &[(start, 1.0)], &[(0, BID, 1)], seconds,
-            &economics, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+            &economics, 1e-10, 1e-10, false, &mut usize::MAX.clone()).unwrap();
         let c = lambda + mu;
         let decay = (-c * seconds).exp();
         let p = lambda / c * (1.0 - decay);
@@ -439,7 +493,7 @@ mod tests {
         start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 0, remaining: 1 });
         start.core.orders[1] = Some(Order { key: ASK, price_ticks: 101, ahead: 0, remaining: 1 });
         let forecast = fill_forecast(&law(lambda, mu, 0), &[(start, 1.0)], &[(1, ASK, 1), (0, BID, 1)], seconds,
-            &economics, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+            &economics, 1e-10, 1e-10, false, &mut usize::MAX.clone()).unwrap();
         let c = 2.0 * lambda + mu;
         let p = lambda / c * (1.0 - (-c * seconds).exp());
         for order in &forecast.orders {
@@ -479,7 +533,7 @@ mod tests {
             Ok(events)
         }));
         let forecast = fill_forecast(&law, &[(start, 1.0)], &[(0, BID, 1)], seconds,
-            &economics, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+            &economics, 1e-10, 1e-10, false, &mut usize::MAX.clone()).unwrap();
         let truth = (nu / (nu + lambda)).powi(2);
         assert!((forecast.orders[0].probability - truth).abs() < 1e-8, "{} {truth}", forecast.orders[0].probability);
     }
