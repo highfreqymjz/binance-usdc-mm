@@ -1267,6 +1267,9 @@ struct Forecast {
     /// (the base law's): such a label is scored but enters no tilt fit.
     lot_mark_sensitivity: Option<[f64; 2]>,
     applied_tilt: Option<[f64; 2]>,
+    /// The solve's error bound of the probability, lots and lots²
+    /// (`FillForecastMoments::error`).
+    error: f64,
 }
 
 impl Forecast {
@@ -1276,15 +1279,19 @@ impl Forecast {
             lots_squared: moments.lots_squared, lot_mark_ticks: moments.lot_mark_ticks,
             lot_mark_sensitivity: moments.lot_mark_sensitivity,
             applied_tilt: moments.applied_tilt,
+            error: moments.error,
         }
     }
 
     /// Inside the realizable domain of F ∈ {0, …, q}: P ≤ E[F] ≤ qP,
-    /// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the solver's
-    /// span resolution (1e-9, `select::order_fill_forecasts`).
+    /// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the error
+    /// bound e its solve reports per moment (`error`): each side of an
+    /// inequality moves by at most e(1 + q), and E[F]² by 2qe + e², so
+    /// e(2 + 2q + e) covers every one.
     fn realizable(&self, lots: i64) -> bool {
         let q = lots as f64;
-        let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + 1e-9 * (1.0 + q * q);
+        let error = self.error.max(0.0);
+        let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + error * (2.0 + 2.0 * q + error);
         self.lot_mark_ticks.is_finite()
             && self.lot_mark_sensitivity.is_none_or(|response| response.iter().all(|value| value.is_finite()))
             && (-slack..=1.0 + slack).contains(&self.probability)
@@ -2720,13 +2727,16 @@ impl DecisionLabels {
         if let Some(joint) = joint_fill_forecast {
             let valid = if forecasts.len() == 2 {
                 forecasts[0].corrected.zip(forecasts[1].corrected).is_some_and(|(first, second)| {
-                    let slack = 64.0 * f64::EPSILON + 1e-9;
+                    // Rounding, and the error bounds the solves report: of
+                    // the joint moments and of each side's probability.
+                    let rounding = 64.0 * f64::EPSILON;
+                    let (joint_error, sides_error) = (joint.error.max(0.0), first.error.max(0.0) + second.error.max(0.0));
                     let maximum_lots = forecasts[0].lots as f64 * forecasts[1].lots as f64;
                     joint.probability.is_finite() && joint.lots.is_finite()
-                        && joint.probability >= (first.probability + second.probability - 1.0).max(0.0) - slack
-                        && joint.probability <= first.probability.min(second.probability) + slack
-                        && joint.lots + slack * (1.0 + maximum_lots) >= joint.probability
-                        && joint.lots <= maximum_lots * joint.probability + slack * (1.0 + maximum_lots)
+                        && joint.probability >= (first.probability + second.probability - 1.0).max(0.0) - rounding - joint_error - sides_error
+                        && joint.probability <= first.probability.min(second.probability) + rounding + joint_error + sides_error
+                        && joint.lots + rounding * (1.0 + maximum_lots) + 2.0 * joint_error >= joint.probability
+                        && joint.lots <= maximum_lots * joint.probability + (rounding + joint_error) * (1.0 + maximum_lots)
                 })
             } else {
                 false
@@ -3438,7 +3448,7 @@ mod price_label_tests {
 
     fn forecast(lot_mark_ticks: f64, response: Option<[f64; 2]>) -> Forecast {
         Forecast { probability: 0.5, lots: 0.5, lots_squared: 0.5, lot_mark_ticks, lot_mark_sensitivity: response,
-            applied_tilt: response.map(|_| [0.1, -0.1]) }
+            applied_tilt: response.map(|_| [0.1, -0.1]), error: 0.0 }
     }
 
     fn label(state: &State, decided_ns: u64, filled_lots: i64, change: f64, corrected: Forecast) -> DecisionLabel {
