@@ -5311,6 +5311,16 @@ struct Status<'a> {
     last_refusal: Option<&'a str>,
 }
 
+/// The public layer a pass keeps unless refuted (#801 C2): that of the
+/// model the solver last published, which the rebuild decision compares
+/// with whether or not the Core installed it yet; the installed model's
+/// only when nothing was published in this run.
+fn public_base<'a>(
+    published: Option<&'a ExecutionLaw>, installed: Option<&'a ExecutionLaw>,
+) -> Option<&'a mm_core::control::model::PublicServiceLaw> {
+    published.or(installed).and_then(|law| law.service.public.as_ref())
+}
+
 /// The public service layer to publish (#801 C1): the installed layer while
 /// `later`, the accumulated evidence, does not refute it at `confidence`
 /// (`PublicServiceLaw::refuted_by`), else `later`. The evidence keeps
@@ -5600,14 +5610,16 @@ impl ControlSolver {
         let market = revised_market.as_ref().or_else(|| previous_model.map(|model| &model.market));
         // The installed execution law this pass keeps, and what the
         // statistics lack of it.
-        // The public FIFO service layer this pass publishes: the installed
-        // one while the accumulated evidence does not refute it at the
-        // statistical confidence, else the accumulated one (#801 C1). A
-        // closed block alone then rebuilds nothing.
-        let installed_public = market.zip(current.position.as_ref())
-            .and_then(|(market, (_, _, state))| installed_law_in_force(state, market))
-            .and_then(|law| law.service.public.as_ref());
-        let public_service = public_layer(installed_public, public_service, public.statistical_confidence)?;
+        // The public FIFO service layer this pass publishes: the one last
+        // published while the accumulated evidence does not refute it at the
+        // statistical confidence, else the accumulated one (#801 C1, C2). It
+        // is the layer the rebuild decision below compares with (the last
+        // published model, installed or not), so a closed block alone
+        // rebuilds nothing, also while a publication awaits installation.
+        let installed_law = market.zip(current.position.as_ref())
+            .and_then(|(market, (_, _, state))| installed_law_in_force(state, market));
+        let base_public = public_base(previous_model.map(|model| &model.execution), installed_law);
+        let public_service = public_layer(base_public, public_service, public.statistical_confidence)?;
         let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
             let installed = installed_law_in_force(state, market)?;
             Some((installed.clone(), current.execution.missing_from(installed, true)?))
@@ -6182,5 +6194,24 @@ mod public_layer_tests {
         assert!(!in_force.same_command_parameters(&law_with(published)));
         // Nothing installed: the accumulated layer is published.
         assert_eq!(public_layer(None, installed.clone(), 0.99).unwrap(), installed);
+    }
+
+    /// #801 C2: L1 refuted the installed L0 and was published, the Core has
+    /// not installed it yet. A later layer that does not refute L1 (though
+    /// it still refutes L0) keeps L1: the next law compares equal to the
+    /// published one and nothing is rebuilt while installation lags.
+    #[test]
+    fn the_base_is_the_last_published_layer_while_installation_lags() {
+        let l0 = law_with(layer(5.0, 10.0, 10.0));
+        let l1 = layer(20.0, 20.0, 20.0);
+        let published = law_with(l1.clone());
+        let base = public_base(Some(&published), Some(&l0));
+        assert_eq!(base, Some(&l1));
+        let later = layer(30.0, 30.0, 30.0);
+        assert!(l0.service.public.as_ref().unwrap().refuted_by(&later, 0.99).unwrap());
+        let kept = public_layer(base, later, 0.99).unwrap();
+        assert!(published.same_command_parameters(&law_with(kept)));
+        // Nothing published in this run: the installed layer is the base.
+        assert_eq!(public_base(None, Some(&l0)), l0.service.public.as_ref());
     }
 }
