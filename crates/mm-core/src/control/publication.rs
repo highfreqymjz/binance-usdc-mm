@@ -625,6 +625,26 @@ impl ReleasedTable {
         }).collect())
     }
 
+    /// Whether every state of `states` reads an available row of this
+    /// table at `at_ns` (the refresh's coverage, §6.2): a state outside
+    /// the rows, on an unavailable row or a time outside the table is not
+    /// covered.
+    pub(crate) fn covers(&self, at_ns: u64, states: &[(ModelState, f64)]) -> Result<bool> {
+        let reader = match self.reader(at_ns) {
+            Ok(reader) => reader,
+            Err(reason) if reason.starts_with("Unknown") => return Ok(false),
+            Err(reason) => return Err(reason),
+        };
+        for (state, _) in states {
+            match reader.read(std::slice::from_ref(&(*state, 1.0))) {
+                Ok(_) => {}
+                Err(reason) if reason.starts_with("Unknown") => return Ok(false),
+                Err(reason) => return Err(reason),
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
         let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
         let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
@@ -1642,10 +1662,19 @@ pub(crate) struct RefreshCandidate {
 }
 
 impl RefreshEvidence {
-    /// Whether the change can alter a decision: a candidate whose action
-    /// difference may move across zero, or two whose order may swap. B
-    /// moves by at most ‖w'_a − w'_0‖₁·change/2 + other_change (A) plus
-    /// error_change (ε).
+    /// Whether the change can alter the decision (§6.2: no opportunity is
+    /// ignored because the current winner is stable). The decision takes
+    /// the largest positive B among the plans the live checks admit (a
+    /// subset of these candidates: the refresh admits every plan, the live
+    /// decision also passes its risk, quote and request-window gates).
+    /// Each B moves by at most its shift s = ‖w'_a − w'_0‖₁·change/2 +
+    /// other_change (A) + error_change (ε). It may change when:
+    /// - a candidate's B may change sign, |B| ≤ s;
+    /// - two candidates that may both be positive (B + s > 0) may swap,
+    ///   |B₁ − B₂| ≤ s₁ + s₂.
+    ///
+    /// Otherwise the largest positive B of every admitted subset is the
+    /// same plan. Two candidates certainly negative may swap freely.
     pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
         let shift = |candidate: &RefreshCandidate| {
             (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change + candidate.error_change)
@@ -1653,7 +1682,9 @@ impl RefreshEvidence {
         };
         candidates.iter().any(|candidate| candidate.b.abs() <= shift(candidate))
             || candidates.iter().enumerate().any(|(i, first)| {
-                candidates[i + 1..].iter().any(|second| (first.b - second.b).abs() <= shift(first) + shift(second))
+                first.b + shift(first) > 0.0 && candidates[i + 1..].iter().any(|second| {
+                    second.b + shift(second) > 0.0 && (first.b - second.b).abs() <= shift(first) + shift(second)
+                })
             })
     }
 }
@@ -2149,6 +2180,25 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refresh re-solves when the decision of any admitted subset may
+    /// change: a candidate may change sign, or two that may be positive
+    /// may swap. Two certainly negative candidates swapping do not trigger.
+    #[test]
+    fn a_refresh_resolves_only_when_the_decision_may_change() {
+        let evidence = RefreshEvidence { at_ns: 0, value_change: 0.02 };
+        let candidate = |b: f64| RefreshCandidate { b, weight_distance: 1.0, other_change: 0.0, error_change: 0.0 };
+        // shift = 0.01 each.
+        assert!(!evidence.may_change(&[candidate(1.0), candidate(0.5), candidate(-0.5)]));
+        // A positive B near zero may change sign.
+        assert!(evidence.may_change(&[candidate(1.0), candidate(1e-6)]));
+        // Two positive candidates within the shifts of each other may swap,
+        // whether or not they lead (the leader may be refused live).
+        assert!(evidence.may_change(&[candidate(1.0), candidate(0.30), candidate(0.305)]));
+        assert!(evidence.may_change(&[candidate(1.0), candidate(0.985)]));
+        // Two certainly negative candidates swap freely.
+        assert!(!evidence.may_change(&[candidate(-0.50), candidate(-0.505)]));
+    }
     use crate::control::kernel::generator::{ClassKey, Leaf};
     use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).

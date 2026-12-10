@@ -206,6 +206,26 @@ pub struct WalCommit {
 pub struct ReleaseSolve {
     pub(crate) published: Arc<crate::control::publication::PublishedValue>,
     pub(crate) partition: crate::control::condition::ConditionPartition,
+    /// The solver work the whole solve took (every refinement round and
+    /// the final solve, `SolverWork::remaining` before less after): what a
+    /// refresh of it may cost at most.
+    pub(crate) solve_work: usize,
+}
+
+/// How the release in force was refreshed (§6.2), for the run log (A4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefreshOutcome {
+    /// The new law provably changes no decision: the table is reused.
+    Reused,
+    /// The decision may change under the new law: solved anew.
+    MayChange,
+    /// A state this cut's plans reach has no available row: solved anew.
+    CoverageMiss,
+    /// The change is not bounded on the published rows or candidates (or
+    /// the refresh was refused): solved anew.
+    Unbounded,
+    /// The refresh would cost more than the solve it refreshes: solved anew.
+    Capped,
 }
 
 /// A refresh's share of a pass's solver work (`State::release_from_facts`):
@@ -2857,7 +2877,9 @@ impl State {
     /// quadratic variation and Funding under its only admissible policy.
     /// The release in force (`incumbent`) is offered for reuse (§6.2:
     /// `release_from_facts`); returns the solve the continuation's table
-    /// came from (None: the exact settled flat policy, no release).
+    /// came from (None: the exact settled flat policy, no release) and how
+    /// the incumbent was refreshed (None: none was offered or the policy is
+    /// flat).
     #[allow(clippy::too_many_arguments)]
     pub fn local_continuation_from_facts(
         &self, model: &Model, now_ns: u64, through: &crate::control::model::Watermark,
@@ -2865,7 +2887,7 @@ impl State {
         started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
         incumbent: Option<IncumbentRelease<'_>>,
-    ) -> Result<(crate::control::snapshot::LocalContinuation, Option<ReleaseSolve>)> {
+    ) -> Result<(crate::control::snapshot::LocalContinuation, Option<ReleaseSolve>, Option<RefreshOutcome>)> {
         use crate::control::{
             interval::Interval,
             inventory::{InventoryBoundary, InventoryFunding, SolverWork, reserve_solver_buffers},
@@ -3019,7 +3041,7 @@ impl State {
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
             };
-            let (released, fee_schedule_until_ns, solve) = self.release_from_facts(
+            let (released, fee_schedule_until_ns, solve, refresh) = self.release_from_facts(
                 model, &mark, &funding_scope, &constraints, &lattice, now_ns, end, incumbent, &mut work,
             )?;
             // The release's rows are priced on the official fee schedule
@@ -3053,7 +3075,7 @@ impl State {
             continuation.validate()?;
             self.check_official_mark_risk_units(&continuation)?;
             self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
-            return Ok((continuation, Some(solve)));
+            return Ok((continuation, Some(solve), refresh));
         }
         // The exact flat policy has no event transitions and no
         // approximation error.
@@ -3078,7 +3100,7 @@ impl State {
         };
         continuation.validate()?;
         self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
-        Ok((continuation, None))
+        Ok((continuation, None, None))
     }
 
     /// The one value release (#407 A2) at this cut: the frozen model's
@@ -3107,7 +3129,7 @@ impl State {
         lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64,
         incumbent: Option<IncumbentRelease<'_>>,
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>, ReleaseSolve)> {
+    ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>, ReleaseSolve, Option<RefreshOutcome>)> {
         use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference, release};
         let contract = &self.config.contract;
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
@@ -3194,15 +3216,15 @@ impl State {
         // The release in force, reused when the new law provably changes no
         // decision and the table values every state this cut's plans reach
         // (module doc above). Its rows stay resident through this pass.
+        let mut refresh = None;
         if let Some(incumbent) = incumbent {
             work.reserve_memory(usize::try_from(incumbent.solve.published.heap_bytes()).unwrap_or(usize::MAX))?;
-            // The refresh may cost at most what the solve it refreshes took
-            // (`ReleasedPiece::solve_work`), so a failed refresh leaves a
-            // new solve at least the rest of the pass's budget.
-            let allowance = usize::try_from(incumbent.table.reduction_summary().actual_solve_work).unwrap_or(usize::MAX);
-            let mut refresh_work = CappedWork { inner: &mut *work, left: allowance };
+            // The refresh may cost at most what the whole solve it refreshes
+            // took (`ReleaseSolve::solve_work`), so a failed refresh leaves
+            // a new solve at least the rest of the pass's budget.
+            let mut refresh_work = CappedWork { inner: &mut *work, left: incumbent.solve.solve_work };
             let work: &mut dyn crate::control::inventory::SolverWork = &mut refresh_work;
-            let unchanged = (|| -> Result<Option<bool>> {
+            let outcome = (|| -> Result<RefreshOutcome> {
                 let partition = &incumbent.solve.partition;
                 let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
                 let events = law.as_law();
@@ -3231,11 +3253,8 @@ impl State {
                 // an available row; a state outside them needs a new solve
                 // (which adds it as an exposure point).
                 let exposure = decide::exposure(&cut, &old_law, &|_, _| Ok(()), work)?;
-                let reader = incumbent.table.reader(now_ns)?;
-                for (state, _) in &exposure {
-                    if reader.read(std::slice::from_ref(&(*state, 1.0))).is_err() {
-                        return Ok(None);
-                    }
+                if !incumbent.table.covers(now_ns, &exposure)? {
+                    return Ok(RefreshOutcome::CoverageMiss);
                 }
                 // The refresh bounds the value change on the frozen
                 // representatives of the solve; it reads no exposure or
@@ -3248,21 +3267,32 @@ impl State {
                     comparisons: &[],
                 };
                 let Some(evidence) = incumbent.solve.published.refresh_evidence(&inputs, now_ns, work)? else {
-                    return Ok(None);
+                    return Ok(RefreshOutcome::Unbounded);
                 };
                 let Some(candidates) = decide::refresh_candidates(&cut, &old_law, &new_law, incumbent.table, &|_, _| Ok(()), work)? else {
-                    return Ok(None);
+                    return Ok(RefreshOutcome::Unbounded);
                 };
-                Ok(Some(!evidence.may_change(&candidates)))
+                Ok(if evidence.may_change(&candidates) { RefreshOutcome::MayChange } else { RefreshOutcome::Reused })
             })();
-            // Unbounded or refused: solve anew (never a stale table).
-            if let Ok(Some(true)) = unchanged {
-                return Ok((incumbent.table.clone(), fee_schedule_until_ns, incumbent.solve.clone()));
+            // Anything but a bounded unchanged decision solves anew (never a
+            // stale table): out of its allowance, the refresh is Capped; any
+            // other refusal leaves the change Unbounded.
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(reason) if crate::control::inventory::solver_resource_exhausted(&reason) => RefreshOutcome::Capped,
+                Err(_) => RefreshOutcome::Unbounded,
+            };
+            if outcome == RefreshOutcome::Reused {
+                // The reused table is copied into the new continuation.
+                work.reserve_memory(usize::try_from(incumbent.table.heap_bytes()).unwrap_or(usize::MAX))?;
+                return Ok((incumbent.table.clone(), fee_schedule_until_ns, incumbent.solve.clone(), Some(outcome)));
             }
+            refresh = Some(outcome);
         }
         // §4 step 3, residual refinement (`decide::refine_condition_partition`),
         // each candidate's cost measured by wall time.
         let started = std::time::Instant::now();
+        let work_before = work.remaining();
         let (_, selection, leaves, _) = solve(&crate::control::condition::ConditionPartition::coarse(parameters.channels.len()), false, work)?;
         let partition = decide::refine_condition_partition(
             parameters, (selection, leaves, started.elapsed()),
@@ -3277,7 +3307,8 @@ impl State {
         // The new solve is resident beside the one in force until the
         // Learner replaces it.
         work.reserve_memory(usize::try_from(published.heap_bytes()).unwrap_or(usize::MAX))?;
-        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition }))
+        let solve_work = work_before.saturating_sub(work.remaining());
+        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition, solve_work }, refresh))
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved
@@ -3884,6 +3915,27 @@ impl State {
     /// throughput measurement.
     pub fn queue_filter_units_total(&self) -> u64 {
         self.execution.queue_filter_units_total()
+    }
+
+    /// The cold-start throughput probe (`ExecutionBelief::queue_filter_probe`):
+    /// the real book and the real prints received since its last depth
+    /// update (the most recent print alone when none), at `allocation`.
+    /// Reads the state only.
+    pub fn queue_filter_probe(&self, allocation: f64) -> Result<u64> {
+        let units = *self.config.contract.units();
+        let print = |trade: &crate::facts::PublicTrade| {
+            let lots = trade.normal_quantity.map_or(0, |quantity| quantity / units.lot);
+            (trade.receive_ns / 1_000_000, lots, usize::from(trade.side > 0))
+        };
+        let mut prints: Vec<(u64, i64, usize)> = self.public_trade_bridge.trades.iter()
+            .filter(|(_, trade)| trade.receive_ns > self.book.receive_ns)
+            .map(|(_, trade)| print(trade)).collect();
+        if prints.is_empty()
+            && let Some(trade) = &self.last_public_trade
+        {
+            prints.push(print(trade));
+        }
+        crate::control::execution::ExecutionBelief::queue_filter_probe(&self.book, units.lot, &prints, allocation)
     }
 
     fn refresh_execution(&mut self) -> Result<()> {

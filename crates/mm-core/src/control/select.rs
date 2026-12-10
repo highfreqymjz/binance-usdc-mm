@@ -1374,7 +1374,7 @@ mod tests {
             order_id, generation: 1, side, price_ticks, remaining_lots,
             queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: None,
             queue_ahead: Some(QueueBelief::point(ahead)), queue_track: None, queue_entry: None, amend_entry: None,
-            queue_entering: false, filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
+            queue_entering: false, filter_refusals: Default::default(), filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
         }
     }
 
@@ -1536,6 +1536,31 @@ mod tests {
     /// bid alone .0019, an ask alone .00105, both .00395 (Q − Q(Wait) =
     /// .0018, .00095, .00375 after the requests). Production chooses both
     /// sides; ties among equal-valued prices go to the first legal one.
+    /// The refresh's coverage (`ReleasedTable::covers`): every state the
+    /// cut's plans reach reads a row of a release built on them; a state
+    /// holding 5 lots, outside its rows, does not.
+    #[test]
+    fn coverage_reads_the_released_rows() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
+        let mut work = usize::MAX;
+        let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
+        assert!(!exposure.is_empty());
+        assert!(table.covers(0, &exposure).unwrap());
+        let mut far = exposure[0].0;
+        far.core.inventory = 5;
+        assert!(!table.covers(0, &[(far, 1.0)]).unwrap());
+    }
+
     #[test]
     fn positive_opportunity_quotes_both_sides() {
         let venue = venue(100, 103, &[(100, 4), (103, 4)]);

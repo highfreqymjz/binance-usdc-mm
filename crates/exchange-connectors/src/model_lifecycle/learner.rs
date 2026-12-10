@@ -5416,9 +5416,18 @@ pub(super) struct ControlSolver {
     /// to the next solve, which reuses the table unrecomputed when the new
     /// law provably changes no decision. Its rows stay resident while held.
     release_solve: Option<(String, mm_core::engine::ReleaseSolve)>,
+    /// How the last solve refreshed the release in force (§6.2), for the
+    /// host's run log (`take_release_refresh`).
+    release_refresh: Option<mm_core::engine::RefreshOutcome>,
 }
 
 impl ControlSolver {
+    /// How the last solve refreshed the release in force (reused, or why
+    /// it solved anew), once, for the host's run log.
+    pub(super) fn take_release_refresh(&mut self) -> Option<mm_core::engine::RefreshOutcome> {
+        self.release_refresh.take()
+    }
+
     /// The lots the disposal depth law must track for the funded
     /// continuation this solve built, for the host to apply to the
     /// observing statistics (`LearnerState::require_exit_depth`).
@@ -5872,15 +5881,18 @@ impl ControlSolver {
                         .ok_or_else(|| "operating constraint prices have no committed evidence".to_string()),
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                 };
-                let (continuation, solve) = state.local_continuation_from_facts(
+                let (continuation, solve, refresh) = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
                     incumbent,
                 )?;
 
-                Ok((Arc::new(continuation), solve))
+                Ok((Arc::new(continuation), solve, refresh))
             })).transpose();
             let (continuation, fresh_solve) = match continuation {
-                Ok(Some((continuation, solve))) => (Ok(Some(continuation)), solve),
+                Ok(Some((continuation, solve, refresh))) => {
+                    self.release_refresh = refresh;
+                    (Ok(Some(continuation)), solve)
+                }
                 Ok(None) => (Ok(None), None),
                 Err(reason) => (Err(reason), None),
             };
