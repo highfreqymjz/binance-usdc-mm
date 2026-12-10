@@ -11180,7 +11180,8 @@ impl Engine {
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(sequence)
     }
-    /// Prepare the in-memory attempt and queue its audit in WAL order.
+    /// Prepare the in-memory attempt and queue its audit in WAL order; returns
+    /// the Attempt's WAL sequence (the identity a ws-fapi write carries).
     /// The durable Prepare retains the order obligation if this tail is
     /// lost. Restart requires venue reconciliation before adding risk.
     pub fn stage_cancel_attempt(
@@ -11188,16 +11189,16 @@ impl Engine {
         command_id: u64,
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let intent = self.state.commands.get(&command_id).ok_or("missing cancel intent")?;
         self.state.check_cancel_intent(intent, now_ns)?;
-        self.commit_from(Event::Attempt {
+        let sequence = self.commit_from(Event::Attempt {
             command_id,
             now_ns,
             accounting_time,
         }, None, CommitMode::CancelAudit)?;
         self.taken_commands = self.taken_commands.saturating_add(1);
-        Ok(())
+        Ok(sequence)
     }
 
     pub fn command_attempt_durable(&mut self, sequence: u64) -> Result<bool> {

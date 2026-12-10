@@ -133,6 +133,11 @@ pub struct Driver {
     term: u64,
     credentials: Credentials,
     client: Client,
+    /// The one ordinary command connection (ws-fapi, `command_link`): the
+    /// only path of a post, an amendment or an economic cancel. None until
+    /// the daemon connects it; ordinary commands are not admitted without
+    /// it. Protection never uses it.
+    commands: Option<std::sync::Arc<dyn crate::command_link::CommandSender>>,
     clock: Clock,
     last_renew: Instant,
     maximum_bytes: usize,
@@ -318,6 +323,7 @@ impl Driver {
             backoff: RecoveryBackoff::default(),
             reads: crate::service::AsyncReads::with_capacity(RECOVERY_READS_IN_FLIGHT),
             protection: crate::service::AsyncReads::default(),
+            commands: None,
             dispatch: None,
             send_trace: None,
             dispatch_paused: false,
@@ -349,6 +355,10 @@ impl Driver {
     }
     pub(crate) fn set_waker(&mut self, waker: crate::wake::Waker) {
         self.waker = Some(waker);
+    }
+    /// The ordinary command connection (`command_link::CommandSender`).
+    pub(crate) fn set_command_sender(&mut self, commands: std::sync::Arc<dyn crate::command_link::CommandSender>) {
+        self.commands = Some(commands);
     }
     fn note_recovery(&mut self, engine: &Engine, reason: crate::runlog::Reason) {
         use crate::runlog::{Category, Event};
@@ -823,6 +833,7 @@ impl Driver {
                 self.watchdog.clone(),
                 self.dispatch_paused,
                 self.waker.clone(),
+                None,
             ) {
                 Ok(mut dispatch) => {
                     dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
@@ -1727,6 +1738,7 @@ impl Driver {
                     self.watchdog.clone(),
                     self.dispatch_paused,
                     self.waker.clone(),
+                self.commands.as_ref(),
                 ) {
                     Ok(mut dispatch) => {
                         dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));

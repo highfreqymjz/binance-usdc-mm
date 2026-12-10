@@ -174,6 +174,7 @@ pub mod binance_request_load;
 pub mod watchdog;
 
 pub mod broker;
+pub(crate) mod command_link;
 
 
 /// The Trader's model lifecycle: install the model and control snapshot the
