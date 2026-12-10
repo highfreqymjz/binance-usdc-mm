@@ -623,15 +623,6 @@ pub(crate) fn evaluate_with(segment: &Segment<'_>, memo: &mut ReductionMemo, wor
     Ok(values)
 }
 
-/// Row-major economic moments on one frozen conditional chain. All columns
-/// use the same recurrence, available subsystem, kernel and tail moments.
-pub(super) fn evaluate_moments(
-    segment: &Segment<'_>, rewards: &[Vec<f64>], work: &mut dyn SolverWork,
-) -> Result<Vec<CenteredValues>> {
-    let checked = check_segment(segment, Some(rewards))?;
-    evaluate_columns(segment, checked, Some(rewards), work)
-}
-
 /// A validated segment: its column count and the workspace item count
 /// reserved before any solver allocation.
 pub(super) struct Checked {
