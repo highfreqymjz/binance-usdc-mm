@@ -59,8 +59,9 @@ pub struct Report {
     pub opening_marked_position_18: i128,
     pub closing_marked_position_18: i128,
     pub trading_wealth_change_18: i128,
-    /// Observed log growth on fully settled, capital-flow-free periods.
-    /// Absent if any required endpoint wealth is unresolved or nonpositive.
+    /// Observed log growth on a fully settled period, chain-linked across
+    /// independently valued capital flows. Absent if any segment is unresolved
+    /// or any required wealth is nonpositive.
     pub settled_log_wealth_growth: Option<mm_core::control::interval::Interval>,
     /// Each cut's ledger against the venue account read at it, item by
     /// item (cash; position value and equity once the account health of
@@ -164,6 +165,12 @@ pub struct CommandTotals {
     pub unresolved_commands: usize,
 }
 
+fn log_growth_between(opening: i128, closing: i128) -> Result<mm_core::control::interval::Interval> {
+    use mm_core::control::reward::{booked_money, log_wealth_transition};
+    let change = closing.checked_sub(opening).ok_or("log wealth change overflow")?;
+    log_wealth_transition(booked_money(opening)?, booked_money(change)?).map(|(_, growth)| growth)
+}
+
 /// Read the fixed operating period from a verified Core checkpoint.
 pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Report> {
     let checkpoint = mm_core::checkpoint::load(checkpoint)?;
@@ -219,6 +226,11 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let mut capital_receipts = 0usize;
     let mut external_capital_18 = 0i128;
     let mut unresolved = Vec::new();
+    let equity_at = |cut: &mm_core::engine::OperatingOpening| {
+        cut.venue.equity.as_ref()?;
+        cut.venue.ledger_cash_18.checked_add(cut.marked_position_18)
+    };
+    let mut growth = equity_at(opening).map(|equity| (equity, mm_core::control::interval::Interval::point(0.0)));
     // Liquidity metadata can arrive after the first booking.
     let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>)>::new();
     // Per trade, its booked execution cash and fees, for the command rows.
@@ -249,6 +261,15 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
             if booked_trade_metadata.insert(trade.trade_id, (trade.notional_atoms, trade.maker)).is_some() {
                 return Err("operating ledger contains a duplicate initial trade booking".into());
             }
+        }
+        if batch.cash.iter().any(|booking| booking.capital) {
+            growth = growth.zip(batch.capital_boundary).and_then(|((base, accumulated), boundary)| {
+                if boundary.after_18 <= 0 {
+                    return None;
+                }
+                let segment = log_growth_between(base, boundary.before_18).ok()?;
+                Some((boundary.after_18, accumulated.add(segment).ok()?))
+            });
         }
         for booking in &batch.cash {
             if booking.capital {
@@ -304,17 +325,10 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     } else {
         0.0
     };
-    let settled_log_wealth_growth = if capital_receipts == 0 && closing.position == 0 {
-        let opening_wealth = opening.venue.ledger_cash_18.checked_add(opening.marked_position_18)
-            .ok_or("opening equity overflow")?;
-        if opening.venue.equity.is_some() && closing.venue.equity.is_some() {
-            let scale = mm_core::control::reward::booked_money;
-            mm_core::control::reward::log_wealth_transition(
-                scale(opening_wealth)?, scale(period.trading_wealth_change_18)?,
-            ).ok().map(|(_, growth)| growth)
-        } else {
-            None
-        }
+    let settled_log_wealth_growth = if closing.position == 0 {
+        growth.zip(equity_at(closing)).and_then(|((base, accumulated), final_equity)| {
+            accumulated.add(log_growth_between(base, final_equity).ok()?).ok()
+        })
     } else {
         None
     };
@@ -595,6 +609,7 @@ mod tests {
         state.operating_ledger.disposal_settlement = state.operating_ledger.closing.clone();
         state.operating_ledger.bookings.insert(3, BookingBatch {
             receive_ns: 1_500_000_000,
+            capital_boundary: None,
             trades: Vec::new(),
             cash: vec![CashBooking {
                 identity: "test-cash".into(), amount_18: 12, capital: false, reported_income_ms: None,
@@ -617,6 +632,33 @@ mod tests {
             assert_eq!(report.exact_trading_cash_change_18, 12);
             assert_eq!(report.recomputed_trading_cash_change_18, 12);
             assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 4));
+            use mm_core::engine::VenueEquity;
+            use mm_core::operating_ledger::CapitalBoundary;
+            let receipt = |margin_balance_18| VenueEquity {
+                observed_ns: 0, margin_balance_18, venue_mark_price: 101,
+                position_value_residual_18: 0, equity_residual_18: 0,
+            };
+            state.operating_opening.as_mut().unwrap().venue.equity = Some(receipt(100));
+            let closing = state.operating_ledger.closing.as_mut().unwrap();
+            closing.venue.ledger_cash_18 = 212;
+            closing.venue.venue_cash_18 = 212;
+            closing.venue.equity = Some(receipt(212));
+            state.operating_ledger.bookings.insert(3, BookingBatch {
+                receive_ns: 1_500_000_000,
+                trades: Vec::new(),
+                cash: vec![
+                    CashBooking { identity: "before-capital".into(), amount_18: 10, capital: false, reported_income_ms: None },
+                    CashBooking { identity: "deposit".into(), amount_18: 100, capital: true, reported_income_ms: None },
+                    CashBooking { identity: "after-capital".into(), amount_18: 2, capital: false, reported_income_ms: None },
+                ],
+                // Synthetic fixture: the deposit's exact boundary is known.
+                capital_boundary: Some(CapitalBoundary { before_18: 110, after_18: 210 }),
+            });
+            write(&state)?;
+            let report = run(&file, &binding)?;
+            assert_eq!(report.booked_external_capital_18, 100);
+            let growth = 0.1_f64.ln_1p() + (2.0_f64 / 210.0).ln_1p();
+            assert!(report.settled_log_wealth_growth.unwrap().contains(growth));
             let mut other = binding.clone();
             other.contract.identity.instrument = "OTHERUSDC".into();
             assert!(run(&file, &other).is_err());

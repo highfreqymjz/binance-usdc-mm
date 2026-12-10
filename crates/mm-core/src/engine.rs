@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 201;
+pub const STATE_VERSION: u32 = 202;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -2487,6 +2487,9 @@ impl State {
                     return Err("Unknown: operating equity needs current reconciled private evidence".into());
                 }
                 let decimals = self.config.contract.money_decimals;
+                if self.ledger.position != 0 && self.current_official_mark().is_none() {
+                    return Err("Unknown: operating equity needs a current Official Mark".into());
+                }
                 let equity = self.marked(health)?.equity;
                 Some(equity as f64 / 10_f64.powi(i32::from(decimals)))
             }

@@ -451,7 +451,7 @@ pub(crate) fn reduction_marks(
         // cost).
         law.sweep(1 - side, lots)?.into_iter().map(|outcome| {
             let mut changes = vec![Change::Reduction {
-                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: Interval::point(outcome.cost_ticks),
+                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
             }];
             take_touch(outcome.filled_lots, &mut changes);
             mark(outcome.probability, changes)
@@ -1807,7 +1807,12 @@ pub(crate) mod tests {
         let law = crate::control::model::DisposalDepthLaw {
             tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
             sides: [Some(crate::control::model::DisposalDepthSide {
-                probability: vec![0.2, 0.3, 0.5], covered: vec![0.0, 0.8, 1.5], partial: vec![0.0, 0.3, 1.5],
+                probability: vec![0.2, 0.3, 0.5],
+                cost_support: crate::control::model::SweepCostSupport {
+                    covered: vec![None, Some(Interval::point(1.0)), Some(Interval::point(3.0))],
+                    partial: vec![None, Some(Interval::point(1.0)), None],
+                    maximum_request_lots: 2,
+                },
             }), None],
         };
         let (mut state, _) = selling(2, 9, 2, 0);
@@ -1944,7 +1949,12 @@ pub(crate) mod tests {
         crate::control::model::DisposalDepthLaw {
             tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
             sides: [Some(crate::control::model::DisposalDepthSide {
-                probability: vec![0.2, 0.3, 0.5], covered: vec![0.0, 0.8, 1.5], partial: vec![0.0, 0.3, 1.5],
+                probability: vec![0.2, 0.3, 0.5],
+                cost_support: crate::control::model::SweepCostSupport {
+                    covered: vec![None, Some(Interval::point(1.0)), Some(Interval::point(3.0))],
+                    partial: vec![None, Some(Interval::point(1.0)), None],
+                    maximum_request_lots: 2,
+                },
             }), None],
         }
     }
