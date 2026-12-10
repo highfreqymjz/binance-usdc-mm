@@ -852,7 +852,7 @@ impl ProductionLaw<'_> {
         Ok(())
     }
 
-    fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+    fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
         for side in 0..2 {
             let Some(command) = state.core.pending[side] else { continue };
             // A reduction lives in its own slot (`reduction`).
@@ -905,13 +905,13 @@ impl ProductionLaw<'_> {
                     (0, CommandKind::Post | CommandKind::Amend { .. }) => {
                         let mut phases = state.phase;
                         phases[side] = 0;
-                        events.push(PredictedEvent { rate, marks: vec![JointMark {
-                            probability: 1.0,
-                            changes: installation(&state.core, side, command, self.tick_atoms)?,
-                            condition: state.core.market,
-                            phase: Some(phases),
-                            observed: true,
-                        }] });
+                        // The level the generation joins behind the best is
+                        // a law where the model state does not follow it.
+                        let law = installation(&state.core, side, command, self.tick_atoms, self.queue, work)?;
+                        let marks = law.into_iter().map(|(changes, probability)| JointMark {
+                            probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
+                        }).collect();
+                        events.push(PredictedEvent { rate, marks });
                         continue;
                     }
                     _ => unreachable!(),
@@ -940,15 +940,23 @@ impl ProductionLaw<'_> {
 }
 
 /// The changes of a new generation's installation (an applied Post or
-/// Amend, final design §3: "新单真正生效时由条件可见同价队列…确定起始信念"):
-/// at the side's best price it joins behind every external lot displayed
-/// there (FIFO, the amended generation loses priority); strictly better
-/// than the best it becomes the best with nothing ahead (the public best
-/// moves to it, its external level is empty); behind the best the level it
-/// joins is not a coordinate of the model state: Unknown.
+/// Amend, final design §3: "新单真正生效时由条件可见同价队列…确定起始信念"),
+/// as a law of change lists (probabilities summing to one): at the side's
+/// best price it joins behind every external lot displayed there (FIFO,
+/// the amended generation loses priority); strictly better than the best
+/// it becomes the best with nothing ahead (the public best moves to it,
+/// its external level is empty); behind the best it joins behind the
+/// external lots of the level at its price: the level the model state
+/// follows there (`own_level`, evolved while the order was in flight),
+/// else, under `depth` (the depth queue law), the invariant law of that
+/// distance's level (`untracked_level`), each atom setting the followed
+/// level. Without either the level is not a coordinate of the model
+/// state: Unknown. The live stage passes no depth law: a plan's level
+/// there is read from the cut's covered book (`pipeline::track_own_levels`).
 pub(crate) fn installation(
     core: &super::joint_fill::State, side: usize, command: super::joint_fill::PendingCommand, tick_atoms: i64,
-) -> Result<Vec<Change>> {
+    depth: Option<&crate::control::model::QueueRemovalLaw>, work: &mut dyn SolverWork,
+) -> Result<Vec<(Vec<Change>, f64)>> {
     let requested = command.replacement.ok_or("installation lacks its requested order")?;
     let bbo = core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an installation")?;
     if tick_atoms <= 0 || bbo.iter().any(|atoms| atoms % tick_atoms != 0) {
@@ -961,7 +969,7 @@ pub(crate) fn installation(
     let better = if side == 0 { price > best[0] } else { price < best[1] };
     if price == best[side] {
         let ahead = core.touch_lots[side].ok_or("Unknown: the displayed best level is not tracked")?;
-        Ok(vec![resolve(ahead)])
+        Ok(vec![(vec![resolve(ahead)], 1.0)])
     } else if better {
         let crosses = if side == 0 { price >= best[1] } else { price <= best[0] };
         if crosses {
@@ -969,20 +977,111 @@ pub(crate) fn installation(
         }
         let mut next = best;
         next[side] = price;
-        Ok(vec![
+        Ok(vec![(vec![
             Change::EconomicBbo(Some(next.map(|ticks| ticks * tick_atoms))),
             Change::LevelSet { side, lots: 0 },
             resolve(0),
-        ])
-    } else {
+        ], 1.0)])
+    } else if let Some(level) = core.own_level[side].filter(|level| level.price_ticks == price) {
         // Behind the best: the new generation joins behind the external
         // lots the own level has come to display while the order was in
         // flight (§3: the start belief from the visible same-price queue
         // and its evolution in flight, not the cut's depth).
-        let level = core.own_level[side].filter(|level| level.price_ticks == price)
-            .ok_or("Unknown: the displayed level behind the best is not in the model state")?;
-        Ok(vec![resolve(level.lots)])
+        Ok(vec![(vec![resolve(level.lots)], 1.0)])
+    } else {
+        let queue = depth.ok_or("Unknown: the displayed level behind the best is not in the model state")?;
+        let distance = u64::try_from(if side == 0 { best[0] - price } else { price - best[1] })
+            .map_err(|_| "an installation behind the best has no distance")?;
+        let law = untracked_level(queue, side, distance, work)?;
+        crate::control::inventory::reserve_solver_items::<(Vec<Change>, f64)>(work, law.len())?;
+        crate::control::inventory::reserve_solver_items::<Change>(work, 2 * law.len())?;
+        // The generation's Resolve makes its price the own price; the level
+        // it joins is followed from then on.
+        Ok(law.into_iter().map(|(lots, probability)| (vec![
+            resolve(lots),
+            Change::OwnLevelSet { side, level: Some(super::joint_fill::OwnLevel { price_ticks: price, lots }) },
+        ], probability)).collect())
     }
+}
+
+/// The law of the external lots displayed at the level `distance` ticks
+/// behind the best on `side` where the model state does not follow it
+/// (final design A0/A1/A2/A6: the deep levels' conditional support of a
+/// future reference; A2 reference reactions at depth). The level's own
+/// law is the depth law of its distance (`QueueRemovalLaw::depth_rates`,
+/// the one `own_levels` evolves a followed level by): external lots join at
+/// α_d per second and each leaves at κ_d per second, an immigration–death
+/// chain whose invariant law is Poisson(α_d/κ_d) (a point at 0 without
+/// additions). With nothing of the level observed, it is taken at that
+/// invariant law — a declared hypothesis, as the disposal depth law's
+/// independence of the cut's book is: the level is independent of the
+/// followed state. The law is invariant under the level's own evolution,
+/// so it is also the law at the effect of an order sent while the level
+/// was not followed. Unknown at a distance without depth exposure
+/// (`depth_rates`) or whose lots join and never leave (no invariant law):
+/// no depth is made up.
+///
+/// The atoms cover the Poisson law from its mode down and up until the
+/// mass left on each side is at most the unit roundoff u of the law's unit
+/// total (rigorous geometric tail bounds: below k ≤ x, P(N < k) ≤
+/// p_{k−1}/(1 − (k−1)/x); above k ≥ x, P(N > k) ≤ p_{k+1}/(1 − x/(k+2))),
+/// then normalized: the law moves by at most 2u in total variation, the
+/// numerical precision of a normalized mark law (the generator's
+/// normalization check), not a truncation of modelled mass.
+pub(crate) fn untracked_level(
+    queue: &crate::control::model::QueueRemovalLaw, side: usize, distance: u64, work: &mut dyn SolverWork,
+) -> Result<Vec<(u64, f64)>> {
+    let (removal, addition) = queue.depth_rates(side, distance)?;
+    if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
+        return Err("depth level rates are not rates".into());
+    }
+    if addition == 0.0 {
+        return Ok(vec![(0, 1.0)]);
+    }
+    if removal == 0.0 {
+        return Err("Unknown: lots join the level this far behind the best and none leaves: no invariant law".into());
+    }
+    let mean = addition / removal;
+    // Lot indices stay exact in f64.
+    if !(mean.is_finite() && mean < (1u64 << 52) as f64) {
+        return Err("Unknown: the invariant depth level law is beyond the lot range".into());
+    }
+    let pmf = |k: u64| crate::control::value::poisson_pmf(k, mean).0;
+    let mode = mean.floor() as u64;
+    let mut low = mode;
+    while low > 0 {
+        work.charge(1)?;
+        let below = low - 1;
+        // P(N ≤ below) ≤ p_below / (1 − below/x), below < x.
+        if pmf(below) / (1.0 - below as f64 / mean) <= f64::EPSILON {
+            break;
+        }
+        low = below;
+    }
+    let mut high = mode;
+    loop {
+        work.charge(1)?;
+        let above = high.checked_add(1).ok_or("depth level law index overflow")?;
+        // P(N ≥ above) ≤ p_above / (1 − x/(above + 1)), above + 1 > x.
+        if pmf(above) / (1.0 - mean / (above + 1) as f64) <= f64::EPSILON {
+            break;
+        }
+        high = above;
+    }
+    let count = usize::try_from(high - low + 1).map_err(|_| "depth level law size overflow")?;
+    crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, count)?;
+    let mut law = Vec::new();
+    law.try_reserve_exact(count)
+        .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: depth level law"))?;
+    law.extend((low..=high).map(|lots| (lots, pmf(lots))).filter(|(_, probability)| *probability > 0.0));
+    let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+    if !(total > 0.0) {
+        return Err("Unknown: the invariant depth level law has no representable mass".into());
+    }
+    for (_, probability) in &mut law {
+        *probability /= total;
+    }
+    Ok(law)
 }
 
 impl ProductionLaw<'_> {
@@ -1379,7 +1478,7 @@ impl EventLaw for ProductionLaw<'_> {
             let bbo = state.core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an Official Mark update")?;
             out.push(law.event(bbo, state.core.market)?);
         }
-        self.commands(state, out)?;
+        self.commands(state, out, work)?;
         self.reduction(state, out, work)?;
         self.reports(state, out)?;
         // Every mark's displayed levels and fill reports, completed in place.
@@ -1404,7 +1503,7 @@ impl EventLaw for ProductionLaw<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn mark(probability: f64, lots: u64, observed: bool) -> JointMark {
@@ -1759,5 +1858,100 @@ mod tests {
         assert!(error.starts_with("Unknown"), "{error}");
         let error = reduction_marks(&state, Some(&depth_law()), None, 1, Some(&report()), &mut usize::MAX.clone()).err();
         assert!(error.is_none_or(|error| error.starts_with("Unknown")));
+    }
+
+    /// A queue law whose depth evidence is `depth` (entry d − 1: d ticks
+    /// behind the best, both sides alike).
+    pub(crate) fn queue_with_depth(depth: Vec<crate::control::model::DepthLevelEvidence>) -> crate::control::model::QueueRemovalLaw {
+        use crate::control::model::{CalibrationInformation, QueueRemovalEvidence, QueueRemovalLaw};
+        QueueRemovalLaw {
+            per_lot_second: [0.01; 2],
+            ahead_odds: 1.0,
+            evidence: QueueRemovalEvidence {
+                entry_cohorts: std::sync::Arc::from(Vec::new()),
+                removed_lots: [10.0; 2], lot_seconds: [1000.0; 2], added_lots: [10.0; 2], level_seconds: [1000.0; 2],
+                depth,
+                reached_generations: 0, unreached_generations: 0, informative_generations: 0,
+                odds_score: 0.0, odds_information: 0.0,
+                information: CalibrationInformation {
+                    prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0, forgetting_per_second: 0.0, labels: 0,
+                },
+            },
+        }
+    }
+
+    /// 1 tick behind the best: lots join at 4/s and each leaves at 2/s, the
+    /// invariant law Poisson(2); 2 ticks behind: never followed.
+    pub(crate) fn poisson_two_at_one_tick() -> crate::control::model::QueueRemovalLaw {
+        use crate::control::model::DepthLevelEvidence;
+        queue_with_depth(vec![
+            DepthLevelEvidence { removed_lots: [200.0; 2], lot_seconds: [100.0; 2], added_lots: [400.0; 2], level_seconds: [100.0; 2] },
+            DepthLevelEvidence::default(),
+        ])
+    }
+
+    /// A2 reference reactions at depth: an order a model reaction sent
+    /// behind the best, to a level the model state does not follow, joins
+    /// that distance's invariant level law at its effect — every atom
+    /// installs the generation behind the level's lots and follows the
+    /// level — so the reaction's successor rows are built and valued. A
+    /// distance without depth exposure, or the live stage (no depth law:
+    /// the cut's covered book is read instead), stays Unknown: no depth is
+    /// made up.
+    #[test]
+    fn an_unfollowed_deep_installation_joins_the_invariant_level_law() {
+        let queue = poisson_two_at_one_tick();
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let post = |price_ticks| PendingCommand {
+            id: 7, kind: CommandKind::Post, key: crate::joint::control::OrderKey { id: 9, generation: 0 },
+            replacement: Some(RequestedOrder { price_ticks, lots: 3 }),
+        };
+        let work = &mut usize::MAX.clone();
+        let law = installation(&state.core, 0, post(99), 1, Some(&queue), work).unwrap();
+        let total: f64 = law.iter().map(|(_, probability)| probability).sum();
+        assert!((total - 1.0).abs() < 1e-15);
+        let mean: f64 = law.iter().map(|(changes, probability)| match changes[..] {
+            [Change::Resolve { effect: Effect::Replace(order), .. }, Change::OwnLevelSet { level: Some(level), .. }] => {
+                assert_eq!((order.ahead, level.price_ticks), (level.lots, 99));
+                order.ahead as f64 * probability
+            }
+            _ => panic!("not an installation behind a followed level: {changes:?}"),
+        }).sum();
+        assert!((mean - 2.0).abs() < 1e-12, "{mean}");
+        // Poisson(2): P(0) = e^−2.
+        assert!(law.iter().any(|(changes, probability)| {
+            matches!(changes[0], Change::Resolve { effect: Effect::Replace(order), .. } if order.ahead == 0)
+                && (probability - (-2.0_f64).exp()).abs() < 1e-15
+        }));
+        // The atoms apply in order: the generation rests behind the lots,
+        // which the state now follows at its price.
+        for (changes, _) in &law {
+            let mut core = state.core;
+            core.apply_change([0; 2], Change::Send { side: 0, command: post(99) }).unwrap();
+            for &change in changes {
+                core.apply_change([0; 2], change).unwrap();
+            }
+            let order = core.orders[0].unwrap();
+            assert_eq!(core.own_level[0].map(|level| (level.price_ticks, level.lots)), Some((99, order.ahead)));
+        }
+        // Two ticks behind: no depth exposure there.
+        let error = installation(&state.core, 0, post(98), 1, Some(&queue), work).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
+        // The live stage passes no depth law.
+        let error = installation(&state.core, 0, post(99), 1, None, work).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
+        // A followed level is read as it is: one certain atom.
+        state.core.own_level[0] = Some(joint_fill::OwnLevel { price_ticks: 99, lots: 6 });
+        let law = installation(&state.core, 0, post(99), 1, Some(&queue), work).unwrap();
+        assert_eq!(law.len(), 1);
+        assert!(matches!(law[0].0[..], [Change::Resolve { effect: Effect::Replace(order), .. }] if order.ahead == 6));
+        // Lots that join and never leave have no invariant law.
+        let stuck = queue_with_depth(vec![crate::control::model::DepthLevelEvidence {
+            removed_lots: [0.0; 2], lot_seconds: [100.0; 2], added_lots: [400.0; 2], level_seconds: [100.0; 2],
+        }]);
+        state.core.own_level[0] = None;
+        let error = installation(&state.core, 0, post(99), 1, Some(&stuck), work).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
     }
 }

@@ -538,7 +538,8 @@ impl OwnClock {
 /// operation is settled within s of its decision cut: answered by the
 /// venue within the request timeout T (the actual HTTP timeout of the
 /// order-entry client), or, past it, settled by a query of the order by
-/// its identity (final design §11, §16.3). An abandoned observation keeps
+/// its identity (final design §3 命令, R4 最终收尾 A0/A4: 已发未决命令先按
+/// 身份查证). An abandoned observation keeps
 /// unresolved mass in R. The unknown obligation is carried until settled.
 ///
 /// Base law (final design §6, cold start): the observed response clock of
@@ -608,8 +609,8 @@ pub(super) struct CommandCalibration {
     post_rejection: Information,
     /// Sent Posts the Core gave up without a definitive answer. The Core
     /// gives up only commands never sent (Waiting, Prepared): a sent one is
-    /// carried as Unknown until a query settles it (final design §11,
-    /// §16.3), so the answered Posts are every sent Post and their share is
+    /// carried as Unknown until a query settles it (final design §3 命令,
+    /// R4 最终收尾 A0/A4), so the answered Posts are every sent Post and their share is
     /// the share of a new Post. One such record would break that, and the
     /// rejection share is then Unknown (its outcome is not observed).
     posts_unanswered_after_attempt: u64,
@@ -667,6 +668,18 @@ const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
     "admission) and -1021/-1102/-1111 (defects of the request) refuse with the order left in the book ",
     "(outcome::BINANCE_REQUEST_REFUSED); -2011/-2013 are terminal; every other code leaves the command unknown, ",
     "and no decision is made until a query settles it; ends with the first refused Cancel observed",
+);
+/// What the window labels a step ended by an own command rest on (final
+/// design §1 A6 cancel censoring).
+const OWN_ACTION_CENSORING: &str = concat!(
+    "a step whose exposure an own command ended before its endpoint is cut at that command's effect, not its ",
+    "send (truncated_by_own_action; unordered_command_effect when the effect cannot be ordered against the step, ",
+    "awaiting_command_effect while it is pending), and is not scored: the frozen forecast is of the whole step, so ",
+    "no zero fill and no shortened label is recorded for it. The calibrations therefore rest on the steps the policy ",
+    "left to their endpoint; that is unbiased only if, given the frozen forecast state, the own cancellation is ",
+    "ignorable for the potential fill. The data cannot identify this: a deterministic cancel leaves no support for ",
+    "the continued exposure it ended, so the counterfactual of keeping the order is not estimated and the counts ",
+    "of excluded steps are reported beside it",
 );
 const OUTCOME_HYPOTHESIS: &str =
     "the answer's outcome (applied, rejected, terminated) has the same share at every answer time";
@@ -3204,6 +3217,7 @@ impl DecisionLabels {
             price_tilt: self.price.status(),
             service: self.service.status(queue_forgetting),
             queue_forgetting: queue_forgetting.status(),
+            own_action_censoring: OWN_ACTION_CENSORING,
         }
     }
 }
@@ -3321,6 +3335,8 @@ pub(super) struct DecisionLabelStatus<'a> {
     service: super::service::ServiceStatus,
     /// The queue block's candidate η and split (removal odds and service).
     queue_forgetting: mm_core::learning::ForgettingStatus,
+    /// What the steps ended by own commands rest on (`OWN_ACTION_CENSORING`).
+    own_action_censoring: &'static str,
 }
 
 #[cfg(test)]

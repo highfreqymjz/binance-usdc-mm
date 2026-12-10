@@ -7,7 +7,11 @@ use mm_core::control::interval::Interval;
 use mm_core::control::mark_risk::MarkReceiptPair;
 use mm_core::control::model::MarketLaw;
 
-const COORDINATES: usize = 5;
+/// The market law's features: the intercept and its covariates.
+const FEATURES: usize = mm_core::control::model::MARKET_COVARIATES + 1;
+/// The features and log(1 + bid/ask trade rates).
+const COORDINATES: usize = mm_core::control::mark_risk::MARK_COORDINATES;
+const _: () = assert!(COORDINATES == FEATURES + 2);
 const RESPONSES: usize = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -98,13 +102,12 @@ impl ConditionalMoments {
     /// identified intercept (no observed row) there is no law. With the
     /// intercept alone the law is the renewal estimate ΣdM²/Σdt of the local
     /// variance rate: an estimate, not a bound.
-    fn identified(&self, reference_disabled: bool) -> Option<([bool; COORDINATES], [[f64; RESPONSES]; COORDINATES])> {
+    fn identified(&self) -> Option<([bool; COORDINATES], [[f64; RESPONSES]; COORDINATES])> {
         if self.rows == 0 { return None }
         let scale = self.triangular.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
         let tolerance = scale * f64::EPSILON * COORDINATES as f64;
         let mut active: Vec<usize> = Vec::with_capacity(COORDINATES);
         for column in 0..COORDINATES {
-            if column == 2 && reference_disabled { continue }
             active.push(column);
             let (triangular, _) = self.restricted(&active);
             let last = active.len() - 1;
@@ -126,10 +129,6 @@ impl ConditionalMoments {
         for (row, &column) in active.iter().enumerate() {
             identified[column] = true;
             coefficients[column] = solved[row];
-        }
-        if reference_disabled {
-            // The instance has no reference stream. This coordinate is structurally zero.
-            identified[2] = true;
         }
         coefficients.iter().flatten().all(|x| x.is_finite()).then_some((identified, coefficients))
     }
@@ -325,11 +324,11 @@ mod score_test_tests {
 
     #[test]
     fn score_test_rejects_a_biased_law_and_keeps_an_unbiased_one() {
-        let identified = [true, true, false, false, false];
+        let identified: [bool; COORDINATES] = std::array::from_fn(|column| column < 2);
         let mut unbiased = ScoreTest::default();
         let mut biased = ScoreTest::default();
         for index in 0..400 {
-            let x: [f64; COORDINATES] = [1.0, (index % 7) as f64 - 3.0, 0.0, 0.0, 0.0];
+            let x: [f64; COORDINATES] = std::array::from_fn(|column| match column { 0 => 1.0, 1 => (index % 7) as f64 - 3.0, _ => 0.0 });
             let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
             unbiased.observe(&x, &identified, &[sign, -sign, sign]).unwrap();
             biased.observe(&x, &identified, &[sign + 0.5, -sign, sign]).unwrap();
@@ -723,10 +722,16 @@ const ERROR_SQUARED: usize = 10;
 const TOUCHED: usize = 11;
 const CHANGED: usize = 12;
 const SHARED: usize = 13;
-// Bound unresolved cross-stream attribution when either stream lags.
-const MAX_ATTRIBUTION_RECORDS: usize = 4096;
-const MAX_ALIGNED_MARKS_PER_CLASS: usize = 32;
-const MAX_TRACKED_QUANTITIES_PER_CLASS: usize = 32;
+/// Whether the host's memory admission refuses growth now (the observer
+/// reads a memory shortage, or no current reading): the supports below and
+/// the open attribution window then do not grow, the rule the public
+/// window follows. No count of entries is fixed in advance.
+fn memory_short() -> bool {
+    matches!(
+        super::super::resource_pressure::host_shortage(),
+        Some(super::super::background::Shortage::Memory | super::super::background::Shortage::Unobserved)
+    )
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -747,10 +752,10 @@ impl JointTradeSum {
         let unresolved = self.unresolved_quantity_weight.get_or_insert(self.sums[WEIGHT]);
         match self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0) {
             Ok(index) => self.quantity_weights[index].1 += weight,
-            Err(index) if self.quantity_weights.len() < MAX_TRACKED_QUANTITIES_PER_CLASS => {
-                self.quantity_weights.insert(index, (lots, weight));
-            }
-            Err(_) => *unresolved += weight,
+            // Under a memory shortage a new quantity is not tracked: its
+            // weight stays unresolved, never renormalized away.
+            Err(_) if memory_short() => *unresolved += weight,
+            Err(index) => self.quantity_weights.insert(index, (lots, weight)),
         }
     }
 
@@ -762,7 +767,9 @@ impl JointTradeSum {
             Ok(index) => self.aligned_marks[index].1 += weight,
             Err(index) => {
                 let mut index = index;
-                if self.aligned_marks.len() >= MAX_ALIGNED_MARKS_PER_CLASS {
+                // Under a memory shortage the support does not grow: the
+                // weakest mark leaves for a heavier one.
+                if !self.aligned_marks.is_empty() && memory_short() {
                     let (weakest, &(_, held)) = self.aligned_marks.iter().enumerate()
                         .min_by(|a, b| a.1.1.total_cmp(&b.1.1)).expect("full mark support");
                     if weight < held {
@@ -1374,7 +1381,7 @@ impl TradeImpacts {
         while self.quotes.len() > 1 && needed.is_none_or(|needed| self.quotes[1].0 < needed) {
             self.quotes.pop_front();
         }
-        if self.open.len() > MAX_ATTRIBUTION_RECORDS || self.quotes.len() > MAX_ATTRIBUTION_RECORDS {
+        if (!self.open.is_empty() || self.quotes.len() > 1) && memory_short() {
             // The trades already contributed to their frequencies. Drop the
             // incomplete association window without assigning it an outcome.
             self.break_identification();
@@ -1402,10 +1409,8 @@ impl TradeImpacts {
                     (pair[0].total, pair[0].ordinary) < (pair[1].total, pair[1].ordinary)
                 }) && classes.iter().all(|class| {
                     class.sums.iter().all(|value| value.is_finite())
-                        && class.aligned_marks.len() <= MAX_ALIGNED_MARKS_PER_CLASS
                         && class.aligned_marks.windows(2).all(|pair| pair[0].0 < pair[1].0)
                         && class.aligned_marks.iter().all(|(_, weight)| weight.is_finite() && *weight >= 0.0)
-                        && class.quantity_weights.len() <= MAX_TRACKED_QUANTITIES_PER_CLASS
                         && class.quantity_weights.windows(2).all(|pair| pair[0].0 < pair[1].0)
                         && class.quantity_weights.iter().all(|&(lots, weight)| {
                             lots > 0 && weight.is_finite() && weight >= 0.0
@@ -2294,7 +2299,7 @@ impl Learning {
         // its coordinate box, or no renewal moments there), or its score
         // test on the increments it predicted rejects it at
         // `statistical_confidence` (`ScoreTest`). No increment count paces it.
-        let identified = self.moments.identified(self.coordinate_support.is_some_and(|support| support[2] == [0.0, 0.0]));
+        let identified = self.moments.identified();
         let due = match (&identified, &self.frozen) {
             (None, _) => false,
             (Some(_), None) => true,
@@ -2482,13 +2487,36 @@ fn coordinates_for_market(
     let mut memory = market.memory.clone();
     memory.advance(&law.parameters,
         mm_core::control::model::model_time(law.time_origin_ns, receive_ns)?)?;
-    let features: [f64; 3] = market.features.as_slice().try_into().map_err(|_| "Official Mark feature dimension")?;
-    let rates = memory.rates(&law.parameters, &features)?;
+    let rates = memory.rates(&law.parameters, &market.features)?;
     let channel = |kind| law.parameters.channels.iter().position(|c| c.kind == kind)
-        .and_then(|i| rates.get(i)).map(|r| r.ln_1p()).ok_or("missing Official Mark rate");
-    let result = [features[0], features[1], features[2], channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?];
+        .and_then(|i| rates.get(i)).copied().ok_or("missing Official Mark rate");
+    feature_coordinates(&market.features, channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?)
+}
+
+/// The Official-Mark coordinates of the market law's `features` and the
+/// bid and ask aggressor rates: the features, then ln(1 + rate) of each.
+fn feature_coordinates(features: &[f64], bid_rate: f64, ask_rate: f64) -> Result<[f64; COORDINATES]> {
+    if features.len() != FEATURES {
+        return Err(format!("Official Mark feature dimension {} is not the market law's {FEATURES}", features.len()));
+    }
+    let result: [f64; COORDINATES] = std::array::from_fn(|index| match index {
+        index if index < FEATURES => features[index],
+        index if index == FEATURES => bid_rate.ln_1p(),
+        _ => ask_rate.ln_1p(),
+    });
     if result.iter().any(|x| !x.is_finite()) { return Err("Official Mark nonfinite public coordinates".into()); }
     Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn the_market_features_give_finite_coordinates() {
+    let features = [1.0; FEATURES];
+    let coordinates = feature_coordinates(&features, 0.5, 2.0).unwrap();
+    assert!(coordinates.iter().all(|x| x.is_finite()));
+    assert_eq!(&coordinates[..FEATURES], &features);
+    assert_eq!(coordinates[FEATURES], 0.5f64.ln_1p());
+    assert!(feature_coordinates(&[1.0; FEATURES + 1], 0.5, 2.0).is_err());
 }
 
 #[cfg(test)]

@@ -144,6 +144,10 @@ pub struct Driver {
     /// outcome is unknown are checked by identity (`order.status`) before
     /// any other way (final design R4 closing line 12).
     verify_unknown: bool,
+    /// The epoch of the command connection that is sending, from its
+    /// session events: a light refresh's account reads go by it
+    /// (`auto_recovery::Io::account_read`), by REST while there is none.
+    command_sending: Option<u64>,
     /// The counts the command connection's own answers reported (its
     /// `session.logon`), booked on the next turn that has its accounting
     /// time, as every command answer is (`execution::record_usage`).
@@ -342,6 +346,7 @@ impl Driver {
             commands: None,
             command_io: None,
             verify_unknown: false,
+            command_sending: None,
             session_counters: Vec::new(),
             command_unavailable: None,
             verifications: Vec::new(),
@@ -548,12 +553,22 @@ impl Driver {
         let Some(io) = &self.command_io else { return };
         while let Some(event) = io.take_session_event() {
             let reason = match &event {
-                CommandEvent::EpochStarted { .. } => {
+                CommandEvent::EpochStarted { epoch, .. } => {
                     self.verify_unknown = true;
+                    self.command_sending = Some(*epoch);
                     Reason::CommandConnectionReady
                 }
-                CommandEvent::EpochEnded { .. } => Reason::CommandConnectionEnded,
-                CommandEvent::AuthRevoked { .. } => Reason::CommandAuthRevoked,
+                CommandEvent::EpochEnded { epoch, .. } => {
+                    // A rotated connection ends after its successor started.
+                    if epoch.is_some() && *epoch == self.command_sending {
+                        self.command_sending = None;
+                    }
+                    Reason::CommandConnectionEnded
+                }
+                CommandEvent::AuthRevoked { .. } => {
+                    self.command_sending = None;
+                    Reason::CommandAuthRevoked
+                }
                 CommandEvent::SetupRefused { .. } => Reason::CommandSetupRefused,
                 CommandEvent::SessionAnswered { rate_limits, .. } => {
                     match crate::command_link::counters_of(rate_limits) {
@@ -655,6 +670,8 @@ impl Driver {
                 .map_or(u64::MAX, |p| p.exclusive_since_ms),
             proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
             reads: None,
+            commands: None,
+            command_sending: false,
         };
         let options = io.options()?;
         let time = options.accounting_time;
@@ -1744,6 +1761,8 @@ impl Driver {
                         .exclusive_since_ms,
                     proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
                     reads: Some(&mut self.reads),
+                    commands: self.command_io.clone(),
+                    command_sending: self.command_sending.is_some(),
                 };
                 if let Some(mut refresh) = self.refresh.take() {
                     let progress = match refresh.step(engine, session, &mut io) {
@@ -2075,7 +2094,7 @@ pub(crate) fn recovery_cycle_failed(reason: &str) -> bool {
             | "REST transport failed; mutation outcome unknown"
             | "recovery read worker lost"
             | "recovery cycle exceeded declared time bound"
-    )
+    ) || reason.starts_with(crate::service::WS_READ_FAILED)
 }
 
 /// Detail of the `recovery_abandoned` record of a cycle the stop gave up.
@@ -2180,6 +2199,10 @@ struct RecoveryTransport<'a> {
     clock: &'a mut Clock,
     maximum_bytes: usize,
     reads: Option<&'a mut crate::service::AsyncReads>,
+    /// The ordinary command connection's IO owner, if any, and whether a
+    /// connection of it is sending (`Driver::command_sending`).
+    commands: Option<std::sync::Arc<crate::network::command::CommandIo>>,
+    command_sending: bool,
 }
 impl RecoveryTransport<'_> {
     fn options(&self) -> Result<DispatchOptions<'_>> {
@@ -2219,6 +2242,67 @@ impl RecoveryTransport<'_> {
 impl crate::auto_recovery::Io for RecoveryTransport<'_> {
     fn now_ns(&mut self) -> Result<u64> {
         self.clock.now_ns()
+    }
+    /// `v2/account.status` / `v2/account.position` on the command connection
+    /// while one is sending; the REST read otherwise. A read in flight is
+    /// followed on the route it took, whatever the connection does since.
+    fn account_read(
+        &mut self,
+        engine: &mut Engine,
+        binding: &Binding,
+        query: crate::rest::Query,
+    ) -> Result<crate::rest::Response> {
+        use crate::network::command::WsMethod;
+        let (method, params) = match query {
+            crate::rest::Query::Account => (WsMethod::AccountStatus, std::collections::BTreeMap::new()),
+            // The same symbol scope as the REST read (`rest::Client::query_wire`).
+            crate::rest::Query::Positions => (
+                WsMethod::AccountPosition,
+                std::collections::BTreeMap::from([(
+                    "symbol".to_string(),
+                    binding.contract.identity.instrument.clone(),
+                )]),
+            ),
+            _ => return Err("not an account snapshot read".into()),
+        };
+        let Some(io) = self.commands.clone() else {
+            return self.query(engine, binding, query, None);
+        };
+        let reads = self.reads.as_ref().ok_or("async reader absent")?;
+        let ws_in_flight = reads.ws_in_flight(method, &params)?;
+        let adapter = binding.venue.execution_adapter();
+        let (wire, _) = adapter.query_request(binding, self.client, query, None)?;
+        let rest_in_flight = !reads.needs_admission(&wire)?;
+        if rest_in_flight || (!ws_in_flight && !self.command_sending) {
+            return self.query(engine, binding, query, None);
+        }
+        let options = self.options()?;
+        if !ws_in_flight {
+            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
+                time: options.accounting_time,
+                exclusive_since_ms: self.exclusive_since_ms,
+                proof_hash: self.proof_hash.clone(),
+            })?;
+        }
+        let options = DispatchOptions {
+            accounting_time: options.accounting_time,
+            maximum_admission_ns: options.maximum_admission_ns,
+            maximum_response_bytes: options.maximum_response_bytes,
+            authority: self.authority,
+            owner: &self.config.owner,
+            term: self.term,
+            timestamp_ms: options.timestamp_ms,
+        };
+        self.reads.as_mut().ok_or("async reader absent")?.poll_ws(
+            engine,
+            binding,
+            method,
+            params,
+            &io,
+            self.client.timeout(),
+            options,
+            self.clock,
+        )
     }
     fn query(
         &mut self,

@@ -30,16 +30,20 @@ pub enum Kind {
     /// `order.status` on the command connection: the identity check of an
     /// ordinary command whose outcome is unknown, after a new connection.
     WsOrderStatus,
+    /// An account snapshot read on the command connection (a light
+    /// refresh's account or position read): the WebSocket API's own
+    /// weight, a query like `QueryWeighted`.
+    WsAccountRead,
 }
 impl Kind {
     pub fn is_query(self) -> bool {
-        matches!(self, Self::QueryWeighted { .. })
+        matches!(self, Self::QueryWeighted { .. } | Self::WsAccountRead)
     }
     /// Requests that cannot change venue state: account queries, public
     /// reads, WebSocket connects and messages (pings, subscriptions).
     pub fn reads_only(self) -> bool {
         matches!(self, Self::QueryWeighted { .. } | Self::PublicRead | Self::WsConnect | Self::WsMessage
-            | Self::WsCommandHandshake | Self::WsCommandLogon | Self::WsOrderStatus)
+            | Self::WsCommandHandshake | Self::WsCommandLogon | Self::WsOrderStatus | Self::WsAccountRead)
     }
     /// Runtime reservations and protective footprint calculations share this
     /// exact cost derivation, including every configured weight window.
@@ -78,6 +82,7 @@ impl Kind {
             Self::WsCommandHandshake => "ws_command_handshake",
             Self::WsCommandLogon => "ws_command_logon",
             Self::WsOrderStatus => "ws_order_status",
+            Self::WsAccountRead => "ws_account_read",
         }
     }
 }

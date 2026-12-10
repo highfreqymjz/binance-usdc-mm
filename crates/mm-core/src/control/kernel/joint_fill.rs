@@ -950,7 +950,7 @@ pub(crate) mod tests {
         Contract {
             identity: Identity {
                 venue: "venue".into(), account: "account".into(), instrument: "pair".into(),
-                settlement_currency: "USDC".into(), reference_market: None,
+                settlement_currency: "USDC".into(),
                 rules_version: 1, model_version: 1, mandate_version: 1,
             },
             limits: LimitRules {

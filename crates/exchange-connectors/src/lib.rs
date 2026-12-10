@@ -70,22 +70,13 @@ impl Venue {
     /// connection receives `/public` data only, so a mark-price stream there
     /// would stay silent.
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams>
-    pub fn public_websocket_routes(
-        self,
-        symbol: &str,
-        reference_market: Option<&str>,
-    ) -> Result<Vec<(&'static str, String)>> {
+    pub fn public_websocket_routes(self, symbol: &str) -> Result<Vec<(&'static str, String)>> {
         validate_symbol(symbol)?;
         let s = symbol.to_ascii_lowercase();
-        let reference = if let Some(reference) = reference_market {
-            validate_symbol(reference)?;
-            if reference.eq_ignore_ascii_case(symbol) { return Err("self reference market".into()); }
-            format!("/{}@bookTicker", reference.to_ascii_lowercase())
-        } else { String::new() };
         Ok(vec![
             (
                 self.websocket_host(),
-                format!("/public/stream?streams={s}@depth@100ms/{s}@bookTicker{reference}"),
+                format!("/public/stream?streams={s}@depth@100ms/{s}@bookTicker"),
             ),
             (
                 self.websocket_host(),
