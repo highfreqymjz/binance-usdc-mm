@@ -166,17 +166,17 @@ impl Moments {
     /// The lag-1 autocorrelation of the series, in [−1, 1]; None below
     /// three samples or for a constant series.
     fn autocorrelation(&self) -> Option<f64> {
-        let (n, centered) = self.centered()?;
+        let (n, centered) = self.centered().filter(|(_, centered)| *centered > 0.0)?;
         let mean = self.s1 / n;
         let lagged = self.s12 - mean * (2.0 * self.s1 - self.first - self.last) + (n - 1.0) * mean * mean;
         Some((lagged / centered).clamp(-1.0, 1.0))
     }
 
-    /// The count and Σ (y − ȳ)², from three samples on, when positive.
+    /// The count and Σ (y − ȳ)² (0 for a constant series), from three
+    /// samples on.
     fn centered(&self) -> Option<(f64, f64)> {
         let n = self.n as f64;
-        let centered = self.s2 - self.s1 * self.s1 / n;
-        (self.n >= 3 && centered > 0.0).then_some((n, centered))
+        (self.n >= 3).then(|| (n, (self.s2 - self.s1 * self.s1 / n).max(0.0)))
     }
 
     /// The squared standard error of the mean at lag-1 autocorrelation
@@ -193,10 +193,10 @@ impl Moments {
     /// the standard error of the difference (one-sided). Both standard
     /// errors take the autocorrelation of the two batches as one series
     /// (`later` measured right after this one): a short batch alone would
-    /// estimate it far too low. None while either batch has fewer than
-    /// three samples or no spread.
+    /// estimate it far too low (0 for a constant series). None while either
+    /// batch has fewer than three samples.
     fn exceeded_by(&self, later: &Self, z: f64) -> Option<bool> {
-        let rho = self.merged(later).autocorrelation()?;
+        let rho = self.merged(later).autocorrelation().unwrap_or(0.0);
         let spread = (self.mean_variance(rho)? + later.mean_variance(rho)?).sqrt();
         Some(later.mean() - self.mean() > z * spread)
     }
@@ -212,9 +212,10 @@ struct QueueFilterSamples {
     reference: (Moments, Moments),
     since: (Moments, Moments),
     measured_share: Option<bool>,
-    /// The Core's filter refusals over its tracked orders at the last
-    /// evaluation, and their increase since the reference was formed.
-    refusals_seen: u64,
+    /// The Core's filter refusals per tracked order at the last evaluation
+    /// (`ExecutionBelief::filter_refusals`), and their increase since the
+    /// reference was formed, orders that left included.
+    refusals_seen: std::collections::BTreeMap<mm_core::joint::control::OrderKey, u64>,
     refusals_since: u64,
 }
 
@@ -222,9 +223,26 @@ static QUEUE_FILTER_SAMPLES: std::sync::Mutex<QueueFilterSamples> = std::sync::M
     reference: (Moments::EMPTY, Moments::EMPTY),
     since: (Moments::EMPTY, Moments::EMPTY),
     measured_share: None,
-    refusals_seen: 0,
+    refusals_seen: std::collections::BTreeMap::new(),
     refusals_since: 0,
 });
+
+/// Every expansion refusal the Core reported since this process started,
+/// summed over orders as they rose (orders that left included).
+static QUEUE_FILTER_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `QUEUE_FILTER_REFUSALS`, for the lifecycle status.
+pub(crate) fn queue_filter_refusals() -> u64 {
+    QUEUE_FILTER_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Probes that measured a CPU time per entry since this process started.
+static QUEUE_FILTER_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `QUEUE_FILTER_PROBES`: while 0, no probe has formed an entry yet.
+pub(crate) fn queue_filter_probes() -> u64 {
+    QUEUE_FILTER_PROBES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 fn queue_filter_samples() -> std::sync::MutexGuard<'static, QueueFilterSamples> {
     QUEUE_FILTER_SAMPLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -248,6 +266,7 @@ pub(crate) fn record_queue_filter_probe(units: u64, cpu_ns: u64) {
             QUEUE_FILTER_NS_PER_UNIT.store(per_unit.to_bits(), std::sync::atomic::Ordering::Release);
         }
         samples.since.0.push(per_unit);
+        QUEUE_FILTER_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -302,22 +321,29 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 /// `published`: the budget of the model in force. Every new budget costs a
 /// model rebuild and a full control solve, so it is replaced only when it
 /// is unsafe or plainly too tight, not when the measurements merely move:
-/// - unsafe: a memory sample since fell below the published states, or the
-///   CPU ns per entry since lies significantly above the reference batch's;
-/// - too tight: the Core refused expansions since (`refusals`, the sum of
-///   `ExecutionBelief::filter_refusals`, grew) and the measurements since
-///   are significantly wider (more memory or fewer ns per entry).
+/// - unsafe, checked first and without any standard error: a memory
+///   sample since admits fewer live entries than the published work (the
+///   live bound one event reaches);
+/// - unsafe: the work the time share now leaves falls below the published
+///   work even at the reference's lowest credible CPU ns per entry (mean −
+///   z·SE), or the CPU ns per entry since lies significantly above the
+///   reference's;
+/// - too tight: the Core refused expansions since (`refusals`, per order,
+///   counted as they rise, orders that left included) and the
+///   measurements since are significantly wider (more memory or fewer ns
+///   per entry).
 /// "Significantly": one-sided, the mean difference beyond z times its
 /// standard error, z² the χ²(1) quantile at `confidence` (the statistical
-/// confidence of the configuration), each batch's standard error on its
-/// effective sample size (`Moments::mean_variance`). It is also formed
-/// again when its time share changes source (measured P99 or the SLO),
-/// and, while its batch is too small to carry a standard error, from the
-/// whole batch so far.
+/// confidence of the configuration), each standard error on its effective
+/// sample size (`Moments::mean_variance`). It is also formed again when its
+/// time share changes source (measured P99 or the SLO). While the reference
+/// has fewer than three samples of either quantity, the samples since join
+/// it and the budget stays. None when the rest of an event's application
+/// leaves the queue filter no time.
 pub(crate) fn queue_filter_budget(
     other_apply_p99_ns: Option<u64>,
     published: Option<mm_core::control::model::QueueFilterBudget>,
-    refusals: u64,
+    refusals: impl Iterator<Item = (mm_core::joint::control::OrderKey, u64)>,
     confidence: f64,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::model::QueueFilterBudget;
@@ -344,9 +370,16 @@ pub(crate) fn queue_filter_budget(
     if let Some(memory) = memory_for_queue_filter() {
         samples.since.1.push((memory / bytes) as f64);
     }
-    // Refusals counted over the orders tracked now: only increases count.
-    samples.refusals_since = samples.refusals_since.saturating_add(refusals.saturating_sub(samples.refusals_seen));
-    samples.refusals_seen = refusals;
+    // Refusals per order: each order's rise since the last evaluation.
+    let mut seen = std::collections::BTreeMap::new();
+    let mut risen = 0u64;
+    for (key, count) in refusals {
+        risen = risen.saturating_add(count.saturating_sub(samples.refusals_seen.get(&key).copied().unwrap_or(0)));
+        seen.insert(key, count);
+    }
+    samples.refusals_seen = seen;
+    samples.refusals_since = samples.refusals_since.saturating_add(risen);
+    QUEUE_FILTER_REFUSALS.fetch_add(risen, std::sync::atomic::Ordering::Relaxed);
     let adopt = |samples: &mut QueueFilterSamples, batch: (Moments, Moments)| {
         let budget = form(&batch)?;
         samples.reference = batch;
@@ -358,35 +391,45 @@ pub(crate) fn queue_filter_budget(
     };
     let whole = (samples.reference.0.merged(&samples.since.0), samples.reference.1.merged(&samples.since.1));
     let Some(published) = published else { return adopt(&mut samples, whole) };
+    // The rest of an event's application leaves the filter no time: no
+    // budget is safe.
+    let Some(share_ns) = share_ns else { return None };
     // Its time share came from the other source: form it again from all
     // samples so far.
     if samples.measured_share != Some(measured_share) {
         return adopt(&mut samples, whole).or(Some(published));
     }
-    // The batch in force carries no standard error yet: the samples since
-    // join it, and the budget stays (rebuilding on every sample of a tiny
-    // batch would cost a full solve each).
-    if samples.reference.0.centered().is_none() || samples.reference.1.centered().is_none() {
+    let (reference, since) = (samples.reference, samples.since);
+    // Formed from the samples since when they hold three of each quantity,
+    // else from the whole batch, so the new reference can be tested against.
+    let renewal = if since.0.n >= 3 && since.1.n >= 3 { since } else { whole };
+    // Memory first: it needs no standard error.
+    if since.1.n > 0 && since.1.min < published.work as f64 {
+        return adopt(&mut samples, renewal).or(Some(published));
+    }
+    // The reference carries no standard error yet: the samples since join
+    // it, and the budget stays (rebuilding on every sample of a tiny batch
+    // would cost a full solve each).
+    if reference.0.n < 3 || reference.1.n < 3 {
         samples.reference = whole;
         samples.since = (Moments::EMPTY, Moments::EMPTY);
         return Some(published);
     }
     let Ok(z2) = mm_core::joint::statistics::chi_squared_quantile(confidence, 1) else { return Some(published) };
     let z = z2.sqrt();
-    let (reference, since) = (samples.reference, samples.since);
-    let unsafe_now = (since.1.n > 0 && since.1.min < published.states as f64)
-        || reference.0.exceeded_by(&since.0, z).unwrap_or(false);
+    // The work the current share leaves at the reference's lowest credible
+    // ns per entry.
+    let credible_ns = reference.0.mean()
+        - z * reference.0.mean_variance(reference.0.autocorrelation().unwrap_or(0.0)).unwrap_or(0.0).sqrt();
+    let share_short = credible_ns > 0.0 && (published.work as f64) > (share_ns as f64 / credible_ns).floor();
+    let unsafe_now = share_short || reference.0.exceeded_by(&since.0, z).unwrap_or(false);
     let too_tight = samples.refusals_since > 0
         && (reference.1.exceeded_by(&since.1, z).unwrap_or(false)
             || since.0.exceeded_by(&reference.0, z).unwrap_or(false));
     if !(unsafe_now || too_tight) {
         return Some(published);
     }
-    // Formed from the samples since when they carry a standard error for
-    // both measurements, else from the whole batch (a memory drop right
-    // after the last budget), so the new reference can be tested against.
-    let batch = if since.0.centered().is_some() && since.1.centered().is_some() { since } else { whole };
-    adopt(&mut samples, batch).or(Some(published))
+    adopt(&mut samples, renewal).or(Some(published))
 }
 
 /// Start once during initialization, before the numerical allocation path.
@@ -1094,5 +1137,16 @@ mod queue_filter_budget_tests {
         assert!((merged.mean() - whole.mean()).abs() < 1e-9);
         assert!((merged.autocorrelation().unwrap() - whole.autocorrelation().unwrap()).abs() < 1e-9);
         assert_eq!(merged.min, whole.min);
+    }
+
+    /// A series without spread still tests (standard error 0): a host whose
+    /// measurement never moves must not freeze the budget.
+    #[test]
+    fn constant_series_still_test() {
+        let z = 2.576;
+        let (flat, higher) = (batch(&[100.0; 5]), batch(&[101.0; 5]));
+        assert_eq!(flat.exceeded_by(&higher, z), Some(true));
+        assert_eq!(flat.exceeded_by(&batch(&[100.0; 5]), z), Some(false));
+        assert_eq!(flat.mean_variance(flat.autocorrelation().unwrap_or(0.0)), Some(0.0));
     }
 }

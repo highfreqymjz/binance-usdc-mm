@@ -5389,7 +5389,7 @@ fn queue_filter_budget_at(
     if let Some((units, cpu_ns)) = measured {
         resource_pressure::record_queue_filter_probe(units, cpu_ns);
     }
-    let refusals = state.execution.filter_refusals().fold(0u64, |total, (_, count)| total.saturating_add(count));
+    let refusals = state.execution.filter_refusals().map(|(key, count)| (*key, count));
     resource_pressure::queue_filter_budget(other_apply_p99_ns, published, refusals, confidence)
 }
 
