@@ -134,6 +134,11 @@ pub(crate) enum ReductionRefusal {
     ChecksFailed,
     /// The structural bound leaves no room in the span budget.
     BoundOverBudget,
+    /// The memory admission refused a buffer only the attempt needs
+    /// (elimination fill, the prepared blocks, the slow chain) while work
+    /// and time remain: the unreduced solve, whose rows were admitted at
+    /// the attempt's start, runs instead.
+    AttemptMemory,
     /// A row or value the attempt read was Unknown (a numerically
     /// unresolved or unsupported input), apart from the resources.
     Unknown,
@@ -458,10 +463,17 @@ pub(super) fn evaluate_reduced(
             Ok(Ok(values))
         }
         Ok(None) => Ok(Err(Refused { refusal, settled: settled && unreduced.is_none(), unreduced })),
-        // Exhausted resources end the segment's solve: an unreduced solve
-        // after it would be refused the same admission (the release keeps
-        // its last complete result).
-        Err(reason) if solver_resource_exhausted(&reason) => Err(reason),
+        // Work or time exhausted ends the segment's solve (the unreduced
+        // solve shares that budget; the release keeps its last complete
+        // result). A memory refusal with work and time left refused a
+        // buffer only the attempt needs: the unreduced solve runs.
+        Err(reason) if solver_resource_exhausted(&reason) => {
+            if work.remaining() > 0 && work.time_left().is_none_or(|left| !left.is_zero()) {
+                Ok(Err(Refused { refusal: ReductionRefusal::AttemptMemory, settled: false, unreduced: None }))
+            } else {
+                Err(reason)
+            }
+        }
         Err(reason) if reason.starts_with("Unknown") => {
             Ok(Err(Refused { refusal: ReductionRefusal::Unknown, settled: false, unreduced: None }))
         }
