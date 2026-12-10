@@ -777,8 +777,12 @@ mod tests {
     fn a_positive_two_sided_opportunity_is_decided_and_attempted() -> RigResult {
         let (mut rig, _, now) = quoting_rig("two-sided")?;
         let (record, posts) = decide_and_attempt(&mut rig, now)?;
+        // The published release consumed (A2, publication level): a
+        // certified positive B (advantage less its error, the bound's lower
+        // end) for Posts on both sides, not the baseline Keep/Wait.
         let bound = record.decision.advantage.ok_or("no positive advantage was certified")?;
         assert!(bound.lower_bound > 0.0, "{bound:?}");
+        assert!(record.certificate.is_some());
         assert_eq!(posts.len(), 2, "{:?}", record.plan.commands);
         assert_ne!(posts[0].2, posts[1].2);
         Ok(())
@@ -873,6 +877,49 @@ mod tests {
         Ok(())
     }
 
+
+    /// #407 A2 publication level (a): the installed release values
+    /// responsibility classes, not leaves. In some market condition a flat
+    /// row with nothing working or in flight and a flat row with an own
+    /// order working are different rows whose centered values differ by
+    /// more than both reads' span errors (the difference is the order's
+    /// value net of its exposure; no lower bound is derived here, so the
+    /// test asks for one such pair and prints every pair's reading). The
+    /// reduction report is consistent (a reduced piece splits rows into
+    /// fast and slow, never adds nonzeros, its structural error is finite)
+    /// and no piece is unreduced for a failure.
+    #[test]
+    fn the_release_values_responsibility_classes_apart() -> RigResult {
+        let (rig, _, now) = quoting_rig("classes")?;
+        let state = rig.engine.state();
+        let table = state.control.as_ref().ok_or("no control installed")?
+            .continuation.released.as_ref().ok_or("the quoting release was not published")?;
+        let rows = table.row_values(now)?;
+        let pairs: Vec<_> = rows.iter()
+            .filter(|row| row.inventory == 0 && row.working == [false, false] && row.in_flight == [false, false])
+            .flat_map(|empty| rows.iter()
+                .filter(move |row| row.condition == empty.condition && row.inventory == 0
+                    && (row.working[0] || row.working[1]))
+                .map(move |working| (empty, working)))
+            .collect();
+        assert!(!pairs.is_empty(), "no flat row with and without a working order in one condition");
+        let readings: Vec<_> = pairs.iter().map(|(empty, working)| (
+            empty.row, working.row, (empty.value - working.value).abs(), empty.span_error + working.span_error,
+        )).collect();
+        assert!(readings.iter().any(|&(a, b, difference, error)| a != b && difference > error),
+            "(row, row, |ΔV|, span errors): {readings:?}");
+        let summary = table.reduction_summary();
+        assert!(summary.nonzeros_after <= summary.nonzeros_before, "{summary:?}");
+        assert!(summary.structural_error_max.is_finite() && summary.structural_error_max >= 0.0, "{summary:?}");
+        assert!(summary.reduced_pieces == 0 || summary.fast_rows + summary.slow_rows > 0, "{summary:?}");
+        // This rig's rows are few (−3..=3 lots), so a piece may well be
+        // cheaper unreduced; but no piece is left unreduced for a failed
+        // check, an Unknown read or exhausted resources.
+        assert!(summary.refusals.keys().all(|refusal| matches!(refusal.as_str(),
+            "NotApplicable" | "CheaperUnreduced" | "NoTimeScaleEvidence" | "NoTransientBlock" | "NotEconomic")),
+            "{summary:?}");
+        Ok(())
+    }
 
     /// #406 terminal: after T only disposal is sent. A two-sided quote,
     /// the buy filled in full (with its fee) and the sell resting; at T

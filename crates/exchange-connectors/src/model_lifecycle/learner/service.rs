@@ -408,6 +408,7 @@ impl ServiceCalibration {
                     observations: cohort.observed,
                     censored: cohort.censored_count,
                 }).collect(),
+            public: None,
         }
     }
 
