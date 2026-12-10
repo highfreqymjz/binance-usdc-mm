@@ -6,6 +6,7 @@ mod exit_value;
 mod touch_depth;
 mod report_delay;
 mod private_calibration;
+pub(crate) use private_calibration::ForecastCounts;
 mod service;
 mod queue_entry;
 mod price_tilt;
@@ -4822,6 +4823,11 @@ pub(super) struct LearnerState {
 }
 
 impl LearnerState {
+    /// The fill forecast counts of the decision labels (by cause and exact
+    /// queue leaves), for the run log's per-window deltas (A4).
+    pub(super) fn forecast_counts(&self) -> ForecastCounts {
+        self.execution.labels.forecast_counts()
+    }
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
