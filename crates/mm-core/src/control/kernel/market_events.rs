@@ -508,10 +508,11 @@ pub(crate) fn reduction_settlement(
 /// observed print (final design: the unbounded volume tail aggregates by the
 /// real FIFO-saturated successor and the joint tail of price, risk and
 /// obligations it has evidence for). A print whose ordinary lots reach
-/// `ordinary_cap` takes, wherever it prints, everything a larger one would
-/// at the resting side: the lots ahead of an own order there, the order,
-/// the external lots of its level behind the best and of the best, so its
-/// queue successor no longer depends on the quantity. The tail's joint law
+/// `ordinary_cap` (the own order's remainder and the external lots of the
+/// level it can take, those ahead of it among them) serves, wherever it
+/// prints, everything a larger one would at the resting side when all its
+/// lots go to the queue; where the allocation law gives a share below one
+/// the tail's service is taken exactly (`tail_service`). The tail's joint law
 /// of price offset, BBO change and ordinary lots is the observed one of
 /// those saturating prints, each weighted by its quantity's fitted mass and
 /// its share among that quantity's prints (declared: beyond the observed
@@ -522,9 +523,13 @@ fn saturated_tail(
     resolved: &[(i64, crate::joint::response::AlignedTradeShares, f64)],
 ) -> Option<crate::joint::response::AlignedTradeShares> {
     let core = &state.core;
-    let ordinary_cap = core.orders[resting].map_or(0, |order| order.ahead.saturating_add(order.remaining))
-        .saturating_add(core.own_level[resting].map_or(0, |level| level.lots))
-        .saturating_add(core.touch_lots[resting].unwrap_or(0));
+    // The external lots of the level a print can take (the own order's
+    // level behind the best, or the best; the lots ahead are among them),
+    // and the own order behind them.
+    let level = core.own_level[resting].map_or(0, |level| level.lots)
+        .max(core.touch_lots[resting].unwrap_or(0))
+        .max(core.orders[resting].map_or(0, |order| order.ahead));
+    let ordinary_cap = core.orders[resting].map_or(0, |order| order.remaining).saturating_add(level);
     let mut marks = Vec::new();
     let mut total = 0.0;
     for (_, shares, mass) in resolved {
@@ -545,6 +550,59 @@ fn saturated_tail(
         marks: marks.into_iter().map(|(mark, weight)| (mark, Interval::point(weight / total))).collect(),
         unresolved: Interval::point(0.0),
     })
+}
+
+/// The service law of a print of the unbounded tail (quantities from
+/// `from`, fitted mass `tail_mass`) carried by the saturating observed
+/// `mark` at the own order's price (`condition`, its ordinary lots
+/// aside). A tail print of quantity Q keeps the mark's unordinary part,
+/// so its ordinary lots are V = Q − (total − ordinary) (declared: the
+/// lots beyond the observed support are ordinary). Its served lots are
+/// Binomial(V, p(V)) under the production allocation law, as the Core
+/// serves a real print; p(V) departs from the structural prior 1 only at
+/// the finitely many quantities with a private row or a public cell
+/// (`ConditionalServiceLaw::allocated_quantities`), each taken exactly
+/// with its fitted point mass. At every other tail quantity p = 1: the
+/// print serves V ≥ the mark's ordinary lots, which already saturate
+/// the side (`saturated_tail`), so that mass is the mark's saturated
+/// successor. No tail mass is dropped or renormalized.
+#[allow(clippy::too_many_arguments)]
+fn tail_service(
+    service: &crate::control::model::ConditionalServiceLaw, marks_law: &crate::joint::hawkes::MarkLaw, offset: i64, from: i64, tail_mass: f64,
+    mark: &crate::joint::response::AlignedTradeMark, condition: crate::control::model::ServiceCondition,
+    work: &mut dyn SolverWork,
+) -> Result<Vec<(u64, f64)>> {
+    let ordinary = condition.ordinary_lots;
+    let unordinary = u64::try_from(mark.total_lots).ok().and_then(|total| total.checked_sub(ordinary))
+        .ok_or("a print's ordinary lots exceed its quantity")?;
+    let mut served = std::collections::BTreeMap::<u64, f64>::new();
+    let mut assigned = 0.0;
+    for lots in service.allocated_quantities(condition.side, condition.distance_ticks, condition.order_lots) {
+        let Some(quantity) = lots.checked_add(unordinary).and_then(|quantity| i64::try_from(quantity).ok()) else { continue };
+        if quantity < from {
+            continue;
+        }
+        let weight = marks_law.quantity_interval_mass(offset, quantity, Some(quantity))?;
+        if !(weight > 0.0) {
+            continue;
+        }
+        let p = service.allocation_probability(crate::control::model::ServiceCondition { ordinary_lots: lots, ..condition });
+        let count = usize::try_from(lots).ok().and_then(|count| count.checked_add(1)).ok_or("service support size overflow")?;
+        work.charge(count)?;
+        crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, count.checked_mul(2).ok_or("service distribution size overflow")?)?;
+        for (lots, probability) in crate::control::model::service_distribution(lots, p, work)? {
+            *served.entry(lots).or_default() += weight / tail_mass * probability;
+        }
+        assigned += weight;
+    }
+    let saturated = (tail_mass - assigned) / tail_mass;
+    if saturated < -64.0 * f64::EPSILON {
+        return Err("tail service mass exceeds the tail".into());
+    }
+    if saturated > 0.0 {
+        *served.entry(ordinary).or_default() += saturated;
+    }
+    Ok(served.into_iter().collect())
 }
 
 fn unknown(reason: &str) -> String {
@@ -636,14 +694,16 @@ impl ProductionLaw<'_> {
                 resolved.push((from, tail, mass));
             }
             let resolved_mass = covered;
+            let tail_entry = unobserved.map(|(from, mass)| (resolved.len() - 1, from, mass));
             // One event per transition: the quantities are marks of it,
             // each weighted by its share of the transition's mass, so marks
             // of different quantities with the same physical successor (a
             // print through the whole own order and level, the tail of the
             // range) merge in `predict` instead of being enumerated apart.
             let mut event_marks: Vec<JointMark> = Vec::new();
-            for (_lots, shares, mass) in resolved {
+            for (entry, (_lots, shares, mass)) in resolved.into_iter().enumerate() {
                 let share = mass / resolved_mass;
+                let tail = tail_entry.filter(|(index, ..)| *index == entry).map(|(_, from, mass)| (from, mass));
                 let mut marks = Vec::new();
                 for (mark, probability) in &shares.marks {
                     if probability.width() > 64.0 * f64::EPSILON {
@@ -663,6 +723,9 @@ impl ProductionLaw<'_> {
                                 order_lots: order.remaining,
                                 ordinary_lots: ordinary,
                             };
+                            if let Some((from, tail_mass)) = tail {
+                                tail_service(self.service, marks_law, transition.offset, from, tail_mass, mark, condition, work)?
+                            } else {
                             let p = self.service.allocation_probability(condition);
                             let count = if p == 0.0 || p == 1.0 {
                                 1
@@ -674,6 +737,7 @@ impl ProductionLaw<'_> {
                             crate::control::inventory::reserve_solver_items::<(u64, f64)>(work,
                                 count.checked_mul(2).ok_or("service distribution size overflow")?)?;
                             crate::control::model::service_distribution(ordinary, p, work)?
+                            }
                         }
                         None => vec![(ordinary, 1.0)],
                     }};
@@ -1511,8 +1575,9 @@ pub(crate) mod tests {
     }
 
     /// The unbounded tail is carried by the observed prints whose ordinary
-    /// lots saturate the resting side (ahead 3 + own 2 + 4 at the best = 9),
-    /// weighted by their quantity's mass and share; with none, no evidence.
+    /// lots saturate the resting side (own 2 + the best's 4 external lots,
+    /// the 3 ahead among them = 6), weighted by their quantity's mass and
+    /// share; with none, no evidence.
     #[test]
     fn the_unbounded_tail_takes_the_saturating_prints() {
         use crate::joint::response::{AlignedTradeMark, AlignedTradeShares};
@@ -1534,10 +1599,44 @@ pub(crate) mod tests {
         ];
         let tail = saturated_tail(&state, 0, &resolved).unwrap();
         let weights: Vec<(i64, f64)> = tail.marks.iter().map(|(mark, p)| (mark.bid_change_ticks, p.midpoint())).collect();
-        assert_eq!(weights.len(), 2);
-        assert!((weights[0].1 - 1.0 / 3.0).abs() < 1e-12 && weights[0].0 == -1);
-        assert!((weights[1].1 - 2.0 / 3.0).abs() < 1e-12 && weights[1].0 == -2);
+        assert_eq!(weights.len(), 3);
+        for ((bid, weight), (expected_bid, expected)) in weights.into_iter().zip([(-1, 0.25), (0, 0.25), (-2, 0.5)]) {
+            assert!(bid == expected_bid && (weight - expected).abs() < 1e-12);
+        }
         assert!(saturated_tail(&state, 0, &resolved[..1]).is_none());
+    }
+
+    /// A tail print serves Binomial(V, p(V)) at the quantities the
+    /// allocation law gives a share of their own (here V = 12 at p = ½,
+    /// quantity 13 with the mark's one unordinary lot), with the fitted point
+    /// mass of that quantity; the rest of the tail is the saturating mark's
+    /// own service. The law keeps the whole tail mass.
+    #[test]
+    fn the_tail_service_follows_the_allocation_law() {
+        use crate::control::model::{ConditionalServiceLaw, ServiceCondition, ServiceRow};
+        use crate::joint::hawkes::MarkLaw;
+        let marks = MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.25, tail_offset: 0 };
+        let condition = ServiceCondition { side: 0, distance_ticks: 0, order_lots: 2, ordinary_lots: 10 };
+        let service = ConditionalServiceLaw {
+            rows: vec![ServiceRow {
+                condition: ServiceCondition { ordinary_lots: 12, ..condition },
+                allocation_probability: 0.5, observations: 4, censored: 0,
+            }],
+            ..ConditionalServiceLaw::default()
+        };
+        let mark = crate::joint::response::AlignedTradeMark {
+            total_lots: 11, ordinary_lots: Some(10), event_offset_ms: Some(0),
+            price_offset_ticks: 0, bid_change_ticks: 0, ask_change_ticks: 0, touch_quantities: None,
+        };
+        let tail = marks.quantity_interval_mass(0, 12, None).unwrap();
+        let law = tail_service(&service, &marks, 0, 12, tail, &mark, condition, &mut usize::MAX.clone()).unwrap();
+        let total: f64 = law.iter().map(|(_, p)| p).sum();
+        assert!((total - 1.0).abs() < 1e-12);
+        let point = marks.quantity_interval_mass(0, 13, Some(13)).unwrap() / tail;
+        let at = |lots: u64| law.iter().find(|(served, _)| *served == lots).map_or(0.0, |(_, p)| *p);
+        // Binomial(12, ½) at 3 lots: C(12, 3)/2¹².
+        assert!((at(3) - point * 220.0 / 4096.0).abs() < 1e-12);
+        assert!((at(10) - (1.0 - point) - point * 66.0 / 4096.0).abs() < 1e-12);
     }
 
     /// Marks with the same physical successor merge with their summed

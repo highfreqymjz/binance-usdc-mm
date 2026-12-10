@@ -192,6 +192,23 @@ impl ConditionalServiceLaw {
             .map(|index| self.rows[index].allocation_probability)
     }
 
+    /// The ordinary lots at which a print at (`side`, `distance_ticks`) on an
+    /// order of `order_lots` has an allocation probability of its own (a
+    /// private row at that condition, or a public cell of the side at the
+    /// touch), ascending: at every other quantity `allocation_probability`
+    /// is the structural prior `PUBLIC_FIFO_ALLOCATION`.
+    pub fn allocated_quantities(&self, side: usize, distance_ticks: i64, order_lots: u64) -> Vec<u64> {
+        let mut quantities: Vec<u64> = self.rows.iter()
+            .filter(|row| (row.condition.side, row.condition.distance_ticks, row.condition.order_lots) == (side, distance_ticks, order_lots))
+            .map(|row| row.condition.ordinary_lots)
+            .chain(self.public.as_ref().filter(|public| public.strength.is_some() && distance_ticks == 0)
+                .into_iter().flat_map(|public| public.cells.iter().filter(|cell| cell.side == side).map(|cell| cell.ordinary_lots)))
+            .collect();
+        quantities.sort_unstable();
+        quantities.dedup();
+        quantities
+    }
+
     /// The allocation probability the production law uses: the private row
     /// at exactly this condition where one exists, else the public layer
     /// (`PublicServiceLaw::probability`) where it applies, else the
