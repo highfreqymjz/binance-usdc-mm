@@ -299,7 +299,7 @@ impl PhaseLaw {
             let score = match phases.log_score(samples, work) {
                 Ok(score) => score,
                 // The budget cannot score a larger law: keep the best so far.
-                Err(reason) if best.is_some() && crate::control::inventory::solver_resource_exhausted(&reason) => break,
+                Err(_) if best.is_some() && work.refusal().is_some() => break,
                 Err(reason) => return Err(reason),
             };
             if best.as_ref().is_none_or(|(_, top)| score > *top) {

@@ -1360,7 +1360,7 @@ fn point_row(
                         if let Err(reason) = reserve_solver_items::<Leaf>(work, 1) {
                             // Exact leaves are not truncated: past the
                             // resources the row is Unknown.
-                            if !representatives.exact_axes.is_empty() && crate::control::inventory::solver_resource_exhausted(&reason) {
+                            if !representatives.exact_axes.is_empty() && work.refusal().is_some() {
                                 return Err(format!("Unknown: exact leaves exceed the resources ({reason})").into());
                             }
                             return Err(reason);
@@ -1528,7 +1528,7 @@ pub(crate) fn build_rows(
         }
         let row = match leaf_row(representatives, index, &points, law, policy, economics, counting, work, Reach::Expand) {
             Ok(row) => Ok(row),
-            Err(error) if crate::control::inventory::solver_resource_exhausted(&error) => {
+            Err(_) if work.refusal().is_some() => {
                 exhausted = true;
                 dirty.insert(index);
                 break;

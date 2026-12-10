@@ -166,8 +166,9 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
 }
 
 /// Why a fill forecast is Unknown: the admitted solver work (or its
-/// deadline) ran out, the solver memory admission refused a buffer, or the
-/// law itself (an Unknown event law on a reached row, inputs outside its
+/// deadline) ran out, the solver memory admission (or the allocator) refused
+/// a buffer — the budget's own record (`SolverWork::refusal`) — or the law
+/// itself (an Unknown event law on a reached row, inputs outside its
 /// domain).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum ForecastRefusal {
@@ -181,41 +182,6 @@ pub enum ForecastRefusal {
 pub(crate) struct ForecastFailure {
     pub refusal: ForecastRefusal,
     pub message: String,
-}
-
-/// The caller's solver work, recording which admission refused: a charge
-/// (work or deadline), or a buffer (memory; or the deadline, when no time
-/// is left after it).
-struct Recorder<'a> {
-    inner: &'a mut dyn SolverWork,
-    refused: Option<ForecastRefusal>,
-}
-
-impl Recorder<'_> {
-    fn record<T>(&mut self, result: Result<T>, refusal: ForecastRefusal) -> Result<T> {
-        if result.is_err() && self.refused.is_none() {
-            let out_of_time = self.inner.time_left().is_some_and(|left| left.is_zero());
-            self.refused = Some(if out_of_time { ForecastRefusal::Work } else { refusal });
-        }
-        result
-    }
-}
-
-impl SolverWork for Recorder<'_> {
-    fn remaining(&self) -> usize { self.inner.remaining() }
-    fn charge(&mut self, amount: usize) -> Result<()> {
-        let result = self.inner.charge(amount);
-        self.record(result, ForecastRefusal::Work)
-    }
-    fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
-        let result = self.inner.reserve(additional_bytes);
-        self.record(result, ForecastRefusal::Memory)
-    }
-    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
-        let result = self.inner.reserve_memory(additional_bytes);
-        self.record(result, ForecastRefusal::Memory)
-    }
-    fn time_left(&self) -> Option<std::time::Duration> { self.inner.time_left() }
 }
 
 /// The exact leaves the counted orders' queue axes can take from the
@@ -243,9 +209,15 @@ pub(crate) fn fill_forecast(
     law: &dyn EventLaw, staged: &[(ModelState, f64)], orders: &[(usize, OrderKey, u64)], seconds: f64,
     economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, work: &mut dyn SolverWork,
 ) -> std::result::Result<JointStepForecast, ForecastFailure> {
-    let mut recorder = Recorder { inner: work, refused: None };
-    solve(law, staged, orders, seconds, economics, probability_budget, price_budget, &mut recorder)
-        .map_err(|message| ForecastFailure { refusal: recorder.refused.unwrap_or(ForecastRefusal::Law), message })
+    use super::inventory::ResourceRefusal;
+    solve(law, staged, orders, seconds, economics, probability_budget, price_budget, work).map_err(|message| {
+        let refusal = match work.refusal() {
+            Some(ResourceRefusal::Work) => ForecastRefusal::Work,
+            Some(ResourceRefusal::Memory) => ForecastRefusal::Memory,
+            None => ForecastRefusal::Law,
+        };
+        ForecastFailure { refusal, message }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -2,8 +2,22 @@ use super::interval::Interval;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
+/// Why a solver budget refused: its work (or its deadline) ran out, or a
+/// buffer was not admitted (the host's memory admission, or the allocator
+/// itself after admission).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ResourceRefusal {
+    Work,
+    Memory,
+}
+
 /// Operation limits and host-aware admission for rebuildable solver buffers.
 /// Plain work counters remain usable by independent numerical callers.
+///
+/// A budget records the first refusal it gives (`refusal`): callers tell a
+/// solve that ran out of resources from one that failed on its law by that
+/// record, never by the error's text. A refused budget stays refused for the
+/// solve it serves.
 pub trait SolverWork {
     fn remaining(&self) -> usize;
     fn charge(&mut self, amount: usize) -> Result<()>;
@@ -13,6 +27,18 @@ pub trait SolverWork {
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.reserve(additional_bytes) }
     /// Wall time left before the deadline, when the budget has one.
     fn time_left(&self) -> Option<std::time::Duration> { None }
+    /// The first refusal this budget gave, if any.
+    fn refusal(&self) -> Option<ResourceRefusal>;
+    /// Record a refusal given outside the budget's own admissions (an
+    /// admitted buffer the allocator could not provide).
+    fn refuse(&mut self, refusal: ResourceRefusal);
+}
+
+/// An admitted buffer the allocator could not provide: recorded on `work`
+/// as a memory refusal, with the caller's message.
+pub(crate) fn allocation_refused(work: &mut dyn SolverWork, message: &str) -> String {
+    work.refuse(ResourceRefusal::Memory);
+    message.to_string()
 }
 
 /// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`):
@@ -36,13 +62,28 @@ pub fn thread_cpu_ns() -> Option<u64> {
     }
 }
 
+/// A plain work counter: it has no room for a record, so a refusal empties
+/// it and an empty counter reports one (as work: it cannot tell memory
+/// apart). Production solves use `ResourceLimitedWork`.
 impl SolverWork for usize {
     fn remaining(&self) -> usize { *self }
     fn charge(&mut self, amount: usize) -> Result<()> {
-        *self = self.checked_sub(amount).ok_or("inventory solver budget exhausted")?;
+        match self.checked_sub(amount) {
+            Some(left) => *self = left,
+            None => {
+                *self = 0;
+                return Err("inventory solver budget exhausted".into());
+            }
+        }
         Ok(())
     }
     fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
+    fn refusal(&self) -> Option<ResourceRefusal> {
+        (*self == 0).then_some(ResourceRefusal::Work)
+    }
+    fn refuse(&mut self, _refusal: ResourceRefusal) {
+        *self = 0;
+    }
 }
 
 /// The caller supplies resource observations from the running deployment.
@@ -74,6 +115,8 @@ pub struct ResourceLimitedWork {
     /// bounds the solve's peak live solver memory from above.
     admitted_bytes: u64,
     largest_admission: u64,
+    /// The first refusal given (`SolverWork::refusal`).
+    refused: Option<ResourceRefusal>,
 }
 
 impl ResourceLimitedWork {
@@ -91,7 +134,7 @@ impl ResourceLimitedWork {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
             remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            admitted_bytes: 0, largest_admission: 0,
+            admitted_bytes: 0, largest_admission: 0, refused: None,
         })
     }
 
@@ -103,6 +146,7 @@ impl ResourceLimitedWork {
         }
         let now = std::time::Instant::now();
         if now >= self.deadline {
+            self.refuse(ResourceRefusal::Work);
             return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
         }
         let left = self.deadline.saturating_duration_since(now).as_nanos();
@@ -133,7 +177,11 @@ impl ResourceLimitedWork {
         self.deadline = self.deadline.min(deadline);
         // The read schedule was set for the old deadline.
         self.next_read = self.charged;
-        self.check_time()
+        let checked = self.check_time();
+        if checked.is_err() {
+            self.refuse(ResourceRefusal::Work);
+        }
+        checked
     }
 
     /// Bytes admitted through this budget so far: an upper bound of the
@@ -163,19 +211,31 @@ impl SolverWork for ResourceLimitedWork {
     fn remaining(&self) -> usize { self.remaining }
     fn charge(&mut self, amount: usize) -> Result<()> {
         self.clock(amount)?;
-        self.remaining.charge(amount)
+        let charged = self.remaining.charge(amount);
+        if charged.is_err() {
+            self.refuse(ResourceRefusal::Work);
+        }
+        charged
     }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
         self.clock(1)?;
         self.reserve_memory(additional_bytes)
     }
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
-        (self.check)(additional_bytes)
-            .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"))?;
+        if let Err(reason) = (self.check)(additional_bytes) {
+            self.refuse(ResourceRefusal::Memory);
+            return Err(format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"));
+        }
         let bytes = u64::try_from(additional_bytes).unwrap_or(u64::MAX);
         self.admitted_bytes = self.admitted_bytes.saturating_add(bytes);
         self.largest_admission = self.largest_admission.max(bytes);
         Ok(())
+    }
+    fn refusal(&self) -> Option<ResourceRefusal> {
+        self.refused
+    }
+    fn refuse(&mut self, refusal: ResourceRefusal) {
+        self.refused.get_or_insert(refusal);
     }
 }
 
@@ -205,12 +265,6 @@ pub(crate) fn btree_heap<K, V>(map: &std::collections::BTreeMap<K, V>) -> u64 {
         + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>();
     let nodes = map.len() / 5 + 1;
     u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
-}
-
-pub(crate) fn solver_resource_exhausted(reason: &str) -> bool {
-    reason.starts_with("inventory solver budget exhausted")
-        || reason.starts_with("solver resource exhausted:")
-        || reason.starts_with("Unknown: inventory solver resource admission stopped:")
 }
 
 pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -> Result<()> {

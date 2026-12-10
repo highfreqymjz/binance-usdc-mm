@@ -69,7 +69,7 @@ use super::generator::{
     RowEconomics, RowStatus, axis, features, leaf_row,
 };
 use crate::Result;
-use crate::control::inventory::{SolverWork, reserve_solver_items, solver_resource_exhausted};
+use crate::control::inventory::{SolverWork, reserve_solver_items};
 use crate::control::value::PoissonTails;
 
 const EPS: f64 = f64::EPSILON;
@@ -207,7 +207,7 @@ pub(crate) fn occupation(
             return Ok((out, error));
         }
         if let Err(reason) = work.charge(rows.column.len() + n) {
-            if solver_resource_exhausted(&reason) {
+            if work.refusal().is_some() {
                 return Ok((out, error));
             }
             return Err(reason);
@@ -343,7 +343,7 @@ pub(crate) fn propose(
                 None, work, Reach::Record,
             ) {
                 Ok(row) => row,
-                Err(reason) if reason.starts_with("Unknown") && !solver_resource_exhausted(&reason) => {
+                Err(reason) if reason.starts_with("Unknown") && !work.refusal().is_some() => {
                     failed = Some(reason);
                     break;
                 }

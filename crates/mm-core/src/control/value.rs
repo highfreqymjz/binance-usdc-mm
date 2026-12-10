@@ -24,7 +24,7 @@
 //! is marked unavailable; every other state's successors are available,
 //! so the available states form a closed subsystem.
 
-use super::inventory::{SolverWork, reserve_solver_items, solver_resource_exhausted};
+use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{JointRows, RowStatus};
 use crate::Result;
 
@@ -770,13 +770,13 @@ pub(super) fn propagate_compact(
     loop {
         let alternating = match primary.step(sub, strip, work) {
             Ok(alternating) => alternating,
-            Err(reason) if solver_resource_exhausted(&reason) => break,
+            Err(_) if work.refusal().is_some() => break,
             Err(reason) => return Err(reason),
         };
         if let Some(candidate) = &mut lazy {
             match candidate.step(sub, strip, work) {
                 Ok(_) => {}
-                Err(reason) if solver_resource_exhausted(&reason) => break,
+                Err(_) if work.refusal().is_some() => break,
                 Err(reason) => return Err(reason),
             }
             if candidate.complete() && (!primary.complete() || candidate.work < primary.work) {
@@ -795,7 +795,7 @@ pub(super) fn propagate_compact(
                 // tail probe is used to predict the winning kernel.
                 match reserve_solver_items::<f64>(work, items) {
                     Ok(()) => lazy = Some(Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
-                    Err(reason) if solver_resource_exhausted(&reason) => {}
+                    Err(_) if work.refusal().is_some() => {}
                     Err(reason) => return Err(reason),
                 }
             }
@@ -890,7 +890,7 @@ pub(crate) fn occupancy(
         }
         let stop = used.saturating_add(step) > limit || match work.charge(step) {
             Ok(()) => false,
-            Err(reason) if solver_resource_exhausted(&reason) => true,
+            Err(_) if work.refusal().is_some() => true,
             Err(reason) => return Err(reason),
         };
         if stop {

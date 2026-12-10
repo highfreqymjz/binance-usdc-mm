@@ -209,7 +209,7 @@ fn reserve_selection_entry<T>(entries: &mut Vec<T>, extra: usize, work: &mut dyn
         let capacity = entries.capacity().checked_mul(2).unwrap_or(usize::MAX).max(4);
         let additional = capacity.checked_sub(entries.len()).ok_or("selection capacity overflow")?;
         super::inventory::reserve_solver_items::<T>(work, capacity)?;
-        entries.try_reserve_exact(additional).map_err(|_| "solver resource exhausted: retained search results")?;
+        entries.try_reserve_exact(additional).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: retained search results"))?;
     }
     work.reserve(extra)
 }
@@ -405,7 +405,7 @@ impl LevelTally {
         for (side, levels) in counts.iter_mut().enumerate() {
             let source = &domain.sides[side].levels;
             super::inventory::reserve_solver_items::<LevelCount>(work, source.len())?;
-            levels.try_reserve_exact(source.len()).map_err(|_| "solver resource exhausted: coverage")?;
+            levels.try_reserve_exact(source.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: coverage"))?;
             levels.extend(source.iter().map(|level| LevelCount { sizes: level.sizes(), ..LevelCount::default() }));
         }
         Ok(Self { counts })
@@ -532,7 +532,7 @@ fn visit_staged(
                 // The check ran out of the decision's resources: the search
                 // ends here (the plans valued before it stand), it is no
                 // refusal of the plan.
-                Err(reason) if exhausted(work) || super::inventory::solver_resource_exhausted(&reason) => {
+                Err(reason) if exhausted(work) || work.refusal().is_some() => {
                     ended = Some(reason.clone());
                     return Err(reason);
                 }
@@ -559,7 +559,7 @@ fn visit_staged(
                             }
                             all.push(staged);
                         }
-                        Err(reason) if !keep && (exhausted(work) || super::inventory::solver_resource_exhausted(&reason)) => {
+                        Err(reason) if !keep && (exhausted(work) || work.refusal().is_some()) => {
                             ended = Some(reason.clone());
                             return Err(reason);
                         }
@@ -593,7 +593,7 @@ fn visit_staged(
     match result {
         Ok(()) => Ok((None, coverage)),
         Err(reason) if keep_visited && (ended.is_some() || exhausted(work)
-            || super::inventory::solver_resource_exhausted(&reason)) => Ok((Some(ended.unwrap_or(reason)), coverage)),
+            || work.refusal().is_some()) => Ok((Some(ended.unwrap_or(reason)), coverage)),
         Err(reason) => Err(reason),
     }
 }
@@ -879,7 +879,7 @@ pub(crate) fn refine_condition_partition(
         let mut best: Option<(f64, Selection, crate::control::condition::ConditionLeaves)> = None;
         let candidates = match leaves.quantile_splits(parameters, work) {
             Ok(candidates) => candidates,
-            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+            Err(_) if work.refusal().is_some() => break,
             Err(reason) => return Err(reason),
         };
         for (leaf, axis, threshold) in candidates {
@@ -898,7 +898,7 @@ pub(crate) fn refine_condition_partition(
             units = before.saturating_sub(work.remaining());
             let (refined, refined_leaves) = match solved {
                 Ok(solved) => solved,
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => {
+                Err(_) if work.refusal().is_some() => {
                     stopped = true;
                     break;
                 }
@@ -1017,12 +1017,12 @@ pub(crate) fn refresh_candidates(
     match same_domain {
         Ok(true) => {}
         Ok(false) => return Ok(None),
-        Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => return Ok(None),
+        Err(reason) if reason.starts_with("Unknown") || work.refusal().is_some() => return Ok(None),
         Err(reason) => return Err(reason),
     }
     let new_cut = match StageCut::new(cut, new.condition, new.phases, work) {
         Ok(stage_cut) => stage_cut,
-        Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => return Ok(None),
+        Err(reason) if reason.starts_with("Unknown") || work.refusal().is_some() => return Ok(None),
         Err(reason) => return Err(reason),
     };
     // The plan under the new law, read on the published table: Ok(None)
@@ -1118,7 +1118,7 @@ pub(crate) fn refresh_candidates(
     });
     match visited {
         Err(_) if unbounded => Ok(None),
-        Err(reason) if super::inventory::solver_resource_exhausted(&reason) => Ok(None),
+        Err(_) if work.refusal().is_some() => Ok(None),
         Err(reason) => Err(reason),
         Ok((Some(_), _)) => Ok(None),
         Ok((None, _)) if baseline.is_none() => Err("the refresh reached no baseline".into()),
@@ -1479,13 +1479,16 @@ mod tests {
         assert_eq!(visit(&crossing), plain);
     }
 
-    /// A work budget with a deadline far away and unbounded units.
-    struct Timed;
+    /// A work budget with a deadline far away and unbounded units; a solve
+    /// that runs out of resources records it here (`refuse`).
+    struct Timed(Option<super::super::inventory::ResourceRefusal>);
     impl SolverWork for Timed {
         fn remaining(&self) -> usize { usize::MAX }
         fn charge(&mut self, _: usize) -> Result<()> { Ok(()) }
         fn reserve(&mut self, _: usize) -> Result<()> { Ok(()) }
         fn time_left(&self) -> Option<std::time::Duration> { Some(std::time::Duration::from_secs(3600)) }
+        fn refusal(&self) -> Option<super::super::inventory::ResourceRefusal> { self.0 }
+        fn refuse(&mut self, refusal: super::super::inventory::ResourceRefusal) { self.0.get_or_insert(refusal); }
     }
 
     /// A candidate solve the resources stop ends the refinement at once with
@@ -1500,18 +1503,21 @@ mod tests {
             .collect();
         let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
         let coarse = leaves.partition();
-        for (first, solved_expected) in [("solver resource exhausted: test", 1), ("Unknown: no law here", 4)] {
+        for (exhausted, solved_expected) in [(true, 1), (false, 4)] {
             let mut calls = 0;
             let partition = refine_condition_partition(
                 &law, (Selection::default(), leaves.clone(), std::time::Duration::ZERO),
-                &mut |_, _| {
+                &mut |_, work| {
                     calls += 1;
-                    (Err(if calls == 1 { first.to_string() } else { "Unknown: no law here".to_string() }), std::time::Duration::ZERO)
+                    if calls == 1 && exhausted {
+                        work.refuse(super::super::inventory::ResourceRefusal::Work);
+                    }
+                    (Err("Unknown: no law here".to_string()), std::time::Duration::ZERO)
                 },
-                &mut Timed,
+                &mut Timed(None),
             ).unwrap();
             assert_eq!(partition, coarse);
-            assert_eq!(calls, solved_expected, "{first}");
+            assert_eq!(calls, solved_expected, "{exhausted}");
         }
     }
 
@@ -1543,10 +1549,11 @@ mod tests {
                     let refined = leaves.with_partition(&law, partition, work);
                     (refined.map(|refined| (valued(1.0), refined)), std::time::Duration::ZERO)
                 } else {
+                    work.refuse(super::super::inventory::ResourceRefusal::Work);
                     (Err("solver resource exhausted: test".to_string()), std::time::Duration::ZERO)
                 }
             },
-            &mut Timed,
+            &mut Timed(None),
         ).unwrap();
         assert_eq!(calls, 2);
         assert_eq!(partition, accepted);

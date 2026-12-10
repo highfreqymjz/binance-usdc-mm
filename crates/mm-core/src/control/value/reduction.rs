@@ -65,7 +65,7 @@
 
 use super::{
     Available, CenteredValues, Checked, EPS, NodeValue, Segment, Strip, available, gamma_bound, propagate_compact,
-    reserve_solver_items, solver_resource_exhausted, sup,
+    reserve_solver_items, sup,
 };
 use crate::control::inventory::SolverWork;
 use crate::Result;
@@ -460,7 +460,7 @@ pub(super) fn evaluate_reduced(
             Ok(Ok(values))
         }
         Ok(None) => Ok(Err(Refused { refusal, settled: settled && unreduced.is_none(), unreduced })),
-        Err(reason) if solver_resource_exhausted(&reason) => {
+        Err(_) if work.refusal().is_some() => {
             Ok(Err(Refused { refusal: ReductionRefusal::Resources, settled: false, unreduced: None }))
         }
         Err(reason) if reason.starts_with("Unknown") => {
@@ -945,7 +945,7 @@ fn handoff(
             &mut this, work,
         ) {
             Ok(found) => found,
-            Err(reason) if solver_resource_exhausted(&reason) => break,
+            Err(_) if work.refusal().is_some() => break,
             Err(reason) => return Err(reason),
         };
         if let Some((tail, mut report)) = found {
@@ -969,7 +969,7 @@ fn handoff(
     if at < seconds {
         match advance(seconds, false, &mut collected, &mut at, &mut current, &mut carried, spent, work) {
             Ok(_) => {}
-            Err(reason) if solver_resource_exhausted(&reason) => {
+            Err(_) if work.refusal().is_some() => {
                 let later: Vec<f64> = segment.nodes.iter().copied().filter(|&s| s > at).collect();
                 collected.extend(held_partial(sub, &current, reward, half, at, carried, &later, rows, work)?);
             }

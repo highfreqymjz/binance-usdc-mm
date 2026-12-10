@@ -1096,7 +1096,7 @@ pub(crate) fn optimize_live_quotes(
         decision.evaluated.clear();
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
-            .map_err(|_| "solver resource exhausted: evaluated plans")?;
+            .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
         let numerical_unresolved = selection.valued.iter().skip(1)
             .any(|valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0);
         for valued in &selection.valued {

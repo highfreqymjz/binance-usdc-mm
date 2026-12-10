@@ -213,6 +213,8 @@ pub struct ReleaseSolve {
 struct CappedWork<'a> {
     inner: &'a mut dyn crate::control::inventory::SolverWork,
     left: usize,
+    /// The refusal this share gave itself (its cap), apart from the pass's.
+    refused: Option<crate::control::inventory::ResourceRefusal>,
 }
 
 impl crate::control::inventory::SolverWork for CappedWork<'_> {
@@ -220,8 +222,11 @@ impl crate::control::inventory::SolverWork for CappedWork<'_> {
         self.left.min(self.inner.remaining())
     }
     fn charge(&mut self, amount: usize) -> Result<()> {
-        self.left = self.left.checked_sub(amount)
-            .ok_or("solver resource exhausted: the refresh would cost more than the solve it refreshes")?;
+        let Some(left) = self.left.checked_sub(amount) else {
+            self.refuse(crate::control::inventory::ResourceRefusal::Work);
+            return Err("solver resource exhausted: the refresh would cost more than the solve it refreshes".into());
+        };
+        self.left = left;
         self.inner.charge(amount)
     }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
@@ -232,6 +237,12 @@ impl crate::control::inventory::SolverWork for CappedWork<'_> {
     }
     fn time_left(&self) -> Option<std::time::Duration> {
         self.inner.time_left()
+    }
+    fn refusal(&self) -> Option<crate::control::inventory::ResourceRefusal> {
+        self.refused.or(self.inner.refusal())
+    }
+    fn refuse(&mut self, refusal: crate::control::inventory::ResourceRefusal) {
+        self.refused.get_or_insert(refusal);
     }
 }
 
@@ -3100,7 +3111,7 @@ impl State {
             // (`ReleasedPiece::solve_work`), so a failed refresh leaves a
             // new solve at least the rest of the pass's budget.
             let allowance = usize::try_from(incumbent.table.reduction_summary().actual_solve_work).unwrap_or(usize::MAX);
-            let mut refresh_work = CappedWork { inner: &mut *work, left: allowance };
+            let mut refresh_work = CappedWork { inner: &mut *work, left: allowance, refused: None };
             let work: &mut dyn crate::control::inventory::SolverWork = &mut refresh_work;
             let unchanged = (|| -> Result<Option<bool>> {
                 let partition = &incumbent.solve.partition;
