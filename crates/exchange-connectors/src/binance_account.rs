@@ -564,10 +564,9 @@ mod capital_rig_tests {
     }
 
     /// The authorized stress loss limit is part of the legal domain of the
-    /// decision: the live legal check (`State::check_live_plan` →
-    /// `check_risk_at` → `FundedExposureBase::check`, the send boundary's
-    /// own gate) refuses the stressed Post, and the candidate is omitted
-    /// with that reason ("contingent loss exceeds authorized resources"). A
+    /// decision: the live legal check (`check_live_plan` →
+    /// `check_risk_at`) refuses each plan whose stressed exposure passes the
+    /// limit, and the candidate is omitted with that reason. A
     /// 10% Mark move at 101 is ⌈10.1⌉ = 11 atoms: a buy at 100 loses 10 per
     /// lot at the stressed Mark 90 (a sell at 102 loses 10 at 112), above
     /// the limit 5. The control is the same quoting rig without the

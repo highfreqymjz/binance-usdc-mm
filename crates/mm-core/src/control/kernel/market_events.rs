@@ -153,6 +153,12 @@ pub(crate) struct ProductionLaw<'a> {
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
     /// The private report clock of own fills.
     pub report: Option<&'a crate::control::model::ReportDelayLaw>,
+    /// The private fill price tilt θ (own bids, own asks; 1/(lot·tick)) the
+    /// frozen model publishes (`ExecutionLaw::price_residual`): applied to
+    /// every event's joint marks (`forecast::tilt_fill_marks`, final design
+    /// §3 price: the private residual updates the same joint mark law);
+    /// zero, the public law, until the Learner's window fit is identified.
+    pub fill_tilt: [f64; 2],
 }
 
 /// The condition chain of one frozen market law and its exposure evidence
@@ -211,6 +217,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub disposal: Option<&'a crate::control::model::DisposalDepthLaw>,
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
     pub report: Option<&'a crate::control::model::ReportDelayLaw>,
+    pub fill_tilt: [f64; 2],
 }
 
 impl OwnedProductionLaw<'_> {
@@ -229,6 +236,7 @@ impl OwnedProductionLaw<'_> {
             disposal: self.disposal,
             touch: self.touch,
             report: self.report,
+            fill_tilt: self.fill_tilt,
         }
     }
 }
@@ -296,6 +304,7 @@ impl<'a> ProductionLaw<'a> {
             disposal: model.execution.disposal_depth.as_ref(),
             touch: model.execution.touch_depth.as_ref(),
             report: model.execution.report_delay.as_ref(),
+            fill_tilt: if model.execution.price_residual.identified { model.execution.price_residual.tilt } else { [0.0; 2] },
         })
     }
 }
@@ -1320,6 +1329,7 @@ impl EventLaw for ProductionLaw<'_> {
             event.marks = std::mem::take(&mut marks);
             merge_identical(&mut event.marks, work)?;
             normalize(&mut event.marks)?;
+            crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.fill_tilt, self.tick_atoms)?;
         }
         Ok(())
     }

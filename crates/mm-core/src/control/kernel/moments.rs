@@ -39,7 +39,9 @@
 //! built, or that reaches one through L or K, has no value. Only the
 //! requested columns are computed.
 
-use super::generator::{Counting, Coupling, JointRows, Representatives, RowStatus};
+use super::generator::{Coupling, JointRows, Representatives, RowStatus};
+#[cfg(test)]
+use super::generator::Counting;
 use crate::Result;
 use crate::control::inventory::{SolverWork, reserve_solver_items};
 use crate::control::value::{PoissonTails, poisson_pmf};
@@ -259,7 +261,11 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     }
 }
 
-/// T_k and C_k per row for the requested levels.
+/// T_k and C_k per row for the requested levels: a reading of
+/// `count_functionals` the tests check the T/C numerics with (production
+/// reads the functionals its consumer needs directly, `forecast::fill_forecast`;
+/// final design §5.4 "仅为实际标签/经济消费者算所需列").
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CountMoments {
     pub levels: Vec<u64>,
@@ -273,6 +279,7 @@ pub(crate) struct CountMoments {
     pub price_error: f64,
 }
 
+#[cfg(test)]
 impl CountMoments {
     /// (T_k, C_k) of each level under a start law over rows.
     pub(crate) fn at(&self, start: &[(usize, f64)]) -> Result<Vec<(f64, f64)>> {
@@ -330,6 +337,7 @@ pub(crate) fn count_functionals(
 
 /// T/C of one side's `levels` to the endpoint: g_k = P(F ≥ k),
 /// w_k = E[ΔX·1{F ≥ k}].
+#[cfg(test)]
 pub(crate) fn count_moments(
     representatives: &Representatives, rows: &JointRows, counting: Counting, side: usize, levels: &[u64], seconds: f64,
     probability_budget: f64, price_budget: f64, work: &mut dyn SolverWork,
@@ -357,6 +365,7 @@ pub(crate) fn count_moments(
 /// 联合分布直接积分"): P(F_b > 0, F_a > 0) and E[F_b F_a], each with its X
 /// companion, on rows built with `Counting::both` capped at each order's
 /// real lots (so the product is exact, not truncated).
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct JointFills {
     pub available: Vec<bool>,
@@ -371,6 +380,7 @@ pub(crate) struct JointFills {
     pub companion_error: f64,
 }
 
+#[cfg(test)]
 pub(crate) fn joint_fills(
     representatives: &Representatives, rows: &JointRows, counting: Counting, seconds: f64,
     value_budget: f64, companion_budget: f64, work: &mut dyn SolverWork,

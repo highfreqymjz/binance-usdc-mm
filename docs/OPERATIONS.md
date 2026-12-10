@@ -193,6 +193,23 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 | 正机会可估覆盖 | `valued_quote_ns`、`valued_quote_observable_ns`、`positive_b_ns`、`positive_b_observable_ns`、`authorized_ns`、`observable_authorized_ns`、`decisions_positive_b`、`decisions_positive_b_proven`；`mm-report.py` 的 `operating_quotes` | 两个分母（授权时间、可观测时间）都报告；只做记录，不设固定在簿率门 |
 | 八类无报价原因分布 | `{ask,bid}_r4_*_ns`（含 `unattributed`）、`{side}_gap_*_ns`；`operating_quotes.sides.*.classes_sum_to_empty` | 各类之和等于空档时间；`unattributed` 占比偏高说明结构化原因字段缺失，需交 A3/A0 补上 |
 | 请求窗口基线（#750：driver 每轮用 `open_exclusive_windows` 补齐基线） | 状态快照 `requests`（`ready`、各维度的 `last_window_used`、`peak_window_used`、`blocked_until_ms`、`throttle_streak`）；运行日志中 `RequestExclusiveWindows` 被拒的故障记录；Unknown 原因 "request windows unavailable" 的次数 | `ready` 一直为真；没有 exclusive 窗口被拒；Unknown 原因里不出现 "request windows unavailable"；`{side}_gap_request_cooldown_ns` 能由真实限频解释 |
+| 刷新沿用率（#813，规范 §6.2） | 运行日志 `model_lifecycle` 记录的 `release_refresh_passes`，按 detail 末尾的 `RefreshOutcome`（`Reused`、`MayChange`、`CoverageMiss`、`Unbounded`、`Capped`）分类；`mm-report.py` 的 `runtime.control_renewals.release_refreshes` | 沿用率 = `Reused` ÷ 全部刷新次数。报告各类次数；`CoverageMiss`、`Unbounded` 偏多说明发布表常常盖不住当前状态，需交 A2/A3 判断 |
+| 队列过滤预算与拒绝（#819、#828） | #828 合并后：`model_lifecycle.json`：`queue_filter_ns_per_entry`（预算所用每条 CPU ns 的批均值）、`queue_filter_states_binding`（内存条目数截住单事件展开的次数）、`queue_filter_refusals`、`queue_filter_refusing_orders`（当前跟踪订单中被预算拒绝的事件数与订单数，订单移除后不再计入）；已安装 Model 的 `queue_filter_budget`（`states`、`work`）；`mm-report.py` 的 `learning.trader` 同名字段。分母用 `runtime.operational_rates.events` | 拒绝率 = `queue_filter_refusals` ÷ 同期事件数，同时报告预算的 `states`、`work` 和每条 ns。拒绝持续出现说明 5 ms 份额或内存装不下真实展开，队列律变 Unknown、不报价，需交负责人判断；`ApplyBesidesQueueFilter` 分段没有生产者之前，份额按整个 5 ms 计 |
+| ws-fapi 命令往返（#821、#829） | `latency_send_to_ack`（`mm-report.py` 的 `runtime.latency.latency_send_to_ack`）；普通命令（Post、Amend、经济撤单）走 ws-fapi，保护撤单和处置单走 REST，这一分段两种协议混在一起 | 报告 P99 和样本数。按协议分开的往返分段目前没有，无法单独给出 ws 往返；需要时交 A0 在运行日志按协议拆分 |
+
+
+**#408 测量索引。** 负责人要求的八项，对应上表的行和 `mm-report.py` 字段：
+
+| 测量 | `mm-report.py` 字段 | 上表行 |
+|---|---|---|
+| RSS | `runtime.peak_rss_bytes`（另见状态快照 `rss_window_peak_bytes`） | 资源峰值 |
+| 单事件延迟 | `runtime.latency.latency_session_apply`、`latency_receive_to_commit`；`runlog.ingress_lag` | committed cut→Diff P99、队列过滤预算与拒绝 |
+| 决策延迟 P99 | `runtime.latency.latency_decision_cut_to_proposal`（含排队）、`latency_decision_compute`（纯计算） | committed cut→Diff P99、纯计算 |
+| 刷新沿用率 | `runtime.control_renewals.release_refreshes` | 刷新沿用率 |
+| 队列过滤拒绝率 | （#828 合并后）`learning.trader.queue_filter_refusals`、`queue_filter_refusing_orders`、`queue_filter_states_binding`、`queue_filter_ns_per_entry` | 队列过滤预算与拒绝 |
+| 删失比例 | `learning.censoring` | 自有/外部量不可分的删失 |
+| WS 往返 | `runtime.latency.latency_send_to_ack`（与 REST 混合） | ws-fapi 命令往返 |
+| enclosure 来源 | `runtime.release_reduction.readings[].enclosure` | 奖励区间包络来源 |
 
 ## 新实例一次性部署清单（新实例、新 WAL）
 

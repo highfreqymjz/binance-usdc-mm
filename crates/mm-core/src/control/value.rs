@@ -558,9 +558,9 @@ pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Resu
 /// Its owner creates it for one row set and drops it with them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReductionMemo {
-    pub(super) refused: std::collections::BTreeMap<(Vec<bool>, u64), ReductionRefusal>,
+    refused: std::collections::BTreeMap<(Vec<bool>, u64), ReductionRefusal>,
     /// Measured work per second, per (available set, strip length).
-    pub(super) measured: std::collections::BTreeMap<(Vec<bool>, u64), reduction::Measured>,
+    measured: std::collections::BTreeMap<(Vec<bool>, u64), reduction::Measured>,
 }
 
 impl ReductionMemo {

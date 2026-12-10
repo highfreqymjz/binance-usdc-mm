@@ -117,8 +117,10 @@ pub struct Status {
     /// probe's batch mean); None before a probe measured it.
     pub queue_filter_ns_per_entry: Option<f64>,
     /// Events whose queue filter budget refused an order's expansion
-    /// (`ExecutionBelief::filter_refusals`), summed over the orders the Core
-    /// tracks now, and how many of those orders had any.
+    /// (`ExecutionBelief::filter_refusals`): every one since this process
+    /// started, counted per order as it rose at the Learner's budget
+    /// evaluations (orders that left included); and how many of the orders
+    /// the Core tracks now had any.
     pub queue_filter_refusals: u64,
     pub queue_filter_refusing_orders: u64,
     /// The reward terms of the installed release's enclosures (A5
@@ -997,10 +999,9 @@ impl Lifecycle {
         self.status.queue_filter_states_binding = resource_pressure::queue_filter_states_binding();
         self.status.queue_filter_ns_per_entry = resource_pressure::queue_filter_ns_per_unit();
         // At most a few orders are tracked: one pass, no allocation.
-        let (refusals, refusing) = state.execution.filter_refusals()
-            .fold((0u64, 0u64), |(total, orders), (_, count)| (total.saturating_add(count), orders + u64::from(count > 0)));
-        self.status.queue_filter_refusals = refusals;
-        self.status.queue_filter_refusing_orders = refusing;
+        self.status.queue_filter_refusals = resource_pressure::queue_filter_refusals();
+        self.status.queue_filter_refusing_orders = state.execution.filter_refusals()
+            .fold(0u64, |orders, (_, count)| orders + u64::from(count > 0));
         // Read once per installed snapshot: the summary walks the release's
         // pieces, and its identity is cached on the snapshot.
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
