@@ -1284,8 +1284,8 @@ fn normalize(marks: &mut [JointMark]) -> Result<()> {
 }
 
 impl EventLaw for ProductionLaw<'_> {
-    fn fill_tilt(&self) -> [f64; 2] {
-        self.fill_tilt
+    fn fill_tilt(&self) -> Option<crate::control::kernel::generator::FillTilt> {
+        Some(crate::control::kernel::generator::FillTilt { theta: self.fill_tilt, tick_atoms: self.tick_atoms })
     }
 
     fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {

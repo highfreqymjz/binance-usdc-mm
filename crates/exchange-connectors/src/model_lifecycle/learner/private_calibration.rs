@@ -1247,11 +1247,11 @@ struct Forecast {
     /// E[Σ_k ΔM̃·1{lot k filled}], ticks × lots.
     lot_mark_ticks: f64,
     /// ∂E[F·ΔM]/∂θ_s per side at the tilt the forecast's law applied, and
-    /// that applied tilt θ⁰: the window response the price tilt is fitted
-    /// against (`price_tilt`). None while the background forecast does not
-    /// carry them (the window response PR and the A1/A3 interfaces): such a
-    /// label is scored but enters no tilt fit, so the published tilt stays
-    /// the public law.
+    /// that applied tilt θ⁰ (the law's `fill_tilt`, the model's identified
+    /// tilt): the window response the price tilt is fitted against
+    /// (`price_tilt`, whose pseudo-label adds back response·θ⁰ so the fit
+    /// does not feed on its own tilt). None when the forecast carries none
+    /// (the base law's): such a label is scored but enters no tilt fit.
     lot_mark_sensitivity: Option<[f64; 2]>,
     applied_tilt: Option<[f64; 2]>,
 }
@@ -1261,8 +1261,8 @@ impl Forecast {
         Self {
             probability: moments.probability, lots: moments.lots,
             lots_squared: moments.lots_squared, lot_mark_ticks: moments.lot_mark_ticks,
-            lot_mark_sensitivity: None,
-            applied_tilt: None,
+            lot_mark_sensitivity: moments.lot_mark_sensitivity,
+            applied_tilt: moments.applied_tilt,
         }
     }
 

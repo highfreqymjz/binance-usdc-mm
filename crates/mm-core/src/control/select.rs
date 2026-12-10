@@ -392,6 +392,13 @@ pub struct FillForecastMoments {
     pub lots_squared: f64,
     /// E[F·(M_end − M_cut)], lots × ticks.
     pub lot_mark_ticks: f64,
+    /// ∂E[F·(M_end − M_cut)]/∂θ_s (own bids, own asks) at the fill price
+    /// tilt θ⁰ the forecast's law applied, lots² × ticks², and that θ⁰
+    /// (`ProductionLaw::fill_tilt`, the model's identified tilt): the window
+    /// response the Learner fits the private price tilt against. The
+    /// production-law (corrected) forecast only.
+    pub lot_mark_sensitivity: Option<[f64; 2]>,
+    pub applied_tilt: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1286,19 +1293,25 @@ fn order_fill_forecasts(
     // the strictest of the companion columns (the 1{F > 0} column, ticks),
     // so every companion is resolved at least that finely.
     let price_resolution = MOMENT_RESOLUTION * 0.5;
-    let solve = |law: &dyn super::kernel::generator::EventLaw, work: &mut dyn super::inventory::SolverWork| {
-        super::forecast::fill_forecast(law, states, &orders, seconds, economics, MOMENT_RESOLUTION, price_resolution, work)
+    // The corrected (production) law's forecast carries the tilt response
+    // the private price tilt is fitted against; the base law's does not.
+    let solve = |law: &dyn super::kernel::generator::EventLaw, response: bool, work: &mut dyn super::inventory::SolverWork| {
+        super::forecast::fill_forecast(law, states, &orders, seconds, economics, MOMENT_RESOLUTION, price_resolution, response, work)
     };
-    let (corrected, corrected_failure) = match solve(corrected, work) {
+    let (corrected, corrected_failure) = match solve(corrected, true, work) {
         Ok(forecast) => (Some(forecast), None),
         Err(failure) => (None, Some(failure)),
     };
-    let (base, base_failure) = match solve(base, work) {
+    let (base, base_failure) = match solve(base, false, work) {
         Ok(forecast) => (Some(forecast), None),
         Err(failure) => (None, Some(failure)),
     };
-    let moments = |f: &super::forecast::StepForecast| FillForecastMoments {
-        probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
+    let moments = |forecast: &super::forecast::JointStepForecast, k: usize| {
+        let f = &forecast.orders[k];
+        FillForecastMoments {
+            probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
+            lot_mark_sensitivity: f.lot_mark_sensitivity, applied_tilt: forecast.applied_tilt,
+        }
     };
     let mut forecasts = Vec::with_capacity(working.len());
     for (k, &(side, key, price_ticks, lots)) in working.iter().enumerate() {
@@ -1307,8 +1320,8 @@ fn order_fill_forecasts(
             order_id: key.id, generation: key.generation, price_ticks,
             lots: i64::try_from(lots).map_err(|_| "forecast lots overflow")?,
             reference_ticks, endpoint_ns,
-            corrected: corrected.as_ref().map(|forecast| moments(&forecast.orders[k])),
-            base: base.as_ref().map(|forecast| moments(&forecast.orders[k])),
+            corrected: corrected.as_ref().map(|forecast| moments(forecast, k)),
+            base: base.as_ref().map(|forecast| moments(forecast, k)),
         });
     }
     let joint = corrected.and_then(|forecast| forecast.joint)

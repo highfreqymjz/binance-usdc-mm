@@ -278,7 +278,8 @@ pub(crate) struct SignedChain<'a> {
     /// u₀ per column, per row (the counted functionals).
     pub start: &'a [Vec<f64>],
     pub seconds: f64,
-    /// Sup-norm budgets of u, ∂u, w, ∂w (their own units).
+    /// Sup-norm budgets of u, ∂u, w, ∂w (their own units); +∞ for a level
+    /// no caller reads (its error still enters the levels that read it).
     pub budgets: [f64; 4],
 }
 
@@ -342,7 +343,7 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         || !coupling_shaped(chain.price, n)
         || chain.responses.iter().any(|response| !coupling_shaped(&response.rate, n) || !coupling_shaped(&response.increment, n))
         || !(chain.seconds.is_finite() && chain.seconds >= 0.0)
-        || chain.budgets.iter().any(|budget| !(budget.is_finite() && *budget > 0.0))
+        || chain.budgets.iter().any(|budget| !(*budget > 0.0))
     {
         return Err("invalid signed chain".into());
     }
@@ -539,6 +540,29 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
     }
 }
 
+/// The counted functionals of `count_functionals` with the tilt response
+/// chain (`signed_chain`) on rows built with `Counting::with_tilt_response`:
+/// u, w and their slopes in θ_b and θ_a per functional; ∂u is not read
+/// (the tilt keeps every fill group's mass), so only u, w and ∂w carry
+/// budgets.
+pub(crate) fn count_functionals_with_response(
+    representatives: &Representatives, rows: &JointRows, functionals: &[&dyn Fn([u64; 2]) -> f64], seconds: f64,
+    budgets: [f64; 3], work: &mut dyn SolverWork,
+) -> Result<SignedChainValue> {
+    let price = rows.price_increment.as_ref().ok_or("T/C rows were built without a counting extension")?;
+    let response = rows.tilt_response.as_ref().ok_or("T/C rows were built without the tilt response")?;
+    if functionals.is_empty() {
+        return Err("no T/C functional requested".into());
+    }
+    let pairs = counted_pairs(representatives, rows, work)?;
+    reserve_solver_items::<f64>(work, rows.len().checked_mul(functionals.len()).ok_or("T/C size overflow")?)?;
+    let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
+    signed_chain(&SignedChain {
+        rows, price, responses: &[&response[0], &response[1]], start: &start, seconds,
+        budgets: [budgets[0], f64::INFINITY, budgets[1], budgets[2]],
+    }, work)
+}
+
 /// T_k and C_k per row for the requested levels: a reading of
 /// `count_functionals` the tests check the T/C numerics with (production
 /// reads the functionals its consumer needs directly, `forecast::fill_forecast`;
@@ -719,8 +743,8 @@ mod tests {
     }
 
     impl EventLaw for Tilted<'_> {
-        fn fill_tilt(&self) -> [f64; 2] {
-            self.theta
+        fn fill_tilt(&self) -> Option<super::super::generator::FillTilt> {
+            Some(super::super::generator::FillTilt { theta: self.theta, tick_atoms: 1 })
         }
 
         fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
@@ -744,7 +768,9 @@ mod tests {
     /// and ∂E[F]/∂θ = 0 (the tilt keeps the group's mass). Rows are built
     /// at θ − h, θ and θ + h with the same `build_rows`; the analytic
     /// response at θ meets the central difference within the chain's error,
-    /// the differences' errors over 2h and the truncation h²/6·T·(range S)³.
+    /// the differences' errors over 2h and the truncation h²/6·|∂³/∂θ³| =
+    /// h²/6·T·|κ₄(S)| ≤ h²/6·T·R⁴/8 (R the range of S: the fourth cumulant
+    /// of a law on an interval of length R is at most R⁴/8).
     #[test]
     fn the_tilt_response_is_the_derivative_of_the_tilted_chain() {
         let contract = test_contract();
@@ -791,7 +817,7 @@ mod tests {
             let analytic = chain.companion_response[0][0][0];
             let ((plus, plus_error), (minus, minus_error)) = (companion_at([theta_b + h, 0.0]), companion_at([theta_b - h, 0.0]));
             let central = (plus - minus) / (2.0 * h);
-            let tolerance = chain.errors[3] + (plus_error + minus_error) / (2.0 * h) + h * h / 6.0 * fill * range.powi(3);
+            let tolerance = chain.errors[3] + (plus_error + minus_error) / (2.0 * h) + h * h / 6.0 * fill * range.powi(4) / 8.0;
             assert!((analytic - central).abs() <= tolerance, "θ={theta_b}: {analytic} vs {central} (±{tolerance})");
             // Closed form: T·Var_θ[S].
             let weights = jumps.map(|jump| (theta_b * jump as f64).exp());
@@ -804,6 +830,84 @@ mod tests {
             assert!(chain.value_response[0][0][0].abs() <= chain.errors[1]);
             // u and w are the production solve's.
             assert!((chain.companion[0][0] - companion_at(theta).0).abs() <= chain.errors[2] + companion_at(theta).1);
+        }
+    }
+
+    /// The full model's response, through the integration weights: the
+    /// two fill marks of `the_tilt_response_is_the_derivative_of_the_tilted_chain`
+    /// lead to two states of one reached leaf (same class, BBO up 2 or down
+    /// 1), whose stay weights are the entered occupation of the arrival flux
+    /// φ = λ·p_θ(m) over the horizon (`Leaf`). From each, the BBO moves
+    /// once more at its own rate (up 3 at rate 2, down 2 at rate ½) into a
+    /// state of the same leaf that stays, so the leaf's self-loop increment
+    /// (the diagonal of L¹) is the weighted mean of the points' rate·ΔX and
+    /// moves with θ only through the weights. Rows rebuilt in full at θ ± h
+    /// (arrivals, weights and all) give a central difference D(h); with
+    /// D(2h) the truncation c·h² + O(h⁴) is at most |D(2h) − D(h)|/3 plus
+    /// its own O(h⁴), so the analytic response meets D(h) within the chain's
+    /// error, the solves' errors over 2h and |D(2h) − D(h)|.
+    #[test]
+    fn the_tilt_response_carries_the_arrival_weights() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let key = OrderKey { id: 1, generation: 1 };
+        let mut start = base();
+        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
+        let (lambda, seconds, jumps) = (3.0, 0.4, [2_i64, -1]);
+        let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders[0].is_some() {
+            let marks = jumps.map(|jump| {
+                let mut changes = execution(0, 100, 1).to_vec();
+                changes.push(Change::EconomicBbo(Some([100 + jump, 101 + jump])));
+                mark(0.5, changes, true)
+            });
+            vec![PredictedEvent { rate: lambda, marks: marks.to_vec() }]
+        } else {
+            match state.core.economic_bbo_atoms {
+                Some([102, 103]) => vec![PredictedEvent { rate: 2.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([105, 106]))], true)] }],
+                Some([99, 100]) => vec![PredictedEvent { rate: 0.5, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([97, 98]))], true)] }],
+                _ => Vec::new(),
+            }
+        })));
+        let counting = Counting::one(0, key, 1, StopRule::Horizon);
+        let lots = |pair: [u64; 2]| pair[0] as f64;
+        let representatives = || {
+            let mut representatives = Representatives::default();
+            representatives.add_exposure(start, 1.0, 1).unwrap();
+            representatives.horizon_seconds = Some(seconds);
+            representatives
+        };
+        let companion_at = |theta: [f64; 2]| -> (f64, f64) {
+            let mut representatives = representatives();
+            let rows = build_rows(&mut representatives, &Tilted { law: &law, theta }, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
+            let solved = count_functionals(&representatives, &rows, &[&lots], seconds, 1e-13, 1e-13, &mut usize::MAX.clone()).unwrap();
+            (solved.companion[0][0], solved.companion_error)
+        };
+        let h = 1e-4;
+        let central = |theta_b: f64, step: f64| -> (f64, f64) {
+            let ((plus, plus_error), (minus, minus_error)) = (companion_at([theta_b + step, 0.0]), companion_at([theta_b - step, 0.0]));
+            ((plus - minus) / (2.0 * step), (plus_error + minus_error) / (2.0 * step))
+        };
+        for theta_b in [0.0, 0.3, -0.5] {
+            let theta = [theta_b, 0.0];
+            let mut representatives = representatives();
+            let rows = build_rows(&mut representatives, &Tilted { law: &law, theta }, &Wait, &economics,
+                Some(counting.with_tilt_response()), &mut usize::MAX.clone()).unwrap();
+            // The reached leaf integrates more than one point, and their
+            // arrivals move with θ.
+            assert!(representatives.leaves.iter().any(|leaf| leaf.arrivals.len() >= 2
+                && leaf.arrival_tilt.values().flat_map(|by_parent| by_parent.values()).any(|tilt| tilt.slope[0] != 0.0)));
+            let response = rows.tilt_response.as_ref().unwrap();
+            let pairs = counted_pairs(&representatives, &rows, &mut usize::MAX.clone()).unwrap();
+            let start_column: Vec<f64> = pairs.iter().map(|&pair| lots(pair)).collect();
+            let chain = signed_chain(&SignedChain {
+                rows: &rows, price: rows.price_increment.as_ref().unwrap(), responses: &[&response[0], &response[1]],
+                start: std::slice::from_ref(&start_column), seconds, budgets: [1e-13; 4],
+            }, &mut usize::MAX.clone()).unwrap();
+            let analytic = chain.companion_response[0][0][0];
+            let ((near, near_error), (far, far_error)) = (central(theta_b, h), central(theta_b, 2.0 * h));
+            let tolerance = chain.errors[3] + near_error + far_error + (far - near).abs();
+            assert!((analytic - near).abs() <= tolerance, "θ={theta_b}: {analytic} vs {near} (±{tolerance})");
+            assert!(chain.companion_response[1][0][0].abs() <= chain.errors[3]);
         }
     }
 
