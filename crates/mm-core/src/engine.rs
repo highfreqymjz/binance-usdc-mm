@@ -2347,8 +2347,11 @@ impl State {
         self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
         Ok(())
     }
-    /// Upper bound on our visible size at each price. An unresolved amend
-    /// can be visible at either price until the exchange confirms its effect.
+    /// Upper bound on our visible size at each price: the own orders on the
+    /// venue's book (final design §4.3), the quantity the public book shows
+    /// that is ours. An order whose placement the venue has not confirmed
+    /// is not on it. An unresolved amend can be visible at either price
+    /// until the exchange confirms its effect.
     pub fn own_displayed_bounds(&self) -> Result<&BTreeMap<(i64, i64), i128>> {
         Ok(self.own_displayed_index()?.totals.as_ref())
     }
@@ -2358,7 +2361,7 @@ impl State {
             .get_or_init(|| {
                 let mut index = OwnDisplayedIndex::default();
                 for (&id, _) in self.active_orders() {
-                    index.replace(id, self.own_displayed_contribution(id)?)?;
+                    index.replace(id, self.own_book_contribution(id)?)?;
                 }
                 Ok(index)
             })
@@ -2383,6 +2386,20 @@ impl State {
             prices.insert(previous)?;
         }
         Ok(Some(OwnDisplay { side: order.side, prices, size }))
+    }
+
+    /// Whether the venue's book shows `order`: its placement confirmed.
+    fn on_book(order: &ManagedOrder) -> bool {
+        !matches!(order.order.pending, Pending::Place | Pending::UnknownPlace)
+    }
+
+    /// An own order's part of the public book (`own_displayed_bounds`):
+    /// its obligation while it is on the book, nothing before.
+    fn own_book_contribution(&self, id: u64) -> Result<Option<OwnDisplay>> {
+        if !self.orders.get(&id).is_some_and(Self::on_book) {
+            return Ok(None);
+        }
+        self.own_displayed_contribution(id)
     }
 
     fn own_displayed_contribution(&self, id: u64) -> Result<Option<OwnDisplay>> {
@@ -3218,13 +3235,17 @@ impl State {
         Ok(())
     }
 
-    /// Side-effect-free FSM/prefix compilation for the controller. Does not
-    /// admit a send, consume a request token or mutate the authoritative state.
-    pub fn preview_plan(&self, plan: &Plan, now_ns: u64, expires_ns: u64) -> Result<Self> {
-        self.validate_plan_prefix(plan, now_ns, expires_ns)?;
-        let mut next = self.clone();
-        next.prepare_validated(plan, now_ns, expires_ns)?;
-        Ok(next)
+    /// Whether `plan` lies in the live decision's legal domain at `now`
+    /// until `expires_ns` under the installed model (`check_live_plan`,
+    /// with this cut's account and risk base): for the status page, which
+    /// reads the same domain the decision does.
+    pub(crate) fn check_live_plan_now(&self, plan: &Plan, now: u64, expires_ns: u64) -> Result<()> {
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        let account = self.control_account_cut(now)?;
+        let risk = self.risk_cut(now);
+        let mut overlay = Vec::with_capacity(self.config.maximum_commands);
+        let mut work = usize::MAX;
+        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, &mut overlay, &mut work)
     }
     /// Every new command occupies a pending record, including commands that
     /// will wait for an acknowledgement before activation.
@@ -3243,15 +3264,8 @@ impl State {
         if expires <= now {
             return Err("expired core intent".into());
         }
-        // Only identities referenced by this bounded candidate matter to its
-        // DAG. Retained turnover history need not be copied for each preview.
-        let prior = plan
-            .commands
-            .iter()
-            .flat_map(|c| std::iter::once(c.id).chain(c.after_ack.iter().copied()))
-            .filter(|id| self.commands.contains_key(id))
-            .collect();
-        plan.validate_after(&prior)?;
+        // The identities the Core already knows, read in place.
+        plan.validate_after(|id| self.commands.contains_key(&id))?;
         if plan.commands.len() > self.pending_command_headroom()? {
             return Err("pending command capacity exceeded".into());
         }
@@ -3724,9 +3738,10 @@ impl State {
         self.external_touch_with(&[])
     }
 
-    /// The external touch with the obligations of a prepared plan's orders
-    /// (`overlay`, by order id) displayed in place of the index's: the
-    /// touch the send boundary reads once the plan is prepared.
+    /// The external touch with a prepared plan's orders (`overlay`, by order
+    /// id) in place of the index's: the touch the send boundary reads once
+    /// the plan is prepared. A posted order is not on the book until the
+    /// venue confirms it, so only orders already on it (amended) count.
     fn external_touch_with(&self, overlay: &[(u64, OwnDisplay)]) -> Result<Touch> {
         let units = self.config.contract.units();
         let mark = self
@@ -3740,6 +3755,9 @@ impl State {
         Touch::of_book_with(&self.book, |side, price| {
             let mut own = index.totals.get(&(side, price)).copied().unwrap_or(0);
             for (id, display) in overlay {
+                if !self.orders.get(id).is_some_and(Self::on_book) {
+                    continue;
+                }
                 if let Some(displayed) = index.orders.get(id) {
                     own -= at(displayed, side, price);
                 }
@@ -5292,9 +5310,13 @@ impl State {
     /// the last maker activation, on the whole plan, is the strictest and
     /// is the one checked here. A command waiting on another's
     /// acknowledgement is not prepared at once and is refused. Commands
-    /// already waiting in the Core are left as they are: their gates only
-    /// lapse with time, so none of them activates at this cut that did not
-    /// at the Core's last event.
+    /// already waiting in the Core are left as they are. This rests on one
+    /// premise of the Core's activation gates: with the facts unchanged,
+    /// each of them (account and feed freshness, the quote gate's
+    /// freshness and fee-schedule windows, the request windows) can only
+    /// lapse as time passes, never come to hold; so no waiting command
+    /// activates at this cut that did not at the Core's last event. A gate
+    /// that time could open would break the equivalence with preparing.
     #[allow(clippy::too_many_arguments)]
     fn check_live_plan(
         &self, plan: &Plan, now: u64, expires_ns: u64, model: &Model,
@@ -6424,7 +6446,7 @@ impl State {
     fn refresh_own_displayed(&mut self, id: u64) {
         if let Some(cached) = self.own_displayed.take() {
             if let Ok(mut index) = cached {
-                let next = self.own_displayed_contribution(id);
+                let next = self.own_book_contribution(id);
                 let updated = next.and_then(|next| index.replace(id, next)).map(|_| index);
                 self.own_displayed = OnceLock::from(updated);
             }
@@ -9504,14 +9526,14 @@ mod obligation_view_tests {
             id, after_ack, action: Action::Cancel { key: OrderKey { id: 1, generation: 0 } },
         };
         let plan = |commands| Plan { commands };
-        let none = BTreeSet::new();
-        assert!(plan(vec![command(5, vec![]), command(6, vec![5])]).validate_after(&none).is_ok());
-        assert!(plan(vec![command(6, vec![5]), command(5, vec![])]).validate_after(&none).is_err());
-        assert!(plan(vec![command(5, vec![]), command(5, vec![])]).validate_after(&none).is_err());
-        assert!(plan(vec![command(5, vec![]), command(6, vec![5, 5])]).validate_after(&none).is_err());
-        let known = BTreeSet::from([4]);
-        assert!(plan(vec![command(6, vec![4])]).validate_after(&known).is_ok());
-        assert!(plan(vec![command(4, vec![])]).validate_after(&known).is_err());
+        let none = |_: u64| false;
+        assert!(plan(vec![command(5, vec![]), command(6, vec![5])]).validate_after(none).is_ok());
+        assert!(plan(vec![command(6, vec![5]), command(5, vec![])]).validate_after(none).is_err());
+        assert!(plan(vec![command(5, vec![]), command(5, vec![])]).validate_after(none).is_err());
+        assert!(plan(vec![command(5, vec![]), command(6, vec![5, 5])]).validate_after(none).is_err());
+        let known = |id: u64| id == 4;
+        assert!(plan(vec![command(6, vec![4])]).validate_after(known).is_ok());
+        assert!(plan(vec![command(4, vec![])]).validate_after(known).is_err());
     }
 }
 
