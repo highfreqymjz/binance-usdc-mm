@@ -886,7 +886,9 @@ pub(crate) fn optimize_live_quotes(
     latest_review_ns: u64,
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
-    quote_legal: impl Fn(&Plan, u64) -> Result<()>,
+    // The engine's send-boundary checks of a plan at the review deadline,
+    // charged to the decision's work.
+    quote_legal: impl Fn(&Plan, u64, &mut dyn super::inventory::SolverWork) -> Result<()>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns
         .checked_sub(inputs.now_ns)
@@ -998,8 +1000,8 @@ pub(crate) fn optimize_live_quotes(
         // Executable here: the engine's quote gate, and resting orders and
         // reachable inventory inside the released lattice (checked before
         // staging; a refused plan is outside the legal domain).
-        let legal = |candidate: &Candidate| -> Result<()> {
-            quote_legal(&candidate.plan, review_ns)?;
+        let legal = |candidate: &Candidate, work: &mut dyn super::inventory::SolverWork| -> Result<()> {
+            quote_legal(&candidate.plan, review_ns, work)?;
             check_reachable(&working.propose(inputs, candidate)?)
         };
         // The inventory at the cut (`State::unallocated_inventory_lots`):
@@ -1370,7 +1372,7 @@ mod tests {
         constraints: &OperatingConstraints, axis: usize, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> ReleasedTable {
         let mut work = usize::MAX;
-        let states = decide::exposure(cut, law, &|_| Ok(()), &mut work).unwrap();
+        let states = decide::exposure(cut, law, &|_, _| Ok(()), &mut work).unwrap();
         let classes: std::collections::BTreeSet<ClassKey> = states.iter().map(|(state, _)| ClassKey::of(state)).collect();
         let (mut leaves, mut values) = (Vec::new(), Vec::new());
         for class in classes {
@@ -1431,7 +1433,7 @@ mod tests {
         };
         let table = release(cut, &law, &laws, &constraints, axis, threshold, value);
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, &law, &table, &|_| Ok(()), true, &mut work).unwrap();
+        let selection = decide::decide(cut, &law, &table, &|_, _| Ok(()), true, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         if let Some(index) = selection.choice {
@@ -1630,7 +1632,7 @@ mod tests {
             constraints: &constraints,
         };
         let mut work = usize::MAX;
-        let all = decide::comparisons(&cut, &law, &|_| Ok(()), &mut work).unwrap();
+        let all = decide::comparisons(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
         assert!(all.search_ended.is_none() && all.omitted.is_empty());
         assert_eq!(all.points.len() as u64, all.coverage.plans - 1);
         let baseline = &all.points[0].baseline;
@@ -1642,7 +1644,7 @@ mod tests {
         // One unit short of the whole enumeration's work: it ends at the
         // last plan, after the baseline.
         let mut short = usize::MAX - work - 1;
-        let some = decide::comparisons(&cut, &law, &|_| Ok(()), &mut short).unwrap();
+        let some = decide::comparisons(&cut, &law, &|_, _| Ok(()), &mut short).unwrap();
         assert!(some.search_ended.is_some());
         assert!(some.points.len() < all.points.len() && !some.points.is_empty());
         assert!(some.points.iter().zip(&all.points).all(|(a, b)| a.action == b.action));
@@ -1686,19 +1688,48 @@ mod tests {
             constraints: &constraints,
         };
         let mut work = usize::MAX;
-        let states = decide::exposure(&cut, &law, &|_| Ok(()), &mut work).unwrap();
+        let states = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
         assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
         // Unreadable windows: the live decision is Unknown.
         cut.request_windows = Err("no server-counter baseline".into());
         let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
-        let unknown = decide::decide(&cut, &law, &table, &|_| Ok(()), true, &mut work).unwrap_err();
+        let unknown = decide::decide(&cut, &law, &table, &|_, _| Ok(()), true, &mut work).unwrap_err();
         assert!(unknown.starts_with("Unknown: request windows unavailable"), "{unknown}");
         // The release's own-cut decision sends nothing: unreadable windows
         // neither fail it nor bound it.
         let mut work = usize::MAX;
-        let release_cut = decide::decide(&cut, &law, &table, &|_| Ok(()), false, &mut work).unwrap();
+        let release_cut = decide::decide(&cut, &law, &table, &|_, _| Ok(()), false, &mut work).unwrap();
         assert_eq!(release_cut.coverage.quota_refused, 0);
         assert!(release_cut.valued.iter().any(|plan| plan.candidate.plan.commands.len() == 2));
+    }
+
+    /// A `legal` check that runs out of the decision's resources ends the
+    /// search like any other charge (search_ended, the plans valued before
+    /// it kept); it is no refusal of the plan.
+    #[test]
+    fn legal_exhaustion_ends_the_search() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
+        // The third check exhausts the resources.
+        let checks = std::cell::Cell::new(0);
+        let legal = |_: &Candidate, _: &mut dyn crate::control::inventory::SolverWork| -> Result<()> {
+            checks.set(checks.get() + 1);
+            if checks.get() == 3 { Err("solver resource exhausted: send-boundary check".into()) } else { Ok(()) }
+        };
+        let mut work = usize::MAX;
+        let selection = decide::decide(&cut, &law, &table, &legal, true, &mut work).unwrap();
+        assert!(selection.search_ended.as_deref().is_some_and(|reason| reason.contains("send-boundary")));
+        assert_eq!(selection.coverage.refused, 0);
+        assert_eq!(selection.valued.len(), 3);
     }
 }

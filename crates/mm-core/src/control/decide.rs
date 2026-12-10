@@ -436,7 +436,7 @@ impl LevelTally {
 /// resource state, a coordinate the state does not carry yet, so they are
 /// neither bounded by this instant's quota nor need its windows readable.
 fn visit_staged(
-    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, legal: &dyn Fn(&Candidate) -> Result<()>,
+    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
@@ -510,7 +510,17 @@ fn visit_staged(
         } else if !mandate_permits(cut, &candidate.plan) {
             Some("the mandate does not permit the plan's commands".to_string())
         } else {
-            legal(&candidate).err()
+            match legal(&candidate, work) {
+                Ok(()) => None,
+                // The check ran out of the decision's resources: the search
+                // ends here (the plans valued before it stand), it is no
+                // refusal of the plan.
+                Err(reason) if exhausted(work) || super::inventory::solver_resource_exhausted(&reason) => {
+                    ended = Some(reason.clone());
+                    return Err(reason);
+                }
+                Err(reason) => Some(reason),
+            }
         };
         if omitted.is_some() {
             coverage.refused = coverage.refused.saturating_add(1);
@@ -594,7 +604,7 @@ pub(crate) struct Comparisons {
 /// resources end the enumeration with the points so far. Each point's two
 /// laws are admitted against `work` before they are retained.
 pub(crate) fn comparisons(
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Comparisons> {
     let mut out = Comparisons::default();
     let mut baseline: Option<Vec<(ModelState, f64)>> = None;
@@ -633,7 +643,7 @@ pub(crate) fn comparisons(
 /// every legal plan at the cut, each plan's law with weight one. An
 /// enumeration ended by the resources is the release's error.
 pub(crate) fn exposure(
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(ModelState, f64)>> {
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
     let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, legal, false, work, &mut |plan, work| {
@@ -763,7 +773,7 @@ pub(crate) fn decide(
     cut: &ControlInputs<'_>,
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
-    legal: &dyn Fn(&Candidate) -> Result<()>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
@@ -778,7 +788,7 @@ pub(crate) fn decide_over_support(
     cuts: &[ControlInputs<'_>],
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
-    legal: &dyn Fn(&Candidate) -> Result<()>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
