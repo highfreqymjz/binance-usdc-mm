@@ -525,4 +525,74 @@ mod capital_rig_tests {
         assert!(rig.engine.state().check_risk(clock + 3_500_000).is_err());
         Ok(())
     }
+
+    /// A late fee locks new risk, and only the fee: every Post of a quoting
+    /// decision acknowledged (`NEW`, no Attempt left outstanding), then one
+    /// lot executed and reported without its fee (`TRADE_LITE`). With the
+    /// fee missing the venue's account facts cannot be committed (`Event::
+    /// Health` refuses a ledger with a missing fee) and the risk gate
+    /// refuses. The control differs only by the fee booked on the same
+    /// trade id: the same account facts at the new position commit and the
+    /// gate admits.
+    #[test]
+    fn a_fill_awaiting_its_fee_refuses_new_risk() -> RigResult {
+        let (mut rig, _, now) = crate::engine_rig::quoting_rig("late-fee")?;
+        assert!(rig.engine.state().check_risk(now).is_ok(), "the quoting cut admits risk");
+        let (_, posts) = crate::engine_rig::decide_and_attempt(&mut rig, now)?;
+        let ms = MARKET_MS + 60;
+        for (index, &(_, order_id, side, price, lots)) in posts.iter().enumerate() {
+            let exchange_id = 9_101 + index as u64;
+            rig.order_update(ms, order_id, exchange_id, side, &price.to_string(), &lots.to_string(), "0", "NEW", "NEW",
+                None, now + 1_000_000 + index as u64)?;
+        }
+        let &(_, order_id, side, price, lots) = posts.first().ok_or("no Post was decided")?;
+        let (price, total) = (price.to_string(), lots.to_string());
+        rig.trade_lite(ms + 1, order_id, 9_101, side, "1", &price, 91, now + 2_000_000)?;
+        assert_eq!(rig.engine.state().ledger.missing_fees(), 1);
+        assert_eq!(rig.engine.state().ledger.position.abs(), 1);
+        assert!(rig.account_health(now + 3_000_000, 60_000_000_000, 101, 10_000, 10_000, None).is_err(),
+            "account facts cannot be committed over a missing fee");
+        assert!(rig.engine.state().check_risk(now + 3_500_000).is_err());
+        // Control: the fee of the same trade booked, nothing else changed.
+        let status = if lots > 1 { "PARTIALLY_FILLED" } else { "FILLED" };
+        rig.order_update(ms + 2, order_id, 9_101, side, &price, &total, "1", "TRADE", status,
+            Some((91, "1", &price, Some("0"))), now + 4_000_000)?;
+        assert_eq!(rig.engine.state().ledger.missing_fees(), 0);
+        rig.account_health(now + 5_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
+        rig.engine.state().check_risk(now + 5_500_000)?;
+        Ok(())
+    }
+
+    /// The authorized stress loss limit is part of the legal domain of the
+    /// decision: the live legal check previews each plan (`preview_plan` →
+    /// `activate_maker_order` → `check_risk` → `FundedExposureBase::check`),
+    /// the stressed Post is abandoned there, and the candidate is omitted
+    /// with that reason (`prepare_validated` reports the abandoned command's
+    /// evidence as an illegal execution prefix). A
+    /// 10% Mark move at 101 is ⌈10.1⌉ = 11 atoms: a buy at 100 loses 10 per
+    /// lot at the stressed Mark 90 (a sell at 102 loses 10 at 112), above
+    /// the limit 5. The control is the same quoting rig without the
+    /// scenario, whose decision selects its Posts.
+    #[test]
+    fn the_stress_loss_limit_refuses_quotes_it_cannot_cover() -> RigResult {
+        use mm_core::joint::control::Action;
+        let decide = |rig: &Rig, now: u64| -> RigResult<mm_core::engine::DecisionRecord> {
+            let (state, cut) = rig.engine.shared_cut()?;
+            Ok(state.decide(now, cut, |_| Ok(()))?)
+        };
+        let posts = |record: &mm_core::engine::DecisionRecord| record.plan.commands.iter()
+            .filter(|command| matches!(command.action, Action::Post { .. })).count();
+        let (free, _, now) = crate::engine_rig::quoting_rig("stress-free")?;
+        assert!(posts(&decide(&free, now)?) > 0, "without a stress scenario the rig quotes");
+        let (stressed, _, now) = crate::engine_rig::quoting_rig_with("stress-bound", |mandate| {
+            mandate.operating.as_mut().expect("quoting authorization").operating_stress =
+                Some(mm_core::risk::OperatingStress { price_move_bps: 1_000, maximum_incremental_loss_product_atoms: 5 });
+        })?;
+        let record = decide(&stressed, now)?;
+        assert_eq!(posts(&record), 0, "{:?}", record.plan.commands);
+        assert!(record.decision.omissions.iter()
+            .any(|omission| omission.reason().contains("contingent loss exceeds authorized resources")),
+            "{:?}", record.decision.omissions.iter().map(|omission| omission.reason()).collect::<Vec<_>>());
+        Ok(())
+    }
 }

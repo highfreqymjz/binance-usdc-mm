@@ -1033,6 +1033,9 @@ pub struct LearningStatus {
     pub background: BackgroundStatus,
     /// When the control solver ran, and what served the fast path meanwhile.
     pub reference: ReferenceStatus,
+    /// The fill forecast counts of the statistics at the last pass (by
+    /// cause and exact queue leaves; cumulative).
+    pub(crate) forecast: super::learner::ForecastCounts,
 }
 
 /// The control solve requests the host has not started, and what the next
@@ -1692,6 +1695,7 @@ impl Driver {
         self.status.fit_running = self.learning.public.fit_running();
         self.status.solve_running = self.solving;
         self.status.cost = self.learning.cost;
+        self.status.forecast = self.learning.control.forecast_counts();
         self.status.background.solve_requests_merged = self.requests.merged;
         self.flow.solve_pending_since_ns.store(
             self.requests.pending.map_or(0, |(_, since)| since.saturating_add(1)), Ordering::Release,
