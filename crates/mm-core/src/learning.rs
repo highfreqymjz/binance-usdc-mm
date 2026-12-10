@@ -369,6 +369,12 @@ impl ForgettingRate {
         self.per_second(self.publishing(key))
     }
 
+    /// Whether `candidate`'s η has ever moved (a step was taken): until
+    /// then its η is the zero it began at, not a learned memory.
+    pub fn learned(&self, candidate: usize) -> bool {
+        self.candidates[candidate].steps > 0
+    }
+
     /// The group member `key` sits in (`FAST` or `SLOW`).
     pub fn group(&self, key: u64) -> usize {
         self.side(key)
