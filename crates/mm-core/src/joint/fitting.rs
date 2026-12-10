@@ -140,6 +140,8 @@ fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
         tail_probability: counts[edges.len()] / total,
         tail_success: success,
         tail_offset: 0,
+        fit_events: total,
+        fit_tail_events: tail_n + 0.5,
     };
     law.validate()?;
     Ok(law)
@@ -408,6 +410,24 @@ fn fit_hawkes_observations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fitted mark law states the evidence it rests on: its category
+    /// probabilities times `fit_events` are the smoothed counts, and the
+    /// tail's successes `fit_tail_events` with the failures they imply are
+    /// the smoothed successes and the excess lots.
+    #[test]
+    fn the_mark_law_states_its_fit_events() {
+        let quantities = [1, 1, 2, 3, 5, 9, 4];
+        let law = mark_law(&quantities, &[2, 4]).unwrap();
+        // Counts: below 2: 2 + 0.5; 2..3: 2 + 0.5; tail (4 and over): 3 + 0.5.
+        assert!((law.fit_events - 8.5).abs() < 1e-12);
+        let counts: Vec<f64> = law.bins.iter().map(|bin| bin.probability * law.fit_events)
+            .chain(std::iter::once(law.tail_probability * law.fit_events)).collect();
+        assert!(counts.iter().zip([2.5, 2.5, 3.5]).all(|(count, expected)| (count - expected).abs() < 1e-12));
+        assert!((law.fit_tail_events - 3.5).abs() < 1e-12);
+        let failures = law.fit_tail_events * (1.0 - law.tail_success) / law.tail_success;
+        assert!((failures - 6.0).abs() < 1e-9);
+    }
 
     #[test]
     fn fit_reads_every_covered_event_and_reports_its_poisson_rates() {

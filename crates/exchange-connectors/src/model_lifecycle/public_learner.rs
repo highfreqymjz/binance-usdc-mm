@@ -291,7 +291,7 @@ mod evidence_tests {
             cap: 2.0,
             weights: vec![0.3],
             mark_scale: 1.0,
-            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0 },
+            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let law = Parameters {
             beta: vec![1.0],
