@@ -355,7 +355,7 @@ impl CandidateDomain {
             });
             let prices: Vec<i64> = tracked.into_iter().chain(deep).chain(0..spread).collect();
             super::inventory::reserve_solver_items::<Level>(work, prices.len())?;
-            out.levels.try_reserve_exact(prices.len()).map_err(|_| "solver resource exhausted: candidate levels")?;
+            out.levels.try_reserve_exact(prices.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: candidate levels"))?;
             for improve_ticks in prices {
                 let Ok(price_ticks) = price(best, side, improve_ticks) else { continue };
                 let (least, most) = sizes.sizes(side, price_ticks, amend)?;

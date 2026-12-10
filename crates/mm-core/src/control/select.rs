@@ -1096,7 +1096,7 @@ pub(crate) fn optimize_live_quotes(
         decision.evaluated.clear();
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
-            .map_err(|_| "solver resource exhausted: evaluated plans")?;
+            .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
         let numerical_unresolved = selection.valued.iter().skip(1)
             .any(|valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0);
         for valued in &selection.valued {
@@ -1747,7 +1747,7 @@ mod tests {
         }
         // One unit short of the whole enumeration's work: it ends at the
         // last plan, after the baseline.
-        let mut short = usize::MAX - work - 1;
+        let mut short = crate::control::inventory::WorkUnits::new(usize::MAX - work - 1);
         let some = decide::comparisons(&cut, &law, &|_, _| Ok(()), &mut short).unwrap();
         assert!(some.search_ended.is_some());
         assert!(some.points.len() < all.points.len() && !some.points.is_empty());
@@ -1892,7 +1892,7 @@ mod tests {
         // A budget one unit short of the whole: unbounded, never partial.
         let mut probe = usize::MAX;
         decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut probe).unwrap().unwrap();
-        let mut short = usize::MAX - probe - 1;
+        let mut short = crate::control::inventory::WorkUnits::new(usize::MAX - probe - 1);
         assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut short).unwrap().is_none());
     }
 

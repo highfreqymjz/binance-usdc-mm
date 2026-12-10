@@ -1895,12 +1895,13 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         // The disposal is kept while every switched point has its row:
         // its values are then those the proved bands were compared on.
         // The check is charged to the release's work like any other step.
+        let refused = work.refusals();
         let reusable = match disposal_in {
             Some(disposal) => match Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)
                 .and_then(|switch| switch.successors(&disposal.representatives, tick))
             {
                 Ok(_) => Some(disposal),
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Err(reason),
+                Err(reason) if work.refused_since(refused) => return Err(reason),
                 Err(_) => None,
             },
             None => None,
@@ -1930,9 +1931,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         }
         // Merges are judged against the values after the last accepted
         // split (the first solve until one is): no drift by small steps.
+        let refused = work.refusals();
         let mut anchor = match comparison_differences(inputs, evaluated, work) {
             Ok(anchor) => anchor,
-            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(false),
+            Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(false) },
             Err(reason) => return Err(reason),
         };
         // Rejected proposals may spend at most one complete solve, as
@@ -1954,15 +1956,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     values: &node.values, available, value_span_error: node.span_error, seconds,
                     comparisons: inputs.comparisons, occupation_budget,
                 };
+                let refused = work.refusals();
                 match super::kernel::refine::propose(&mut representatives, &residual, work) {
                     Ok(report) => report,
-                    Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => break,
+                    Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => { work.recovered(); break },
                     Err(reason) => return Err(reason),
                 }
             };
+            let refused = work.refusals();
             let before = match comparison_differences(inputs, evaluated, work) {
                 Ok(before) => before,
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             };
             let mut accepted = false;
@@ -1981,9 +1985,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 }
                 // The disposal is reused while every switched point keeps
                 // its row (`evaluate_bands`): only the ordinary rows change.
+                let refused = work.refusals();
                 let (next_disposal, next) = match evaluate_bands(refined, ranges, Some(&*disposal), work) {
                     Ok(next) => next,
-                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
+                    Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(changed) },
                     Err(reason) if reason.starts_with("Unknown") => {
                         // This proposal's rows have an unknown; others may not.
                         rejected_spent = rejected_spent.saturating_add(remaining.saturating_sub(work.remaining()));
@@ -1991,9 +1996,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     }
                     Err(reason) => return Err(reason),
                 };
+                let refused = work.refusals();
                 let after = match comparison_differences(inputs, &next, work) {
                     Ok(after) => after,
-                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
+                    Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(changed) },
                     Err(reason) => return Err(reason),
                 };
                 let reference = if split { &before } else { &anchor };
@@ -2037,6 +2043,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             // by the full re-evaluation against the incumbent.
             let Some(band) = paired.iter().position(|tried| !tried) else { break };
             paired[band] = true;
+            let refused = work.refusals();
             let attempt = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
                 let occupancy = weights(inputs, &evaluated, band, work)?;
                 let (exits, outside) = improved(inputs, band, &evaluated, occupancy, Stage::Inventory, false, work)?;
@@ -2071,16 +2078,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     paired = vec![false; ranges.len()];
                 }
                 Ok(None) => {}
-                Err(error) if super::inventory::solver_resource_exhausted(&error) || error.starts_with("Unknown") => break,
+                Err(error) if work.refused_since(refused) || error.starts_with("Unknown") => { work.recovered(); break },
                 Err(error) => return Err(error),
             }
             continue;
         };
+        let refused = work.refusals();
         let (proposal, outside) = match weights(inputs, &evaluated, band, work)
             .and_then(|occupancy| improved(inputs, band, &evaluated, occupancy, stage, true, work))
         {
             Ok(proposal) => proposal,
-            Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(error) => return Err(error),
         };
         if !outside.is_empty() {
@@ -2097,9 +2105,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     extended.add_exposure(state, flux, tick)?;
                 }
             }
+            let refused = work.refusals();
             match evaluate_bands(extended, &ranges, None, work) {
                 Ok(next) => (disposal, evaluated) = next,
-                Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(error) => return Err(error),
             }
             refine_economics(&mut disposal, &mut evaluated, &ranges, work)?;
@@ -2115,6 +2124,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         // π' is compared on the same integration points: every leaf keeps
         // the points π gave it, so the rows differ only by the reactions.
         let mut proposed_representatives = frozen(&evaluated.representatives);
+        let refused = work.refusals();
         let step = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
             let proposed_rows = build_rows(&mut proposed_representatives, inputs.law, &proposal, inputs.economics, None, work)?;
             let (start, end, policy) = ranges[band].clone();
@@ -2159,7 +2169,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 settled_bands[band] = false;
             }
             Ok(None) => settled_bands[band] = true,
-            Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(error) => return Err(error),
         }
     }

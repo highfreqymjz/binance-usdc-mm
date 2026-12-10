@@ -2,8 +2,55 @@ use super::interval::Interval;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
+/// Why a solver budget refused: its work (or its deadline) ran out, or a
+/// buffer was not admitted (the host's memory admission, or the allocator
+/// itself after admission).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ResourceRefusal {
+    Work,
+    Memory,
+}
+
+/// The refusals a budget has given: how many, how many of them a caller
+/// has recovered from (`SolverWork::recovered`), and the last one's cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refusals {
+    pub count: u64,
+    pub handled: u64,
+    pub last: Option<ResourceRefusal>,
+}
+
+impl Refusals {
+    /// The cause of a refusal given after `before` was read and after the
+    /// last recovery, if any. A recovery marks every refusal so far
+    /// (`recover`), so the refusals still to classify are those numbered
+    /// above both `before.count` and `handled` — whatever was pending when
+    /// `before` was read.
+    pub fn since(self, before: Refusals) -> Option<ResourceRefusal> {
+        if self.count > self.handled.max(before.count) { self.last } else { None }
+    }
+
+    fn record(&mut self, refusal: ResourceRefusal) {
+        self.count = self.count.saturating_add(1);
+        self.last = Some(refusal);
+    }
+
+    fn recover(&mut self) {
+        self.handled = self.count;
+    }
+}
+
 /// Operation limits and host-aware admission for rebuildable solver buffers.
 /// Plain work counters remain usable by independent numerical callers.
+///
+/// A budget counts the refusals it gives (`refusals`). A caller reads the
+/// count before a call and, when the call fails, tells a solve that ran out
+/// of resources from one that failed on its law by whether a refusal was
+/// given since and not recovered from (`refused_since`) — never by the
+/// error's text. A caller that catches a refusal and carries on (a
+/// partial result, a fallback, a search that ends) marks it recovered
+/// (`recovered`), so a later error of the same compound call is classified
+/// by its own cause and not by the refusal already dealt with.
 pub trait SolverWork {
     fn remaining(&self) -> usize;
     fn charge(&mut self, amount: usize) -> Result<()>;
@@ -13,6 +60,25 @@ pub trait SolverWork {
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.reserve(additional_bytes) }
     /// Wall time left before the deadline, when the budget has one.
     fn time_left(&self) -> Option<std::time::Duration> { None }
+    /// The refusals this budget has given.
+    fn refusals(&self) -> Refusals;
+    /// Record a refusal given outside the budget's own admissions (an
+    /// admitted buffer the allocator could not provide).
+    fn refuse(&mut self, refusal: ResourceRefusal);
+    /// The refusals given so far have been dealt with by the caller.
+    fn recovered(&mut self);
+    /// Whether a refusal was given since `before` (`refusals`) was read and
+    /// not recovered from.
+    fn refused_since(&self, before: Refusals) -> bool {
+        self.refusals().since(before).is_some()
+    }
+}
+
+/// An admitted buffer the allocator could not provide: recorded on `work`
+/// as a memory refusal, with the caller's message.
+pub(crate) fn allocation_refused(work: &mut dyn SolverWork, message: &str) -> String {
+    work.refuse(ResourceRefusal::Memory);
+    message.to_string()
 }
 
 /// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`):
@@ -36,6 +102,10 @@ pub fn thread_cpu_ns() -> Option<u64> {
     }
 }
 
+/// A plain work counter, for unbounded budgets and numerical callers that
+/// never classify a failure: it has no room to count refusals and reports
+/// none. A finite budget whose exhaustion a caller classifies is
+/// `WorkUnits` (or `ResourceLimitedWork`).
 impl SolverWork for usize {
     fn remaining(&self) -> usize { *self }
     fn charge(&mut self, amount: usize) -> Result<()> {
@@ -43,6 +113,37 @@ impl SolverWork for usize {
         Ok(())
     }
     fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
+    fn refusals(&self) -> Refusals { Refusals::default() }
+    fn refuse(&mut self, _refusal: ResourceRefusal) {}
+    fn recovered(&mut self) {}
+}
+
+/// A finite work count that counts its refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkUnits {
+    remaining: usize,
+    refused: Refusals,
+}
+
+impl WorkUnits {
+    pub fn new(units: usize) -> Self {
+        Self { remaining: units, refused: Refusals::default() }
+    }
+}
+
+impl SolverWork for WorkUnits {
+    fn remaining(&self) -> usize { self.remaining }
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        let charged = self.remaining.charge(amount);
+        if charged.is_err() {
+            self.refuse(ResourceRefusal::Work);
+        }
+        charged
+    }
+    fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
+    fn refusals(&self) -> Refusals { self.refused }
+    fn refuse(&mut self, refusal: ResourceRefusal) { self.refused.record(refusal); }
+    fn recovered(&mut self) { self.refused.recover(); }
 }
 
 /// The caller supplies resource observations from the running deployment.
@@ -74,6 +175,8 @@ pub struct ResourceLimitedWork {
     /// bounds the solve's peak live solver memory from above.
     admitted_bytes: u64,
     largest_admission: u64,
+    /// The refusals given (`SolverWork::refusals`).
+    refused: Refusals,
 }
 
 impl ResourceLimitedWork {
@@ -91,7 +194,7 @@ impl ResourceLimitedWork {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
             remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            admitted_bytes: 0, largest_admission: 0,
+            admitted_bytes: 0, largest_admission: 0, refused: Refusals::default(),
         })
     }
 
@@ -103,6 +206,7 @@ impl ResourceLimitedWork {
         }
         let now = std::time::Instant::now();
         if now >= self.deadline {
+            self.refuse(ResourceRefusal::Work);
             return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
         }
         let left = self.deadline.saturating_duration_since(now).as_nanos();
@@ -133,7 +237,11 @@ impl ResourceLimitedWork {
         self.deadline = self.deadline.min(deadline);
         // The read schedule was set for the old deadline.
         self.next_read = self.charged;
-        self.check_time()
+        let checked = self.check_time();
+        if checked.is_err() {
+            self.refuse(ResourceRefusal::Work);
+        }
+        checked
     }
 
     /// Bytes admitted through this budget so far: an upper bound of the
@@ -163,19 +271,34 @@ impl SolverWork for ResourceLimitedWork {
     fn remaining(&self) -> usize { self.remaining }
     fn charge(&mut self, amount: usize) -> Result<()> {
         self.clock(amount)?;
-        self.remaining.charge(amount)
+        let charged = self.remaining.charge(amount);
+        if charged.is_err() {
+            self.refuse(ResourceRefusal::Work);
+        }
+        charged
     }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
         self.clock(1)?;
         self.reserve_memory(additional_bytes)
     }
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
-        (self.check)(additional_bytes)
-            .map_err(|reason| format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"))?;
+        if let Err(reason) = (self.check)(additional_bytes) {
+            self.refuse(ResourceRefusal::Memory);
+            return Err(format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"));
+        }
         let bytes = u64::try_from(additional_bytes).unwrap_or(u64::MAX);
         self.admitted_bytes = self.admitted_bytes.saturating_add(bytes);
         self.largest_admission = self.largest_admission.max(bytes);
         Ok(())
+    }
+    fn refusals(&self) -> Refusals {
+        self.refused
+    }
+    fn refuse(&mut self, refusal: ResourceRefusal) {
+        self.refused.record(refusal);
+    }
+    fn recovered(&mut self) {
+        self.refused.recover();
     }
 }
 
@@ -205,12 +328,6 @@ pub(crate) fn btree_heap<K, V>(map: &std::collections::BTreeMap<K, V>) -> u64 {
         + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>();
     let nodes = map.len() / 5 + 1;
     u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
-}
-
-pub(crate) fn solver_resource_exhausted(reason: &str) -> bool {
-    reason.starts_with("inventory solver budget exhausted")
-        || reason.starts_with("solver resource exhausted:")
-        || reason.starts_with("Unknown: inventory solver resource admission stopped:")
 }
 
 pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -> Result<()> {
@@ -373,5 +490,46 @@ mod reservation_tests {
         }
         let payload = 100 * (std::mem::size_of::<u64>() + std::mem::size_of::<f64>()) as u64;
         assert!(btree_heap(&map) >= payload);
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// A compound call that recovers from a memory refusal (a fallback)
+    /// and then fails on its law: the failure is the law's, not a resource
+    /// stop. A refusal after the recovery is classified as one again.
+    #[test]
+    fn a_recovered_refusal_does_not_classify_a_later_error() {
+        let mut work = WorkUnits::new(10);
+        let before = work.refusals();
+        work.refuse(ResourceRefusal::Memory);
+        assert!(work.refused_since(before));
+        work.recovered();
+        // The compound call goes on and fails on its law.
+        assert!(!work.refused_since(before));
+        assert!(work.charge(11).is_err());
+        assert_eq!(work.refusals().since(before), Some(ResourceRefusal::Work));
+        // A refusal read before is not undone by a later caller's read.
+        let inner = work.refusals();
+        assert!(!work.refused_since(inner));
+        assert!(work.refused_since(before));
+    }
+
+    /// The review's counterexample: one refusal pending when the outer
+    /// caller reads `before`; inside its call a refusal is recovered from
+    /// (handled catches up with every refusal so far), then a real one
+    /// leaves as an Err. The outer caller sees it as a resource refusal.
+    #[test]
+    fn a_refusal_pending_at_the_read_does_not_hide_a_later_one() {
+        let mut work = WorkUnits::new(10);
+        work.refuse(ResourceRefusal::Work);
+        let before = work.refusals();
+        work.refuse(ResourceRefusal::Memory);
+        work.recovered();
+        assert!(!work.refused_since(before));
+        work.refuse(ResourceRefusal::Memory);
+        assert_eq!(work.refusals().since(before), Some(ResourceRefusal::Memory));
     }
 }
