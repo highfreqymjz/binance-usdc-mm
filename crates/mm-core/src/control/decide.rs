@@ -114,8 +114,16 @@ impl Valued {
 /// the same baseline, in a stable legal order, the index of the first
 /// candidate of the largest positive B = A − ε; None: the baseline stands.
 /// Every B is computed before the largest is taken, so a candidate whose
-/// error leaves its B nonpositive never blocks another's positive B; ties
-/// go to the earlier candidate; a NaN B is never positive. Pure.
+/// error leaves its B nonpositive never blocks another's positive B; a
+/// NaN B is never positive. Pure.
+///
+/// Ties of the largest B go to the earlier candidate in the search order
+/// (`reference::CandidateDomain::for_each_from`): after the baseline, the
+/// live decision visits the previous winner first where it is still
+/// compatible (`previous_plan`), then the reference plan, so a tie keeps
+/// the previous winner (§2 "并列按稳定合法顺序/保留现任处理"; R4 A3
+/// "仍相容上一赢家与参考计划优先"). The order is a proposal priority,
+/// never an economic threshold.
 pub(crate) fn choose_by_advantage(items: impl IntoIterator<Item = (f64, f64)>) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
     for (index, (advantage, error)) in items.into_iter().enumerate() {
@@ -1612,6 +1620,57 @@ mod tests {
             Some(vec![RelativeCommand::Amend { side: 0, improve_ticks: 2, lots: 2 }]));
         let gone = joint(vec![JointLeg::Cancel { order_id: 7 }]);
         assert_eq!(previous_plan(&working, [0, 0], &gone, 1), None);
+    }
+
+    /// The priority search, with a previous winner and a reference plan
+    /// first, visits exactly the independent brute-force domain
+    /// (`exhaustive`: Keep/Wait, every one-sided command of each side, and
+    /// every pair of one bid and one ask command whose prices do not
+    /// cross), item by item, each plan once, its count the domain's; with
+    /// and without a working order, at several inventories.
+    #[test]
+    fn priority_search_matches_brute_force() {
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        for inventory in [-2i64, 0, 1] {
+            for working_bid in [false, true] {
+                let mut state = base();
+                state.core.economic_bbo_atoms = Some([100, 104]);
+                state.core.inventory = inventory;
+                if working_bid {
+                    state.core.orders[0] = Some(joint_fill::Order {
+                        key: OrderKey { id: 9, generation: 1 }, price_ticks: 101, ahead: 0, remaining: 1,
+                    });
+                }
+                let observed = Observable::of(&state);
+                let mut work = usize::MAX;
+                let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
+                let (previous, reference) = if working_bid {
+                    (vec![RelativeCommand::Amend { side: 0, improve_ticks: 2, lots: 2 }],
+                     vec![RelativeCommand::Cancel { side: 0 }, RelativeCommand::Post { side: 1, improve_ticks: 0, lots: 2 }])
+                } else {
+                    (vec![RelativeCommand::Post { side: 0, improve_ticks: 1, lots: 1 }],
+                     vec![RelativeCommand::Post { side: 0, improve_ticks: 0, lots: 1 }, RelativeCommand::Post { side: 1, improve_ticks: 1, lots: 2 }])
+                };
+                let mut plans: Vec<Vec<Leg>> = Vec::new();
+                let mut budget = usize::MAX;
+                candidates.for_each_from(&[&previous, &reference], &mut budget, &mut |plan, _| {
+                    let changes = materialize(&observed, plan, 1)?;
+                    plans.push(changes.iter().map(|change| leg(&observed, change)).collect());
+                    Ok(())
+                }).unwrap();
+                assert_eq!(plans.first(), Some(&Vec::new()));
+                let expected = exhaustive(&observed, 3);
+                let visited: BTreeSet<_> = plans.iter().cloned().collect();
+                assert_eq!(visited.len(), plans.len(), "a plan is visited twice");
+                for plan in &expected {
+                    assert!(visited.contains(plan), "not visited: {plan:?}");
+                }
+                for plan in &visited {
+                    assert!(expected.contains(plan), "outside the domain: {plan:?}");
+                }
+                assert_eq!(candidates.count(), plans.len() as u128);
+            }
+        }
     }
 
     /// R4 A3 "避免先遍历全单侧数量才开始双侧": a budget for a few plans
