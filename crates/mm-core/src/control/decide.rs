@@ -355,7 +355,34 @@ fn mandate_permits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
 enum StagedPlan {
     /// S_a at each cut of the support.
     Staged(Candidate, Vec<Staged>),
-    Omitted(Candidate, String),
+    /// Not legal at the cut: the support, quota, mandate or `legal`.
+    Refused(Candidate, String),
+    /// Legal, but its staging is Unknown under the law.
+    Unvalued(Candidate, String),
+}
+
+impl StagedPlan {
+    /// The candidate and reason of a plan not staged.
+    fn omitted(self) -> std::result::Result<(Candidate, String), (Candidate, Vec<Staged>)> {
+        match self {
+            Self::Refused(candidate, reason) | Self::Unvalued(candidate, reason) => Ok((candidate, reason)),
+            Self::Staged(candidate, staged) => Err((candidate, staged)),
+        }
+    }
+}
+
+/// The observable state and legal domain of a cut under a law (the
+/// enumeration's domain, `CandidateDomain::of` with the cut's sizes).
+fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn SolverWork) -> Result<(Observable, CandidateDomain)> {
+    let (mut core, _) = core_cut_state(cut)?;
+    core.market = law.condition;
+    let observed = Observable::of(&ModelState { core, phase: [0; 2] });
+    let working = [1i8, -1].map(|side| cut.orders.iter()
+        .find(|order| order.side == side && order.resting && order.remaining_lots > 0));
+    let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
+    let remaining = working.map(|order| order.map_or(0, |order| u64::try_from(order.remaining_lots.max(0)).unwrap_or(0)));
+    let domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, &CutSizes { cut, filled, remaining }, work)?;
+    Ok((observed, domain))
 }
 
 /// Per side, per level of the domain: legal sizes, and the one-sided plans
@@ -445,17 +472,7 @@ fn visit_staged(
         return Err(format!("Unknown: request windows unavailable at the decision cut: {reason}"));
     }
     let tick = cut.tick_atoms;
-    let observed_at = |cut: &ControlInputs<'_>| -> Result<Observable> {
-        let (mut core, _) = core_cut_state(cut)?;
-        core.market = law.condition;
-        Ok(Observable::of(&ModelState { core, phase: [0; 2] }))
-    };
-    let working = [1i8, -1].map(|side| cut.orders.iter()
-        .find(|order| order.side == side && order.resting && order.remaining_lots > 0));
-    let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
-    let remaining = working.map(|order| order.map_or(0, |order| u64::try_from(order.remaining_lots.max(0)).unwrap_or(0)));
-    let observed = observed_at(cut)?;
-    let domain = CandidateDomain::of(&observed, &law.domain, tick, &CutSizes { cut, filled, remaining }, work)?;
+    let (observed, domain) = cut_domain(cut, law, work)?;
     // The known opportunity: the release's reference plan at this
     // observation, visited right after the baseline.
     let known = match known {
@@ -469,7 +486,7 @@ fn visit_staged(
     // The other inventories of the support: a plan must be legal at each.
     super::inventory::reserve_solver_items::<CandidateDomain>(work, cuts.len() - 1)?;
     let others = cuts[1..].iter()
-        .map(|other| CandidateDomain::of(&observed_at(other)?, &law.domain, tick, &CutSizes { cut: other, filled, remaining }, work))
+        .map(|other| cut_domain(other, law, work).map(|(_, domain)| domain))
         .collect::<Result<Vec<_>>>()?;
     let mut coverage = Coverage {
         plans: u64::try_from(domain.count()).unwrap_or(u64::MAX),
@@ -519,7 +536,7 @@ fn visit_staged(
             }
         }
         let staged = match omitted {
-            Some(reason) => StagedPlan::Omitted(candidate, reason),
+            Some(reason) => StagedPlan::Refused(candidate, reason),
             None => {
                 super::inventory::reserve_solver_items::<Staged>(work, cuts.len())?;
                 let mut all = Vec::with_capacity(cuts.len());
@@ -544,7 +561,7 @@ fn visit_staged(
                     }
                 }
                 match unknown {
-                    Some(reason) => StagedPlan::Omitted(candidate, reason),
+                    Some(reason) => StagedPlan::Unvalued(candidate, reason),
                     None => StagedPlan::Staged(candidate, all),
                 }
             }
@@ -599,14 +616,14 @@ pub(crate) fn comparisons(
     let mut out = Comparisons::default();
     let mut baseline: Option<Vec<(ModelState, f64)>> = None;
     let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, legal, false, work, &mut |plan, work| {
-        match plan {
-            StagedPlan::Omitted(candidate, reason) => {
+        match plan.omitted() {
+            Ok((candidate, reason)) => {
                 let extra = candidate_heap_bytes(&candidate) + reason.capacity();
                 reserve_selection_entry(&mut out.omitted, extra, work)?;
                 out.omitted.push((candidate, reason));
                 Ok(false)
             }
-            StagedPlan::Staged(candidate, staged) => {
+            Err((candidate, staged)) => {
                 let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a comparison stages one cut")?;
                 match &baseline {
                     None if candidate.plan.commands.is_empty() => {
@@ -792,12 +809,12 @@ pub(crate) fn decide_over_support(
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
     let (ended, coverage) = visit_staged(cuts, law, Some(table), legal, send_now, work, &mut |plan, work| {
-        match plan {
-            StagedPlan::Omitted(candidate, reason) => {
+        match plan.omitted() {
+            Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
                 Ok(false)
             }
-            StagedPlan::Staged(candidate, staged) => {
+            Err((candidate, staged)) => {
                 let values = staged.iter()
                     .map(|staged| reader.read(&staged.states).and_then(|read| score(law.constraints, staged, read)))
                     .collect::<Result<Vec<_>>>();
@@ -936,26 +953,36 @@ fn weight_distance(a: &[(usize, f64)], b: &[(usize, f64)]) -> f64 {
 }
 
 /// The decision side of the §6.2 evidence-driven refresh
-/// (`publication::RefreshEvidence::may_change`): every plan valued at the
-/// cut under the published release, staged once under the published law
-/// (`old`) and once under the new frozen model (`new`), both read on the
-/// published table (`table`, its constraint prices), against the baseline
-/// staged the same two ways:
+/// (`publication::RefreshEvidence::may_change`): every legal plan at the
+/// cut, staged once under the published law (`old`) and once under the
+/// new frozen model (`new`), both read on the published table (`table`,
+/// its constraint prices), against the baseline staged the same two ways.
+/// Each plan valued under the published law is a candidate:
 ///
 ///   b = A − ε (old stage),  weight_distance = ‖w'_a − w'_0‖₁ (new stage),
 ///   other_change = |Δj_a − Δj_0| + |(Δw_a − Δw_0)ᵀV|,  error_change = |ε' − ε|,
 ///
 /// Δ new minus old, A and ε by `advantage` (USDC), plus the roundoff of
 /// the differences. The release's momentary quota bounds nothing here.
-/// Every staging, read and retained candidate is charged to `work`.
-/// None: the change cannot be bounded on these candidates — the
-/// resources ended the enumeration, or a plan valued under the published
-/// law is Unknown under the new one (its stage, or a state outside the
-/// published rows) — and the release must be recomputed (§6.2); never a
-/// partial set. A plan not valued under the published law is no
-/// candidate of the published decision. The baseline's Unknown under the
-/// published law is an error (no published decision); under the new law
-/// it is unbounded (None).
+/// Every staging, read and retained value is charged to `work`.
+///
+/// None: the change cannot be bounded on these candidates and the
+/// release must be recomputed (§6.2) — never a partial set:
+/// - the two laws do not share the cut's legal domain, condition leaf or
+///   constraint prices (a plan legal under one only, or values read on
+///   other leaves), or the cut's inventory is an unbooked support (one cut
+///   per inventory: `decide_over_support`);
+/// - the resources end the enumeration;
+/// - a plan valued under the published law is Unknown under the new one
+///   (its stage, a state outside the published rows, or its arithmetic),
+///   or the baseline is;
+/// - a legal plan the published law cannot value (its stage or read is
+///   Unknown) is valued under the new one: a new opportunity no candidate
+///   stands for.
+///
+/// A plan Unknown under both is no candidate of either decision. The
+/// baseline's Unknown under the published law is an error (no published
+/// decision); a candidate whose published arithmetic fails is skipped.
 pub(crate) fn refresh_candidates(
     cut: &ControlInputs<'_>, old: &DecisionLaw<'_>, new: &DecisionLaw<'_>, table: &ReleasedTable,
     legal: &dyn Fn(&Candidate) -> Result<()>, work: &mut dyn SolverWork,
@@ -963,26 +990,31 @@ pub(crate) fn refresh_candidates(
     if table.tick_atoms != cut.tick_atoms {
         return Err("Unknown: the released value table uses another tick".into());
     }
+    if cut.unallocated != Ok([0, 0]) || old.condition != new.condition || old.constraints != new.constraints {
+        return Ok(None);
+    }
     let reader = table.reader(cut.now_ns)?;
     let constraints = old.constraints;
+    // The same legal domain under both laws (a deeper level with a law
+    // under one only is a plan the other cannot stand for).
+    let same_domain = cut_domain(cut, old, work).and_then(|(_, old_domain)| {
+        cut_domain(cut, new, work).map(|(_, new_domain)| old_domain == new_domain)
+    });
+    match same_domain {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => return Ok(None),
+        Err(reason) => return Err(reason),
+    }
     let new_cut = match StageCut::new(cut, new.condition, new.phases, work) {
         Ok(stage_cut) => stage_cut,
         Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => return Ok(None),
         Err(reason) => return Err(reason),
     };
-    let mut candidates: Vec<super::publication::RefreshCandidate> = Vec::new();
-    let mut baseline: Option<(SplitValue, SplitValue)> = None;
-    let mut unbounded = false;
-    const UNBOUNDED: &str = "refresh: a plan valued under the published law is Unknown under the new one";
-    let visited = visit_staged(std::slice::from_ref(cut), old, None, legal, false, work, &mut |plan, work| {
-        let StagedPlan::Staged(candidate, staged) = plan else { return Ok(false) };
-        let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a refresh stages one cut")?;
+    // The plan under the new law, read on the published table: Ok(None)
+    // when Unknown there.
+    let renew = |candidate: &Candidate, work: &mut dyn SolverWork| -> Result<Option<SplitValue>> {
         let keep = candidate.plan.commands.is_empty();
-        let published = match reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)) {
-            Ok(value) => value,
-            Err(reason) if reason.starts_with("Unknown") && !keep => return Ok(false),
-            Err(reason) => return Err(reason),
-        };
         let renewed = new_cut.stage(cut, (!keep).then_some(&candidate.plan), new.phases, work)
             .map(|mut staged| {
                 for (state, _) in &mut staged.states {
@@ -991,23 +1023,57 @@ pub(crate) fn refresh_candidates(
                 staged
             })
             .and_then(|staged| reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)));
-        let renewed = match renewed {
-            Ok(value) => value,
-            Err(reason) if reason.starts_with("Unknown") => {
+        match renewed {
+            Ok(value) => Ok(Some(value)),
+            Err(reason) if reason.starts_with("Unknown") => Ok(None),
+            Err(reason) => Err(reason),
+        }
+    };
+    let mut candidates: Vec<super::publication::RefreshCandidate> = Vec::new();
+    let mut baseline: Option<(SplitValue, SplitValue)> = None;
+    let mut unbounded = false;
+    const UNBOUNDED: &str = "refresh: the change is not bounded on the published candidates";
+    let visited = visit_staged(std::slice::from_ref(cut), old, None, legal, false, work, &mut |plan, work| {
+        let (candidate, published) = match plan {
+            StagedPlan::Refused(..) => return Ok(false),
+            StagedPlan::Unvalued(candidate, _) => (candidate, None),
+            StagedPlan::Staged(candidate, staged) => {
+                let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a refresh stages one cut")?;
+                let keep = candidate.plan.commands.is_empty();
+                match reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)) {
+                    Ok(value) => (candidate, Some(value)),
+                    Err(reason) if reason.starts_with("Unknown") && !keep => (candidate, None),
+                    Err(reason) => return Err(reason),
+                }
+            }
+        };
+        let renewed = renew(&candidate, work)?;
+        let (published, renewed) = match (published, renewed) {
+            (Some(published), Some(renewed)) => (published, renewed),
+            // Unknown under both: no candidate of either decision.
+            (None, None) => return Ok(false),
+            // Valued under one law only: not bounded by these candidates.
+            _ => {
                 unbounded = true;
                 return Err(UNBOUNDED.into());
             }
-            Err(reason) => return Err(reason),
         };
         let Some((base_old, base_new)) = &baseline else {
-            if !keep {
+            if !candidate.plan.commands.is_empty() {
                 return Err("the first candidate is not the baseline".into());
             }
+            let weights = published.value.weights.len() + renewed.value.weights.len();
+            super::inventory::reserve_solver_items::<(usize, f64)>(work, weights)?;
             baseline = Some((published, renewed));
             return Ok(true);
         };
-        let (a_old, e_old) = advantage(&published.value, &base_old.value)?;
-        let (_, e_new) = advantage(&renewed.value, &base_new.value)?;
+        // The published arithmetic failing skips the candidate (it is no
+        // candidate of the published decision); the new one is unbounded.
+        let Ok((a_old, e_old)) = advantage(&published.value, &base_old.value) else { return Ok(false) };
+        let Ok((_, e_new)) = advantage(&renewed.value, &base_new.value) else {
+            unbounded = true;
+            return Err(UNBOUNDED.into());
+        };
         let dj = (renewed.j - published.j) - (base_new.j - base_old.j);
         let dv = (renewed.read - published.read) - (base_new.read - base_old.read);
         let magnitudes = renewed.j.abs() + published.j.abs() + base_new.j.abs() + base_old.j.abs()

@@ -1771,4 +1771,41 @@ mod tests {
         let mut short = usize::MAX - probe - 1;
         assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_| Ok(()), &mut short).unwrap().is_none());
     }
+
+    /// #785 review B1: a plan the published law cannot value but the new
+    /// one can is a new opportunity no candidate stands for: the published
+    /// Amend law is Unknown, the new one answers on sending, so every Amend
+    /// of the working bid is Unknown under the published law and valued
+    /// under the new: unbounded (None), never a candidate set without the
+    /// Amends. Different condition leaves are unbounded too (F2).
+    #[test]
+    fn refresh_candidates_new_opportunity_is_unbounded() {
+        let venue = venue(101, 104, &[(101, 4), (104, 4)]);
+        let cut = cut(&venue, 0, vec![resting(5, 1, 101, 1, 0)]);
+        let constraints = constraints();
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid };
+        let mut published_laws = answered();
+        published_laws[2] = Err("Unknown: no Amend answer law in the published model".into());
+        let published_phases = CommandPhases { laws: published_laws.each_ref() };
+        let old = DecisionLaw { phases: &published_phases, condition: 0, domain, constraints: &constraints };
+        let new_laws = answered();
+        let new_phases = CommandPhases { laws: new_laws.each_ref() };
+        let new = DecisionLaw { phases: &new_phases, condition: 0, domain, constraints: &constraints };
+        let value = |class: &ClassKey, _: bool| if class.duties[0].working { 0.0020 } else { 0.0 };
+        let table = release_over(&cut, &[&old, &new], &new_laws, &constraints, 4, f64::MAX, &value);
+        // The published decision omits the Amends as Unknown.
+        let mut work = usize::MAX;
+        let decided = decide::decide(&cut, &old, &table, &|_| Ok(()), false, &mut work).unwrap();
+        assert!(decided.omitted.iter().any(|(candidate, reason)| reason.starts_with("Unknown")
+            && matches!(&candidate.kind, CandidateKind::Joint { legs } if legs.iter().any(|leg| matches!(leg, JointLeg::Amend { .. })))));
+        let mut work = usize::MAX;
+        assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_| Ok(()), &mut work).unwrap().is_none());
+        // With the Amend law in both, the change is bounded.
+        let mut work = usize::MAX;
+        assert!(decide::refresh_candidates(&cut, &new, &new, &table, &|_| Ok(()), &mut work).unwrap().is_some());
+        // Another condition leaf under the new law: unbounded.
+        let elsewhere = DecisionLaw { condition: 1, ..new };
+        let mut work = usize::MAX;
+        assert!(decide::refresh_candidates(&cut, &new, &elsewhere, &table, &|_| Ok(()), &mut work).unwrap().is_none());
+    }
 }
