@@ -30,6 +30,20 @@ pub struct MarketAdapter {
     /// not been seen yet.
     awaiting_bridge: bool,
     ingress_epoch: u64,
+    /// Public events dropped as redeliveries by their native sequence, per
+    /// stream (`PublicCursor::duplicate`): runtime evidence of the protocol
+    /// reading that every stream's sequence only grows.
+    redeliveries: std::collections::BTreeMap<mm_core::input::PublicStream, Redeliveries>,
+}
+/// Redeliveries dropped on one public stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Redeliveries {
+    pub dropped: u64,
+    /// Of `dropped`, those on the same ingress epoch as the stream's last
+    /// accepted event: no reconnect replays them, so under the protocol
+    /// reading this stays 0 (a resent book ticker `u`, two marks of one
+    /// event time, a gateway clock behind the last mark).
+    pub within_connection: u64,
 }
 impl MarketAdapter {
     /// The adapter of a session that starts after `state`: its ingress epoch
@@ -52,7 +66,19 @@ impl MarketAdapter {
             identity,
             awaiting_bridge: false,
             ingress_epoch,
+            redeliveries: std::collections::BTreeMap::new(),
         })
+    }
+    /// Counts one redelivery `observation` dropped against `cursor`.
+    pub(crate) fn count_redelivery(&mut self, observation: &PublicObservation, cursor: &mm_core::input::PublicCursor) {
+        let count = self.redeliveries.entry(observation.stream).or_default();
+        count.dropped = count.dropped.saturating_add(1);
+        if observation.epoch == cursor.epoch {
+            count.within_connection = count.within_connection.saturating_add(1);
+        }
+    }
+    pub fn redeliveries(&self) -> &std::collections::BTreeMap<mm_core::input::PublicStream, Redeliveries> {
+        &self.redeliveries
     }
     pub fn disconnect(&mut self) -> Result<()> {
         self.ingress_epoch = self

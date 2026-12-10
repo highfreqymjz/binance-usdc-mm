@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 189;
+pub const STATE_VERSION: u32 = 190;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -7185,8 +7185,7 @@ impl State {
                 // A missing mark has unknown price and size. No active entry
                 // bridge may cross it, even after backfill or a source rebase.
                 if o.stream == crate::input::PublicStream::AggregateTrade && !o.historical {
-                    let valid = o.native_sequence.is_some() && !cursor.identified_gap()
-                        && cursor.missing_native_sequences.is_empty() && cursor.reconstruction_until.is_none();
+                    let valid = o.native_sequence.is_some() && cursor.prints_continuous();
                     let follows = valid && previous_id.and_then(|id| id.checked_add(1)) == o.native_sequence
                         && self.execution.continuous_prints.zip(o.transaction_ms)
                             .is_some_and(|((_, last), now)| last <= now);

@@ -391,6 +391,10 @@ impl Session {
     pub fn economic_candidates(&self) -> u64 {
         self.economic_candidates.get()
     }
+    /// Public redeliveries dropped per stream (`MarketAdapter::redeliveries`).
+    pub fn public_redeliveries(&self) -> std::collections::BTreeMap<mm_core::input::PublicStream, crate::market::Redeliveries> {
+        self.market.redeliveries().clone()
+    }
 
     pub(crate) fn clear_model(&mut self) {
         self.model = None;
@@ -995,7 +999,12 @@ impl Session {
             match cursor.map_or(Ok(false), |cursor| -> Result<bool> {
                 Ok(cursor.duplicate(observation)? && !cursor.reconstructs_depth(observation))
             }) {
-                Ok(true) => return Ok(None),
+                Ok(true) => {
+                    if let Some(cursor) = cursor {
+                        self.market.count_redelivery(observation, cursor);
+                    }
+                    return Ok(None);
+                }
                 Err(reason) => {
                     engine.apply(Event::ModelFault {
                         reason: reason.clone(),
