@@ -26,10 +26,14 @@
 //!   `trade/rest-api/Auto-Cancel-All-Open-Orders` (10).
 //!
 //! Each cycle is counted at its fewest reads: one history page per kind and
-//! no order lookups. Further pages and lookups come on top, inside the
-//! quarter of the pool share the check leaves to orders, cancels and
-//! connections; a cycle that runs out of budget waits and may be abandoned
-//! (the account stays locked). Not verified against the live Binance endpoint.
+//! no order lookups. The check leaves every window the standing reserve
+//! (`standing_reserve`: the bounded protective continuation, at least the
+//! configured protected floor, and one round of the ordinary command
+//! connection's cancels, identity checks and setup, at their configured
+//! costs); further pages and lookups come on top of the background load and
+//! wait for budget like any request. A cycle that runs out of budget waits
+//! and may be abandoned (the account stays locked). Not verified against the
+//! live Binance endpoint.
 use crate::{Result, auto_recovery::Policy, execution::Binding};
 use mm_core::request_budget::{Limit, ManagedRequests};
 use serde::Deserialize;
@@ -41,6 +45,54 @@ pub struct Pool {
     pub name: &'static str,
     pub capacity: u64,
     pub window_ms: u64,
+    /// The standing reserve of this window (`standing_reserve`), which a
+    /// background load may not take.
+    pub reserved: u64,
+}
+
+/// The part of a request window a background load (recovery reads, deadman
+/// renewals, light account reads) may take: its capacity less the standing
+/// reserve in that window. One rule for the REST weight pools, the
+/// WebSocket API weight pools and every configured budget dimension.
+pub fn background_allowance(capacity: u64, reserved: u64) -> u64 {
+    capacity.saturating_sub(reserved)
+}
+
+/// What every request window keeps from a background load, per configured
+/// dimension, from configured costs only: the bounded protective
+/// continuation (`protection_footprint`: cancels, per-order status queries,
+/// one full reconciliation, the renewal attempts, stream maintenance and a
+/// reduce, never below the configured protected floor `core.requests.budget
+/// .protected`, which bounds the same protective demand from below and is not
+/// added to it again), plus one round of the ordinary command connection's
+/// own requests: an ordinary cancel (`ws_cancel`) and an identity check
+/// (`ws_order_status`) for each possible order, and its setup
+/// (`ws_command_handshake`, `ws_command_logon`). Replaces a fixed share of
+/// the window.
+pub fn standing_reserve(
+    config: &mm_core::engine::Config,
+    requests: &ManagedRequests,
+) -> Result<mm_core::request_budget::Costs> {
+    let mut reserve = protection_footprint(config, requests)?;
+    let orders = u64::try_from(config.maximum_orders).map_err(|_| "reserve order count overflow")?;
+    for (kind, times) in [
+        ("ws_cancel", orders),
+        ("ws_order_status", orders),
+        ("ws_command_handshake", 1),
+        ("ws_command_logon", 1),
+    ] {
+        let costs = requests.command_costs.get(kind)
+            .ok_or_else(|| format!("missing {kind} request costs"))?;
+        for (dimension, cost) in costs {
+            if !requests.budget.limits.contains_key(dimension) {
+                continue;
+            }
+            let amount = cost.checked_mul(times).ok_or("reserve request cost overflow")?;
+            let total = reserve.entry(dimension.clone()).or_default();
+            *total = total.checked_add(amount).ok_or("reserve request cost overflow")?;
+        }
+    }
+    Ok(reserve)
 }
 /// One documented read (or write) and its REQUEST_WEIGHT cost. Each read
 /// consumes this cost in every current request-weight window.
@@ -116,7 +168,7 @@ pub fn parse_limits(root: &serde_json::Value) -> Result<BTreeMap<String, Limit>>
             ));
         }
     }
-    pools_from_limits(&limits)?;
+    pools_from_limits(&limits, &BTreeMap::new())?;
     Ok(limits)
 }
 
@@ -205,7 +257,10 @@ pub fn validate_order_rate_limits(
 /// The dynamic REQUEST_WEIGHT dimensions used by the cadence check. Startup
 /// may check configured budgets, but only an actual exchangeInfo response is
 /// authority for real send admission.
-pub fn pools_from_limits(limits: &BTreeMap<String, Limit>) -> Result<Vec<Pool>> {
+pub fn pools_from_limits(
+    limits: &BTreeMap<String, Limit>,
+    reserve: &mm_core::request_budget::Costs,
+) -> Result<Vec<Pool>> {
     let mut pools = Vec::new();
     for (dimension, limit) in limits {
         if !dimension.starts_with("x-mbx-used-weight-") {
@@ -221,6 +276,7 @@ pub fn pools_from_limits(limits: &BTreeMap<String, Limit>) -> Result<Vec<Pool>> 
             name: "binance REQUEST_WEIGHT",
             capacity: limit.capacity,
             window_ms: limit.window_ms,
+            reserved: reserve.get(dimension).copied().unwrap_or(0),
         });
     }
     if pools.is_empty() {
@@ -233,7 +289,7 @@ pub fn pools_from_limits(limits: &BTreeMap<String, Limit>) -> Result<Vec<Pool>> 
 /// clearing consumed/reserved requests. A changed window needs a new budget
 /// contract; stale dimensions must not remain as apparent protection.
 pub fn validate_budget(live: &BTreeMap<String, Limit>, requests: &ManagedRequests) -> Result<()> {
-    pools_from_limits(live)?;
+    pools_from_limits(live, &BTreeMap::new())?;
     validate_capability_costs(requests)?;
     for (dimension, actual) in live {
         let configured = requests
@@ -570,10 +626,9 @@ pub struct Load {
     pub total: u64,
 }
 impl Load {
-    /// Three quarters of the pool: the rest is left to orders, cancels,
-    /// connections, further history pages and order lookups.
+    /// The pool less its standing reserve (`background_allowance`).
     pub fn allowed(&self) -> u64 {
-        self.pool.capacity / 4 * 3
+        background_allowance(self.pool.capacity, self.pool.reserved)
     }
     pub fn describe(&self) -> String {
         let parts: Vec<String> = self
@@ -650,8 +705,8 @@ fn scheduler_loads(
         })
         .collect()
 }
-/// Refuses a recovery policy whose documented load is above three quarters
-/// of the Binance request-weight pool, naming the numbers.
+/// Refuses a recovery policy whose documented load does not leave the
+/// Binance request-weight pool its standing reserve, naming the numbers.
 pub fn check(
     binding: &Binding,
     policy: &Policy,
@@ -741,12 +796,16 @@ pub const WS_ACCOUNT_READ: u64 = if WS_ACCOUNT_STATUS.ip_weight > WS_ACCOUNT_POS
 };
 /// The light refresh's two account reads on the command connection in
 /// every WebSocket API weight window (`WS_WEIGHT_PREFIX`) of `limits`, at
-/// most three quarters of the window as for the REST pool (`Load::allowed`):
-/// the rest is left to ordinary cancels, identity checks and connection
-/// setup. The REST load check (`check_scheduler`) keeps the same two reads
+/// most the window less its standing reserve as for the REST pool
+/// (`background_allowance`; `reserve` from `standing_reserve`: ordinary
+/// cancels, identity checks and connection setup). The REST load check (`check_scheduler`) keeps the same two reads
 /// in `Work::Light`: without a sending command connection the light
 /// refresh reads them over REST (`auto_recovery::Io::account_read`).
-pub fn check_ws_light(policy: &Policy, limits: &BTreeMap<String, Limit>) -> Result<()> {
+pub fn check_ws_light(
+    policy: &Policy,
+    limits: &BTreeMap<String, Limit>,
+    reserve: &mm_core::request_budget::Costs,
+) -> Result<()> {
     if policy.light.is_none() {
         return Ok(());
     }
@@ -757,7 +816,7 @@ pub fn check_ws_light(policy: &Policy, limits: &BTreeMap<String, Limit>) -> Resu
         }
         let refreshes = per_window(limit.window_ms, policy.refresh_ms);
         let total = refreshes.saturating_mul(each);
-        let allowed = limit.capacity / 4 * 3;
+        let allowed = background_allowance(limit.capacity, reserve.get(dimension).copied().unwrap_or(0));
         if total > allowed {
             return Err(format!(
                 "execution.recovery light refreshes against the WebSocket API weight {dimension} \

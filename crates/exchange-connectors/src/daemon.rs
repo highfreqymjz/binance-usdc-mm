@@ -593,12 +593,14 @@ pub fn validate_execution_freshness(
 ///   refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
 ///   most once per `refresh_ms`, a full cycle (without the commission read)
 ///   at most once per `full_spacing_ms` and the commission read at most
-///   once per `commission_refresh_ms`. With the deadman renewals they may
-///   take at most three quarters of every configured budget dimension they
-///   are charged to, leaving the rest to orders and cancels; a cycle that
-///   waits for budget runs past `maximum_cycle_ms` and is abandoned.
-/// - The same load, at the venue's documented per-endpoint costs, fits in
-///   three quarters of the Binance USD-M request-weight pool (`binance_request_load::check`):
+///   once per `commission_refresh_ms`. With the deadman renewals they must
+///   leave every configured budget dimension they are charged to its
+///   standing reserve (`binance_request_load::standing_reserve`: the
+///   bounded protective continuation and the command connection's cancels,
+///   identity checks and setup); a cycle that waits for budget runs past
+///   `maximum_cycle_ms` and is abandoned.
+/// - The same load, at the venue's documented per-endpoint costs, leaves the
+///   Binance USD-M request-weight pool the same reserve (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
 pub fn validate_execution_timing(
@@ -680,9 +682,10 @@ pub fn validate_execution_timing(
         }
     }
     let interval = Some(core.safety_policy.renewal_interval_ms());
-    let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits)?;
+    let reserve = crate::binance_request_load::standing_reserve(core, &core.requests)?;
+    let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits, &reserve)?;
     crate::binance_request_load::check_scheduler(&config.binding, recovery, interval, &pools)?;
-    crate::binance_request_load::check_ws_light(recovery, &core.requests.budget.limits)?;
+    crate::binance_request_load::check_ws_light(recovery, &core.requests.budget.limits, &reserve)?;
     // (what, queries each, period): the cycles that start at most once per
     // period.
     let binding = &config.binding;
@@ -763,11 +766,13 @@ pub fn validate_execution_timing(
             .checked_mul(renewals)
             .ok_or("deadman cost overflow")?;
         let load = reads.saturating_add(deadman);
-        if load > limit.capacity / 4 * 3 {
+        let reserved = reserve.get(dimension).copied().unwrap_or(0);
+        let allowed = crate::binance_request_load::background_allowance(limit.capacity, reserved);
+        if load > allowed {
             return Err(format!(
                 "execution.recovery.refresh_ms ({}) against budget {dimension} ({} per {} ms): \
-                 {} and {renewals} deadman renewals ({deadman}) take {load}, more than three \
-                 quarters",
+                 {} and {renewals} deadman renewals ({deadman}) take {load}, more than the \
+                 {allowed} left after the standing reserve ({reserved})",
                 recovery.refresh_ms,
                 limit.capacity,
                 limit.window_ms,
