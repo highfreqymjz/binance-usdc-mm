@@ -651,6 +651,45 @@ impl ExecutionBelief {
         Ok(())
     }
 
+    /// The cold-start throughput probe of the published budget, independent
+    /// of any own order: a probe position at the tail of each best level of
+    /// `book` (everything displayed ahead of it) is served by `prints`
+    /// ((exchange or receipt ms, ordinary lots, resting side 0 bid / 1 ask),
+    /// the real prints since the book's last depth update) as the hot path
+    /// does — each print served on arrival (`view`), then the window settled
+    /// as the next depth update would with the level's fall equal to the
+    /// prints — at allocation `allocation`. Unbounded; returns the entries
+    /// formed and writes nothing.
+    pub fn queue_filter_probe(book: &Book, lot: i64, prints: &[(u64, i64, usize)], allocation: f64) -> Result<u64> {
+        if lot <= 0 || !(0.0..=1.0).contains(&allocation) {
+            return Err("invalid queue filter probe".into());
+        }
+        let mut work = FilterWork::unlimited();
+        for side in 0..2 {
+            let best = if side == 0 { book.bids.last_key_value() } else { book.asks.first_key_value() };
+            let Some((_, &quantity)) = best else { continue };
+            let level = quantity / lot;
+            let side_prints: Vec<Print> = prints.iter().filter(|print| print.2 == side && print.1 > 0)
+                .map(|&(ms, lots, _)| (ms, lots, allocation)).collect();
+            if level <= 0 || side_prints.is_empty() {
+                continue;
+            }
+            let mut served = QueueBelief::point(level);
+            for &(_, lots, allocation) in &side_prints {
+                served.serve(lots, allocation, &mut work).ok_or("probe expansion refused")?;
+            }
+            let from = side_prints.first().map_or(0, |print| print.0.saturating_sub(1));
+            let to = side_prints.last().map_or(0, |print| print.0);
+            let window = QueueWindow {
+                frozen_odds: Some(1.0), before: QueueBelief::point(level), removals_before: AheadRemovals::default(),
+                level_before_lots: level, fall_lots: side_prints.iter().map(|print| print.1).sum::<i64>().min(level),
+                from_ms: from, to_ms: to, prints: side_prints,
+            };
+            window.settle(1.0, None, &mut work)?;
+        }
+        Ok(work.charged)
+    }
+
     /// The resting best before the current print (`print_ms`): `current`,
     /// the book's, when its last depth update is no later than the print,
     /// else the last recorded update no later than it; none retained, the
@@ -1912,6 +1951,19 @@ mod tests {
         assert!(work.admit(4).is_some());
         // The refusal is counted for the order whose expansion it was.
         assert_eq!(work.refusals, 1);
+    }
+
+    /// The cold-start probe needs no own order: a 10-lot best bid and two
+    /// sellers' prints at allocation ½ form entries; no print, none.
+    #[test]
+    fn the_probe_expands_without_an_own_order() {
+        let units = crate::rules::Units { price_decimals: 2, quantity_decimals: 0, tick: 1, lot: 1 };
+        let mut book = Book::new(units, 100).unwrap();
+        book.bids.insert(100, 10);
+        book.asks.insert(102, 10);
+        let units = ExecutionBelief::queue_filter_probe(&book, 1, &[(5, 2, 0), (6, 1, 0)], 0.5).unwrap();
+        assert!(units > 0);
+        assert_eq!(ExecutionBelief::queue_filter_probe(&book, 1, &[], 0.5).unwrap(), 0);
     }
 
     /// A tail far below binary64 precision of the mode is kept.
