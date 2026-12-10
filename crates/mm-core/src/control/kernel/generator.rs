@@ -955,7 +955,9 @@ impl Counting {
 /// The stopping set of a counting extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopRule {
-    /// Only the horizon ends the count.
+    /// Only the horizon ends the count (a reference the tests compare the
+    /// production stopping rules against).
+    #[cfg(test)]
     Horizon,
     /// The first public print or public touch move ends it, or the horizon
     /// if earlier. A public event carries its economic BBO (a print always
@@ -975,6 +977,7 @@ pub(crate) enum StopRule {
 impl StopRule {
     fn stops(self, mark: &JointMark) -> bool {
         match self {
+            #[cfg(test)]
             Self::Horizon => false,
             Self::FirstPrintOrShift | Self::FreezeCountAtFirstPrintOrShift => {
                 let own = mark.changes.iter().any(|change| matches!(change,
@@ -1638,7 +1641,9 @@ impl JointRows {
     /// minus each row's departure (rows sum to zero), every row is built,
     /// no components, price increment or stopped rows. The generator
     /// structure is validated (nonnegative finite off-diagonal entries,
-    /// distinct sorted columns, no stored diagonal).
+    /// distinct sorted columns, no stored diagonal). The tests' constructor
+    /// of small known generators.
+    #[cfg(test)]
     pub(crate) fn from_csr(row_start: Vec<usize>, column: Vec<usize>, rate: Vec<f64>, reward: Vec<Interval>) -> Result<Self> {
         let n = reward.len();
         if row_start.len() != n + 1 || row_start.first() != Some(&0) || row_start.windows(2).any(|pair| pair[0] > pair[1])
