@@ -172,7 +172,7 @@ def release_reduction_summary(events):
         if not isinstance(reduction, dict):
             continue
         weights = diagnostic.get("release_proposal_weights")
-        key = json.dumps([reduction, weights], sort_keys=True)
+        key = json.dumps([reduction, weights, diagnostic.get("release_enclosure")], sort_keys=True)
         if key in seen:
             continue
         seen.add(key)
@@ -184,6 +184,8 @@ def release_reduction_summary(events):
         # #752: the share of policy bands whose proposals fell back to the
         # conditional point law; None when the weights were not computed.
         item["proposal_weights"] = weights
+        # A5: the reward terms behind the enclosure (largest piece, disposal).
+        item["enclosure"] = diagnostic.get("release_enclosure")
         bands = weights.get("bands") if isinstance(weights, dict) else None
         item["proposal_fallback_share"] = (weights["fallback_bands"] / bands
                                            if isinstance(bands, int) and bands > 0 else None)

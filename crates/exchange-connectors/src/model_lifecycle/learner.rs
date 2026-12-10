@@ -5347,12 +5347,46 @@ fn queue_filter_budget_at(
     state: &State, published: Option<mm_core::control::model::QueueFilterBudget>, confidence: f64,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::inventory::thread_cpu_ns;
+    use super::resource_pressure;
+    let other_apply_p99_ns = crate::runlog::apply_besides_queue_filter_p99_ns();
     let started = thread_cpu_ns();
     let units = state.execution.queue_filter_work().ok();
-    if let (Some(units), Some(started), Some(ended)) = (units, started, thread_cpu_ns()) {
-        super::resource_pressure::record_queue_filter_probe(units, ended.saturating_sub(started));
+    let ended = thread_cpu_ns();
+    match (units, started, ended) {
+        (Some(units), Some(started), Some(ended)) if units > 0 => {
+            resource_pressure::record_queue_filter_probe(units, ended.saturating_sub(started));
+        }
+        // No order has a queue track (cold start: no budget, no track):
+        // the Core's order-free probe at the book's best prices, bounded by
+        // the live entries the memory admits and by one event's share of
+        // the 5 ms SLO (the SLO itself before that share is measured). The
+        // allocation is the published public layer's p̃ at the best price
+        // for one lot, as the hot path uses it now.
+        _ => {
+            let Some(states) = resource_pressure::memory_for_queue_filter().and_then(|memory| {
+                u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok()
+                    .filter(|bytes| *bytes > 0).map(|bytes| memory / bytes)
+            }) else {
+                return resource_pressure::queue_filter_budget(other_apply_p99_ns, published, confidence);
+            };
+            let slice_ns = other_apply_p99_ns.map_or(resource_pressure::DECISION_SLO_NS, |p99| {
+                resource_pressure::DECISION_SLO_NS.saturating_sub(p99)
+            });
+            let allocation = state.model.as_ref()
+                .and_then(|model| model.execution.service.public.as_ref())
+                .and_then(|law| law.probability(mm_core::control::model::ServiceCondition {
+                    side: 0, distance_ticks: 0, order_lots: 1, ordinary_lots: 1,
+                }))
+                .unwrap_or(mm_core::control::model::PUBLIC_FIFO_ALLOCATION);
+            if let Some(started) = thread_cpu_ns() {
+                let mut stop = || thread_cpu_ns().is_none_or(|now| now.saturating_sub(started) >= slice_ns);
+                if let (Ok((units, _)), Some(ended)) = (state.queue_filter_probe(allocation, states, &mut stop), thread_cpu_ns()) {
+                    resource_pressure::record_queue_filter_probe(units, ended.saturating_sub(started));
+                }
+            }
+        }
     }
-    super::resource_pressure::queue_filter_budget(crate::runlog::apply_besides_queue_filter_p99_ns(), published, confidence)
+    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, confidence)
 }
 
 /// The public service layer to publish (#801 C1): the installed layer while

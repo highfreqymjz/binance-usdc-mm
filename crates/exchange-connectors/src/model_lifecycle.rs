@@ -118,6 +118,10 @@ pub struct Status {
     /// tracks now, and how many of those orders had any.
     pub queue_filter_refusals: u64,
     pub queue_filter_refusing_orders: u64,
+    /// The reward terms of the installed release's enclosures (A5
+    /// diagnostic): each piece's own row of largest reward half-width, and
+    /// the disposal's, with their contributions.
+    pub release_enclosure: Vec<mm_core::control::EnclosureSource>,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -340,6 +344,7 @@ impl Lifecycle {
                 queue_filter_states_binding: 0,
                 queue_filter_refusals: 0,
                 queue_filter_refusing_orders: 0,
+                release_enclosure: Vec::new(),
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -998,6 +1003,7 @@ impl Lifecycle {
             let table = state.control.as_ref().and_then(|control| control.active_continuation().released.as_ref());
             self.status.release_reduction = table.map(|table| table.reduction_summary());
             self.status.release_proposal_weights = table.and_then(|table| table.proposal_weights().copied());
+            self.status.release_enclosure = table.map(|table| table.enclosure_sources()).unwrap_or_default();
             self.reduction_of = installed;
         }
         if let Some(control) = &state.control {

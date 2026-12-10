@@ -658,13 +658,20 @@ impl ExecutionBelief {
     /// the real prints since the book's last depth update) as the hot path
     /// does — each print served on arrival (`view`), then the window settled
     /// as the next depth update would with the level's fall equal to the
-    /// prints — at allocation `allocation`. Unbounded; returns the entries
-    /// formed and writes nothing.
-    pub fn queue_filter_probe(book: &Book, lot: i64, prints: &[(u64, i64, usize)], allocation: f64) -> Result<u64> {
+    /// prints — at allocation `allocation`. It expands until done, until its
+    /// live entries would pass `states` (the caller's measured memory share
+    /// over `QueueFilterBudget::bytes_per_state`), or until `stop` says the
+    /// caller's time slice is spent, whichever is first. Returns the entries
+    /// formed and whether the expansion completed; writes nothing. Entries
+    /// over the measured time give the throughput, complete or not.
+    pub fn queue_filter_probe(
+        book: &Book, lot: i64, prints: &[(u64, i64, usize)], allocation: f64,
+        states: u64, stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(u64, bool)> {
         if lot <= 0 || !(0.0..=1.0).contains(&allocation) {
             return Err("invalid queue filter probe".into());
         }
-        let mut work = FilterWork::unlimited();
+        let mut work = FilterWork { states, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop) };
         for side in 0..2 {
             let best = if side == 0 { book.bids.last_key_value() } else { book.asks.first_key_value() };
             let Some((_, &quantity)) = best else { continue };
@@ -676,7 +683,9 @@ impl ExecutionBelief {
             }
             let mut served = QueueBelief::point(level);
             for &(_, lots, allocation) in &side_prints {
-                served.serve(lots, allocation, &mut work).ok_or("probe expansion refused")?;
+                if served.serve(lots, allocation, &mut work).is_none() {
+                    return Ok((work.charged, false));
+                }
             }
             let from = side_prints.first().map_or(0, |print| print.0.saturating_sub(1));
             let to = side_prints.last().map_or(0, |print| print.0);
@@ -685,9 +694,11 @@ impl ExecutionBelief {
                 level_before_lots: level, fall_lots: side_prints.iter().map(|print| print.1).sum::<i64>().min(level),
                 from_ms: from, to_ms: to, prints: side_prints,
             };
-            window.settle(1.0, None, &mut work)?;
+            if window.settle(1.0, None, &mut work)?.is_none() {
+                return Ok((work.charged, false));
+            }
         }
-        Ok(work.charged)
+        Ok((work.charged, work.refusals == 0))
     }
 
     /// The resting best before the current print (`print_ms`): `current`,
@@ -1608,31 +1619,34 @@ pub type Print = (u64, i64, f64);
 /// either the expansion is refused and the order's queue law is Unknown. The count is deterministic, so a WAL replay under
 /// the same model expands the same way; `try_reserve` remains only the
 /// second guard against the allocator.
-#[derive(Debug, Clone)]
-pub struct FilterWork {
+pub struct FilterWork<'a> {
     states: u64,
     work: u64,
     charged: u64,
     /// Admissions refused in the event.
     refusals: u64,
+    /// The probe's caller-side stop (a CPU-time slice): checked at every
+    /// admission; never set on the hot path.
+    stop: Option<&'a mut dyn FnMut() -> bool>,
 }
 
-impl FilterWork {
+impl<'a> FilterWork<'a> {
     /// The budget of the installed model; without one nothing is admitted.
     pub fn of(budget: Option<super::model::QueueFilterBudget>) -> Self {
         let (states, work) = budget.map_or((0, 0), |budget| (budget.states, budget.work));
-        Self { states, work, charged: 0, refusals: 0 }
+        Self { states, work, charged: 0, refusals: 0, stop: None }
     }
 
     fn unlimited() -> Self {
-        Self { states: u64::MAX, work: u64::MAX, charged: 0, refusals: 0 }
+        Self { states: u64::MAX, work: u64::MAX, charged: 0, refusals: 0, stop: None }
     }
 
     /// Admit `additional` entries (formed, copied or touched). Every entry
     /// the event forms is counted as live until the event ends — an upper
     /// bound of its peak memory, whatever is dropped before — and as work.
     fn admit(&mut self, additional: usize) -> Option<()> {
-        let admitted = u64::try_from(additional).ok().and_then(|additional| {
+        let stopped = self.stop.as_mut().is_some_and(|stop| stop());
+        let admitted = u64::try_from(additional).ok().filter(|_| !stopped).and_then(|additional| {
             let total = self.charged.checked_add(additional)?;
             let left = self.work.checked_sub(additional)?;
             (total <= self.states).then_some((total, left))
@@ -1954,16 +1968,24 @@ mod tests {
     }
 
     /// The cold-start probe needs no own order: a 10-lot best bid and two
-    /// sellers' prints at allocation ½ form entries; no print, none.
+    /// sellers' prints at allocation ½ form entries; no print, none; a bound
+    /// below the full expansion stops it early.
     #[test]
     fn the_probe_expands_without_an_own_order() {
         let units = crate::rules::Units { price_decimals: 2, quantity_decimals: 0, tick: 1, lot: 1 };
         let mut book = Book::new(units, 100).unwrap();
         book.bids.insert(100, 10);
         book.asks.insert(102, 10);
-        let units = ExecutionBelief::queue_filter_probe(&book, 1, &[(5, 2, 0), (6, 1, 0)], 0.5).unwrap();
-        assert!(units > 0);
-        assert_eq!(ExecutionBelief::queue_filter_probe(&book, 1, &[], 0.5).unwrap(), 0);
+        let prints = [(5, 2, 0), (6, 1, 0)];
+        let (units, complete) = ExecutionBelief::queue_filter_probe(&book, 1, &prints, 0.5, u64::MAX, &mut || false).unwrap();
+        assert!(units > 0 && complete);
+        assert_eq!(ExecutionBelief::queue_filter_probe(&book, 1, &[], 0.5, u64::MAX, &mut || false).unwrap(), (0, true));
+        // A memory share below the full expansion stops it early, and so
+        // does a spent time slice; both report what was formed.
+        let (partial, complete) = ExecutionBelief::queue_filter_probe(&book, 1, &prints, 0.5, units - 1, &mut || false).unwrap();
+        assert!(!complete && partial < units);
+        let (_, complete) = ExecutionBelief::queue_filter_probe(&book, 1, &prints, 0.5, u64::MAX, &mut || true).unwrap();
+        assert!(!complete);
     }
 
     /// A tail far below binary64 precision of the mode is kept.
