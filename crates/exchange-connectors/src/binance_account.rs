@@ -526,45 +526,70 @@ mod capital_rig_tests {
         Ok(())
     }
 
-    /// A late fee locks new risk: a quoting decision's Post acknowledged
-    /// (`NEW`) then executed by one lot reported without its fee
-    /// (`TRADE_LITE`) leaves a booked trade with a missing fee, and the
-    /// Core risk gate refuses until the fee is booked (`reconciled` and
-    /// the contingent-loss base both require `missing_fees() == 0`).
+    /// A late fee locks new risk, and only the fee: every Post of a quoting
+    /// decision acknowledged (`NEW`, no Attempt left outstanding), then one
+    /// lot executed and reported without its fee (`TRADE_LITE`). With the
+    /// fee missing the venue's account facts cannot be committed (`Event::
+    /// Health` refuses a ledger with a missing fee) and the risk gate
+    /// refuses. The control differs only by the fee booked on the same
+    /// trade id: the same account facts at the new position commit and the
+    /// gate admits.
     #[test]
     fn a_fill_awaiting_its_fee_refuses_new_risk() -> RigResult {
         let (mut rig, _, now) = crate::engine_rig::quoting_rig("late-fee")?;
         assert!(rig.engine.state().check_risk(now).is_ok(), "the quoting cut admits risk");
         let (_, posts) = crate::engine_rig::decide_and_attempt(&mut rig, now)?;
-        let &(_, order_id, side, price, lots) = posts.first().ok_or("no Post was decided")?;
         let ms = MARKET_MS + 60;
+        for (index, &(_, order_id, side, price, lots)) in posts.iter().enumerate() {
+            let exchange_id = 9_101 + index as u64;
+            rig.order_update(ms, order_id, exchange_id, side, &price.to_string(), &lots.to_string(), "0", "NEW", "NEW",
+                None, now + 1_000_000 + index as u64)?;
+        }
+        let &(_, order_id, side, price, lots) = posts.first().ok_or("no Post was decided")?;
         let (price, total) = (price.to_string(), lots.to_string());
-        rig.order_update(ms, order_id, 9_101, side, &price, &total, "0", "NEW", "NEW", None, now + 1_000_000)?;
         rig.trade_lite(ms + 1, order_id, 9_101, side, "1", &price, 91, now + 2_000_000)?;
-        let state = rig.engine.state();
-        assert_eq!(state.ledger.missing_fees(), 1);
-        assert!(state.check_risk(now + 2_500_000).is_err());
+        assert_eq!(rig.engine.state().ledger.missing_fees(), 1);
+        assert_eq!(rig.engine.state().ledger.position.abs(), 1);
+        assert!(rig.account_health(now + 3_000_000, 60_000_000_000, 101, 10_000, 10_000, None).is_err(),
+            "account facts cannot be committed over a missing fee");
+        assert!(rig.engine.state().check_risk(now + 3_500_000).is_err());
+        // Control: the fee of the same trade booked, nothing else changed.
+        let status = if lots > 1 { "PARTIALLY_FILLED" } else { "FILLED" };
+        rig.order_update(ms + 2, order_id, 9_101, side, &price, &total, "1", "TRADE", status,
+            Some((91, "1", &price, Some("0"))), now + 4_000_000)?;
+        assert_eq!(rig.engine.state().ledger.missing_fees(), 0);
+        rig.account_health(now + 5_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
+        rig.engine.state().check_risk(now + 5_500_000)?;
         Ok(())
     }
 
-    /// The authorized stress loss limit binds the decision: the same
-    /// quoting rig that posts both sides without a stress scenario posts
-    /// nothing when a 10% Mark move is authorized with an incremental loss
-    /// limit of 5. At the Mark 101 the move is ⌈10.1⌉ = 11 atoms, so a buy
-    /// resting at 100 loses 10 per lot at the stressed Mark 90 (a sell at
-    /// 102 loses 10 at 112): one lot on either side already exceeds 5, and
-    /// Core admits no such Post (`FundedExposureBase::check`).
+    /// The authorized stress loss limit binds at the send: the stress
+    /// scenario is a hard gate of the Core send (`check_maker_send_risk` →
+    /// `FundedExposureBase::check`), not part of the economic choice, so the
+    /// decision still selects its Posts, and taking the first to the send
+    /// boundary is refused. A 10% Mark move at 101 is ⌈10.1⌉ = 11 atoms: a
+    /// buy at 100 loses 10 per lot at the stressed Mark 90 (a sell at 102
+    /// loses 10 at 112), above the limit 5. Without the scenario the same
+    /// rig takes its Posts (`a_fill_awaiting_its_fee_refuses_new_risk`).
     #[test]
     fn the_stress_loss_limit_refuses_quotes_it_cannot_cover() -> RigResult {
-        let (mut free, _, now) = crate::engine_rig::quoting_rig("stress-free")?;
-        let (_, posts) = crate::engine_rig::decide_and_attempt(&mut free, now)?;
-        assert!(!posts.is_empty(), "without a stress scenario the rig quotes");
-        let (mut stressed, _, now) = crate::engine_rig::quoting_rig_with("stress-bound", |mandate| {
+        use crate::engine_rig::{MARKET_READY_NS, quoting_rig_with};
+        let (mut rig, _, now) = quoting_rig_with("stress-bound", |mandate| {
             mandate.operating.as_mut().expect("quoting authorization").operating_stress =
                 Some(mm_core::risk::OperatingStress { price_move_bps: 1_000, maximum_incremental_loss_product_atoms: 5 });
         })?;
-        let (record, posts) = crate::engine_rig::decide_and_attempt(&mut stressed, now)?;
-        assert!(posts.is_empty(), "{:?}", record.plan.commands);
+        let (state, cut) = rig.engine.shared_cut()?;
+        let record = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
+        let post = record.plan.commands.iter()
+            .find(|command| matches!(command.action, mm_core::joint::control::Action::Post { .. }))
+            .ok_or("the decision selected no Post")?.id;
+        rig.engine.commit_decision(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?, now)?;
+        let accounting = mm_core::request_budget::TimeRange {
+            lower_ms: MARKET_MS + 40 + (now - MARKET_READY_NS) / 1_000_000,
+            upper_ms: MARKET_MS + 44 + (now - MARKET_READY_NS) / 1_000_000,
+        };
+        let refused = rig.engine.take_command(post, now, accounting).err().ok_or("the stressed Post was sent")?;
+        assert!(refused.to_string().contains("contingent loss exceeds authorized resources"), "{refused}");
         Ok(())
     }
 }
