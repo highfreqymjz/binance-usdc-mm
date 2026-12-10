@@ -47,8 +47,13 @@
 //! loss −ℓ has gradient −Σ_k (S_k/p_k − (N_k − S_k)/q_k) ∂p_k/∂u / Σ N_k and
 //! Fisher curvature Σ_k N_k (∂p_k/∂u)²/(p_k q_k) / Σ N_k. u takes a Gauss–Newton step with
 //! backtracking (`learning::trust_region_step`) within the radius
-//! 1/√I_u, I_u the discounted Fisher information of u: one standard error
-//! of u, the range the local quadratic of the score supports.
+//! 1/√I_u, I_u the accumulated Fisher information of u: one standard error
+//! of u, the range the local quadratic of the score supports. I_u is not
+//! discounted by η: s is a slow hyper-parameter whose curvature must pool
+//! more labels than the memory it shrinks (as for `ForgettingRate`); a
+//! discounted I_u lets the radius grow without bound where the score is
+//! flat in u. u is held to [ln(ε·min N), ln(max N/ε)] over the cells, the
+//! range in which f64 still resolves p̃ between the data and the prior.
 //!
 //! Forgetting: S, N and the block counts are `learning::Discounted` with
 //! the block's own η (`learning::ForgettingRate`, one member: the retained
@@ -115,7 +120,9 @@ struct Cell {
     ordinary_lots: u64,
     served: Discounted,
     ordinary: Discounted,
-    blocks: Discounted,
+    /// Σ ρ² N_b², the squared ordinary lots of its blocks with the squared
+    /// discount: N²/Σ ρ²N_b² is the effective number of blocks.
+    squared: f64,
 }
 
 /// The learner of the public layer, kept by the public learner and
@@ -182,10 +189,15 @@ impl PublicServiceLearner {
         Ok(())
     }
 
-    /// The resting best of `side` moved at `now_ns`: its stay ends.
-    pub fn best_moved(&mut self, side: usize, now_ns: u64) -> Result<()> {
+    /// The resting best of `side` moved to `price_ticks` at `now_ns`: the
+    /// stay at another price ends (a move to the open block's own price is
+    /// no end of that stay).
+    pub fn best_moved(&mut self, side: usize, price_ticks: i64, now_ns: u64) -> Result<()> {
         if side > 1 {
             return Err("invalid resting side".into());
+        }
+        if self.open[side].as_ref().is_some_and(|block| block.price_ticks == price_ticks) {
+            return Ok(());
         }
         self.close(side, now_ns)
     }
@@ -229,9 +241,8 @@ impl PublicServiceLearner {
             for cell in &mut self.cells {
                 cell.served.discount(rho, seconds);
                 cell.ordinary.discount(rho, seconds);
-                cell.blocks.discount(rho, seconds);
+                cell.squared *= rho * rho;
             }
-            self.strength_information *= rho;
         }
         self.clock_ns = Some(now_ns);
     }
@@ -277,7 +288,7 @@ impl PublicServiceLearner {
                     }
                     self.cells.insert(index, Cell {
                         side, ordinary_lots: lots, served: Discounted::default(),
-                        ordinary: Discounted::default(), blocks: Discounted::default(),
+                        ordinary: Discounted::default(), squared: 0.0,
                     });
                     index
                 }
@@ -285,7 +296,7 @@ impl PublicServiceLearner {
             let cell = &mut self.cells[index];
             cell.served.add(served as f64);
             cell.ordinary.add(ordinary as f64);
-            cell.blocks.add(1.0);
+            cell.squared += (ordinary as f64).powi(2);
             if self.log_strength.is_none() && cell.served.value < cell.ordinary.value {
                 self.log_strength = Some(cell.ordinary.value.ln());
             }
@@ -349,12 +360,20 @@ impl PublicServiceLearner {
         self.scored_blocks += 1;
         self.forgetting.learn(MEMBER, now_ns, gradient_eta, information_eta, |delta| loss_at(s, delta));
         self.strength_information += information_u;
-        if self.strength_information > 0.0 && self.strength_information.is_finite() {
+        // u stays where f64 still resolves p̃ from the data and the prior:
+        // s ≥ ε·min N (below it p̃ = S/N to f64) and s ≤ max N/ε (above it
+        // p̃ = 1 to f64, the eviction rule).
+        let (least, most) = self.cells.iter().map(|cell| cell.ordinary.value).filter(|n| *n > 0.0)
+            .fold((f64::INFINITY, 0.0_f64), |(least, most), n| (least.min(n), most.max(n)));
+        let bounds = ((f64::EPSILON * least).ln(), (most / f64::EPSILON).ln());
+        if self.strength_information > 0.0 && self.strength_information.is_finite()
+            && bounds.0.is_finite() && bounds.1.is_finite() && bounds.0 <= bounds.1
+        {
             let radius = 1.0 / self.strength_information.sqrt();
             if let crate::learning::Step::Moved(next) = crate::learning::trust_region_step(
-                u, gradient_u, self.strength_information, radius, (f64::NEG_INFINITY, f64::INFINITY),
+                u, gradient_u, self.strength_information, radius, bounds,
                 |delta| loss_at((u + delta).exp(), 0.0),
-            ) && next.is_finite() {
+            ) && next.exp().is_finite() && next.exp() > 0.0 {
                 self.log_strength = Some(next);
             }
         }
@@ -364,13 +383,13 @@ impl PublicServiceLearner {
     pub fn law(&self) -> PublicServiceLaw {
         PublicServiceLaw {
             strength: self.log_strength.map(f64::exp),
-            cells: self.cells.iter().filter(|cell| cell.ordinary.value > 0.0 && cell.blocks.value > 0.0)
+            cells: self.cells.iter().filter(|cell| cell.ordinary.value > 0.0 && cell.squared > 0.0)
                 .map(|cell| PublicServiceCell {
                     side: cell.side,
                     ordinary_lots: cell.ordinary_lots,
                     served: cell.served.value.min(cell.ordinary.value),
                     ordinary: cell.ordinary.value,
-                    blocks: cell.blocks.value,
+                    effective_blocks: cell.ordinary.value.powi(2) / cell.squared,
                 })
                 .collect(),
         }
@@ -401,7 +420,9 @@ mod tests {
         learner.observe(print(5, 97, 2, 2)).unwrap(); // closes the shortfall block
         let law = learner.law();
         let cell = &law.cells[0];
-        assert_eq!((cell.served, cell.ordinary, cell.blocks), (7.0, 8.0, 3.0));
+        // Blocks of 4, 2 and 2 lots: 8²/(16 + 4 + 4) effective blocks.
+        assert_eq!((cell.served, cell.ordinary), (7.0, 8.0));
+        assert!((cell.effective_blocks - 64.0 / 24.0).abs() < 1e-15);
         assert_eq!(law.strength, Some(8.0));
         assert_eq!(learner.status().unscorable_blocks, 3);
     }
@@ -417,7 +438,7 @@ mod tests {
         assert!(learner.law().cells.is_empty());
         assert_eq!(learner.status().dropped_blocks, 1);
         learner.observe(print(3, 99, 2, 1)).unwrap();
-        learner.best_moved(0, 4).unwrap();
+        learner.best_moved(0, 0, 4).unwrap();
         let law = learner.law();
         assert_eq!((law.cells[0].served, law.cells[0].ordinary), (3.0, 4.0));
         assert_eq!(law.strength, Some(4.0));
@@ -429,14 +450,14 @@ mod tests {
     fn a_huge_strength_keeps_the_scores_finite() {
         let mut learner = PublicServiceLearner::default();
         learner.observe(print(1, 100, 1, 0)).unwrap();
-        learner.best_moved(0, 2).unwrap();
+        learner.best_moved(0, 0, 2).unwrap();
         learner.log_strength = Some(40.0);
         learner.cells[0].served.value = 1e3;
         learner.cells[0].ordinary.value = 1e3 + 1.0;
         assert_eq!((40f64.exp() + 1e3) / (40f64.exp() + 1e3 + 1.0), 1.0);
         for (ns, served) in [(3, 1), (5, 0), (7, 1)] {
             learner.observe(print(ns, 100 + ns as i64, 1, served)).unwrap();
-            learner.best_moved(0, ns + 1).unwrap();
+            learner.best_moved(0, 0, ns + 1).unwrap();
         }
         let status = learner.status();
         assert!(status.forward_log_score.is_finite() && learner.strength_information.is_finite());
@@ -450,13 +471,35 @@ mod tests {
     fn the_strength_step_follows_the_forward_score() {
         let mut learner = PublicServiceLearner::default();
         learner.observe(print(1, 100, 10, 5)).unwrap();
-        learner.best_moved(0, 2).unwrap();
+        learner.best_moved(0, 0, 2).unwrap();
         learner.log_strength = Some(100f64.ln());
         learner.cells[0].served.value = 50.0;
         learner.cells[0].ordinary.value = 100.0;
         learner.observe(print(3, 101, 10, 5)).unwrap();
-        learner.best_moved(0, 4).unwrap();
+        learner.best_moved(0, 0, 4).unwrap();
         assert!(learner.log_strength.unwrap() < 100f64.ln());
+    }
+
+    /// B3: a long FIFO run, then a shortfall, then half-served blocks: the
+    /// strength stays a finite positive number inside the f64 range of the
+    /// cells, and the published law validates.
+    #[test]
+    fn the_strength_stays_in_the_resolvable_range() {
+        let mut learner = PublicServiceLearner::default();
+        let mut ns = 1;
+        let mut block = |learner: &mut PublicServiceLearner, served: u64| {
+            learner.observe(print(ns, ns as i64, 2, served)).unwrap();
+            learner.best_moved(0, -1, ns + 1).unwrap();
+            ns += 2;
+        };
+        for _ in 0..200 { block(&mut learner, 2); }
+        block(&mut learner, 1);
+        for _ in 0..200 { block(&mut learner, 1); }
+        let law = learner.law();
+        law.validate().unwrap();
+        let s = law.strength.unwrap();
+        let n = law.cells[0].ordinary;
+        assert!(s.is_finite() && s >= f64::EPSILON * n && s <= n / f64::EPSILON, "{s} {n}");
     }
 
     #[test]

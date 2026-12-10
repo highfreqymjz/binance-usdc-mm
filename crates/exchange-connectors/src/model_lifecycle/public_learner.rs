@@ -522,6 +522,9 @@ pub(super) struct PublicState {
     /// The public layer of the own-service allocation, learned from the
     /// identified touch services the Official-Mark learner forms.
     public_service: mm_core::joint::service_base::PublicServiceLearner,
+    /// Exchange time (ms) of the last identified service, for the status.
+    #[serde(skip)]
+    last_identified_ms: Option<u64>,
     /// The latest observed record. No Core state is held here: a held
     /// `Arc` would make the writer's next in-place state update copy it.
     #[serde(skip)]
@@ -577,6 +580,8 @@ struct PublicServiceReport {
     /// Lone prints at the resting best whose millisecond had no quote: not
     /// identified (their service unobserved), never counted as zero.
     identified_without_quote: u64,
+    /// Exchange time (ms) of the last identified service.
+    last_identified_ms: Option<u64>,
 }
 
 /// What the operator reads (`public-learner.json`).
@@ -821,6 +826,7 @@ impl PublicState {
         for event in self.official_mark.drain_identified_events() {
             match event {
                 official_mark::IdentifiedEvent::Service(service) => {
+                    self.last_identified_ms = Some(service.transaction_ms);
                     let observation = mm_core::joint::service_base::ServiceObservation::from_touch(
                         service.receive_ns, service.resting_side, service.price_ticks, service.ordinary_lots,
                         service.touch_before_atoms, service.touch_after_atoms, lot,
@@ -829,8 +835,8 @@ impl PublicState {
                         self.public_service.observe(observation)?;
                     }
                 }
-                official_mark::IdentifiedEvent::BestMoved { resting_side, .. } => {
-                    self.public_service.best_moved(resting_side, receive_ns)?;
+                official_mark::IdentifiedEvent::BestMoved { resting_side, price_ticks } => {
+                    self.public_service.best_moved(resting_side, price_ticks, receive_ns)?;
                 }
                 official_mark::IdentifiedEvent::Break => self.public_service.interrupt(),
             }
@@ -1447,6 +1453,7 @@ impl PublicState {
                     learner: self.public_service.status(),
                     identified_services_refused: self.official_mark.identified_services_refused(),
                     identified_without_quote: self.official_mark.identified_without_quote(),
+                    last_identified_ms: self.last_identified_ms,
                 },
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },

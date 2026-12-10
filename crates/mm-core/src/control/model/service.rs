@@ -85,7 +85,9 @@ pub struct PublicServiceCell {
     pub ordinary_lots: u64,
     pub served: f64,
     pub ordinary: f64,
-    pub blocks: f64,
+    /// The effective number of independent blocks, N²/Σρ²N_b² (the block is
+    /// the unit of evidence; unequal or discounted blocks count less).
+    pub effective_blocks: f64,
 }
 
 impl PublicServiceLaw {
@@ -95,7 +97,7 @@ impl PublicServiceLaw {
             || self.cells.iter().any(|cell| cell.side > 1 || cell.ordinary_lots == 0
                 || !(cell.ordinary.is_finite() && cell.ordinary > 0.0)
                 || !(cell.served.is_finite() && cell.served >= 0.0 && cell.served <= cell.ordinary * (1.0 + 4.0 * f64::EPSILON))
-                || !(cell.blocks.is_finite() && cell.blocks > 0.0))
+                || !(cell.effective_blocks.is_finite() && cell.effective_blocks > 0.0))
         {
             return Err("invalid public service law".into());
         }
@@ -113,12 +115,14 @@ impl PublicServiceLaw {
     /// `confidence` (the evidence-driven refresh of the published model):
     /// a strength identified only in `later` refutes it; otherwise, over the
     /// cells of either layer, Σ (p̃_later − p̃_installed)² / v with
-    /// v = p̃_later (1 − p̃_later) / B_later, B the cell's discounted blocks
+    /// v = p̃_later (1 − p̃_later) / B_later, B the cell's effective blocks
     /// (the block, not the lot, is the unit of evidence), is compared with
     /// the χ² quantile at `confidence` on as many degrees as cells tested
     /// (one joint test, no per-cell correction). A cell whose later p̃ has no
     /// variance (p̃ = 1, or no blocks) refutes when the two differ beyond
-    /// f64 resolution. Without any cell to test nothing is refuted.
+    /// the relative f64 resolution of the shares (4ε of the larger, the
+    /// rounding of their few operations). Without any cell to test nothing
+    /// is refuted.
     pub fn refuted_by(&self, later: &Self, confidence: f64) -> Result<bool> {
         match (self.strength, later.strength) {
             (None, None) => return Ok(false),
@@ -133,12 +137,12 @@ impl PublicServiceLaw {
         for (side, lots) in keys {
             let (installed, current) = (self.share(side, lots), later.share(side, lots));
             let blocks = later.cells.iter().find(|cell| (cell.side, cell.ordinary_lots) == (side, lots))
-                .map_or(0.0, |cell| cell.blocks);
+                .map_or(0.0, |cell| cell.effective_blocks);
             let variance = current * (1.0 - current) / blocks;
             if variance.is_finite() && variance > 0.0 {
                 statistic += (current - installed).powi(2) / variance;
                 degrees += 1;
-            } else if (current - installed).abs() > f64::EPSILON {
+            } else if (current - installed).abs() > 4.0 * f64::EPSILON * current.abs().max(installed.abs()) {
                 return Ok(true);
             }
         }
@@ -261,7 +265,7 @@ mod tests {
     #[test]
     fn the_parent_law_is_layered() {
         let condition = ServiceCondition { side: 0, distance_ticks: 0, order_lots: 2, ordinary_lots: 5 };
-        let cell = PublicServiceCell { side: 0, ordinary_lots: 5, served: 6.0, ordinary: 10.0, blocks: 3.0 };
+        let cell = PublicServiceCell { side: 0, ordinary_lots: 5, served: 6.0, ordinary: 10.0, effective_blocks: 3.0 };
         let mut law = ConditionalServiceLaw::default();
         assert_eq!(law.allocation_probability(condition), PUBLIC_FIFO_ALLOCATION);
         law.public = Some(PublicServiceLaw { strength: None, cells: vec![cell.clone()] });
@@ -273,10 +277,10 @@ mod tests {
         // confidence region and falls when the later share moves far.
         let installed = law.public.clone().unwrap();
         let near = PublicServiceLaw { strength: Some(2.0), cells: vec![PublicServiceCell {
-            side: 0, ordinary_lots: 5, served: 6.1, ordinary: 10.0, blocks: 3.0 }] };
+            side: 0, ordinary_lots: 5, served: 6.1, ordinary: 10.0, effective_blocks: 3.0 }] };
         assert!(!installed.refuted_by(&near, 0.99).unwrap());
         let far = PublicServiceLaw { strength: Some(2.0), cells: vec![PublicServiceCell {
-            side: 0, ordinary_lots: 5, served: 10.0, ordinary: 400.0, blocks: 300.0 }] };
+            side: 0, ordinary_lots: 5, served: 10.0, ordinary: 400.0, effective_blocks: 300.0 }] };
         assert!(installed.refuted_by(&far, 0.99).unwrap());
         let unidentified = PublicServiceLaw { strength: None, cells: Vec::new() };
         assert!(unidentified.refuted_by(&installed, 0.99).unwrap());
