@@ -450,7 +450,7 @@ def learning_summary(run):
         "trader": {field: lifecycle.get(field) for field in (
             "published_model_sha256", "published_control_sha256", "model_sha256", "control_sha256",
             "installs", "control_installs", "publication_lag_records", "last_control_cut_to_install_ns",
-            "queue_filter_states_binding", "queue_filter_ns_per_entry", "queue_filter_refusals", "queue_filter_refusing_orders",
+            "queue_filter_states_binding", "queue_filter_ns_per_entry", "queue_filter_other_apply_p99_ns", "queue_filter_share_ns", "queue_filter_refusals", "queue_filter_refusing_orders",
             "operating_continuation_samples", "applicable_continuation_samples", "learning",
         )},
         "sampled_continuation_availability": applicable_samples / operating_samples if (
