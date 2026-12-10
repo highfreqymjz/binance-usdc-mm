@@ -68,12 +68,14 @@ impl ShiftLaw {
 /// The forward law of the Official Mark: its update clock and, at an
 /// update, its basis to the economic BBO mid (final design §2–§3: the joint
 /// mark carries M; M only enters margin, accounting and Funding). From the
-/// published receipt pairs: the rate is the pairs over their covered
-/// receipt intervals (the venue's discrete update clock read as an
-/// exponential clock of the same mean: the declared clock approximation),
-/// and each pair's closing basis 2M − (bid + ask) is one atom of an
-/// empirical law of equal weight. A pair without its closing BBO leaves the
-/// law Unknown, never a basis imputed from another receipt.
+/// published receipt pairs, each weighted exp(−η·age) at the published
+/// forgetting rate η (`MarkReceiptPair::weights`): the rate is the weighted
+/// pairs over their weighted covered receipt intervals (the venue's
+/// discrete update clock read as an exponential clock of the same mean:
+/// the declared clock approximation), and each pair's closing basis
+/// 2M − (bid + ask) is one atom of the weighted empirical law. A pair
+/// without its closing BBO leaves the law Unknown, never a basis imputed
+/// from another receipt.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MarkUpdateLaw {
     pub rate: f64,
@@ -83,28 +85,25 @@ pub(crate) struct MarkUpdateLaw {
 }
 
 impl MarkUpdateLaw {
-    pub(crate) fn of(pairs: &[crate::control::mark_risk::MarkReceiptPair]) -> Result<Self> {
+    pub(crate) fn of(pairs: &[crate::control::mark_risk::MarkReceiptPair], per_second: f64) -> Result<Self> {
         if pairs.is_empty() {
             return Err("Unknown: no Official Mark receipt pairs".into());
         }
-        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
-        let mut seconds = 0.0;
-        let mut counts = std::collections::BTreeMap::<i128, u64>::new();
-        for pair in pairs {
-            let [bid, ask] = pair.closing_bbo_atoms.ok_or("Unknown: an Official Mark receipt without its BBO")?;
-            let mid = (i128::from(bid) + i128::from(ask)).checked_mul(scale).ok_or("Official Mark basis overflow")?;
-            let basis = pair.exact_atoms[1].checked_mul(2).and_then(|mark| mark.checked_sub(mid))
-                .ok_or("Official Mark basis overflow")?;
-            *counts.entry(basis).or_default() += 1;
-            seconds += (pair.receive_ns[1] - pair.receive_ns[0]) as f64 / 1e9;
+        let weights = crate::control::mark_risk::MarkReceiptPair::weights(pairs, per_second);
+        let (mut total, mut seconds) = (0.0, 0.0);
+        let mut masses = std::collections::BTreeMap::<i128, f64>::new();
+        for (pair, &weight) in pairs.iter().zip(&weights) {
+            let basis = pair.basis()?.ok_or("Unknown: an Official Mark receipt without its BBO")?;
+            *masses.entry(basis).or_default() += weight;
+            total += weight;
+            seconds += weight * pair.seconds();
         }
-        if !(seconds.is_finite() && seconds > 0.0) {
+        if !(seconds.is_finite() && seconds > 0.0 && total > 0.0) {
             return Err("Unknown: Official Mark receipts cover no time".into());
         }
-        let total = pairs.len() as f64;
         Ok(Self {
             rate: total / seconds,
-            bases: counts.into_iter().map(|(basis, count)| (basis, count as f64 / total)).collect(),
+            bases: masses.into_iter().map(|(basis, mass)| (basis, mass / total)).collect(),
         })
     }
 
@@ -289,7 +288,7 @@ impl<'a> ProductionLaw<'a> {
                 .and_then(|latency| PhaseLaw::of(latency, operation, None).map_err(|reason| unknown(&reason)))
         });
         let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
-        let mark = MarkUpdateLaw::of(&mark.receipt_pairs).map_err(|reason| unknown(&reason));
+        let mark = MarkUpdateLaw::of(&mark.receipt_pairs, mark.receipt_forgetting_per_second).map_err(|reason| unknown(&reason));
         Ok(OwnedProductionLaw {
             chain,
             response,
@@ -1345,6 +1344,29 @@ mod tests {
 
     fn mark(probability: f64, lots: u64, observed: bool) -> JointMark {
         JointMark { probability, changes: vec![Change::LevelRemove { side: 0, lots }], condition: 0, phase: None, observed }
+    }
+
+    /// The Mark update law weights its pairs exp(−η·age): at η = 0 every
+    /// pair counts the same; a positive η leans the rate and the basis
+    /// shares towards the latest pairs.
+    #[test]
+    fn the_mark_update_law_forgets_older_pairs() {
+        use crate::control::mark_risk::MarkReceiptPair;
+        let pair = |index: u64, seconds: u64, mark: i128| MarkReceiptPair {
+            sequences: [2 * index + 1, 2 * index + 2],
+            receive_ns: [index * 10_000_000_000, index * 10_000_000_000 + seconds * 1_000_000_000],
+            exact_atoms: [mark, mark],
+            opening_coordinates: [0.0; 5],
+            closing_bbo_atoms: Some([99, 101]),
+        };
+        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
+        let pairs = [pair(0, 1, 100 * scale), pair(1, 3, 101 * scale)];
+        let flat = MarkUpdateLaw::of(&pairs, 0.0).unwrap();
+        assert!((flat.rate - 0.5).abs() < 1e-12);
+        assert!(flat.bases.iter().all(|(_, share)| (share - 0.5).abs() < 1e-12));
+        let leaning = MarkUpdateLaw::of(&pairs, 0.1).unwrap();
+        let latest = leaning.bases.iter().find(|(basis, _)| *basis == 2 * scale).unwrap().1;
+        assert!(latest > 0.5 && leaning.rate < flat.rate);
     }
 
     /// Marks with the same physical successor merge with their summed

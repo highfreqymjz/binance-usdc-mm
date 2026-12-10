@@ -281,9 +281,6 @@ pub struct DepthTransition {
 }
 
 impl DepthTransition {
-    pub const CAPACITY: usize = 256;
-    pub const MAX_LEVEL_CHANGES: usize = 256;
-
     pub fn observe(
         before: &crate::facts::Book, after: &crate::facts::Book, delta: &crate::facts::Delta,
         record_sequence: u64, exchange_transaction_ms: u64,
@@ -302,8 +299,6 @@ impl DepthTransition {
             || before.epoch != delta.epoch || after.epoch != delta.epoch
             || before.sequence != delta.parent_sequence || after.sequence != delta.sequence
             || before.receive_ns > delta.receive_ns || after.receive_ns != delta.receive_ns
-            || delta.bids.len().saturating_add(delta.asks.len()) > Self::MAX_LEVEL_CHANGES
-            || same_millisecond_trades.len() > Self::MAX_LEVEL_CHANGES
             || same_millisecond_trades.iter().any(|trade|
                 !trade.valid() || trade.transaction_ms != exchange_transaction_ms)
         {
@@ -362,7 +357,7 @@ impl DepthTransition {
     }
 
     pub fn validate_history(rows: &[Self], through: u64, latest_ns: u64, tick: i64) -> Result<()> {
-        if tick <= 0 || rows.len() > Self::CAPACITY
+        if tick <= 0
             || rows.windows(2).any(|pair| {
                 pair[0].record_sequence > pair[1].record_sequence
                     || pair[0].record_sequence == pair[1].record_sequence
@@ -380,8 +375,6 @@ impl DepthTransition {
                     || row.exchange_transaction_ms == 0 || row.epoch == 0
                     || row.depth_sequences[0] >= row.depth_sequences[1]
                     || row.receive_ns[0] > row.receive_ns[1] || row.receive_ns[1] > latest_ns
-                    || row.levels[0].len().saturating_add(row.levels[1].len()) > Self::MAX_LEVEL_CHANGES
-                    || row.same_millisecond_trades.len() > Self::MAX_LEVEL_CHANGES
                     || row.same_millisecond_trades.iter().any(|trade|
                         !trade.valid() || trade.transaction_ms != row.exchange_transaction_ms
                             || trade.record_sequence > through || trade.receive_ns > latest_ns

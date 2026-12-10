@@ -4436,6 +4436,7 @@ fn local_mark_risk(
         valid_from_ns: state.clock_ns,
         operating_end_ns: end,
         receipt_pairs,
+        receipt_forgetting_per_second: official_mark.receipt_forgetting_per_second(),
         depth_transitions,
         price_response,
         price_response_unavailable,

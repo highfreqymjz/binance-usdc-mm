@@ -445,6 +445,132 @@ impl FrozenMoments {
     }
 }
 
+/// The forgetting rate of the Mark update law's receipt pairs (final
+/// design §12: one η per block, chosen by the forward score of the
+/// predictions it forms), the one member of its block. Each candidate η
+/// keeps its own discounted copy of the law's sufficient statistics: the
+/// pairs N, their seconds S and each closing basis's pairs n_b, with their
+/// η-derivatives. Each new pair is first scored by every copy's law —
+/// the exponential clock λ = N/S on its duration d and the basis share
+/// p_b = n_b/N on its basis: ℓ = −ln λ + λd − ln p_b — and that forward
+/// loss moves η (`ForgettingRate::learn`); then it joins every copy.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptForgetting {
+    forgetting: mm_core::learning::ForgettingRate,
+    copies: [ReceiptCopy; mm_core::learning::CANDIDATES],
+    discounted_ns: Option<u64>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptCopy {
+    pairs: mm_core::learning::Discounted,
+    seconds: mm_core::learning::Discounted,
+    /// (basis, its discounted pairs), by basis.
+    bases: Vec<(i128, mm_core::learning::Discounted)>,
+}
+
+/// The block's one member.
+const RECEIPT_MEMBER: u64 = 0;
+
+impl ReceiptCopy {
+    fn discount(&mut self, rho: f64, seconds: f64) {
+        self.pairs.discount(rho, seconds);
+        self.seconds.discount(rho, seconds);
+        for (_, count) in &mut self.bases {
+            count.discount(rho, seconds);
+        }
+        // A basis whose weight underflowed no longer carries the law.
+        self.bases.retain(|(_, count)| count.value > 0.0);
+    }
+
+    /// The forward label of a pair of `duration` seconds closing at `basis`
+    /// under this copy: (∂ℓ/∂η, Gauss–Newton curvature, ℓ along the
+    /// first-order path in η). None before the copy holds a pair.
+    fn label(&self, duration: f64, basis: Option<i128>) -> Option<(f64, f64, impl Fn(f64) -> f64 + use<>)> {
+        let (n, dn, s, ds) = (self.pairs.value, self.pairs.d_value, self.seconds.value, self.seconds.d_value);
+        if !(n > 0.0 && s > 0.0) {
+            return None;
+        }
+        let rate = n / s;
+        let d_rate = (dn * s - n * ds) / (s * s);
+        // The basis part only where the copy gives the basis mass: a new
+        // basis has no finite forward loss and moves no η.
+        let share = basis.and_then(|basis| self.bases.iter().find(|(held, _)| *held == basis))
+            .map(|(_, count)| (count.value, count.d_value)).filter(|(count, _)| *count > 0.0);
+        let mut gradient = (duration - 1.0 / rate) * d_rate;
+        let mut information = (d_rate / rate).powi(2);
+        if let Some((count, d_count)) = share {
+            let p = count / n;
+            let d_p = (d_count * n - count * dn) / (n * n);
+            gradient -= d_p / p;
+            if p < 1.0 {
+                information += d_p * d_p / (p * (1.0 - p));
+            }
+        }
+        let loss = move |step: f64| {
+            let (n, s) = (n + step * dn, s + step * ds);
+            if !(n > 0.0 && s > 0.0) {
+                return f64::INFINITY;
+            }
+            let rate = n / s;
+            let basis = share.map_or(0.0, |(count, d_count)| {
+                let count = count + step * d_count;
+                if count > 0.0 { -(count / n).ln() } else { f64::INFINITY }
+            });
+            -rate.ln() + rate * duration + basis
+        };
+        (gradient.is_finite() && information.is_finite()).then_some((gradient, information, loss))
+    }
+
+    fn add(&mut self, duration: f64, basis: Option<i128>) {
+        self.pairs.add(1.0);
+        self.seconds.add(duration);
+        if let Some(basis) = basis {
+            match self.bases.binary_search_by_key(&basis, |(held, _)| *held) {
+                Ok(index) => self.bases[index].1.add(1.0),
+                Err(index) => self.bases.insert(index, (basis, mm_core::learning::Discounted { value: 1.0, d_value: 0.0 })),
+            }
+        }
+    }
+}
+
+impl ReceiptForgetting {
+    /// Score `pair` by every copy, learn η from it, then add it.
+    fn observe(&mut self, pair: &MarkReceiptPair) -> Result<()> {
+        let now_ns = pair.receive_ns[1];
+        let (duration, basis) = (pair.seconds(), pair.basis()?);
+        let elapsed = self.discounted_ns.filter(|last| now_ns > *last).map(|last| (now_ns - last) as f64 / 1e9);
+        for (candidate, copy) in self.copies.iter_mut().enumerate() {
+            self.forgetting.project(candidate, RECEIPT_MEMBER, now_ns);
+            if let Some(seconds) = elapsed {
+                let rho = self.forgetting.rho(candidate, seconds);
+                if rho.is_finite() {
+                    copy.discount(rho, seconds);
+                }
+            }
+        }
+        self.discounted_ns = Some(self.discounted_ns.map_or(now_ns, |last| last.max(now_ns)));
+        let labels: [_; mm_core::learning::CANDIDATES] = std::array::from_fn(|candidate| self.copies[candidate].label(duration, basis));
+        self.forgetting.learn(RECEIPT_MEMBER, now_ns, std::array::from_fn(|candidate| {
+            labels[candidate].as_ref().map(|(gradient, information, loss)| mm_core::learning::CandidateLabel {
+                gradient: *gradient, information: *information, loss,
+            })
+        }));
+        for (candidate, copy) in self.copies.iter_mut().enumerate() {
+            copy.add(duration, basis);
+            // Identifiable while it retains more than one pair's weight.
+            self.forgetting.register(candidate, RECEIPT_MEMBER, now_ns, copy.pairs, copy.pairs.value);
+        }
+        Ok(())
+    }
+
+    fn per_second(&self) -> f64 {
+        self.forgetting.published_per_second(RECEIPT_MEMBER)
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model_lifecycle) struct Learning {
@@ -462,6 +588,8 @@ pub(in crate::model_lifecycle) struct Learning {
     conditioning_history_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
     receipt_pairs: std::collections::VecDeque<MarkReceiptPair>,
+    /// η of the Mark update law's pairs (`ReceiptForgetting`).
+    receipt_forgetting: ReceiptForgetting,
     #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
     depth_transitions: std::collections::VecDeque<mm_core::joint::response::DepthTransition>,
     #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
@@ -1614,6 +1742,11 @@ pub(super) struct Status<'a> {
 }
 
 impl Learning {
+    /// η of the published receipt pairs (`ReceiptForgetting`).
+    pub(in crate::model_lifecycle) fn receipt_forgetting_per_second(&self) -> f64 {
+        self.receipt_forgetting.per_second()
+    }
+
     pub(in crate::model_lifecycle) fn receipt_pairs_at(
         &self, sequence: u64, now_ns: u64,
     ) -> Result<Vec<MarkReceiptPair>> {
@@ -1880,7 +2013,7 @@ impl Learning {
                     if self.trade_coverage_from_ms.is_none() {
                         self.trade_coverage_from_ms = Some(ms.saturating_add(1));
                     }
-                    if self.trade_marks.len() == DepthTransition::MAX_LEVEL_CHANGES {
+                    if !self.trade_marks.is_empty() && memory_short() {
                         if let Some(discarded) = self.trade_marks.pop_front() {
                             self.trade_coverage_from_ms = Some(
                                 self.trade_coverage_from_ms.unwrap_or(discarded.transaction_ms)
@@ -1892,7 +2025,7 @@ impl Learning {
                     for transition in self.depth_transitions.iter_mut()
                         .filter(|transition| transition.exchange_transaction_ms == ms)
                     {
-                        if transition.same_millisecond_trades.len() < DepthTransition::MAX_LEVEL_CHANGES {
+                        if !memory_short() {
                             transition.same_millisecond_trades.push(observed.clone());
                             transition.same_millisecond_trades.sort_unstable_by_key(|trade|
                                 (trade.record_sequence, trade.trade_id));
@@ -1951,7 +2084,7 @@ impl Learning {
             .cloned().collect::<Vec<_>>();
         prints.sort_unstable_by_key(|trade| (trade.record_sequence, trade.trade_id));
         let trade_coverage_from_ms = self.trade_coverage_from_ms;
-        let mut transitions = Vec::with_capacity(deltas.len().min(DepthTransition::CAPACITY));
+        let mut transitions = Vec::with_capacity(deltas.len());
         for delta in deltas {
             let prior = observed_book.clone();
             if observed_book.delta(delta).is_err() {
@@ -1965,7 +2098,7 @@ impl Learning {
                 self.depth_transitions.clear();
                 return;
             };
-            if transitions.len() == DepthTransition::CAPACITY {
+            if !transitions.is_empty() && memory_short() {
                 transitions.remove(0);
             }
             transitions.push(transition);
@@ -1981,7 +2114,7 @@ impl Learning {
             return;
         }
         for transition in transitions {
-            if self.depth_transitions.len() == DepthTransition::CAPACITY {
+            if !self.depth_transitions.is_empty() && memory_short() {
                 self.depth_transitions.pop_front();
             }
             self.depth_transitions.push_back(transition);
@@ -2248,17 +2381,26 @@ impl Learning {
                 let tick = batch.applied_state.config.contract.units().tick;
                 let exact_atoms = [previous.exact_atoms()?, current.exact_atoms()?];
                 let change = change_ticks(exact_atoms[1], exact_atoms[0], tick)?;
-                if self.receipt_pairs.len() == MarkReceiptPair::CAPACITY {
-                    self.receipt_pairs.pop_front();
-                }
-                self.receipt_pairs.push_back(MarkReceiptPair {
+                let pair = MarkReceiptPair {
                     sequences: [previous.record_sequence, current.record_sequence],
                     receive_ns: [previous.receive_ns, current.receive_ns],
                     exact_atoms,
                     opening_coordinates: previous.coordinates,
                     closing_bbo_atoms: batch.applied_state.economic_bbo_at(current.receive_ns)
                         .ok().flatten().map(|ticker| [ticker.bid, ticker.ask]),
-                });
+                };
+                self.receipt_forgetting.observe(&pair)?;
+                // Under a memory shortage the window does not grow.
+                if memory_short() {
+                    self.receipt_pairs.pop_front();
+                }
+                self.receipt_pairs.push_back(pair);
+                // A pair whose weight at the published η is below the
+                // rounding of the weighted sums no longer moves the law.
+                let weights = MarkReceiptPair::weights(self.receipt_pairs.make_contiguous(), self.receipt_forgetting.per_second());
+                let total: f64 = weights.iter().sum();
+                let negligible = weights.iter().take_while(|weight| **weight <= f64::EPSILON * total).count();
+                self.receipt_pairs.drain(..negligible);
                 let observed = [duration as f64 / 1e9, change, change * change];
                 if let Some(frozen) = &mut self.frozen {
                     if batch.record_sequence <= frozen.trained_through_sequence {
@@ -2348,8 +2490,6 @@ impl Learning {
             || !self.observed_seconds.is_finite() || self.observed_seconds < 0.0
             || !self.realized_ticks_squared.is_finite() || self.realized_ticks_squared < 0.0
             || !self.trade_impacts.finite()
-            || self.depth_transitions.len() > mm_core::joint::response::DepthTransition::CAPACITY
-            || self.trade_marks.len() > mm_core::joint::response::DepthTransition::MAX_LEVEL_CHANGES
             || self.trade_marks.iter().any(|trade| !trade.valid())
             || self.trade_marks.iter().collect::<Vec<_>>().windows(2).any(|pair|
                 (pair[0].record_sequence, pair[0].trade_id)
