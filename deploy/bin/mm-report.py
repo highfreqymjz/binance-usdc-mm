@@ -290,7 +290,9 @@ def forecast_summary(control):
     were formed: each failure count and its share of the labels opened, and
     (`forecast`, #810) the orders forecast, their Unknown by cause (work,
     memory, law) and by exact queue leaves (ceil(log2 L) bucket -> orders,
-    Unknown, share). The per-window split is `forecast_windows`."""
+    Unknown, share), and the orders whose corrected forecast stood without
+    its tilt response (response_unknown_*, by cause; such a label enters no
+    price tilt fit). The per-window split is `forecast_windows`."""
     labels = control.get("decision_labels") if isinstance(control, dict) else None
     counts = labels.get("counts") if isinstance(labels, dict) else None
     if not isinstance(counts, dict):
@@ -307,8 +309,10 @@ def forecast_summary(control):
     forecast = counts.get("forecast")
     if isinstance(forecast, dict):
         orders = forecast.get("orders")
-        block = {name: forecast.get(name) for name in ("orders", "unknown_work", "unknown_memory", "unknown_law")}
-        for name in ("unknown_work", "unknown_memory", "unknown_law"):
+        causes = ("unknown_work", "unknown_memory", "unknown_law",
+                  "response_unknown_work", "response_unknown_memory", "response_unknown_law")
+        block = {name: forecast.get(name) for name in ("orders",) + causes}
+        for name in causes:
             value = block.get(name)
             block[name + "_share"] = (value / orders if isinstance(value, int) and isinstance(orders, int)
                                       and orders > 0 else None)
@@ -320,6 +324,35 @@ def forecast_summary(control):
         block["by_leaves"] = leaves
         out["forecast"] = block
     return out
+
+
+def price_tilt_summary(lifecycle, control):
+    """The private fill price tilt (final design §3; #409): what the
+    installed model's event law applies (model_lifecycle.json
+    installed_fill_tilt: tilt per side in 1/(lot*tick), identified, matured
+    labels per side), what the Learner's fit would publish next and its
+    estimate before shrinkage (learning.price_tilt fitted/raw), and the fit's
+    own status (control-learner.json decision_labels.price_tilt: labels,
+    effective labels, between variance, squared errors). Identified is
+    when the window fit, not the public law, sets the tilt."""
+    learning = lifecycle.get("learning") if isinstance(lifecycle, dict) else None
+    reading = learning.get("price_tilt") if isinstance(learning, dict) else None
+    labels = control.get("decision_labels") if isinstance(control, dict) else None
+    status = labels.get("price_tilt") if isinstance(labels, dict) else None
+    fit = status.get("fit") if isinstance(status, dict) else None
+    summary = None
+    if isinstance(status, dict):
+        summary = {name: status.get(name) for name in (
+            "labels", "labels_per_side", "effective_labels", "response_abs", "squared_error_base",
+            "squared_error_corrected", "squared_error_raw", "squared_error_published")}
+        summary["residual_variance"] = fit.get("residual_variance") if isinstance(fit, dict) else None
+        summary["between_variance"] = fit.get("between_variance") if isinstance(fit, dict) else None
+    return {
+        "installed": lifecycle.get("installed_fill_tilt") if isinstance(lifecycle, dict) else None,
+        "fitted": reading.get("fitted") if isinstance(reading, dict) else None,
+        "raw": reading.get("raw") if isinstance(reading, dict) else None,
+        "status": summary,
+    }
 
 
 def public_service_summary(public):
@@ -345,13 +378,16 @@ def forecast_windows(events):
     run log's model_lifecycle records (forecast_orders and
     forecast_unknown_work/memory/law, differences of the Learner's counts):
     each record counts in the window whose operating_window record follows
-    it. Records only, not a pass."""
+    it. Records only, not a pass. forecast_response_unknown_* (forecasts
+    that stood without their tilt response) are counted apart and are not
+    in unknown_share."""
     fields = ("forecast_orders", "forecast_unknown_work", "forecast_unknown_memory", "forecast_unknown_law")
-    windows, current = [], dict.fromkeys(fields, 0)
+    response = ("forecast_response_unknown_work", "forecast_response_unknown_memory", "forecast_response_unknown_law")
+    windows, current = [], dict.fromkeys(fields + response, 0)
     for event in events:
         values = event.get("values")
         if event.get("reason") == "model_lifecycle" and isinstance(values, dict) and "forecast_orders" in values:
-            for name in fields:
+            for name in fields + response:
                 current[name] += int(values.get(name, 0) or 0)
         elif event.get("reason") == "operating_window":
             item = dict(current)
@@ -359,8 +395,8 @@ def forecast_windows(events):
             unknown = sum(item[name] for name in fields[1:])
             item["unknown_share"] = unknown / item["forecast_orders"] if item["forecast_orders"] > 0 else None
             windows.append(item)
-            current = dict.fromkeys(fields, 0)
-    totals = {name: sum(window[name] for window in windows) for name in fields}
+            current = dict.fromkeys(fields + response, 0)
+    totals = {name: sum(window[name] for window in windows) for name in fields + response}
     unknown = sum(totals[name] for name in fields[1:])
     totals["unknown_share"] = unknown / totals["forecast_orders"] if totals["forecast_orders"] > 0 else None
     return {"windows": windows, "totals": totals}
@@ -445,6 +481,7 @@ def learning_summary(run):
                                    "statistics_began_without_history", "last_refusal")),
         "public": worker(public, ("collected_records", "parameter_publications", "fit_running", "last_refusal")),
         "fill_forecasts": forecast_summary(control),
+        "price_tilt": price_tilt_summary(lifecycle, control),
         "censoring": censoring_summary(control, public),
         "public_service": public_service_summary(public),
         "trader": {field: lifecycle.get(field) for field in (
@@ -719,6 +756,14 @@ def markdown(s):
                 stage, values.get("records", 0), values.get("p999_ms"), values.get("max_ms")))
         lines.append("分位数是 log2 直方图桶上界。样本不足时不据此宣称 P99.9 达标。")
     learning = s["learning"]
+    tilt = learning.get("price_tilt") or {}
+    installed, fitted = tilt.get("installed") or {}, tilt.get("fitted") or {}
+    lines += ["", "## 私有价格倾斜", "", "| 项 | 值 |", "|---|---|",
+              "| 已安装模型施加 θ（买, 卖） / identified / 标签 | %s / %s / %s |" % (
+                  installed.get("tilt"), installed.get("identified"), installed.get("labels")),
+              "| Learner 下次发布 θ / identified / 标签 | %s / %s / %s |" % (
+                  fitted.get("tilt"), fitted.get("identified"), fitted.get("labels")),
+              "| 收缩前 θ̂ | %s |" % tilt.get("raw")]
     lines += ["", "## 学习和安装状态", "", "```json", json.dumps(learning, ensure_ascii=False, indent=2), "```"]
     w = s["storage"]
     lines += ["", "## 存储", "", "| 项 | 字节 |", "|---|---|"]

@@ -4839,6 +4839,9 @@ impl LearnerState {
     pub(super) fn forecast_counts(&self) -> ForecastCounts {
         self.execution.labels.forecast_counts()
     }
+    pub(super) fn price_tilt_reading(&self) -> (mm_core::control::model::FillPriceResidualLaw, Option<[f64; 2]>) {
+        self.execution.labels.price_tilt_reading()
+    }
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
