@@ -122,7 +122,7 @@ mod tests {
         use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
         let marks = MarkLaw {
             bins: vec![MarkBin { lower: 1, upper: 2, offset: 0, probability: 0.6 }],
-            tail_start: 3, tail_probability: 0.4, tail_success: 0.3, tail_offset: 0,
+            tail_start: 3, tail_probability: 0.4, tail_success: 0.3, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
         };
         let law = Parameters {
             beta: vec![2.0],
