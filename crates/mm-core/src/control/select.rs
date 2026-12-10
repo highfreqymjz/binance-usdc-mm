@@ -3,7 +3,6 @@
 //! legality are revalidated by the Core before anything is sent.
 use super::execution::OrderBelief;
 use super::interval::Interval;
-use super::kernel::{self};
 use super::market::Touch;
 use super::model::{CommandOperation, Model};
 use crate::Result;
@@ -105,8 +104,9 @@ pub(crate) struct PendingCommand {
     pub decision_ns: u64,
     pub attempted_ns: Option<u64>,
     pub sent_ns: Option<u64>,
-    /// Waiting commands have not acquired a venue obligation.
-    pub waiting_after_ack: Option<[u64; kernel::joint_fill::MAX_COMMAND_DEPENDENCIES]>,
+    /// A Waiting command (held unsent by the Core) has not acquired a venue
+    /// obligation.
+    pub waiting: bool,
     pub post: Option<(i8, i64, i64)>,
     /// The requested price (ticks) and total lots of an Amend.
     pub amend: Option<(i64, i64)>,
@@ -858,10 +858,7 @@ fn decision_fill_targets(inputs: &ControlInputs<'_>, decision: &Decision) -> Res
     }
     if !plan.commands.is_empty() {
         for intent in super::pipeline::plan_intents(inputs, plan)? {
-            let (side, command) = match intent {
-                super::pipeline::PlanIntent::Send { side, command } => (side, command),
-                super::pipeline::PlanIntent::Wait { side, command } => (side, command.command),
-            };
+            let super::pipeline::PlanIntent::Send { side, command } = intent;
             if let Some(replacement) = command.replacement
                 && !matches!(command.kind, super::kernel::joint_fill::CommandKind::Reduce)
             {
@@ -1723,7 +1720,7 @@ mod tests {
         cut.pending = vec![PendingCommand {
             command_id: 300, order_id: 50, operation: CommandOperation::Post, side: 1, booked_filled_lots: 0,
             fully_filled_generation: None, order_generation: 1, new_generation: None, decision_ns: 400,
-            attempted_ns: Some(450), sent_ns: Some(500), waiting_after_ack: None, post: Some((1, 102, 1)), amend: None,
+            attempted_ns: Some(450), sent_ns: Some(500), waiting: false, post: Some((1, 102, 1)), amend: None,
         }];
         // Unanswered commands age in one phase answered at rate 1/s.
         let laws: [crate::Result<PhaseLaw>; 3] = std::array::from_fn(|_| Ok(PhaseLaw {

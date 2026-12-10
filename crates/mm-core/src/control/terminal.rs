@@ -445,7 +445,7 @@ mod tests {
             if command.kind == CommandKind::Cancel && command.key == ask.key));
         // A held ordinary intent cannot become a venue order after T.
         let post = PendingCommand { id: 11, kind: CommandKind::Post, key: OrderKey { id: 6, generation: 1 }, replacement: None };
-        let waiting = DeferredCommand { command: post, after_ack: [9, 0, 0] };
+        let waiting = DeferredCommand { command: post };
         let changes = policy.react(&observed(2, [None, None], [Some(cancel), None], [Some(waiting), None])).unwrap();
         assert!(matches!(changes.as_slice(), [Change::Abandon { side: 0, command: 11 }]));
     }
