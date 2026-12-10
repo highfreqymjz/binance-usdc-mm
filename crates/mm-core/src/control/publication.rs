@@ -740,13 +740,23 @@ struct Disposal {
     at_operating_end: Terminal,
 }
 
+/// The remaining seconds of a strip (start, end], positive and finite, or
+/// None for an empty strip (the long-run stay weights).
+fn strip_seconds(start_ns: u64, end_ns: u64) -> Option<f64> {
+    let seconds = end_ns.saturating_sub(start_ns) as f64 / 1e9;
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+}
+
 /// Steps 2–4: the disposal rows from the switched points of `ordinary`,
 /// G at T_g, then back to T.
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let constraints = inputs.economics.constraints;
     let tick = inputs.economics.tick_atoms;
     let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, constraints, work)?;
+    // The disposal rows serve the strip (T, T_g]: their reached points'
+    // stay weights are taken over it.
     let mut representatives = Representatives::default();
+    representatives.horizon_seconds = strip_seconds(inputs.operating_end_ns, inputs.cutoff_ns);
     switch.add_points(&mut representatives, tick)?;
     let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
     let settled_rows: Vec<bool> = representatives.leaves.iter().map(|leaf| settled(&leaf.class)).collect();
@@ -1750,7 +1760,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let tick = inputs.economics.tick_atoms;
     // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
     let (disposal_budget, tail_budget, interpolation_budget) = (inputs.budget / 4.0, inputs.budget / 4.0, inputs.budget / 2.0);
+    // The ordinary rows serve the strip from the cut to T: the reached
+    // points' stay weights are taken over it (A1 #743).
     let mut representatives = Representatives::default();
+    representatives.horizon_seconds = strip_seconds(inputs.now_ns, inputs.operating_end_ns);
     for (state, weight) in inputs.exposure {
         representatives.add_exposure(*state, *weight, tick)?;
     }
