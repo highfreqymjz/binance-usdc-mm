@@ -247,8 +247,9 @@ impl Assembler {
             },
         }))
     }
-    /// The gates, in order: exclusion, identified gap, source epoch, market
-    /// inputs, freshness, support, causal cut, monotone clock.
+    /// The gates, in order: exclusion, identified gap, source epoch, own
+    /// display ambiguity, market inputs, freshness, support, causal cut,
+    /// monotone clock.
     fn accept(
         &mut self,
         state: &mm_core::engine::State,
@@ -269,6 +270,14 @@ impl Assembler {
         {
             self.end("source_epoch_changed");
         }
+        // A level where an own order may or may not show (the Core's two
+        // bounds differ: an order in flight, an unresolved amendment) cannot
+        // tell own from external quantity: its changes are no public event
+        // and its quantity is no external liquidity. Where the touch or the
+        // imbalance levels read one, this observation ends.
+        if own_ambiguous_within(state, self.spec.imbalance_levels)? {
+            return Err(OWN_AMBIGUOUS.into());
+        }
         let mark = state.official_mark.as_ref();
         let inputs = state.reference_price.is_some()
             && mark.is_some()
@@ -288,14 +297,6 @@ impl Assembler {
             }
         }
         let units = state.config.contract.units();
-        // A level where an own order may or may not show (the Core's two
-        // bounds differ: an order in flight, an unresolved amendment) cannot
-        // tell own from external quantity: its changes are no public event
-        // and its quantity is no external liquidity. Where the touch or the
-        // imbalance levels read one, this observation ends.
-        if own_ambiguous_within(state, self.spec.imbalance_levels)? {
-            return Err("own display ambiguous at the touch or the imbalance levels".into());
-        }
         let own = state.own_displayed_bounds()?;
         let touch = mm_core::control::market::Touch::of_book(
             &state.book,
@@ -348,6 +349,10 @@ impl Assembler {
         Ok(Some((start, time, [imbalance, reference], continues)))
     }
 }
+
+/// The break reason of an observation that read a level ambiguous between
+/// own and external quantity.
+pub(crate) const OWN_AMBIGUOUS: &str = "own display ambiguous at the touch or the imbalance levels";
 
 /// Whether a level the window reads is ambiguous between own and external
 /// quantity (`State::own_display_ambiguous`): on each side, from the best,
