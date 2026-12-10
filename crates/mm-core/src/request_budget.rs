@@ -1140,7 +1140,7 @@ impl ManagedRequests {
         maximum_windows: usize,
     ) -> Result<Self> {
         let budget = RequestBudget::new(version, limits, maximum_reservations, maximum_windows)?;
-        for kind in ["place", "cancel", "amend", "reduce"] {
+        for kind in ["place", "cancel", "ws_cancel", "amend", "reduce"] {
             let costs = command_costs
                 .get(kind)
                 .ok_or("missing command capability costs")?;
@@ -1182,9 +1182,9 @@ impl ManagedRequests {
             .and_then(|span| span.checked_add(u128::from(time_policy.admission_ms)))
             .and_then(|span| span.checked_add(u128::from(time_policy.timeout_ms)))
             .ok_or("request accounting span overflow")?;
-        let command_kinds = ["place", "amend", "cancel", "reduce"];
+        let command_kinds = ["place", "amend", "cancel", "ws_cancel", "reduce"];
         let mut shared_bound = None::<u128>;
-        let mut per_kind = [None::<u128>; 4];
+        let mut per_kind = [None::<u128>; 5];
         for (dimension, limit) in &self.budget.limits {
             if limit.window_ms == 0 {
                 return Err("invalid request window duration".into());
@@ -1223,5 +1223,79 @@ impl ManagedRequests {
             total = total.and_then(|sum| sum.checked_add(bound));
         }
         shared_bound.into_iter().chain(total).min().ok_or_else(|| "command count overflow".into())
+    }
+}
+
+#[cfg(test)]
+mod command_pool_tests {
+    use super::*;
+
+    const REST_WEIGHT: &str = "x-mbx-used-weight-1m";
+    const ORDERS: &str = "x-mbx-order-count-10s";
+    const WS_WEIGHT: &str = "ws-fapi-used-weight-1m";
+
+    /// The three pools a command can draw on, with the official per-kind
+    /// costs (each command's `Intent::cost_kind` with the configured
+    /// `command_costs`, checked by `binance_request_load::validate_capability_costs`):
+    /// place, amend and reduce count one order and no
+    /// IP weight on either transport; an ordinary cancel (ws-fapi
+    /// `order.cancel`) one WebSocket weight; a protective REST cancel one
+    /// REST weight and one WebSocket weight (REST order requests count
+    /// against the WebSocket limit too).
+    fn requests() -> ManagedRequests {
+        let limits = BTreeMap::from([
+            (REST_WEIGHT.to_string(), Limit { window_ms: 60_000, capacity: 2_400 }),
+            (ORDERS.to_string(), Limit { window_ms: 10_000, capacity: 300 }),
+            (WS_WEIGHT.to_string(), Limit { window_ms: 60_000, capacity: 2_400 }),
+        ]);
+        let one = |dimensions: &[&str]| -> Costs { dimensions.iter().map(|dimension| (dimension.to_string(), 1)).collect() };
+        let costs = BTreeMap::from([
+            ("place".to_string(), one(&[ORDERS])),
+            ("amend".to_string(), one(&[ORDERS])),
+            ("reduce".to_string(), one(&[ORDERS])),
+            ("ws_cancel".to_string(), one(&[WS_WEIGHT])),
+            ("cancel".to_string(), one(&[REST_WEIGHT, WS_WEIGHT])),
+        ]);
+        let mut requests = ManagedRequests::new(1, limits, costs, 16, 16).unwrap();
+        let time = TimeRange { lower_ms: 60_000, upper_ms: 60_001 };
+        let snapshots: Vec<CounterSnapshot> = [REST_WEIGHT, ORDERS, WS_WEIGHT].into_iter()
+            .map(|dimension| CounterSnapshot { dimension: dimension.to_string(), window_start_ms: 60_000, used: 0 })
+            .collect();
+        requests.budget.reconcile(time, &snapshots).unwrap();
+        requests
+    }
+
+    fn charged(requests: &ManagedRequests) -> [u64; 3] {
+        [REST_WEIGHT, ORDERS, WS_WEIGHT].map(|dimension| requests.budget.usage.get(dimension).map_or(0, |windows| {
+            windows.values().map(|usage| usage.upper_bound().unwrap()).sum()
+        }))
+    }
+
+    /// Each command's Attempt draws on its own pools once: an economic
+    /// cancel only on the WebSocket pool, a protective cancel on the REST
+    /// and the WebSocket pools, a place, an amendment and a reduction only on
+    /// the orders count. A second Attempt of the same command is refused, so
+    /// no command is charged twice (the ws-fapi send admits nothing more:
+    /// the Core's Attempt is its one admission).
+    #[test]
+    fn each_command_draws_on_its_pools_once() {
+        let mut requests = requests();
+        let time = TimeRange { lower_ms: 60_000, upper_ms: 60_001 };
+        let mut expected = [0u64; 3];
+        for (id, kind, purpose, cost) in [
+            (1, "place", Purpose::IncreaseRisk, [0, 1, 0]),
+            (2, "amend", Purpose::IncreaseRisk, [0, 1, 0]),
+            (3, "ws_cancel", Purpose::Safety, [0, 0, 1]),
+            (4, "cancel", Purpose::Safety, [1, 0, 1]),
+            (5, "reduce", Purpose::Safety, [0, 1, 0]),
+        ] {
+            requests.begin_command_attempt(id, kind, time, purpose).unwrap();
+            for (total, added) in expected.iter_mut().zip(cost) {
+                *total += added;
+            }
+            assert_eq!(charged(&requests), expected, "{kind}");
+            assert!(requests.begin_command_attempt(id, kind, time, purpose).is_err(), "{kind} charged twice");
+            assert_eq!(charged(&requests), expected, "{kind}");
+        }
     }
 }

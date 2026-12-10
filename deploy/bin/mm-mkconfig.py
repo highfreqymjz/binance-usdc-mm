@@ -63,6 +63,44 @@ def read_evidence(binary, venue, symbol, directory, query, path, private=False, 
     return evidence
 
 
+WS_WEIGHT_PREFIX = "ws-fapi-used-weight-"
+UNIT_MS = {"SECOND": ("s", 1_000), "MINUTE": ("m", 60_000), "HOUR": ("h", 3_600_000), "DAY": ("d", 86_400_000)}
+
+
+def read_ws_limits(binary, venue, symbol, directory):
+    """The WebSocket API's own request-weight windows, read at deployment as
+    exchangeInfo gives the REST ones: the rateLimits of one unsigned
+    session.status on the command endpoint (the runtime calibrates them on
+    every answer). No windows read: the configuration is refused."""
+    result = subprocess.run([binary, "--venue", venue, "--environment", "live", "--symbol", symbol,
+                             "ws-limits", "--state-dir", directory], stdout=subprocess.PIPE, check=False)
+    if result.returncode:
+        raise Refused(f"ws-limits read exited with status {result.returncode}")
+    evidence = json.loads(result.stdout)
+    if (not isinstance(evidence, dict) or evidence.get("schema") != "mm-ws-limits-v1"
+            or evidence.get("venue") != venue or evidence.get("environment") != "live"
+            or evidence.get("status") != 200 or not isinstance(evidence.get("rate_limits"), list)):
+        raise Refused("ws-limits evidence differs from the requested read")
+    windows = {}
+    for row in evidence["rate_limits"]:
+        if not isinstance(row, dict) or row.get("rateLimitType") != "REQUEST_WEIGHT":
+            continue
+        unit = UNIT_MS.get(row.get("interval"))
+        number, limit = row.get("intervalNum"), row.get("limit")
+        if (unit is None or isinstance(number, bool) or not isinstance(number, int) or number <= 0
+                or isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+            raise Refused("invalid WebSocket API REQUEST_WEIGHT rate limit: %r" % (row,))
+        dimension = "%s%d%s" % (WS_WEIGHT_PREFIX, number, unit[0])
+        if dimension in windows:
+            raise Refused("duplicate WebSocket API rate limit dimension " + dimension)
+        windows[dimension] = {"window_ms": number * unit[1], "capacity": limit}
+    if not windows:
+        raise Refused("the WebSocket API answer carries no REQUEST_WEIGHT limit")
+    print("mm-mkconfig: WebSocket API request-weight windows %s (this read spent weight %r)"
+          % (json.dumps(windows, sort_keys=True), evidence.get("weight_spent")), file=sys.stderr)
+    return windows
+
+
 def read_instruments(binary, venue, symbol, directory):
     evidence = read_evidence(binary, venue, symbol, directory, "instruments", "/fapi/v1/exchangeInfo")
     return evidence["payload"], evidence["source"]["body_sha256"]
@@ -249,17 +287,27 @@ def rebuild_request_limits(requests, live):
         if dimension in live and (isinstance(floor, bool) or not isinstance(floor, int)
                                   or not 0 <= floor <= live[dimension]["capacity"]):
             raise Refused("protected user floor exceeds current rate limit: %s" % dimension)
-    budget["limits"] = {k: v for k, v in old_limits.items() if not k.startswith("x-mbx-")}
+    venue_window = lambda k: k.startswith("x-mbx-") or k.startswith(WS_WEIGHT_PREFIX)
+    budget["limits"] = {k: v for k, v in old_limits.items() if not venue_window(k)}
     budget["limits"].update(live)
     # Endpoint costs are protocol contracts; preserve stricter local floors
-    # and apply each cost to every current window in the same sharing scope.
-    protocol = {"cancel": (1, 0), "query": (1, 0), "deadman": (10, 0),
-                "public_read": (20, 0), "listen_key": (1, 0),
-                "place": (0, 1), "amend": (0, 1), "reduce": (0, 1)}
+    # and apply each cost to every current window in the same sharing scope:
+    # (REST IP weight, order count, WebSocket API IP weight). An ordinary
+    # cancel is a ws-fapi order.cancel (weight 1 in the WebSocket pool); a
+    # REST cancel also counts 1 there ("REST single/batch order
+    # place/modify/cancel requests are counted against the same limit as
+    # WebSocket API requests"); the command connection's handshake costs 5
+    # and its session.logon 2 in that pool.
+    protocol = {"cancel": (1, 0, 1), "ws_cancel": (0, 0, 1), "query": (1, 0, 0), "deadman": (10, 0, 0),
+                "public_read": (20, 0, 0), "listen_key": (1, 0, 0),
+                "place": (0, 1, 0), "amend": (0, 1, 0), "reduce": (0, 1, 0),
+                "ws_command_handshake": (0, 0, 5), "ws_command_logon": (0, 0, 2),
+                # order.status, "IP Weight 1" (Query-Order page, 2026-12-10).
+                "ws_order_status": (0, 0, 1)}
     command_costs = requests["command_costs"]
     for command in command_costs.keys() | protocol.keys():
         costs = command_costs.setdefault(command, {})
-        weight, orders = protocol.get(command, (0, 0))
+        weight, orders, ws_weight = protocol.get(command, (0, 0, 0))
         for dimension, cost in costs.items():
             if isinstance(cost, bool) or not isinstance(cost, int) or not 0 <= cost <= U64:
                 raise Refused("invalid request cost for %s/%s" % (command, dimension))
@@ -267,11 +315,18 @@ def rebuild_request_limits(requests, live):
                 weight = max(weight, cost)
             elif dimension.startswith("x-mbx-order-count-"):
                 orders = max(orders, cost)
+            elif dimension.startswith(WS_WEIGHT_PREFIX):
+                ws_weight = max(ws_weight, cost)
             elif dimension.startswith("x-mbx-"):
                 raise Refused("unsupported request cost dimension: %s" % dimension)
-        preserved = {k: v for k, v in costs.items() if not k.startswith("x-mbx-")}
+        preserved = {k: v for k, v in costs.items() if not venue_window(k)}
         for dimension in live:
-            cost = weight if dimension.startswith("x-mbx-used-weight-") else orders
+            if dimension.startswith("x-mbx-used-weight-"):
+                cost = weight
+            elif dimension.startswith(WS_WEIGHT_PREFIX):
+                cost = ws_weight
+            else:
+                cost = orders
             if cost:
                 preserved[dimension] = cost
         command_costs[command] = preserved
@@ -388,9 +443,11 @@ def publish_config(directory, config, binary, venue, symbol):
 def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity):
     required = {"deployment", "account", "account_policy", "account_product_access_confirmed", "money_decimals",
                 "quantity_decimals", "exit_reserve_numerator", "exit_reserve_denominator",
-                "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale"}
+                "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
     if not isinstance(policy, dict) or set(policy) != required:
         raise Refused("Live policy requires " + ", ".join(sorted(required)))
+    if policy["command_key"] not in ("hmac", "ed25519"):
+        raise Refused("command_key must be hmac or ed25519 (the key type of the ws-fapi command connection)")
     if policy["account_product_access_confirmed"] is not True:
         raise Refused("account product eligibility must be confirmed")
     mandate = policy["mandate"]
@@ -466,6 +523,7 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     }
     return {
         "timeout_ms": timeout, "ping_interval_ms": 390, "silence_timeout_ms": 1_500,
+        "command_key": policy["command_key"],
         "reconnects": 8, "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
         "binding": {"venue": args.venue, "environment": "live", "deployment": policy["deployment"],
                     "contract": contract},
@@ -506,6 +564,7 @@ def prepare_live(args, directory):
     rules, multiplier, limits, band, market = binance(body, args.symbol)
     check_rules(rules)
     config = live_initial_config(policy, args, rules, multiplier, band, market, directory, market_identity(body, args.symbol))
+    limits.update(read_ws_limits(args.bin, args.venue, args.symbol, directory))
     rebuild_request_limits(config["core"]["requests"], limits)
     config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"],
                                                       config["timeout_ms"], args.server_uncertainty_ms))

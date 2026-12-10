@@ -26,7 +26,7 @@ impl ExecutionAdapter for BinanceAdapter {
         }
         stream::run(options, callback)
     }
-    fn prepare(&self, binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
+    fn prepare(&self, binding: &Binding, state: &State, command: &Command) -> Result<execution::Wire> {
         adapter::validate_binding(self.key(), binding)?;
         execution::prepare(binding, state, command)
     }

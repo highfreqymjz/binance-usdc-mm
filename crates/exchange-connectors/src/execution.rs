@@ -108,8 +108,45 @@ pub struct WireRequest {
     pub path: String,
     pub parameters: BTreeMap<String, String>,
 }
+/// Where a durable command goes (final design R4 closing line 12): an
+/// ordinary command (a post, an amendment, a cancel the economic decision
+/// made) is a ws-fapi request on the one command connection, never REST
+/// and never both; a protective one (a reduce-only disposal, a cancel the
+/// protection or the outage path made) stays on its own REST path, so a
+/// failure of the trading WebSocket never takes protection with it.
+#[derive(Debug, Clone)]
+pub enum Wire {
+    Ws { method: crate::network::command::WsMethod, params: BTreeMap<String, String> },
+    Rest(WireRequest),
+}
+
 /// Pure preparation is reviewable offline. It grants no network authority.
-pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
+pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wire> {
+    use crate::network::command::WsMethod;
+    let mut params = command_parameters(binding, state, command)?;
+    let ordinary = state.commands.get(&command.id).is_some_and(mm_core::engine::Intent::is_ordinary);
+    let rest = |path: &str, method: &str, parameters| Wire::Rest(WireRequest {
+        method: method.into(), path: path.into(), parameters,
+    });
+    Ok(match &command.action {
+        Action::Post { .. } => {
+            // The order state comes from the user data stream (private
+            // facts before the acknowledgement); the answer only
+            // acknowledges.
+            params.insert("newOrderRespType".into(), "ACK".into());
+            Wire::Ws { method: WsMethod::Place, params }
+        }
+        Action::Amend { .. } => Wire::Ws { method: WsMethod::Modify, params },
+        Action::Cancel { .. } if ordinary => Wire::Ws { method: WsMethod::Cancel, params },
+        Action::Cancel { .. } => rest("/fapi/v1/order", "DELETE", params),
+        Action::Reduce { .. } => rest("/fapi/v1/order", "POST", params),
+    })
+}
+
+/// The parameters of a durable command, named as both transports name them.
+/// Crate-visible for the protocol counterexamples (the same order on either
+/// transport).
+pub(crate) fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Result<BTreeMap<String, String>> {
     binding.check_state(state)?;
     let intent = state
         .commands
@@ -143,7 +180,7 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
             u.price_decimals,
         )
     };
-    let (method, path) = match &command.action {
+    match &command.action {
         Action::Cancel { key } => {
             if !caps.cancel {
                 return Err("cancel capability missing".into());
@@ -153,7 +190,6 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
                 "symbol".into(),
                 binding.contract.identity.instrument.clone(),
             );
-            ("DELETE", "/fapi/v1/order")
         }
         Action::Post {
             key,
@@ -168,7 +204,6 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
             p.insert("type".into(), "LIMIT".into());
             p.insert("timeInForce".into(), "GTX".into());
             order_fields(&mut p, binding, *side, qty(*lots)?, Some(price(*limit)?));
-            ("POST", "/fapi/v1/order")
         }
         Action::Amend {
             key,
@@ -190,7 +225,6 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
                 qty(*total_lots)?,
                 Some(price(*limit)?),
             );
-            ("PUT", "/fapi/v1/order")
         }
         Action::Reduce { side, lots, limit } => {
             if (limit.is_some() && !caps.reduce_only_limit)
@@ -218,14 +252,9 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
                 qty(*lots)?,
                 limit.map(price).transpose()?,
             );
-            ("POST", "/fapi/v1/order")
         }
-    };
-    Ok(WireRequest {
-        method: method.into(),
-        path: path.into(),
-        parameters: p,
-    })
+    }
+    Ok(p)
 }
 fn order_fields(
     p: &mut BTreeMap<String, String>,
@@ -320,7 +349,7 @@ pub(crate) fn settle(
     evidence_hash: &str,
     receive_ns: Option<u64>,
 ) -> Option<String> {
-    use crate::outcome::{Operation, Verdict, account_restriction, classify, disputes_position};
+    use crate::outcome::{account_restriction, disputes_position};
     // The account itself is restricted: no write can succeed, so the
     // account's trading health ends here, beside the command's own
     // (unknown) outcome; only a complete reconciliation clears it.
@@ -331,25 +360,9 @@ pub(crate) fn settle(
     }
     let state = engine.state();
     let action = &state.commands.get(&id)?.command.action;
-    let mut disputed = false;
-    let receipt = match classify(binding, Operation::of(action), response) {
-        Verdict::NotExecuted(rule) => {
-            disputed = matches!(action, Action::Reduce { .. }) && disputes_position(&rule);
-            Ok(refusal(id, evidence_hash.into(), Some(rule)))
-        }
-        // An immediate order is only complete with its executions and final
-        // state; the acknowledgement alone would leave it looking live.
-        Verdict::Accepted(_) if matches!(action, Action::Reduce { .. }) => {
-            Err("reduce acknowledgement awaits execution evidence".into())
-        }
-        Verdict::Accepted(order) => {
-            crate::reconcile::receipt(binding, state, id, &order, state.clock_ns).map(|mut r| {
-                r.evidence = evidence_hash.into();
-                r
-            })
-        }
-        Verdict::Unknown(reason) => Err(reason),
-    };
+    let receipt = receipt_of(binding, state, id, response, evidence_hash);
+    let disputed = matches!(action, Action::Reduce { .. }) && receipt.as_ref()
+        .is_ok_and(|receipt| receipt.rejection_rule.as_deref().is_some_and(disputes_position));
     receipt
         .and_then(|receipt| {
             engine.apply(match receive_ns {
@@ -369,6 +382,30 @@ pub(crate) fn settle(
             Ok(())
         })
         .err()
+}
+/// The receipt a response proves for command `id` (pure): a stated refusal,
+/// or an acceptance with the order it reports; Err when neither is proven
+/// (an immediate reduce's acknowledgement awaits its executions).
+pub(crate) fn receipt_of(
+    binding: &Binding, state: &State, id: u64, response: &Response, evidence_hash: &str,
+) -> Result<Receipt> {
+    use crate::outcome::{Operation, Verdict, classify};
+    let action = &state.commands.get(&id).ok_or("unknown command")?.command.action;
+    match classify(binding, Operation::of(action), response) {
+        Verdict::NotExecuted(rule) => Ok(refusal(id, evidence_hash.into(), Some(rule))),
+        // An immediate order is only complete with its executions and final
+        // state; the acknowledgement alone would leave it looking live.
+        Verdict::Accepted(_) if matches!(action, Action::Reduce { .. }) => {
+            Err("reduce acknowledgement awaits execution evidence".into())
+        }
+        Verdict::Accepted(order) => {
+            crate::reconcile::receipt(binding, state, id, &order, state.clock_ns).map(|mut r| {
+                r.evidence = evidence_hash.into();
+                r
+            })
+        }
+        Verdict::Unknown(reason) => Err(reason),
+    }
 }
 fn refusal(command_id: u64, evidence: String, rejection_rule: Option<String>) -> Receipt {
     Receipt {
@@ -494,6 +531,8 @@ pub struct AsyncDispatch {
     /// until then. Committed to the Core once (`record_sent`) and read by
     /// the latency trace (`trace`).
     sent_ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The ws-fapi transport refused the write (`NotSent`): nothing was sent.
+    not_sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sent_recorded: bool,
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
     receiver: std::sync::mpsc::Receiver<Result<(Response, Option<u64>)>>,
@@ -521,6 +560,7 @@ impl AsyncDispatch {
         watchdog: Option<crate::watchdog::Readiness>,
         paused: bool,
         waker: Option<crate::wake::Waker>,
+        commands: Option<&std::sync::Arc<dyn crate::command_link::CommandSender>>,
     ) -> Result<Self> {
         #[cfg(feature = "live-orders")]
         {
@@ -536,6 +576,7 @@ impl AsyncDispatch {
                 watchdog,
                 paused,
                 waker,
+                commands,
             )
         }
         #[cfg(not(feature = "live-orders"))]
@@ -552,6 +593,7 @@ impl AsyncDispatch {
                 watchdog,
                 paused,
                 waker,
+                commands,
             );
             Err("live order transport is disabled in this build".into())
         }
@@ -571,6 +613,7 @@ impl AsyncDispatch {
         watchdog: Option<crate::watchdog::Readiness>,
         paused: bool,
         waker: Option<crate::wake::Waker>,
+        commands: Option<&std::sync::Arc<dyn crate::command_link::CommandSender>>,
     ) -> Result<Self> {
         binding.check_state(engine.state())?;
         if client.venue != binding.venue || client.environment != binding.environment {
@@ -599,6 +642,14 @@ impl AsyncDispatch {
             .ok_or("missing durable command")?
             .command;
         let wire = binding.venue.execution_adapter().prepare(binding, engine.state(), command)?;
+        // An ordinary command has one path, the command connection: without
+        // one it is not admitted at all (nothing staged, nothing sent).
+        let commands = match &wire {
+            Wire::Ws { .. } => Some(std::sync::Arc::clone(
+                commands.ok_or("ordinary command connection unavailable: no ws-fapi command channel")?,
+            )),
+            Wire::Rest(_) => None,
+        };
         let increasing = matches!(command.action, Action::Post { .. } | Action::Amend { .. });
         let cancel = matches!(command.action, Action::Cancel { .. });
         if increasing && watchdog.is_none() {
@@ -633,13 +684,17 @@ impl AsyncDispatch {
                 .check(&guard.lease, &sample, options.maximum_admission_ns)?;
         }
         drop(guard);
+        // The Attempt's WAL sequence: the identity its ws-fapi write carries.
+        let mut attempt_sequence = None;
         let durable_attempt = if increasing {
-            Some(engine.stage_command_attempt(id, before, options.accounting_time)?)
+            let sequence = engine.stage_command_attempt(id, before, options.accounting_time)?;
+            attempt_sequence = Some(sequence);
+            Some(sequence)
         } else if cancel {
             if !engine.state().safety_sendable(id, before) {
                 return Err(WRITE_NOT_COVERED.into());
             }
-            engine.stage_cancel_attempt(id, before, options.accounting_time)?;
+            attempt_sequence = Some(engine.stage_cancel_attempt(id, before, options.accounting_time)?);
             None
         } else {
             engine.take_command(id, before, options.accounting_time)?;
@@ -684,6 +739,10 @@ impl AsyncDispatch {
         let worker_waker = waker.clone();
         let sent_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let worker_sent = sent_ns.clone();
+        // A ws-fapi write the transport refused to send (`NotSent`): nothing
+        // left the process for it, although its socket handoff had started.
+        let not_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_not_sent = not_sent.clone();
         let spawned = std::thread::Builder::new()
             .name("order-write".into())
             .spawn(move || {
@@ -742,6 +801,7 @@ impl AsyncDispatch {
                     }
                     // The successful state transition is the start of the
                     // socket attempt. Cancellation cannot win afterward.
+                    let limit_deadline = *limit;
                     match worker_handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
                         Ok(_) => {
                             drop(limit);
@@ -753,13 +813,32 @@ impl AsyncDispatch {
                             // response.
                             worker_sent.store(final_now, Ordering::Release);
                             if let Some(waker) = &waker { waker.wake(); }
-                            return client.request(
-                                &wire.method,
-                                &wire.path,
-                                &wire.parameters,
-                                Some(&credentials),
-                                timestamp_ms,
-                            );
+                            return match (&wire, &commands) {
+                                (Wire::Rest(request), _) => client.request(
+                                    &request.method,
+                                    &request.path,
+                                    &request.parameters,
+                                    Some(&credentials),
+                                    timestamp_ms,
+                                ),
+                                (Wire::Ws { method, params }, Some(commands)) => {
+                                    let write = crate::network::command::CommandWrite {
+                                        command_id: id,
+                                        attempt: attempt_sequence.ok_or("ws-fapi write without its Attempt")?,
+                                        method: *method,
+                                        params: params.clone(),
+                                        deadline_ns: limit_deadline,
+                                    };
+                                    match commands.send(write) {
+                                        Ok(handoff) => crate::command_link::response_of(commands.wait(&handoff, completion_deadline)),
+                                        Err(refused) => {
+                                            worker_not_sent.store(true, Ordering::Release);
+                                            Err(format!("ws-fapi write not sent: {refused:?}"))
+                                        }
+                                    }
+                                }
+                                (Wire::Ws { .. }, None) => Err("ws-fapi write without its command channel".into()),
+                            };
                         }
                         Err(WRITE_PAUSED) => continue,
                         Err(_) => return Err("asynchronous write revoked".into()),
@@ -791,6 +870,7 @@ impl AsyncDispatch {
             handoff,
             worker: worker.thread().clone(),
             sent_ns,
+            not_sent,
             sent_recorded: false,
             deadline: live_deadline,
             receiver,
@@ -984,7 +1064,8 @@ impl AsyncDispatch {
             // The worker stopped before the socket handoff: nothing was sent,
             // so nothing can exist at the exchange.
             Err(reason)
-                if self.handoff.load(std::sync::atomic::Ordering::Acquire) != WRITE_STARTED
+                if (self.handoff.load(std::sync::atomic::Ordering::Acquire) != WRITE_STARTED
+                    || self.not_sent.load(std::sync::atomic::Ordering::Acquire))
                     && engine.state().commands.get(&self.id).is_some_and(|intent| {
                         matches!(
                             intent.status,
@@ -1018,7 +1099,8 @@ impl AsyncDispatch {
         }
         Ok(Some(handoff::Outcome {
             command_id: self.id,
-            sent: self.handoff.load(std::sync::atomic::Ordering::Acquire) == WRITE_STARTED,
+            sent: self.handoff.load(std::sync::atomic::Ordering::Acquire) == WRITE_STARTED
+                && !self.not_sent.load(std::sync::atomic::Ordering::Acquire),
             response,
             uncertainty,
         }))

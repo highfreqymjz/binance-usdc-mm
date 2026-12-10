@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tungstenite::{WebSocket, protocol::WebSocketConfig};
+/// The ordinary command channel over the USDⓈ-M WebSocket API (ws-fapi).
+pub(crate) mod command;
 pub enum Socket {
     Startup {
         stream: BlockingTcp,

@@ -228,7 +228,10 @@ pub fn check_delivery_budget(delivery_budget_ms: u64, round_trip_ms: u64) -> Res
 pub fn counter_window_ms(header: &str) -> Option<u64> {
     let suffix = header
         .strip_prefix("x-mbx-used-weight-")
-        .or_else(|| header.strip_prefix("x-mbx-order-count-"))?;
+        .or_else(|| header.strip_prefix("x-mbx-order-count-"))
+        // The WebSocket API's own weight pool (`rateLimits` of a ws-fapi
+        // answer, `binance_request_load::WS_WEIGHT_PREFIX`).
+        .or_else(|| header.strip_prefix(crate::binance_request_load::WS_WEIGHT_PREFIX))?;
     let unit = suffix.chars().last()?;
     let count: u64 = suffix[..suffix.len() - unit.len_utf8()].parse().ok()?;
     let unit_ms = match unit {

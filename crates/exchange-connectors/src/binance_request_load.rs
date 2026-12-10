@@ -273,6 +273,18 @@ pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
             ]
         } else if dimension.starts_with("x-mbx-order-count-") {
             &[("place", 1), ("amend", 1), ("reduce", 1)]
+        } else if dimension.starts_with(WS_WEIGHT_PREFIX) {
+            // The WebSocket API's own weight: its commands and setup, and a
+            // REST cancel, which the venue counts against the same limit
+            // ("REST single/batch order place/modify/cancel requests are
+            // counted against the same limit as WebSocket API requests").
+            &[
+                ("cancel", WS_ORDER_CANCEL.ip_weight),
+                ("ws_cancel", WS_ORDER_CANCEL.ip_weight),
+                ("ws_command_handshake", WS_HANDSHAKE.ip_weight),
+                ("ws_command_logon", WS_SESSION_LOGON.ip_weight),
+                ("ws_order_status", WS_ORDER_STATUS.ip_weight),
+            ]
         } else {
             continue;
         };
@@ -696,19 +708,19 @@ pub struct WsCost {
     pub method: &'static str,
     /// Weight in every WebSocket API REQUEST_WEIGHT window.
     pub ip_weight: u64,
-    /// Count in every ORDERS window.
-    pub orders: u64,
 }
 
 /// Counter dimensions of the WebSocket API's own IP weight pool.
 pub const WS_WEIGHT_PREFIX: &str = "ws-fapi-used-weight-";
-pub const WS_ORDER_PLACE: WsCost = WsCost { method: "order.place", ip_weight: 0, orders: 1 };
-pub const WS_ORDER_MODIFY: WsCost = WsCost { method: "order.modify", ip_weight: 0, orders: 1 };
-pub const WS_ORDER_CANCEL: WsCost = WsCost { method: "order.cancel", ip_weight: 1, orders: 0 };
+pub const WS_ORDER_CANCEL: WsCost = WsCost { method: "order.cancel", ip_weight: 1 };
 /// "session.logon … Weight: 2" (Ed25519 keys only).
-pub const WS_SESSION_LOGON: WsCost = WsCost { method: "session.logon", ip_weight: 2, orders: 0 };
+pub const WS_SESSION_LOGON: WsCost = WsCost { method: "session.logon", ip_weight: 2 };
 /// "WebSocket handshake attempt costs 5 weight."
-pub const WS_HANDSHAKE: WsCost = WsCost { method: "handshake", ip_weight: 5, orders: 0 };
+pub const WS_HANDSHAKE: WsCost = WsCost { method: "handshake", ip_weight: 5 };
+/// `order.status` "IP Weight 1"
+/// (https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/Query-Order,
+/// read 2026-12-10).
+pub const WS_ORDER_STATUS: WsCost = WsCost { method: "order.status", ip_weight: 1 };
 
 /// The counter dimension of one rate-limit row: REQUEST_WEIGHT rows of the
 /// WebSocket API in its own pool, ORDERS rows in the shared UID counters.
@@ -759,31 +771,13 @@ pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<BTreeMap<
     Ok(windows)
 }
 
-/// The budget costs of `command` in the live windows `limits`: its IP
-/// weight in every WebSocket API weight window, its order count in every
-/// shared ORDERS window. Zero costs are not entries (a budget cost is
-/// positive); REST weight windows are never charged.
-pub fn ws_command_costs(command: WsCost, limits: &BTreeMap<String, Limit>) -> mm_core::request_budget::Costs {
-    limits.keys().filter_map(|dimension| {
-        let cost = if dimension.starts_with(WS_WEIGHT_PREFIX) {
-            command.ip_weight
-        } else if dimension.starts_with("x-mbx-order-count-") {
-            command.orders
-        } else {
-            0
-        };
-        (cost > 0).then(|| (dimension.clone(), cost))
-    }).collect()
-}
 
 #[cfg(test)]
 mod ws_cost_tests {
     use super::*;
 
     /// The documented response rows: WebSocket weight in its own pool,
-    /// ORDERS in the counters REST uses; place and modify count one order
-    /// and no weight, cancel one weight and no order, and no REST weight
-    /// window is ever charged.
+    /// ORDERS in the counters REST uses.
     #[test]
     fn ws_commands_charge_their_documented_pools_only() {
         let rows = serde_json::json!([
@@ -795,14 +789,6 @@ mod ws_cost_tests {
         assert_eq!(windows["ws-fapi-used-weight-1m"], (Limit { window_ms: 60_000, capacity: 2400 }, 3));
         assert_eq!(windows["x-mbx-order-count-10s"], (Limit { window_ms: 10_000, capacity: 300 }, 1));
         assert_eq!(windows["x-mbx-order-count-1m"].1, 0);
-        let mut limits: BTreeMap<String, Limit> = windows.into_iter().map(|(dimension, (limit, _))| (dimension, limit)).collect();
-        // A REST weight window in the same budget is never charged by ws-fapi.
-        limits.insert("x-mbx-used-weight-1m".into(), Limit { window_ms: 60_000, capacity: 2400 });
-        let orders = |cost: u64| [("x-mbx-order-count-10s".to_string(), cost), ("x-mbx-order-count-1m".to_string(), cost)];
-        assert_eq!(ws_command_costs(WS_ORDER_PLACE, &limits), orders(1).into_iter().collect());
-        assert_eq!(ws_command_costs(WS_ORDER_MODIFY, &limits), orders(1).into_iter().collect());
-        assert_eq!(ws_command_costs(WS_ORDER_CANCEL, &limits), [("ws-fapi-used-weight-1m".to_string(), 1)].into_iter().collect());
-        assert_eq!(ws_command_costs(WS_SESSION_LOGON, &limits), [("ws-fapi-used-weight-1m".to_string(), 2)].into_iter().collect());
         // The ORDERS dimensions are the ones exchangeInfo gives REST.
         let rest = parse_limits(&serde_json::json!({"rateLimits": [
             {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400},
