@@ -101,7 +101,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v62", policy, binding))
+    fingerprint(&("control-learner-v64", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -1332,7 +1332,7 @@ impl QueueRemovalCalibration {
 
     /// θ̂ = ln ω at the matured labels; 0 without removal information.
     fn log_odds(&self) -> f64 {
-        self.information.estimate(self.prior()).unwrap_or(0.0)
+        self.information.estimate(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER).unwrap_or(0.0)
     }
 
     /// ω at the matured labels; 1 without removal information.
@@ -1413,22 +1413,31 @@ impl QueueRemovalCalibration {
             }
             None => self.forward_outside_support = self.forward_outside_support.saturating_add(1),
         }
-        let Some((_, innovation, variance_reduction)) = corrected else { return };
+        // The label linearized at an estimate θ of ln ω: its score, Fisher
+        // information, observed information and vector.
         let fisher = slope * slope / mean;
-        let observed = fisher * (variance_reduction / mean).clamp(0.0, 1.0);
-        let vector = log_odds * observed + slope * innovation / mean;
-        if !(observed.is_finite() && vector.is_finite()) {
-            return;
-        }
+        let linearized = |log_odds: f64| {
+            let (_, innovation, variance_reduction) = update((mean + slope * log_odds - offset).max(0.0))?;
+            let observed = fisher * (variance_reduction / mean).clamp(0.0, 1.0);
+            let vector = log_odds * observed + slope * innovation / mean;
+            (observed.is_finite() && vector.is_finite()).then_some((slope * innovation / mean, observed, vector))
+        };
+        let Some((_, observed, vector)) = corrected.and_then(|_| linearized(log_odds)) else { return };
         self.informative_generations = self.informative_generations.saturating_add(1);
         self.odds_score += vector;
         self.odds_information += observed;
-        // The label's weighted least-squares quasi-likelihood in θ:
-        // ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score at θ̂.
-        let held = self.log_odds();
-        let score = slope * innovation / mean;
-        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, score, fisher, observed, vector,
-            |theta| 0.5 * fisher * (theta - held - score / fisher).powi(2));
+        // Each copy of the block takes the label linearized at its own
+        // estimate, scored by the label's weighted least-squares
+        // quasi-likelihood in θ: ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score
+        // at θ̂.
+        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, |estimate| {
+            let held = estimate.unwrap_or(0.0);
+            let (score, observed, vector) = linearized(held)?;
+            Some(private_calibration::ScalarLabel {
+                score, fisher, information: observed, vector,
+                loss: move |theta: f64| 0.5 * fisher * (theta - held - score / fisher).powi(2),
+            })
+        });
     }
 
     fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
@@ -1443,7 +1452,7 @@ impl QueueRemovalCalibration {
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
             interrupted_generations: self.interrupted_generations,
-            information: self.information.published(self.prior(), &self.forgetting),
+            information: self.information.published(self.prior(), &self.forgetting, QUEUE_ODDS_MEMBER),
             forward_labels: self.forward_labels,
             forward_log_likelihood_base: self.forward_log_likelihood_base,
             forward_log_likelihood_corrected: self.forward_log_likelihood_corrected,
@@ -2187,7 +2196,9 @@ impl ExecutionStatistics {
                     informative_generations: self.queue_removal.informative_generations,
                     odds_score: self.queue_removal.odds_score,
                     odds_information: self.queue_removal.odds_information,
-                    information: self.queue_removal.information.published(self.queue_removal.prior(), &self.queue_removal.forgetting),
+                    information: self.queue_removal.information.published(
+                        self.queue_removal.prior(), &self.queue_removal.forgetting, QUEUE_ODDS_MEMBER,
+                    ),
                 },
             }
         });
@@ -2196,7 +2207,7 @@ impl ExecutionStatistics {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
-            service: self.labels.service_law(),
+            service: self.labels.service_law(&self.queue_removal.forgetting),
             queue_removal,
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
             price_residual: self.labels.price_residual_law(),
@@ -6017,7 +6028,7 @@ impl ControlSolver {
                     missing_fees: state.ledger.missing_fees(),
                 }),
                 command_calibration: current.execution.commands.status(),
-                decision_labels: current.execution.labels.status(),
+                decision_labels: current.execution.labels.status(&current.execution.queue_removal.forgetting),
                 queue_removal_calibration: current.execution.queue_removal.status(correction_budget_bytes),
                 queue_entry_feedback: current.execution.entry.status(correction_budget_bytes),
                 amendments_terminated: current.execution.outcomes.amend_terminations,
@@ -6186,6 +6197,79 @@ mod operating_window_tests {
         assert_eq!(completed.profit_rate_x, Some(Interval::point(0.0)));
         // The next window opens at the boundary under the new release.
         assert_eq!(windows.window_start_ns, Some(9 * SECOND));
+    }
+
+    /// A window that holds inventory across one BBO jump (#410): its
+    /// marked-to-X wealth rate is the position's revaluation over the
+    /// window, q·ΔX per second, and its BBO risk proxy is Σ(u q)²ΔX² per
+    /// second over the window — for a constant position, the one jump's
+    /// squared revaluation. The paired diagnostics of the approved weights
+    /// against realized wealth, on a real Core: one Post filled (fee booked),
+    /// the other cancelled, the account reconciled, then the book ticker
+    /// moves up two ticks on both sides.
+    #[test]
+    fn a_window_holding_inventory_across_a_jump_marks_its_wealth_and_risk() -> crate::engine_rig::RigResult {
+        use crate::engine_rig::{MARKET_MS, SYMBOL, decide_and_attempt, quoting_rig};
+        use mm_core::control::reward::{EconomicPrice, economic_quote_change};
+        let (mut rig, _, now) = quoting_rig("window-jump")?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        let &(_, buy, _, buy_price, buy_lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
+        let &(_, sell, _, sell_price, sell_lots) = posts.iter().find(|post| post.2 == "SELL").ok_or("no sell Post")?;
+        let ms = MARKET_MS + 60;
+        let (bp, bl, sp, sl) = (buy_price.to_string(), buy_lots.to_string(), sell_price.to_string(), sell_lots.to_string());
+        rig.order_update(ms, buy, 9_101, "BUY", &bp, &bl, "0", "NEW", "NEW", None, now + 1_000_000)?;
+        rig.order_update(ms + 1, sell, 9_102, "SELL", &sp, &sl, "0", "NEW", "NEW", None, now + 2_000_000)?;
+        rig.order_update(ms + 2, buy, 9_101, "BUY", &bp, &bl, &bl, "TRADE", "FILLED",
+            Some((88, &bl, &bp, Some("0"))), now + 3_000_000)?;
+        rig.order_update(ms + 3, sell, 9_102, "SELL", &sp, &sl, "0", "CANCELED", "CANCELED", None, now + 4_000_000)?;
+        let position = rig.engine.state().ledger.position;
+        let cash = rig.engine.state().ledger.cash_product_atoms;
+        rig.reconcile_private(now + 5_000_000, now + 6_000_000, position, cash)?;
+        let ticker = |rig: &mut crate::engine_rig::Rig, u: u64, bid: &str, ask: &str, t: u64, receive_ns: u64| {
+            rig.stream("testusdc@bookTicker", serde_json::json!({
+                "e": "bookTicker", "u": u, "s": SYMBOL, "b": bid, "B": "6", "a": ask, "A": "4", "T": t, "E": t
+            }), receive_ns)
+        };
+        ticker(&mut rig, 103, "100", "102", ms + 7, now + 7_000_000)?;
+        let opening = rig.engine.shared_cut()?.0;
+        ticker(&mut rig, 104, "102", "104", ms + 8, now + 8_000_000)?;
+        let jumped = rig.engine.shared_cut()?.0;
+        assert!(opening.position_confirmed && opening.execution_settled() && position == buy_lots, "{position}");
+        // The release boundary (a model install) at the jump's clock.
+        let mut installed = (*jumped).clone();
+        installed.model_epoch += 1;
+
+        let event = tick(opening.clock_ns);
+        let mut windows = OperatingWindows::default();
+        windows.observe(&opening, &opening, &event, 1.0).unwrap();
+        windows.observe(&opening, &jumped, &event, 1.0).unwrap();
+        assert_eq!(windows.completed_count, 0);
+        windows.observe(&jumped, &installed, &event, 1.0).unwrap();
+        let completed = windows.latest_completed.as_ref().ok_or("the window did not close")?;
+        let duration = jumped.clock_ns - opening.clock_ns;
+        assert_eq!((completed.start_ns, completed.end_ns, completed.fills), (opening.clock_ns, jumped.clock_ns, 0));
+
+        let price = |state: &State| -> mm_core::Result<EconomicPrice> {
+            let bbo = state.economic_bbo_at(state.clock_ns)?.ok_or("no economic BBO")?;
+            EconomicPrice::from_bbo_atoms(bbo.bid, bbo.ask)
+        };
+        let (revaluation, squared) = economic_quote_change(
+            &opening.config.contract, position, Some(price(&opening)?), Some(price(&jumped)?),
+        )?;
+        let rate = |total: Interval| -> mm_core::Result<Interval> {
+            total.mul(Interval::point(1_000_000_000.0))?.div_positive(Interval::from_integer(i128::from(duration)))
+        };
+        assert!(revaluation.lower > 0.0, "a long position gains on an up-jump: {revaluation:?}");
+        // q·ΔX per second: the wealth rate encloses the revaluation's rate
+        // (the cash did not move inside the window).
+        let profit = completed.profit_rate_x.ok_or("no wealth rate")?;
+        let expected = rate(revaluation)?;
+        assert!(profit.lower <= expected.upper && expected.lower <= profit.upper, "{profit:?} {expected:?}");
+        // Σ(u q)²ΔX² per second: one jump at a constant position, summed
+        // from zero as the window sums it.
+        let risk = Interval::point(0.0).add(squared)?.max(Interval::point(0.0));
+        assert_eq!(completed.risk_rate_x, Some(rate(risk)?));
+        Ok(())
     }
 }
 

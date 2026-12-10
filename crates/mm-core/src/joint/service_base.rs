@@ -67,7 +67,7 @@
 //! a refusal drops the block unscored (`refused_blocks`).
 use crate::Result;
 use crate::control::model::{PublicServiceCell, PublicServiceLaw};
-use crate::learning::{Discounted, ForgettingRate};
+use crate::learning::{CandidateLabel, Discounted, ForgettingRate, SHARED};
 use serde::{Deserialize, Serialize};
 
 /// The block's one η member (`learning::ForgettingRate`): its retained
@@ -221,7 +221,7 @@ impl PublicServiceLearner {
     pub fn status(&self) -> PublicServiceStatus {
         PublicServiceStatus {
             strength: self.log_strength.map(f64::exp),
-            forgetting_per_second: self.forgetting.per_second(),
+            forgetting_per_second: self.forgetting.per_second(SHARED),
             cells: self.cells.len(),
             scored_blocks: self.scored_blocks,
             unscorable_blocks: self.unscorable_blocks,
@@ -242,9 +242,11 @@ impl PublicServiceLearner {
             return;
         }
         let seconds = (now_ns - last) as f64 / 1e9;
-        // η is held within what the member needs before it discounts.
-        self.forgetting.project(MEMBER, now_ns);
-        let rho = self.forgetting.rho(seconds);
+        // η is held within what the member needs before it discounts. The
+        // block has one member: no boundary to split at, so only its shared
+        // candidate is kept.
+        self.forgetting.project(SHARED, MEMBER, now_ns);
+        let rho = self.forgetting.rho(SHARED, seconds);
         if rho.is_finite() {
             for cell in &mut self.cells {
                 cell.served.discount(rho, seconds);
@@ -328,7 +330,7 @@ impl PublicServiceLearner {
                 total
             });
             let ratio = self.cells.iter().map(|cell| cell.ordinary.value / s).fold(f64::INFINITY, f64::min);
-            self.forgetting.register(MEMBER, now_ns, retained, if ratio.is_finite() { ratio } else { 0.0 });
+            self.forgetting.register(SHARED, MEMBER, now_ns, retained, if ratio.is_finite() { ratio } else { 0.0 });
         }
         Ok(())
     }
@@ -384,7 +386,12 @@ impl PublicServiceLearner {
         }
         self.forward_log_score += score;
         self.scored_blocks += 1;
-        self.forgetting.learn(MEMBER, now_ns, gradient_eta, information_eta, |delta| loss_at(s, delta));
+        let loss = |delta: f64| loss_at(s, delta);
+        self.forgetting.learn(MEMBER, now_ns, [
+            Some(CandidateLabel { gradient: gradient_eta, information: information_eta, loss: &loss }),
+            None,
+            None,
+        ]);
         self.strength_information += information_u;
         // u stays where f64 still resolves p̃ from the data and the prior:
         // s ≥ ε·min N (below it p̃ = S/N to f64) and s ≤ max N/ε (above it

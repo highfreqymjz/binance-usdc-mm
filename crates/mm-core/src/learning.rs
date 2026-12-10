@@ -232,8 +232,318 @@ impl BlockMember {
 /// per block of common statistical meaning (service/queue, commands,
 /// conditional returns, fees), shared by every member statistic of the
 /// block, chosen by the members' frozen-forecast forward losses on matured
-/// labels. The public blocks' own rule (`joint::online::Forgetting`) is to
-/// migrate onto this type by its owner.
+/// labels — split in two only where the evidence supports it (§6.3: "share
+/// η by blocks of common statistical meaning; split only on evidence").
+///
+/// The block keeps three candidate statistics on the same labels
+/// (§6.3 allows a few candidate statistics run in parallel and switched on
+/// the same samples): η shared by all members (`SHARED`), and the η of
+/// each group of a split, `FAST` and `SLOW`, each learned and projected by
+/// the members of its group only. Every candidate follows the rule of
+/// `CandidateRate`. Each member keeps one copy of its statistics per
+/// candidate, discounted at that candidate's η (`rho`), and reports the
+/// forward loss of each copy on each matured label (`learn`).
+///
+/// Why: a member that answers rarely needs a long memory (its own
+/// identifiability ceiling ln(r)/el is small, el its long gap), and its
+/// projection holds a shared η there; a member that answers often and
+/// whose law moves then cannot track it. One η for both is a conflict no
+/// gain resolves (offline, a Bernoulli member switching between 0.1 and
+/// 0.9 every 300 one-second labels and a member answering every 3000:
+/// shared η, forward log loss 0.586; split, 0.392; without the rare
+/// member, 0.389 — and the rare member's published copy keeps at least
+/// one label's weight in every case).
+///
+/// The split:
+/// * groups: members ordered by the memory they need now, the ceiling
+///   ln(r)/el of their shared copy (r its retained information over what
+///   it needs, el the time since it last registered; none for a copy not
+///   identified, which comes first); the `FAST` group is a prefix of that
+///   order. A member may sit in a group only if that group's copy of it is
+///   identifiable now (r·e^{−η el} > 1 at that group's η), or if it has
+///   nothing to protect (its shared copy is not identified).
+/// * boundary: among the admissible prefixes, the one with the least
+///   Σ (ℓ_fast − ℓ_slow) of its members' forward losses on the labels
+///   both copies scored — the same matured samples for every boundary.
+/// * switch (§6.3: "switched on the same samples"): the split publishes
+///   while its discounted forward log-score gain over the shared candidate,
+///   Σ ρ·(ℓ_shared − ℓ_group) over the labels scored by both, is positive;
+///   otherwise the shared candidate publishes. Merging back is the same
+///   rule. No threshold: the sign of the same-sample score difference.
+/// * memory of the comparison: the sums are discounted at the η of the
+///   `SLOW` group, the longest memory a candidate keeps, still adaptive
+///   (offline, the rare-member case: 4.5–5 switches in 20000 labels, forward
+///   log loss 0.407–0.409; at the shared η the comparison held 12–20 labels
+///   once the rare member was away and switched 78 times).
+/// * cost: the boundary is chosen on each label, O(M log M) for M members.
+/// * size: a block splits in two at most — a resource choice (three
+///   copies of every member statistic), not a statistical one; a block with
+///   one member has no boundary and never splits. The callers' copies are
+///   counted by their own memory admission.
+///
+/// The members' statistics are never recomputed as if a new η had held
+/// over their history; their η-derivatives continue at the current η (the
+/// standard recursive prediction-error approximation).
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgettingRate {
+    candidates: [CandidateRate; CANDIDATES],
+    split: std::collections::BTreeMap<u64, MemberSplit>,
+    /// Σ ρ·(ℓ_shared − ℓ_group), discounted to `compared_ns`.
+    gain: f64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    compared_ns: Option<u64>,
+    /// Whether the split publishes, and how often that changed.
+    active: bool,
+    switches: u64,
+}
+
+/// The block's shared candidate and the two groups of its split.
+pub const SHARED: usize = 0;
+pub const FAST: usize = 1;
+pub const SLOW: usize = 2;
+pub const CANDIDATES: usize = 3;
+
+/// One matured label of a member scored by its copy under one candidate:
+/// the gradient g = ∂ℓ/∂η of the forward loss along that copy's parameter
+/// path, its Gauss–Newton curvature, and ℓ(Δη) on the first-order path
+/// (ℓ(0) is the label's forward loss under that copy). A non-finite
+/// gradient moves no η; the loss is still compared.
+pub struct CandidateLabel<'a> {
+    pub gradient: f64,
+    pub information: f64,
+    pub loss: &'a dyn Fn(f64) -> f64,
+}
+
+/// A member's place in the split: Σ (ℓ_fast − ℓ_slow) discounted to
+/// `gap_ns`, and its group.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberSplit {
+    gap: f64,
+    gap_ns: u64,
+    side: usize,
+}
+
+impl MemberSplit {
+    fn new(now_ns: u64) -> Self {
+        Self { gap: 0.0, gap_ns: now_ns, side: FAST }
+    }
+}
+
+/// The published state of a block's forgetting.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ForgettingStatus {
+    pub per_second: [f64; CANDIDATES],
+    pub split: bool,
+    pub fast_members: usize,
+    pub slow_members: usize,
+    /// The discounted forward log-score gain of the split over the shared
+    /// candidate.
+    pub gain: f64,
+    pub switches: u64,
+    pub steps: [u64; CANDIDATES],
+    pub rejected: [u64; CANDIDATES],
+    pub held: [u64; CANDIDATES],
+    pub projected: [u64; CANDIDATES],
+}
+
+impl ForgettingRate {
+    /// η of `candidate`.
+    pub fn per_second(&self, candidate: usize) -> f64 {
+        self.candidates[candidate].per_second
+    }
+
+    /// ρ over `seconds` at `candidate`'s η.
+    pub fn rho(&self, candidate: usize, seconds: f64) -> f64 {
+        self.candidates[candidate].rho(seconds)
+    }
+
+    /// The candidate whose copy member `key` publishes.
+    pub fn publishing(&self, key: u64) -> usize {
+        if self.active { self.side(key) } else { SHARED }
+    }
+
+    /// η of the copy member `key` publishes.
+    pub fn published_per_second(&self, key: u64) -> f64 {
+        self.per_second(self.publishing(key))
+    }
+
+    /// Whether `candidate`'s η has ever moved (a step was taken): until
+    /// then its η is the zero it began at, not a learned memory.
+    pub fn learned(&self, candidate: usize) -> bool {
+        self.candidates[candidate].steps > 0
+    }
+
+    /// The group member `key` sits in (`FAST` or `SLOW`).
+    pub fn group(&self, key: u64) -> usize {
+        self.side(key)
+    }
+
+    fn side(&self, key: u64) -> usize {
+        self.split.get(&key).map_or(FAST, |member| member.side)
+    }
+
+    /// Whether `candidate` is learned and projected by member `key`.
+    fn owns(&self, candidate: usize, key: u64) -> bool {
+        candidate == SHARED || self.side(key) == candidate
+    }
+
+    /// Member `key`'s copy under `candidate` took an observation at
+    /// `now_ns` (`CandidateRate::register`).
+    pub fn register(&mut self, candidate: usize, key: u64, now_ns: u64, retained: Discounted, retained_ratio: f64) {
+        self.candidates[candidate].register(key, now_ns, retained, retained_ratio);
+    }
+
+    /// Forget a member that no longer exists (an evicted cohort).
+    pub fn retire(&mut self, key: u64) {
+        for candidate in &mut self.candidates {
+            candidate.members.remove(&key);
+        }
+        self.split.remove(&key);
+    }
+
+    /// The block's members, as registered by their shared copies.
+    pub fn members(&self) -> &std::collections::BTreeMap<u64, BlockMember> {
+        &self.candidates[SHARED].members
+    }
+
+    /// Bytes of the block's member tables per member: one registration per
+    /// candidate and its place in the split, with the tree's keys and links.
+    pub const MEMBER_BYTES: usize = CANDIDATES
+        * (size_of::<u64>() + size_of::<BlockMember>() + 4 * size_of::<usize>())
+        + size_of::<u64>() + size_of::<MemberSplit>() + 4 * size_of::<usize>();
+
+    /// Member `key` is about to discount its copy under `candidate` to
+    /// `now_ns`: a candidate the member learns is projected onto the
+    /// member's ceiling first (`CandidateRate::project`).
+    pub fn project(&mut self, candidate: usize, key: u64, now_ns: u64) {
+        if self.owns(candidate, key) {
+            self.candidates[candidate].project(key, now_ns);
+        }
+    }
+
+    /// One matured label of member `key` at `now_ns`, scored by each of its
+    /// copies (None: that copy has no estimate). The candidates the member
+    /// learns take their steps (`CandidateRate::learn`); every loss enters
+    /// the comparison of the split with the shared candidate.
+    pub fn learn(&mut self, key: u64, now_ns: u64, labels: [Option<CandidateLabel<'_>>; CANDIDATES]) {
+        let losses = labels.each_ref().map(|label| label.as_ref().map_or(f64::NAN, |label| (label.loss)(0.0)));
+        for (candidate, label) in labels.into_iter().enumerate() {
+            if let Some(label) = label
+                && self.owns(candidate, key)
+            {
+                self.candidates[candidate].learn(key, now_ns, label.gradient, label.information, label.loss);
+            }
+        }
+        self.compare(key, now_ns, losses);
+    }
+
+    /// The comparison's discount rate: the `SLOW` group's η.
+    fn comparison_rate(&self) -> f64 {
+        self.candidates[SLOW].per_second
+    }
+
+    fn compare(&mut self, key: u64, now_ns: u64, losses: [f64; CANDIDATES]) {
+        let rate = self.comparison_rate();
+        let aged = |from_ns: u64| (-rate * now_ns.saturating_sub(from_ns) as f64 / 1e9).exp();
+        if let Some(at) = self.compared_ns {
+            self.gain *= aged(at);
+        }
+        self.compared_ns = Some(self.compared_ns.map_or(now_ns, |at| at.max(now_ns)));
+        let member = self.split.entry(key).or_insert_with(|| MemberSplit::new(now_ns));
+        if losses[FAST].is_finite() && losses[SLOW].is_finite() {
+            member.gap = member.gap * aged(member.gap_ns) + losses[FAST] - losses[SLOW];
+            member.gap_ns = member.gap_ns.max(now_ns);
+        }
+        let side = member.side;
+        if losses[SHARED].is_finite() && losses[side].is_finite() {
+            self.gain += losses[SHARED] - losses[side];
+        }
+        let active = self.choose_boundary(now_ns) && self.gain > 0.0;
+        if active != self.active {
+            self.active = active;
+            self.switches = self.switches.saturating_add(1);
+        }
+    }
+
+    /// The memory member `key` needs at `now_ns`: ln(r)/el of its shared
+    /// copy; infinite (none needed yet) for a copy not identified or just
+    /// registered.
+    fn need(&self, key: u64, now_ns: u64) -> f64 {
+        match self.candidates[SHARED].members.get(&key) {
+            Some(member) if member.retained_ratio > 1.0 && now_ns > member.at_ns => {
+                member.retained_ratio.ln() / ((now_ns - member.at_ns) as f64 / 1e9)
+            }
+            _ => f64::INFINITY,
+        }
+    }
+
+    /// Whether member `key` may sit in `group` at `now_ns`: that group's
+    /// copy of it is identifiable, or it has nothing to protect.
+    fn admissible(&self, group: usize, key: u64, now_ns: u64) -> bool {
+        let protected = self.candidates[SHARED].members.get(&key).is_some_and(|member| member.retained_ratio > 1.0);
+        !protected || self.candidates[group].members.get(&key).is_some_and(|member| {
+            let elapsed = now_ns.saturating_sub(member.at_ns) as f64 / 1e9;
+            member.retained_ratio * self.candidates[group].rho(elapsed) > 1.0
+        })
+    }
+
+    /// Order the members by the memory they need and put the boundary of
+    /// the groups at the admissible prefix with the least Σ(ℓ_fast − ℓ_slow).
+    /// False when no boundary leaves both groups non-empty and admissible.
+    fn choose_boundary(&mut self, now_ns: u64) -> bool {
+        let rate = self.comparison_rate();
+        let mut order: Vec<(f64, u64)> = self.candidates[SHARED].members.keys()
+            .map(|&key| (self.need(key, now_ns), key))
+            .collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut slow_admissible = vec![true; order.len() + 1];
+        for index in (0..order.len()).rev() {
+            slow_admissible[index] = slow_admissible[index + 1] && self.admissible(SLOW, order[index].1, now_ns);
+        }
+        let (mut score, mut best) = (0.0, None::<(f64, usize)>);
+        for boundary in 1..order.len() {
+            let key = order[boundary - 1].1;
+            if !self.admissible(FAST, key, now_ns) {
+                break;
+            }
+            score += self.split.get(&key).map_or(0.0, |member| {
+                member.gap * (-rate * now_ns.saturating_sub(member.gap_ns) as f64 / 1e9).exp()
+            });
+            if slow_admissible[boundary] && best.is_none_or(|(least, _)| score < least) {
+                best = Some((score, boundary));
+            }
+        }
+        let Some((_, boundary)) = best else { return false };
+        for (index, &(_, key)) in order.iter().enumerate() {
+            self.split.entry(key).or_insert_with(|| MemberSplit::new(now_ns)).side = if index < boundary { FAST } else { SLOW };
+        }
+        true
+    }
+
+    pub fn status(&self) -> ForgettingStatus {
+        let members = self.candidates[SHARED].members.keys();
+        let fast_members = members.clone().filter(|&&key| self.side(key) == FAST).count();
+        ForgettingStatus {
+            per_second: self.candidates.each_ref().map(|candidate| candidate.per_second),
+            split: self.active,
+            fast_members,
+            slow_members: members.count() - fast_members,
+            gain: self.gain,
+            switches: self.switches,
+            steps: self.candidates.each_ref().map(|candidate| candidate.steps),
+            rejected: self.candidates.each_ref().map(|candidate| candidate.rejected),
+            held: self.candidates.each_ref().map(|candidate| candidate.held),
+            projected: self.candidates.each_ref().map(|candidate| candidate.projected),
+        }
+    }
+}
+
+/// One candidate η of a block (`ForgettingRate`), learned from the
+/// frozen-forecast forward losses of the members that learn it. The public
+/// blocks' own rule (`joint::online::Forgetting`) is to migrate onto this
+/// rule by its owner.
 ///
 /// Members register after each observation they take (`register`): the
 /// mean age of their retained weight and their retained information over
@@ -279,7 +589,7 @@ impl BlockMember {
 /// standard recursive prediction-error approximation).
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ForgettingRate {
+struct CandidateRate {
     per_second: f64,
     /// Σ J over the block's labels (not discounted: see the type
     /// documentation).
@@ -294,34 +604,26 @@ pub struct ForgettingRate {
     members: std::collections::BTreeMap<u64, BlockMember>,
 }
 
-impl ForgettingRate {
-    pub fn per_second(&self) -> f64 {
+impl CandidateRate {
+    #[cfg(test)]
+    fn per_second(&self) -> f64 {
         self.per_second
     }
 
     /// ρ over `seconds` at the current η.
-    pub fn rho(&self, seconds: f64) -> f64 {
+    fn rho(&self, seconds: f64) -> f64 {
         (-self.per_second * seconds).exp()
     }
 
     /// Member `key` took an observation at `now_ns`: its retained weight
     /// (for the mean age) and retained information over what keeps it
     /// identifiable.
-    pub fn register(&mut self, key: u64, now_ns: u64, retained: Discounted, retained_ratio: f64) {
+    fn register(&mut self, key: u64, now_ns: u64, retained: Discounted, retained_ratio: f64) {
         self.members.insert(key, BlockMember {
             mean_age: retained.mean_age(),
             at_ns: now_ns,
             retained_ratio: if retained_ratio.is_finite() { retained_ratio.max(0.0) } else { 0.0 },
         });
-    }
-
-    /// Forget a member that no longer exists (a pruned cohort).
-    pub fn retire(&mut self, key: u64) {
-        self.members.remove(&key);
-    }
-
-    pub fn members(&self) -> &std::collections::BTreeMap<u64, BlockMember> {
-        &self.members
     }
 
     /// Member `key`'s ceiling at `now_ns`: ln(r)/el for an identified
@@ -340,7 +642,7 @@ impl ForgettingRate {
     /// projected onto its ceiling first, so they are never discounted at an
     /// η that would leave it below what it needs (see the type
     /// documentation).
-    pub fn project(&mut self, key: u64, now_ns: u64) {
+    fn project(&mut self, key: u64, now_ns: u64) {
         let ceiling = self.ceiling(key, now_ns);
         if self.per_second > ceiling {
             self.per_second = ceiling.max(0.0);
@@ -369,7 +671,7 @@ impl ForgettingRate {
 
     /// One matured label of member `key` at `now_ns` (see the type
     /// documentation).
-    pub fn learn(&mut self, key: u64, now_ns: u64, gradient: f64, information: f64, loss: impl Fn(f64) -> f64) {
+    fn learn(&mut self, key: u64, now_ns: u64, gradient: f64, information: f64, loss: impl Fn(f64) -> f64) {
         self.project(key, now_ns);
         if !(gradient.is_finite() && information.is_finite() && information >= 0.0) {
             return;
@@ -467,12 +769,12 @@ mod forgetting_tests {
     /// The radius is the learning member's own 1/a.
     #[test]
     fn the_radius_is_the_learning_members() {
-        let mut rate = ForgettingRate::default();
+        let mut rate = CandidateRate::default();
         rate.register(0, 0, retained(10.0, 600.0), 10.0);
         rate.register(1, 0, retained(10.0, 1e-4), 10.0);
         rate.learn(0, 0, -1.0, 1e-30, |step| -step);
         assert!((rate.per_second() - 1.0 / 600.0).abs() < 1e-18, "{}", rate.per_second());
-        let mut rate = ForgettingRate::default();
+        let mut rate = CandidateRate::default();
         rate.register(0, 0, retained(10.0, 600.0), 10.0);
         rate.register(1, 0, retained(1e9, 4.0), 1e9);
         rate.learn(1, 0, -1.0, 1e-30, |step| -step);
@@ -484,15 +786,15 @@ mod forgetting_tests {
     /// held only by its radius.
     #[test]
     fn the_rise_stops_at_the_identifiability_edge() {
-        let mut rate = ForgettingRate::default();
+        let mut rate = CandidateRate::default();
         rate.register(0, 0, retained(10.0, 4.0), std::f64::consts::E.powi(2));
         rate.learn(0, 0, -1.0, 1e-30, |step| -step);
         assert!((rate.per_second() - 0.25).abs() < 1e-15, "radius 1/4 below the edge 2/4: {}", rate.per_second());
-        let mut rate = ForgettingRate::default();
+        let mut rate = CandidateRate::default();
         rate.register(0, 0, retained(10.0, 1.0), std::f64::consts::E.powf(0.5));
         rate.learn(0, 0, -1.0, 1e-30, |step| -step);
         assert!((rate.per_second() - 0.5).abs() < 1e-15, "the edge ln r/a = 0.5: {}", rate.per_second());
-        let mut rate = ForgettingRate::default();
+        let mut rate = CandidateRate::default();
         rate.register(0, 0, retained(1.0, 1.0), 1.0);
         rate.learn(0, 0, -1.0, 1e-30, |step| -step);
         assert_eq!(rate.per_second(), 1.0);
@@ -502,7 +804,7 @@ mod forgetting_tests {
     /// member registered with r = e² one second ago caps η at 2/s.
     #[test]
     fn eta_is_projected_onto_the_discounting_members_ceiling() {
-        let mut rate = ForgettingRate { per_second: 1e4, ..Default::default() };
+        let mut rate = CandidateRate { per_second: 1e4, ..Default::default() };
         rate.register(0, 0, retained(10.0, 1e-5), std::f64::consts::E.powi(2));
         rate.project(0, SECOND);
         assert!((rate.per_second() - 2.0).abs() < 1e-12, "{}", rate.per_second());
@@ -516,7 +818,7 @@ mod forgetting_tests {
     /// member discounts and learns.
     #[test]
     fn a_stale_member_does_not_hold_the_block() {
-        let mut rate = ForgettingRate { per_second: 0.5, ..Default::default() };
+        let mut rate = CandidateRate { per_second: 0.5, ..Default::default() };
         rate.register(7, 0, retained(5.0, 1.0), 5.0);
         rate.register(0, 3600 * SECOND - SECOND, retained(100.0, 2.0), 100.0);
         rate.project(0, 3600 * SECOND);
@@ -533,7 +835,7 @@ mod forgetting_tests {
     /// its weights survive the gap without any gradient.
     #[test]
     fn a_cluster_then_a_long_gap_does_not_absorb_eta() {
-        let mut rate = ForgettingRate::default();
+        let mut rate = CandidateRate::default();
         let mut x = Discounted::default();
         let mut at = 0;
         for _ in 0..20 {
@@ -559,7 +861,7 @@ mod forgetting_tests {
     #[test]
     fn backtracking_rejects_a_step_that_does_not_improve() {
         let make = || {
-            let mut rate = ForgettingRate::default();
+            let mut rate = CandidateRate::default();
             rate.register(0, 0, retained(1e9, 1.0), 1e9);
             rate
         };
@@ -583,12 +885,17 @@ mod forgetting_tests {
     }
 
     /// The curvature accumulates over the block's labels, not discounted
-    /// at η: after a long quiet span the gain is still 1/ΣJ (a step of
-    /// −g/ΣJ), not that of a fresh start.
+    /// at η: a label at 0 s with J = 99 and no gradient, then one 100 s
+    /// later with g = −0.5, J = 1. Accumulated, H = 100 and the step is
+    /// 0.5/100 = 0.005; discounted at η = 1/s, H would be 99e^{−100} + 1 and
+    /// the step would reach the radius 1/100 s (η = 1.01).
     #[test]
     fn the_curvature_accumulates() {
-        let mut rate = ForgettingRate { per_second: 1.0, curvature: 99.0, ..Default::default() };
-        rate.register(0, 100 * SECOND, retained(1e9, 100.0), 1e9);
+        let mut rate = CandidateRate { per_second: 1.0, ..Default::default() };
+        rate.register(0, 0, retained(1e300, 1e-9), 1e300);
+        rate.learn(0, 0, 0.0, 99.0, |step| -step);
+        assert_eq!((rate.per_second(), rate.curvature), (1.0, 99.0));
+        rate.register(0, 100 * SECOND, retained(1e300, 100.0), 1e300);
         rate.learn(0, 100 * SECOND, -0.5, 1.0, |step| -step);
         assert!((rate.per_second() - (1.0 + 0.5 / 100.0)).abs() < 1e-15, "{}", rate.per_second());
     }
