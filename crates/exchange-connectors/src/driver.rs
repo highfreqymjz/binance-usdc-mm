@@ -172,6 +172,37 @@ pub(crate) struct Link {
     pub credentials: Credentials,
     pub probe: ClockProbe,
 }
+/// One journaled step of the protection round (the Driver's safe exit,
+/// after T or on a latched halt): the Core's next bounded exit plan
+/// (`State::exit_plan`: cancels of the own orders first, then one
+/// reduce-only order sized by `disposal_available`), committed as a
+/// `SafeExit` whose commands expire after three admission windows. None
+/// when the Core has no step or its plan sends nothing, or when the Core
+/// refuses the step. Its commands take the Core's next command ids. The one
+/// implementation the Driver and the Core rig use.
+pub(crate) struct ExitStep {
+    pub(crate) exit: mm_core::engine::SafeExit,
+    pub(crate) commands: usize,
+}
+
+pub(crate) fn journal_exit_step(engine: &mut Engine, now: u64, admission_ns: u64) -> Result<Option<ExitStep>> {
+    let first_command_id = engine.state().next_command_id()?;
+    let Some((exit, plan)) = engine.state().exit_plan(now, first_command_id)? else {
+        return Ok(None);
+    };
+    if plan.commands.is_empty() {
+        return Ok(None);
+    }
+    let expires_ns = now
+        .checked_add(admission_ns.checked_mul(3).ok_or("emergency TTL overflow")?)
+        .ok_or("emergency deadline overflow")?;
+    let commands = plan.commands.len();
+    let applied = engine
+        .apply(mm_core::engine::Event::SafeExit { exit: exit.clone(), plan, now_ns: now, expires_ns })
+        .is_ok();
+    Ok(applied.then_some(ExitStep { exit, commands }))
+}
+
 impl Driver {
     pub(crate) fn trading_send_counts(&self) -> crate::rest::TradingSendCounts {
         self.client.trading_send_counts()
@@ -728,33 +759,16 @@ impl Driver {
     /// refused step (e.g. command capacity held by UNKNOWN intents) is left
     /// for recovery to unblock; it must not stop the service mid-exit.
     fn plan_exit(&mut self, engine: &mut Engine, now: u64, bound_only: bool) -> Result<bool> {
-        let id = engine.state().next_command_id()?;
-        let Some((exit, plan)) = engine.state().exit_plan(now, id)? else {
-            return Ok(false);
-        };
-        if plan.commands.is_empty() || bound_only {
+        if bound_only {
             return Ok(false);
         }
         let admission_ns = self.config.maximum_admission_ms
             .checked_mul(1_000_000).ok_or("admission overflow")?;
-        let expires_ns = now
-            .checked_add(admission_ns.checked_mul(3).ok_or("emergency TTL overflow")?)
-            .ok_or("emergency deadline overflow")?;
-        let commands = plan.commands.len();
-        let tier = exit.tier;
-        let residual = exit.residual_reason.clone();
-        let applied = engine
-            .apply(mm_core::engine::Event::SafeExit {
-                exit,
-                plan,
-                now_ns: now,
-                expires_ns,
-            })
-            .is_ok();
-        if applied {
-            self.note_emergency(engine, commands, tier, residual.as_deref());
-        }
-        Ok(applied)
+        let Some(step) = journal_exit_step(engine, now, admission_ns)? else {
+            return Ok(false);
+        };
+        self.note_emergency(engine, step.commands, step.exit.tier, step.exit.residual_reason.as_deref());
+        Ok(true)
     }
     /// The reactor supplies the same causal instant used by the drained
     /// observation timer. Ordinary protection runs on the driver clock.
