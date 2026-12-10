@@ -563,33 +563,33 @@ mod capital_rig_tests {
         Ok(())
     }
 
-    /// The authorized stress loss limit binds at the send: the stress
-    /// scenario is a hard gate of the Core send (`check_maker_send_risk` →
-    /// `FundedExposureBase::check`), not part of the economic choice, so the
-    /// decision still selects its Posts, and taking the first to the send
-    /// boundary is refused. A 10% Mark move at 101 is ⌈10.1⌉ = 11 atoms: a
-    /// buy at 100 loses 10 per lot at the stressed Mark 90 (a sell at 102
-    /// loses 10 at 112), above the limit 5. Without the scenario the same
-    /// rig takes its Posts (`a_fill_awaiting_its_fee_refuses_new_risk`).
+    /// The authorized stress loss limit is part of the legal domain of the
+    /// decision (#791): a Post the scenario cannot cover is refused there,
+    /// with its reason, instead of being chosen and refused at the send. A
+    /// 10% Mark move at 101 is ⌈10.1⌉ = 11 atoms: a buy at 100 loses 10 per
+    /// lot at the stressed Mark 90 (a sell at 102 loses 10 at 112), above
+    /// the limit 5. The control is the same quoting rig without the
+    /// scenario, whose decision selects its Posts.
     #[test]
     fn the_stress_loss_limit_refuses_quotes_it_cannot_cover() -> RigResult {
-        use crate::engine_rig::{MARKET_READY_NS, quoting_rig_with};
-        let (mut rig, _, now) = quoting_rig_with("stress-bound", |mandate| {
+        use mm_core::joint::control::Action;
+        let decide = |rig: &Rig, now: u64| -> RigResult<mm_core::engine::DecisionRecord> {
+            let (state, cut) = rig.engine.shared_cut()?;
+            Ok(state.decide(now, cut, |_| Ok(()))?)
+        };
+        let posts = |record: &mm_core::engine::DecisionRecord| record.plan.commands.iter()
+            .filter(|command| matches!(command.action, Action::Post { .. })).count();
+        let (free, _, now) = crate::engine_rig::quoting_rig("stress-free")?;
+        assert!(posts(&decide(&free, now)?) > 0, "without a stress scenario the rig quotes");
+        let (stressed, _, now) = crate::engine_rig::quoting_rig_with("stress-bound", |mandate| {
             mandate.operating.as_mut().expect("quoting authorization").operating_stress =
                 Some(mm_core::risk::OperatingStress { price_move_bps: 1_000, maximum_incremental_loss_product_atoms: 5 });
         })?;
-        let (state, cut) = rig.engine.shared_cut()?;
-        let record = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
-        let post = record.plan.commands.iter()
-            .find(|command| matches!(command.action, mm_core::joint::control::Action::Post { .. }))
-            .ok_or("the decision selected no Post")?.id;
-        rig.engine.commit_decision(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?, now)?;
-        let accounting = mm_core::request_budget::TimeRange {
-            lower_ms: MARKET_MS + 40 + (now - MARKET_READY_NS) / 1_000_000,
-            upper_ms: MARKET_MS + 44 + (now - MARKET_READY_NS) / 1_000_000,
-        };
-        let refused = rig.engine.take_command(post, now, accounting).err().ok_or("the stressed Post was sent")?;
-        assert!(refused.to_string().contains("contingent loss exceeds authorized resources"), "{refused}");
+        let record = decide(&stressed, now)?;
+        assert_eq!(posts(&record), 0, "{:?}", record.plan.commands);
+        assert!(record.decision.omissions.iter()
+            .any(|omission| omission.reason().contains("contingent loss exceeds authorized resources")),
+            "{:?}", record.decision.omissions.iter().map(|omission| omission.reason()).collect::<Vec<_>>());
         Ok(())
     }
 }
