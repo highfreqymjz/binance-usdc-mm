@@ -1625,6 +1625,7 @@ impl Driver {
             if let Some(fit) = self.learning.public.start_fit(
                 policy, &self.contract, &self.config.binding.contract.identity.instrument,
             ) {
+                let fit = fit.with_budget(self.follower.state()?.clock_ns, self.config.core.mandate.expires_ns);
                 self.jobs.send(Job::Fit(self.generation, fit)).map_err(|_| "learning thread stopped")?;
                 self.decided = true;
             }

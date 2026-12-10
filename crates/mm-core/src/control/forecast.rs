@@ -307,20 +307,19 @@ pub(crate) fn exact_leaves(staged: &[(ModelState, f64)], orders: &[(usize, Order
 /// The forecast of the working orders `orders` (side, generation, lots;
 /// one or two, distinct sides) from the staged law `staged` over `seconds`
 /// to the label endpoint, on rows of `law` built with `economics` and the
-/// counting extension; the value columns (probabilities, lots, lots²) to
-/// `probability_budget`, their X companions to `price_budget` (each the
-/// strictest of its columns, the caller's choice). With `response`, also
-/// the slope of each E[F·ΔX] in the law's fill price tilt at its θ⁰ (rows
-/// with `Counting::with_tilt_response`, `moments::signed_chain`), to
-/// `price_budget` per unit θ, and θ⁰ itself. Unknown with its cause
+/// counting extension, every column solved to the arithmetic's own level
+/// (no fixed target: the error reached is reported with the forecast,
+/// and only refused resources leave it Unknown). With `response`, also the slope of each E[F·ΔX] in the law's
+/// fill price tilt at its θ⁰ (rows with `Counting::with_tilt_response`,
+/// `moments::signed_chain`), and θ⁰ itself. Unknown with its cause
 /// (`ForecastRefusal`) when it cannot be formed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_forecast(
     law: &dyn EventLaw, staged: &[(ModelState, f64)], orders: &[(usize, OrderKey, u64)], seconds: f64,
-    economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, response: bool, work: &mut dyn SolverWork,
+    economics: &RowEconomics<'_>, response: bool, work: &mut dyn SolverWork,
 ) -> std::result::Result<JointStepForecast, ForecastFailure> {
     let refused = work.refusals();
-    let solved = solve(law, staged, orders, seconds, economics, probability_budget, price_budget, response, work);
+    let solved = solve(law, staged, orders, seconds, economics, response, work);
     solved.map_err(|message| {
         let refusal = refusal_since(work, refused);
         // The forecast is Unknown with its cause: the refusal is dealt with
@@ -331,7 +330,7 @@ pub(crate) fn fill_forecast(
 }
 
 /// The cause of a failure since `refused`: the budget's refusal, else the
-/// law or the numerical resolution.
+/// law.
 fn refusal_since(work: &dyn SolverWork, refused: super::inventory::Refusals) -> ForecastRefusal {
     use super::inventory::ResourceRefusal;
     match work.refusals().since(refused) {
@@ -344,7 +343,7 @@ fn refusal_since(work: &dyn SolverWork, refused: super::inventory::Refusals) -> 
 #[allow(clippy::too_many_arguments)]
 fn solve(
     law: &dyn EventLaw, staged: &[(ModelState, f64)], orders: &[(usize, OrderKey, u64)], seconds: f64,
-    economics: &RowEconomics<'_>, probability_budget: f64, price_budget: f64, response: bool, work: &mut dyn SolverWork,
+    economics: &RowEconomics<'_>, response: bool, work: &mut dyn SolverWork,
 ) -> Result<JointStepForecast> {
     if !(seconds.is_finite() && seconds > 0.0) || staged.is_empty() || orders.is_empty() || orders.len() > 2
         || (orders.len() == 2 && orders[0].0 == orders[1].0)
@@ -446,10 +445,10 @@ fn solve(
     // (available, u, w, ∂w per side) of the counted functionals.
     let mut chain = None;
     if rows.tilt_response.is_some() {
-        // A unit tilt step resolved as finely as the companion itself.
+        // The response solved to the same level as the companion itself.
         let refused = work.refusals();
         match count_functionals_with_response(&representatives, &rows, &functionals, seconds,
-            [probability_budget, price_budget, price_budget], trace, work)
+            trace, work)
         {
             Ok(solved) => chain = Some(solved),
             Err(_) => response_refusal = Some(decline(work, refused)),
@@ -458,10 +457,7 @@ fn solve(
     let (available, value, companion, companion_response, error, traced) = match chain {
         Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response), solved.errors[0], solved.trace),
         None => {
-            let solved = count_functionals(&representatives, &rows, &functionals, seconds, probability_budget, price_budget, trace, work)?;
-            if solved.value_error > probability_budget || solved.companion_error > price_budget {
-                return Err("Unknown: the fill forecast did not meet its numerical resolution".into());
-            }
+            let solved = count_functionals(&representatives, &rows, &functionals, seconds, trace, work)?;
             (solved.available, solved.value, solved.companion, None, solved.value_error, solved.trace)
         }
     };
@@ -529,7 +525,7 @@ mod tests {
         let mut start = base();
         start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 0, remaining: 1 });
         let forecast = fill_forecast(&law(lambda, mu, jump), &[(start, 1.0)], &[(0, BID, 1)], seconds,
-            &economics, 1e-10, 1e-10, false, &mut usize::MAX.clone()).unwrap();
+            &economics, false, &mut usize::MAX.clone()).unwrap();
         let c = lambda + mu;
         let decay = (-c * seconds).exp();
         let p = lambda / c * (1.0 - decay);
@@ -555,7 +551,7 @@ mod tests {
         start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 0, remaining: 1 });
         start.core.orders[1] = Some(Order { key: ASK, price_ticks: 101, ahead: 0, remaining: 1 });
         let forecast = fill_forecast(&law(lambda, mu, 0), &[(start, 1.0)], &[(1, ASK, 1), (0, BID, 1)], seconds,
-            &economics, 1e-10, 1e-10, false, &mut usize::MAX.clone()).unwrap();
+            &economics, false, &mut usize::MAX.clone()).unwrap();
         let c = 2.0 * lambda + mu;
         let p = lambda / c * (1.0 - (-c * seconds).exp());
         for order in &forecast.orders {
@@ -595,7 +591,7 @@ mod tests {
             Ok(events)
         }));
         let forecast = fill_forecast(&law, &[(start, 1.0)], &[(0, BID, 1)], seconds,
-            &economics, 1e-10, 1e-10, false, &mut usize::MAX.clone()).unwrap();
+            &economics, false, &mut usize::MAX.clone()).unwrap();
         let truth = (nu / (nu + lambda)).powi(2);
         assert!((forecast.orders[0].probability - truth).abs() < 1e-8, "{} {truth}", forecast.orders[0].probability);
     }

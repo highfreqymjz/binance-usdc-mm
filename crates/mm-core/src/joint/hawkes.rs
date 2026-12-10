@@ -199,6 +199,23 @@ impl Channel {
         Ok(self.cap * self.baseline_fraction(features)?)
     }
 
+    /// The baseline's supremum over the covariate domain: the first weight
+    /// is the intercept (its feature is one) and every covariate is a depth
+    /// imbalance in [−1, 1], so sup cap·σ(w·x) = cap·σ(w₀ + Σ_k |w_k|),
+    /// rounded up (σ's rounding covered by 1 + 4ε). Where the covariates never saturate the fit the cap is
+    /// not identified, but this supremum, a quantity of the observed range,
+    /// is: what an upper bound on the baseline reads, never `cap` itself.
+    pub fn baseline_supremum(&self) -> Result<f64> {
+        let (intercept, covariates) = self.weights.split_first().ok_or("baseline without an intercept")?;
+        let predictor = covariates.iter().fold(*intercept, |sum, weight| (sum + weight.abs()).next_up());
+        // σ's own rounding is a few units: covered by 1 + 4ε.
+        let value = (self.cap * sigmoid(predictor) * (1.0 + 4.0 * f64::EPSILON)).next_up();
+        if !(predictor.is_finite() && value.is_finite() && value > 0.0) {
+            return Err("baseline supremum is not finite".into());
+        }
+        Ok(value)
+    }
+
     pub(super) fn baseline_fraction(&self, features: &[f64]) -> Result<f64> {
         let predictor: f64 = self.weights.iter().zip(features).map(|(w, x)| w * x).sum();
         if !predictor.is_finite() {

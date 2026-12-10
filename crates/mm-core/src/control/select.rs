@@ -1358,13 +1358,10 @@ fn order_fill_forecasts(
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     let tick_atoms = economics.tick_atoms;
-    // The resolution the solve works to for the value columns
-    // (probabilities, lots, lots²), one bound for the three. It is a work
-    // target: a solve that cannot meet it is Unknown, and the bound the
-    // solve actually reaches is reported with the moments
-    // (`FillForecastMoments::error`), which is what the Learner's
-    // realizability check admits — never this target.
-    const MOMENT_RESOLUTION: f64 = 1e-9;
+    // No fixed resolution: each forecast is solved to the arithmetic's own
+    // level within the work and memory it is admitted, and reports the
+    // error it reached (`FillForecastMoments::error`), which the Learner's
+    // realizability check admits. Refused resources leave it Unknown.
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * tick_atoms as f64);
     let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
         order.filter(|&(_, _, lots)| lots > 0).map(|(key, price, lots)| (side, key, price, lots))
@@ -1376,15 +1373,10 @@ fn order_fill_forecasts(
         });
     }
     let orders: Vec<_> = working.iter().map(|&(side, key, _, lots)| (side, key, lots)).collect();
-    // The X companions' resolution (lots × ticks): the same resolution on the
-    // smallest move a lot can carry, half a tick of the mid, for one lot —
-    // the strictest of the companion columns (the 1{F > 0} column, ticks),
-    // so every companion is resolved at least that finely.
-    let price_resolution = MOMENT_RESOLUTION * 0.5;
     // The corrected (production) law's forecast carries the tilt response
     // the private price tilt is fitted against; the base law's does not.
     let solve = |law: &dyn super::kernel::generator::EventLaw, response: bool, work: &mut dyn super::inventory::SolverWork| {
-        super::forecast::fill_forecast(law, states, &orders, seconds, economics, MOMENT_RESOLUTION, price_resolution, response, work)
+        super::forecast::fill_forecast(law, states, &orders, seconds, economics, response, work)
     };
     let (corrected, corrected_failure) = match solve(corrected, true, work) {
         Ok(forecast) => (Some(forecast), None),

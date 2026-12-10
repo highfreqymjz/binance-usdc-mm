@@ -293,7 +293,13 @@ impl ProjectedNaturalGradient {
     /// was estimated from (`MarkLaw::fit_events`, `fit_tail_events`): the
     /// fit's own smoothed category counts and tail successes and failures,
     /// so online counts add to the fit's sample instead of outweighing a
-    /// single pseudo-observation of it.
+    /// single pseudo-observation of it. No event is counted twice (§3): the
+    /// fit reads the window up to its cut, and its estimator starts on a
+    /// filter built at that cut (`OnlineFilter::from_observed_state` with
+    /// the cut's memory; `enable_learning` on that filter), so the online
+    /// counts are the intervals after the cut only — the operations the
+    /// public Learner deferred from the cut on and replays. A later fit
+    /// starts a new estimator from its own batch law the same way.
     pub fn new(parameters: &Parameters) -> Self {
         let information_factors = Self::dimensions(parameters)
             .map(|n| {
