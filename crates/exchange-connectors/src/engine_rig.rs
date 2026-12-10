@@ -771,8 +771,12 @@ mod tests {
     fn a_positive_two_sided_opportunity_is_decided_and_attempted() -> RigResult {
         let (mut rig, _, now) = quoting_rig("two-sided")?;
         let (record, posts) = decide_and_attempt(&mut rig, now)?;
+        // The published release consumed (A2, publication level): a
+        // certified positive B (advantage less its error, the bound's lower
+        // end) for Posts on both sides, not the baseline Keep/Wait.
         let bound = record.decision.advantage.ok_or("no positive advantage was certified")?;
         assert!(bound.lower_bound > 0.0, "{bound:?}");
+        assert!(record.certificate.is_some());
         assert_eq!(posts.len(), 2, "{:?}", record.plan.commands);
         assert_ne!(posts[0].2, posts[1].2);
         Ok(())
@@ -855,6 +859,34 @@ mod tests {
             mandate.disposal_cutoff_ns = Some(5_000_000_000_000);
         }).err().ok_or("a release priced a settlement without its cash prediction")?;
         assert!(refused.to_string().contains("cash evidence"), "{refused}");
+        Ok(())
+    }
+
+
+    /// #407 A2 publication level (a): the installed release tells
+    /// responsibility classes apart. In one market condition, the flat row
+    /// with nothing working or in flight and a flat row with an own order
+    /// working are different rows whose centered values differ by more
+    /// than both reads' span errors (not "one leaf, one value"). Every
+    /// piece of the release is either reduced or refused with a reason.
+    #[test]
+    fn the_release_values_responsibility_classes_apart() -> RigResult {
+        let (rig, _, now) = quoting_rig("classes")?;
+        let state = rig.engine.state();
+        let table = state.control.as_ref().ok_or("no control installed")?
+            .continuation.released.as_ref().ok_or("the quoting release was not published")?;
+        let rows = table.row_values(now)?;
+        let separated = rows.iter()
+            .filter(|row| row.inventory == 0 && row.working == [false, false] && row.in_flight == [false, false])
+            .find_map(|empty| rows.iter()
+                .find(|row| row.condition == empty.condition && row.inventory == 0 && (row.working[0] || row.working[1]))
+                .map(|working| (empty, working)));
+        let (empty, working) = separated.ok_or("no flat row with and without a working order in one condition")?;
+        assert_ne!(empty.row, working.row);
+        assert!((empty.value - working.value).abs() > empty.span_error + working.span_error,
+            "{empty:?} {working:?}");
+        let summary = table.reduction_summary();
+        assert_eq!(summary.reduced_pieces + summary.refusals.values().sum::<usize>(), summary.pieces, "{summary:?}");
         Ok(())
     }
 
