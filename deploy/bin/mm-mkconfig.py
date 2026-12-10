@@ -365,7 +365,6 @@ def initialize_public_learning(config, rules, origin):
     config["model_lifecycle"] = {}
     config["public_learning"] = {
         "time_origin_ns": origin,
-        "imbalance_levels": min(5, core["maximum_book_levels"]),
         "support": {
             "minimum_spread_ticks": 1,
             "maximum_spread_ticks": last_tick,

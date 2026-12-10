@@ -136,6 +136,25 @@ pub fn depth_imbalance(
     depth_imbalance_at_frontier(book, levels, own_displayed).map(|result| result.map(|(value, _, _)| value))
 }
 
+/// The depth imbalance (bid − ask)/(bid + ask) at every level count the
+/// book covers on both sides, from one, without own displayed quantities:
+/// element L − 1 is `depth_imbalance` at L levels (None where both sides
+/// hold no external lot). Empty when the book is invalid or uncovered.
+pub fn depth_imbalances(book: &Book, own_displayed: &BTreeMap<(i64, i64), i128>) -> Vec<Option<f64>> {
+    let (Some(coverage), None) = (&book.coverage, &book.invalid) else { return Vec::new() };
+    let own = |side: i64, price: i64| own_displayed.get(&(side, price)).copied().unwrap_or(0);
+    let bids = book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor)
+        .map(|(&price, &quantity)| (i128::from(quantity) - own(1, price)).max(0));
+    let asks = book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling)
+        .map(|(&price, &quantity)| (i128::from(quantity) - own(-1, price)).max(0));
+    let (mut bid, mut ask) = (0i128, 0i128);
+    bids.zip(asks).map(|(b, a)| {
+        bid += b;
+        ask += a;
+        (bid + ask > 0).then(|| (bid - ask) as f64 / (bid + ask) as f64)
+    }).collect()
+}
+
 fn depth_imbalance_at_frontier(
     book: &Book,
     levels: usize,

@@ -726,7 +726,7 @@ const SHARED: usize = 13;
 /// reads a memory shortage, or no current reading): the supports below and
 /// the open attribution window then do not grow, the rule the public
 /// window follows. No count of entries is fixed in advance.
-fn memory_short() -> bool {
+pub(super) fn memory_short() -> bool {
     matches!(
         super::super::resource_pressure::host_shortage(),
         Some(super::super::background::Shortage::Memory | super::super::background::Shortage::Unobserved)

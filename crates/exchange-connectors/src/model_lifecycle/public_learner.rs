@@ -42,12 +42,13 @@ use mm_core::{
 };
 
 pub(in crate::model_lifecycle) mod official_mark;
+pub(in crate::model_lifecycle) mod depth_levels;
 
 const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 28;
+const CANDIDATE_VERSION: u32 = 29;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -59,8 +60,6 @@ const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 pub struct PublicLearning {
     /// Fixed origin of the model clock (ns).
     pub time_origin_ns: u64,
-    /// Book levels per side of the depth imbalance covariate.
-    pub imbalance_levels: usize,
     /// Market support of an accepted record (spread, mark and reference
     /// ranges); its order and inventory bounds are not read here.
     pub support: MarketSupport,
@@ -89,8 +88,7 @@ pub(super) fn comparison_bound(confidence: f64) -> f64 {
 
 impl PublicLearning {
     pub fn validate(&self) -> Result<()> {
-        if self.imbalance_levels == 0
-            || self.maximum_market_age_ns == 0
+        if self.maximum_market_age_ns == 0
             || self.execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0)
             || !(self.statistical_confidence.is_finite()
                 && self.statistical_confidence > 0.0
@@ -108,7 +106,6 @@ impl PublicLearning {
     pub(super) fn spec(&self) -> Result<crate::learning_window::Spec> {
         let spec = Spec {
             time_origin_ns: self.time_origin_ns,
-            imbalance_levels: self.imbalance_levels,
             support: self.support.clone(),
             maximum_market_age_ns: self.maximum_market_age_ns,
         };
@@ -120,7 +117,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v11", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v12", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -137,6 +134,9 @@ pub struct MarketCandidate {
     pub trained_through: CoreWatermark,
     pub evidence: CandidateEvidence,
     pub prospective: Option<ProspectiveEvidence>,
+    /// Book levels per side of its depth imbalance covariate: the count in
+    /// force when its window was collected (`depth_levels::DepthLevels`).
+    pub imbalance_levels: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,7 +292,6 @@ mod evidence_tests {
         use crate::learning_window::{PublicEvent, PublicRun, PublicTradeMark};
         let policy = super::PublicLearning {
             time_origin_ns: 0,
-            imbalance_levels: 1,
             support: mm_core::control::model::MarketSupport {
                 minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 1, maximum_mark_ticks: 10,
                 maximum_market_age_ns: 1_000_000_000, maximum_order_lots: 10, maximum_inventory_lots: 10,
@@ -664,6 +663,8 @@ pub(super) struct PublicState {
     /// The mark bins in force and their accumulated evidence (`MarkBins`),
     /// as the last adopted fit left them.
     mark_bins: MarkBins,
+    /// The depth imbalance's level count and its evidence.
+    depth_levels: depth_levels::DepthLevels,
 }
 
 #[derive(Serialize)]
@@ -698,13 +699,14 @@ pub(super) struct FitJob {
     last_run_serial: Option<u64>,
     mark_bins: MarkBins,
     mark_forgetting_per_second: f64,
+    imbalance_levels: usize,
 }
 
 impl FitJob {
     pub(super) fn run(self) -> Result<Scored> {
         fit(
             &self.policy, &self.contract, &self.instrument, self.runs, self.window_evicted_records,
-            self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second,
+            self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second, self.imbalance_levels,
         )
     }
 }
@@ -783,8 +785,23 @@ struct Status<'a> {
     /// counters and the identified services the Official-Mark learner could
     /// not record.
     public_service: PublicServiceReport,
+    /// The depth imbalance's level count: in force, the candidates held,
+    /// those dropped under a memory shortage, the covered-count losses, the
+    /// changes, and the leading accumulated gain with its standard error.
+    depth_levels: DepthLevelsReport,
     /// None of this is an order outcome or an economic qualification.
     economic_qualification: &'static str,
+}
+
+#[derive(Serialize)]
+struct DepthLevelsReport {
+    in_force: usize,
+    candidates: usize,
+    dropped: Vec<usize>,
+    uncovered: u64,
+    changes: u64,
+    leading: Option<(usize, f64, f64, f64)>,
+    approximation: &'static str,
 }
 
 impl PublicState {
@@ -826,7 +843,7 @@ impl PublicState {
     ) -> Result<()> {
         let state = batch.applied_state;
         if self.gate.is_none() {
-            self.gate = Some(Assembler::new(spec.clone())?);
+            self.gate = Some(Assembler::new(spec.clone(), self.depth_levels.in_force)?);
         }
         let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
         let receive_ns = batch.frame.receive_ns;
@@ -854,6 +871,40 @@ impl PublicState {
                         start_sampled_trade_ns: None,
                         events: Default::default(),
                     });
+                }
+            }
+            // The level count's prospective evidence, on the Learner's
+            // thread, before the trainer takes the record
+            // (`depth_levels::DepthLevels`).
+            if !piece.continues {
+                self.depth_levels.interrupt();
+            }
+            if !self.adopting && let Some((trainer, _)) = &self.trainer {
+                let parameters = &trainer.candidate.parameters;
+                let channel = piece.event.trade.map(|trade| trade.hawkes_kind()).transpose()?
+                    .and_then(|kind| parameters.channels.iter().position(|channel| channel.kind == kind));
+                let stats = &trainer.score.filter.stats;
+                let forgetting = stats.estimator.as_ref().map_or(0.0, |estimator| estimator.forgetting.rate);
+                let switched = self.depth_levels.observe(
+                    piece.event.end, piece.event.receive_ns, &piece.imbalances, channel,
+                    parameters, stats.memory.as_ref(), &stats.features, forgetting,
+                )?;
+                if let Some(levels) = switched {
+                    // The new count's covariate enters through a new window
+                    // and a full fit, which estimates the excitation with it;
+                    // the law in force stays published until then.
+                    let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
+                    gate.set_levels(levels)?;
+                    gate.end("depth_levels_changed");
+                    self.trainer = None;
+                    self.qualified = false;
+                    self.runs.clear();
+                    self.held = 0;
+                    self.aggressors = [0; 2];
+                    self.last_decision = Some(format!(
+                        "depth imbalance levels {levels} came in force on prospective evidence; a new window collects for its fit",
+                    ));
+                    return Ok(());
                 }
             }
             let event = piece.event;
@@ -1109,6 +1160,7 @@ impl PublicState {
             mark_forgetting_per_second: self.trainer.as_ref()
                 .and_then(|(trainer, _)| trainer.score.filter.stats.estimator.as_ref())
                 .map_or(0.0, |estimator| estimator.forgetting.rate),
+            imbalance_levels: self.gate.as_ref().map_or(self.depth_levels.in_force, crate::learning_window::Assembler::levels),
         })
     }
 
@@ -1267,6 +1319,7 @@ impl PublicState {
             parameters: learned.clone(),
             parameters_sha256: identity,
             trained_through: cut,
+            imbalance_levels: seed.candidate.imbalance_levels,
             evidence: CandidateEvidence::Online(OnlineEvidence {
                 seed_parameters_sha256: seed.candidate.parameters_sha256.clone(),
                 seed_parameters: seed.candidate.parameters.clone(),
@@ -1520,6 +1573,17 @@ impl PublicState {
         breaks.truncate(16);
         serde_json::to_vec(
             &Status {
+                depth_levels: DepthLevelsReport {
+                    in_force: self.depth_levels.in_force,
+                    candidates: self.depth_levels.candidates(),
+                    dropped: self.depth_levels.dropped.clone(),
+                    uncovered: self.depth_levels.uncovered,
+                    changes: self.depth_levels.changes,
+                    // (count, gain, standard error, effective samples)
+                    leading: self.depth_levels.gains.iter().max_by(|a, b| a.1.sum.total_cmp(&b.1.sum))
+                        .map(|(levels, gain)| (*levels, gain.sum, gain.standard_error().unwrap_or(0.0), gain.effective_samples())),
+                    approximation: "the counts are compared with the excitation of the law in force and their own baseline weights; the next full fit estimates the excitation with the chosen count",
+                },
                 official_mark: self.official_mark.status(),
                 recovery,
                 contract,
@@ -1756,6 +1820,7 @@ fn fit(
     last_run_serial: Option<u64>,
     mark_bins: &MarkBins,
     mark_forgetting_per_second: f64,
+    imbalance_levels: usize,
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
     let window_sha256 =
@@ -1790,6 +1855,7 @@ fn fit(
         parameters,
         trained_through: cut,
         prospective: None,
+        imbalance_levels,
         evidence: CandidateEvidence::Warmup(WarmupEvidence {
             window_sha256,
             window_records,
