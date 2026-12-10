@@ -206,6 +206,10 @@ pub struct WalCommit {
 pub struct ReleaseSolve {
     pub(crate) published: Arc<crate::control::publication::PublishedValue>,
     pub(crate) partition: crate::control::condition::ConditionPartition,
+    /// The solver work the whole solve took (every refinement round and
+    /// the final solve, `SolverWork::remaining` before less after): what a
+    /// refresh of it may cost at most.
+    pub(crate) solve_work: usize,
 }
 
 /// A refresh's share of a pass's solver work (`State::release_from_facts`):
@@ -3096,11 +3100,10 @@ impl State {
         // (module doc above). Its rows stay resident through this pass.
         if let Some(incumbent) = incumbent {
             work.reserve_memory(usize::try_from(incumbent.solve.published.heap_bytes()).unwrap_or(usize::MAX))?;
-            // The refresh may cost at most what the solve it refreshes took
-            // (`ReleasedPiece::solve_work`), so a failed refresh leaves a
-            // new solve at least the rest of the pass's budget.
-            let allowance = usize::try_from(incumbent.table.reduction_summary().actual_solve_work).unwrap_or(usize::MAX);
-            let mut refresh_work = CappedWork { inner: &mut *work, left: allowance };
+            // The refresh may cost at most what the whole solve it refreshes
+            // took (`ReleaseSolve::solve_work`), so a failed refresh leaves
+            // a new solve at least the rest of the pass's budget.
+            let mut refresh_work = CappedWork { inner: &mut *work, left: incumbent.solve.solve_work };
             let work: &mut dyn crate::control::inventory::SolverWork = &mut refresh_work;
             let unchanged = (|| -> Result<Option<bool>> {
                 let partition = &incumbent.solve.partition;
@@ -3157,12 +3160,15 @@ impl State {
             })();
             // Unbounded or refused: solve anew (never a stale table).
             if let Ok(Some(true)) = unchanged {
+                // The reused table is copied into the new continuation.
+                work.reserve_memory(usize::try_from(incumbent.table.heap_bytes()).unwrap_or(usize::MAX))?;
                 return Ok((incumbent.table.clone(), fee_schedule_until_ns, incumbent.solve.clone()));
             }
         }
         // §4 step 3, residual refinement (`decide::refine_condition_partition`),
         // each candidate's cost measured by wall time.
         let started = std::time::Instant::now();
+        let work_before = work.remaining();
         let (_, selection, leaves, _) = solve(&crate::control::condition::ConditionPartition::coarse(parameters.channels.len()), false, work)?;
         let partition = decide::refine_condition_partition(
             parameters, (selection, leaves, started.elapsed()),
@@ -3177,7 +3183,8 @@ impl State {
         // The new solve is resident beside the one in force until the
         // Learner replaces it.
         work.reserve_memory(usize::try_from(published.heap_bytes()).unwrap_or(usize::MAX))?;
-        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition }))
+        let solve_work = work_before.saturating_sub(work.remaining());
+        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition, solve_work }))
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved
