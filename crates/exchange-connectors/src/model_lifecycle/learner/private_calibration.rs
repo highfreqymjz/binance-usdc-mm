@@ -1316,6 +1316,13 @@ struct Closed {
     served_lots: Option<i64>,
     service_condition: Option<mm_core::control::model::ServiceCondition>,
     other_service_condition: Option<mm_core::control::model::ServiceCondition>,
+    /// The Trader's belief over the external lots ahead of each order just
+    /// before the ending print (lots, mass): the conditional belief the
+    /// service observation is paired with, never a hidden true queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_ahead: Option<mm_core::control::execution::QueueBelief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_service_ahead: Option<mm_core::control::execution::QueueBelief>,
     /// The ending frame contained exactly one public print.
     single_service_print: bool,
     /// The order was confirmed resting when the step ended.
@@ -2063,16 +2070,17 @@ impl DecisionLabels {
     /// Consume one matured label, once: its forward errors, its fees and
     /// its price residual.
     fn mature(&mut self, label: DecisionLabel, state: &State, queue_forgetting: &mut Forgetting) {
-        if label.front && label.action == LabelAction::Keep
+        if label.action == LabelAction::Keep
             && !label.endpoint_interrupted
             && let Some(closed) = &label.closed
             && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
             && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
             && let Some(condition) = closed.service_condition
+            && let Some(ahead) = closed.service_ahead.as_ref()
             && let Ok(filled) = u64::try_from(label.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled, closed.observed_ns, queue_forgetting,
+            self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
                 control.active_continuation().inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
@@ -2081,12 +2089,12 @@ impl DecisionLabels {
             && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
             && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
             && let Some(condition) = closed.other_service_condition
+            && let Some(ahead) = closed.other_service_ahead.as_ref()
             && let Some(other) = &label.other
-            && other.front
             && let Ok(filled) = u64::try_from(other.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled, closed.observed_ns, queue_forgetting,
+            self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
                 control.active_continuation().inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
@@ -2653,8 +2661,10 @@ impl DecisionLabels {
                     sequence
                 }
             };
-            let endpoint_ns = before.config.mandate.expires_ns
-                .map_or(frozen.endpoint_ns, |operating_end| frozen.endpoint_ns.min(operating_end));
+            // The Core froze the label's endpoint with the forecast
+            // (`State::label_endpoint_ns`: the review node or the
+            // authorization's end): one definition, not repeated here.
+            let endpoint_ns = frozen.endpoint_ns;
             self.labels.push(DecisionLabel {
                 decision_sequence: sequence,
                 core_cut_sequence: Some(before.sequence),
@@ -2873,10 +2883,10 @@ impl DecisionLabels {
                     let price_atoms = self.labels[index].price_ticks.saturating_mul(units.tick);
                     let print = matches!(&end, StepEnd::Print(_));
                     let side = self.labels[index].side;
-                    let service_condition = |side: i8, price_ticks: i64, lots: i64, front: bool| {
+                    let service_condition = |side: i8, price_ticks: i64, lots: i64, kept: bool| {
                         // The production service condition belongs to one
                         // public print, not to a sum of prints in a frame.
-                        if !print || print_count != 1 || served.len() != 1 || !front { return None; }
+                        if !print || print_count != 1 || served.len() != 1 || !kept { return None; }
                         let previous = before.last_ticker.as_ref()?;
                         let [bid, ask] = [previous.bid, previous.ask];
                         if bid <= 0 || ask <= bid || [bid, ask].iter().any(|price| price % units.tick != 0) {
@@ -2893,10 +2903,20 @@ impl DecisionLabels {
                         })
                     };
                     let label = &self.labels[index];
-                    let main_condition = service_condition(side, label.price_ticks, label.lots,
-                        label.front && label.action == LabelAction::Keep);
+                    // The Trader's queue belief of the resting generation
+                    // just before the print (`before` is the state the
+                    // print is applied to).
+                    let belief = |order_id: u64, generation: Option<u64>| -> Option<mm_core::control::execution::QueueBelief> {
+                        let key = mm_core::joint::control::OrderKey { id: order_id, generation: generation? };
+                        let order = before.execution.orders.get(&key).filter(|order| order.resting)?;
+                        order.queue_ahead.clone()
+                    };
+                    let main_ahead = (label.action == LabelAction::Keep)
+                        .then(|| belief(label.order_id, label.generation)).flatten();
+                    let other_ahead = label.other.as_ref().and_then(|other| belief(other.order_id, other.generation));
+                    let main_condition = service_condition(side, label.price_ticks, label.lots, main_ahead.is_some());
                     let other_condition = label.other.as_ref().and_then(|other| {
-                        service_condition(-side, other.price_ticks?, other.max_lots, other.front)
+                        service_condition(-side, other.price_ticks?, other.max_lots, other_ahead.is_some())
                     });
                     self.labels[index].closed = Some(Closed {
                         end,
@@ -2909,6 +2929,8 @@ impl DecisionLabels {
                         needs_history: false,
                         served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -side)
                             .map_or(Some(0), |entry| entry.2),
+                        service_ahead: main_condition.and(main_ahead),
+                        other_service_ahead: other_condition.and(other_ahead),
                         service_condition: main_condition,
                         other_service_condition: other_condition,
                         single_service_print: print && print_count == 1,
@@ -3028,6 +3050,7 @@ impl DecisionLabels {
             fees: &self.fees,
             fees_awaiting: self.fees.awaiting.len(),
             price_tilt: self.price.status(),
+            service: self.service.status(),
         }
     }
 }
@@ -3140,6 +3163,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     fees: &'a FeeScores,
     fees_awaiting: usize,
     price_tilt: super::price_tilt::PriceTiltStatus,
+    service: super::service::ServiceStatus,
 }
 
 #[cfg(test)]
@@ -3332,10 +3356,10 @@ mod forgetting_member_tests {
         let mut service = super::super::service::ServiceCalibration::default();
         let mut forgetting = Forgetting::default();
         for (at, filled) in [(0, 1), (1, 2), (2, 3)] {
-            service.observe(condition, filled, at, &mut forgetting, usize::MAX, usize::MAX);
+            service.observe(condition, filled, &mm_core::control::execution::QueueBelief::point(0), at, &mut forgetting, usize::MAX, usize::MAX);
         }
         assert!(forgetting.per_second().is_finite());
-        service.observe(condition, 1, 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
+        service.observe(condition, 1, &mm_core::control::execution::QueueBelief::point(0), 2 + 1_000_000, &mut forgetting, usize::MAX, usize::MAX);
         assert!(forgetting.per_second() <= 3.0_f64.ln() / 1e-3 + 1e-6, "{}", forgetting.per_second());
         // The three cluster labels kept at least one observation's weight
         // across the gap, plus the new one.
