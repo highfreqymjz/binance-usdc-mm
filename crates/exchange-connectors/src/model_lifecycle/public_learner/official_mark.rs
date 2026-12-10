@@ -621,6 +621,11 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// state after them).
     #[serde(skip)]
     pending_moves: std::collections::VecDeque<(u64, usize, i64)>,
+    /// The latest millisecond whose best moves were placed while no node
+    /// was open (a quiet stretch). A node settled at or before it would
+    /// follow a move it preceded: the stream breaks there instead.
+    #[serde(skip)]
+    moves_placed_through_ms: Option<u64>,
     /// The (bid, ask) ticks of the latest accepted quote, for best moves.
     #[serde(skip)]
     last_best: Option<(i64, i64)>,
@@ -886,8 +891,32 @@ impl TradeImpacts {
     /// run, and no block may span the break.
     fn break_identification(&mut self) {
         self.pending_moves.clear();
+        self.moves_placed_through_ms = None;
         self.last_best = None;
         self.push_event(IdentifiedEvent::Break);
+    }
+
+    /// No node is open: nothing known waits for the held moves, so they are
+    /// placed now rather than held through a stretch without trades. Held
+    /// moves are therefore bounded by the open attribution window (at most
+    /// two per retained quote, which `settle` bounds and clears with a
+    /// Break), not by a separate cap.
+    fn place_moves_when_quiet(&mut self) {
+        if self.open.is_empty()
+            && let Some(&(latest, _, _)) = self.pending_moves.back()
+        {
+            self.place_moves_before(latest.saturating_add(1));
+            self.moves_placed_through_ms = self.moves_placed_through_ms.max(Some(latest));
+        }
+    }
+
+    /// A node at or before a millisecond whose best moves were placed while
+    /// quiet would follow a move it preceded: the stream breaks first.
+    fn guard_node_order(&mut self, ms: u64) {
+        if self.moves_placed_through_ms.is_some_and(|placed| ms <= placed) {
+            self.push_event(IdentifiedEvent::Break);
+            self.moves_placed_through_ms = None;
+        }
     }
 
     /// Place the best moves of milliseconds before `ms`.
@@ -1040,7 +1069,11 @@ impl TradeImpacts {
             for (resting_side, before, after) in [(0, last_bid, bid), (1, last_ask, ask)] {
                 if before != after {
                     if self.pending_moves.try_reserve(1).is_err() {
-                        self.break_identification();
+                        // The move is lost: the stream owes a Break, and the
+                        // moves held before it no longer have a complete order.
+                        self.pending_moves.clear();
+                        self.pending_break = true;
+                        self.identified_services_refused = self.identified_services_refused.saturating_add(1);
                         break;
                     }
                     self.pending_moves.push_back((ms, resting_side, after));
@@ -1057,6 +1090,7 @@ impl TradeImpacts {
             _ => self.quotes.push_back(TouchQuote(ms, bid, ask, quantities, false)),
         }
         self.settle();
+        self.place_moves_when_quiet();
     }
 
     fn observe_trade(
@@ -1183,6 +1217,7 @@ impl TradeImpacts {
             self.quote_ms.is_some_and(|quote| quote > *ms)
                 && self.trade_ms.is_some_and(|trade| trade > *ms)
         }) {
+            self.guard_node_order(ms);
             self.place_moves_before(ms);
             let count = self.open.iter().take_while(|trade| trade.ms == ms).count();
             let node: Vec<OpenTrade> = self.open.drain(..count).collect();
@@ -2506,5 +2541,25 @@ mod identified_service_tests {
         assert_eq!(impacts.drain_identified_events(), vec![
             IdentifiedEvent::Break, IdentifiedEvent::BestMoved { resting_side: 0, price_ticks: 100 },
         ]);
+    }
+
+    /// A quiet stretch places held moves at once; a trade that then forms a
+    /// node at or before the last placed millisecond is preceded by a Break,
+    /// so no block spans the misorder; a later node needs none.
+    #[test]
+    fn quiet_moves_are_placed_and_a_late_node_breaks_the_stream() {
+        let mut impacts = TradeImpacts::default();
+        impacts.pending_moves.extend([(5, 1, 103), (6, 0, 99)]);
+        impacts.place_moves_when_quiet();
+        assert!(impacts.pending_moves.is_empty());
+        assert_eq!(impacts.moves_placed_through_ms, Some(6));
+        impacts.guard_node_order(6);
+        impacts.guard_node_order(7);
+        assert_eq!(impacts.drain_identified_events(), vec![
+            IdentifiedEvent::BestMoved { resting_side: 1, price_ticks: 103 },
+            IdentifiedEvent::BestMoved { resting_side: 0, price_ticks: 99 },
+            IdentifiedEvent::Break,
+        ]);
+        assert_eq!(impacts.moves_placed_through_ms, None);
     }
 }
