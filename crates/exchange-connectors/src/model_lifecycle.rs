@@ -6,6 +6,7 @@
 pub mod learner;
 pub mod public_learner;
 pub(crate) mod background;
+pub(crate) mod placement;
 mod evidence_checkpoint;
 pub(crate) mod host;
 pub(crate) mod resource_pressure;
@@ -335,6 +336,7 @@ fn sync_directory(directory: &Path) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn lower_priority() {
+    placement::leave_event_core();
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 19);
     }
@@ -1031,6 +1033,7 @@ impl Lifecycle {
         std::thread::Builder::new()
             .name("control-encoding".into())
             .spawn(move || {
+                crate::model_lifecycle::placement::leave_event_core();
                 let _ = sender.send(mm_core::engine::Encoded::of(value));
             })
             .map_err(|error| format!("control snapshot encoding thread: {error}"))?;

@@ -840,7 +840,10 @@ impl CommandIo {
             .name("ws-fapi-commands".into())
             .spawn({
                 let interrupt = std::sync::Arc::clone(&interrupt);
-                move || io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, setup_budget, interrupt)
+                move || {
+                    crate::model_lifecycle::placement::leave_event_core();
+                    io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, setup_budget, interrupt)
+                }
             })
             .map_err(|error| format!("command IO thread: {error}"))?;
         Ok(Self { shared, stop, interrupt, clock })
@@ -1016,6 +1019,7 @@ fn io_loop(
                     let (sender, receiver) = std::sync::mpsc::channel();
                     let wake = std::sync::Arc::clone(&interrupt);
                     let spawned = std::thread::Builder::new().name("ws-fapi-connect".into()).spawn(move || {
+                        crate::model_lifecycle::placement::leave_event_core();
                         let _ = sender.send(connect_feed(policy));
                         let _ = wake.wake();
                     });

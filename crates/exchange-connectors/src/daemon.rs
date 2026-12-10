@@ -1202,6 +1202,10 @@ pub(crate) fn run_stoppable(
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
     config.validate()?;
+    // Decided before any thread is spawned: every thread inherits the CPUs
+    // off the event core; the event thread takes its core when its loop
+    // starts (`placement`).
+    crate::model_lifecycle::placement::begin();
     let execution = &config.execution;
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
     // A resumed WAL's deployment binding is part of its persisted identity.
@@ -1715,6 +1719,7 @@ pub(crate) fn run_stoppable(
         }
     };
     let mut last_status: Option<Instant> = None;
+    crate::model_lifecycle::placement::enter_event_thread();
     let result = (|| -> Result<()> {
         loop {
             if let Some(driver) = &mut driver { driver.begin_mutation_turn(); }

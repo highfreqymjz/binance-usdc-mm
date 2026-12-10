@@ -825,6 +825,7 @@ pub fn start(
     let thread = std::thread::Builder::new()
         .name("runlog".into())
         .spawn(move || {
+            crate::model_lifecycle::placement::leave_event_core();
             writer.run(rx);
             let _ = done_tx.send(writer.stats.clone());
         })

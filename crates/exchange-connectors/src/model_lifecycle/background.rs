@@ -321,6 +321,7 @@ pub(super) fn observe_interval(behind_before_ns: u64, interval_ns: u64) -> u64 {
 /// class), and registers for the per-thread CPU reading.
 pub(crate) fn enter_learning_thread() {
     BACKGROUND_THREAD.with(|flag| flag.set(true));
+    super::placement::leave_event_core();
     // A learning thread this one replaces no longer stands still.
     if let Some(earlier) = lock(&LEARNER).replace(std::thread::current()) {
         earlier.unpark();
@@ -802,6 +803,9 @@ pub struct BackgroundStatus {
     pub oldest_pending_request_age_ns: Option<u64>,
     /// Solve requests replaced by a newer cut before they started.
     pub solve_requests_merged: u64,
+    /// Whether the event thread has a physical core of its own, decided
+    /// from the host's topology and interrupt load (`placement`).
+    pub placement: Option<super::placement::Placement>,
 }
 
 fn cores(ppm: u64) -> f64 {
@@ -881,6 +885,7 @@ pub(crate) fn status() -> BackgroundStatus {
         oldest_pending_request_age_ns: JOB_WAITING_SINCE_NS.load(SeqCst).checked_sub(1)
             .map(|since| elapsed_ns().saturating_sub(since)),
         solve_requests_merged: 0,
+        placement: Some(super::placement::current()),
     }
 }
 

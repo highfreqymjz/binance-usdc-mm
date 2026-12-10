@@ -1922,7 +1922,10 @@ impl Host {
         let worker_flow = Arc::clone(&flow);
         std::thread::Builder::new()
             .name("trader-learning".into())
-            .spawn(move || work(worker_config, receiver, worker_outcomes, worker_flow, worker_status))
+            .spawn(move || {
+                super::placement::leave_event_core();
+                work(worker_config, receiver, worker_outcomes, worker_flow, worker_status)
+            })
             .map_err(|error| format!("learning thread: {error}"))?;
         let driver = Driver {
             config,
@@ -1953,6 +1956,7 @@ impl Host {
         let observer = std::thread::Builder::new()
             .name("trader-observe".into())
             .spawn(move || {
+                super::placement::leave_event_core();
                 driver.run(records, controls);
                 stopped.stopped.store(true, Ordering::Release);
             })
