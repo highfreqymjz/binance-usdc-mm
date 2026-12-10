@@ -102,6 +102,14 @@ pub struct Status {
     /// the market memory. Last and largest since start, in ns. The solve
     /// itself runs on the learning thread (`learning.background`).
     pub timings: Timings,
+    /// The reduction readings of the installed control snapshot's value
+    /// release (final design §5.0; #408 measurement): taken once per
+    /// installed snapshot, by its identity.
+    pub release_reduction: Option<mm_core::control::ReductionSummary>,
+    /// How the installed release weighed its reference proposals (#752):
+    /// bands, bands that fell back to the conditional point law, largest
+    /// occupancy error (seconds × probability). None: not computed.
+    pub release_proposal_weights: Option<mm_core::control::ProposalWeights>,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -127,10 +135,16 @@ pub struct Timings {
 /// installed control, so every renewal of a window is listed.
 fn control_install_values(
     install_ns: u64,
+    commit: &mm_core::engine::WalCommit,
     control: Option<&mm_core::engine::Encoded<mm_core::control::snapshot::ControlSnapshot>>,
     now_ns: u64,
 ) -> Vec<(&'static str, i128)> {
-    let mut values = vec![("install_ns", i128::from(install_ns))];
+    // The WAL record this installation appended: its sequence and bytes.
+    let mut values = vec![
+        ("install_ns", i128::from(install_ns)),
+        ("wal_sequence", i128::from(commit.sequence)),
+        ("wal_bytes", i128::from(commit.wal_bytes)),
+    ];
     if let Some(encoded) = control {
         let snapshot = encoded.value();
         values.push(("control_encoded_bytes", encoded.json().len() as i128));
@@ -164,6 +178,8 @@ pub struct Lifecycle {
     adapter_binding: String,
     learning: Option<host::Host>,
     observed_ns: u64,
+    /// The installed control snapshot `status.release_reduction` was read from.
+    reduction_of: Option<String>,
     /// The control solve totals last recorded in the run log (completed and
     /// stopped units, their wall and CPU time): each newer pass is recorded
     /// once, by the difference.
@@ -307,6 +323,8 @@ impl Lifecycle {
                 installation_cut_refusals: 0,
                 installation_history_refusals: 0,
                 timings: Timings::default(),
+                release_reduction: None,
+                release_proposal_weights: None,
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -314,6 +332,7 @@ impl Lifecycle {
             adapter_binding: binding.adapter_fingerprint()?,
             learning,
             observed_ns: 0,
+            reduction_of: None,
             solves_recorded: None,
             control_encoding: None,
         })
@@ -717,7 +736,7 @@ impl Lifecycle {
                         published_model, control.as_ref().map(|(encoded, _)| encoded), now_ns,
                     );
                     match switched {
-                        Ok(_) => {
+                        Ok(commit) => {
                             let switch_ns = elapsed_ns(switch_started);
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
@@ -737,7 +756,7 @@ impl Lifecycle {
                                 ),
                                 model_sha256: Some(model_sha256.clone()),
                                 values: control_install_values(
-                                    switch_ns, control.as_ref().map(|(encoded, _)| encoded), now_ns,
+                                    switch_ns, &commit, control.as_ref().map(|(encoded, _)| encoded), now_ns,
                                 ),
                             });
                         }
@@ -818,7 +837,7 @@ impl Lifecycle {
             // verified is tried again each turn: the attempt checks, and
             // copies nothing of the snapshot until it is accepted.
             match engine.install_control(encoded, now_ns) {
-                Ok(_) => {
+                Ok(commit) => {
                     let install_ns = elapsed_ns(install_started);
                     self.note_control_bytes(encoded);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
@@ -830,7 +849,7 @@ impl Lifecycle {
                         phase: self.phase(engine.state()),
                         detail: "control snapshot installed".into(),
                         model_sha256: Some(model_sha256.clone()),
-                        values: control_install_values(install_ns, Some(encoded), now_ns),
+                        values: control_install_values(install_ns, &commit, Some(encoded), now_ns),
                     });
                 }
                 Err(reason) => self.note_refusal(format!("control snapshot refused: {reason}"), notes),
@@ -902,6 +921,15 @@ impl Lifecycle {
             self.status.phase = phase;
         }
         self.status.epoch = state.model_epoch;
+        // Read once per installed snapshot: the summary walks the release's
+        // pieces, and its identity is cached on the snapshot.
+        let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
+        if installed != self.reduction_of {
+            let table = state.control.as_ref().and_then(|control| control.active_continuation().released.as_ref());
+            self.status.release_reduction = table.map(|table| table.reduction_summary());
+            self.status.release_proposal_weights = table.and_then(|table| table.proposal_weights().copied());
+            self.reduction_of = installed;
+        }
         if let Some(control) = &state.control {
             self.status.control_published_ns = Some(control.active_published_at_ns());
             self.status.control_valid_until_ns = Some(control.active_valid_until_ns());

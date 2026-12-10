@@ -88,31 +88,30 @@ pub struct Config {
 }
 /// With a contract price band (Binance `PERCENT_PRICE`), a post or amend is
 /// admitted, and sent, only while its price lies inside the band around the
-/// official mark, narrowed by `safety_margin_bp`, and that mark was received
-/// at most `maximum_mark_age_ms` before. Otherwise it is withheld like a
+/// official mark, exactly as the venue computes it (`PriceBand::quote_bounds`),
+/// and that mark was received at most `maximum_mark_age_ms` before. The
+/// venue checks the band at its own current Mark; a quote the Mark has moved
+/// past since is rejected by the venue, a real recorded outcome, not a loss.
+/// No margin is added: none has a venue rule or measured law behind it. Otherwise it is withheld like a
 /// quote that loses its official eligibility: it waits and lapses unsent, or, prepared,
 /// is withdrawn. Cancels and reduces are never gated; a contract without a
 /// band is not gated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PriceBandGate {
-    /// Narrows the band on the side it binds, in bp (10 = 0.1 %).
-    pub safety_margin_bp: u32,
     /// Oldest official mark the band is computed from.
     pub maximum_mark_age_ms: u64,
 }
 impl Default for PriceBandGate {
     fn default() -> Self {
         Self {
-            safety_margin_bp: 10,
             maximum_mark_age_ms: 3_000,
         }
     }
 }
 impl PriceBandGate {
     pub fn validate(&self) -> Result<()> {
-        if self.safety_margin_bp >= 10_000
-            || self.maximum_mark_age_ms == 0
+        if self.maximum_mark_age_ms == 0
             || self.maximum_mark_age_ms.checked_mul(1_000_000).is_none()
         {
             return Err("invalid price band gate".into());
@@ -2899,11 +2898,13 @@ impl State {
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
             let exposure = decide::exposure(&cut, &decision_law, &|_| Ok(()), work)?;
+            let comparisons = decide::comparisons(&cut, &decision_law, &|_| Ok(()), work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                 funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
                 domain, reference: self.previous_reference(model, tick, partition)?,
+                comparisons: &comparisons.points,
             };
             let published = if finest {
                 publication::refine(inputs, cut.money_per_lot_tick, work)?
@@ -5039,7 +5040,7 @@ impl State {
         if now_ns.checked_sub(mark.receive_ns).is_none_or(|age| age > maximum_age_ns) {
             return Err("official mark too old for the price band: new quotes withheld".into());
         }
-        band.quote_bounds(mark.price_atoms, gate.safety_margin_bp)
+        band.quote_bounds(mark.price_atoms)
     }
 
     fn passive_quote_eligibility_from(

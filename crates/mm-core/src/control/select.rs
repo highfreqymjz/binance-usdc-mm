@@ -1388,6 +1388,7 @@ mod tests {
             constraints: constraints.clone(),
             operating_end_ns: END_NS,
             improvements: 0,
+            proposal_weights: None,
             reference: Vec::new(),
             condition_partition: ConditionPartition::coarse(0),
             command_phases: laws.clone(),
@@ -1395,7 +1396,9 @@ mod tests {
             rows_by_class: (0..n).collect(),
             pieces: vec![ReleasedPiece {
                 start_ns: 0, end_ns: END_NS, available: vec![true; n],
-                nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0, reduction: None,
+                nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0,
+                reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
+                solve_work: 0,
             }],
         };
         table.validate().unwrap();
