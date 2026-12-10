@@ -10,8 +10,13 @@ usage: mm-mkpolicy.py --from-config OLD_INSTANCE/config.json
 
 A fresh instance starts with an empty Core WAL; the capital, loss anchor,
 leverage, margin, exit and operating authorization stay exactly as reviewed.
+An operating authorization of the retired multiplier controller is written in
+the current structure (absolute mu = its initial risk multiplier, both nu
+weights 0, no relative gamma); its capital and request rate limits and its
+review_seconds (removed by #727) are not carried, and the tool asks the
+maintainer to confirm the hard limits.
 Only the deployment identity, the operating start and the operating and
-disposal deadlines (final design §16.1, deploy/README.md "Execution 启动授权文件")
+disposal deadlines (deploy/README.md "Execution 启动授权文件")
 are new; all three times are absolute nanoseconds given by the approver: this
 tool derives no time, amount or rate. The old WAL retains consumed-loss
 evidence. Before activation, reconcile used authorization and prove that the
@@ -24,6 +29,7 @@ The source config is read only. Credentials are never read: they live in
 """
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -45,7 +51,92 @@ def unique_object(pairs):
     return value
 
 
-def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns):
+# Operating fields of the retired multiplier controller (#714). They are not
+# carried; `capital_limit` and `request_rate_limit` were rates the controller
+# priced, not hard limits, and leave the policy with it.
+RETIRED_OPERATING = ("minimum_profit_rate", "running_risk_rate_limit", "request_rate_limit",
+                     "capital_limit", "risk_multiplier_step", "request_multiplier_step",
+                     "capital_multiplier_step", "risk_multiplier_cap", "request_multiplier_cap",
+                     "capital_multiplier_cap", "maximum_multiplier_step", "signal_noise_floor",
+                     "initial_risk_multiplier", "evidence_window_seconds",
+                     # #727: the review horizon left the authorization (not a weight).
+                     "review_seconds")
+CURRENT_OPERATING = ("risk_preference", "request_price", "capital_seconds_price",
+                     "operating_stress")
+
+
+def finite_weight(value, name):
+    """An approved weight: a finite nonnegative number (JSON Infinity/NaN refused)."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise Refused("%s must be a finite nonnegative number, got %r" % (name, value))
+    return float(value)
+
+
+def capital_note(mandate):
+    """Where the authorized capital sits: mandate.capital_authorization."""
+    capital = mandate.get("capital_authorization")
+    if isinstance(capital, dict) and capital.get("basis") == "dedicated_amount":
+        meaning = "a dedicated cap of %r product atoms" % capital.get("limit_product_atoms")
+    elif isinstance(capital, dict) and capital.get("basis") == "account_equity":
+        meaning = "account_equity: no dedicated cap, operating capital follows reconciled account equity"
+    else:
+        meaning = "unrecognized"
+    return "mandate.capital_authorization = %s (%s)" % (json.dumps(capital, sort_keys=True), meaning)
+
+
+def operating_from(old, mandate, notes):
+    """The operating authorization in the current structure (final design §2:
+    r = D_X - mu R_X - nu_req c_req - nu_cap c_cap). A source already in that
+    structure is carried unchanged. A source of the retired multiplier
+    controller becomes an absolute mu equal to its approved initial risk
+    multiplier, with both nu weights zero: no relative gamma is generated and
+    no authorized number is changed."""
+    if not isinstance(old, dict):
+        raise Refused("source operating authorization is not an object")
+    if "risk_preference" in old:
+        old = dict(old)
+        if "review_seconds" in old:
+            notes.append("review_seconds = %r not carried: #727 removed it from the operating "
+                         "authorization; it is not an authorized number" % old.pop("review_seconds"))
+        unknown = sorted(set(old) - set(CURRENT_OPERATING))
+        if unknown:
+            raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
+        preference = old["risk_preference"]
+        if not isinstance(preference, dict):
+            raise Refused("source risk_preference is not an object")
+        if preference.get("basis") == "absolute":
+            finite_weight(preference.get("mu"), "risk_preference.mu")
+        elif preference.get("basis") == "relative":
+            finite_weight(preference.get("gamma"), "risk_preference.gamma")
+        else:
+            raise Refused("source risk_preference has an unknown basis")
+        finite_weight(old.get("request_price"), "request_price")
+        finite_weight(old.get("capital_seconds_price"), "capital_seconds_price")
+        return dict(old)
+    unknown = sorted(set(old) - set(RETIRED_OPERATING) - set(CURRENT_OPERATING))
+    if unknown:
+        raise Refused("source operating authorization has unknown fields: %s" % ", ".join(unknown))
+    mu = finite_weight(old.get("initial_risk_multiplier"), "initial_risk_multiplier (mu)")
+    operating = {
+        "risk_preference": {"basis": "absolute", "mu": mu},
+        "request_price": 0.0,
+        "capital_seconds_price": 0.0,
+    }
+    if old.get("operating_stress") is not None:
+        operating["operating_stress"] = old["operating_stress"]
+    dropped = {key: old[key] for key in ("capital_limit", "request_rate_limit") if key in old}
+    notes.append("operating authorization converted from the retired multiplier controller: "
+                 "mu = initial_risk_multiplier = %r, request_price = 0, capital_seconds_price = 0"
+                 % mu)
+    notes.append("not carried (controller rates, not hard limits): %s. The maintainer must "
+                 "confirm that the authorized capital (50 USDC) is bounded by a hard limit: %s; "
+                 "mandate.maximum_loss_product_atoms = %r; mandate.protected_product_atoms = %r"
+                 % (json.dumps(dropped, sort_keys=True), capital_note(mandate),
+                    mandate.get("maximum_loss_product_atoms"), mandate.get("protected_product_atoms")))
+    return operating
+
+
+def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, notes=None):
     binding, core = config["binding"], config["core"]
     contract = core["contract"]
     if binding["contract"] != contract:
@@ -59,6 +150,8 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns):
         raise Refused("source mandate carries no operating authorization")
     if not time.time_ns() <= start_ns < expires_ns <= cutoff_ns <= U64:
         raise Refused("times must satisfy now <= start < T <= T_g")
+    notes = [] if notes is None else notes
+    mandate["operating"] = operating_from(mandate["operating"], mandate, notes)
     mandate["operating_start_not_before_ns"] = start_ns
     mandate["expires_ns"] = expires_ns
     mandate["disposal_cutoff_ns"] = cutoff_ns
@@ -98,14 +191,17 @@ def main(argv=None):
         if len(raw) > 16 * 1024 * 1024:
             raise Refused("source config is too large")
         config = json.loads(raw, object_pairs_hook=unique_object)
+        notes = []
         policy = policy_from(config, a.deployment, a.operating_start_not_before_ns,
-                             a.expires_ns, a.disposal_cutoff_ns)
+                             a.expires_ns, a.disposal_cutoff_ns, notes)
         fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
         with os.fdopen(fd, "w") as output:
             json.dump(policy, output, indent=1)
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
+        for note in notes:
+            print("mm-mkpolicy: review: %s" % note, file=sys.stderr)
         print(a.out)
     except Refused as e:
         print("mm-mkpolicy: refused: %s" % e, file=sys.stderr)

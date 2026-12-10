@@ -8,6 +8,7 @@ mod report_delay;
 mod private_calibration;
 mod service;
 mod queue_entry;
+mod price_tilt;
 
 use super::*;
 use crate::daemon::ConfigFile;
@@ -99,7 +100,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v60", policy, binding))
+    fingerprint(&("control-learner-v61", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -1231,6 +1232,10 @@ struct PendingQueueLabel {
 /// J = (s²/μ)(1 − Var(K | support)/μ) and
 /// h_obs = θ̂·J + s(E[K | support] − E[K](θ̂))/μ, which are s²/μ and s·y/μ
 /// when K is exact and nothing when the support excludes nothing.
+/// The removal odds' member key in the queue block; the service cohorts
+/// take the others (`service::member_key`).
+const QUEUE_ODDS_MEMBER: u64 = 0;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct QueueRemovalCalibration {
@@ -1245,6 +1250,8 @@ struct QueueRemovalCalibration {
     odds_score: f64,
     odds_information: f64,
     information: private_calibration::Information,
+    /// η of the queue block (the removal odds ω).
+    forgetting: private_calibration::Forgetting,
     /// Generations whose label was open at a restart, a clock
     /// discontinuity or a public coverage gap: no label.
     interrupted_generations: u64,
@@ -1415,7 +1422,12 @@ impl QueueRemovalCalibration {
         self.informative_generations = self.informative_generations.saturating_add(1);
         self.odds_score += vector;
         self.odds_information += observed;
-        self.information.consume(now_ns, prior, slope * innovation / mean, fisher, observed, vector);
+        // The label's weighted least-squares quasi-likelihood in θ:
+        // ½ J (θ − θ̂ − s/J)², J = s²/μ, s the score at θ̂.
+        let held = self.log_odds();
+        let score = slope * innovation / mean;
+        self.information.consume(now_ns, &mut self.forgetting, QUEUE_ODDS_MEMBER, prior, score, fisher, observed, vector,
+            |theta| 0.5 * fisher * (theta - held - score / fisher).powi(2));
     }
 
     fn status(&self, budget_bytes: usize) -> QueueRemovalStatus {
@@ -1430,7 +1442,7 @@ impl QueueRemovalCalibration {
             unreached_generations: self.unreached_generations,
             informative_generations: self.informative_generations,
             interrupted_generations: self.interrupted_generations,
-            information: self.information.published(self.prior()),
+            information: self.information.published(self.prior(), &self.forgetting),
             forward_labels: self.forward_labels,
             forward_log_likelihood_base: self.forward_log_likelihood_base,
             forward_log_likelihood_corrected: self.forward_log_likelihood_corrected,
@@ -1681,8 +1693,8 @@ pub(super) struct ExecutionInputs {
     report_delay_revision: u64,
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
-    /// Matured blocks of the fill price residual, per side.
-    price_residual_blocks: [u64; 2],
+    /// Matured window labels of the fill price tilt, per side.
+    price_residual_labels: [u64; 2],
     /// Booked fees consumed by the fee residual (including late commissions).
     fee_residual_observations: u64,
     /// The official schedule currently active for a new frozen fee law.
@@ -2015,7 +2027,7 @@ impl ExecutionStatistics {
             report_delay_revision: 0,
             depth_levels_revision: 0,
             best_level_evidence: [[0; 2]; 4],
-            price_residual_blocks: self.labels.price_residual_law().blocks,
+            price_residual_labels: self.labels.price_residual_law().labels,
             fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
             fee_schedule,
         }
@@ -2054,8 +2066,8 @@ impl ExecutionStatistics {
             return Some("booked-fee calibration holds fewer observations than the law in force".into());
         }
         let price = self.labels.price_residual_law();
-        if (0..2).any(|side| price.blocks[side] < law.price_residual.blocks[side]) {
-            return Some("price-residual calibration holds fewer side-specific blocks than the law in force".into());
+        if (0..2).any(|side| price.labels[side] < law.price_residual.labels[side]) {
+            return Some("price-tilt calibration holds fewer side-specific labels than the law in force".into());
         }
         law.confirmation_latency.as_ref().and_then(|latency| {
             ["Post", "Cancel", "Amend"].into_iter().enumerate().find(|(operation, _)| {
@@ -2135,12 +2147,11 @@ impl ExecutionStatistics {
             refreshed.fee_residual = installed.fee_residual;
         }
 
+        // The tilt is one joint parameter of both sides: a history gap that
+        // lost labels of either side keeps the installed fit whole.
         let price = self.labels.price_residual_law();
-        for side in 0..2 {
-            if price.blocks[side] < installed.price_residual.blocks[side] {
-                refreshed.price_residual.blocks[side] = installed.price_residual.blocks[side];
-                refreshed.price_residual.ticks[side] = installed.price_residual.ticks[side];
-            }
+        if (0..2).any(|side| price.labels[side] < installed.price_residual.labels[side]) {
+            refreshed.price_residual = installed.price_residual;
         }
 
         if let Some(old) = &installed.confirmation_latency
@@ -2175,7 +2186,7 @@ impl ExecutionStatistics {
                     informative_generations: self.queue_removal.informative_generations,
                     odds_score: self.queue_removal.odds_score,
                     odds_information: self.queue_removal.odds_information,
-                    information: self.queue_removal.information.published(self.queue_removal.prior()),
+                    information: self.queue_removal.information.published(self.queue_removal.prior(), &self.queue_removal.forgetting),
                 },
             }
         });
@@ -4148,7 +4159,7 @@ impl WindowExposure {
     }
 
     fn native_risk(&mut self, first_inside: u64, first_ambiguous: u64) -> Result<Option<(Interval, i64)>> {
-        use mm_core::control::mark_risk::economic_batch_risk;
+        use mm_core::control::reward::economic_batch_risk;
         if !self.quote_history_complete
             || self.fills.iter().any(|fill| fill.execution_ms < first_inside || fill.execution_ms >= first_ambiguous)
             || self.quotes.first().is_some_and(|&(ms, _)| ms < first_inside)
@@ -4350,8 +4361,8 @@ fn local_mark_risk(
     official_mark: &super::public_learner::official_mark::Learning,
     state: &State, model: &Model, through: &Watermark, end: u64, confidence: f64,
 ) -> Result<mm_core::control::mark_risk::OfficialMarkRiskEvidence> {
-    use mm_core::control::mark_risk::{MarkClock, MarkVariation, OfficialMarkRiskEvidence};
-    let (rate, law) = official_mark.local_rate(state, &model.market, through)?;
+    use mm_core::control::mark_risk::OfficialMarkRiskEvidence;
+    let law = official_mark.coverage_at_cut(state, &model.market, through)?;
     // The response of the installed law at the learned event marks (#407
     // K1), over the operating horizon, or why none applies. The operator is
     // built here, on the Learner thread, and carried in memory with the
@@ -4399,24 +4410,19 @@ fn local_mark_risk(
         through.sequence, state.clock_ns, state.config.contract.units().tick,
     )?;
     let law = fingerprint(&(
-        "local-conditional-price-response-v6", &law, &price_response,
+        "local-conditional-price-response-v7", &law, &price_response,
         &price_response_unavailable, &receipt_pairs, &depth_transitions,
     ))?;
     Ok(OfficialMarkRiskEvidence {
         through: through.clone(),
         conditional_law_sha256: law,
         future_domain_evidence_sha256: fingerprint(&(
-            "local-official-mark-renewal-estimate-v1", state.working_transition_cut()?, end,
+            "local-official-mark-coverage-v2", state.working_transition_cut()?, end,
         ))?,
         market_parameters_sha256: model.market.parameters_sha256.clone(),
         tick_atoms: state.config.contract.units().tick,
         valid_from_ns: state.clock_ns,
         operating_end_ns: end,
-        variation: MarkVariation {
-            clock: MarkClock::LocalRenewalEstimate { ticks_squared_per_second: rate },
-            uncovered_mass: Interval::new(0.0, 1.0)?,
-            uncovered_review_ticks_squared: None,
-        },
         receipt_pairs,
         depth_transitions,
         price_response,
@@ -4879,7 +4885,7 @@ impl LearnerState {
         // booked in the unobserved span was not seen arriving: the trades
         // waiting for it are settled from the ledger when it next changes.
         self.execution.entry.invalidate_decision_fill_history();
-        self.execution.labels.resume_after_gap(state, &self.execution.entry)?;
+        self.execution.labels.resume_after_gap(state, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
@@ -5039,7 +5045,7 @@ impl LearnerState {
         execution.queue_removal.observe(
             before, event, after, &execution.entry, &fills, &zero_fill_terminals,
         );
-        execution.labels.observe(sequence, before, event, after, cut.as_deref(), &execution.entry)?;
+        execution.labels.observe(sequence, before, event, after, cut.as_deref(), &execution.entry, &mut execution.queue_removal.forgetting)?;
         execution.commands.observe_channel(event);
         let recent = &mut execution.decision_cuts;
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
@@ -5820,8 +5826,30 @@ impl ControlSolver {
                             && previous.active_valid_until_ns() <= evidence_until_ns
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });
-                    if !incumbent_usable {
-                        snapshot = None;
+                    // A new Value release of this model at this cut (A0
+                    // #485) when the one in force no longer applies or its
+                    // renewal is due (half its cover elapsed,
+                    // `ControlSnapshot::renewal_due`): one compatible
+                    // Model+Value whole from the continuation
+                    // `local_continuation_from_facts` just solved for `m`.
+                    // A refused construction publishes nothing new: the
+                    // incumbent stays only while it still applies (a
+                    // partial, defaulted or no longer applicable table is
+                    // never published).
+                    let renewal_due = last_snapshot.is_some_and(|previous| previous.renewal_due(now_ns));
+                    let (next, refusal) = mm_core::control::snapshot::next_publication(
+                        snapshot.take(), incumbent_usable, renewal_due,
+                        || if m.evidence_covered_by(&evidence_through) {
+                            state.control_snapshot(m, Arc::clone(continuation), constraints.clone(), evidence_through.clone())
+                        } else {
+                            Err("Unknown: the local operating evidence cut does not cover the model evidence".into())
+                        },
+                    );
+                    snapshot = next;
+                    match refusal {
+                        mm_core::control::snapshot::RefusalUpdate::Keep => {}
+                        mm_core::control::snapshot::RefusalUpdate::Clear => current.last_refusal = None,
+                        mm_core::control::snapshot::RefusalUpdate::Set(reason) => current.last_refusal = Some(reason),
                     }
                     if let Some(candidate) = snapshot.as_ref() {
                         let coverage = state.inventory_lattice(
@@ -6036,5 +6064,51 @@ mod funding_step_tests {
         assert!(calibration.group_errors(4 * C, 5, 3, &through, &history).0.is_empty());
         // A settlement the cut does not cover is no evidence.
         assert!(calibration.group_errors(4 * C, 5, 1, &mark(3), &history).0.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod operating_window_tests {
+    use super::*;
+
+    const SECOND: u64 = 1_000_000_000;
+
+    fn state_at(clock_ns: u64, model_epoch: u64) -> State {
+        let mut state = State::new(crate::engine_rig::config_with(crate::engine_rig::mandate()).unwrap()).unwrap();
+        state.position_confirmed = true;
+        state.clock_ns = clock_ns;
+        state.model_epoch = model_epoch;
+        state
+    }
+
+    fn tick(receive_ns: u64) -> Event {
+        Event::Ticker(mm_core::facts::Ticker { bid: 100, bid_quantity: 1, ask: 101, ask_quantity: 1, receive_ns })
+    }
+
+    /// The diagnostic window of #410 ends at the release boundary only (a
+    /// model install here), never inside it, and its completed values
+    /// follow their definitions: for a flat, confirmed book with no
+    /// requests and no fills, zero fills, zero maker and request rates,
+    /// zero mean capital and a zero wealth rate over exactly [start, end].
+    /// The window keeps its own counters: it does not reattribute or cut
+    /// the private calibration's labels, which live in `DecisionLabels` with
+    /// their own frozen endpoints.
+    #[test]
+    fn a_window_closes_at_the_release_boundary_and_accumulates_by_definition() {
+        let mut windows = OperatingWindows::default();
+        let (opening, inside, install) = (state_at(SECOND, 1), state_at(5 * SECOND, 1), state_at(9 * SECOND, 2));
+        windows.observe(&opening, &opening, &tick(SECOND), 1.0).unwrap();
+        assert_eq!(windows.window_start_ns, Some(SECOND));
+        windows.observe(&opening, &inside, &tick(5 * SECOND), 1.0).unwrap();
+        assert_eq!(windows.completed_count, 0, "the same release: the window stays open");
+        windows.observe(&inside, &install, &tick(9 * SECOND), 1.0).unwrap();
+        assert_eq!(windows.completed_count, 1);
+        let completed = windows.latest_completed.as_ref().unwrap();
+        assert_eq!((completed.start_ns, completed.end_ns, completed.fills), (SECOND, 9 * SECOND, 0));
+        assert_eq!((completed.maker_rate, completed.request_rate), (0.0, 0.0));
+        assert_eq!(completed.capital_mean, Some(Interval::point(0.0)));
+        assert_eq!(completed.profit_rate_x, Some(Interval::point(0.0)));
+        // The next window opens at the boundary under the new release.
+        assert_eq!(windows.window_start_ns, Some(9 * SECOND));
     }
 }

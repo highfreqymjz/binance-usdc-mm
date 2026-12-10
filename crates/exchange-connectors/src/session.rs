@@ -614,13 +614,13 @@ impl Session {
                         due_ns: due_ns.min(finished.cut_ns),
                         blocked: false,
                     });
-                    worker.submit(engine.shared_cut()?, now_ns, ingress_receive_ns, self.service_clock)?;
+                    self.submit_cut(worker, engine, now_ns, ingress_receive_ns, due_ns)?;
                     None
                 }
                 Some(finished) => Some(finished),
                 None => {
                     if !worker.busy {
-                        worker.submit(engine.shared_cut()?, now_ns, ingress_receive_ns, self.service_clock)?;
+                        self.submit_cut(worker, engine, now_ns, ingress_receive_ns, due_ns)?;
                     }
                     None
                 }
@@ -749,12 +749,41 @@ impl Session {
             && let Some(worker) = self.decision_worker.0.borrow_mut().as_mut()
             && !worker.busy
         {
-            worker.submit(engine.shared_cut()?, now_ns, ingress_receive_ns, self.service_clock)?;
+            self.submit_cut(worker, engine, now_ns, ingress_receive_ns, now_ns)?;
             if self.decision_due_ns.get().is_none() {
                 self.decision_due_ns.set(Some(now_ns));
             }
         }
         Ok(())
+    }
+    /// Submit the current state with its Core cut (`Engine::shared_cut`) to
+    /// the search. A state the writer cannot name a WAL record for is not
+    /// decided this turn: an Unknown note, never a session error.
+    fn submit_cut(
+        &self, worker: &mut DecisionWorker, engine: &Engine, now_ns: u64, ingress_receive_ns: Option<u64>, due_ns: u64,
+    ) -> Result<()> {
+        match engine.shared_cut() {
+            Ok(cut) => worker.submit(cut, now_ns, ingress_receive_ns, self.service_clock),
+            Err(reason) => {
+                self.decision_notes.borrow_mut().push(DecisionNote {
+                    sequence: engine.state().sequence,
+                    wal_sequence: engine.wal_sequence(),
+                    now_ns,
+                    trigger: None,
+                    elapsed_ns: 0,
+                    record: None,
+                    refusal: Some(format!("Unknown: no Core cut for the decision: {reason}")),
+                    superseded: false,
+                    cut_ns: now_ns,
+                    cut_to_proposal_ns: None,
+                    ingress_receive_ns,
+                    applied_at_ns: None,
+                    due_ns,
+                    blocked: false,
+                });
+                Ok(())
+            }
+        }
     }
     fn cancel_ttl_ns(engine: &Engine, config: &ModelConfig) -> Result<u64> {
         match config.cancel_ttl_ns {

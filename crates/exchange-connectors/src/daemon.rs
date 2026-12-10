@@ -585,8 +585,9 @@ pub fn validate_execution_freshness(
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
 /// - Without `recovery.light`, recovery cycles start at most once per
-///   `refresh_ms`, each sending at least
-///   `auto_recovery::minimum_queries_per_cycle` queries. With it, a light
+///   `refresh_ms`, each sending the reads of one full reconciliation cycle
+///   (`auto_recovery`: its proof wave, account, positions, orders, fills
+///   and cash). With it, a light
 ///   refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
 ///   most once per `refresh_ms`, a full cycle (without the commission read)
 ///   at most once per `full_spacing_ms` and the commission read at most
@@ -2034,13 +2035,9 @@ pub(crate) fn run_stoppable(
                         last_ingress_lag_ns = Some(ingress_lag);
                         latency.record(Stage::IngressLag, ingress_lag);
                         crate::stage_marks::begin_if_idle(ingress_lag);
-                        if let stream::Body::Ended { reason, .. } = &record.body {
-                            // The worker's reason is not otherwise retained.
-                            eprintln!(
-                                "{} connection {} ended: {reason}",
-                                record.body.kind(),
-                                record.connection,
-                            );
+                        if let stream::Body::Ended { .. } = &record.body {
+                            // The worker's reason is in the run log
+                            // (`Connections::record` above).
                             if let Some(driver) = &mut driver {
                                 driver.reset_recovery(&mut engine)?;
                             }
@@ -2386,6 +2383,9 @@ pub(crate) fn run_stoppable(
                             if let Some(hash) = &note.model_sha256 {
                                 event = event.hash(hash);
                             }
+                            for (name, value) in note.values {
+                                event = event.value(name, value);
+                            }
                             runlog.emit(event);
                         }
             };
@@ -2419,9 +2419,9 @@ pub(crate) fn run_stoppable(
                 let at = quiet.unwrap_or(engine.state().clock_ns);
                 let lifecycle_started = std::time::Instant::now();
                 let notes = lifecycle.tick(&mut engine, &mut session, at)?;
-                if lifecycle_started.elapsed().as_millis() >= 500 {
-                    eprintln!("lifecycle tick took {} ms", lifecycle_started.elapsed().as_millis());
-                }
+                // Every tick's duration goes to the operating window's
+                // distribution (no stderr, no fixed reporting threshold).
+                latency.record_since(Stage::LifecycleTick, lifecycle_started);
                 emit_lifecycle_notes(notes, &engine);
                 lifecycle.publish_status();
             }
@@ -2480,7 +2480,7 @@ pub(crate) fn run_stoppable(
                     // recorded or sent: the next turn tries again. Stopping
                     // here took the Live service down on a busy second.
                     Err(reason) if crate::driver::budget_refused(&reason) => {
-                        eprintln!("driver step deferred: {reason}");
+                        runlog.emit(Log::new(Category::Gate, Reason::DriverStepDeferred).detail(&reason));
                         None
                     }
                     other => Some(other),

@@ -32,6 +32,11 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 **持续校准监控。** 记录预热阶段、公共/自身证据覆盖、模型与快照身份、已完成证据窗口与乘子、发布年龄及逐动作拒绝原因。快照过期或模型失效时停止新增普通经济报价，仍按当前账户、订单义务、交易所规则、资金授权及独立保护判断已有挂单是否需撤销。账务、独立保护与死手开关按各自条件继续运行。
 
+## 最快相容 Binance 执行与接管
+普通 Post/Amend/Cancel（含普通经营退出时同类撤单）唯一生产执行通道迁移为长连接 USDⓈ-M ws-fapi：wss://ws-fapi.binance.com/ws-fapi/v1，order.place/order.modify/order.cancel，保持 LIMIT GTX、精确数量价格、真实 clientOrderId/modifyId（按端点支持）、durable Attempt-before-send、同一 Core 订单代际和授权。采用已有获授权密钥的官方签名；已有 Ed25519 则优先 session.logon，逐命令 timestamp/recvWindow 等必需字段仍保留；不要求新密钥，不自行变更权限。支持连接 epoch+request ID 到 attempt 的唯一关联、多请求在途/乱序、私有事实先于 ACK、拒绝/限额/未知状态分型、24h 轮换/心跳/鉴权撤销；新旧连接只有一个发送所有者，已发未决命令保留，先按身份查证而非 REST 重发。禁止普通命令自动 REST fallback 或双写。保护/Watchdog 独立可用的现有授权路径保留，不因交易 WS 故障失效。逐个审计 Binance REST 调用：实时事实优先订阅流，支持且语义等价的频繁查询优先同类 WS API（order.status、position/account/balance、book snapshot、time 等逐项核实官方方法与实际性能）；REST 仅保留无等价 WS 的规则、历史账务、核账、初始化/恢复必要资源及独立保护，不为消灭 REST 牺牲证据、权限或可靠性。UID ORDERS 共用，IP REQUEST_WEIGHT 按当前官方不同池及单/批订单重叠规则独立计账，禁止重复额度；保留实际 rateLimits 证据。若官方专用低延迟端点（如 ws-fapi-mm）有合法账户资格，仅经文档/权限核实和同口径实测后选择，不默认可用、不申请或绕过资格。
+公共行情：单合约实时 bookTicker（/public），最快正式支持且可桥接的 diff depth（当前公开 100ms）及 /market aggTrade、markPrice，私有 listenKey 流优先 TRADE_LITE 早期成交证据、ORDER_TRADE_UPDATE/ACCOUNT_UPDATE 补全订单/费用/账务。raw trade 仅当官方稳定支持该合约、身份/方向/时间/普通成交与 RPI 区分、缺口恢复及实测优势均核验后接管相应消费者；否则保留 aggTrade.nq，不将 q 或未知普通量当 FIFO 服务。两个流共存必须按原生 ID/区间统一归属、去重、晚到补证，不重复 Hawkes 计数、队列服务或价格标记，不跨不同 epoch 伪造全序，不把聚合接收时刻当撮合时刻；历史统计按流/聚合语义和执行协议身份隔离，重用有依据的父层不直接迁移 REST 延迟或减固定毫秒数。BBO 不等完整 L2；保持快盘口和深度桥接、缺口覆盖及恢复。无需独立 recorder 或研究任务。用户只读 RTT 数据（100次/方法）：ping WS/REST p50 0.79/2.28ms，time 0.81/2.22，ticker.book 1.06/1.97；不是订单单程或生效延迟。报告接收/提交/排队/决策/WAL/发送/ACK/可辨 effect/私有回报时间，分开本地与交易所时钟，禁止伪造 effect；目标机验收与授权后真实命令校准分开，不发试探单。官方依据：https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-api/trade ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public ，https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market 。
+部署前检查普通交易无 REST 发送消费者、WS 连接/鉴权/心跳/轮换与未决核账；测试只读及确定性协议 fixture，真实命令需另获授权。记录实际端点/操作、权重池、选择原因及替代/保留 REST 列表。
+
 ## 连续做市运行与放行
 
 按 [实施与验收](IMPLEMENTATION_STATUS.md) 先完成生产闭环；取消独立统计及容量前置任务。实际数据、经济与资源测量复用生产消费者和已授权事实；不启动额外 Real、探测写权限或恢复回测/Shadow。普通经营放行仍以第一阶段资格与明确批准为准，不以历史私有样本数作为发送门。
@@ -40,7 +45,11 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 值班按 [数学及高频验收](IMPLEMENTATION_STATUS.md#第二阶段授权内真实经营研究) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
 
+读数位置（只读，不是策略门）：运行日志 `operating_window` 与状态快照 `window/run`。有结构化来源的空档按最终规范 §6.3 汇总为 `{ask,bid}_r4_{no_positive_b,illegal,condition_missing,value_not_applicable,compute_budget,pending_obligation,protection}_ns`；原因只有自由文本或随遗漏截断丢失的（`decision_unknown`、`candidate_refused`、`no_candidate`、`no_review_due` 及无原因时段）计入 `_r4_unattributed_ns`，不猜测归类；各类之和等于 `{side}_empty_ns`。该侧保留的遗漏中有 `UnvaluedModel`（缺适用律或价值）时记 `{side}_gap_condition_missing_ns` 并计入条件缺失；同侧另有已估值但无正 B 的价位时以无正 B 为主原因、条件缺失为并发原因；决策最多保留 4 条遗漏，故此项为下界。「数值未分辨」和「模型未识别」是整个决策的标签，目前只按决策计数，没有按侧的来源；等 select 给出按侧、不截断的摘要后再按侧计时。有正 B 的覆盖按时间计，两组读数：`positive_b_ns`÷`authorized_ns`（及 `positive_b_observable_ns`÷`observable_authorized_ns`，分母为行情与账户事实均可用的授权时间）只计「上一次决策选中正 B 命令」到下一次决策之间的时间，挂单在簿而决策选 Keep 时不计，稳态下接近 0；`valued_quote_ns`÷`authorized_ns`（及 `valued_quote_observable_ns`）计「至少一侧订单在簿，且上一次已估值决策选了正 B 或保持现任」的时间，这才是模型选择并保持报价的覆盖。门控关闭（停机、deadman、断流等）期间两者都不计。决策计数：`decisions_positive_b`、`decisions_positive_b_proven`、`decisions_ranking_unproven`、`decisions_search_incomplete`、`decisions_model_unidentified`、`decisions_numerically_unresolved`、`decisions_no_positive_edge`、`decisions_without_live_status`。延迟分段（含排队）见 `segments` 的 `latency_*`：`latency_decision_cut_to_proposal`、`latency_ingress_to_applied_decision`、`latency_attempt_to_durable`、`latency_attempt_to_send`、`latency_send_to_ack`、`latency_refill_to_send` 等。后台发布在 Trader 线程上的耗时见 `model_lifecycle.json` 的 `timings`（读报告、安装/切换含 WAL 记账、市场记忆重建，最近值与最大值）；求解本身的墙钟/CPU 见 `learning.background.kinds.control_solve`。`mm-report.py` 的 `operating_quotes` 只汇总已关闭的窗口。
+
 主机 CPU 积分/steal、内存及磁盘分别核验；有界后台合并任务，停止非必要 profiler/日志，不能持续耗尽额度。仅在维护者批准且完成源码/数学合同后进行现场；禁止为取证强制发送。保留已有保护授权和独立 Watchdog。
+
+授权变更后的报价空窗：Trader 只用与 Core 当前授权摘要相同的 Value release 报价（`State::compatible_release`）。更换 mandate 并以新配置重启 Trader 后，到 Learner 以新授权发布新的 Model+Value release 为止，所有经济决策为 Unknown、不挂新单；保护、撤单与处置不受影响。计划授权变更时应预留一次发布耗时的无报价时段。确认恢复报价看 `model_lifecycle.json`：`published_control_sha256`（Learner 已发布）在**重启之后**变为新值，且 `control_sha256`（Trader 已安装）与之相同、`phase` 为 `active`；只看到前者更新说明发布尚未安装。安装不检查授权摘要，重启前旧授权下的发布也可能被安装并显示 `active`，因此还要确认运行日志 `decisions_unknown` 不再增长、拒绝原因中不再出现 "solved under another authorization"。
 
 ## 交易限制恢复
 
@@ -149,6 +158,37 @@ exchange-connectors --venue binance --environment "$ENVIRONMENT" --symbol "$SYMB
 WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最早可恢复切面。
 
 报告列出两处 WAL 链与核账身份、期间去重成交、交易所标记的 Maker 名义额、10⁻¹⁸ 结算单位的精确交易现金变化及其重算、已入账成交费用与 Funding、其他交易现金、外部资本流计数和净额、决策数与带命令的决策数。报告生成时核对请求合约和检查点的适配器绑定。费用和 Funding 使用实际入账金额。
+
+## 部署前目标机实测清单（#408 第一阶段第 3 条）
+
+这里只写测量方法和判据。测量本身需要维护者批准后才能进行，批准前不登录目标机、不启动实例。测量只用现有 Trader、运行日志、状态快照和 `mm-report.py` 的读数，不另建采集服务。如果测量需要普通经营在簿，也属于真实经营，必须事先另获授权；没有授权时只能在 Wait/保护状态下测，而这种结果不能作为性能 PASS（最终规范 §8：不得以大量 Wait/Unknown 冒充性能）。每项结果都绑定源码 SHA、构建、配置、Model/Value 发布身份和 WAL 水位；缺任何一项就记 NotVerified。
+
+**采样范围。** 同一实例上连续运行，覆盖以下全部：
+- 至少一个交易所实际 Funding 周期（以合约当前 `fundingIntervalHours` 为准），并包含一次结算；
+- 至少一次后台 Model+Value 发布及其安装；
+- 活跃时段和清淡时段。
+
+延迟分位数只在样本足够时报告：P99 至少要有约 100 个样本（尾部才有 1 个点），报告时同时给出样本数和 `quantiles_are_bucket_upper_bounds` 标记。样本不足时写「样本不足」，不报 PASS。
+
+**perf 约束（2 vCPU 突发型主机）。** 只做短时采样：每次都加 `timeout`，比如 `timeout 30 perf record -F 99 -g -p <pid>`。不在目标机上运行 `perf report`，数据拷回本机分析。每次采样结束后，以及每次 ssh 断开后，都要运行 `pgrep -x perf`，确认没有残留 perf 进程，有就先停掉再继续。perf 会消耗 CPU 积分，采样之间留间隔，并同时观察 `host_cpu_steal_ticks`。
+
+| 测量 | 读数（运行日志 `operating_window` 和 `latency_*` 记录 / 状态快照 `window`、`run`、`segments` / `mm-report.py`） | 判据 |
+|---|---|---|
+| committed cut→Diff P99（含排队） | `latency_decision_cut_to_proposal`（含工作线程排队与编码）；对照 `latency_ingress_to_applied_decision`、`latency_decision_due_to_proposal` | P99 ≤ 5 ms（规范 §7 SLO），同时给出样本数；只统计已估值决策窗口，`decisions_unknown` 占多数的窗口不算 |
+| 纯计算 | `latency_decision_compute`；`scan_elapsed_ns` | 单独报告，不和排队混在一起 |
+| WAL | `latency_attempt_to_durable`、`core_fsyncs`；`mm-report.py` 的 `storage.core_wal_bytes` | 报告 P99 和每窗口 fsync 次数；WAL 增长在磁盘余量与回收之内 |
+| 发送/生效 | `latency_attempt_to_send`、`latency_send_to_ack`、`latency_send_to_first_fill`、`latency_refill_to_send`、`latency_refill_to_resting` | 报告分位数；ACK 不等于 effect，生效时刻不可直接观测，只报 ACK |
+| 资源峰值 | `rss_window_peak_bytes`、`memory_available_bytes`、`psi_memory_*`、`psi_cpu_some_us`、`host_cpu_steal_ticks`/`host_cpu_total_ticks`、`process_cpu_ns`、`event_thread_cpu_ns`；`mm-deploy.sh status` 的 cgroup CPU/内存 | 没有 OOM 或 cgroup 上限事件；报告 steal 份额，steal 持续偏高时停止测量，以免耗尽积分 |
+| 后台发布耗时 | `model_lifecycle.json`：`learning.background.kinds.control_solve`（`last_wall_ns`、`last_cpu_ns`、`stopped_units`、`deferred`）、`learning.reference`（`renewals_started`、`minimum_renewal_lead_ns`、`maximum_renewal_pass_ns`、`handovers_after_end`、`unserved_total_ns`）、`timings`（Trader 线程上读报告、安装、重建记忆的耗时） | `handovers_after_end` 为 0，或者给出原因；报告求解墙钟时间和它占发布期限的比例 |
+| 每次换模型的完整求解成本 | `control_solve.last_cpu_ns`；`timings.control_encoded_last_bytes`/`control_encoded_maximum_bytes`（快照编码大小）；每次安装的运行日志 `wal_bytes`（WAL 增长；`mm-report.py` 的 `control_renewals`），以及每次求解的 `solve_wall_ns`/`solve_cpu_ns`；`timings.consume_last_ns` | 逐次列出 CPU、编码大小、WAL 增长；WAL 增长率乘以运行时长要在磁盘预算之内 |
+| 控制快照续发（#749） | 续发由 `ControlSnapshot::renewal_due` 触发：已过去当前覆盖期的一半。各次续发共用同一个覆盖终点时，续发点依次落在发布窗口的 1/2、3/4、7/8……，每个窗口大约有 log2(窗口长度 / 单次求解墙钟时间) 次完整求解和发布；例如 8 小时窗口、单次求解约 1.8 s 时约 14 次。读数：`model_lifecycle.json` 的 `learning.reference`（`renewals_started`、`last_renewal_lead_ns`、`minimum_renewal_lead_ns`、`last_renewal_pass_ns`、`maximum_renewal_pass_ns`、`handovers`、`handovers_after_end`、`last_handover_margin_ns`、`minimum_handover_margin_ns`、`unserved_episodes`、`unserved_total_ns`、`longest_unserved_ns`）；`learning.background.kinds.control_solve`（`last_wall_ns`、`last_cpu_ns`）；`timings.control_encoded_last_bytes`/`control_encoded_maximum_bytes`；续发前后 `storage.core_wal_bytes` 的差值；运行日志 `{side}_gap_control_expired_ns`、`{side}_gap_control_missing_ns` | 列出每个窗口实际的续发次数，并和 log2 估计对照；逐次列出求解耗时、CPU、编码大小、WAL 增长；窗口终点的报价空档用 `longest_unserved_ns` 和 `gap_control_expired_ns` 衡量，`handovers_after_end` 应为 0。逐次记录：每装一次控制快照，运行日志写一条 `model_lifecycle` 记录，带 `install_ns`、`wal_sequence`、`wal_bytes`（这次安装追加的 WAL 字节数）、`control_encoded_bytes`、`control_cut_age_ns`、`control_cover_left_ns`；`mm-report.py` 的 `control_renewals` 逐次列出并汇总（`wal_bytes_total`/`wal_bytes_max`、求解墙钟与 CPU）。每次后台控制求解结束，运行日志另写一条 `model_lifecycle` 记录，带 `solves_completed`、`solves_stopped`、`solve_wall_ns`、`solve_cpu_ns`（两次记录之间的累计差，通常就是一次求解）。逐次读数已齐全；每次安装另需记录 `LocalContinuation.solve_bytes_per_state`（b_state），由 #779 发布，合并后接入运行日志。`core_wal_bytes` 前后差值可作为交叉核对 |
+| 价格带参数（#767） | 在目标机上（批准后进行，不从本机访问交易所）运行只读的 `query instruments`（见「首次连接 / 1. 公开市场事实」），记下 SOLUSDC `PERCENT_PRICE` 的 `multiplierUp`、`multiplierDown`、`multiplierDecimal`，对照实例配置 `core.contract.price_band`（`multiplier_up`、`multiplier_down`、`multiplier_decimals`）。运行时，Trader 每次读取交易所规则都会核对（`instrument.rs`），不一致时拒绝并报 "Binance PERCENT_PRICE differs from the bound price band"。价带边界的触碰频率要和 `price_band_gate.maximum_mark_age_ms`（Mark 年龄上限）一起看，分两类统计：本地闸门挡下的报价，看决策遗漏与拒绝原因中的 "quote outside the venue price band around the official mark" 和 "official mark too old for the price band"（计入 `scan_plans_refused`）；交易所拒绝的挂单，看 `operating-report` 命令行回执里的 -4016（高于上限）和 -4024（低于下限） | 三个值逐位相同，运行日志里不出现上面那句拒绝。被拒挂单占比 = 交易所以 -4016/-4024 拒绝的 Post 与 Amend 数 ÷ 已发送的 Post 与 Amend 数，同时报告本地闸门挡下的计划数。占比持续偏高，说明 Mark 年龄上限或报价距离与价带冲突，需交维护者决定，不在本地放宽。#767 已删除无来源的价格带安全余量；交易所调整参数后，要按新值重新核账配置 |
+| 约化成本与误差 | 已安装发布的 `ReductionSummary`（`ReleasedTable::reduction_summary`）：`model_lifecycle.json` 的 `release_reduction`（每装一个控制快照读一次）、运行日志 `operating_window` diagnostic 的 `release_reduction`、`mm-report.py` 的 `release_reduction.readings[]`。字段：`pieces`、`reduced_pieces`、`fast_rows`、`slow_rows`、`nonzeros_before`、`nonzeros_after`（填充）、`structural_error_max`（USDC）、`unreduced_work_estimate`、`reduced_work_estimate`、`actual_solve_work`、`refusals`（按原因计数）；mm-report 另给 `reduced_work_share`。数值反例见 value.rs 测试 | 约化只在实测有资源净收益、且原方程误差在预算内时启用：`reduced_work_share` < 1，`structural_error_max` 在动作分辨率预算内；`refusals` 逐类报告（例如 `CheaperUnreduced`、`NotEconomic` 说明不约化更省） |
+| 直接枚举成本 | `scan_plans_domain`、`scan_plans_visited`、`scan_plans_refused`（其中被请求额度拒绝的计入 `scan_plans_quota_refused`，按计划计数、不分侧，只有实时决策有）、`scan_budget_ended`、`scan_elapsed_ns`、`scan_quantities_valued`、`scan_prices_uncovered` | 每个计划的成本 = `scan_elapsed_ns / scan_plans_visited`；`scan_budget_ended` 与 `prices_uncovered` 都要报告；只有枚举实测成为瓶颈时才考虑剪枝 |
+| #752 参考策略提案权重退回 | 已安装发布的 `ProposalWeights`（`ReleasedTable::proposal_weights`，字段 `bands`、`fallback_bands`、`occupancy_error`）：`model_lifecycle.json` 的 `release_proposal_weights`、`operating_window` diagnostic 的 `release_proposal_weights`、`mm-report.py` 的 `release_reduction.readings[].proposal_weights` 与 `proposal_fallback_share`；为空表示该发布没有计算权重 | 报告退回比例 `fallback_bands / bands` 和 `occupancy_error`；退回比例偏高说明到达流量权重不可用，需交 A2 处理 |
+| 正机会可估覆盖 | `valued_quote_ns`、`valued_quote_observable_ns`、`positive_b_ns`、`positive_b_observable_ns`、`authorized_ns`、`observable_authorized_ns`、`decisions_positive_b`、`decisions_positive_b_proven`；`mm-report.py` 的 `operating_quotes` | 两个分母（授权时间、可观测时间）都报告；只做记录，不设固定在簿率门 |
+| 八类无报价原因分布 | `{ask,bid}_r4_*_ns`（含 `unattributed`）、`{side}_gap_*_ns`；`operating_quotes.sides.*.classes_sum_to_empty` | 各类之和等于空档时间；`unattributed` 占比偏高说明结构化原因字段缺失，需交 A3/A0 补上 |
+| 请求窗口基线（#750：driver 每轮用 `open_exclusive_windows` 补齐基线） | 状态快照 `requests`（`ready`、各维度的 `last_window_used`、`peak_window_used`、`blocked_until_ms`、`throttle_streak`）；运行日志中 `RequestExclusiveWindows` 被拒的故障记录；Unknown 原因 "request windows unavailable" 的次数 | `ready` 一直为真；没有 exclusive 窗口被拒；Unknown 原因里不出现 "request windows unavailable"；`{side}_gap_request_cooldown_ns` 能由真实限频解释 |
 
 ## 新实例一次性部署清单（新实例、新 WAL）
 

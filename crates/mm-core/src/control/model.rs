@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, ServiceConditio
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 48;
+pub const MODEL_SCHEMA_VERSION: u32 = 49;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -771,22 +771,29 @@ impl FeeResidualLaw {
     }
 }
 
-/// The private residual δ of the reference (mid) change carried by own
-/// filled lots, per side (own bids, own asks), in ticks per filled lot
-/// (final design §12): the shrunk block mean of matured decision labels'
-/// realized change minus the frozen base forecast E[F·ΔM]/E[F]. The event
-/// value is diagnostic until a parameter is fitted against the full frozen
-/// exposure response under the joint event law.
+/// The private conditional price response of own fills (final design §3
+/// price, §6.3): θ per side (0 own bids, 1 own asks), 1/(lot·tick), of the
+/// support-preserving exponential tilt the event law applies to each
+/// event's joint mark law, p_θ(m) ∝ p(m)·exp(θ_b f_b ΔM + θ_a f_a ΔM) with
+/// f_s the own lots the mark fills on side s and ΔM its mid change in
+/// ticks (`control::forecast::tilt_fill_marks`). The event's rate is not
+/// changed and no separate return term exists: the tilted marks carry the
+/// price change, so nothing is added to the public drift. Fitted at the
+/// window level against matured private labels and their frozen exposure
+/// response; zero (the public law) unless that fit is identified.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillPriceResidualLaw {
-    pub ticks: [f64; 2],
-    /// Independent blocks of overlapping labels behind each side.
-    pub blocks: [u64; 2],
+    pub tilt: [f64; 2],
+    /// Matured window labels of each side behind the fit.
+    pub labels: [u64; 2],
+    /// The hierarchical fit is identified (module `price_tilt` of the
+    /// Learner); without it `tilt` is zero.
+    pub identified: bool,
 }
 
 impl FillPriceResidualLaw {
-    pub const ZERO: Self = Self { ticks: [0.0; 2], blocks: [0; 2] };
+    pub const ZERO: Self = Self { tilt: [0.0; 2], labels: [0; 2], identified: false };
 
     fn no_observations() -> Self {
         Self::ZERO
@@ -797,13 +804,14 @@ impl FillPriceResidualLaw {
     }
 
     pub fn validate(&self) -> Result<()> {
-        for side in 0..2 {
-            if !self.ticks[side].is_finite() {
-                return Err("fill price residual is not finite".into());
-            }
-            if self.blocks[side] == 0 && self.ticks[side] != 0.0 {
-                return Err("fill price residual exists without matured label blocks".into());
-            }
+        if self.tilt.iter().any(|value| !value.is_finite()) {
+            return Err("fill price tilt is not finite".into());
+        }
+        if !self.identified && self.tilt != [0.0; 2] {
+            return Err("fill price tilt exists without an identified fit".into());
+        }
+        if self.identified && self.labels.contains(&0) {
+            return Err("fill price tilt is identified without labels of both sides".into());
         }
         Ok(())
     }
@@ -909,8 +917,9 @@ pub struct ExecutionLaw {
     /// (Unknown) until the public depth has covered exposure.
     #[serde(deserialize_with = "Option::deserialize")]
     pub queue_removal: Option<QueueRemovalLaw>,
-    /// Private residual of the fill-conditional price change; zero without
-    /// matured labels: the public conditional response alone (the base law).
+    /// The private tilt of the fill-conditional price response; zero
+    /// unless identified: the public conditional response alone (the base
+    /// law).
     #[serde(default = "FillPriceResidualLaw::no_observations", skip_serializing_if = "FillPriceResidualLaw::is_zero")]
     pub price_residual: FillPriceResidualLaw,
     /// Matured private fee feedback, applied around the current official
@@ -1639,5 +1648,232 @@ impl Model {
     }
     pub fn model_time(&self, at_ns: u64) -> Result<f64> {
         self.market.model_time(at_ns)
+    }
+}
+
+/// Test support only (`cfg(test)` here, the `test-fixtures` feature for the
+/// dev-dependencies of other crates; never a production path): the smallest
+/// model that passes `Model::validate`. Its market law has the two
+/// aggressor channels with no excitation and an intercept baseline, its
+/// execution law no evidence beyond the cut (every learned component
+/// Unknown), and its support every spread and Mark. Callers adjust the
+/// public fields they test. Kept in step with `Model` by its owner (A6).
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Model {
+    pub fn test_minimal(contract_sha256: String, time_origin_ns: u64, expires_ns: u64, through: Watermark) -> Result<Self> {
+        use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
+        let channel = |kind| Channel {
+            kind, cap: 1.0, weights: vec![0.0], mark_scale: 1.0,
+            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0 },
+        };
+        let parameters = Parameters {
+            beta: vec![1.0],
+            excitation: vec![vec![vec![0.0]; 2]; 2],
+            channels: vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)],
+        };
+        let parameters_sha256 = crate::joint::controller::fingerprint(&parameters)?;
+        let market = MarketLaw {
+            time_origin_ns,
+            instrument: "TEST".into(),
+            conditional_exposure: ConditionalExposureEvidence::empty(parameters_sha256.clone(), through.clone()),
+            parameters,
+            parameters_sha256,
+            features: vec![MarketFeature::Intercept],
+            trained_through: through.clone(),
+            qualification: None,
+            memory_initialization: None,
+            memory_initialization_bound: None,
+        };
+        let execution = ExecutionLaw {
+            service: ConditionalServiceLaw::default(),
+            queue_removal: None,
+            price_residual: FillPriceResidualLaw::ZERO,
+            fee_residual: FeeResidualLaw::ZERO,
+            confirmation_latency: None,
+            disposal_depth: None,
+            touch_depth: None,
+            report_delay: None,
+            evidence: ExecutionEvidence {
+                attempts: 0, fills: 0, partial_fills: 0, cancels: 0, rejections: 0,
+                exposure_seconds: 0.0, touch_shifts: [0; 2], touch_shift_up: [0; 2],
+                touch_shift_marks: Vec::new(), touch_shift_unresolved: 0,
+                touch_exposure_seconds: 0.0, tracked_orders: 0, through: through.clone(),
+            },
+        };
+        let support = MarketSupport {
+            minimum_spread_ticks: 1,
+            maximum_spread_ticks: i64::MAX / 2,
+            minimum_mark_ticks: 1,
+            maximum_mark_ticks: i64::MAX / 2,
+            maximum_market_age_ns: u64::MAX,
+            maximum_order_lots: i64::MAX / 2,
+            maximum_inventory_lots: i64::MAX / 2,
+        };
+        let model = Self::new(contract_sha256, market, execution, support, expires_ns, through);
+        model.validate()?;
+        Ok(model)
+    }
+}
+
+/// Test support only, like `Model::test_minimal`: a model with every law
+/// the kernel needs to build non-flat rows (#406 rig, the end-to-end
+/// counterexamples). Every number below is a test fixture constant, not a
+/// production parameter and not a market estimate. It is shaped after the
+/// final design §8 positive-opportunity example: one-lot prints on both
+/// sides at one per second each, no excitation and no adverse price
+/// response (the companion `PriceResponse::test_quoting`), commands
+/// answered within 50 ms, so a quote inside or at a two-tick spread earns
+/// the half spread on a fill. The trade mark laws have one bin of one lot
+/// and no geometric tail (tail probability 0) so the aligned prints cover
+/// their whole mass; that is a fixture setting, not a production rule.
+/// The cut the caller forms must track the touch (a covered book) for
+/// quotes at the best; the disposal depth law is absent (disposal then
+/// prices at the tracked touch).
+///
+/// Derivation that a positive-B Post is reachable (read from the code, not
+/// run: the maintainer allows `cargo check` only), with the rig's cut of
+/// zero inventory, a covered book of about 5 lots at a two-tick spread,
+/// the Official-Mark evidence holding `PriceResponse::test_quoting` with
+/// no unavailability, a `maximum_seconds` of at least the evidence's
+/// operating span (`OfficialMarkRiskEvidence::validate`: the response must
+/// cover `(operating_end_ns − valid_from_ns)/1e9`), and nonempty receipt
+/// pairs (each with its closing BBO and positive coverage), and a fee and
+/// μ under which half a spread
+/// per fill is worth more than its fee and risk:
+/// 1. `ProductionLaw::from_model`: `built_through` covers the exposure cut
+///    (both are `through`); `condition::build_evidence_rows` gets one
+///    complete stay of 1000 s, so the coarse partition's one leaf has
+///    exposure and a `ConditionRow::Built`; empty `events` keep the
+///    multiplier 1. The price response's `market_parameters_sha256` is
+///    this law's. Both channels are aggressor channels. The command phase
+///    laws form (`PhaseLaw::of`: shares known, rejection and termination
+///    0, the last point resolves all, so no tail bound is needed).
+///    `ShiftLaw::of` has covered touch exposure (1000 s), no unresolved
+///    frame and four whole-tick marks; `MarkUpdateLaw::of` reads the
+///    rig's receipt pairs.
+/// 2. `ProductionLaw::predict` at the cut and its successors:
+///    queue removals and levels use `queue_removal` (positive level and
+///    lot seconds) on the tracked touch; the Mark coordinate is present
+///    (rig); `trades`: λ⁰ = 2·σ(0) = 1/s per channel, the one-lot bin has
+///    all the mark mass (tail 0), `aligned_trade_shares(channel, 1)`
+///    returns the one aligned mark with no unresolved share, ordinary 1
+///    lot, the touch unchanged, so the trade row resolves; the own
+///    order's service uses `allocation_probability` (public base p = 1
+///    without a private row); `shifts` uses the four marks, including the
+///    one-side-away marks a vacated best needs, with `touch_depth`
+///    (5 lots, both sides and directions) for the new level; `commands`
+///    uses the phase laws for the Post in flight; `reports` uses
+///    `report_delay` (immediate) for own fills.
+/// 3. Stage and value: a Post at or inside the spread is installed at its
+///    effect (`market_events::installation`: inside the spread nothing is
+///    ahead; at the best the tracked touch lots are ahead), filled by
+///    one-lot prints at 1/s after the queue ahead is served, earning half
+///    the spread less the fee, with no mean price jump (the response has
+///    zero jumps) and no excitation; the inventory then reverts through the
+///    same laws. Against Keep (no order), A(Post) is the discounted half
+///    spread less fees and risk, positive under the rig's fee and μ, and
+///    ε_num is the solver's arithmetic error, so B = A − ε_num > 0.
+/// Where the rig's cut or configuration departs from these conditions, the
+/// step named above is where the row turns Unknown.
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Model {
+    pub fn test_quoting(
+        contract_sha256: String, time_origin_ns: u64, expires_ns: u64, through: Watermark, tick_atoms: i64, lot_atoms: i64,
+    ) -> Result<Self> {
+        use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
+        if tick_atoms <= 0 || lot_atoms <= 0 {
+            return Err("fixture units must be positive".into());
+        }
+        let mut model = Self::test_minimal(contract_sha256, time_origin_ns, expires_ns, through.clone())?;
+        // One-lot prints, no tail; baseline cap 2/s gives λ = 2·σ(0) = 1/s.
+        let channel = |kind| Channel {
+            kind, cap: 2.0, weights: vec![0.0], mark_scale: 1.0,
+            marks: MarkLaw {
+                bins: vec![MarkBin { lower: 1, upper: 1, offset: 0, probability: 1.0 }],
+                tail_start: 2, tail_probability: 0.0, tail_success: 0.5, tail_offset: 0,
+            },
+        };
+        model.market.parameters.channels = vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)];
+        model.market.parameters_sha256 = crate::joint::controller::fingerprint(&model.market.parameters)?;
+        // 1000 covered seconds at the empty memory.
+        model.market.conditional_exposure = ConditionalExposureEvidence {
+            parameters_sha256: model.market.parameters_sha256.clone(),
+            through: through.clone(),
+            covered_seconds: 1000.0,
+            complete: true,
+            points: vec![ConditionExposurePoint {
+                memory: vec![vec![0.0]; 2], features: vec![1.0], seconds: 1000.0, events: Vec::new(),
+            }],
+        };
+        // Every command answered: half by 10 ms, all by 50 ms; no refusal.
+        let points = vec![
+            ConfirmationLatencyPoint { seconds: 0.01, point: 0.5, mean_seconds: 0.005, variance: 0.0 },
+            ConfirmationLatencyPoint { seconds: 0.05, point: 1.0, mean_seconds: 0.03, variance: 0.0 },
+        ];
+        let basis = CommandLawBasis {
+            source: CommandLawSource::CalibratedChannelResponseClock,
+            channel_samples: 10, own_samples: 10, hazard_ratio: 1.0, local_samples: 0,
+            outcome_share_known: true, rejection_share: Some(0.0), termination_share: Some(0.0),
+            rejection_source: ShareSource::OwnAnswers,
+        };
+        model.execution.confirmation_latency = Some(ConfirmationLatencyLaw {
+            operations: [points.clone(), points.clone(), points.clone()],
+            answered: [points.clone(), points.clone(), points],
+            basis: [basis.clone(), basis.clone(), basis],
+            ..ConfirmationLatencyLaw::default()
+        });
+        // External lots leave the best at 0.01/lot/s and join at 0.01 lot/s.
+        model.execution.queue_removal = Some(QueueRemovalLaw {
+            per_lot_second: [0.01; 2],
+            ahead_odds: 1.0,
+            evidence: QueueRemovalEvidence {
+                entry_cohorts: std::sync::Arc::from(Vec::new()),
+                removed_lots: [10.0; 2], lot_seconds: [1000.0; 2],
+                added_lots: [10.0; 2], level_seconds: [1000.0; 2],
+                depth: Vec::new(),
+                reached_generations: 0, unreached_generations: 0, informative_generations: 0,
+                odds_score: 0.0, odds_information: 0.0,
+                information: CalibrationInformation {
+                    prior_information: 0.0, prior_vector: 0.0, information: 0.0, vector: 0.0,
+                    forgetting_per_second: 0.0, labels: 0,
+                },
+            },
+        });
+        // A new best level holds 5 external lots.
+        let five = || vec![(5_u64, 1.0)];
+        model.execution.touch_depth = Some(TouchDepthLaw {
+            lot_atoms,
+            after_shift: [[five(), five()], [five(), five()]],
+            observations: [[10; 2]; 2],
+        });
+        // Own fills are reported with their print.
+        model.execution.report_delay = Some(ReportDelayLaw { reports: 10, immediate: 10, delayed_seconds: 0.0 });
+        // Touch shifts over 1000 s: either side one tick away or back.
+        model.execution.evidence.touch_exposure_seconds = 1000.0;
+        model.execution.evidence.touch_shifts = [2, 2];
+        model.execution.evidence.touch_shift_up = [1, 1];
+        model.execution.evidence.touch_shift_marks = vec![
+            ([-tick_atoms, 0], 1), ([0, -tick_atoms], 1), ([0, tick_atoms], 1), ([tick_atoms, 0], 1),
+        ];
+        model.execution.evidence.touch_shift_marks.sort();
+        model.validate()?;
+        Ok(model)
+    }
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+
+    /// The minimal model validates and has an identity.
+    #[test]
+    fn the_minimal_model_validates() {
+        let through = Watermark { sequence: 1, chain_sha256: "0".repeat(64) };
+        let model = Model::test_minimal("a".repeat(64), 1_000, 2_000_000_000, through.clone()).unwrap();
+        model.validate().unwrap();
+        assert!(is_sha256(&model.sha256().unwrap()));
+        let quoting = Model::test_quoting("a".repeat(64), 1_000, 2_000_000_000, through, 10, 1_000).unwrap();
+        quoting.validate().unwrap();
+        assert!(quoting.execution.confirmation_latency.is_some() && quoting.execution.touch_depth.is_some());
     }
 }

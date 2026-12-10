@@ -13,7 +13,7 @@
 //!
 //! | §1 signature | Rust item | Owner |
 //! |---|---|---|
-//! | `CoreCut → (MarketCondition, QueueBelief, Obligations, LegalDomain)` | `select::ControlInputs` (the committed cut) → `pipeline::StageCut` (`obligations`: `kernel::joint_fill::State` from `pipeline::core_cut_state`, whose `market` is the condition leaf of `condition::ConditionLeaves` via `pipeline::cut_condition`; `belief`: the weighted joint support of the Trader's QueueBelief and PhaseBelief over `Order::ahead` and `ModelState::phase`, shared by every plan) and `reference::Domain` (legal domain: quote sides, gross inventory, covered depth) | A0 / A6 / A3 |
+//! | `CoreCut → (MarketCondition, QueueBelief, Obligations, LegalDomain)` | `select::ControlInputs` (the committed cut) → `pipeline::StageCut` (`obligations`: `kernel::joint_fill::State` from `pipeline::core_cut_state`, whose `market` is the condition leaf of `condition::ConditionLeaves` via `pipeline::cut_condition`; `belief`: the weighted joint support, over `Order::ahead` and `ModelState::phase`, of the Core's FIFO `execution::QueueBelief` of each working order and the answer-phase posterior of each command in flight given no answer by its age (`kernel::phases::PhaseLaw::unanswered_posterior`), shared by every plan) and `reference::Domain` (legal domain: quote sides, gross inventory, covered depth) | A0 / A6 / A3 |
 //! | `predict(condition, event) → rate + joint_mark_law + successor_rule` | `kernel::generator::EventLaw::predict` → `PredictedEvent { rate, marks }`; production law `kernel::market_events::ProductionLaw::from_model` | A1 (A6 primitives) |
 //! | `stage(cut, legal_plan) → (post_decision_belief, immediate_model_reward)` | `pipeline::StageCut::stage` → `pipeline::Staged { states, immediate, error }` | A0 |
 //! | `project(post_decision_belief, release) → sparse weights + applicability` | `kernel::generator::Representatives::project` → `Projection`; read by `publication::ReleasedReader::read` | A1 / A2 |
@@ -21,14 +21,17 @@
 //! | `evaluate(L, b, calendar, terminal) → centered V + span_error + time-strip` | `value::evaluate(&Segment)` → `CenteredValues`; terminal `release::settle_until_flat`, calendar `value::CalendarJump`; publication `publication::refine` → `ReleasedTable` | A2 / A5 |
 //! | `enumerate(legal_domain, coverage) → joint plans` | `reference::for_each_candidate` | A3 |
 //! | `score(plan, cut, release) → advantage + numerical error + coverage` | `decide::decide` → `Selection` of `Valued { advantage, error }` (B = A − ε_num); rewards scored by `reward::OperatingConstraints::score` | A3 / A5 |
-//! | `freeze_prediction(exposure, release) → labels; mature(real_facts) → update` | `forecast::step_forecast` (through `engine::State::decision_fill_forecasts`); maturation in the Learner's `PrivateCalibration` | A6 |
+//! | `freeze_prediction(exposure, release) → labels; mature(real_facts) → update` | `forecast::step_forecast` (through `engine::State::decision_fill_forecasts`); labels opened and matured by the Learner's `DecisionLabels::decision` (`exchange-connectors` `model_lifecycle/learner/private_calibration.rs`, fed each committed `DecisionRecord` with its decision cut) | A6 |
 //!
 //! # Units
 //!
 //! - Money: USDC as `f64` in the model (`reward::ValueVector`: profit,
 //!   running risk, resources), integer atoms in the ledger. A reward is
-//!   scored once by the release's `OperatingConstraints` (μ USDC⁻¹ on the
-//!   risk, ν per request and per USDC·s of capital).
+//!   scored once by the release's `OperatingConstraints`: μ in USDC⁻¹ on
+//!   the running risk (USDC²), ν in USDC per request on the request count
+//!   and in USDC per USDC·s, i.e. s⁻¹, on capital-seconds, so that μR and
+//!   νᵀc are USDC (owner-authorized `risk_preference`, `request_price`,
+//!   `capital_seconds_price`).
 //! - Quantity: signed lots (`u` base asset per lot, `Contract::units`).
 //! - Price: order prices in ticks; BBO and Official Mark in native price
 //!   atoms. The economic price X is the BBO mid kept at half-atom
@@ -51,13 +54,15 @@
 //!
 //! # Epochs (§6.2)
 //!
-//! Core (a committed WAL record and the state formed after it), Model
-//! (`State::model_epoch`, `Model::sha256`) and Value (`ControlSnapshot`
-//! digest, its evidence watermark and authorization) are traced by
-//! `snapshot::EpochTrace` on every `engine::DecisionRecord` and by its
-//! `DecisionCertificate::core_cut` on every command the decision prepares.
-//! A decision reads one compatible Model+Value release
-//! (`engine::State::compatible_release`) of one immutable state.
+//! Core (a committed WAL record and the state formed after it), Model (the
+//! WAL record that installed it, `State::model_install`, and
+//! `Model::sha256`) and Value (`ControlSnapshot` digest, its evidence
+//! watermark and the authorization, checked equal to the Core's at the
+//! decision) are traced, self-contained, by `snapshot::EpochTrace` on every
+//! `engine::DecisionRecord`, and by its `DecisionCertificate::core_cut` on
+//! every command the decision prepares. A decision reads one compatible
+//! Model+Value release (`engine::State::compatible_release`) of one
+//! immutable state, once.
 pub mod condition;
 pub(crate) mod decide;
 pub(crate) mod forecast;
@@ -68,6 +73,8 @@ pub mod kernel;
 pub mod mark_risk;
 pub(crate) mod pipeline;
 pub(crate) mod publication;
+/// The release readings the run log and status read (A4).
+pub use publication::{ProposalWeights, ReductionSummary, ReleasedRowValue};
 pub(crate) mod reference;
 pub(crate) mod release;
 pub mod market;

@@ -107,6 +107,121 @@ def operational_summary(events):
     return totals
 
 
+R4_CLASSES = ("no_positive_b", "illegal", "condition_missing", "value_not_applicable",
+              "compute_budget", "pending_obligation", "protection", "unattributed")
+LIVE_STATUS = ("decisions", "decisions_positive_b", "decisions_positive_b_proven",
+               "decisions_ranking_unproven", "decisions_search_incomplete",
+               "decisions_model_unidentified", "decisions_numerically_unresolved",
+               "decisions_no_positive_edge", "decisions_without_live_status")
+
+
+def operating_quote_summary(events):
+    """Sum the closed operating windows (the open one is not in the run log yet):
+    authorized and observable time, the time a positive B decision was in force,
+    per-side resting and empty time, the empty time by final-design 6.3 class
+    with a structured cause, and the decisions' live status. Records only; a
+    share with a zero denominator is None, not a pass."""
+    totals = {"windows": 0, "authorized_ns": 0, "observable_authorized_ns": 0,
+              "positive_b_ns": 0, "positive_b_observable_ns": 0,
+              "valued_quote_ns": 0, "valued_quote_observable_ns": 0}
+    sides = {side: dict.fromkeys(("resting_ns", "empty_ns") + R4_CLASSES, 0) for side in ("ask", "bid")}
+    status = dict.fromkeys(LIVE_STATUS, 0)
+    for event in events:
+        values = event.get("values")
+        if event.get("reason") != "operating_window" or not isinstance(values, dict):
+            continue
+        totals["windows"] += 1
+        for name in ("authorized_ns", "observable_authorized_ns", "positive_b_ns", "positive_b_observable_ns",
+                     "valued_quote_ns", "valued_quote_observable_ns"):
+            totals[name] += int(values.get(name, 0) or 0)
+        for side, fields in sides.items():
+            fields["resting_ns"] += int(values.get(side + "_resting_ns", 0) or 0)
+            fields["empty_ns"] += int(values.get(side + "_empty_ns", 0) or 0)
+            for name in R4_CLASSES:
+                fields[name] += int(values.get("%s_r4_%s_ns" % (side, name), 0) or 0)
+        for name in LIVE_STATUS:
+            status[name] += int(values.get(name, 0) or 0)
+    authorized = totals["authorized_ns"]
+    for fields in sides.values():
+        fields["resting_share_of_authorized"] = fields["resting_ns"] / authorized if authorized > 0 else None
+        fields["classes_sum_to_empty"] = sum(fields[name] for name in R4_CLASSES) == fields["empty_ns"]
+    # 6.3 coverage is time-weighted; the decision count follows market activity.
+    totals["positive_b_share_of_authorized"] = (totals["positive_b_ns"] / authorized
+                                                if authorized > 0 else None)
+    totals["valued_quote_share_of_authorized"] = (totals["valued_quote_ns"] / authorized
+                                                  if authorized > 0 else None)
+    observable = totals["observable_authorized_ns"]
+    totals["positive_b_share_of_observable"] = (totals["positive_b_observable_ns"] / observable
+                                                if observable > 0 else None)
+    totals["valued_quote_share_of_observable"] = (totals["valued_quote_observable_ns"] / observable
+                                                  if observable > 0 else None)
+    return {**totals, "sides": sides, "live_status": status}
+
+
+def release_reduction_summary(events):
+    """The reduction readings (final design 5.0) and reference proposal
+    weights (#752) of each distinct installed value release, in the order the
+    operating windows first carried it, with the work the verified reductions
+    saved and the share of bands that fell back. Records only, not a pass."""
+    seen, releases = set(), []
+    for event in events:
+        diagnostic = event.get("diagnostic")
+        if event.get("reason") != "operating_window" or not isinstance(diagnostic, dict):
+            continue
+        reduction = diagnostic.get("release_reduction")
+        if not isinstance(reduction, dict):
+            continue
+        weights = diagnostic.get("release_proposal_weights")
+        key = json.dumps([reduction, weights], sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        item = dict(reduction)
+        unreduced = item.get("unreduced_work_estimate")
+        reduced = item.get("reduced_work_estimate")
+        item["reduced_work_share"] = (reduced / unreduced if isinstance(unreduced, (int, float))
+                                      and isinstance(reduced, (int, float)) and unreduced > 0 else None)
+        # #752: the share of policy bands whose proposals fell back to the
+        # conditional point law; None when the weights were not computed.
+        item["proposal_weights"] = weights
+        bands = weights.get("bands") if isinstance(weights, dict) else None
+        item["proposal_fallback_share"] = (weights["fallback_bands"] / bands
+                                           if isinstance(bands, int) and bands > 0 else None)
+        releases.append(item)
+    return {"releases": len(releases), "readings": releases}
+
+
+def control_renewal_summary(events):
+    """Each control installation and each background control solve the run
+    log recorded (model_lifecycle records with values): the installations in
+    order with their event-thread time, WAL record bytes, journal size, cut
+    age and cover left, and the solves' wall and CPU time. Records only."""
+    installs, solves = [], {"records": 0, "completed": 0, "stopped": 0,
+                            "wall_ns_total": 0, "cpu_ns_total": 0,
+                            "wall_ns_max": 0, "cpu_ns_max": 0}
+    for event in events:
+        values = event.get("values")
+        if event.get("reason") != "model_lifecycle" or not isinstance(values, dict):
+            continue
+        if "wal_bytes" in values:
+            installs.append({name: values.get(name) for name in (
+                "install_ns", "wal_sequence", "wal_bytes", "control_encoded_bytes",
+                "control_cut_age_ns", "control_cover_left_ns")})
+        elif "solve_wall_ns" in values:
+            wall, cpu = int(values.get("solve_wall_ns", 0) or 0), int(values.get("solve_cpu_ns", 0) or 0)
+            solves["records"] += 1
+            solves["completed"] += int(values.get("solves_completed", 0) or 0)
+            solves["stopped"] += int(values.get("solves_stopped", 0) or 0)
+            solves["wall_ns_total"] += wall
+            solves["cpu_ns_total"] += cpu
+            solves["wall_ns_max"] = max(solves["wall_ns_max"], wall)
+            solves["cpu_ns_max"] = max(solves["cpu_ns_max"], cpu)
+    wal = [item["wal_bytes"] for item in installs if isinstance(item.get("wal_bytes"), int)]
+    return {"installs": installs, "install_count": len(installs),
+            "wal_bytes_total": sum(wal), "wal_bytes_max": max(wal) if wal else None,
+            "solves": solves}
+
+
 def ingress_batch_summary(events):
     batches = records = 0
     maximum = 0
@@ -212,6 +327,9 @@ def runtime_summary(run, status, last_report, events):
         "operational_rates": rates,
         "command_dispatch": command_dispatch_summary(events),
         "ingress_batch": ingress_batch_summary(events),
+        "operating_quotes": operating_quote_summary(events),
+        "release_reduction": release_reduction_summary(events),
+        "control_renewals": control_renewal_summary(events),
         "latency": latency_summary(events),
         "peak_rss_bytes": report.get("peak_rss_bytes"),
         "maximum_ingress_lag_ns": report.get("maximum_ingress_lag_ns"),

@@ -57,6 +57,10 @@ pub(crate) struct DecisionKey {
     pub spread_ticks: i64,
     pub touch_lots: [Option<u64>; 2],
     pub sides: [SideView; 2],
+    /// The minimal observable policy memory: per side, the bound on the
+    /// lots ahead of the order the Trader sees (`Observable::ahead_bound`).
+    /// Observations that differ in it are different decision states.
+    pub ahead_bound: [Option<u64>; 2],
 }
 
 fn shape(kind: CommandKind) -> CommandShape {
@@ -94,6 +98,7 @@ impl DecisionKey {
             spread_ticks: best[1] - best[0],
             touch_lots: observed.touch_lots,
             sides,
+            ahead_bound: observed.ahead_bound,
         })
     }
 }
@@ -176,13 +181,28 @@ impl ReactivePolicy for ReferencePolicy {
 /// other side's working and in-flight lots), and per side how many ticks
 /// behind the best a passive price has a conditional law
 /// (the covered queue-removal distances at this cut).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct Domain<'a> {
     pub quote_sides: [bool; 2],
     pub maximum_inventory_lots: u64,
     /// Depth actually covered by the cut, with its distance-specific law.
     /// A model reaction has only its own tracked level behind the best.
     pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2])>,
+    /// The legal sizes of the reference policy's commands
+    /// (`for_each_candidate`): the venue rule of the release
+    /// (`release::VenueSizes`), so reference reactions and live decisions
+    /// share one legal domain; `LotGrid` only in tests.
+    pub sizes: &'a dyn SizeRule,
+}
+
+impl std::fmt::Debug for Domain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Domain")
+            .field("quote_sides", &self.quote_sides)
+            .field("maximum_inventory_lots", &self.maximum_inventory_lots)
+            .field("depth", &self.depth)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Domain<'a> {
@@ -199,92 +219,281 @@ impl<'a> Domain<'a> {
     }
 }
 
-/// Every legal joint relative plan at an observation (direct enumeration,
-/// §2 A3), streamed to `visit` without forming the product: per side Keep,
-/// Cancel or Amend of the seen order, or Post when none works, at every
-/// passive price with a law — inside the spread, at the best, and behind
-/// it at covered distances with evidence (and an Amend at the order's own tracked
-/// level) — with every size the domain allows. Keep comes first, then
-/// each side's one-sided plans, then the two-sided pairs; each plan is
-/// charged one unit of `work` before it is visited, so the search ends
-/// where the resources do (the error of the charge, with every plan
-/// visited before it valid).
+/// The legal sizes of a command at a price (§6.1 legal domain): the least
+/// and the greatest lots the venue (tick, lot, minimum quantity and
+/// notional) and the mandate (Post capacity) admit for `side` at
+/// `price_ticks`; `amend` for a replacement of the side's working order,
+/// whose lots are its remaining quantity. The enumeration intersects it
+/// with the inventory room of the domain.
+pub(crate) trait SizeRule {
+    fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)>;
+}
+
+/// The lot grid alone: every whole lot. A test rule; production
+/// reactions use the venue's (`release::VenueSizes`).
+#[cfg(test)]
+pub(crate) struct LotGrid;
+
+#[cfg(test)]
+impl SizeRule for LotGrid {
+    fn sizes(&self, _: usize, _: i64, _: bool) -> Result<(u64, u64)> {
+        Ok((1, u64::MAX))
+    }
+}
+
+/// One passive price of a side with its legal sizes (`minimum > maximum`:
+/// a price with no legal quantity, kept for the coverage record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Level {
+    pub improve_ticks: i64,
+    pub price_ticks: i64,
+    pub minimum: u64,
+    pub maximum: u64,
+}
+
+impl Level {
+    pub(crate) fn sizes(&self) -> u64 {
+        if self.minimum > self.maximum { 0 } else { self.maximum - self.minimum + 1 }
+    }
+}
+
+/// One side's legal domain at an observation: Cancel of the seen order,
+/// and per passive price with a law its legal sizes, as Amend of the seen
+/// order or Post when none works.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SideDomain {
+    pub cancel: bool,
+    pub amend: bool,
+    /// In enumeration order: the own tracked level, the covered deep
+    /// levels from the deepest, then the best and the prices inside the
+    /// spread.
+    pub levels: Vec<Level>,
+    /// Outside the covered domain (§6.1 "覆盖外候选明确记录"): legal
+    /// prices behind the best inside the covered book whose depth has no
+    /// queue evidence on this side, and the deepest distance behind the
+    /// best that has it (deeper legal prices are uncovered too).
+    pub lawless_prices: u32,
+    pub covered_depth_ticks: u64,
+    /// Sizes the venue and mandate admit above the inventory room, summed
+    /// over the prices (saturating).
+    pub sizes_beyond_room: u64,
+}
+
+impl SideDomain {
+    fn command(&self, side: usize, level: &Level, lots: u64) -> RelativeCommand {
+        if self.amend {
+            RelativeCommand::Amend { side, improve_ticks: level.improve_ticks, lots }
+        } else {
+            RelativeCommand::Post { side, improve_ticks: level.improve_ticks, lots }
+        }
+    }
+
+    /// The side's one-sided commands in order, each with its price.
+    pub(crate) fn options(&self, side: usize) -> impl Iterator<Item = (RelativeCommand, Option<i64>)> + '_ {
+        let cancel = self.cancel.then_some((RelativeCommand::Cancel { side }, None));
+        cancel.into_iter().chain(self.levels.iter().flat_map(move |level| {
+            (level.minimum..=level.maximum).map(move |lots| (self.command(side, level, lots), Some(level.price_ticks)))
+        }))
+    }
+
+    /// The number of one-sided commands.
+    pub(crate) fn count(&self) -> u128 {
+        u128::from(self.cancel) + self.levels.iter().map(|level| u128::from(level.sizes())).sum::<u128>()
+    }
+}
+
+/// The legal joint domain at an observation (direct enumeration, §6.1):
+/// both sides' domains; the joint plans are Keep, every one-sided command
+/// and every pair whose two prices do not cross.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CandidateDomain {
+    pub sides: [SideDomain; 2],
+}
+
+impl CandidateDomain {
+    pub(crate) fn of(
+        observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, sizes: &dyn SizeRule, work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        let best = best_ticks(observed, tick_atoms)?;
+        let spread = best[1] - best[0];
+        let inventory = i128::from(observed.inventory);
+        let maximum = i128::from(domain.maximum_inventory_lots);
+        let mut sides: [SideDomain; 2] = Default::default();
+        for (side, out) in sides.iter_mut().enumerate() {
+            let idle = observed.in_flight[side].is_none() && observed.waiting[side].is_none();
+            let amend = observed.orders[side].is_some();
+            out.cancel = idle && amend;
+            out.amend = amend;
+            let room = if side == 0 { maximum - inventory } else { maximum + inventory };
+            let room = if idle && domain.quote_sides[side] { u64::try_from(room.max(0)).unwrap_or(u64::MAX) } else { 0 };
+            if room == 0 {
+                continue;
+            }
+            let (depth, queue) = match domain.depth {
+                Some((queue, limits)) => {
+                    let limit = usize::try_from(limits[side]).unwrap_or(usize::MAX);
+                    (&queue.evidence.depth[..queue.evidence.depth.len().min(limit)], Some(queue))
+                }
+                None => (&[][..], None),
+            };
+            // The own order's tracked level behind the best when the
+            // covered depth has no law there.
+            let tracked = observed.own_level[side].map(|level| {
+                if side == 0 { level.price_ticks - best[0] } else { best[1] - level.price_ticks }
+            }).filter(|&inside| {
+                let distance = inside.unsigned_abs();
+                inside < 0 && (distance > depth.len() as u64
+                    || queue.is_none_or(|queue| queue.depth_rates(side, distance).is_err()))
+            });
+            let lawful = |evidence: &super::model::DepthLevelEvidence| {
+                evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0
+            };
+            out.lawless_prices = u32::try_from(depth.iter().filter(|evidence| !lawful(evidence)).count()).unwrap_or(u32::MAX);
+            out.covered_depth_ticks = depth.iter().rposition(lawful).map_or(0, |index| index as u64 + 1);
+            let deep = depth.iter().enumerate().rev().filter_map(|(index, evidence)| {
+                lawful(evidence).then_some(-((index + 1) as i64))
+            });
+            let prices: Vec<i64> = tracked.into_iter().chain(deep).chain(0..spread).collect();
+            super::inventory::reserve_solver_items::<Level>(work, prices.len())?;
+            out.levels.try_reserve_exact(prices.len()).map_err(|_| "solver resource exhausted: candidate levels")?;
+            for improve_ticks in prices {
+                let Ok(price_ticks) = price(best, side, improve_ticks) else { continue };
+                let (least, most) = sizes.sizes(side, price_ticks, amend)?;
+                let minimum = least.max(1);
+                if most > room {
+                    out.sizes_beyond_room = out.sizes_beyond_room.saturating_add(most - room.max(minimum - 1));
+                }
+                out.levels.push(Level { improve_ticks, price_ticks, minimum, maximum: most.min(room) });
+            }
+        }
+        Ok(Self { sides })
+    }
+
+    /// Whether a relative plan is in the domain: each command's side
+    /// admits it at its price and size.
+    pub(crate) fn admits(&self, plan: &[RelativeCommand]) -> bool {
+        plan.iter().all(|&command| {
+            let side = &self.sides[command.side()];
+            let (amend, improve, lots) = match command {
+                RelativeCommand::Cancel { .. } => return side.cancel,
+                RelativeCommand::Post { improve_ticks, lots, .. } => (false, improve_ticks, lots),
+                RelativeCommand::Amend { improve_ticks, lots, .. } => (true, improve_ticks, lots),
+            };
+            side.amend == amend && side.levels.iter()
+                .any(|level| level.improve_ticks == improve && (level.minimum..=level.maximum).contains(&lots))
+        })
+    }
+
+    /// The number of joint plans: Keep, the one-sided commands and the
+    /// pairs whose prices do not cross.
+    pub(crate) fn count(&self) -> u128 {
+        let [bid, ask] = &self.sides;
+        let mut pairs = u128::from(bid.cancel) * ask.count() + u128::from(ask.cancel) * bid.count()
+            - u128::from(bid.cancel && ask.cancel);
+        for bid_level in &bid.levels {
+            for ask_level in ask.levels.iter().filter(|ask_level| bid_level.price_ticks < ask_level.price_ticks) {
+                pairs += u128::from(bid_level.sizes()) * u128::from(ask_level.sizes());
+            }
+        }
+        1 + bid.count() + ask.count() + pairs
+    }
+
+    /// Every joint plan streamed to `visit` without forming the product:
+    /// Keep first, then each side's one-sided plans, then the pairs; each
+    /// plan (and each crossing pair passed over) is charged one unit of
+    /// `work` before it is visited, so the search ends where the resources
+    /// do (the error of the charge, with every plan visited before it
+    /// valid).
+    pub(crate) fn for_each(
+        &self, work: &mut dyn SolverWork,
+        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
+    ) -> Result<()> {
+        self.for_each_from(&[], work, visit)
+    }
+
+    /// `for_each` visiting `known` (a known opportunity: the reference
+    /// policy's plan at this observation) right after the baseline, when
+    /// the domain holds it, and skipping it in its own place (§6.1
+    /// "incumbent/known opportunity first"): the order changes, never the
+    /// domain.
+    pub(crate) fn for_each_from(
+        &self, known: &[RelativeCommand], work: &mut dyn SolverWork,
+        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
+    ) -> Result<()> {
+        work.charge(1)?;
+        visit(&[], work)?;
+        let crosses = |plan: &[RelativeCommand]| match plan {
+            [RelativeCommand::Post { side: 0, .. } | RelativeCommand::Amend { side: 0, .. },
+             RelativeCommand::Post { side: 1, .. } | RelativeCommand::Amend { side: 1, .. }] => {
+                let level = |command: RelativeCommand| match command {
+                    RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => {
+                        self.sides[side].levels.iter().find(|level| level.improve_ticks == improve_ticks).map(|level| level.price_ticks)
+                    }
+                    RelativeCommand::Cancel { .. } => None,
+                };
+                matches!((level(plan[0]), level(plan[1])), (Some(bid), Some(ask)) if bid >= ask)
+            }
+            _ => false,
+        };
+        let first = !known.is_empty() && known.len() <= 2 && self.admits(known) && !crosses(known)
+            && known.iter().map(|command| command.side()).collect::<Vec<_>>().windows(2).all(|pair| pair[0] < pair[1]);
+        if first {
+            work.charge(1)?;
+            visit(known, work)?;
+        }
+        let skip = |plan: &[RelativeCommand]| first && plan == known;
+        for (command, _) in self.sides[0].options(0).chain(self.sides[1].options(1)) {
+            if skip(std::slice::from_ref(&command)) {
+                continue;
+            }
+            work.charge(1)?;
+            visit(std::slice::from_ref(&command), work)?;
+        }
+        for (bid, bid_price) in self.sides[0].options(0) {
+            for (ask, ask_price) in self.sides[1].options(1) {
+                work.charge(1)?;
+                if let (Some(bid_price), Some(ask_price)) = (bid_price, ask_price)
+                    && bid_price >= ask_price
+                {
+                    continue;
+                }
+                if skip(&[bid, ask]) {
+                    continue;
+                }
+                visit(&[bid, ask], work)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every legal joint relative plan at an observation under the domain's
+/// size rule (`CandidateDomain::for_each`, `Domain::sizes`: the venue's,
+/// `release::VenueSizes`): the enumeration of a model reaction.
 pub(crate) fn for_each_candidate(
     observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
 ) -> Result<()> {
-    let best = best_ticks(observed, tick_atoms)?;
-    let spread = best[1] - best[0];
-    let inventory = i128::from(observed.inventory);
-    let maximum = i128::from(domain.maximum_inventory_lots);
-    let side_options = |side: usize| {
-        let idle = observed.in_flight[side].is_none() && observed.waiting[side].is_none();
-        let amend = observed.orders[side].is_some();
-        let cancel = (idle && amend).then_some(RelativeCommand::Cancel { side });
-        let room = if side == 0 { maximum - inventory } else { maximum + inventory };
-        let room = if idle && domain.quote_sides[side] {
-            u64::try_from(room.max(0)).unwrap_or(u64::MAX)
-        } else {
-            0
-        };
-        let (depth, max_depth) = match domain.depth {
-            Some((queue, limits)) if room > 0 => {
-                let limit = usize::try_from(limits[side]).unwrap_or(usize::MAX);
-                (&queue.evidence.depth[..queue.evidence.depth.len().min(limit)], Some(queue))
-            }
-            _ => (&[][..], None),
-        };
-        let tracked = observed.own_level[side].filter(|_| room > 0).map(|level| {
-            if side == 0 { level.price_ticks - best[0] } else { best[1] - level.price_ticks }
-        }).filter(|&inside| {
-            let distance = inside.unsigned_abs();
-            inside < 0 && (distance > depth.len() as u64
-                || max_depth.is_none_or(|queue| queue.depth_rates(side, distance).is_err()))
-        });
-        let deep = depth.iter().enumerate().rev().filter_map(move |(index, evidence)| {
-            (evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0)
-                .then_some(-((index + 1) as i64))
-        });
-        let passive = if room == 0 { 0..0 } else { 0..spread };
-        let commands = tracked.into_iter().chain(deep).chain(passive)
-            .filter(move |&inside| price(best, side, inside).is_ok())
-            .flat_map(move |improve_ticks| {
-                (1..=room).map(move |lots| {
-                    if amend {
-                        RelativeCommand::Amend { side, improve_ticks, lots }
-                    } else {
-                        RelativeCommand::Post { side, improve_ticks, lots }
-                    }
-                })
-            });
-        cancel.into_iter().chain(commands)
-    };
-    work.charge(1)?;
-    visit(&[], work)?;
-    for command in side_options(0).chain(side_options(1)) {
-        work.charge(1)?;
-        visit(std::slice::from_ref(&command), work)?;
-    }
-    for bid in side_options(0) {
-        let bid_price = target_price(best, bid);
-        for ask in side_options(1) {
-            work.charge(1)?;
-            if let (Some(bid_price), Some(ask_price)) = (bid_price, target_price(best, ask))
-                && bid_price >= ask_price
-            {
-                continue;
-            }
-            visit(&[bid, ask], work)?;
-        }
-    }
-    Ok(())
+    CandidateDomain::of(observed, domain, tick_atoms, domain.sizes, work)?.for_each(work, visit)
 }
 
-fn target_price(best: [i64; 2], command: RelativeCommand) -> Option<i64> {
-    match command {
-        RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => {
-            price(best, side, improve_ticks).ok()
-        }
-        RelativeCommand::Cancel { .. } => None,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::kernel::generator::tests::base;
+
+    /// Observations equal but for the policy memory are different decision
+    /// states: π may answer them differently.
+    #[test]
+    fn decision_key_carries_the_ahead_bound() {
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let mut observed = Observable::of(&state);
+        let unbounded = DecisionKey::of(&observed, 1).unwrap();
+        assert_eq!(unbounded.ahead_bound, observed.ahead_bound);
+        observed.ahead_bound = [Some(3), None];
+        let bounded = DecisionKey::of(&observed, 1).unwrap();
+        assert_eq!(bounded.ahead_bound, [Some(3), None]);
+        assert_ne!(bounded, unbounded);
     }
 }

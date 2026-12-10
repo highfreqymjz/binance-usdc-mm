@@ -62,17 +62,6 @@ fn d_latency() -> u64 {
     10_000
 }
 impl Config {
-    pub fn new(directory: PathBuf) -> Self {
-        Self {
-            directory,
-            maximum_file_bytes: d_file_bytes(),
-            maximum_file_age_ms: d_file_age(),
-            debug_window_ms: d_window(),
-            maximum_total_bytes: d_total_bytes(),
-            queue_capacity: d_queue(),
-            latency_window_ms: d_latency(),
-        }
-    }
     pub fn validate(&self) -> crate::Result<()> {
         if self.directory.as_os_str().is_empty()
             // Oversized diagnostics are dropped rather than exceeding this cap.
@@ -166,6 +155,9 @@ pub enum Reason {
     GateBlockedAccount,
     GateBlockedNoStrategy,
     GateBlockedRequestCooldown,
+    /// A driver step refused by the shared request budget before anything
+    /// was recorded or sent; the next turn tries again.
+    DriverStepDeferred,
     CommandRejected,
     CommandUnknown,
     CommandWithdrawnBeforeAttempt,
@@ -250,7 +242,7 @@ pub enum Reason {
     FeeScheduleExpired,
     // Added with the deadman renewal interval.
     DeadmanRenewalLost,
-    // Added with the full-chain stage marks (final design §12.3).
+    // Added with the full-chain stage marks (final design §6.3 receive→commit→decide→Attempt→send→ACK).
     LatencyReceiveToDecode,
     LatencyReceiveToBook,
     LatencyReceiveToObserve,
@@ -282,6 +274,7 @@ pub enum Reason {
     LatencyDecisionCutToSend,
     LatencyIngressToAppliedDecision,
     LatencyIngressToSend,
+    LatencyLifecycleTick,
     /// Socket handoff → the response read (a receipt, not venue effect).
     LatencySendToAck,
     /// Socket handoff of a post → its order's first fill seen, its full
@@ -313,12 +306,6 @@ pub enum Reason {
     OperatingWindow,
 }
 impl Reason {
-    pub fn code(self) -> &'static str {
-        REASON_CODES
-            .iter()
-            .find(|(r, _)| *r == self)
-            .map_or("unknown", |(_, c)| c)
-    }
     /// Classifies a stream worker disconnect reason (free text) into a code.
     pub fn from_disconnect(reason: &str) -> Self {
         let r = reason.to_ascii_lowercase();
@@ -383,193 +370,6 @@ impl Reason {
         }
     }
 }
-// Explicit table so `code()` needs no allocation.
-const REASON_CODES: &[(Reason, &str)] = &[
-    (Reason::ProcessStart, "process_start"),
-    (Reason::ProcessExitClean, "process_exit_clean"),
-    (Reason::ProcessExitUnclean, "process_exit_unclean"),
-    (Reason::ProcessExitError, "process_exit_error"),
-    (Reason::ConnectionReady, "connection_ready"),
-    (Reason::WsHeartbeatTimeout, "ws_heartbeat_timeout"),
-    (Reason::WsClosed, "ws_closed"),
-    (Reason::WsReadFailed, "ws_read_failed"),
-    (Reason::WsWriteFailed, "ws_write_failed"),
-    (Reason::WsHandshakeFailed, "ws_handshake_failed"),
-    (Reason::WsConnectFailed, "ws_connect_failed"),
-    (Reason::SubscriptionRejected, "subscription_rejected"),
-    (Reason::SnapshotUnavailable, "snapshot_unavailable"),
-    (Reason::ProtocolResubscribe, "protocol_resubscribe"),
-    (Reason::ListenKeyFailed, "listen_key_failed"),
-    (Reason::TransportOther, "transport_other"),
-    (Reason::ReconnectBookInvalid, "reconnect_book_invalid"),
-    (
-        Reason::ReconnectPrivateApplyFailed,
-        "reconnect_private_apply_failed",
-    ),
-    (Reason::StreamWorkerExhausted, "stream_worker_exhausted"),
-    (Reason::InputFault, "input_fault"),
-    (Reason::ApplyFailed, "apply_failed"),
-    (Reason::BookInvalid, "book_invalid"),
-    (Reason::BookRestored, "book_restored"),
-    (Reason::FeedHealthy, "feed_healthy"),
-    (Reason::FeedStale, "feed_stale"),
-    (Reason::FeedInvalid, "feed_invalid"),
-    (Reason::FeedMissing, "feed_missing"),
-    (Reason::GateOpen, "gate_open"),
-    (Reason::GateBlockedHalted, "gate_blocked_halted"),
-    (Reason::GateBlockedModelFault, "gate_blocked_model_fault"),
-    (Reason::GateBlockedBook, "gate_blocked_book"),
-    (Reason::GateBlockedAccount, "gate_blocked_account"),
-    (Reason::GateBlockedNoStrategy, "gate_blocked_no_strategy"),
-    (
-        Reason::GateBlockedRequestCooldown,
-        "gate_blocked_request_cooldown",
-    ),
-    (Reason::CommandRejected, "command_rejected"),
-    (Reason::CommandUnknown, "command_unknown"),
-    (Reason::CommandWithdrawnBeforeAttempt, "command_withdrawn_before_attempt"),
-    (Reason::CommandRevokedAfterAttempt, "command_revoked_after_attempt"),
-    (Reason::CommandDispatchFinished, "command_dispatch_finished"),
-    (Reason::HaltShutdownRequested, "halt_shutdown_requested"),
-    (Reason::HaltDriverFailure, "halt_driver_failure"),
-    (
-        Reason::HaltPrivateConnectionLost,
-        "halt_private_connection_lost",
-    ),
-    (
-        Reason::HaltPrivateEvidenceInvalid,
-        "halt_private_evidence_invalid",
-    ),
-    (
-        Reason::HaltPrivateSequenceUnanchored,
-        "halt_private_sequence_unanchored",
-    ),
-    (Reason::HaltPrivateStreamGap, "halt_private_stream_gap"),
-    (
-        Reason::HaltAccountRefreshRequired,
-        "halt_account_refresh_required",
-    ),
-    (Reason::HaltWatchdogTakeover, "halt_watchdog_takeover"),
-    (
-        Reason::HaltReconciliationRequired,
-        "halt_reconciliation_required",
-    ),
-    (
-        Reason::HaltModelObservationUnsupported,
-        "halt_model_observation_unsupported",
-    ),
-    (Reason::HaltMarkLossLimit, "halt_mark_loss_limit"),
-    (Reason::HaltOther, "halt_other"),
-    (Reason::HaltCleared, "halt_cleared"),
-    (Reason::EmergencyPlanPrepared, "emergency_plan_prepared"),
-    (Reason::RecoveryStarted, "recovery_started"),
-    (Reason::RecoveryCompleted, "recovery_completed"),
-    (Reason::RecoveryAccountChanged, "recovery_account_changed"),
-    (Reason::RecoveryAbandoned, "recovery_abandoned"),
-    (Reason::RecoveryMismatch, "recovery_mismatch"),
-    (Reason::LatencyIngressLag, "latency_ingress_lag"),
-    (Reason::LatencySessionApply, "latency_session_apply"),
-    (Reason::LatencyDriverTick, "latency_driver_tick"),
-    (Reason::RunlogDropped, "runlog_dropped"),
-    (Reason::HaltComplianceHalt, "halt_compliance_halt"),
-    (Reason::HaltWalBudget, "halt_wal_budget"),
-    (Reason::HaltRiskBudgetExceeded, "halt_risk_budget_exceeded"),
-    (
-        Reason::GateBlockedModelUnavailable,
-        "gate_blocked_model_unavailable",
-    ),
-    (Reason::ModelLifecycle, "model_lifecycle"),
-    (Reason::WsComplianceRefused, "ws_compliance_refused"),
-    (Reason::WsThrottled, "ws_throttled"),
-    (Reason::EgressRefused, "egress_refused"),
-    (
-        Reason::ReconnectIngressOverload,
-        "reconnect_ingress_overload",
-    ),
-    (Reason::PrivateIngressOverload, "private_ingress_overload"),
-    (
-        Reason::HaltPublicIngressOverload,
-        "halt_public_ingress_overload",
-    ),
-    (
-        Reason::HaltReduceRefusedRepeatedly,
-        "halt_reduce_refused_repeatedly",
-    ),
-    (
-        Reason::PublicStoppedWalReserve,
-        "public_stopped_wal_reserve",
-    ),
-    (Reason::LatencyWalCommit, "latency_wal_commit"),
-    (Reason::IngressBatch, "ingress_batch"),
-    (Reason::CoreCheckpoint, "core_checkpoint"),
-    (Reason::CoreCheckpointFailed, "core_checkpoint_failed"),
-    (Reason::ResumeCheckpoint, "resume_checkpoint"),
-    (Reason::CheckpointRejected, "checkpoint_rejected"),
-    (Reason::DecisionTaken, "decision_taken"),
-    (Reason::DecisionRefused, "decision_refused"),
-    (Reason::StopExitSettled, "stop_exit_settled"),
-    (Reason::StopExitTimedOut, "stop_exit_timed_out"),
-    (Reason::StopExitFailed, "stop_exit_failed"),
-    (Reason::CheckpointQuarantined, "checkpoint_quarantined"),
-    (
-        Reason::CheckpointTemporaryRemoved,
-        "checkpoint_temporary_removed",
-    ),
-    (Reason::ResumeAfterCleanStop, "resume_after_clean_stop"),
-    (Reason::ResumeAfterUncleanStop, "resume_after_unclean_stop"),
-    (Reason::ClockJump, "clock_jump"),
-    (Reason::ConnectionRotated, "connection_rotated"),
-    (Reason::RequestCooldownCleared, "request_cooldown_cleared"),
-    (Reason::ServerClockOutOfBounds, "server_clock_out_of_bounds"),
-    (Reason::ServerClockCheckFailed, "server_clock_check_failed"),
-    (Reason::HaltServerClockOffset, "halt_server_clock_offset"),
-    (Reason::FeeScheduleExpired, "fee_schedule_expired"),
-    (Reason::DeadmanRenewalLost, "deadman_renewal_lost"),
-    (Reason::OperatorHaltCleared, "operator_halt_cleared"),
-    (Reason::LatencyReceiveToDecode, "latency_receive_to_decode"),
-    (Reason::LatencyReceiveToBook, "latency_receive_to_book"),
-    (
-        Reason::LatencyReceiveToObserve,
-        "latency_receive_to_observe",
-    ),
-    (Reason::LatencyReceiveToDecide, "latency_receive_to_decide"),
-    (
-        Reason::LatencyReceiveToPlan,
-        "latency_receive_to_plan",
-    ),
-    (Reason::LatencyReceiveToAdmit, "latency_receive_to_admit"),
-    (
-        Reason::LatencyReceiveToPrivate,
-        "latency_receive_to_private",
-    ),
-    (
-        Reason::LatencyReceiveToReconciled,
-        "latency_receive_to_reconciled",
-    ),
-    (Reason::OperationalRates, "operational_rates"),
-    (Reason::LatencyDecisionDueToProposal, "latency_decision_due_to_proposal"),
-    (Reason::LatencyDecisionCutToProposal, "latency_decision_cut_to_proposal"),
-    (Reason::LatencyDecisionCompute, "latency_decision_compute"),
-    (Reason::LatencyDecisionToAttempt, "latency_decision_to_attempt"),
-    (Reason::LatencyAttemptToDurable, "latency_attempt_to_durable"),
-    (Reason::LatencyAttemptToSend, "latency_attempt_to_send"),
-    (Reason::LatencyDecisionCutToSend, "latency_decision_cut_to_send"),
-    (Reason::LatencyIngressToAppliedDecision, "latency_ingress_to_applied_decision"),
-    (Reason::LatencyIngressToSend, "latency_ingress_to_send"),
-    (Reason::LatencySendToAck, "latency_send_to_ack"),
-    (Reason::LatencySendToFirstFill, "latency_send_to_first_fill"),
-    (Reason::LatencySendToFilled, "latency_send_to_filled"),
-    (Reason::LatencySendToCancelled, "latency_send_to_cancelled"),
-    (Reason::LatencyRefillToValuation, "latency_refill_to_valuation"),
-    (Reason::LatencyRefillToSend, "latency_refill_to_send"),
-    (Reason::LatencyRefillToResting, "latency_refill_to_resting"),
-    (Reason::LatencyDriverGap, "latency_driver_gap"),
-    (Reason::LatencyBacklogRecovery, "latency_backlog_recovery"),
-    (Reason::LatencyChangeToRevaluation, "latency_change_to_revaluation"),
-    (Reason::LeaseMarginAtRenewal, "lease_margin_at_renewal"),
-    (Reason::HoldingTime, "holding_time"),
-    (Reason::OperatingWindow, "operating_window"),
-];
 
 const MAXIMUM_DETAIL_CHARS: usize = 160;
 const REDACTED: &str = "<redacted>";
@@ -662,8 +462,6 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub order: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_sequence: Option<u64>,
@@ -689,7 +487,6 @@ pub struct Event {
     stream: Option<&'static str>,
     epoch: Option<u64>,
     command: Option<u64>,
-    order: Option<u64>,
     wal_seq: Option<u64>,
     state_sequence: Option<u64>,
     values: Vec<(&'static str, i128)>,
@@ -705,7 +502,6 @@ impl Event {
             stream: None,
             epoch: None,
             command: None,
-            order: None,
             wal_seq: None,
             state_sequence: None,
             values: Vec::new(),
@@ -739,10 +535,6 @@ impl Event {
     }
     pub fn command(mut self, id: u64) -> Self {
         self.command = Some(id);
-        self
-    }
-    pub fn order(mut self, id: u64) -> Self {
-        self.order = Some(id);
         self
     }
     pub fn wal_seq(mut self, sequence: u64) -> Self {
@@ -856,7 +648,6 @@ impl RunLog {
             stream: event.stream.map(str::to_owned),
             epoch: event.epoch,
             command: event.command,
-            order: event.order,
             wal_seq: event.wal_seq,
             state_sequence: event.state_sequence,
             values: event
@@ -1137,7 +928,6 @@ impl Writer {
                 stream: None,
                 epoch: None,
                 command: None,
-                order: None,
                 wal_seq: None,
                 state_sequence: None,
                 values: [
@@ -1455,6 +1245,9 @@ pub enum Stage {
     DecisionCutToSend,
     IngressToAppliedDecision,
     IngressToSend,
+    /// One model lifecycle tick on the event thread (installation,
+    /// publication intake, status), every tick.
+    LifecycleTick,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1494,6 +1287,7 @@ impl Stage {
             Self::DecisionCutToSend => 30,
             Self::IngressToAppliedDecision => 31,
             Self::IngressToSend => 32,
+            Self::LifecycleTick => 33,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1532,7 +1326,7 @@ macro_rules! segment {
     };
 }
 /// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 33] = [
+const STAGES: [(Stage, Reason, Option<Segment>); 34] = [
     (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
     (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
     (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
@@ -1566,6 +1360,7 @@ const STAGES: [(Stage, Reason, Option<Segment>); 33] = [
     (Stage::DecisionCutToSend, Reason::LatencyDecisionCutToSend, segment!("decision_cut_to_send")),
     (Stage::IngressToAppliedDecision, Reason::LatencyIngressToAppliedDecision, segment!("ingress_to_applied_decision")),
     (Stage::IngressToSend, Reason::LatencyIngressToSend, segment!("ingress_to_send")),
+    (Stage::LifecycleTick, Reason::LatencyLifecycleTick, segment!("lifecycle_tick")),
 ];
 
 /// Ingress records drained per loop turn. The largest batch of a window is a
