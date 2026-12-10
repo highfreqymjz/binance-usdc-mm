@@ -707,18 +707,26 @@ pub(super) struct FitJob {
     mark_bins: MarkBins,
     mark_forgetting_per_second: f64,
     imbalance_levels: usize,
-    /// When the fit's search must end (`with_budget`); None without an
-    /// authorization end to weigh it against.
+    /// The window's span: from its first record's receipt to its last
+    /// before the cut (ns).
+    window_ns: u64,
+    /// When the fit's search must end (`with_budget`).
     deadline: Option<std::time::Instant>,
 }
 
 impl FitJob {
-    /// The fit's time budget: the background solves' one rule
-    /// (`ResourceLimitedWork::budget`), half of the time the law it forms is
-    /// used, from the cut at `now_ns` to the authorization end `until_ns`.
+    /// The fit's time budget: the smaller of the background solves' one
+    /// rule (`ResourceLimitedWork::budget`: half of the time the law it
+    /// forms is used, from the cut at `now_ns` to the authorization end
+    /// `until_ns`) and the window's own span. The law in force keeps taking
+    /// new data through the online trainer, so a batch fit slower than the
+    /// collection of its window would be stale when published.
     pub(super) fn with_budget(mut self, now_ns: u64, until_ns: Option<u64>) -> Self {
-        self.deadline = until_ns.and_then(|until_ns| std::time::Instant::now()
-            .checked_add(mm_core::control::inventory::ResourceLimitedWork::budget(now_ns, until_ns)));
+        let window = std::time::Duration::from_nanos(self.window_ns);
+        let budget = until_ns.map_or(window, |until_ns| {
+            mm_core::control::inventory::ResourceLimitedWork::budget(now_ns, until_ns).min(window)
+        });
+        self.deadline = std::time::Instant::now().checked_add(budget);
         self
     }
 
@@ -1156,6 +1164,8 @@ impl PublicState {
             })
             .map(|_| self.run_serial);
         let cut = CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) };
+        let receipts = || runs.iter().flat_map(|run| run.events.iter().map(|event| event.receive_ns));
+        let window_ns = receipts().max().zip(receipts().min()).map_or(0, |(last, first)| last.saturating_sub(first));
         // The window the fit reads: the next fit waits for a later record.
         self.fitted_at = self.collected;
         self.fits_started += 1;
@@ -1185,6 +1195,7 @@ impl PublicState {
                 .and_then(|(trainer, _)| trainer.score.filter.stats.estimator.as_ref())
                 .map_or(0.0, |estimator| estimator.forgetting.rate),
             imbalance_levels: self.gate.as_ref().map_or(self.depth_levels.in_force, crate::learning_window::Assembler::levels),
+            window_ns,
             deadline: None,
         })
     }
