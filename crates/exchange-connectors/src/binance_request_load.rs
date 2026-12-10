@@ -670,6 +670,165 @@ pub(crate) fn check_scheduler(
     Ok(())
 }
 
+/// Binance USDⓈ-M WebSocket API (ws-fapi) costs of the ordinary order
+/// commands, from the official documentation (read 2026-12-09; live
+/// verification against the account's `rateLimits` remains required):
+/// - general information, rate limits, session.logon:
+///   <https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-api-general-info>
+/// - `order.place`: <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/New-Order>
+///   ("IP Weight 0"; counts toward ORDERS)
+/// - `order.modify`: <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/Modify-Order>
+///   ("1 on 10s order rate limit; 1 on 1min order rate limit; 0 on IP rate limit")
+/// - `order.cancel`: <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/websocket-api/Cancel-Order>
+///   ("IP Weight 1"; no ORDERS cost is stated)
+///
+/// Pools (general information): ORDERS is counted per UID and shared with
+/// the REST API, so it keeps the REST counter dimensions
+/// (`x-mbx-order-count-*`, one budget for both protocols). REQUEST_WEIGHT is
+/// counted per IP, and the WebSocket API's IP weight is not shared with the
+/// REST API's, except that REST single/batch order place/modify/cancel
+/// count against the WebSocket limit: its dimensions are kept apart
+/// (`WS_WEIGHT_PREFIX`) so neither pool is charged for the other. A cost the
+/// documentation does not state is not charged; the counts every response
+/// carries (`rateLimits`, on by default) reconcile the budget with the venue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsCost {
+    pub method: &'static str,
+    /// Weight in every WebSocket API REQUEST_WEIGHT window.
+    pub ip_weight: u64,
+    /// Count in every ORDERS window.
+    pub orders: u64,
+}
+
+/// Counter dimensions of the WebSocket API's own IP weight pool.
+pub const WS_WEIGHT_PREFIX: &str = "ws-fapi-used-weight-";
+pub const WS_ORDER_PLACE: WsCost = WsCost { method: "order.place", ip_weight: 0, orders: 1 };
+pub const WS_ORDER_MODIFY: WsCost = WsCost { method: "order.modify", ip_weight: 0, orders: 1 };
+pub const WS_ORDER_CANCEL: WsCost = WsCost { method: "order.cancel", ip_weight: 1, orders: 0 };
+/// "session.logon … Weight: 2" (Ed25519 keys only).
+pub const WS_SESSION_LOGON: WsCost = WsCost { method: "session.logon", ip_weight: 2, orders: 0 };
+/// "WebSocket handshake attempt costs 5 weight."
+pub const WS_HANDSHAKE: WsCost = WsCost { method: "handshake", ip_weight: 5, orders: 0 };
+
+/// The counter dimension of one rate-limit row: REQUEST_WEIGHT rows of the
+/// WebSocket API in its own pool, ORDERS rows in the shared UID counters.
+fn ws_dimension(rate_limit_type: &str, interval: &str, interval_num: u64) -> Result<(String, u64)> {
+    let prefix = match rate_limit_type {
+        "REQUEST_WEIGHT" => WS_WEIGHT_PREFIX,
+        "ORDERS" => "x-mbx-order-count-",
+        other => return Err(format!("unsupported WebSocket API rate limit type {other}")),
+    };
+    let (unit, milliseconds) = match interval {
+        "SECOND" => ("s", 1_000u64),
+        "MINUTE" => ("m", 60_000),
+        "HOUR" => ("h", 3_600_000),
+        "DAY" => ("d", 86_400_000),
+        other => return Err(format!("unsupported WebSocket API rate limit interval {other}")),
+    };
+    if interval_num == 0 {
+        return Err("zero WebSocket API rate limit interval".into());
+    }
+    let window_ms = interval_num.checked_mul(milliseconds).ok_or("WebSocket API rate limit interval overflow")?;
+    Ok((format!("{prefix}{interval_num}{unit}"), window_ms))
+}
+
+/// The `rateLimits` array of one WebSocket API response: each window's
+/// limit and the venue's current count in it, by counter dimension.
+pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<BTreeMap<String, (Limit, u64)>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        rate_limit_type: String,
+        interval: String,
+        interval_num: u64,
+        limit: u64,
+        count: u64,
+    }
+    let rows = Vec::<Row>::deserialize(rate_limits)
+        .map_err(|e| format!("invalid WebSocket API rateLimits: {e}"))?;
+    let mut windows = BTreeMap::new();
+    for row in rows {
+        if row.limit == 0 {
+            return Err("zero WebSocket API rate limit capacity".into());
+        }
+        let (dimension, window_ms) = ws_dimension(&row.rate_limit_type, &row.interval, row.interval_num)?;
+        if windows.insert(dimension.clone(), (Limit { window_ms, capacity: row.limit }, row.count)).is_some() {
+            return Err(format!("duplicate WebSocket API rate limit dimension {dimension}"));
+        }
+    }
+    Ok(windows)
+}
+
+/// The budget costs of `command` in the live windows `limits`: its IP
+/// weight in every WebSocket API weight window, its order count in every
+/// shared ORDERS window. Zero costs are not entries (a budget cost is
+/// positive); REST weight windows are never charged.
+pub fn ws_command_costs(command: WsCost, limits: &BTreeMap<String, Limit>) -> mm_core::request_budget::Costs {
+    limits.keys().filter_map(|dimension| {
+        let cost = if dimension.starts_with(WS_WEIGHT_PREFIX) {
+            command.ip_weight
+        } else if dimension.starts_with("x-mbx-order-count-") {
+            command.orders
+        } else {
+            0
+        };
+        (cost > 0).then(|| (dimension.clone(), cost))
+    }).collect()
+}
+
+#[cfg(test)]
+mod ws_cost_tests {
+    use super::*;
+
+    /// The documented response rows: WebSocket weight in its own pool,
+    /// ORDERS in the counters REST uses; place and modify count one order
+    /// and no weight, cancel one weight and no order, and no REST weight
+    /// window is ever charged.
+    #[test]
+    fn ws_commands_charge_their_documented_pools_only() {
+        let rows = serde_json::json!([
+            {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400, "count": 3},
+            {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300, "count": 1},
+            {"rateLimitType": "ORDERS", "interval": "MINUTE", "intervalNum": 1, "limit": 1200, "count": 0},
+        ]);
+        let windows = parse_ws_rate_limits(&rows).unwrap();
+        assert_eq!(windows["ws-fapi-used-weight-1m"], (Limit { window_ms: 60_000, capacity: 2400 }, 3));
+        assert_eq!(windows["x-mbx-order-count-10s"], (Limit { window_ms: 10_000, capacity: 300 }, 1));
+        assert_eq!(windows["x-mbx-order-count-1m"].1, 0);
+        let mut limits: BTreeMap<String, Limit> = windows.into_iter().map(|(dimension, (limit, _))| (dimension, limit)).collect();
+        // A REST weight window in the same budget is never charged by ws-fapi.
+        limits.insert("x-mbx-used-weight-1m".into(), Limit { window_ms: 60_000, capacity: 2400 });
+        let orders = |cost: u64| [("x-mbx-order-count-10s".to_string(), cost), ("x-mbx-order-count-1m".to_string(), cost)];
+        assert_eq!(ws_command_costs(WS_ORDER_PLACE, &limits), orders(1).into_iter().collect());
+        assert_eq!(ws_command_costs(WS_ORDER_MODIFY, &limits), orders(1).into_iter().collect());
+        assert_eq!(ws_command_costs(WS_ORDER_CANCEL, &limits), [("ws-fapi-used-weight-1m".to_string(), 1)].into_iter().collect());
+        assert_eq!(ws_command_costs(WS_SESSION_LOGON, &limits), [("ws-fapi-used-weight-1m".to_string(), 2)].into_iter().collect());
+        // The ORDERS dimensions are the ones exchangeInfo gives REST.
+        let rest = parse_limits(&serde_json::json!({"rateLimits": [
+            {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400},
+            {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300},
+        ]})).unwrap();
+        assert!(rest.contains_key("x-mbx-order-count-10s") && !rest.contains_key("ws-fapi-used-weight-1m"));
+    }
+
+    #[test]
+    fn malformed_ws_rate_limits_are_refused() {
+        for rows in [
+            serde_json::json!([{"rateLimitType": "RAW_REQUESTS", "interval": "MINUTE", "intervalNum": 1, "limit": 1, "count": 0}]),
+            serde_json::json!([{"rateLimitType": "ORDERS", "interval": "WEEK", "intervalNum": 1, "limit": 1, "count": 0}]),
+            serde_json::json!([{"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 0, "limit": 1, "count": 0}]),
+            serde_json::json!([{"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 0, "count": 0}]),
+            serde_json::json!([
+                {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300, "count": 0},
+                {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300, "count": 1},
+            ]),
+            serde_json::json!({"rateLimitType": "ORDERS"}),
+        ] {
+            assert!(parse_ws_rate_limits(&rows).is_err(), "{rows}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod order_rate_limit_tests {
     use super::{Work, parse_order_rate_limits, reads, request_weight};
