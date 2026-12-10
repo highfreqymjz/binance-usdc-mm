@@ -31,6 +31,7 @@ use super::joint_fill::{Change, CommandKind, Effect};
 use super::phases::PhaseLaw;
 use crate::Result;
 use crate::control::inventory::SolverWork;
+use crate::control::interval::Interval;
 use crate::control::condition::ConditionRow;
 use crate::joint::response::PriceResponse;
 
@@ -307,7 +308,7 @@ impl ProductionLaw<'_> {
     /// (`reduction_settlement`). A reduction is a new order
     /// (immediate-or-cancel) on the same endpoint as Post: the Post answer
     /// law (declared: the venue answers both new-order kinds alike).
-    fn reduction(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+    fn reduction(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
         let Some(reduce) = state.core.reduce else { return Ok(()) };
         if let Some(event) = reduction_settlement(state, self.report)? {
             out.push(event);
@@ -320,7 +321,10 @@ impl ProductionLaw<'_> {
         };
         let accept = current.answer[0] + current.answer[1];
         if accept > 0.0 {
-            out.push(PredictedEvent { rate: accept, marks: reduction_marks(state, self.disposal, self.tick_atoms, self.report)? });
+            out.push(PredictedEvent {
+                rate: accept,
+                marks: reduction_marks(state, self.disposal, self.touch, self.tick_atoms, self.report, work)?,
+            });
         }
         if current.answer[2] > 0.0 {
             out.push(PredictedEvent { rate: current.answer[2], marks: vec![mark(vec![Change::Resolve {
@@ -342,10 +346,15 @@ impl ProductionLaw<'_> {
 ///
 /// * a market reduction sweeps the disposal depth law, f = min(lots, D),
 ///   one mark per f with its expected cost;
-/// * a touch-limit IOC fills at the opposite best by the one disposal rule
-///   (`terminal::touch_limit_fill`), one mark, the rest expiring. The filled
-///   lots leave the tracked opposite best; a best it empties moves away by
-///   the completion of the levels. Depth basis: the model's displayed lots
+/// * a touch-limit IOC fills by the one disposal rule
+///   (`terminal::touch_limit_fill`), the rest expiring: at the opposite
+///   best, and, when that best improved past the limit and the order is
+///   larger than it, level by level up to the limit with each level behind
+///   the best drawn from the touch depth law of a best that moves back
+///   (`TouchDepthLaw::after`, worsened) — one mark per (filled, cost)
+///   outcome. The filled lots leave the tracked opposite best; a best it
+///   empties moves away by the completion of the levels (deeper levels are
+///   not state coordinates, as for a sweep). Depth basis: the model's displayed lots
 ///   are whole lots rounded up from the bookTicker quantity, Core's are the
 ///   covered depth book in atoms, so the model may overstate a touch fill
 ///   by less than one lot.
@@ -363,8 +372,9 @@ impl ProductionLaw<'_> {
 /// report has not come and that changes no public level is not observed
 /// by the Trader (no reaction).
 pub(crate) fn reduction_marks(
-    state: &ModelState, disposal: Option<&crate::control::model::DisposalDepthLaw>, tick_atoms: i64,
-    report: Option<&crate::control::model::ReportDelayLaw>,
+    state: &ModelState, disposal: Option<&crate::control::model::DisposalDepthLaw>,
+    touch: Option<&crate::control::model::TouchDepthLaw>, tick_atoms: i64,
+    report: Option<&crate::control::model::ReportDelayLaw>, work: &mut dyn SolverWork,
 ) -> Result<Vec<JointMark>> {
     let reduce = state.core.reduce.ok_or("reduction marks without a reduction in flight")?;
     let (side, command) = (reduce.side, reduce.command);
@@ -396,17 +406,25 @@ pub(crate) fn reduction_marks(
         }
     };
     let executed: Vec<JointMark> = if requested.price_ticks != 0 {
-        let mut changes = Vec::with_capacity(2);
         if lots > 0 {
-            let fill = crate::control::terminal::touch_limit_fill(
+            // The level behind the opposite best: the law of the level a
+            // best of that side reveals when it moves back.
+            let behind_best = || -> Result<Vec<(u64, f64)>> {
+                touch.ok_or("Unknown: no touch depth law for the levels up to a reduction's limit")?
+                    .after(1 - side, false, 0)
+            };
+            crate::control::terminal::touch_limit_fill(
                 side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots, tick_atoms,
-            )?;
-            changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
-            take_touch(fill.filled_lots, &mut changes);
+                &behind_best, work,
+            )?.into_iter().map(|(probability, fill)| {
+                let mut changes = Vec::with_capacity(2);
+                changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
+                take_touch(fill.filled_lots, &mut changes);
+                mark(probability, changes)
+            }).collect()
         } else {
-            changes.push(Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: 0.0 });
+            vec![mark(1.0, vec![Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: Interval::point(0.0) }])]
         }
-        vec![mark(1.0, changes)]
     } else {
         let law = disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
         if law.tick_atoms != tick_atoms {
@@ -421,7 +439,7 @@ pub(crate) fn reduction_marks(
         // cost).
         law.sweep(1 - side, lots)?.into_iter().map(|outcome| {
             let mut changes = vec![Change::Reduction {
-                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
+                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: Interval::point(outcome.cost_ticks),
             }];
             take_touch(outcome.filled_lots, &mut changes);
             mark(outcome.probability, changes)
@@ -1284,7 +1302,7 @@ impl EventLaw for ProductionLaw<'_> {
             out.push(law.event(bbo, state.core.market)?);
         }
         self.commands(state, out)?;
-        self.reduction(state, out)?;
+        self.reduction(state, out, work)?;
         self.reports(state, out)?;
         // Every mark's displayed levels and fill reports, completed in place.
         let mut marks = Vec::new();
@@ -1350,11 +1368,40 @@ mod tests {
         crate::control::model::ReportDelayLaw { reports: 4, immediate: 1, delayed_seconds: 2.0 }
     }
 
-    fn reduction_of(mark: &JointMark) -> (u64, f64) {
+    fn reduction_interval(mark: &JointMark) -> (u64, Interval) {
         mark.changes.iter().find_map(|change| match change {
             Change::Reduction { filled_lots, cost_ticks, .. } => Some((*filled_lots, *cost_ticks)),
             _ => None,
         }).unwrap()
+    }
+
+    /// A reduction whose cost is a point.
+    fn reduction_of(mark: &JointMark) -> (u64, f64) {
+        let (filled, cost) = reduction_interval(mark);
+        assert_eq!(cost.lower, cost.upper, "a point cost");
+        (filled, cost.lower)
+    }
+
+    /// The bid improved from the limit 99 to 100 (ask 101) with one
+    /// external lot there; the reduction sells 3. The level at 99 is drawn
+    /// from the touch depth law of a bid that moves back (1 or 3 lots, equal
+    /// mass): 2 filled (½ + 1½ = 2 ticks) or 3 filled (½ + 2·1½ = 3½
+    /// ticks), each split by the report law; without that law, Unknown.
+    #[test]
+    fn an_improved_bid_reduction_reads_the_level_behind_it_from_the_touch_law() {
+        let (state, _) = selling(3, 1, 3, 99);
+        let law = crate::control::model::TouchDepthLaw {
+            lot_atoms: 1,
+            after_shift: [[vec![(1, 1.0)], vec![(1, 0.5), (3, 0.5)]], [vec![(1, 1.0)], vec![(1, 1.0)]]],
+            observations: [[1, 2], [1, 1]],
+        };
+        let marks = reduction_marks(&state, None, Some(&law), 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
+        let mass = |filled: u64, cost: f64| marks.iter()
+            .filter(|mark| reduction_of(mark) == (filled, cost)).map(|mark| mark.probability).sum::<f64>();
+        assert!((mass(2, 2.0) - 0.5).abs() < 1e-12 && (mass(3, 3.5) - 0.5).abs() < 1e-12, "{marks:?}");
+        assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-12);
+        let error = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap_err();
+        assert!(error.starts_with("Unknown"), "{error}");
     }
 
     /// At the limit with enough opposite lots, the whole capped size fills
@@ -1363,7 +1410,7 @@ mod tests {
     #[test]
     fn a_touch_limit_reduction_at_the_limit_fills_from_the_touch() {
         let (state, _) = selling(3, 5, 3, 100);
-        let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         assert_eq!(marks.len(), 2);
         assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
         for mark in &marks {
@@ -1384,7 +1431,7 @@ mod tests {
     #[test]
     fn a_short_touch_fills_partly_and_the_emptied_best_moves_away() {
         let (state, _) = selling(3, 2, 3, 100);
-        let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         for mark in &marks {
             assert_eq!(reduction_of(mark).0, 2);
             assert!(mark.changes.contains(&Change::LevelRemove { side: 0, lots: 2 }));
@@ -1423,7 +1470,7 @@ mod tests {
         };
         let (mut state, _) = selling(2, 9, 2, 0);
         state.core.touch_lots[0] = None;
-        let marks = reduction_marks(&state, Some(&law), 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, Some(&law), None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         assert!((marks.iter().map(|mark| mark.probability).sum::<f64>() - 1.0).abs() < 1e-15);
         for mark in &marks {
             let reported = mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }));
@@ -1437,7 +1484,7 @@ mod tests {
     #[test]
     fn a_touch_past_the_limit_fills_nothing() {
         let (state, _) = selling(3, 5, 3, 101);
-        let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].probability, 1.0);
         assert_eq!(reduction_of(&marks[0]), (0, 0.0));
@@ -1453,7 +1500,7 @@ mod tests {
     #[test]
     fn the_reduction_is_capped_at_the_actual_position() {
         let (state, _) = selling(2, 9, 5, 100);
-        let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         assert!(marks.iter().all(|mark| reduction_of(mark).0 == 2));
     }
 
@@ -1466,11 +1513,11 @@ mod tests {
         let contract = test_contract();
         let economics = economics(&contract, &constraints());
         let (state, command) = selling(3, 5, 3, 100);
-        let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         let later = marks.iter().find(|mark| !mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();
         let (successor, reward) = super::super::generator::mark_successor(&state, later, &Wait, &economics).unwrap();
         let x = crate::control::reward::EconomicPrice::from_bbo_atoms(100, 101).ok();
-        let (profit, _) = economics.pricing.taker_reduction(x, 1, 3, 1.5).unwrap();
+        let (profit, _) = economics.pricing.taker_reduction(x, 1, 3, Interval::point(1.5)).unwrap();
         assert!((reward.profit.midpoint() - profit.midpoint()).abs() <= 1e-12 * profit.midpoint().abs().max(1.0));
         assert_eq!(successor.core.inventory, 0);
         assert_eq!(successor.core.reduce.map(|reduce| (reduce.command.id, reduce.executed)), Some((command.id, Some(3))));
@@ -1514,7 +1561,7 @@ mod tests {
         let fill = state.core.apply_change([0; 2], Change::Serve { side: 1, price_ticks: 101, lots: 5 }).unwrap().unwrap();
         assert_eq!((fill.lots, state.core.inventory), (5, 10));
         // The Reduce of 10 executes up to the 10 left, at the bid.
-        let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         assert!(marks.iter().all(|mark| reduction_of(mark) == (10, 5.0)));
         let later = marks.iter().find(|mark| !mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();
         let mut after = state.core;
@@ -1541,7 +1588,7 @@ mod tests {
         state.core.inventory = 15;
         state.core.touch_lots = [Some(20), Some(4)];
         state.core.reduce = Some(super::super::joint_fill::InFlightReduce { side: 1, command: reduce, phase: 0, executed: None });
-        let marks = reduction_marks(&state, None, 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         assert!(marks.iter().all(|mark| reduction_of(mark).0 == 10));
         // A rejection frees the slot, a phase only ages it.
         let mut aged = state.core;
@@ -1568,7 +1615,7 @@ mod tests {
     fn a_market_sweep_through_the_best_moves_it_away() {
         let law = depth_law();
         let (state, _) = selling(2, 1, 2, 0);
-        let marks = reduction_marks(&state, Some(&law), 1, Some(&report())).unwrap();
+        let marks = reduction_marks(&state, Some(&law), None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         let touch = crate::control::model::TouchDepthLaw {
             lot_atoms: 1, after_shift: [[Vec::new(), vec![(3, 1.0)]], [Vec::new(), Vec::new()]], observations: [[0, 1], [0, 0]],
         };
@@ -1599,9 +1646,9 @@ mod tests {
         state.core.orders[0] = Some(joint_fill::Order {
             key: crate::joint::control::OrderKey { id: 9, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1,
         });
-        let error = reduction_marks(&state, None, 1, Some(&report())).unwrap_err();
+        let error = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap_err();
         assert!(error.starts_with("Unknown"), "{error}");
-        let error = reduction_marks(&state, Some(&depth_law()), 1, Some(&report())).err();
+        let error = reduction_marks(&state, Some(&depth_law()), None, 1, Some(&report()), &mut usize::MAX.clone()).err();
         assert!(error.is_none_or(|error| error.starts_with("Unknown")));
     }
 }
