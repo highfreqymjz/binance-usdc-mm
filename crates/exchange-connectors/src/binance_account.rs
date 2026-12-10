@@ -783,4 +783,77 @@ mod protocol_counterexamples {
         rig.engine.state().check_risk(now + 5_500_000)?;
         Ok(())
     }
+
+    /// Protection never depends on the trading WebSocket (R4 closing line
+    /// 12): an economic cancel (one the decision made, with its certificate)
+    /// goes by ws-fapi `order.cancel` and is billed as "ws_cancel"; the same
+    /// cancel made by protection (no certificate) and a reduce-only disposal
+    /// go by REST and are billed as "cancel" and "reduce"; a place and an
+    /// amendment are billed the same on either transport. The billing of
+    /// each kind's pools, once per command, is `request_budget`'s
+    /// `each_command_draws_on_its_pools_once`.
+    #[test]
+    fn economic_cancels_go_by_ws_and_protection_by_rest() -> RigResult {
+        use crate::execution::{Wire, prepare};
+        let (mut rig, _, now) = quoting_rig("protocol-route")?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        let &(post_id, _, _, _, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
+        let binding = rig.binding().clone();
+        let mut state: State = rig.engine.state().clone();
+        let post = state.commands.get(&post_id).ok_or("Post not durable")?.clone();
+        assert_eq!(post.cost_kind().0, "place");
+        let Action::Post { key, .. } = post.command.action else { return Err("not a Post".into()) };
+        let mut next = state.commands.keys().next_back().copied().unwrap_or(0);
+        let mut durable = |state: &mut State, action: Action, ordinary: bool| -> Command {
+            next += 1;
+            let command = Command { id: next, after_ack: Vec::new(), action };
+            let mut intent = post.clone();
+            intent.command = command.clone();
+            if !ordinary {
+                intent.decision_certificate = None;
+            }
+            state.commands.insert(next, intent);
+            command
+        };
+        let economic = durable(&mut state, Action::Cancel { key }, true);
+        let protective = durable(&mut state, Action::Cancel { key }, false);
+        let reduce = durable(&mut state, Action::Reduce { side: -1, lots, limit: Some(100) }, false);
+        let kind = |state: &State, command: &Command| state.commands.get(&command.id).map(|intent| intent.cost_kind().0);
+        match prepare(&binding, &state, &economic)? {
+            Wire::Ws { method, params } => {
+                assert_eq!(method, WsMethod::Cancel);
+                assert_eq!(params["origClientOrderId"], binding.client_id(key.id)?);
+            }
+            Wire::Rest(wire) => return Err(format!("an economic cancel went by REST: {wire:?}").into()),
+        }
+        assert_eq!(kind(&state, &economic), Some("ws_cancel"));
+        match prepare(&binding, &state, &protective)? {
+            Wire::Rest(wire) => assert_eq!((wire.method.as_str(), wire.path.as_str()), ("DELETE", "/fapi/v1/order")),
+            Wire::Ws { .. } => return Err("a protective cancel went by ws-fapi".into()),
+        }
+        assert_eq!(kind(&state, &protective), Some("cancel"));
+        match prepare(&binding, &state, &reduce)? {
+            Wire::Rest(wire) => {
+                assert_eq!((wire.method.as_str(), wire.path.as_str()), ("POST", "/fapi/v1/order"));
+                assert_eq!(wire.parameters["reduceOnly"], "true");
+            }
+            Wire::Ws { .. } => return Err("a reduce-only disposal went by ws-fapi".into()),
+        }
+        assert_eq!(kind(&state, &reduce), Some("reduce"));
+        // The pools behind those kinds, as the venue's rateLimits name them:
+        // a ws-fapi place counts one order and no weight, a ws-fapi cancel
+        // one WebSocket weight and nothing in REST's pools.
+        let limits = std::collections::BTreeMap::from([
+            ("x-mbx-used-weight-1m".to_string(), mm_core::request_budget::Limit { window_ms: 60_000, capacity: 2_400 }),
+            ("x-mbx-order-count-10s".to_string(), mm_core::request_budget::Limit { window_ms: 10_000, capacity: 300 }),
+            ("ws-fapi-used-weight-1m".to_string(), mm_core::request_budget::Limit { window_ms: 60_000, capacity: 2_400 }),
+        ]);
+        use crate::binance_request_load::{WS_ORDER_CANCEL, WS_ORDER_MODIFY, WS_ORDER_PLACE, ws_command_costs};
+        let orders_only = mm_core::request_budget::Costs::from([("x-mbx-order-count-10s".to_string(), 1)]);
+        assert_eq!(ws_command_costs(WS_ORDER_PLACE, &limits), orders_only);
+        assert_eq!(ws_command_costs(WS_ORDER_MODIFY, &limits), orders_only);
+        assert_eq!(ws_command_costs(WS_ORDER_CANCEL, &limits),
+            mm_core::request_budget::Costs::from([("ws-fapi-used-weight-1m".to_string(), 1)]));
+        Ok(())
+    }
 }
