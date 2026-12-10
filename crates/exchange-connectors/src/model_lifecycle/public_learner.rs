@@ -522,10 +522,6 @@ pub(super) struct PublicState {
     /// The public layer of the own-service allocation, learned from the
     /// identified touch services the Official-Mark learner forms.
     public_service: mm_core::joint::service_base::PublicServiceLearner,
-    /// `identified_services_refused` as last seen: a rise means identified
-    /// services were lost, so the open blocks are incomplete.
-    #[serde(skip)]
-    identified_services_refused: u64,
     /// The latest observed record. No Core state is held here: a held
     /// `Arc` would make the writer's next in-place state update copy it.
     #[serde(skip)]
@@ -578,6 +574,9 @@ struct PublicServiceReport {
     #[serde(flatten)]
     learner: mm_core::joint::service_base::PublicServiceStatus,
     identified_services_refused: u64,
+    /// Lone prints at the resting best whose millisecond had no quote: not
+    /// identified (their service unobserved), never counted as zero.
+    identified_without_quote: u64,
 }
 
 /// What the operator reads (`public-learner.json`).
@@ -813,24 +812,27 @@ impl PublicState {
         });
         if coverage_open {
             self.official_mark.observe_trades(batch, forgetting_rate);
-        } else {
-            self.public_service.interrupt();
         }
-        // Every batch hands its identified services over, in node order. A
-        // refused record is a lost print: the open blocks are dropped.
-        let refused = self.official_mark.identified_services_refused();
-        if refused != self.identified_services_refused {
-            self.identified_services_refused = refused;
-            self.public_service.interrupt();
-        }
+        // Every batch hands the identification stream over in node order:
+        // the identified services, the moves of the resting best that end a
+        // stay, and the breaks (any dropped trades, a closed coverage, a
+        // refused record) that drop the open blocks.
         let lot = state.config.contract.units().lot;
-        for service in self.official_mark.drain_identified_services() {
-            let observation = mm_core::joint::service_base::ServiceObservation::from_touch(
-                service.receive_ns, service.resting_side, service.price_ticks, service.ordinary_lots,
-                service.touch_before_atoms, service.touch_after_atoms, lot,
-            )?;
-            if let Some(observation) = observation {
-                self.public_service.observe(observation)?;
+        for event in self.official_mark.drain_identified_events() {
+            match event {
+                official_mark::IdentifiedEvent::Service(service) => {
+                    let observation = mm_core::joint::service_base::ServiceObservation::from_touch(
+                        service.receive_ns, service.resting_side, service.price_ticks, service.ordinary_lots,
+                        service.touch_before_atoms, service.touch_after_atoms, lot,
+                    )?;
+                    if let Some(observation) = observation {
+                        self.public_service.observe(observation)?;
+                    }
+                }
+                official_mark::IdentifiedEvent::BestMoved { resting_side, .. } => {
+                    self.public_service.best_moved(resting_side, receive_ns)?;
+                }
+                official_mark::IdentifiedEvent::Break => self.public_service.interrupt(),
             }
         }
         if batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
@@ -1444,6 +1446,7 @@ impl PublicState {
                 public_service: PublicServiceReport {
                     learner: self.public_service.status(),
                     identified_services_refused: self.official_mark.identified_services_refused(),
+                    identified_without_quote: self.official_mark.identified_without_quote(),
                 },
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },
