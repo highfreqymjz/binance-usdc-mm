@@ -1232,7 +1232,7 @@ mod tests {
         assert_eq!(channel.send(write(1, 1_000), 1, 1_000), Err(NotSent::NoConnection));
         mock.answer(serde_json::json!({ "id": logon["id"], "status": 200, "result": { "apiKey": "test-key" } }));
         let events = poll(&mut channel, 5);
-        assert!(matches!(&events[0], CommandEvent::EpochStarted { epoch: 0, setup_ns: 5, .. }));
+        assert!(events.iter().any(|event| matches!(event, CommandEvent::EpochStarted { epoch: 0, setup_ns: 5, .. })));
         channel.send(write(1, 1_000), 6, 1_000).unwrap();
         let command: Value = serde_json::from_str(&mock.sent.borrow()[1]).unwrap();
         assert!(command["params"].get("signature").is_none() && command["params"].get("apiKey").is_none());

@@ -439,11 +439,15 @@ fn fit_hawkes_observations(
         p.validate(0.0, 10000)?;
         // The likelihood is maximized over the stable laws only: a candidate
         // whose integrated kernel has no Collatz–Wielandt certificate of
-        // spectral radius < 1 - 1e-6 is infeasible (`minimize` rejects it).
-        // This is the certificate the release requires of the fit; without
-        // it an unconstrained optimum could leave the stable region and the
-        // whole build was refused ('kernel stability not certified').
-        super::numeric::stability_certificate(&p.integrated()?, 1e-6, 10_000)?;
+        // spectral radius < 1 is infeasible (`minimize` rejects it). The
+        // certificate is itself the floating-point proof: every product and
+        // sum of max_i (Bw)_i / w_i is rounded outward, so an accepted bound
+        // is a true upper bound of ρ(B) and no extra margin is needed (the
+        // same certificate `Parameters::validate` and the Learner's
+        // stationary memory bound apply). A kernel near the boundary stays
+        // admissible; what it costs is carried where it is read, through
+        // 1/(1−ρ) in the stationary memory bound.
+        super::numeric::stability_certificate(&p.integrated()?, 0.0, 10_000)?;
         Ok(p)
     };
     let nll = |p: &Parameters| -> Result<f64> {

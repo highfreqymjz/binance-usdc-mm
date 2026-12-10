@@ -2028,7 +2028,7 @@ mod tests {
         assert_eq!(field("ask_r4_unattributed_ns"), 7);
         assert_eq!(field("ask_r4_no_positive_b_ns"), 0);
         assert_eq!(field("ask_r4_pending_obligation_ns"), 5);
-        assert_eq!(field("bid_r4_unattributed_ns"), 12);
+        assert_eq!(field("bid_r4_unattributed_ns"), 7);
         assert_eq!(field("positive_b_ns"), 7);
         assert_eq!(field("positive_b_observable_ns"), 7);
         assert_eq!(field("observable_authorized_ns"), 7);

@@ -481,15 +481,19 @@ fn poisson_reduction(fitted: &MarketCandidate) -> Result<MarketCandidate> {
     if warmup.poisson_rates.len() != parameters.channels.len() {
         return Err("Poisson reduction lacks a rate per channel".into());
     }
+    // The cap is fitted jointly with the excitation (#877), so nothing bounds
+    // it below the window's constant rate r: the reduction sets its own cap
+    // 2r with every weight 0, cap·σ(0) = 2r·½ = r exactly in binary floating
+    // point, independent of the fitted cap.
     for (channel, &rate) in parameters.channels.iter_mut().zip(&warmup.poisson_rates) {
-        if !(rate > 0.0 && rate < channel.cap) {
-            return Err("Poisson reduction rate outside the baseline cap".into());
+        if !(rate.is_finite() && rate > 0.0 && (2.0 * rate).is_finite()) {
+            return Err("Poisson reduction rate is not a positive finite rate".into());
         }
-        let [intercept, covariates @ ..] = channel.weights.as_mut_slice() else {
+        if channel.weights.is_empty() {
             return Err("Poisson reduction lacks a baseline intercept".into());
-        };
-        *intercept = (rate / (channel.cap - rate)).ln();
-        covariates.iter_mut().for_each(|weight| *weight = 0.0);
+        }
+        channel.cap = 2.0 * rate;
+        channel.weights.iter_mut().for_each(|weight| *weight = 0.0);
     }
     parameters.validate(0.0, 10000)?;
     Ok(MarketCandidate {

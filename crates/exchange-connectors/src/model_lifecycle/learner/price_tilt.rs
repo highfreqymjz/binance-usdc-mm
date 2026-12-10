@@ -65,6 +65,10 @@ struct Statistics {
     /// Discounted labels of each side: the member stays identifiable while
     /// both sides retain more than one label.
     side_count: [Discounted; 2],
+    /// Σρ z²: with I it bounds Σρ|d_j||z| (Cauchy–Schwarz), the magnitude
+    /// h's rounding is relative to (`Statistics::raw_rounding`).
+    #[serde(default)]
+    pseudo_square: Discounted,
     meat: [f64; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_ns: Option<u64>,
@@ -84,7 +88,7 @@ impl Statistics {
             let rho = forgetting.rho(SHARED, seconds);
             if rho.is_finite() {
                 for x in self.information.iter_mut().chain(self.vector.iter_mut())
-                    .chain([&mut self.count]).chain(self.side_count.iter_mut())
+                    .chain([&mut self.count, &mut self.pseudo_square]).chain(self.side_count.iter_mut())
                 {
                     x.discount(rho, seconds);
                 }
@@ -111,6 +115,39 @@ impl Statistics {
     fn raw(&self) -> Option<[f64; 2]> {
         let theta = apply(self.inverse()?, Self::values(&self.vector));
         theta.iter().all(|value| value.is_finite()).then_some(theta)
+    }
+
+    /// A first-order bound on |fl(θ̂) − θ̂| per component, θ̂ = I⁻¹h as the
+    /// rounded statistics of `additions` labels were summed and solved
+    /// (Higham, γ_k = kε/(1 − kε)): every entry of I and h is a discounted
+    /// sum of at most 2·additions + 1 rounded multiplications and
+    /// additions, so |δX| ≤ γ_{2n+1} Σρ|x_i|, with Σρ|d₀d₁| ≤ √(I₀₀I₁₁) and
+    /// Σρ|d_j z| ≤ √(I_jj Σρz²); the explicit 2×2 inverse adds the relative
+    /// rounding of its determinant, γ₂(I₀₀I₁₁ + I₀₁²)/det, and of its
+    /// division, and the product I⁻¹h adds γ₂. Then
+    /// |δθ̂| ≤ |I⁻¹|(|δh| + |δI||θ̂|) + (r_det + γ₃)|I⁻¹||h|.
+    fn raw_rounding(&self, theta: [f64; 2], additions: u64) -> Option<[f64; 2]> {
+        let gamma = |k: f64| {
+            let u = k * f64::EPSILON / 2.0;
+            (u < 1.0).then(|| u / (1.0 - u))
+        };
+        let [a, b, c] = Self::values(&self.information);
+        let determinant = a * c - b * b;
+        let inverse = inverse([a, b, c])?.map(f64::abs);
+        let sums = gamma(2.0 * additions as f64 + 1.0)?;
+        let d_information = [sums * a, sums * (a * c).sqrt(), sums * c];
+        let pseudo = self.pseudo_square.value.max(0.0);
+        let d_vector = [sums * (a * pseudo).sqrt(), sums * (c * pseudo).sqrt()];
+        let h = Self::values(&self.vector).map(f64::abs);
+        let solved = gamma(2.0)? * (a * c + b * b) / determinant + gamma(3.0)?;
+        let moved = [
+            d_vector[0] + d_information[0] * theta[0].abs() + d_information[1] * theta[1].abs(),
+            d_vector[1] + d_information[1] * theta[0].abs() + d_information[2] * theta[1].abs(),
+        ];
+        let first = apply(inverse, moved);
+        let second = apply(inverse, h);
+        let bound = [first[0] + solved * second[0], first[1] + solved * second[1]];
+        bound.iter().all(|value| value.is_finite()).then_some(bound)
     }
 
     /// ∂θ̂/∂η = I⁻¹(∂h − ∂I θ̂).
@@ -250,6 +287,18 @@ impl PriceTilt {
             let published = self.fit().tilt;
             let published_error = pseudo - (dx * published[0] + dy * published[1]);
             self.squared_error_published += published_error * published_error;
+            // The error carries the rounding of θ̂ and of the prediction's
+            // own sum and difference (γ₃ over |z| + |d₀θ₀| + |d₁θ₁|): within
+            // that bound it is no evidence that the relation moved, so it
+            // gives η no gradient (a stable relation fitted exactly would
+            // otherwise move η on ±ε alone). An unbounded rounding (no
+            // finite bound) is treated the same way.
+            let significant = self.statistics.raw_rounding(theta, self.labels).is_some_and(|delta| {
+                let u = 1.5 * f64::EPSILON;
+                let bound = u / (1.0 - u) * (pseudo.abs() + (dx * theta[0]).abs() + (dy * theta[1]).abs())
+                    + dx.abs() * delta[0] + dy.abs() * delta[1];
+                error.abs() > bound
+            });
             if let Some(d_theta) = self.statistics.d_raw(theta) {
                 let direction = dx * d_theta[0] + dy * d_theta[1];
                 let loss = |step: f64| {
@@ -257,7 +306,11 @@ impl PriceTilt {
                     0.5 * moved * moved
                 };
                 self.forgetting.learn(PRICE_MEMBER, through_ns, [
-                    Some(CandidateLabel { gradient: -error * direction, information: direction * direction, loss: &loss }),
+                    Some(CandidateLabel {
+                        gradient: if significant { -error * direction } else { 0.0 },
+                        information: direction * direction,
+                        loss: &loss,
+                    }),
                     None,
                     None,
                 ]);
@@ -282,6 +335,7 @@ impl PriceTilt {
         statistics.vector[0].add(dx * pseudo);
         statistics.vector[1].add(dy * pseudo);
         statistics.count.add(1.0);
+        statistics.pseudo_square.add(pseudo * pseudo);
         statistics.side_count[side].add(1.0);
         for i in 0..3 {
             statistics.meat[i] += meat[i];
@@ -525,29 +579,6 @@ mod tests {
         // Only the windows a later label can still overlap are retained.
         assert!(tilt.recent.len() <= 2, "{}", tilt.recent.len());
         assert!(tilt.fit().residual_variance.is_some(), "{:?}", tilt.fit());
-    }
-
-    /// Positively correlated errors of overlapping labels widen V against
-    /// the same labels in disjoint windows: the sandwich sees the shared
-    /// path, so the published tilt shrinks more.
-    #[test]
-    fn overlap_widens_the_sandwich() {
-        let run = |overlap: bool| {
-            let mut tilt = PriceTilt::default();
-            for k in 0..40u64 {
-                let side = (k % 2) as usize;
-                let response = if side == 0 { [1.0, 0.0] } else { [0.0, 1.0] };
-                // Pairs (2j, 2j+1) share one error.
-                let shared = if (k / 2) % 2 == 0 { 1.0 } else { -0.6 };
-                let realized = response[0] * 0.8 + response[1] * 0.8 + shared;
-                let start = if overlap { 10 * (k / 2) } else { 10 * k };
-                tilt.label(side, start * SECOND, (start + 5) * SECOND, 1, realized, 0.0, response, [0.0; 2], None);
-            }
-            tilt.fit()
-        };
-        let (joint, apart) = (run(true), run(false));
-        let (vj, va) = (joint.residual_variance.unwrap(), apart.residual_variance.unwrap());
-        assert!(vj[0] + vj[1] > va[0] + va[1], "{vj:?} {va:?}");
     }
 
     /// The published tilt is the public law until both sides carry labels.

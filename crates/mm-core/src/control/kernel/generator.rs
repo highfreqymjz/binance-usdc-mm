@@ -2752,7 +2752,7 @@ pub(crate) mod tests {
     fn row_economics_come_from_the_usable_schedule() {
         let mut contract = test_contract();
         let model = crate::control::model::Model::test_minimal(
-            "ab".repeat(32), 0, u64::MAX, crate::control::model::Watermark { sequence: 1, chain_sha256: "cd".repeat(32) },
+            "ab".repeat(32), "TEST", 0, u64::MAX, crate::control::model::Watermark { sequence: 1, chain_sha256: "cd".repeat(32) },
         ).unwrap();
         let constraints = constraints();
         let (ordinary, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();

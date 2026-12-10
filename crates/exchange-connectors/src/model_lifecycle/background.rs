@@ -501,6 +501,21 @@ pub(crate) fn note_deferred(kind: Kind, cause: Shortage) -> bool {
     true
 }
 
+/// A running unit on this thread was refused a resource (`cause`): the
+/// units open on it end stopped, not completed (`Unit::record` reads the
+/// thread's stop count and last cause), and the refusal is counted by its
+/// cause (`BackgroundStatus::stopped`). Only background threads run units:
+/// the event thread and the decision worker are refused the same resource
+/// without any unit of theirs being stopped, so nothing is counted there.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn note_stopped(cause: Shortage) {
+    if BACKGROUND_THREAD.with(Cell::get) {
+        STOPPED[cause as usize].fetch_add(1, SeqCst);
+        STOPS.with(|stops| stops.set(stops.get() + 1));
+        LAST_STOP.with(|last| last.set(Some(cause)));
+    }
+}
+
 /// A unit of `kind` starts, or none is due any more: its episode ends.
 pub(crate) fn note_admitted(kind: Kind) {
     WAITING_ON[kind as usize].store(0, SeqCst);
@@ -911,5 +926,30 @@ mod tests {
         // A need no core completes within its budget.
         let whole = rate_of(cpu(2, 0, 0, 0, None), 0);
         assert_eq!(rate_shortage(&whole, Some(Need { cpu_ns: 2_000_000_000, ..NEED })), Some(Shortage::Deadline));
+    }
+
+    #[test]
+    fn a_refused_unit_ends_stopped_and_counts_its_cause_only_on_a_background_thread() {
+        // Only this test runs units of this kind.
+        let kind = Kind::LearningStatus;
+        let read = || (UNITS[kind as usize].load(SeqCst), STOPPED_UNITS[kind as usize].load(SeqCst),
+            STOPPED[Shortage::Memory as usize].load(SeqCst));
+        let (units, stopped, memory) = read();
+        std::thread::spawn(move || {
+            // A foreground thread refused a resource stops no unit.
+            let unit = Unit::begin(kind);
+            note_stopped(Shortage::Memory);
+            unit.end();
+        }).join().unwrap();
+        assert_eq!(read(), (units + 1, stopped, memory));
+        std::thread::spawn(move || {
+            BACKGROUND_THREAD.with(|flag| flag.set(true));
+            let unit = Unit::begin(kind);
+            note_stopped(Shortage::Memory);
+            unit.end();
+            // The next unit on the thread is refused nothing: it completes.
+            Unit::begin(kind).end();
+        }).join().unwrap();
+        assert_eq!(read(), (units + 2, stopped + 1, memory + 1));
     }
 }

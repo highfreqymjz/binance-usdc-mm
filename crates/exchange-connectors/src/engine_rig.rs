@@ -43,7 +43,12 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
         budget: mm_core::request_budget::RequestBudget::new(
             1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
         )?,
-        command_costs: Default::default(),
+        // Every command kind the Core can attempt costs one request of the
+        // rig's single window (`maximum_command_attempts` needs a cost for
+        // each kind).
+        command_costs: ["place", "amend", "cancel", "ws_cancel", "reduce"].into_iter()
+            .map(|kind| (kind.into(), [("requests".into(), 1)].into()))
+            .collect(),
     };
     Ok(serde_json::from_value(json!({
         "contract": {
@@ -183,7 +188,9 @@ impl Rig {
         let observation = crate::clock_check::clock_observation(
             &self.engine.state().config.contract, body.as_bytes(), receive_ns, request_started_ns,
             received_ms * 1_000_000, request_started_ns.checked_add(validity_ns), offset, uncertainty_ms,
-            std::time::Duration::from_millis(50), std::time::Duration::from_millis(1_000),
+            // Admission (1 s) bounds the venue's acceptance window and
+            // covers the write timeout (50 ms): `AccountingTimePolicy::range`.
+            std::time::Duration::from_millis(1_000), std::time::Duration::from_millis(50),
         )?;
         Ok(self.engine.apply(mm_core::engine::Event::AuthorityObservation(observation))?)
     }
@@ -425,7 +432,7 @@ pub(crate) fn quoting_rig_with(
     let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
     let units = *state.config.contract.units();
     let model = std::sync::Arc::new(mm_core::control::model::Model::test_quoting(
-        contract_sha256, 1, expires_ns, through.clone(), units.tick, units.lot,
+        contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through.clone(), units.tick, units.lot,
     )?);
     rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, None)?;
     let constraints = rig.engine.state().config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(Some(10_000.0))?;
@@ -662,7 +669,7 @@ mod tests {
         let state = rig.engine.state();
         let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
         let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
-        let mut model = mm_core::control::model::Model::test_minimal(contract_sha256, 1, expires_ns, through)?;
+        let mut model = mm_core::control::model::Model::test_minimal(contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through)?;
         adjust(&mut model);
         model.validate()?;
         let model = std::sync::Arc::new(model);

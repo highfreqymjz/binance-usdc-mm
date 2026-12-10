@@ -1895,7 +1895,7 @@ mod tests {
         use crate::control::condition::{ConditionLeaves, ConditionStay, tests::law};
         let law = law(0.5);
         let stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 1.2, 1.6].into_iter()
-            .map(|h| ConditionStay { memory: vec![vec![h]], features: vec![1.0], seconds: 1e-3, events: Vec::new() })
+            .map(|h| ConditionStay { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds: 1e-3, events: Vec::new() })
             .collect();
         let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
         let coarse = leaves.partition();
@@ -1925,7 +1925,7 @@ mod tests {
         use crate::control::condition::{ConditionLeaves, ConditionStay, tests::law};
         let law = law(0.5);
         let stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 1.2, 1.6].into_iter()
-            .map(|h| ConditionStay { memory: vec![vec![h]], features: vec![1.0], seconds: 1e-3, events: Vec::new() })
+            .map(|h| ConditionStay { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds: 1e-3, events: Vec::new() })
             .collect();
         let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
         let candidate = Candidate {

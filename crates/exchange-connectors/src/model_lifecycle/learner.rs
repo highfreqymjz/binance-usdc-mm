@@ -1082,7 +1082,7 @@ mod touch_evidence_tests {
     #[test]
     fn condition_exposure_keeps_the_recent_window() {
         let point = |seconds: f64, h: f64| mm_core::control::model::ConditionExposurePoint {
-            memory: vec![vec![h]], features: vec![1.0], seconds, events: Vec::new(),
+            memory: vec![vec![h]], features: mm_core::control::model::MarketFeature::test_values(), seconds, events: Vec::new(),
         };
         let mut statistics = super::ConditionExposureStatistics {
             parameters_sha256: Some("a".repeat(64)), complete: true, ..Default::default()
@@ -5341,9 +5341,7 @@ fn market_law(
         parameters: candidate.parameters.clone(),
         parameters_sha256: candidate.parameters_sha256.clone(),
         conditional_exposure,
-        features: vec![
-            MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels },
-        ],
+        features: MarketFeature::law(imbalance_levels).to_vec(),
         trained_through: Watermark {
             sequence: candidate.trained_through.sequence,
             chain_sha256: candidate.trained_through.chain_hash.clone(),
@@ -6607,7 +6605,7 @@ mod public_layer_tests {
 
     fn law_with(public: PublicServiceLaw) -> ExecutionLaw {
         let through = Watermark { sequence: 1, chain_sha256: "0".repeat(64) };
-        let mut law = mm_core::control::model::Model::test_minimal("0".repeat(64), 1, 10_000_000_000, through)
+        let mut law = mm_core::control::model::Model::test_minimal("0".repeat(64), "TEST", 1, 10_000_000_000, through)
             .unwrap()
             .execution;
         law.service.public = Some(public);
