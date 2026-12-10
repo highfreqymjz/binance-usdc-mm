@@ -192,7 +192,7 @@ pub fn mark_edges_family(quantities: &[i64]) -> Result<Vec<Vec<i64>>> {
             n += count;
             excess += count * (quantity - start) as f64;
         }
-        let success = ((n + 0.5) / (n + 0.5 + excess)).clamp(1e-6, 1.0 - 1e-9);
+        let success = ((n + 0.5) / (n + 0.5 + excess)).min(1.0_f64.next_down());
         let geometric = if n > 0.0 { n * success.ln() + excess * (-success).ln_1p() } else { 0.0 };
         if n > 0.0 { n * (n + 0.5).ln() + geometric } else { geometric }
     };
