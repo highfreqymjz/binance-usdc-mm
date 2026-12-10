@@ -217,7 +217,11 @@ pub(crate) enum DepthSource {
     Cut,
     /// A model state: the level an unfollowed order joins is the invariant
     /// law of its distance (`market_events::untracked_level`); a distance
-    /// needs that law too (`QueueRemovalLaw::invariant_level_mean`).
+    /// needs that law too (`QueueRemovalLaw::invariant_level_mean`). At a
+    /// distance whose lots join and never leave (κ = 0, α > 0) the live
+    /// decision may still quote on the covered book while a model reaction
+    /// never does: a deliberate, conservative difference (no level law is
+    /// made up for the reaction; the live level is the book's).
     Model,
 }
 
