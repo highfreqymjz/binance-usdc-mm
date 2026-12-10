@@ -1615,7 +1615,7 @@ pub(crate) mod tests {
     fn the_tail_service_follows_the_allocation_law() {
         use crate::control::model::{ConditionalServiceLaw, ServiceCondition, ServiceRow};
         use crate::joint::hawkes::MarkLaw;
-        let marks = MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.25, tail_offset: 0 };
+        let marks = MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.25, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 };
         let condition = ServiceCondition { side: 0, distance_ticks: 0, order_lots: 2, ordinary_lots: 10 };
         let service = ConditionalServiceLaw {
             rows: vec![ServiceRow {
