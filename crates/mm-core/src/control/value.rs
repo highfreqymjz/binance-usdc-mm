@@ -530,13 +530,56 @@ impl Propagation {
 /// only when it saves sparse work and its full original-equation error
 /// bound meets the budget. Otherwise F = ∅ and the same centered
 /// uniformization runs on every available row.
+/// A single segment without earlier pieces (tests; production goes through
+/// `evaluate_with` and the band's memo).
+#[cfg(test)]
 pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Result<CenteredValues> {
+    evaluate_with(segment, &mut ReductionMemo::default(), work)
+}
+
+/// What the solves of one frozen row set (every piece of one policy band)
+/// learned for the next piece on the same rows (§5.0 "已验证选择随真实
+/// 模型/合法域变化复核", not recomputed per calendar piece):
+/// - a refusal that depends on the rows alone (no time-scale evidence, no
+///   transient block, failed checks) is not attempted again;
+/// - the sparse work per second an unreduced solve of these rows actually
+///   took: the unreduced estimate is the smaller of Λs·(…) and it.
+/// Its owner creates it for one row set and drops it with them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReductionMemo {
+    pub(super) refused: Option<ReductionRefusal>,
+    pub(super) unreduced_work_per_second: Option<f64>,
+}
+
+impl ReductionMemo {
+    fn rows_only(refusal: ReductionRefusal) -> bool {
+        matches!(refusal, ReductionRefusal::NoTimeScaleEvidence | ReductionRefusal::NoTransientBlock | ReductionRefusal::ChecksFailed)
+    }
+}
+
+/// `evaluate` with the memo of earlier pieces on the same rows.
+pub(crate) fn evaluate_with(segment: &Segment<'_>, memo: &mut ReductionMemo, work: &mut dyn SolverWork) -> Result<CenteredValues> {
     let checked = check_segment(segment, None)?;
-    let refusal = match reduction::evaluate_reduced(segment, &checked, work)? {
-        Ok(reduced) => return Ok(reduced),
-        Err(refusal) => refusal,
+    let refusal = match memo.refused {
+        Some(refusal) => refusal,
+        None => match reduction::evaluate_reduced(segment, &checked, memo.unreduced_work_per_second, work)? {
+            Ok(reduced) => return Ok(reduced),
+            Err(refusal) => {
+                if ReductionMemo::rows_only(refusal) {
+                    memo.refused = Some(refusal);
+                }
+                refusal
+            }
+        },
     };
+    let seconds = segment.nodes[segment.nodes.len() - 1];
+    let remaining = work.remaining();
     let mut values = evaluate_columns(segment, checked, None, work)?.pop().ok_or("missing value column")?;
+    let used = remaining.saturating_sub(work.remaining());
+    if seconds > 0.0 && used > 0 {
+        let rate = used as f64 / seconds;
+        memo.unreduced_work_per_second = Some(memo.unreduced_work_per_second.map_or(rate, |old| old.max(rate)));
+    }
     values.reduction = ReductionOutcome::Refused(refusal);
     Ok(values)
 }
@@ -1428,6 +1471,28 @@ pub(super) mod tests {
         assert!(forward.complete);
         let total: f64 = forward.occupancy.iter().sum();
         assert!((total - 1e4).abs() <= 1e-6 * 1e4);
+    }
+
+    /// The memo of one row set: a refusal that depends on the rows alone
+    /// (here no departure gap) is not attempted again on the next piece,
+    /// and the measured unreduced work per second is kept for the next
+    /// piece's estimate; the values are the same either way.
+    #[test]
+    fn the_band_memo_skips_rows_only_refusals_and_measures_the_solve() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1.0), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let terminal = [0.0; 3];
+        let nodes = [0.0, 2.0];
+        let seg = segment(&rows, &terminal, &nodes, 1e-9);
+        let mut memo = ReductionMemo::default();
+        let mut first = usize::MAX / 2;
+        let a = evaluate_with(&seg, &mut memo, &mut first).unwrap();
+        assert_eq!(memo.refused, Some(ReductionRefusal::NoTimeScaleEvidence));
+        assert!(memo.unreduced_work_per_second.is_some_and(|rate| rate > 0.0));
+        let mut second = usize::MAX / 2;
+        let b = evaluate_with(&seg, &mut memo, &mut second).unwrap();
+        assert!(second > first, "the second piece repeated the attempt");
+        assert_eq!(a.nodes[1].values, b.nodes[1].values);
+        assert_eq!(b.reduction, ReductionOutcome::Refused(ReductionRefusal::NoTimeScaleEvidence));
     }
 
     /// A closed class inside the fast candidate set (two fast states that

@@ -421,10 +421,10 @@ fn generator_apply(sub: &Available, v: &[f64]) -> (Vec<f64>, f64) {
 
 /// The fast–slow reduction of one segment, or None (F = ∅).
 pub(super) fn evaluate_reduced(
-    segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
+    segment: &Segment<'_>, checked: &Checked, measured: Option<f64>, work: &mut dyn SolverWork,
 ) -> Result<std::result::Result<CenteredValues, ReductionRefusal>> {
     let mut refusal = ReductionRefusal::NotApplicable;
-    match attempt(segment, checked, &mut refusal, work) {
+    match attempt(segment, checked, measured, &mut refusal, work) {
         Ok(Some((mut values, report))) => {
             values.reduction = ReductionOutcome::Used(report);
             Ok(Ok(values))
@@ -440,11 +440,16 @@ pub(super) fn evaluate_reduced(
 pub(super) fn try_reduce(
     segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
-    attempt(segment, checked, &mut ReductionRefusal::NotApplicable, work)
+    attempt(segment, checked, None, &mut ReductionRefusal::NotApplicable, work)
 }
 
+/// `measured`: the sparse work per second an unreduced solve of these rows
+/// actually took (an earlier piece; `value::ReductionMemo`): the
+/// unreduced estimate is the smaller of the uncontracted Λs·(…) and it,
+/// so a reduction must save against what the solve really costs.
 fn attempt(
-    segment: &Segment<'_>, checked: &Checked, refusal: &mut ReductionRefusal, work: &mut dyn SolverWork,
+    segment: &Segment<'_>, checked: &Checked, measured: Option<f64>, refusal: &mut ReductionRefusal,
+    work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
     let rows = segment.rows;
     let n = rows.len();
@@ -460,7 +465,8 @@ fn attempt(
         return Ok(None);
     }
     let nodes = segment.nodes.len();
-    let unreduced = solve_work(super::minimal_safe_rate(largest)?, seconds, nonzeros, n, nodes);
+    let estimate = solve_work(super::minimal_safe_rate(largest)?, seconds, nonzeros, n, nodes);
+    let unreduced = measured.map_or(estimate, |rate| estimate.min(rate * seconds));
     let mut spent = (nonzeros + n) as f64;
     if spent >= unreduced {
         *refusal = ReductionRefusal::CheaperUnreduced;
