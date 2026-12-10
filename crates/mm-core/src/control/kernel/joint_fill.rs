@@ -729,7 +729,7 @@ impl EventPricing<'_> {
     /// Economic reward and net cash of one protective reduce-only sweep
     /// (final design §5.2, the authorized disposal): `lots` filled on
     /// order `side` (0 buys from the asks, 1 sells into the bids) at the external
-    /// book's expected cost `cost_ticks` from the mid summed over the
+    /// book's conditional cost enclosure `cost_ticks` from the mid summed over the
     /// filled lots (`DisposalDepthLaw::sweep`), taken as the economic mid X
     /// (own orders are cancelled before the sweep). Average execution price
     /// X ∓ cost/lots ticks; the fee is the official taker fee at that

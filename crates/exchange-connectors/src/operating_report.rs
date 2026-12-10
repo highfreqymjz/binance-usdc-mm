@@ -604,7 +604,7 @@ mod tests {
             }),
         };
         state.operating_opening = Some(cut(2, 1_000_000_000, 100, 2));
-        state.operating_ledger.closing = Some(cut(4, 2_000_000_000, 112, 4));
+        state.operating_ledger.closing = Some(cut(6, 2_000_000_000, 112, 6));
         // A flat close is also its own disposal settlement, as the Core records it.
         state.operating_ledger.disposal_settlement = state.operating_ledger.closing.clone();
         state.operating_ledger.bookings.insert(3, BookingBatch {
@@ -621,9 +621,9 @@ mod tests {
         std::fs::create_dir(&directory)?;
         let result = (|| -> TestResult {
             let wal = directory.join("core.wal");
-            let file = checkpoint::path(&wal, 4);
+            let file = checkpoint::path(&wal, 6);
             let write = |state: &State| -> TestResult {
-                std::fs::write(&file, checkpoint::encode(state, 4, [4; 32], None)?)?;
+                std::fs::write(&file, checkpoint::encode(state, 6, [6; 32], None)?)?;
                 Ok(())
             };
             write(&state)?;
@@ -631,7 +631,7 @@ mod tests {
             let report = run(&file, &binding)?;
             assert_eq!(report.exact_trading_cash_change_18, 12);
             assert_eq!(report.recomputed_trading_cash_change_18, 12);
-            assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 4));
+            assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 6));
             use mm_core::engine::VenueEquity;
             use mm_core::operating_ledger::CapitalBoundary;
             let receipt = |margin_balance_18| VenueEquity {
@@ -643,17 +643,18 @@ mod tests {
             closing.venue.ledger_cash_18 = 212;
             closing.venue.venue_cash_18 = 212;
             closing.venue.equity = Some(receipt(212));
-            state.operating_ledger.bookings.insert(3, BookingBatch {
-                receive_ns: 1_500_000_000,
-                trades: Vec::new(),
-                cash: vec![
-                    CashBooking { identity: "before-capital".into(), amount_18: 10, capital: false, reported_income_ms: None },
-                    CashBooking { identity: "deposit".into(), amount_18: 100, capital: true, reported_income_ms: None },
-                    CashBooking { identity: "after-capital".into(), amount_18: 2, capital: false, reported_income_ms: None },
-                ],
-                // Synthetic fixture: the deposit's exact boundary is known.
-                capital_boundary: Some(CapitalBoundary { before_18: 110, after_18: 210 }),
-            });
+            for (sequence, identity, amount_18, capital, capital_boundary) in [
+                (3, "before-capital", 10, false, None),
+                (4, "deposit", 100, true, Some(CapitalBoundary { before_18: 110, after_18: 210 })),
+                (5, "after-capital", 2, false, None),
+            ] {
+                state.operating_ledger.bookings.insert(sequence, BookingBatch {
+                    receive_ns: 1_500_000_000,
+                    trades: Vec::new(),
+                    cash: vec![CashBooking { identity: identity.into(), amount_18, capital, reported_income_ms: None }],
+                    capital_boundary,
+                });
+            }
             write(&state)?;
             let report = run(&file, &binding)?;
             assert_eq!(report.booked_external_capital_18, 100);
