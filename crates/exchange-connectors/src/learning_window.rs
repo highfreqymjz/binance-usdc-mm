@@ -288,15 +288,16 @@ impl Assembler {
             }
         }
         let units = state.config.contract.units();
+        // Both bounds of the own part of the book (§4.3): an observation
+        // whose touch or imbalance differs between them is censored.
         let own = state.own_displayed_bounds()?;
-        let touch = mm_core::control::market::Touch::of_book(
-            &state.book,
-            own,
-            mark,
-            units.tick,
-            units.lot,
-        )?;
+        let certain = state.own_displayed_certain()?;
         let support = &self.spec.support;
+        let touch = mm_core::control::market::Touch::of_book(&state.book, own, mark, units.tick, units.lot)?;
+        let other = mm_core::control::market::Touch::of_book(&state.book, certain, mark, units.tick, units.lot)?;
+        if (touch.bid_ticks, touch.ask_ticks) != (other.bid_ticks, other.ask_ticks) {
+            return Err("own order presence on the touch unconfirmed".into());
+        }
         let spread = touch.spread_ticks();
         if spread < support.minimum_spread_ticks
             || spread > support.maximum_spread_ticks
@@ -325,6 +326,9 @@ impl Assembler {
         self.last_time = Some(time);
         let imbalance = depth_imbalance(&state.book, self.spec.imbalance_levels, own)?
             .ok_or("traded market depth imbalance unavailable")?;
+        if own != certain && depth_imbalance(&state.book, self.spec.imbalance_levels, certain)? != Some(imbalance) {
+            return Err("depth imbalance ambiguous: an own order's presence on the book is unconfirmed".into());
+        }
         let reference = if with_reference && state.config.contract.identity.reference_market.is_some() {
             state.reference_imbalance(frame.receive_ns, self.spec.maximum_market_age_ns)
                 .ok_or("reference market ticker unavailable")?
