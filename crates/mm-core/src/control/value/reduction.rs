@@ -426,27 +426,36 @@ fn generator_apply(sub: &Available, v: &[f64]) -> (Vec<f64>, f64) {
 }
 
 /// The fast–slow reduction of one segment, or None (F = ∅).
-/// A refusal, with the unreduced values when the attempt already solved
-/// the whole segment with the full generator (a boundary layer whose
-/// handoff never found room: that solve is the unreduced solve).
+/// A refusal; whether it is settled for these rows on this available set
+/// and strip length (every candidate was tried and each failed on the rows
+/// alone, or there was none); and the unreduced values when the attempt
+/// already solved the whole segment with the full generator (a boundary
+/// layer whose handoff never found room: that solve is the unreduced one,
+/// and such a refusal depends on the terminal, so it is never settled).
 pub(super) struct Refused {
     pub refusal: ReductionRefusal,
+    pub settled: bool,
     pub unreduced: Option<CenteredValues>,
 }
 
 pub(super) fn evaluate_reduced(
-    segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
+    segment: &Segment<'_>, checked: &Checked, measured: Option<f64>, work: &mut dyn SolverWork,
 ) -> Result<std::result::Result<CenteredValues, Refused>> {
     let mut refusal = ReductionRefusal::NotApplicable;
+    let mut settled = false;
     let mut unreduced = None;
-    match attempt(segment, checked, &mut refusal, &mut unreduced, work) {
+    match attempt(segment, checked, measured, &mut refusal, &mut settled, &mut unreduced, work) {
         Ok(Some((mut values, report))) => {
             values.reduction = ReductionOutcome::Used(report);
             Ok(Ok(values))
         }
-        Ok(None) => Ok(Err(Refused { refusal, unreduced })),
-        Err(reason) if solver_resource_exhausted(&reason) => Ok(Err(Refused { refusal: ReductionRefusal::Resources, unreduced: None })),
-        Err(reason) if reason.starts_with("Unknown") => Ok(Err(Refused { refusal: ReductionRefusal::Unknown, unreduced: None })),
+        Ok(None) => Ok(Err(Refused { refusal, settled: settled && unreduced.is_none(), unreduced })),
+        Err(reason) if solver_resource_exhausted(&reason) => {
+            Ok(Err(Refused { refusal: ReductionRefusal::Resources, settled: false, unreduced: None }))
+        }
+        Err(reason) if reason.starts_with("Unknown") => {
+            Ok(Err(Refused { refusal: ReductionRefusal::Unknown, settled: false, unreduced: None }))
+        }
         Err(reason) => Err(reason),
     }
 }
@@ -455,13 +464,22 @@ pub(super) fn evaluate_reduced(
 pub(super) fn try_reduce(
     segment: &Segment<'_>, checked: &Checked, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
-    attempt(segment, checked, &mut ReductionRefusal::NotApplicable, &mut None, work)
+    attempt(segment, checked, None, &mut ReductionRefusal::NotApplicable, &mut false, &mut None, work)
 }
 
+/// `measured`: the sparse work per second an unreduced solve of these rows
+/// actually took (an earlier piece; `value::ReductionMemo`): the
+/// unreduced estimate is the smaller of the uncontracted Λs·(…) and it,
+/// so a reduction must save against what the solve really costs.
+///
+/// `settled` is set when every candidate was tried and each failed on the
+/// rows alone (or there was none): the refusal then holds for the same
+/// rows, available set and strip length.
 fn attempt(
-    segment: &Segment<'_>, checked: &Checked, refusal: &mut ReductionRefusal, unreduced_values: &mut Option<CenteredValues>,
-    work: &mut dyn SolverWork,
+    segment: &Segment<'_>, checked: &Checked, measured: Option<f64>, refusal: &mut ReductionRefusal,
+    settled: &mut bool, unreduced_values: &mut Option<CenteredValues>, work: &mut dyn SolverWork,
 ) -> Result<Option<(CenteredValues, ReductionReport)>> {
+    *settled = false;
     let rows = segment.rows;
     let n = rows.len();
     let seconds = segment.nodes[segment.nodes.len() - 1];
@@ -476,7 +494,8 @@ fn attempt(
         return Ok(None);
     }
     let nodes = segment.nodes.len();
-    let unreduced = solve_work(super::minimal_safe_rate(largest)?, seconds, nonzeros, n, nodes);
+    let estimate = solve_work(super::minimal_safe_rate(largest)?, seconds, nonzeros, n, nodes);
+    let unreduced = measured.map_or(estimate, |rate| estimate.min(rate * seconds));
     let mut spent = (nonzeros + n) as f64;
     if spent >= unreduced {
         *refusal = ReductionRefusal::CheaperUnreduced;
@@ -495,11 +514,13 @@ fn attempt(
     let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
     *refusal = ReductionRefusal::NoTimeScaleEvidence;
     let stage = |at: ReductionRefusal, refusal: &mut ReductionRefusal| *refusal = (*refusal).max(at);
+    // Every candidate tried, each refused on the rows alone, so far.
+    let mut rows_only = true;
     for threshold in candidates(&departure, seconds) {
         let scan = sub.column.len() + 3 * d;
         if spent + scan as f64 >= unreduced {
             stage(ReductionRefusal::NotEconomic, refusal);
-            break;
+            return Ok(None);
         }
         reserve_solver_items::<usize>(work, scan)?;
         work.charge(scan)?;
@@ -521,10 +542,15 @@ fn attempt(
             solve_work(super::minimal_safe_rate(slow_departure)?, seconds, slow_nonzeros, d - fast_count, nodes)
         };
         if spent + cheapest >= unreduced {
+            rows_only = false;
             continue;
         }
-        let Some(elimination) = eliminate(&sub, &fast, unreduced - cheapest, &mut spent, work)? else { continue };
+        let Some(elimination) = eliminate(&sub, &fast, unreduced - cheapest, &mut spent, work)? else {
+            rows_only = false;
+            continue;
+        };
         if spent + cheapest >= unreduced {
+            rows_only = false;
             continue;
         }
         let exit_law = elimination.exit_law(d, &mut spent, work)?;
@@ -534,7 +560,10 @@ fn attempt(
         )? {
             return Ok(Some(found));
         }
-        *refusal = (*refusal).max(this);
+        stage(this, refusal);
+        // A failed check (X, ℓ, residuals) is the rows'; economy and the
+        // bound depend on the strip and its terminal.
+        rows_only &= this == ReductionRefusal::ChecksFailed;
         // Only this candidate's own bound, at the terminal, calls for the
         // boundary layer (not a stage another candidate reached).
         if this == ReductionRefusal::BoundOverBudget {
@@ -548,9 +577,10 @@ fn attempt(
             }
         }
         if spent >= unreduced {
-            break;
+            return Ok(None);
         }
     }
+    *settled = rows_only;
     Ok(None)
 }
 
