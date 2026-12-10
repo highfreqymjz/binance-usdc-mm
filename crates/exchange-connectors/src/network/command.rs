@@ -681,6 +681,247 @@ fn rate_limits(response: &Value) -> Vec<RateLimit> {
     }).unwrap_or_default()
 }
 
+/// The next instant (monotonic ns) the channel has something to do without
+/// a frame arriving: the earliest unreported deadline in flight, the pong
+/// deadline of a connection, or the rotation of the sending one.
+impl<T: Transport> CommandChannel<T> {
+    pub(crate) fn next_wake(&self) -> Option<u64> {
+        let connections = self.current.iter().chain(&self.draining).chain(&self.pending);
+        let mut next: Option<u64> = None;
+        let mut at = |ns: u64| next = Some(next.map_or(ns, |known| known.min(ns)));
+        for connection in connections {
+            at(connection.last_ping_ns.saturating_add(PONG_DEADLINE_NS).saturating_add(1));
+            for request in connection.in_flight.values().filter(|request| !request.reported) {
+                at(request.deadline_ns);
+            }
+        }
+        if let Some(current) = &self.current
+            && self.pending.is_none()
+        {
+            let lead = self.last_setup_ns.unwrap_or(0);
+            at(current.started_ns.saturating_add(CONNECTION_LIFETIME_NS).saturating_sub(lead));
+        }
+        next
+    }
+
+    /// Whether a successor or a sending connection exists.
+    fn connected(&self) -> bool {
+        self.current.is_some() || self.pending.is_some()
+    }
+}
+
+/// How the IO thread opens connections.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConnectPolicy {
+    pub timeout: std::time::Duration,
+    pub max_message: usize,
+}
+
+/// What the IO thread and the writers share.
+struct Shared {
+    channel: CommandChannel<Feed>,
+    /// The first event of each request a writer waits for, by request id;
+    /// None until it arrives.
+    waiting: BTreeMap<String, Option<CommandEvent>>,
+    /// Session events (epochs, revocation) and request events no writer
+    /// waits for any more (a late answer after Unknown), for the caller's
+    /// run log, oldest first.
+    session: VecDeque<CommandEvent>,
+    /// The connect policy refused reconnecting (compliance, 418): nothing
+    /// is connected again in this run.
+    halted: Option<String>,
+}
+
+/// The ordinary command channel on an IO thread of its own (A0's request):
+/// the thread owns the connections, waits for frames without spinning
+/// (mio readiness, with a timeout at the channel's next deadline, pong
+/// deadline or rotation), delivers each request's first event to its
+/// waiting writer and wakes the service thread. Writers send on their own
+/// thread under a short lock. Connecting, rotation and reconnects happen
+/// only on the IO thread.
+pub(crate) struct CommandIo {
+    shared: std::sync::Arc<(std::sync::Mutex<Shared>, std::sync::Condvar)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    interrupt: std::sync::Arc<mio::Waker>,
+    clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+const INTERRUPT: mio::Token = mio::Token(0);
+
+impl CommandIo {
+    /// Start the IO thread. `clock`: the Core's monotonic ns (the domain of
+    /// `CommandWrite::deadline_ns`); `waker`: woken whenever events arrive.
+    pub(crate) fn start(
+        signing: Signing,
+        run: &str,
+        policy: ConnectPolicy,
+        clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+        waker: crate::wake::Waker,
+    ) -> std::result::Result<Self, String> {
+        let channel = CommandChannel::new(signing, run)?;
+        let poll = mio::Poll::new().map_err(|error| error.to_string())?;
+        let interrupt = std::sync::Arc::new(mio::Waker::new(poll.registry(), INTERRUPT).map_err(|error| error.to_string())?);
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(Shared { channel, waiting: BTreeMap::new(), session: VecDeque::new(), halted: None }),
+            std::sync::Condvar::new(),
+        ));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (thread_shared, thread_stop, thread_clock) = (std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop), std::sync::Arc::clone(&clock));
+        std::thread::Builder::new()
+            .name("ws-fapi-commands".into())
+            .spawn(move || io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker))
+            .map_err(|error| format!("command IO thread: {error}"))?;
+        Ok(Self { shared, stop, interrupt, clock })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
+        self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Send one write on the caller's thread (see `CommandChannel::send`);
+    /// its first event is then awaited with `wait`.
+    pub(crate) fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
+        let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
+        let now_ns = (self.clock)();
+        let mut shared = self.lock();
+        let handoff = shared.channel.send(write, now_ns, wall_ms)?;
+        shared.waiting.insert(handoff.request_id.clone(), None);
+        drop(shared);
+        // The IO thread recomputes its next deadline with this request.
+        let _ = self.interrupt.wake();
+        Ok(handoff)
+    }
+
+    /// The first event of the request `handoff` names, waiting until
+    /// `until` at the latest. Later events of the same request (an answer
+    /// after Unknown) go to `take_session_event`.
+    pub(crate) fn wait(&self, handoff: &Handoff, until: std::time::Instant) -> Option<CommandEvent> {
+        let (lock, arrived) = &*self.shared;
+        let mut shared = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(slot) = shared.waiting.get_mut(&handoff.request_id)
+                && let Some(event) = slot.take()
+            {
+                shared.waiting.remove(&handoff.request_id);
+                return Some(event);
+            }
+            let Some(left) = until.checked_duration_since(std::time::Instant::now()).filter(|left| !left.is_zero()) else {
+                // The writer stops waiting: a later event of this request
+                // goes to the session queue.
+                shared.waiting.remove(&handoff.request_id);
+                return None;
+            };
+            shared = arrived.wait_timeout(shared, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+
+    /// The next session event (epoch started or ended, revocation, late
+    /// answers), oldest first.
+    pub(crate) fn take_session_event(&self) -> Option<CommandEvent> {
+        self.lock().session.pop_front()
+    }
+
+    /// Requests in flight on every connection, for the run log.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.lock().channel.in_flight()
+    }
+
+    /// Why the IO thread stopped connecting, if it did.
+    pub(crate) fn halted(&self) -> Option<String> {
+        self.lock().halted.clone()
+    }
+}
+
+impl Drop for CommandIo {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.interrupt.wake();
+    }
+}
+
+/// The IO thread: connect when no connection exists, rotate when due, wait
+/// for readiness or the next deadline, read, deliver.
+fn io_loop(
+    mut poll: mio::Poll,
+    shared: std::sync::Arc<(std::sync::Mutex<Shared>, std::sync::Condvar)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+    policy: ConnectPolicy,
+    waker: crate::wake::Waker,
+) {
+    let (lock, arrived) = &*shared;
+    let lock = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut events = mio::Events::with_capacity(8);
+    let mut next_token = 1usize;
+    let mut failures = 0u32;
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let now_ns = clock();
+        let (connect, halted) = {
+            let shared = lock();
+            (!shared.channel.connected() || shared.channel.rotation_due(now_ns), shared.halted.is_some())
+        };
+        if connect && !halted {
+            // The handshake blocks this thread only; writers keep sending
+            // on the connection in force.
+            let started_ns = clock();
+            match connect_feed(policy).and_then(|mut feed| {
+                let token = mio::Token(next_token);
+                super::register(&poll, &mut feed, token).map_err(ConnectError::Transport)?;
+                Ok(feed)
+            }) {
+                Ok(feed) => {
+                    next_token += 1;
+                    failures = 0;
+                    let wall_ms = crate::rest::system_wall_ms().unwrap_or(0);
+                    let mut shared = lock();
+                    let adopted = shared.channel.adopt(feed, started_ns, clock(), wall_ms);
+                    if let Err(refused) = adopted {
+                        shared.halted.get_or_insert_with(|| format!("{refused:?}"));
+                    }
+                }
+                Err(error) => match super::reconnect_delay(Some(&error), failures) {
+                    Some(delay) => {
+                        failures = failures.saturating_add(1);
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    None => lock().halted = Some(error.to_string()),
+                },
+            }
+        }
+        let timeout = lock().channel.next_wake().map(|at| std::time::Duration::from_nanos(at.saturating_sub(clock())));
+        if poll.poll(&mut events, timeout).is_err() {
+            continue;
+        }
+        let mut out = Vec::new();
+        let mut shared = lock();
+        shared.channel.poll(clock(), &mut out);
+        if out.is_empty() {
+            continue;
+        }
+        for event in out {
+            let id = match &event {
+                CommandEvent::Accepted { request_id, .. }
+                | CommandEvent::Rejected { request_id, .. }
+                | CommandEvent::Throttled { request_id, .. }
+                | CommandEvent::Unknown { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            };
+            match id.and_then(|id| shared.waiting.get_mut(&id).filter(|slot| slot.is_none())) {
+                Some(slot) => *slot = Some(event),
+                None => shared.session.push_back(event),
+            }
+        }
+        drop(shared);
+        arrived.notify_all();
+        waker.wake();
+    }
+}
+
+fn connect_feed(policy: ConnectPolicy) -> std::result::Result<Feed, ConnectError> {
+    connect(policy.timeout, policy.max_message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
