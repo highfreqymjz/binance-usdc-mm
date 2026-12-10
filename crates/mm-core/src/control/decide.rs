@@ -925,13 +925,15 @@ struct SplitValue {
     j: f64,
     read: f64,
     value: PlanValue,
+    /// The staged law's probability error (TV), whose ε term is e·span(V).
+    mass_error: f64,
 }
 
 fn split_value(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<SplitValue> {
     let read_value = read.value;
     let value = score(constraints, staged, read)?;
     let j = constraints.score(&staged.immediate)?.midpoint();
-    Ok(SplitValue { j, read: read_value, value })
+    Ok(SplitValue { j, read: read_value, value, mass_error: staged.error })
 }
 
 /// ‖a − b‖₁ of two sparse laws on the table's rows (ascending rows).
@@ -969,7 +971,7 @@ fn weight_distance(a: &[(usize, f64)], b: &[(usize, f64)]) -> f64 {
 /// its constraint prices), against the baseline staged the same two ways.
 /// Each plan valued under the published law is a candidate:
 ///
-///   b = A − ε (old stage),  weight_distance = ‖w'_a − w'_0‖₁ (new stage),
+///   b = A − ε (old stage),  weight_distance = ‖w'_a − w'_0‖₁ + 2(e'_a + e'_0) (new stage),
 ///   other_change = |Δj_a − Δj_0| + |(Δw_a − Δw_0)ᵀV|,  error_change = |ε' − ε|,
 ///
 /// Δ new minus old, A and ε by `advantage` (USDC), plus the roundoff of
@@ -986,13 +988,15 @@ fn weight_distance(a: &[(usize, f64)], b: &[(usize, f64)]) -> f64 {
 /// - a plan valued under the published law is Unknown under the new one
 ///   (its stage, a state outside the published rows, or its arithmetic),
 ///   or the baseline is;
-/// - a legal plan the published law cannot value (its stage or read is
-///   Unknown) is valued under the new one: a new opportunity no candidate
-///   stands for.
+/// - a legal plan the published law cannot value (its stage, read or
+///   arithmetic is Unknown) is valued under the new one: a new
+///   opportunity no candidate stands for.
 ///
-/// A plan Unknown under both is no candidate of either decision. The
-/// baseline's Unknown under the published law is an error (no published
-/// decision); a candidate whose published arithmetic fails is skipped.
+/// A plan Unknown under both (stage, read or arithmetic) is no candidate
+/// of either decision. The baseline's Unknown under the published law is
+/// an error (no published decision). e' is the new stage's probability
+/// error (TV): ε's truncation term e'·span read on the refreshed values
+/// moves by at most e'·change, carried in `weight_distance`.
 pub(crate) fn refresh_candidates(
     cut: &ControlInputs<'_>, old: &DecisionLaw<'_>, new: &DecisionLaw<'_>, table: &ReleasedTable,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
@@ -1079,10 +1083,15 @@ pub(crate) fn refresh_candidates(
         };
         // The published arithmetic failing skips the candidate (it is no
         // candidate of the published decision); the new one is unbounded.
-        let Ok((a_old, e_old)) = advantage(&published.value, &base_old.value) else { return Ok(false) };
-        let Ok((_, e_new)) = advantage(&renewed.value, &base_new.value) else {
-            unbounded = true;
-            return Err(UNBOUNDED.into());
+        // Valued under one law only, by its arithmetic as by its stage:
+        // unbounded; under neither: no candidate.
+        let (a_old, e_old, e_new) = match (advantage(&published.value, &base_old.value), advantage(&renewed.value, &base_new.value)) {
+            (Ok((a_old, e_old)), Ok((_, e_new))) => (a_old, e_old, e_new),
+            (Err(_), Err(_)) => return Ok(false),
+            _ => {
+                unbounded = true;
+                return Err(UNBOUNDED.into());
+            }
         };
         let dj = (renewed.j - published.j) - (base_new.j - base_old.j);
         let dv = (renewed.read - published.read) - (base_new.read - base_old.read);
@@ -1090,7 +1099,12 @@ pub(crate) fn refresh_candidates(
             + renewed.read.abs() + published.read.abs() + base_new.read.abs() + base_old.read.abs();
         let candidate_value = super::publication::RefreshCandidate {
             b: a_old - e_old,
-            weight_distance: weight_distance(&renewed.value.weights, &base_new.value.weights),
+            // The new stage's distance, plus the truncation term of ε read
+            // on the refreshed values: e'·span(V') ≤ e'·(span(V) + change),
+            // so (e'_a + e'_0)·change enters the shift as 2(e'_a + e'_0)
+            // times change/2 (#785 review F4).
+            weight_distance: weight_distance(&renewed.value.weights, &base_new.value.weights)
+                + 2.0 * (renewed.mass_error + base_new.mass_error),
             other_change: dj.abs() + dv.abs() + 8.0 * EPS * magnitudes,
             error_change: (e_new - e_old).abs() * (1.0 + 4.0 * EPS),
         };
