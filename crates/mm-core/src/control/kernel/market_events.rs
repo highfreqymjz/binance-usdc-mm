@@ -504,6 +504,49 @@ pub(crate) fn reduction_settlement(
     }] }))
 }
 
+/// The joint marks that carry an unbounded trade range beyond its largest
+/// observed print (final design: the unbounded volume tail aggregates by the
+/// real FIFO-saturated successor and the joint tail of price, risk and
+/// obligations it has evidence for). A print whose ordinary lots reach
+/// `ordinary_cap` takes, wherever it prints, everything a larger one would
+/// at the resting side: the lots ahead of an own order there, the order,
+/// the external lots of its level behind the best and of the best, so its
+/// queue successor no longer depends on the quantity. The tail's joint law
+/// of price offset, BBO change and ordinary lots is the observed one of
+/// those saturating prints, each weighted by its quantity's fitted mass and
+/// its share among that quantity's prints (declared: beyond the observed
+/// support, the marks of a saturating print do not depend on its exact
+/// quantity). None without one such print: no evidence for the tail.
+fn saturated_tail(
+    state: &ModelState, resting: usize,
+    resolved: &[(i64, crate::joint::response::AlignedTradeShares, f64)],
+) -> Option<crate::joint::response::AlignedTradeShares> {
+    let core = &state.core;
+    let ordinary_cap = core.orders[resting].map_or(0, |order| order.ahead.saturating_add(order.remaining))
+        .saturating_add(core.own_level[resting].map_or(0, |level| level.lots))
+        .saturating_add(core.touch_lots[resting].unwrap_or(0));
+    let mut marks = Vec::new();
+    let mut total = 0.0;
+    for (_, shares, mass) in resolved {
+        for (mark, probability) in &shares.marks {
+            if mark.ordinary_lots.and_then(|lots| u64::try_from(lots).ok()).is_some_and(|lots| lots >= ordinary_cap) {
+                let weight = mass * probability.midpoint();
+                if weight > 0.0 {
+                    total += weight;
+                    marks.push((*mark, weight));
+                }
+            }
+        }
+    }
+    if !(total > 0.0) || !total.is_finite() {
+        return None;
+    }
+    Some(crate::joint::response::AlignedTradeShares {
+        marks: marks.into_iter().map(|(mark, weight)| (mark, Interval::point(weight / total))).collect(),
+        unresolved: Interval::point(0.0),
+    })
+}
+
 fn unknown(reason: &str) -> String {
     if reason.starts_with("Unknown") { reason.to_string() } else { format!("Unknown: {reason}") }
 }
@@ -562,16 +605,37 @@ impl ProductionLaw<'_> {
                 return Err("Unknown: no identified print of this trade range carries a mark".into());
             }
             let total_mass = marks_law.quantity_interval_mass(transition.offset, lower, upper)?;
+            // An unbounded range beyond its largest observed print: the
+            // fitted law's own mass of the quantities above it (never the
+            // observed mass renormalized), carried by the FIFO-saturated
+            // successor (`saturated_tail`).
+            let unobserved = match (upper, resolved.last()) {
+                (None, Some(&(largest, _, _))) => {
+                    let from = largest.checked_add(1).ok_or("trade range overflow")?;
+                    let mass = marks_law.quantity_interval_mass(transition.offset, from, None)?;
+                    (mass > 0.0).then_some((from, mass))
+                }
+                _ => None,
+            };
+            let covered = resolved_mass + unobserved.map_or(0.0, |(_, mass)| mass);
             // Permit only accumulated floating-point rounding, not missing
-            // physical mass. In particular, normalizing observed tail values
-            // would silently replace an unobserved geometric tail by zero.
-            let rounding = 64.0 * f64::EPSILON * total_mass.max(resolved_mass)
-                * (resolved.len() as f64 + 1.0);
+            // physical mass: a quantity within the observed range without an
+            // identified print stays uncovered.
+            let rounding = 64.0 * f64::EPSILON * total_mass.max(covered)
+                * (resolved.len() as f64 + 2.0);
             if !total_mass.is_finite() || total_mass <= 0.0
-                || (total_mass - resolved_mass).abs() > rounding
+                || (total_mass - covered).abs() > rounding
             {
                 return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
             }
+            if let Some((from, mass)) = unobserved {
+                let tail = saturated_tail(state, resting, &resolved)
+                    .ok_or("Unknown: no observed print of this range saturates the FIFO successor to carry its unbounded tail")?;
+                crate::control::inventory::reserve_solver_items::<(i64, crate::joint::response::AlignedTradeShares, f64)>(work, resolved.len().saturating_add(1))?;
+                resolved.try_reserve(1).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
+                resolved.push((from, tail, mass));
+            }
+            let resolved_mass = covered;
             // One event per transition: the quantities are marks of it,
             // each weighted by its share of the transition's mass, so marks
             // of different quantities with the same physical successor (a
@@ -1345,6 +1409,36 @@ mod tests {
 
     fn mark(probability: f64, lots: u64, observed: bool) -> JointMark {
         JointMark { probability, changes: vec![Change::LevelRemove { side: 0, lots }], condition: 0, phase: None, observed }
+    }
+
+    /// The unbounded tail is carried by the observed prints whose ordinary
+    /// lots saturate the resting side (ahead 3 + own 2 + 4 at the best = 9),
+    /// weighted by their quantity's mass and share; with none, no evidence.
+    #[test]
+    fn the_unbounded_tail_takes_the_saturating_prints() {
+        use crate::joint::response::{AlignedTradeMark, AlignedTradeShares};
+        let mut state = super::super::generator::tests::base();
+        state.core.orders[0] = Some(super::super::joint_fill::Order { ahead: 3, ..super::super::generator::tests::order(1, 100, 2) });
+        state.core.touch_lots = [Some(4), None];
+        let print = |total, ordinary, bid| AlignedTradeMark {
+            total_lots: total, ordinary_lots: Some(ordinary), event_offset_ms: Some(0),
+            price_offset_ticks: 0, bid_change_ticks: bid, ask_change_ticks: 0, touch_quantities: None,
+        };
+        let shares = |marks: Vec<(AlignedTradeMark, f64)>| AlignedTradeShares {
+            marks: marks.into_iter().map(|(mark, p)| (mark, Interval::point(p))).collect(),
+            unresolved: Interval::point(0.0),
+        };
+        let resolved = vec![
+            (5, shares(vec![(print(5, 5, 0), 1.0)]), 0.6),
+            (12, shares(vec![(print(12, 10, -1), 0.5), (print(12, 8, 0), 0.5)]), 0.1),
+            (20, shares(vec![(print(20, 9, -2), 1.0)]), 0.1),
+        ];
+        let tail = saturated_tail(&state, 0, &resolved).unwrap();
+        let weights: Vec<(i64, f64)> = tail.marks.iter().map(|(mark, p)| (mark.bid_change_ticks, p.midpoint())).collect();
+        assert_eq!(weights.len(), 2);
+        assert!((weights[0].1 - 1.0 / 3.0).abs() < 1e-12 && weights[0].0 == -1);
+        assert!((weights[1].1 - 2.0 / 3.0).abs() < 1e-12 && weights[1].0 == -2);
+        assert!(saturated_tail(&state, 0, &resolved[..1]).is_none());
     }
 
     /// Marks with the same physical successor merge with their summed
