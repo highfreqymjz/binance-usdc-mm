@@ -113,6 +113,11 @@ pub struct Status {
     /// Queue filter budget evaluations at which the memory bound the work
     /// of one event (states < work; work clamped to states, #828).
     pub queue_filter_states_binding: u64,
+    /// Events whose queue filter budget refused an order's expansion
+    /// (`ExecutionBelief::filter_refusals`), summed over the orders the Core
+    /// tracks now, and how many of those orders had any.
+    pub queue_filter_refusals: u64,
+    pub queue_filter_refusing_orders: u64,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -333,6 +338,8 @@ impl Lifecycle {
                 release_reduction: None,
                 release_proposal_weights: None,
                 queue_filter_states_binding: 0,
+                queue_filter_refusals: 0,
+                queue_filter_refusing_orders: 0,
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -979,6 +986,11 @@ impl Lifecycle {
         }
         self.status.epoch = state.model_epoch;
         self.status.queue_filter_states_binding = resource_pressure::queue_filter_states_binding();
+        // At most a few orders are tracked: one pass, no allocation.
+        let (refusals, refusing) = state.execution.filter_refusals()
+            .fold((0u64, 0u64), |(total, orders), (_, count)| (total.saturating_add(count), orders + u64::from(count > 0)));
+        self.status.queue_filter_refusals = refusals;
+        self.status.queue_filter_refusing_orders = refusing;
         // Read once per installed snapshot: the summary walks the release's
         // pieces, and its identity is cached on the snapshot.
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
