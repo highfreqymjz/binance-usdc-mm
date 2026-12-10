@@ -1188,40 +1188,53 @@ impl CommandCalibration {
 
     /// The phase breakpoints of `law`, a new formation, per operation
     /// (final design §2: the phase count by predictive comparison and
-    /// resource): the installed law's coarsenings are scored on the
-    /// commands matured after it was formed (`PhaseLaw::select` within
-    /// `work`), and the chosen stride coarsens the new law. Without an
-    /// installed law, or without a prospective command, the installed
-    /// choice stands (every retained point without one); a selection that
-    /// cannot score (Unknown, the work budget) keeps it as well and says so.
+    /// resource): the installed law's phase counts are compared on the
+    /// commands matured after it was formed (`select_phase_count` within
+    /// `work`, a change only by a gain beyond its standard error), and the
+    /// chosen count is laid on the new law's own nested breakpoints
+    /// (`breakpoints_at`). Without a prospective command the installed count
+    /// stands; a selection that cannot score keeps it as well and says so.
+    /// Without an installed law the new law publishes every retained point.
+    /// The samples kept are only those after the law in force (or, without
+    /// one, after the new law) was formed: none is scored twice and the
+    /// buffer holds no more than the commands since that formation.
     pub(super) fn select_phases(
         &mut self, law: &mut ConfirmationLatencyLaw, installed: Option<&ConfirmationLatencyLaw>,
         work: &mut dyn mm_core::control::inventory::SolverWork,
     ) -> Vec<String> {
-        use mm_core::control::model::CommandOperation;
+        use mm_core::control::model::{CommandOperation, PhaseSelection};
         let mut unscored = Vec::new();
         for (index, operation) in [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend].into_iter().enumerate() {
+            let cut = installed.map_or(law.formed_through_ns, |installed| installed.formed_through_ns);
+            self.prospective[index].retain(|sample| sample.0 > cut);
             let Some(installed) = installed else {
                 law.phase_breakpoints[index] = None;
+                law.phase_selection[index] = None;
                 continue;
             };
-            self.prospective[index].retain(|sample| sample.0 > installed.formed_through_ns);
-            let kept = installed.phase_stride(operation, installed.phase_breakpoints(operation)).unwrap_or(1);
+            let kept = (installed.phase_count(operation), installed.phase_selection[index]);
             let samples: Vec<(f64, Option<usize>)> = self.prospective[index].iter().map(|sample| (sample.1, sample.2)).collect();
-            let stride = if samples.is_empty() {
+            let (phases, selection) = if samples.is_empty() {
                 kept
             } else {
-                let candidates = installed.phase_candidates(operation);
-                let options: Vec<Option<Vec<f64>>> = candidates.iter().map(|(_, candidate)| candidate.clone()).collect();
-                match installed.select_phase_breakpoints(operation, &options, &samples, work) {
-                    Ok((chosen, _)) => candidates.get(chosen).map_or(kept, |(stride, _)| *stride),
+                match installed.select_phase_count(operation, &samples, work) {
+                    Ok((phases, gain, standard_error)) => (phases, Some(PhaseSelection {
+                        phases, samples: samples.len() as u64, gain, standard_error,
+                    })),
                     Err(reason) => {
                         unscored.push(format!("{operation:?} phase selection: {reason}"));
                         kept
                     }
                 }
             };
-            law.phase_breakpoints[index] = law.coarsening(operation, stride);
+            law.phase_breakpoints[index] = match law.breakpoints_at(operation, phases, work) {
+                Ok(breakpoints) => breakpoints,
+                Err(reason) => {
+                    unscored.push(format!("{operation:?} phase breakpoints: {reason}"));
+                    None
+                }
+            };
+            law.phase_selection[index] = selection;
         }
         unscored
     }
