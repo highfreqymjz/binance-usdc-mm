@@ -123,28 +123,30 @@ pub enum Wire {
 /// Pure preparation is reviewable offline. It grants no network authority.
 pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wire> {
     use crate::network::command::WsMethod;
-    let request = prepare_rest(binding, state, command)?;
+    let mut params = command_parameters(binding, state, command)?;
     let ordinary = state.commands.get(&command.id).is_some_and(mm_core::engine::Intent::is_ordinary);
-    let method = match (&command.action, request.method.as_str()) {
-        (Action::Post { .. }, "POST") => WsMethod::Place,
-        (Action::Amend { .. }, "PUT") => WsMethod::Modify,
-        (Action::Cancel { .. }, "DELETE") if ordinary => WsMethod::Cancel,
-        _ => return Ok(Wire::Rest(request)),
-    };
-    let mut params = request.parameters;
-    if method == WsMethod::Place {
-        // The order state comes from the user data stream (private facts
-        // before the acknowledgement); the answer only acknowledges.
-        params.insert("newOrderRespType".into(), "ACK".into());
-    }
-    Ok(Wire::Ws { method, params })
+    let rest = |path: &str, method: &str, parameters| Wire::Rest(WireRequest {
+        method: method.into(), path: path.into(), parameters,
+    });
+    Ok(match &command.action {
+        Action::Post { .. } => {
+            // The order state comes from the user data stream (private
+            // facts before the acknowledgement); the answer only
+            // acknowledges.
+            params.insert("newOrderRespType".into(), "ACK".into());
+            Wire::Ws { method: WsMethod::Place, params }
+        }
+        Action::Amend { .. } => Wire::Ws { method: WsMethod::Modify, params },
+        Action::Cancel { .. } if ordinary => Wire::Ws { method: WsMethod::Cancel, params },
+        Action::Cancel { .. } => rest("/fapi/v1/order", "DELETE", params),
+        Action::Reduce { .. } => rest("/fapi/v1/order", "POST", params),
+    })
 }
 
-/// The REST form of a durable command: the protective path's request, and
-/// the parameters an ordinary command's ws-fapi request carries (the same
-/// names on both transports). Crate-visible for the protocol
-/// counterexamples (the same command on both transports).
-pub(crate) fn prepare_rest(binding: &Binding, state: &State, command: &Command) -> Result<WireRequest> {
+/// The parameters of a durable command, named as both transports name them.
+/// Crate-visible for the protocol counterexamples (the same order on either
+/// transport).
+pub(crate) fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Result<BTreeMap<String, String>> {
     binding.check_state(state)?;
     let intent = state
         .commands
@@ -178,7 +180,7 @@ pub(crate) fn prepare_rest(binding: &Binding, state: &State, command: &Command) 
             u.price_decimals,
         )
     };
-    let (method, path) = match &command.action {
+    match &command.action {
         Action::Cancel { key } => {
             if !caps.cancel {
                 return Err("cancel capability missing".into());
@@ -188,7 +190,6 @@ pub(crate) fn prepare_rest(binding: &Binding, state: &State, command: &Command) 
                 "symbol".into(),
                 binding.contract.identity.instrument.clone(),
             );
-            ("DELETE", "/fapi/v1/order")
         }
         Action::Post {
             key,
@@ -203,7 +204,6 @@ pub(crate) fn prepare_rest(binding: &Binding, state: &State, command: &Command) 
             p.insert("type".into(), "LIMIT".into());
             p.insert("timeInForce".into(), "GTX".into());
             order_fields(&mut p, binding, *side, qty(*lots)?, Some(price(*limit)?));
-            ("POST", "/fapi/v1/order")
         }
         Action::Amend {
             key,
@@ -225,7 +225,6 @@ pub(crate) fn prepare_rest(binding: &Binding, state: &State, command: &Command) 
                 qty(*total_lots)?,
                 Some(price(*limit)?),
             );
-            ("PUT", "/fapi/v1/order")
         }
         Action::Reduce { side, lots, limit } => {
             if (limit.is_some() && !caps.reduce_only_limit)
@@ -253,14 +252,9 @@ pub(crate) fn prepare_rest(binding: &Binding, state: &State, command: &Command) 
                 qty(*lots)?,
                 limit.map(price).transpose()?,
             );
-            ("POST", "/fapi/v1/order")
         }
-    };
-    Ok(WireRequest {
-        method: method.into(),
-        path: path.into(),
-        parameters: p,
-    })
+    }
+    Ok(p)
 }
 fn order_fields(
     p: &mut BTreeMap<String, String>,
