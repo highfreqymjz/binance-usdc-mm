@@ -50,7 +50,7 @@ use super::release::{AfterCutoff, DisposalPolicy, Switch, funding_jump, settle_u
 use super::reward::OperatingConstraints;
 use super::value::{
     action_difference_error,
-    CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, evaluate, improvement_residual,
+    CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, improvement_residual,
     interpolation_span_error,
 };
 use crate::Result;
@@ -197,7 +197,8 @@ pub(crate) struct PublishedValue {
     /// on their own).
     funding: Vec<FundingSettlement>,
     constraints: OperatingConstraints,
-    contract: crate::contracts::Contract,
+    /// The contract's fingerprint (not a resident copy of it).
+    contract_sha256: String,
 }
 
 /// How the reference proposals were weighed (§5.3, maintainer 12-09):
@@ -226,6 +227,52 @@ impl ProposalWeights {
             return Err("invalid proposal weights record".into());
         }
         Ok(())
+    }
+}
+
+use super::inventory::{btree_heap, string_heap, vec_heap};
+
+fn rows_heap(rows: &JointRows) -> u64 {
+    let mut bytes = vec_heap(&rows.row_start).saturating_add(vec_heap(&rows.column)).saturating_add(vec_heap(&rows.rate))
+        .saturating_add(vec_heap(&rows.diagonal)).saturating_add(vec_heap(&rows.reward)).saturating_add(vec_heap(&rows.components))
+        .saturating_add(vec_heap(&rows.status)).saturating_add(vec_heap(&rows.stopped));
+    if let Some(coupling) = &rows.price_increment {
+        bytes = bytes.saturating_add(vec_heap(&coupling.row_start)).saturating_add(vec_heap(&coupling.column))
+            .saturating_add(vec_heap(&coupling.value)).saturating_add(vec_heap(&coupling.diagonal));
+    }
+    for status in &rows.status {
+        if let RowStatus::Missing(reason) = status {
+            bytes = bytes.saturating_add(string_heap(reason));
+        }
+    }
+    bytes
+}
+
+fn policy_heap(policy: &ReferencePolicy) -> u64 {
+    policy.decisions.values().fold(btree_heap(&policy.decisions), |bytes, plan| bytes.saturating_add(vec_heap(plan)))
+}
+
+impl PublishedValue {
+    /// Heap bytes of this resident release (A0 keeps one for the §6.2
+    /// refresh; A4's memory budget and b_state double buffer count it):
+    /// every Vec and String buffer by its capacity, exactly; B-tree maps by
+    /// their node bound (`inventory::btree_heap`; a B-tree's allocation is
+    /// not observable exactly); nested heaps included. The struct itself is
+    /// not heap and not counted.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        let mut bytes = self.representatives.heap_bytes().saturating_add(vec_heap(&self.bands)).saturating_add(vec_heap(&self.pieces));
+        for band in &self.bands {
+            bytes = bytes.saturating_add(rows_heap(&band.rows)).saturating_add(policy_heap(&band.policy));
+        }
+        for piece in &self.pieces {
+            bytes = bytes.saturating_add(vec_heap(&piece.values.available)).saturating_add(vec_heap(&piece.values.nodes));
+            for node in &piece.values.nodes {
+                bytes = bytes.saturating_add(vec_heap(&node.values));
+            }
+        }
+        bytes.saturating_add(vec_heap(&self.switched.values)).saturating_add(vec_heap(&self.switched.available))
+            .saturating_add(vec_heap(&self.funding)).saturating_add(vec_heap(&self.constraints.resources))
+            .saturating_add(string_heap(&self.contract_sha256))
     }
 }
 
@@ -511,6 +558,38 @@ impl ReleasedTable {
         Ok(leaf)
     }
 
+    /// Heap bytes of this table (memory accounting, A4 b_state double
+    /// buffer): every Vec and String buffer by its capacity, exactly,
+    /// nested heaps included (the table holds no B-tree). The struct itself
+    /// is not heap and not counted.
+    pub fn heap_bytes(&self) -> u64 {
+        let mut bytes = vec_heap(&self.constraints.resources).saturating_add(vec_heap(&self.reference))
+            .saturating_add(vec_heap(&self.condition_partition.boxes)).saturating_add(vec_heap(&self.leaves))
+            .saturating_add(vec_heap(&self.rows_by_class)).saturating_add(vec_heap(&self.pieces));
+        for (_, plan) in &self.reference {
+            bytes = bytes.saturating_add(vec_heap(plan));
+        }
+        for condition in &self.condition_partition.boxes {
+            bytes = bytes.saturating_add(vec_heap(&condition.lower)).saturating_add(vec_heap(&condition.upper));
+        }
+        for law in &self.command_phases {
+            bytes = bytes.saturating_add(match law {
+                Ok(law) => vec_heap(&law.phases).saturating_add(vec_heap(&law.breakpoints)),
+                Err(reason) => string_heap(reason),
+            });
+        }
+        for leaf in &self.leaves {
+            bytes = bytes.saturating_add(vec_heap(&leaf.lower)).saturating_add(vec_heap(&leaf.upper));
+        }
+        for piece in &self.pieces {
+            bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes));
+            for node in &piece.nodes {
+                bytes = bytes.saturating_add(vec_heap(&node.values));
+            }
+        }
+        bytes
+    }
+
     /// Every available row of the release at `at_ns` with its class and
     /// value (the piece's node or the linear interpolant between its nodes,
     /// as decisions read it; centered USDC, comparable within one call)
@@ -632,6 +711,8 @@ fn propagate(
     let interval_rows = rows;
     let mid = midpoint(rows);
     let rows = &mid;
+    // Every piece of this call solves the same rows (`value::ReductionMemo`).
+    let mut memo = super::value::ReductionMemo::default();
     let mut pieces = Vec::new();
     let mut piece_end = end_ns;
     let mut index = 0;
@@ -691,10 +772,10 @@ fn propagate(
                 }
             };
             let remaining = work.remaining();
-            let values = evaluate(&Segment {
+            let values = super::value::evaluate_with(&Segment {
                 rows, terminal: &terminal.values, terminal_span_error: terminal.span_error,
                 terminal_available: Some(&terminal.available), nodes: &nodes, budget,
-            }, work)?;
+            }, &mut memo, work)?;
             let last = values.nodes.len() - 1;
             let next = Terminal::of_node(&values, last, enclosure);
             if let Some(interpolation) = interpolation_budget {
@@ -1607,7 +1688,8 @@ impl PublishedValue {
         let published: Vec<FundingSettlement> = self.funding.iter().copied().filter(|settlement| settlement.at_ns > at_ns).collect();
         if calendar.len() != published.len()
             || calendar.iter().zip(&published).any(|(new, old)| (new.at_ns, new.window_ns) != (old.at_ns, old.window_ns))
-            || *inputs.economics.constraints != self.constraints || *inputs.contract != self.contract
+            || *inputs.economics.constraints != self.constraints
+            || crate::joint::controller::fingerprint(inputs.contract)? != self.contract_sha256
         {
             return Ok(None);
         }
@@ -2060,7 +2142,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         switched: evaluated.switched,
         funding: inputs.funding.iter().copied().filter(|settlement| settlement.at_ns > inputs.now_ns && settlement.at_ns <= inputs.cutoff_ns).collect(),
         constraints: inputs.economics.constraints.clone(),
-        contract: inputs.contract.clone(),
+        contract_sha256: crate::joint::controller::fingerprint(inputs.contract)?,
     })
 }
 
@@ -2068,6 +2150,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 mod tests {
     use super::*;
     use crate::control::kernel::generator::{ClassKey, Leaf};
+    use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
     use crate::control::value::tests::chain;
 
