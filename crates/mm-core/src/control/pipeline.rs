@@ -51,8 +51,15 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
     let mut orders = [None; 2];
     let mut queue_orders = [None; 2];
     for order in cut.orders.iter().filter(|order| order.remaining_lots > 0) {
+        // A Core reduction in flight belongs in the model's reduction slot
+        // (`joint_fill::State::reduce`) with its command, answer-clock age
+        // and executed lots; the cut (`ControlInputs`) does not carry that
+        // command yet, so such a cut is Unknown rather than misplaced in a
+        // side's command slot.
+        // A protective reduction is the reduction slot's, from its command
+        // (`ControlInputs::reductions`), never a side's working order.
         if order.reduce_only {
-            return Err("joint economic kernel requires protective-order successor evidence".into());
+            continue;
         }
         let pending_post = cut.pending.iter().any(|command| {
             command.order_id == order.order_id
@@ -269,6 +276,7 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         // order's own displayed remainder comes off (its remainder only
         // falls, so this still bounds every external level seen since).
         // A reached order stays at 0.
+        seen_remaining: orders.map(|order| order.map(|order| (order.key, order.remaining))),
         ahead_bound: std::array::from_fn(|side| {
             let order = orders[side]?;
             let belief = queue_orders[side]?;
@@ -281,6 +289,50 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         inventory: cut.inventory_lots,
         reduce: None,
     };
+    // The Core's protective reduction in flight, in its slot: its command,
+    // and the lots it executed that the ledger has not booked (the model
+    // moves the inventory at the execution; the Trader still sees the
+    // booked position, `Observable::of`). An answered reduction whose
+    // report the Core does not hold is Unknown.
+    match cut.reductions.as_slice() {
+        [] => {}
+        [reduction] => {
+            let side = match reduction.side {
+                1 => 0,
+                -1 => 1,
+                _ => return Err("the cut's reduction has an invalid side".into()),
+            };
+            let executed = match (reduction.unbooked_filled_lots, reduction.resolved) {
+                (Some(lots), _) => Some(u64::try_from(lots).map_err(|_| "negative unbooked reduction lots")?),
+                (None, false) => None,
+                (None, true) => {
+                    return Err("Unknown: the cut's answered reduction has no execution report".into());
+                }
+            };
+            let requested = reduction.lots.checked_sub(reduction.booked_filled_lots)
+                .and_then(|lots| u64::try_from(lots).ok())
+                .ok_or("the cut's reduction booked more than it requested")?;
+            if let Some(executed) = executed {
+                let lots = i64::try_from(executed).map_err(|_| "reduction lots overflow")?;
+                initial.inventory = if side == 0 { initial.inventory.checked_add(lots) } else { initial.inventory.checked_sub(lots) }
+                    .ok_or("reduction inventory overflow")?;
+            }
+            initial.reduce = Some(joint_fill::InFlightReduce {
+                side,
+                command: joint_fill::PendingCommand {
+                    id: reduction.command_id,
+                    kind: joint_fill::CommandKind::Reduce,
+                    key: crate::joint::control::OrderKey { id: reduction.command_id, generation: 0 },
+                    replacement: Some(joint_fill::RequestedOrder {
+                        price_ticks: reduction.limit_ticks.unwrap_or(0), lots: requested,
+                    }),
+                },
+                phase: 0,
+                executed,
+            });
+        }
+        _ => return Err("Unknown: the cut holds more than one protective reduction".into()),
+    }
     track_own_levels(cut, &mut initial)?;
     Ok((initial, queue_orders))
 }
@@ -538,6 +590,11 @@ pub(crate) struct StageCut {
     /// stands for; probability units, no money): the phase posteriors'
     /// truncation and rounding.
     probability_tv: f64,
+    /// The posterior of the answer phase of the Core's reduction in flight
+    /// and unanswered at the cut, (phase, mass); the single atom (0, 1)
+    /// otherwise. Combined with `belief` as a product (declared: a
+    /// reduction's answer clock is its own request's).
+    reduce_phase: Vec<(u8, f64)>,
 }
 
 /// One side's conditional law at the cut: (lots ahead, phase, mass).
@@ -573,6 +630,20 @@ impl StageCut {
         let ages = in_flight_ages(cut, &obligations)?;
         let mut phase_laws: [Option<Vec<(u8, f64)>>; 2] = [None, None];
         let mut probability_l1 = 0.0;
+        let mut reduce_phase = vec![(0u8, 1.0)];
+        if let Some(reduce) = obligations.reduce.filter(|reduce| reduce.executed.is_none()) {
+            let reduction = cut.reductions.iter().find(|reduction| reduction.command_id == reduce.command.id)
+                .ok_or("the cut's reduction slot has no Core command")?;
+            let sent = reduction.sent_ns.or(reduction.attempted_ns)
+                .ok_or("Unknown: a reduction in flight has no durable send time")?;
+            let age = cut.now_ns.checked_sub(sent).ok_or("reduction send follows the cut")? as f64 / 1e9;
+            let posterior = phases.of(joint_fill::CommandKind::Reduce)?.unanswered_posterior(age, work)?;
+            probability_l1 += posterior.error;
+            reduce_phase = posterior.phases.iter().enumerate()
+                .filter(|(_, mass)| **mass > 0.0)
+                .map(|(phase, mass)| Ok((u8::try_from(phase).map_err(|_| "reduction phase overflow")?, *mass)))
+                .collect::<Result<_>>()?;
+        }
         for side in 0..2 {
             let (Some(age), Some(command)) = (ages[side], obligations.pending[side]) else { continue };
             let law = phases.of(command.kind)?;
@@ -620,7 +691,7 @@ impl StageCut {
         if belief.is_empty() {
             return Err("staged belief has no mass".into());
         }
-        Ok(Self { obligations, belief, probability_tv: (probability_l1 / 2.0).min(1.0) })
+        Ok(Self { obligations, belief, probability_tv: (probability_l1 / 2.0).min(1.0), reduce_phase })
     }
 
     pub(crate) fn stage(
@@ -662,10 +733,13 @@ impl StageCut {
             sent_now[side] = Some(command);
         }
         // The shared belief on this plan's state.
-        work.charge(self.belief.len())?;
-        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, self.belief.len())?;
-        let mut states = Vec::with_capacity(self.belief.len());
+        let count = self.belief.len().checked_mul(self.reduce_phase.len()).ok_or("staged state count overflow")?;
+        work.charge(count)?;
+        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, count)?;
+        let mut states = Vec::with_capacity(count);
+        for &(reduce_phase, reduce_mass) in &self.reduce_phase {
         for &(ahead, phase, mass) in &self.belief {
+            let mass = mass * reduce_mass;
             let mut core = base;
             for side in 0..2 {
                 match (&mut core.orders[side], ahead[side]) {
@@ -676,7 +750,11 @@ impl StageCut {
                     _ => return Err("staged order differs from the cut's queue belief".into()),
                 }
             }
+            if let Some(reduce) = &mut core.reduce {
+                reduce.phase = reduce_phase;
+            }
             states.push((ModelState { core, phase }, mass));
+        }
         }
         let states = immediate_answers(states, sent_now, phases, cut.tick_atoms, send_ns, work)?;
         // Identical physical successors (e.g. every queue atom of an order

@@ -106,6 +106,14 @@ pub(crate) struct Observable {
     /// bound on the lots ahead of it (`joint_fill::State::ahead_bound`);
     /// None without a shown order or a bound for it.
     pub ahead_bound: [Option<u64>; 2],
+    /// The Trader's known remainder of each side's order, shown or under a
+    /// Cancel or Amend in flight (`joint_fill::State::seen_remaining`); None
+    /// without such an order.
+    pub own_remaining: [Option<u64>; 2],
+    /// A protective reduction in flight (`joint_fill::State::reduce`),
+    /// answered or not: the Trader sees its own command outstanding until
+    /// its report, never whether or how much it executed.
+    pub reducing: bool,
 }
 
 impl Observable {
@@ -135,6 +143,14 @@ impl Observable {
                 order.ahead = 0;
             }
         }
+        // An executed reduction not yet reported: the Trader still sees the
+        // position before it.
+        if let Some(reduce) = core.reduce
+            && let Some(executed) = reduce.executed
+        {
+            let lots = i64::try_from(executed).unwrap_or(i64::MAX);
+            inventory = if reduce.side == 0 { inventory.saturating_sub(lots) } else { inventory.saturating_add(lots) };
+        }
         let ahead_bound = std::array::from_fn(|side| {
             let order = orders[side]?;
             core.ahead_bound[side].filter(|(key, _)| *key == order.key).map(|(_, lots)| lots)
@@ -150,6 +166,14 @@ impl Observable {
             in_flight: core.pending,
             waiting: core.deferred,
             ahead_bound,
+            reducing: core.reduce.is_some(),
+            own_remaining: std::array::from_fn(|side| {
+                let (key, lots) = core.seen_remaining[side]?;
+                let shown = orders[side].is_some_and(|order| order.key.id == key.id);
+                let hidden = core.pending[side].is_some_and(|command| command.key.id == key.id
+                    && matches!(command.kind, joint_fill::CommandKind::Cancel | joint_fill::CommandKind::Amend { .. }));
+                (shown || hidden).then_some(lots)
+            }),
         }
     }
 
@@ -185,6 +209,21 @@ impl Observable {
     pub(crate) fn observe(before: &State, core: &mut State, tick_atoms: i64) {
         let seen_before = Self::of(&ModelState { core: *before, phase: [0; 2] }).orders;
         let view = Self::of(&ModelState { core: *core, phase: [0; 2] });
+        // The known remainder: a shown order's; under a Cancel or Amend in
+        // flight, the last one less the fills reported since (every fill
+        // waits unreported until its report, `Change::Report`, or the
+        // command's accepted receipt).
+        for side in 0..2 {
+            core.seen_remaining[side] = match view.orders[side] {
+                Some(order) => Some((order.key, order.remaining)),
+                None => core.seen_remaining[side].filter(|(key, _)| core.pending[side]
+                    .is_some_and(|command| command.key.id == key.id)).map(|(key, lots)| {
+                        let unreported = |state: &State| state.unreported[side]
+                            .filter(|unreported| unreported.view.key.id == key.id).map_or(0, |unreported| unreported.lots);
+                        (key, lots.saturating_sub(unreported(before).saturating_sub(unreported(core))))
+                    }),
+            };
+        }
         for side in 0..2 {
             let Some(order) = view.orders[side] else {
                 let in_flight_on_bound = core.pending[side].zip(core.ahead_bound[side])
@@ -1668,6 +1707,7 @@ pub(crate) mod tests {
             sent_ns: [None; 2],
             unreported: [None; 2],
             ahead_bound: [None; 2],
+            seen_remaining: [None; 2],
             fills: [0; 2],
             inventory: 0,
             reduce: None,
