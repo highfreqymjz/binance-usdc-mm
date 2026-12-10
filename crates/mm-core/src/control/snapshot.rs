@@ -138,15 +138,18 @@ pub struct LocalContinuation {
     /// covers the continuation's validity.
     #[serde(deserialize_with = "Option::deserialize")]
     pub released: Option<super::publication::ReleasedTable>,
-    /// The measured b_state of this release's solve (final design §7,
-    /// d_mem = ⌊B/b_state⌋): the bytes its solve admitted through its
-    /// resource budget (`ResourceLimitedWork::admitted_bytes`, an upper
-    /// bound of its peak reserved solver memory, ordinary and disposal
-    /// segments together) per published table state (its leaves). The
-    /// disposal segment's rows are solved but not published, so their
-    /// bytes count against the published states only: an overstatement of
-    /// b_state, never an understatement. None without a release (the exact
-    /// settled flat policy solves nothing).
+    /// The measured b_state of this release (final design §7,
+    /// d_mem = ⌊B/b_state⌋): the bytes admitted through the release's
+    /// resource budget (`ResourceLimitedWork::admitted_bytes`) per
+    /// published table state (its leaves). Actual basis: the admissions of
+    /// the whole release, every solve of its partition refinement and its
+    /// disposal segment summed (not a peak), over the published states only
+    /// (the disposal rows are solved, not published), so it usually
+    /// overstates the per-state memory several times and d_mem is
+    /// conservative. It is not a constructed upper bound: the allocation of
+    /// the published table itself (`PublishedValue::table`) is not admitted
+    /// through the budget, and §7's double buffer is not counted. None
+    /// without a release (the exact settled flat policy solves nothing).
     #[serde(deserialize_with = "Option::deserialize")]
     pub solve_bytes_per_state: Option<f64>,
 }
