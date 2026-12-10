@@ -243,8 +243,18 @@ impl BlockMember {
 /// score, or half the squared economic moment error) along the member's
 /// parameter path θ̂(η), its Gauss–Newton curvature J, and ℓ(Δη) on the
 /// first-order path θ̂ + Δη ∂θ̂/∂η. The step (`learn`):
-/// * curvature H′ = ρH + J, discounted like the statistics, so the step
-///   size does not decay as 1/t and η can follow a changing market;
+/// * curvature H′ = H + J, accumulated over every label of the block and
+///   not discounted at η (a 1/t gain). η is the slow parameter that sets
+///   the memory of the statistics; its own estimate must pool more labels
+///   than the memory it controls. Discounted at η, H holds only about
+///   1/(η Δt) labels — the same memory as the parameter it tunes — and the
+///   gradient noise holds η at a high equilibrium (offline comparison on
+///   the review's port, a Bernoulli member whose rate switches between 0.1
+///   and 0.9 every 300 labels, 40 seeds: forward log loss 0.598 with H
+///   discounted at η, 0.401 with H accumulated, 0.390 at the best fixed
+///   η = 0.1). Tracking a changing market is carried by the trust radius
+///   (one e-fold of retained weight per step, whatever H) and by the
+///   identifiability projection;
 /// * Δη = −g/H within the learning member's trust radius 1/a, a its mean
 ///   retained age aged to now: one e-fold of its retained weight per step,
 ///   the region of the first-order expansion its gradient came from;
@@ -271,9 +281,9 @@ impl BlockMember {
 #[serde(deny_unknown_fields)]
 pub struct ForgettingRate {
     per_second: f64,
+    /// Σ J over the block's labels (not discounted: see the type
+    /// documentation).
     curvature: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    curvature_ns: Option<u64>,
     /// Steps taken, and steps rejected by backtracking.
     steps: u64,
     rejected: u64,
@@ -360,15 +370,6 @@ impl ForgettingRate {
     /// One matured label of member `key` at `now_ns` (see the type
     /// documentation).
     pub fn learn(&mut self, key: u64, now_ns: u64, gradient: f64, information: f64, loss: impl Fn(f64) -> f64) {
-        if let Some(last) = self.curvature_ns
-            && now_ns > last
-        {
-            let rho = self.rho((now_ns - last) as f64 / 1e9);
-            if rho.is_finite() {
-                self.curvature *= rho;
-            }
-        }
-        self.curvature_ns = Some(self.curvature_ns.map_or(now_ns, |last| last.max(now_ns)));
         self.project(key, now_ns);
         if !(gradient.is_finite() && information.is_finite() && information >= 0.0) {
             return;
@@ -581,14 +582,15 @@ mod forgetting_tests {
         assert_eq!(trust_region_step(10.0, -1.0, 1.0, 1.0, (0.0, 5.0), |step| -step), Step::Kept);
     }
 
-    /// The curvature is discounted at η: after a long quiet span the next
-    /// label moves η as much as the first did.
+    /// The curvature accumulates over the block's labels, not discounted
+    /// at η: after a long quiet span the gain is still 1/ΣJ (a step of
+    /// −g/ΣJ), not that of a fresh start.
     #[test]
-    fn the_curvature_is_discounted() {
-        let mut rate = ForgettingRate { per_second: 1.0, curvature: 1e6, curvature_ns: Some(0), ..Default::default() };
+    fn the_curvature_accumulates() {
+        let mut rate = ForgettingRate { per_second: 1.0, curvature: 99.0, ..Default::default() };
         rate.register(0, 100 * SECOND, retained(1e9, 100.0), 1e9);
         rate.learn(0, 100 * SECOND, -0.5, 1.0, |step| -step);
-        assert!(rate.per_second() > 1.0 + 1e-3, "{}", rate.per_second());
+        assert!((rate.per_second() - (1.0 + 0.5 / 100.0)).abs() < 1e-15, "{}", rate.per_second());
     }
 
     #[test]
