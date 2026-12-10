@@ -1281,38 +1281,67 @@ impl MarketInputs {
     }
 }
 
+/// The own orders' part of the public book, at each (side, price atoms),
+/// in two bounds (final design §4.3): whether an own order shows on the
+/// venue's book is only known once the venue confirms it.
+/// - `totals` (upper): every order that may show, at every price it may
+///   show at: unconfirmed placements, unresolved amendments at both prices,
+///   cancels in flight in full.
+/// - `certain` (lower): what certainly shows: a confirmed order with no
+///   command pending at its price, an order with an amendment pending at its
+///   confirmed (previous) price and size; nothing of an unconfirmed
+///   placement or of an order being cancelled.
+/// A level where the two differ is ambiguous: the public book there mixes
+/// own and external quantity in a way nothing observed separates.
 #[derive(Debug, Clone, Default)]
 struct OwnDisplayedIndex {
     orders: imbl::OrdMap<u64, OwnDisplay>,
     totals: Arc<BTreeMap<(i64, i64), i128>>,
     remaining_by_side: [i128; 2],
+    certain_orders: imbl::OrdMap<u64, OwnDisplay>,
+    certain: Arc<BTreeMap<(i64, i64), i128>>,
+}
+
+fn replace_own_display(
+    orders: &mut imbl::OrdMap<u64, OwnDisplay>, totals: &mut Arc<BTreeMap<(i64, i64), i128>>,
+    id: u64, next: Option<OwnDisplay>,
+) -> Result<Option<OwnDisplay>> {
+    let totals = Arc::make_mut(totals);
+    let previous = orders.remove(&id);
+    if let Some(previous) = previous {
+        for price in previous.prices.iter() {
+            let key = (previous.side, price);
+            let size = totals.get_mut(&key).ok_or("missing own displayed level")?;
+            *size = size.checked_sub(previous.size).ok_or("own displayed size overflow")?;
+            if *size == 0 {
+                totals.remove(&key);
+            }
+        }
+    }
+    if let Some(next) = next {
+        for price in next.prices.iter() {
+            let size = totals.entry((next.side, price)).or_default();
+            *size = size.saturating_add(next.size);
+        }
+        orders.insert(id, next);
+    }
+    Ok(previous)
 }
 
 impl OwnDisplayedIndex {
-    fn replace(&mut self, id: u64, next: Option<OwnDisplay>) -> Result<()> {
+    fn replace(&mut self, id: u64, next: Option<OwnDisplay>, certain: Option<OwnDisplay>) -> Result<()> {
+        if self.certain_orders.get(&id) != certain.as_ref() {
+            replace_own_display(&mut self.certain_orders, &mut self.certain, id, certain)?;
+        }
         if self.orders.get(&id) == next.as_ref() {
             return Ok(());
         }
-        let totals = Arc::make_mut(&mut self.totals);
-        if let Some(previous) = self.orders.remove(&id) {
+        if let Some(previous) = replace_own_display(&mut self.orders, &mut self.totals, id, next)? {
             self.remaining_by_side[usize::from(previous.side < 0)] -= previous.size;
-            for price in previous.prices.iter() {
-                let key = (previous.side, price);
-                let size = totals.get_mut(&key).ok_or("missing own displayed level")?;
-                *size = size.checked_sub(previous.size).ok_or("own displayed size overflow")?;
-                if *size == 0 {
-                    totals.remove(&key);
-                }
-            }
         }
         if let Some(next) = next {
             let remaining = &mut self.remaining_by_side[usize::from(next.side < 0)];
             *remaining = remaining.checked_add(next.size).ok_or("own remaining quantity overflow")?;
-            for price in next.prices.iter() {
-                let size = totals.entry((next.side, price)).or_default();
-                *size = size.saturating_add(next.size);
-            }
-            self.orders.insert(id, next);
         }
         Ok(())
     }
@@ -2402,12 +2431,27 @@ impl State {
         Ok(self.own_displayed_index()?.totals.as_ref())
     }
 
+    /// Lower bound on our visible size at each price: what certainly shows
+    /// on the venue's book (`OwnDisplayedIndex`). Where it differs from
+    /// `own_displayed_bounds` the level is ambiguous: an observation of it
+    /// cannot tell own from external quantity and is censored.
+    pub fn own_displayed_certain(&self) -> Result<&BTreeMap<(i64, i64), i128>> {
+        Ok(self.own_displayed_index()?.certain.as_ref())
+    }
+
+    /// Whether the public level (side, price atoms) mixes own and external
+    /// quantity ambiguously (the two bounds differ there).
+    pub fn own_display_ambiguous(&self, side: i64, price: i64) -> Result<bool> {
+        let index = self.own_displayed_index()?;
+        Ok(index.totals.get(&(side, price)) != index.certain.get(&(side, price)))
+    }
+
     fn own_displayed_index(&self) -> Result<&OwnDisplayedIndex> {
         self.own_displayed
             .get_or_init(|| {
                 let mut index = OwnDisplayedIndex::default();
                 for (&id, _) in self.active_orders() {
-                    index.replace(id, self.own_displayed_contribution(id)?)?;
+                    index.replace(id, self.own_displayed_contribution(id)?, self.own_certain_contribution(id)?)?;
                 }
                 Ok(index)
             })
@@ -2442,8 +2486,36 @@ impl State {
         if order.remaining_bound() == 0 {
             return Ok(None);
         }
+        let amend = self.pending_amend_prices(id, managed)?;
+        Self::display_of(managed, amend)
+    }
+
+    /// What of an own order certainly shows on the venue's book (the lower
+    /// bound of `OwnDisplayedIndex`): a confirmed order with no command
+    /// pending, in full at its price; with an amendment pending, its
+    /// confirmed size at its confirmed (previous) price; nothing while its
+    /// placement is unconfirmed or a cancel is pending.
+    fn own_certain_contribution(&self, id: u64) -> Result<Option<OwnDisplay>> {
+        let Some(managed) = self.orders.get(&id).filter(|managed| !managed.order.terminal) else {
+            return Ok(None);
+        };
+        let order = &managed.order;
+        match order.pending {
+            Pending::None => Self::display_of(managed, None),
+            Pending::Amend { .. } | Pending::UnknownAmend { .. } => {
+                let (_, previous) = self.pending_amend_prices(id, managed)?.ok_or("unresolved amend lacks price evidence")?;
+                let size = i128::from(order.total.checked_sub(order.filled).ok_or("own remaining quantity overflow")?);
+                Ok((size > 0).then_some(OwnDisplay { side: order.side, prices: OwnPrices::one(previous), size }))
+            }
+            Pending::Place | Pending::UnknownPlace | Pending::Cancel | Pending::UnknownCancel => Ok(None),
+        }
+    }
+
+    /// An order's unresolved amendment: its new price and the previous
+    /// (confirmed) price, atoms. None when no amendment is pending.
+    fn pending_amend_prices(&self, id: u64, managed: &ManagedOrder) -> Result<Option<(i64, i64)>> {
         let mut amend = None;
-        if matches!(order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. }) {
+        if matches!(managed.order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. }) {
             let (_, intent) = self
                 .pending_commands_for_order(id)
                 .find(|(_, intent)| {
@@ -2464,7 +2536,7 @@ impl State {
                 ));
             }
         }
-        Self::display_of(managed, amend)
+        Ok(amend)
     }
 
     pub(crate) fn check_risk_horizon(&self, now: u64) -> Result<()> {
@@ -3853,13 +3925,16 @@ impl State {
         {
             return Err("reference market ticker outside the model freshness".into());
         }
-        let touch = self.external_touch_with(overlay)?;
-        let spread = touch.spread_ticks();
-        if spread < support.minimum_spread_ticks || spread > support.maximum_spread_ticks {
-            return Err("OutOfDomain: spread outside the model support".into());
-        }
-        if touch.mark_floor_ticks < support.minimum_mark_ticks || touch.mark_floor_ticks > support.maximum_mark_ticks {
-            return Err("OutOfDomain: mark outside the model support".into());
+        // Both bounds of the own part of the book (§4.3): the market is in
+        // the support only if it is whichever way the ambiguous levels go.
+        for touch in [self.external_touch_with(overlay)?, self.external_touch_certain()?] {
+            let spread = touch.spread_ticks();
+            if spread < support.minimum_spread_ticks || spread > support.maximum_spread_ticks {
+                return Err("OutOfDomain: spread outside the model support".into());
+            }
+            if touch.mark_floor_ticks < support.minimum_mark_ticks || touch.mark_floor_ticks > support.maximum_mark_ticks {
+                return Err("OutOfDomain: mark outside the model support".into());
+            }
         }
         Ok(())
     }
@@ -3883,9 +3958,21 @@ impl State {
         Some((bid - ask) / (bid + ask))
     }
 
-    /// The external touch of the canonical book at the latest official mark.
+    /// The external touch of the canonical book at the latest official mark,
+    /// with every own order that may show removed (the upper bound of
+    /// `OwnDisplayedIndex`).
     pub fn external_touch(&self) -> Result<Touch> {
         self.external_touch_with(&[])
+    }
+
+    /// The external touch with only the own quantity that certainly shows
+    /// removed (the lower bound of `OwnDisplayedIndex`). A prepared plan
+    /// changes nothing of it: a post is not on the book before the venue
+    /// confirms it, and an amended order shows at its confirmed price.
+    fn external_touch_certain(&self) -> Result<Touch> {
+        let units = self.config.contract.units();
+        let mark = self.official_mark.as_ref().ok_or("official mark evidence missing")?;
+        Touch::of_book(&self.book, self.own_displayed_certain()?, mark, units.tick, units.lot)
     }
 
     /// The external touch with the obligations of a prepared plan's orders
@@ -3958,15 +4045,17 @@ impl State {
         {
             return Err("reference market ticker outside the model freshness".into());
         }
-        let touch = self.external_touch()?;
-        let spread = touch.spread_ticks();
         let support = &model.support;
-        if spread < support.minimum_spread_ticks
-            || spread > support.maximum_spread_ticks
-            || touch.mark_floor_ticks < support.minimum_mark_ticks
-            || touch.mark_floor_ticks > support.maximum_mark_ticks
-        {
-            return Err("market outside the model support".into());
+        let touch = self.external_touch()?;
+        for touch in [&touch, &self.external_touch_certain()?] {
+            let spread = touch.spread_ticks();
+            if spread < support.minimum_spread_ticks
+                || spread > support.maximum_spread_ticks
+                || touch.mark_floor_ticks < support.minimum_mark_ticks
+                || touch.mark_floor_ticks > support.maximum_mark_ticks
+            {
+                return Err("market outside the model support".into());
+            }
         }
         let memory_h = {
             let mut cached = None;
@@ -6592,8 +6681,9 @@ impl State {
     fn refresh_own_displayed(&mut self, id: u64) {
         if let Some(cached) = self.own_displayed.take() {
             if let Ok(mut index) = cached {
-                let next = self.own_displayed_contribution(id);
-                let updated = next.and_then(|next| index.replace(id, next)).map(|_| index);
+                let next = self.own_displayed_contribution(id)
+                    .and_then(|next| Ok((next, self.own_certain_contribution(id)?)));
+                let updated = next.and_then(|(next, certain)| index.replace(id, next, certain)).map(|_| index);
                 self.own_displayed = OnceLock::from(updated);
             }
         }
