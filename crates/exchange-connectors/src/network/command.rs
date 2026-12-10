@@ -407,8 +407,9 @@ impl<T: Transport> CommandChannel<T> {
         })
     }
 
-    /// Requests in flight on every connection, for the run log.
-    pub(crate) fn in_flight(&self) -> usize {
+    /// Requests in flight on every connection.
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
         self.current.iter().chain(&self.draining).map(|connection| connection.in_flight.len()).sum()
     }
 
@@ -427,7 +428,8 @@ impl<T: Transport> CommandChannel<T> {
     }
 
     /// The epoch of the sending connection.
-    pub(crate) fn epoch(&self) -> Option<u64> {
+    #[cfg(test)]
+    fn epoch(&self) -> Option<u64> {
         self.current.as_ref().and_then(|connection| connection.epoch)
     }
 
@@ -876,16 +878,6 @@ impl CommandIo {
     /// answers), oldest first.
     pub(crate) fn take_session_event(&self) -> Option<CommandEvent> {
         self.lock().session.pop_front()
-    }
-
-    /// Requests in flight on every connection, for the run log.
-    pub(crate) fn in_flight(&self) -> usize {
-        self.lock().channel.in_flight()
-    }
-
-    /// Why the IO thread stopped connecting, if it did.
-    pub(crate) fn halted(&self) -> Option<String> {
-        self.lock().halted.clone()
     }
 }
 
