@@ -749,50 +749,8 @@ impl ReductionMemo {
     }
 }
 
-/// `evaluate` with the memo of earlier pieces on the same rows, its
-/// nodes' span errors carrying the rows' known mark-law truncations
-/// (`truncation_span_error`), counted here once.
+/// `evaluate` with the memo of earlier pieces on the same rows.
 pub(crate) fn evaluate_with(segment: &Segment<'_>, memo: &mut ReductionMemo, work: &mut dyn SolverWork) -> Result<CenteredValues> {
-    let mut values = evaluate_untruncated(segment, memo, work)?;
-    for node in &mut values.nodes {
-        node.span_error += truncation_span_error(segment, &values.available, node.seconds)?;
-    }
-    Ok(values)
-}
-
-/// The span error a segment's known mark-law truncations add at remaining
-/// time `seconds` (`JointRows::omitted`, ω_i the rate at which row i's
-/// generator L̃ departs from the full one L in total variation). With
-/// V_u, Ṽ_u the values under L and L̃, V_s − Ṽ_s = ∫₀ˢ e^{(s−u)L̃}(L − L̃)V_u du
-/// and |((L − L̃)V_u)_i| ≤ ω_i·span(V_u). Any chain's span obeys
-/// span(V_u) ≤ span(G) + u·(max b − min b) (G and b of the available
-/// rows, G's own span error included), so each value moves by at most
-/// ω(s·span(G) + s²/2·span(b)), ω = max_i ω_i over the available rows,
-/// and the span by twice that. Exactly zero without truncation.
-pub(crate) fn truncation_span_error(segment: &Segment<'_>, available: &[bool], seconds: f64) -> Result<f64> {
-    let rows = segment.rows;
-    let rows_available = || (0..rows.len()).filter(|&i| available.get(i).copied().unwrap_or(false));
-    let omega = rows_available().map(|i| rows.omitted[i]).fold(0.0_f64, f64::max);
-    if omega == 0.0 {
-        return Ok(0.0);
-    }
-    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut reward_low, mut reward_high) = (f64::INFINITY, f64::NEG_INFINITY);
-    for i in rows_available() {
-        low = low.min(segment.terminal[i]);
-        high = high.max(segment.terminal[i]);
-        reward_low = reward_low.min(rows.reward[i].lower);
-        reward_high = reward_high.max(rows.reward[i].upper);
-    }
-    let terminal_span = high - low + segment.terminal_span_error;
-    let error = 2.0 * omega * (seconds * terminal_span + seconds * seconds / 2.0 * (reward_high - reward_low));
-    if !(error.is_finite() && error >= 0.0) {
-        return Err("Unknown: a truncated mark law's error is not finite".into());
-    }
-    Ok(error * (1.0 + 8.0 * EPS))
-}
-
-fn evaluate_untruncated(segment: &Segment<'_>, memo: &mut ReductionMemo, work: &mut dyn SolverWork) -> Result<CenteredValues> {
     let checked = check_segment(segment, None)?;
     let key = ReductionMemo::key(segment);
     let seconds = segment.nodes[segment.nodes.len() - 1];
@@ -1848,42 +1806,6 @@ pub(super) mod tests {
         assert!(second > first, "the second piece repeated the attempt");
         assert_eq!(a.nodes[1].values, b.nodes[1].values);
         assert_eq!(b.reduction, ReductionOutcome::Refused(ReductionRefusal::NoTimeScaleEvidence));
-    }
-
-    /// A known mark-law truncation (#860 B1′): row 0 leaves at rate 2,
-    /// to row 1 with 2/3 and to row 2 with the omitted 1/3; the truncated
-    /// rows send all of it to row 1 and carry ω₀ = 2·⅓. Without omitted
-    /// mass the solve is the untruncated one bit for bit; with it the
-    /// values are the truncated chain's and the span error grows by
-    /// exactly 2ω(s·span G + s²/2·span b), which covers the full chain.
-    #[test]
-    fn a_truncated_mark_law_adds_its_span_error() {
-        let reward = [1.0, -2.0, 3.0];
-        let terminal = [0.0, 4.0, -1.0];
-        let nodes = [0.0, 0.5, 2.0];
-        let full = chain(3, &[(0, 1, 4.0 / 3.0), (0, 2, 2.0 / 3.0), (1, 2, 1.0), (2, 1, 0.5)], &reward);
-        let mut truncated = chain(3, &[(0, 1, 2.0), (1, 2, 1.0), (2, 1, 0.5)], &reward);
-        let plain = evaluate_with(&segment(&truncated, &terminal, &nodes, 1e-12), &mut ReductionMemo::default(), &mut usize::MAX.clone()).unwrap();
-        let untruncated = evaluate_untruncated(&segment(&truncated, &terminal, &nodes, 1e-12), &mut ReductionMemo::default(), &mut usize::MAX.clone()).unwrap();
-        for (a, b) in plain.nodes.iter().zip(&untruncated.nodes) {
-            assert_eq!(a.span_error.to_bits(), b.span_error.to_bits());
-            assert!(a.values.iter().zip(&b.values).all(|(x, y)| x.to_bits() == y.to_bits()));
-        }
-        let omega = 2.0 / 3.0;
-        truncated.omitted[0] = omega;
-        let carried = evaluate_with(&segment(&truncated, &terminal, &nodes, 1e-12), &mut ReductionMemo::default(), &mut usize::MAX.clone()).unwrap();
-        let reference = evaluate_with(&segment(&full, &terminal, &nodes, 1e-12), &mut ReductionMemo::default(), &mut usize::MAX.clone()).unwrap();
-        for ((with, without), exact) in carried.nodes.iter().zip(&plain.nodes).zip(&reference.nodes) {
-            let s = with.seconds;
-            let added = 2.0 * omega * (s * 5.0 + s * s / 2.0 * 5.0);
-            assert!((with.span_error - without.span_error - added).abs() <= 1e-12 * (1.0 + added), "s={s}");
-            assert!(with.values.iter().zip(&without.values).all(|(x, y)| x.to_bits() == y.to_bits()));
-            let difference: Vec<f64> = with.values.iter().zip(&exact.values).map(|(x, y)| x - y).collect();
-            assert!(span(&difference) <= with.span_error + exact.span_error, "s={s}: {} > {}", span(&difference), with.span_error);
-            if s > 0.0 {
-                assert!(span(&difference) > 0.0);
-            }
-        }
     }
 
     /// Review of #789: a refusal is remembered for one strip length (and

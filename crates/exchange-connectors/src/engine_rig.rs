@@ -478,7 +478,6 @@ pub(crate) fn solve_quoting_release(
             Some(mm_core::control::mark_risk::MarkUpdateStatistics {
                 weight: 1.0, seconds: pair.seconds(), bases: vec![(pair.basis()?.ok_or("rig basis")?, 1.0)],
                 without_basis: 0.0, forgetting_per_second: 0.0, through_sequence: through.sequence,
-                omitted: 0.0, tolerance: 0.0,
             })
         },
         price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(

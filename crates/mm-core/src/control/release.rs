@@ -467,23 +467,6 @@ pub(crate) fn settle_until_flat(
         values[i] = total[i];
     }
     let mut sup_error = tail + (reward_half + rounding) * factor;
-    // The rows' known mark-law truncations (`JointRows::omitted`, ω_i the
-    // total-variation rate of row i's departure from the full law L):
-    // G − G̃ = (−L̃_C)⁻¹(L − L̃)G, ‖(−L̃_C)⁻¹‖∞ ≤ factor/Λ (the expected
-    // settlement time the transience proof bounds) and
-    // |((L − L̃)G)_i| ≤ ω_i·span(G) ≤ ω_i(span(G̃) + 2‖G − G̃‖), so with
-    // a = factor·ω/Λ < ½, ‖G − G̃‖ ≤ a·span(G̃)/(1 − 2a). Exactly zero
-    // without truncation.
-    let omega = transient.iter().map(|&i| rows.omitted[i]).fold(0.0_f64, f64::max);
-    if omega > 0.0 {
-        let a = factor * omega / lambda;
-        if !(2.0 * a < 1.0) {
-            return Err("Unknown: a truncated mark law outweighs the disposal's settlement".into());
-        }
-        let (low, high) = values.iter().enumerate().filter(|(i, _)| available[*i])
-            .fold((0.0_f64, 0.0_f64), |(low, high), (_, value)| (low.min(*value), high.max(*value)));
-        sup_error += a * (high - low + 2.0 * sup_error) / (1.0 - 2.0 * a) * (1.0 + 8.0 * gamma(1));
-    }
     if let Some(after) = after_cutoff {
         if !(after.seconds.is_finite() && after.seconds >= 0.0 && after.largest_value.is_finite()) {
             return Err("invalid calendar change after the disposal cutoff".into());
@@ -522,7 +505,10 @@ pub(crate) fn settle_until_flat(
 
 /// A Regular Funding settlement as a calendar jump of one segment: each
 /// row's scored cash −u·q·M·f averaged over its integration points; the
-/// state is unchanged (each row succeeds to itself). `rows_points` are the
+/// state is unchanged (each row succeeds to itself). A model state's Mark
+/// may be the forward law's half-atom ceiling of the true one
+/// (`mark_risk::quantized_basis`): the cash encloses M over the half atom
+/// below it, the reward enclosure carrying that error. `rows_points` are the
 /// rows' integration points; a row without a Mark for an exposed point is
 /// unavailable (an infinite reward).
 pub(crate) fn funding_jump(
@@ -547,7 +533,10 @@ pub(crate) fn funding_jump(
             };
             let atoms = i64::try_from(i128::from(state.core.inventory) * i128::from(contract.units().lot))
                 .map_err(|_| "Funding position overflow")?;
-            let cash = super::reward::AccountingMark::from_exact_atoms(mark)?.funding_cash(contract, atoms, rate)?;
+            let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
+            let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
+            let cash = super::reward::AccountingMark::from_exact_atoms(mark)?.funding_cash(contract, atoms, rate)?
+                .hull(super::reward::AccountingMark::from_exact_atoms(below)?.funding_cash(contract, atoms, rate)?);
             let mut value = ValueVector::zero();
             value.profit = cash;
             scored = scored.add(constraints.score(&value)?.scale(weight / total)?)?;
@@ -566,7 +555,7 @@ mod tests {
         let mut rows = JointRows {
             row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(),
             reward: Vec::new(), components: Vec::new(), price_increment: None, stopped: Vec::new(), status,
-            tilt_response: None, omitted: Vec::new(),
+            tilt_response: None,
         };
         for (row, &value) in entries.iter().zip(reward) {
             let mut departure = 0.0;
@@ -579,7 +568,6 @@ mod tests {
             rows.diagonal.push(-departure);
             rows.reward.push(Interval::point(value));
             rows.components.push(ValueVector::zero());
-            rows.omitted.push(0.0);
         }
         rows
     }

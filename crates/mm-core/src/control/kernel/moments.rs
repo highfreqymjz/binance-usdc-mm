@@ -769,7 +769,7 @@ mod tests {
         let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders[0].is_some() {
             let mut changes = execution(0, 100, 1).to_vec();
             changes.push(Change::EconomicBbo(Some([100 + jump, 101 + jump])));
-            vec![PredictedEvent { omitted: 0.0, rate: lambda, marks: vec![mark(1.0, changes, true)] }]
+            vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, changes, true)] }]
         } else {
             Vec::new()
         })));
@@ -834,7 +834,7 @@ mod tests {
                 changes.push(Change::EconomicBbo(Some([100 + jump, 101 + jump])));
                 mark(0.5, changes, true)
             });
-            vec![PredictedEvent { omitted: 0.0, rate: lambda, marks: marks.to_vec() }]
+            vec![PredictedEvent { rate: lambda, marks: marks.to_vec() }]
         } else {
             Vec::new()
         })));
@@ -909,11 +909,11 @@ mod tests {
                 changes.push(Change::EconomicBbo(Some([100 + jump, 101 + jump])));
                 mark(0.5, changes, true)
             });
-            vec![PredictedEvent { omitted: 0.0, rate: lambda, marks: marks.to_vec() }]
+            vec![PredictedEvent { rate: lambda, marks: marks.to_vec() }]
         } else {
             match state.core.economic_bbo_atoms {
-                Some([102, 103]) => vec![PredictedEvent { omitted: 0.0, rate: 2.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([105, 106]))], true)] }],
-                Some([99, 100]) => vec![PredictedEvent { omitted: 0.0, rate: 0.5, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([97, 98]))], true)] }],
+                Some([102, 103]) => vec![PredictedEvent { rate: 2.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([105, 106]))], true)] }],
+                Some([99, 100]) => vec![PredictedEvent { rate: 0.5, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([97, 98]))], true)] }],
                 _ => Vec::new(),
             }
         })));
@@ -1022,8 +1022,8 @@ mod tests {
             let mut fill = execution(0, 100, 1).to_vec();
             fill.push(Change::EconomicBbo(Some([101, 102])));
             vec![
-                PredictedEvent { omitted: 0.0, rate: lambda, marks: vec![mark(1.0, fill, true)] },
-                PredictedEvent { omitted: 0.0, rate: mu, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([100, 102]))], true)] },
+                PredictedEvent { rate: lambda, marks: vec![mark(1.0, fill, true)] },
+                PredictedEvent { rate: mu, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([100, 102]))], true)] },
             ]
         } else {
             Vec::new()
@@ -1085,7 +1085,7 @@ mod tests {
             let rate = if order.remaining == 2 { lambda } else { mu };
             let mut changes = execution(0, 100, 1).to_vec();
             changes.push(Change::EconomicBbo(Some([bid + 1, ask + 1])));
-            Ok(vec![PredictedEvent { omitted: 0.0, rate, marks: vec![mark(1.0, changes, true)] }])
+            Ok(vec![PredictedEvent { rate, marks: vec![mark(1.0, changes, true)] }])
         }));
         let both_by = 1.0 - (mu * (-lambda * seconds).exp() - lambda * (-mu * seconds).exp()) / (mu - lambda);
         let first_by = -(-lambda * seconds).exp_m1();
@@ -1126,7 +1126,7 @@ mod tests {
         ];
         let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders.iter().all(Option::is_some) {
             let both: Vec<Change> = execution(0, 100, 2).into_iter().chain(execution(1, 101, 3)).collect();
-            vec![PredictedEvent { omitted: 0.0, rate: lambda, marks: vec![
+            vec![PredictedEvent { rate: lambda, marks: vec![
                 mark(p, both, true), mark(q, execution(0, 100, 2).to_vec(), true), mark(r, execution(1, 101, 3).to_vec(), true),
             ] }]
         } else {
@@ -1174,9 +1174,9 @@ mod tests {
                 print.push(Change::Report { side: 0 });
             }
             print.push(Change::EconomicBbo(Some([100, 101])));
-            let mut events = vec![PredictedEvent { omitted: 0.0, rate: lambda, marks: vec![mark(1.0, print, true)] }];
+            let mut events = vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, print, true)] }];
             if order.ahead > 0 {
-                events.push(PredictedEvent { omitted: 0.0, rate: nu, marks: vec![mark(1.0, vec![
+                events.push(PredictedEvent { rate: nu, marks: vec![mark(1.0, vec![
                     Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 },
                 ], true)] });
             }

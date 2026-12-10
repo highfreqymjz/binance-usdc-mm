@@ -438,6 +438,9 @@ impl State {
             return Ok(None);
         }
         let side = match change {
+            // No transition that moves fills reads the Mark: the forward
+            // Mark law's whole-atom bases rest on it (`mark_risk::
+            // quantized_basis`); a policy acting on margin would revisit it.
             Change::EconomicBbo(_) | Change::OfficialMark { .. } => return Ok(None),
             Change::Report { side } => {
                 let unreported = self.unreported.get_mut(side).ok_or("unknown side of a fill report")?;

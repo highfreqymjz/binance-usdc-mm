@@ -399,17 +399,6 @@ pub struct ReleasedTable {
     pub(crate) pieces: Vec<ReleasedPiece>,
 }
 
-impl ReleasedTable {
-    /// The largest span of the released values, over every piece and node,
-    /// with the node's span error (USDC): what a probability error of the
-    /// values' laws is weighed against (`mark_risk::truncation_tolerance`).
-    pub fn value_span(&self) -> f64 {
-        self.pieces.iter().flat_map(|piece| piece.nodes.iter()
-            .map(|node| super::value::span_of(&node.values, &piece.available) + node.span_error))
-            .fold(0.0_f64, f64::max)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleasedLeaf {

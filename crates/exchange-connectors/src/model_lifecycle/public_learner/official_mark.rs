@@ -589,8 +589,6 @@ impl ReceiptForgetting {
             without_basis: copy.without_basis.value,
             forgetting_per_second: self.forgetting.per_second(candidate),
             through_sequence: self.through_sequence,
-            omitted: 0.0,
-            tolerance: 0.0,
         })
     }
 }
@@ -1756,9 +1754,8 @@ pub(super) struct Status<'a> {
     conditioning_history_sha256: &'a Option<String>,
     last_missing: &'a Option<String>,
     qualification: &'static str,
-    /// The Learner's own Mark update statistics before the publication's
-    /// truncation: the bases it keeps for scoring and their weight W (the
-    /// published copy, with its δ and omitted weight, is in the evidence).
+    /// The published Mark update statistics: their whole-atom bases
+    /// (`mark_risk::quantized_basis`) and their weight W.
     mark_update_bases: usize,
     mark_update_weight: f64,
 }
@@ -2583,9 +2580,26 @@ mod receipt_forgetting_tests {
         assert!((statistics.weight - statistics.bases.iter().map(|(_, weight)| weight).sum::<f64>()).abs() < 1e-9);
         let mut copy = ReceiptCopy::default();
         copy.add(1.0, Some(0));
-        copy.add(1.0, Some(2));
+        copy.add(1.0, Some(2 * scale));
         copy.bases[0].1.value = f64::EPSILON * 0.5;
         copy.discount(1.0, 0.0);
         assert_eq!(copy.bases.len(), 1);
+    }
+
+    /// Without forgetting, a thousand distinct exact Marks within three
+    /// atoms of the mid give at most the seven whole-atom bases of
+    /// 2M − (bid + ask) ∈ [0, 6) atoms (`mark_risk::quantized_basis`).
+    #[test]
+    fn the_bases_are_bounded_by_their_atom_range() {
+        let scale = 10_i128.pow(u32::from(mm_core::facts::MARK_EXACT_SCALE));
+        let mut forgetting = ReceiptForgetting::default();
+        for index in 0..1000_u64 {
+            let mark = 100 * scale + i128::from(index) * 3 * scale / 1000 + 7;
+            forgetting.observe(&pair(index, 1, mark)).unwrap();
+        }
+        let statistics = forgetting.statistics().unwrap();
+        statistics.validate(u64::MAX).unwrap();
+        assert!(statistics.bases.len() <= 7, "{}", statistics.bases.len());
+        assert!(statistics.bases.iter().all(|(basis, _)| basis.rem_euclid(scale) == 0 && (0..=6 * scale).contains(basis)));
     }
 }
