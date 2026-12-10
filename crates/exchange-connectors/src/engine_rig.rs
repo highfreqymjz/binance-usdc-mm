@@ -447,7 +447,9 @@ pub(crate) fn quoting_rig_with(
             closing_bbo_atoms: Some([100, 102]),
         }],
         depth_transitions: Vec::new(),
-        price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(model.market.parameters_sha256.clone())?),
+        price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(
+            model.market.parameters_sha256.clone(), expires_ns.saturating_sub(state.clock_ns) as f64 / 1e9,
+        )?),
         price_response_unavailable: None,
     };
     let funding = state.funding_horizon_from_facts(&model, &through, &[]);
