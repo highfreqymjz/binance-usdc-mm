@@ -2998,8 +2998,8 @@ impl State {
             let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
-            let exposure = decide::exposure(&cut, &decision_law, &|_| Ok(()), work)?;
-            let comparisons = decide::comparisons(&cut, &decision_law, &|_| Ok(()), work)?;
+            let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
+            let comparisons = decide::comparisons(&cut, &decision_law, &|_, _| Ok(()), work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
@@ -3015,7 +3015,7 @@ impl State {
             let table = published.table(tick, constraints, partition, law.phases.clone())?;
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
-            let selection = decide::decide(&cut, &decision_law, &table, &|_| Ok(()), false, work)?;
+            let selection = decide::decide(&cut, &decision_law, &table, &|_, _| Ok(()), false, work)?;
             Ok((table, selection, law.chain.0.clone()))
         };
         // §4 step 3, residual refinement (`decide::refine_condition_partition`),
@@ -4176,8 +4176,8 @@ impl State {
             let overlay = std::cell::RefCell::new(Vec::with_capacity(self.config.maximum_commands));
             let decision = crate::control::select::optimize_live_quotes(
                 &inputs, model, control, review_ns, started, check_solver_resources,
-                |plan, review_ns| self.check_live_plan(
-                    plan, now_ns, review_ns, model, &account.obligations, &risk, &mut overlay.borrow_mut(),
+                |plan, review_ns, work| self.check_live_plan(
+                    plan, now_ns, review_ns, model, &account.obligations, &risk, &mut overlay.borrow_mut(), work,
                 ),
             )?;
             (decision, working_cut)
@@ -5281,7 +5281,9 @@ impl State {
     /// account's obligations at the cut (`base`, built once per decision)
     /// with each prepared order's obligation over them (`overlay`, a buffer
     /// reused by every candidate) and the cut's risk base (`risk`,
-    /// `State::risk_cut`). Allocates nothing for a legal plan.
+    /// `State::risk_cut`). Allocates nothing for a legal plan. Its work is
+    /// charged to the search (`work`): one unit per obligation read, per
+    /// Post/Amend checked; exhaustion ends the search, never a refusal.
     ///
     /// Preparing a plan inserts all its commands before activating any, so
     /// the activation of each already reads every plan command's
@@ -5297,6 +5299,7 @@ impl State {
     fn check_live_plan(
         &self, plan: &Plan, now: u64, expires_ns: u64, model: &Model,
         base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>, overlay: &mut Vec<(u64, OwnDisplay)>,
+        work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<()> {
         if plan.commands.is_empty() {
             return Err("live plan has no executable command".into());
@@ -5343,6 +5346,10 @@ impl State {
         }
         let risk = risk.as_ref().map_err(Clone::clone)?;
         let obligations = Obligations { base, overlay };
+        let makers = plan.commands.iter()
+            .filter(|command| matches!(command.action, Action::Post { .. } | Action::Amend { .. }))
+            .count();
+        work.charge(obligations.len().max(1).saturating_mul(makers))?;
         let installed = self.model.as_deref().filter(|installed| !std::ptr::eq(*installed, model));
         for command in &plan.commands {
             if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {

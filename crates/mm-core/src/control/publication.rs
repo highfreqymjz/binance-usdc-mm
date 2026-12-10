@@ -50,7 +50,7 @@ use super::release::{AfterCutoff, DisposalPolicy, Switch, funding_jump, settle_u
 use super::reward::OperatingConstraints;
 use super::value::{
     action_difference_error,
-    CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, evaluate, improvement_residual,
+    CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, improvement_residual,
     interpolation_span_error,
 };
 use crate::Result;
@@ -711,6 +711,8 @@ fn propagate(
     let interval_rows = rows;
     let mid = midpoint(rows);
     let rows = &mid;
+    // Every piece of this call solves the same rows (`value::ReductionMemo`).
+    let mut memo = super::value::ReductionMemo::default();
     let mut pieces = Vec::new();
     let mut piece_end = end_ns;
     let mut index = 0;
@@ -770,10 +772,10 @@ fn propagate(
                 }
             };
             let remaining = work.remaining();
-            let values = evaluate(&Segment {
+            let values = super::value::evaluate_with(&Segment {
                 rows, terminal: &terminal.values, terminal_span_error: terminal.span_error,
                 terminal_available: Some(&terminal.available), nodes: &nodes, budget,
-            }, work)?;
+            }, &mut memo, work)?;
             let last = values.nodes.len() - 1;
             let next = Terminal::of_node(&values, last, enclosure);
             if let Some(interpolation) = interpolation_budget {
@@ -2148,6 +2150,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 mod tests {
     use super::*;
     use crate::control::kernel::generator::{ClassKey, Leaf};
+    use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
     use crate::control::value::tests::chain;
 
