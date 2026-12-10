@@ -255,6 +255,11 @@ pub(crate) struct SideDuty {
     pub waiting: Option<CommandShape>,
     /// Fills of the side whose report has not arrived.
     pub unreported: bool,
+    /// The Trader holds an observable bound on the lots ahead of the order
+    /// working there (`State::ahead_bound` of its generation): a working
+    /// order without one is a different responsibility from one whose
+    /// bound is 0 (two values, no expansion).
+    pub bounded: bool,
 }
 
 /// The responsibility of an in-flight protective reduction.
@@ -299,6 +304,7 @@ impl ClassKey {
             effect_known: core.awaiting_receipt[side].map(|receipt| receipt.outcome),
             waiting: core.deferred[side].map(|waiting| shape(waiting.command.kind)),
             unreported: core.unreported[side].is_some(),
+            bounded: core.orders[side].zip(core.ahead_bound[side]).is_some_and(|(order, (key, _))| order.key == key),
         };
         Self {
             duties: [duty(0), duty(1)],
@@ -321,7 +327,7 @@ impl ClassKey {
 /// each own price behind it, per side the in-flight or waiting
 /// replacement's distance and lots, the unreported lots, and the phase of
 /// an in-flight reduction's answer clock.
-pub(crate) const FEATURES: usize = 23;
+pub(crate) const FEATURES: usize = 25;
 
 /// The feature axes (`features`).
 pub(crate) mod axis {
@@ -343,16 +349,20 @@ pub(crate) mod axis {
     /// buy's above the ask; 0 at the touch and for a market reduction).
     pub(crate) const REDUCE_LOTS: usize = 21;
     pub(crate) const REDUCE_LIMIT: usize = 22;
+    /// The observable policy memory: a numeric feature inside the class
+    /// (whether a bound exists is `SideDuty::bounded`), never a class per
+    /// value (no Cartesian expansion).
+    pub(crate) const AHEAD_BOUND: [usize; 2] = [23, 24];
 
     /// The axes that order orders economically: what decides an order's
     /// price, size or place in its queue (distance behind the touch,
     /// remaining lots, lots ahead, the spread, the displayed lots at the
     /// best and at the own price, the replacement's distance and lots).
-    pub(crate) const ORDERING: [usize; 17] = [
+    pub(crate) const ORDERING: [usize; 19] = [
         BEHIND[0], BEHIND[1], REMAINING[0], REMAINING[1], AHEAD[0], AHEAD[1], SPREAD,
         TOUCH_LOTS[0], TOUCH_LOTS[1], OWN_LEVEL_LOTS[0], OWN_LEVEL_LOTS[1],
         REPLACEMENT_BEHIND[0], REPLACEMENT_BEHIND[1], REPLACEMENT_LOTS[0], REPLACEMENT_LOTS[1],
-        REDUCE_LOTS, REDUCE_LIMIT,
+        REDUCE_LOTS, REDUCE_LIMIT, AHEAD_BOUND[0], AHEAD_BOUND[1],
     ];
 }
 
@@ -413,6 +423,14 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
         }
         // Executed lots whose report has not come are unreported lots.
         out[axis::UNREPORTED] += reduce.executed.unwrap_or(0) as f64;
+    }
+    for side in 0..2 {
+        // The bound of the order working there; 0 without one (the class
+        // says whether it exists).
+        out[axis::AHEAD_BOUND[side]] = match (core.orders[side], core.ahead_bound[side]) {
+            (Some(order), Some((key, lots))) if key == order.key => lots as f64,
+            _ => 0.0,
+        };
     }
     if out.iter().any(|value| !value.is_finite()) {
         return Err("generator feature overflow".into());
@@ -1963,5 +1981,37 @@ pub(crate) mod tests {
         executed.core.reduce = executed.core.reduce.map(|reduce| joint_fill::InFlightReduce { executed: Some(7), ..reduce });
         assert_eq!(features(&executed, 1).unwrap()[axis::UNREPORTED], 7.0);
         assert_ne!(ClassKey::of(&executed), ClassKey::of(&large));
+    }
+
+    /// The observable ahead bound is a numeric feature of the class: two
+    /// states differing only in its value share the class and the coarse
+    /// leaf, and a split on its axis separates them (no class per value).
+    #[test]
+    fn the_ahead_bound_splits_inside_its_class() {
+        let mut low = base();
+        let working = order(1, 100, 1);
+        low.core.orders[0] = Some(working);
+        low.core.ahead_bound[0] = Some((working.key, 2));
+        let mut high = low;
+        high.core.ahead_bound[0] = Some((working.key, 9));
+        assert_eq!(ClassKey::of(&low), ClassKey::of(&high));
+        assert_eq!(features(&low, 1).unwrap()[axis::AHEAD_BOUND[0]], 2.0);
+        assert_eq!(features(&high, 1).unwrap()[axis::AHEAD_BOUND[0]], 9.0);
+        let mut representatives = Representatives::default();
+        representatives.add_exposure(low, 1.0, 1).unwrap();
+        representatives.add_exposure(high, 1.0, 1).unwrap();
+        assert_eq!(representatives.leaves.len(), 1);
+        representatives.split(0, axis::AHEAD_BOUND[0], 9.0, 1).unwrap();
+        assert_eq!(representatives.leaves.len(), 2);
+        // Another generation's memory is no bound of this order, and a
+        // working order without a bound is another class than one whose
+        // bound is 0 (it is at the head as far as the Trader knows).
+        let mut stale = low;
+        stale.core.ahead_bound[0] = Some((OrderKey { id: 1, generation: 2 }, 0));
+        let mut head = low;
+        head.core.ahead_bound[0] = Some((working.key, 0));
+        assert_eq!(features(&stale, 1).unwrap()[axis::AHEAD_BOUND[0]], features(&head, 1).unwrap()[axis::AHEAD_BOUND[0]]);
+        assert_ne!(ClassKey::of(&stale), ClassKey::of(&head));
+        assert!(ClassKey::of(&head).duties[0].bounded && !ClassKey::of(&stale).duties[0].bounded);
     }
 }
