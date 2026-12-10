@@ -106,6 +106,14 @@ pub(crate) struct Observable {
     /// bound on the lots ahead of it (`joint_fill::State::ahead_bound`);
     /// None without a shown order or a bound for it.
     pub ahead_bound: [Option<u64>; 2],
+    /// The Trader's known remainder of each side's order, shown or under a
+    /// Cancel or Amend in flight (`joint_fill::State::seen_remaining`); None
+    /// without such an order.
+    pub own_remaining: [Option<u64>; 2],
+    /// A protective reduction in flight (`joint_fill::State::reduce`),
+    /// answered or not: the Trader sees its own command outstanding until
+    /// its report, never whether or how much it executed.
+    pub reducing: bool,
 }
 
 impl Observable {
@@ -135,6 +143,14 @@ impl Observable {
                 order.ahead = 0;
             }
         }
+        // An executed reduction not yet reported: the Trader still sees the
+        // position before it.
+        if let Some(reduce) = core.reduce
+            && let Some(executed) = reduce.executed
+        {
+            let lots = i64::try_from(executed).unwrap_or(i64::MAX);
+            inventory = if reduce.side == 0 { inventory.saturating_sub(lots) } else { inventory.saturating_add(lots) };
+        }
         let ahead_bound = std::array::from_fn(|side| {
             let order = orders[side]?;
             core.ahead_bound[side].filter(|(key, _)| *key == order.key).map(|(_, lots)| lots)
@@ -150,6 +166,14 @@ impl Observable {
             in_flight: core.pending,
             waiting: core.deferred,
             ahead_bound,
+            reducing: core.reduce.is_some(),
+            own_remaining: std::array::from_fn(|side| {
+                let (key, lots) = core.seen_remaining[side]?;
+                let shown = orders[side].is_some_and(|order| order.key.id == key.id);
+                let hidden = core.pending[side].is_some_and(|command| command.key.id == key.id
+                    && matches!(command.kind, joint_fill::CommandKind::Cancel | joint_fill::CommandKind::Amend { .. }));
+                (shown || hidden).then_some(lots)
+            }),
         }
     }
 
@@ -185,6 +209,21 @@ impl Observable {
     pub(crate) fn observe(before: &State, core: &mut State, tick_atoms: i64) {
         let seen_before = Self::of(&ModelState { core: *before, phase: [0; 2] }).orders;
         let view = Self::of(&ModelState { core: *core, phase: [0; 2] });
+        // The known remainder: a shown order's; under a Cancel or Amend in
+        // flight, the last one less the fills reported since (every fill
+        // waits unreported until its report, `Change::Report`, or the
+        // command's accepted receipt).
+        for side in 0..2 {
+            core.seen_remaining[side] = match view.orders[side] {
+                Some(order) => Some((order.key, order.remaining)),
+                None => core.seen_remaining[side].filter(|(key, _)| core.pending[side]
+                    .is_some_and(|command| command.key.id == key.id)).map(|(key, lots)| {
+                        let unreported = |state: &State| state.unreported[side]
+                            .filter(|unreported| unreported.view.key.id == key.id).map_or(0, |unreported| unreported.lots);
+                        (key, lots.saturating_sub(unreported(before).saturating_sub(unreported(core))))
+                    }),
+            };
+        }
         for side in 0..2 {
             let Some(order) = view.orders[side] else {
                 let in_flight_on_bound = core.pending[side].zip(core.ahead_bound[side])
@@ -274,12 +313,25 @@ pub(crate) struct SideDuty {
     pub unreported: bool,
 }
 
+/// The responsibility of an in-flight protective reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReduceDuty {
+    pub side: usize,
+    pub executed: bool,
+    /// A market reduction (swept through the depth law), not a touch-limit
+    /// IOC: the two execute by different laws.
+    pub market: bool,
+}
+
 /// A class of states that never mix: the order/command structure of both
 /// sides, the public condition leaf, the signed inventory and the counted
 /// fills of a counting extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClassKey {
     pub duties: [SideDuty; 2],
+    /// The protective reduction in flight: its order side and whether it
+    /// has executed (awaiting its report).
+    pub reduce: Option<ReduceDuty>,
     pub condition: usize,
     pub inventory: i64,
     pub counted: [u64; 2],
@@ -306,6 +358,11 @@ impl ClassKey {
         };
         Self {
             duties: [duty(0), duty(1)],
+            reduce: core.reduce.map(|reduce| ReduceDuty {
+                side: reduce.side,
+                executed: reduce.executed.is_some(),
+                market: reduce.command.replacement.is_some_and(|order| order.price_ticks == 0),
+            }),
             condition: core.market,
             inventory: core.inventory,
             counted: core.fills,
@@ -318,8 +375,9 @@ impl ClassKey {
 /// distance behind the own-side touch, its remaining lots and the lots
 /// ahead, the spread, the external lots displayed at each best level and at
 /// each own price behind it, per side the in-flight or waiting
-/// replacement's distance and lots, and the unreported lots.
-pub(crate) const FEATURES: usize = 20;
+/// replacement's distance and lots, the unreported lots, and the phase of
+/// an in-flight reduction's answer clock.
+pub(crate) const FEATURES: usize = 23;
 
 /// The feature axes (`features`).
 pub(crate) mod axis {
@@ -335,15 +393,22 @@ pub(crate) mod axis {
     pub(crate) const REPLACEMENT_BEHIND: [usize; 2] = [15, 17];
     pub(crate) const REPLACEMENT_LOTS: [usize; 2] = [16, 18];
     pub(crate) const UNREPORTED: usize = 19;
+    pub(crate) const REDUCE_PHASE: usize = 20;
+    /// The in-flight reduction's requested lots, and its limit's distance
+    /// inside the opposite best in ticks (a sell's limit below the bid, a
+    /// buy's above the ask; 0 at the touch and for a market reduction).
+    pub(crate) const REDUCE_LOTS: usize = 21;
+    pub(crate) const REDUCE_LIMIT: usize = 22;
 
     /// The axes that order orders economically: what decides an order's
     /// price, size or place in its queue (distance behind the touch,
     /// remaining lots, lots ahead, the spread, the displayed lots at the
     /// best and at the own price, the replacement's distance and lots).
-    pub(crate) const ORDERING: [usize; 15] = [
+    pub(crate) const ORDERING: [usize; 17] = [
         BEHIND[0], BEHIND[1], REMAINING[0], REMAINING[1], AHEAD[0], AHEAD[1], SPREAD,
         TOUCH_LOTS[0], TOUCH_LOTS[1], OWN_LEVEL_LOTS[0], OWN_LEVEL_LOTS[1],
         REPLACEMENT_BEHIND[0], REPLACEMENT_BEHIND[1], REPLACEMENT_LOTS[0], REPLACEMENT_LOTS[1],
+        REDUCE_LOTS, REDUCE_LIMIT,
     ];
 }
 
@@ -389,6 +454,22 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
     }
     out[axis::SPREAD] = touch[1] - touch[0];
     out[axis::UNREPORTED] = core.unreported.iter().flatten().map(|report| report.lots as f64).sum();
+    out[axis::REDUCE_PHASE] = core.reduce.map_or(0.0, |reduce| f64::from(reduce.phase));
+    if let Some(reduce) = core.reduce
+        && let Some(requested) = reduce.command.replacement
+    {
+        out[axis::REDUCE_LOTS] = requested.lots as f64;
+        if requested.price_ticks != 0 {
+            // Order side 1 sells into the bids, 0 buys from the asks.
+            out[axis::REDUCE_LIMIT] = if reduce.side == 1 {
+                touch[0] - requested.price_ticks as f64
+            } else {
+                requested.price_ticks as f64 - touch[1]
+            };
+        }
+        // Executed lots whose report has not come are unreported lots.
+        out[axis::UNREPORTED] += reduce.executed.unwrap_or(0) as f64;
+    }
     if out.iter().any(|value| !value.is_finite()) {
         return Err("generator feature overflow".into());
     }
@@ -1587,8 +1668,10 @@ pub(crate) mod tests {
             sent_ns: [None; 2],
             unreported: [None; 2],
             ahead_bound: [None; 2],
+            seen_remaining: [None; 2],
             fills: [0; 2],
             inventory: 0,
+            reduce: None,
         };
         ModelState { core, phase: [0; 2] }
     }
@@ -2126,6 +2209,43 @@ pub(crate) mod tests {
         let (_, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();
         assert_eq!(until, Some(5_000_000));
         assert!(RowEconomics::ordinary(&contract, &model, &constraints, 1, 5_000_000).is_err());
+    }
+
+    /// The reduction's size, limit and unreported execution are features:
+    /// long 15 with a sell of 10 whose Cancel is in flight and a Reduce of 5,
+    /// against long 15 with a sell of 5 and a Reduce of 10, both after the
+    /// old sell filled 5 (position 10), differ on the reduction's lots; a
+    /// market and a touch-limit reduction are different classes; an
+    /// executed reduction's lots count as unreported.
+    #[test]
+    fn the_reduction_slot_is_resolved_by_size_limit_and_execution() {
+        let reducing = |order_lots: u64, reduce_lots: u64, price_ticks: i64| -> ModelState {
+            let mut state = base();
+            state.core.inventory = 10;
+            let key = OrderKey { id: 4, generation: 1 };
+            state.core.orders[1] = (order_lots > 5).then_some(joint_fill::Order { key, price_ticks: 101, ahead: 0, remaining: order_lots - 5 });
+            state.core.pending[1] = Some(joint_fill::PendingCommand { id: 5, kind: joint_fill::CommandKind::Cancel, key, replacement: None });
+            state.core.reduce = Some(joint_fill::InFlightReduce {
+                side: 1,
+                command: joint_fill::PendingCommand {
+                    id: 6, kind: joint_fill::CommandKind::Reduce, key: OrderKey { id: 6, generation: 0 },
+                    replacement: Some(joint_fill::RequestedOrder { price_ticks, lots: reduce_lots }),
+                },
+                phase: 0,
+                executed: None,
+            });
+            state
+        };
+        let (small, large) = (reducing(10, 5, 100), reducing(5, 10, 100));
+        let (a, b) = (features(&small, 1).unwrap(), features(&large, 1).unwrap());
+        assert_eq!((a[axis::REDUCE_LOTS], b[axis::REDUCE_LOTS]), (5.0, 10.0));
+        assert_eq!(a[axis::REDUCE_LIMIT], 0.0);
+        let market = reducing(5, 10, 0);
+        assert_ne!(ClassKey::of(&market), ClassKey::of(&large));
+        let mut executed = large;
+        executed.core.reduce = executed.core.reduce.map(|reduce| joint_fill::InFlightReduce { executed: Some(7), ..reduce });
+        assert_eq!(features(&executed, 1).unwrap()[axis::UNREPORTED], 7.0);
+        assert_ne!(ClassKey::of(&executed), ClassKey::of(&large));
     }
 
     /// Over a horizon s a reached point weighs its occupation entered from
