@@ -743,6 +743,10 @@ impl Selector {
         let values = match values {
             Ok(values) => values,
             Err(reason) if reason.starts_with("Unknown") && !baseline => {
+                // An Unknown plan (its staging or read refused or Unknown) is
+                // omitted and the search goes on: whatever it was refused is
+                // dealt with.
+                work.recovered();
                 self.omit(candidate, reason, work)?;
                 return Ok(false);
             }
@@ -1051,7 +1055,10 @@ pub(crate) fn refresh_candidates(
             .and_then(|staged| reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)));
         match renewed {
             Ok(value) => Ok(Some(value)),
-            Err(reason) if reason.starts_with("Unknown") => Ok(None),
+            Err(reason) if reason.starts_with("Unknown") => {
+                work.recovered();
+                Ok(None)
+            }
             Err(reason) => Err(reason),
         }
     };
@@ -1069,7 +1076,10 @@ pub(crate) fn refresh_candidates(
                 let keep = candidate.plan.commands.is_empty();
                 match reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)) {
                     Ok(value) => (candidate, Some(value)),
-                    Err(reason) if reason.starts_with("Unknown") && !keep => (candidate, None),
+                    Err(reason) if reason.starts_with("Unknown") && !keep => {
+                        work.recovered();
+                        (candidate, None)
+                    }
                     Err(reason) => return Err(reason),
                 }
             }
@@ -1130,7 +1140,10 @@ pub(crate) fn refresh_candidates(
         Ok(true)
     });
     match visited {
-        Err(_) if unbounded => Ok(None),
+        Err(_) if unbounded => {
+            work.recovered();
+            Ok(None)
+        }
         Err(_) if work.refused_since(visit_refused) => { work.recovered(); Ok(None) },
         Err(reason) => Err(reason),
         Ok((Some(_), _)) => Ok(None),

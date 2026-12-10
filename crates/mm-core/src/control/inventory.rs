@@ -21,12 +21,13 @@ pub struct Refusals {
 }
 
 impl Refusals {
-    /// The cause of a refusal given after `before` was read and not
-    /// recovered from since, if any.
+    /// The cause of a refusal given after `before` was read and after the
+    /// last recovery, if any. A recovery marks every refusal so far
+    /// (`recover`), so the refusals still to classify are those numbered
+    /// above both `before.count` and `handled` — whatever was pending when
+    /// `before` was read.
     pub fn since(self, before: Refusals) -> Option<ResourceRefusal> {
-        let given = self.count.saturating_sub(before.count);
-        let handled = self.handled.saturating_sub(before.handled);
-        if given > handled { self.last } else { None }
+        if self.count > self.handled.max(before.count) { self.last } else { None }
     }
 
     fn record(&mut self, refusal: ResourceRefusal) {
@@ -514,5 +515,21 @@ mod refusal_tests {
         let inner = work.refusals();
         assert!(!work.refused_since(inner));
         assert!(work.refused_since(before));
+    }
+
+    /// The review's counterexample: one refusal pending when the outer
+    /// caller reads `before`; inside its call a refusal is recovered from
+    /// (handled catches up with every refusal so far), then a real one
+    /// leaves as an Err. The outer caller sees it as a resource refusal.
+    #[test]
+    fn a_refusal_pending_at_the_read_does_not_hide_a_later_one() {
+        let mut work = WorkUnits::new(10);
+        work.refuse(ResourceRefusal::Work);
+        let before = work.refusals();
+        work.refuse(ResourceRefusal::Memory);
+        work.recovered();
+        assert!(!work.refused_since(before));
+        work.refuse(ResourceRefusal::Memory);
+        assert_eq!(work.refusals().since(before), Some(ResourceRefusal::Memory));
     }
 }

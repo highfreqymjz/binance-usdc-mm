@@ -160,6 +160,13 @@ pub struct TouchFill {
 ///   to `work` and its branches' memory reserved before they are built.
 ///   Only an unavailable law makes this case Unknown.
 ///
+/// Declared: the old best at the limit still holds external lots when the
+/// order takes effect. If it was cancelled or taken between the send and
+/// the effect, the next non-empty level can lie beyond the limit and the
+/// venue fills nothing there, while the model fills up to D lots: the
+/// filled lots are overstated (biased toward more disposal), never
+/// understated.
+///
 /// Declared: after the best level is taken the generator's completion
 /// draws the new best from the same touch depth law, independently of the
 /// level just drawn here, so one depth is drawn twice, as for a market
