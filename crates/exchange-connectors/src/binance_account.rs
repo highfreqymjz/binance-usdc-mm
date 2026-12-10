@@ -567,8 +567,8 @@ mod capital_rig_tests {
     /// decision: the live legal check previews each plan (`preview_plan` →
     /// `activate_maker_order` → `check_risk` → `FundedExposureBase::check`),
     /// the stressed Post is abandoned there, and the candidate is omitted
-    /// as unable to activate (the stress reason stays in the previewed
-    /// command's evidence). A
+    /// with that reason (`prepare_validated` reports the abandoned command's
+    /// evidence as an illegal execution prefix). A
     /// 10% Mark move at 101 is ⌈10.1⌉ = 11 atoms: a buy at 100 loses 10 per
     /// lot at the stressed Mark 90 (a sell at 102 loses 10 at 112), above
     /// the limit 5. The control is the same quoting rig without the
@@ -591,7 +591,7 @@ mod capital_rig_tests {
         let record = decide(&stressed, now)?;
         assert_eq!(posts(&record), 0, "{:?}", record.plan.commands);
         assert!(record.decision.omissions.iter()
-            .any(|omission| omission.reason().contains("candidate command could not activate under current order obligations")),
+            .any(|omission| omission.reason().contains("contingent loss exceeds authorized resources")),
             "{:?}", record.decision.omissions.iter().map(|omission| omission.reason()).collect::<Vec<_>>());
         Ok(())
     }
