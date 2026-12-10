@@ -1340,10 +1340,13 @@ impl ResponseOperator {
 /// both aggressor channels every print is one lot, one ordinary lot, and
 /// leaves the best bid and ask where they were (one aligned mark that
 /// carries the whole class weight), with no mean price jump. The caller
-/// places it in the Official-Mark evidence of its rig.
+/// places it in the Official-Mark evidence of its rig. `maximum_seconds`
+/// is the horizon the response covers: at least the rig's operating span
+/// `(operating_end_ns − valid_from_ns)/1e9`, which
+/// `OfficialMarkRiskEvidence::validate` requires.
 #[cfg(any(test, feature = "test-fixtures"))]
 impl PriceResponse {
-    pub fn test_quoting(market_parameters_sha256: String) -> Result<Self> {
+    pub fn test_quoting(market_parameters_sha256: String, maximum_seconds: f64) -> Result<Self> {
         let impact = EventImpact {
             weight: 10.0, excitation_strength: 0.5, jump_weight: 10.0, effective_jump_events: 10.0,
             jump_ticks: 0.0, jump_ticks_squared: 0.0, shared_node_weight: 0.0,
@@ -1367,7 +1370,7 @@ impl PriceResponse {
         };
         Self::new(
             market_parameters_sha256, vec![impact.clone(), impact], vec![vec![class.clone()], vec![class]],
-            vec![vec![joint.clone()], vec![joint]], 1.0,
+            vec![vec![joint.clone()], vec![joint]], maximum_seconds,
         )
     }
 }
@@ -1380,7 +1383,7 @@ mod tests {
     /// The quoting fixture validates and resolves its one-lot prints.
     #[test]
     fn the_quoting_fixture_resolves_its_prints() {
-        let response = PriceResponse::test_quoting("0".repeat(64)).unwrap();
+        let response = PriceResponse::test_quoting("0".repeat(64), 600.0).unwrap();
         for channel in 0..2 {
             let shares = response.aligned_trade_shares(channel, 1, |_| true, &mut usize::MAX.clone()).unwrap();
             assert_eq!(shares.marks.len(), 1);
