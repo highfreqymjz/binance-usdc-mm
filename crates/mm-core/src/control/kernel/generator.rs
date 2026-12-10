@@ -585,7 +585,10 @@ impl Leaf {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Representatives {
     pub leaves: Vec<Leaf>,
-    by_class: BTreeMap<ClassKey, Vec<usize>>,
+    /// Leaves by class and by the integer values of the exact axes.
+    by_class: BTreeMap<(ClassKey, Vec<i64>), Vec<usize>>,
+    /// Feature axes resolved exactly (`with_exact_axes`).
+    exact_axes: Vec<usize>,
     /// The remaining time the rows serve (seconds, positive and finite;
     /// `build_rows` refuses any other): the horizon of the reached points'
     /// stay weights (`Leaf`). None: the long-run weights.
@@ -599,11 +602,39 @@ pub(crate) enum Projection {
 }
 
 impl Representatives {
+    /// A representation that resolves the given feature axes exactly
+    /// (e.g. a counted order's `axis::AHEAD` and `axis::REMAINING`): each
+    /// integer value on them opens its own leaf, [v, v + 1) on that axis
+    /// within the class, as if part of the class; the other axes aggregate
+    /// as usual. A queue that moves (ahead − 1) then reaches another leaf
+    /// instead of folding back into its own as a self-loop. Every leaf this
+    /// opens during a build is admitted against the resources first; past
+    /// them the row is Unknown, never truncated. Only on an empty
+    /// representation.
+    pub(crate) fn with_exact_axes(mut self, axes: &[usize]) -> Result<Self> {
+        if !self.leaves.is_empty() || axes.iter().any(|&axis| axis >= FEATURES) || axes.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("exact axes are set on an empty representation, ascending and within the features".into());
+        }
+        self.exact_axes = axes.to_vec();
+        Ok(self)
+    }
+
+    /// The exact axes' integer values of a feature point.
+    fn exact_key(&self, point: &[f64; FEATURES]) -> Result<Vec<i64>> {
+        self.exact_axes.iter().map(|&axis| {
+            let value = point[axis];
+            if !(value.is_finite() && value.fract() == 0.0 && value.abs() < 2f64.powi(53)) {
+                return Err("an exact axis holds a value that is not an integer".into());
+            }
+            Ok(value as i64)
+        }).collect()
+    }
+
     pub(crate) fn project(&self, state: &ModelState, tick_atoms: i64) -> Result<Projection> {
-        let Some(leaves) = self.by_class.get(&ClassKey::of(state)) else {
+        let point = features(state, tick_atoms)?;
+        let Some(leaves) = self.by_class.get(&(ClassKey::of(state), self.exact_key(&point)?)) else {
             return Ok(Projection::NewClass);
         };
-        let point = features(state, tick_atoms)?;
         let mut found = leaves.iter().copied().filter(|&leaf| self.leaves[leaf].contains(&point));
         let leaf = found.next().ok_or("generator class leaves do not cover a successor")?;
         if found.next().is_some() {
@@ -613,15 +644,27 @@ impl Representatives {
     }
 
     /// The coarse leaf of a new class, covering its whole feature space.
-    fn add_class(&mut self, state: &ModelState) -> Result<usize> {
+    fn add_class(&mut self, state: &ModelState, tick_atoms: i64) -> Result<usize> {
         let class = ClassKey::of(state);
-        if self.by_class.contains_key(&class) {
+        let exact = self.exact_key(&features(state, tick_atoms)?)?;
+        let key = (class, exact);
+        if self.by_class.contains_key(&key) {
             return Err("generator class already has leaves".into());
         }
         let index = self.leaves.len();
-        self.leaves.push(Leaf::whole(class));
-        self.by_class.insert(class, vec![index]);
+        let mut leaf = Leaf::whole(class);
+        for (&axis, &value) in self.exact_axes.iter().zip(&key.1) {
+            leaf.lower[axis] = value as f64;
+            leaf.upper[axis] = (value + 1) as f64;
+        }
+        self.leaves.push(leaf);
+        self.by_class.insert(key, vec![index]);
         Ok(index)
+    }
+
+    /// The key of a leaf: its class and the exact axes' values of its box.
+    fn key_of(&self, leaf: &Leaf) -> (ClassKey, Vec<i64>) {
+        (leaf.class, self.exact_axes.iter().map(|&axis| leaf.lower[axis] as i64).collect())
     }
 
     /// Add one conditional exposure point with weight ω_z > 0 (stay time
@@ -637,7 +680,7 @@ impl Representatives {
         }
         let leaf = match self.project(&state, tick_atoms)? {
             Projection::Leaf(leaf) => leaf,
-            Projection::NewClass => self.add_class(&state)?,
+            Projection::NewClass => self.add_class(&state, tick_atoms)?,
         };
         let points = &mut self.leaves[leaf].exposure;
         match points.iter_mut().find(|(point, _)| *point == state) {
@@ -674,14 +717,16 @@ impl Representatives {
         leaf.departure.clear();
         leaf.parent_departure.clear();
         let right_index = self.leaves.len();
-        self.by_class.get_mut(&right.class).ok_or("missing refinement class")?.push(right_index);
+        let key = self.key_of(&right);
+        self.by_class.get_mut(&key).ok_or("missing refinement class")?.push(right_index);
         self.leaves.push(right);
         Ok(())
     }
 
-    /// The leaves of one responsibility class.
-    pub(crate) fn class_leaves(&self, class: &ClassKey) -> &[usize] {
-        self.by_class.get(class).map_or(&[], Vec::as_slice)
+    /// The leaves that share a leaf's class and exact values: the leaves
+    /// it can be a sibling of.
+    pub(crate) fn siblings_of(&self, leaf: usize) -> &[usize] {
+        self.leaves.get(leaf).and_then(|leaf| self.by_class.get(&self.key_of(leaf))).map_or(&[], Vec::as_slice)
     }
 
     /// The axis on which two leaves of one class are adjacent siblings:
@@ -727,11 +772,12 @@ impl Representatives {
         }
         self.leaves.remove(absorbed);
         self.by_class.clear();
-        for (index, leaf) in self.leaves.iter_mut().enumerate() {
-            leaf.arrivals.clear();
-            leaf.departure.clear();
-            leaf.parent_departure.clear();
-            self.by_class.entry(leaf.class).or_default().push(index);
+        for index in 0..self.leaves.len() {
+            self.leaves[index].arrivals.clear();
+            self.leaves[index].departure.clear();
+            self.leaves[index].parent_departure.clear();
+            let key = self.key_of(&self.leaves[index]);
+            self.by_class.entry(key).or_default().push(index);
         }
         Ok(())
     }
@@ -1175,8 +1221,15 @@ fn point_row(
                 match representatives.project(&successor.state, economics.tick_atoms)? {
                     Projection::Leaf(target) => target,
                     Projection::NewClass if reach == Reach::Expand => {
-                        reserve_solver_items::<Leaf>(work, 1)?;
-                        let added = representatives.add_class(&successor.state)?;
+                        if let Err(reason) = reserve_solver_items::<Leaf>(work, 1) {
+                            // Exact leaves are not truncated: past the
+                            // resources the row is Unknown.
+                            if !representatives.exact_axes.is_empty() && crate::control::inventory::solver_resource_exhausted(&reason) {
+                                return Err(format!("Unknown: exact leaves exceed the resources ({reason})").into());
+                            }
+                            return Err(reason);
+                        }
+                        let added = representatives.add_class(&successor.state, economics.tick_atoms)?;
                         if added >= STOPPED {
                             return Err("generator leaf count overflow".into());
                         }
