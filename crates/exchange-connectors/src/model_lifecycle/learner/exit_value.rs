@@ -2,9 +2,9 @@
 use super::*;
 
 /// Time-weighted public law of the displayed depth an authorized reduction
-/// sweeps (#407 K4/K6 terminal disposal, final design §1 "退出价由可成交盘口、
-/// 费用、深度覆盖和执行不确定性给出", §7 point law from a normalized model,
-/// §12/§16.2 forgetting from the prospective error).
+/// sweeps (#407 K4/K6 terminal disposal, final design §5.2 已授权处置 with
+/// its real fills, fees and depth, §6.3 forgetting from the prospective
+/// error).
 ///
 /// Observed on every committed record from the public book less own
 /// displayed quantity (what a reduction can take): for each reducing side,

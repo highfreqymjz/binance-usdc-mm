@@ -1201,7 +1201,8 @@ pub enum ShareSource {
 /// resolution clock (`answered`) and p_c the outcome's share.
 ///
 /// A command is settled by the venue's answer within the request timeout
-/// or, past it, by a query of the order by its identity (§11, §16.3), so R
+/// or, past it, by a query of the order by its identity (final design §3
+/// 命令, R4 最终收尾 A0/A4), so R
 /// tends to one. Its base law is the observed response clock of real
 /// requests on the same order-entry channel on [0, timeout], calibrated by
 /// proportional hazards on the operation's own matured commands, with the

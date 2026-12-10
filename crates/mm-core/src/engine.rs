@@ -6483,8 +6483,9 @@ impl State {
         {
             return;
         }
-        // A cut with a position is valued at the Official Mark (§17
-        // 信息与账务); a flat cut is the case without a position value.
+        // A cut with a position is valued at the Official Mark (final
+        // design §2: M 仅账务、保证金、Funding); a flat cut is the case
+        // without a position value.
         let Some(wealth) = self.marked_trading_wealth(snapshot.completed_ns) else { return };
         let Some(cut_wealth) = wealth.trading_wealth_18() else { return };
         let Ok((ledger_cash_18, factor)) = self.ledger.exact_cash_ratio(snapshot.money_decimals) else { return };
@@ -6957,8 +6958,8 @@ impl State {
     /// The single entry of a committed record (live commit and journal
     /// replay alike, so a restart rebuilds the same state): the event's own
     /// transitions, with every fact and nested event it carries, then the
-    /// state derived from the committed facts, once (final design §4 K0,
-    /// §16.3: each real event updates the state once).
+    /// state derived from the committed facts, once (final design §6.1
+    /// `core.update_once`, §7: 事件解码/事实只处理一次).
     fn apply_committed(&mut self, event: &Event) -> Result<()> {
         self.settled_native_terminals.clear();
         if let Event::CalibrationIndexBudget { bytes_per_index } = event {
