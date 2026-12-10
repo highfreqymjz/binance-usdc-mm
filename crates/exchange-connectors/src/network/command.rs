@@ -59,7 +59,7 @@ pub(crate) const PONG_DEADLINE_NS: u64 = 10 * 60 * 1_000_000_000;
 
 /// The command a write carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WsMethod {
+pub enum WsMethod {
     Place,
     Modify,
     Cancel,
@@ -68,7 +68,7 @@ pub(crate) enum WsMethod {
 }
 
 impl WsMethod {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Place => "order.place",
             Self::Modify => "order.modify",
