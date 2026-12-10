@@ -117,7 +117,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v12", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v13", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -800,6 +800,10 @@ struct DepthLevelsReport {
     dropped: Vec<usize>,
     uncovered: u64,
     changes: u64,
+    /// Seconds from the last change to the latest receipt, while no fit
+    /// with the new count has been adopted (the window collecting for it:
+    /// `window_records`, `window_aggressor_events`); None otherwise.
+    collecting_since_change_seconds: Option<f64>,
     leading: Option<(usize, f64, f64, f64)>,
     approximation: &'static str,
 }
@@ -1579,6 +1583,9 @@ impl PublicState {
                     dropped: self.depth_levels.dropped.clone(),
                     uncovered: self.depth_levels.uncovered,
                     changes: self.depth_levels.changes,
+                    collecting_since_change_seconds: self.depth_levels.changed_ns
+                        .filter(|_| self.trainer.is_none() && !self.qualified)
+                        .map(|changed| self.last_receive_ns.saturating_sub(changed) as f64 / 1e9),
                     // (count, gain, standard error, effective samples)
                     leading: self.depth_levels.gains.iter().max_by(|a, b| a.1.sum.total_cmp(&b.1.sum))
                         .map(|(levels, gain)| (*levels, gain.sum, gain.standard_error().unwrap_or(0.0), gain.effective_samples())),

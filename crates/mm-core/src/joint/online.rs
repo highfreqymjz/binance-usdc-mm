@@ -1539,6 +1539,11 @@ impl OnlineFilter {
         }
         Ok(())
     }
+    /// Start the online estimator at `parameters`, which must be a law the
+    /// batch fit formed (or its Poisson reduction), never one the online
+    /// estimator wrote back: its prior holds the law's own evidence as
+    /// undiscounted masses (`ProjectedNaturalGradient::new`), so a learned
+    /// law's discounted data would become a prior that is never forgotten.
     pub fn enable_learning(&mut self, parameters: &Parameters) {
         self.stats.estimator = Some(ProjectedNaturalGradient::new(parameters));
     }

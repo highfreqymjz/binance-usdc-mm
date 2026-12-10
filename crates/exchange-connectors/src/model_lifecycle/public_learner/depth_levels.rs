@@ -51,8 +51,12 @@ pub(in crate::model_lifecycle) struct DepthLevels {
     /// The previous record's model time and imbalances, within one run.
     #[serde(deserialize_with = "Option::deserialize")]
     previous: Option<(f64, Vec<Option<f64>>)>,
-    /// Times the count in force changed.
+    /// Times the count in force changed, and the receipt of the last
+    /// change: from it until a fit with the new count is adopted the law
+    /// in force stays published, frozen, while a new window collects.
     pub changes: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub changed_ns: Option<u64>,
 }
 
 impl Default for DepthLevels {
@@ -60,7 +64,7 @@ impl Default for DepthLevels {
     fn default() -> Self {
         Self {
             in_force: 1, candidates: BTreeMap::new(), gains: BTreeMap::new(), dropped: Vec::new(),
-            uncovered: 0, previous: None, changes: 0,
+            uncovered: 0, previous: None, changes: 0, changed_ns: None,
         }
     }
 }
@@ -188,6 +192,7 @@ impl DepthLevels {
             self.in_force = levels;
             self.gains.clear();
             self.changes = self.changes.saturating_add(1);
+            self.changed_ns = Some(receive_ns);
             return Ok(Some(levels));
         }
         Ok(None)
