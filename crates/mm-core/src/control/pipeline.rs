@@ -279,6 +279,7 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         }),
         fills: [0; 2],
         inventory: cut.inventory_lots,
+        reduce: None,
     };
     track_own_levels(cut, &mut initial)?;
     Ok((initial, queue_orders))
