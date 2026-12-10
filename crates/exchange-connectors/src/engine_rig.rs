@@ -384,13 +384,11 @@ pub(crate) fn quoting_rig_with(
     let mut mandate = mandate();
     mandate.expires_ns = Some(600_000_000_000);
     mandate.disposal_cutoff_ns = Some(900_000_000_000);
-    // A net inventory cap of one lot (lattice −1..=1): the release solve
-    // stays small, and the model's disposal never reduces more than one
-    // lot, so a touch-limit reduction in flight never meets an improved
-    // best thinner than itself (`terminal::touch_limit_fill` is Unknown
-    // there, and an Unknown disposal row would withhold the values of the
-    // rows that reach it, the Posts at zero among them).
-    mandate.max_absolute_quantity_atoms = Some(1);
+    // A small net inventory cap keeps the funded lattice (−3..=3 lots) and
+    // the release solve small (test fixture constant). Disposals of more
+    // than one lot reach the touch-limit fills across levels (#817): the
+    // two-sided, partial-fill and in-flight tests verify them end to end.
+    mandate.max_absolute_quantity_atoms = Some(3);
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {
         risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
         request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
@@ -939,7 +937,7 @@ mod tests {
         assert!(summary.nonzeros_after <= summary.nonzeros_before, "{summary:?}");
         assert!(summary.structural_error_max.is_finite() && summary.structural_error_max >= 0.0, "{summary:?}");
         assert!(summary.reduced_pieces == 0 || summary.fast_rows + summary.slow_rows > 0, "{summary:?}");
-        // This rig's rows are few (−1..=1 lots), so a piece may well be
+        // This rig's rows are few (−3..=3 lots), so a piece may well be
         // cheaper unreduced; but no piece is left unreduced for a failed
         // check, an Unknown read or exhausted resources.
         assert!(summary.refusals.keys().all(|refusal| matches!(refusal.as_str(),

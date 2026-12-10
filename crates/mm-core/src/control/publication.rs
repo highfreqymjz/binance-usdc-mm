@@ -1662,33 +1662,30 @@ pub(crate) struct RefreshCandidate {
 }
 
 impl RefreshEvidence {
-    /// Whether the change can alter the decision (§6.2: the leading
-    /// candidate and the other legal candidates that matter). The decision
-    /// takes the largest positive B, or Keep when none is positive. Each
-    /// candidate's B moves by at most its shift s = ‖w'_a − w'_0‖₁·change/2
-    /// + other_change (A) + error_change (ε). It may change when:
-    /// - some B is positive: the leader's B − s may reach 0, or another
-    ///   candidate's B + s may reach the leader's B − s;
-    /// - none is: some candidate's B + s may exceed 0.
+    /// Whether the change can alter the decision (§6.2: no opportunity is
+    /// ignored because the current winner is stable). The decision takes
+    /// the largest positive B among the plans the live checks admit (a
+    /// subset of these candidates: the refresh admits every plan, the live
+    /// decision also passes its risk, quote and request-window gates).
+    /// Each B moves by at most its shift s = ‖w'_a − w'_0‖₁·change/2 +
+    /// other_change (A) + error_change (ε). It may change when:
+    /// - a candidate's B may change sign, |B| ≤ s;
+    /// - two candidates that may both be positive (B + s > 0) may swap,
+    ///   |B₁ − B₂| ≤ s₁ + s₂.
     ///
-    /// Two candidates both short of the leader may swap places without the
-    /// decision changing; a candidate far below zero stays out of it.
+    /// Otherwise the largest positive B of every admitted subset is the
+    /// same plan. Two candidates certainly negative may swap freely.
     pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
         let shift = |candidate: &RefreshCandidate| {
             (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change + candidate.error_change)
                 * (1.0 + 4.0 * EPS)
         };
-        let leader = candidates.iter().enumerate()
-            .filter(|(_, candidate)| candidate.b > 0.0)
-            .max_by(|(_, a), (_, b)| a.b.total_cmp(&b.b));
-        match leader {
-            Some((index, leader)) => {
-                let floor = leader.b - shift(leader);
-                floor <= 0.0 || candidates.iter().enumerate()
-                    .any(|(other, candidate)| other != index && candidate.b + shift(candidate) >= floor)
-            }
-            None => candidates.iter().any(|candidate| candidate.b + shift(candidate) > 0.0),
-        }
+        candidates.iter().any(|candidate| candidate.b.abs() <= shift(candidate))
+            || candidates.iter().enumerate().any(|(i, first)| {
+                first.b + shift(first) > 0.0 && candidates[i + 1..].iter().any(|second| {
+                    second.b + shift(second) > 0.0 && (first.b - second.b).abs() <= shift(first) + shift(second)
+                })
+            })
     }
 }
 
@@ -2184,25 +2181,23 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 mod tests {
     use super::*;
 
-    /// The refresh re-solves only when the decision may change: the leader
-    /// may be overtaken or lose its sign, or, with no positive B, one may
-    /// become positive. Candidates far below the leader, or near zero
-    /// while another leads by more than the shifts, and two close
-    /// candidates both short of the leader, do not trigger it.
+    /// The refresh re-solves when the decision of any admitted subset may
+    /// change: a candidate may change sign, or two that may be positive
+    /// may swap. Two certainly negative candidates swapping do not trigger.
     #[test]
     fn a_refresh_resolves_only_when_the_decision_may_change() {
         let evidence = RefreshEvidence { at_ns: 0, value_change: 0.02 };
         let candidate = |b: f64| RefreshCandidate { b, weight_distance: 1.0, other_change: 0.0, error_change: 0.0 };
-        // shift = 0.01 each. Leader 1.0; a far-from-touch candidate at
-        // ~0 and two close ones (0.30, 0.305) all well below it.
-        assert!(!evidence.may_change(&[candidate(1.0), candidate(1e-6), candidate(0.30), candidate(0.305)]));
-        // A second candidate within the shifts of the leader may overtake.
+        // shift = 0.01 each.
+        assert!(!evidence.may_change(&[candidate(1.0), candidate(0.5), candidate(-0.5)]));
+        // A positive B near zero may change sign.
+        assert!(evidence.may_change(&[candidate(1.0), candidate(1e-6)]));
+        // Two positive candidates within the shifts of each other may swap,
+        // whether or not they lead (the leader may be refused live).
+        assert!(evidence.may_change(&[candidate(1.0), candidate(0.30), candidate(0.305)]));
         assert!(evidence.may_change(&[candidate(1.0), candidate(0.985)]));
-        // The leader itself may lose its sign.
-        assert!(evidence.may_change(&[candidate(0.005)]));
-        // No positive B: one within its shift of zero may become positive.
-        assert!(evidence.may_change(&[candidate(-0.005), candidate(-1.0)]));
-        assert!(!evidence.may_change(&[candidate(-0.5), candidate(-1.0)]));
+        // Two certainly negative candidates swap freely.
+        assert!(!evidence.may_change(&[candidate(-0.50), candidate(-0.505)]));
     }
     use crate::control::kernel::generator::{ClassKey, Leaf};
     use crate::control::value::evaluate;
