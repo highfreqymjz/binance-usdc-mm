@@ -53,6 +53,10 @@ use crate::control::model::{PublicServiceCell, PublicServiceLaw};
 use crate::learning::{Discounted, ForgettingRate};
 use serde::{Deserialize, Serialize};
 
+/// The block's one η member (`learning::ForgettingRate`): its retained
+/// ordinary lots.
+const MEMBER: u64 = 0;
+
 /// One identified print, in lots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceObservation {
@@ -157,6 +161,8 @@ impl PublicServiceLearner {
             return;
         }
         let seconds = (now_ns - last) as f64 / 1e9;
+        // η is held within what the member needs before it discounts.
+        self.forgetting.project(MEMBER, now_ns);
         let rho = self.forgetting.rho(seconds);
         if rho.is_finite() {
             for cell in &mut self.cells {
@@ -221,7 +227,7 @@ impl PublicServiceLearner {
                 }).sum()
             };
             let s = u.exp();
-            self.forgetting.learn(now_ns, gradient_eta, information_eta, |delta| loss_at(s, delta));
+            self.forgetting.learn(MEMBER, now_ns, gradient_eta, information_eta, |delta| loss_at(s, delta));
             self.strength_information += information_u;
             if self.strength_information > 0.0 {
                 let radius = 1.0 / self.strength_information.sqrt();
@@ -253,7 +259,7 @@ impl PublicServiceLearner {
                 total.d_value += cell.ordinary.d_value;
                 total
             });
-            self.forgetting.register(0, now_ns, retained, retained.value / u.exp());
+            self.forgetting.register(MEMBER, now_ns, retained, retained.value / u.exp());
         }
         Ok(())
     }
