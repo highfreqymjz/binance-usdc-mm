@@ -27,6 +27,42 @@ pub(crate) trait CommandSender: Send + Sync {
     fn wait(&self, handoff: &Handoff, until: std::time::Instant) -> Option<CommandEvent>;
 }
 
+impl CommandSender for crate::network::command::CommandIo {
+    fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
+        crate::network::command::CommandIo::send(self, write)
+    }
+    fn wait(&self, handoff: &Handoff, until: std::time::Instant) -> Option<CommandEvent> {
+        crate::network::command::CommandIo::wait(self, handoff, until)
+    }
+}
+
+/// The ws-fapi request of a durable ordinary command (`execution::prepare`
+/// on the ws path): its method and parameters, the REST parameters of the
+/// same command plus `newOrderRespType=ACK` on a place. None: the command
+/// is protective and goes by REST. A pure function, for the protocol
+/// counterexamples (A5).
+pub(crate) fn ws_request(
+    binding: &crate::execution::Binding, state: &mm_core::engine::State, command: &mm_core::joint::control::Command,
+) -> crate::Result<Option<(crate::network::command::WsMethod, BTreeMap<String, String>)>> {
+    Ok(match crate::execution::prepare(binding, state, command)? {
+        crate::execution::Wire::Ws { method, params } => Some((method, params)),
+        crate::execution::Wire::Rest(_) => None,
+    })
+}
+
+/// What the Core books of a ws-fapi answer to command `id` (pure; the
+/// dispatch applies it): the command's receipt when the answer proves an
+/// acceptance or a refusal (`execution::receipt_of`, the REST rules), Err
+/// with the reason when the outcome is unknown and the command stays
+/// unknown until reconciliation. For the protocol counterexamples (A5).
+pub(crate) fn ws_receipt(
+    binding: &crate::execution::Binding, state: &mm_core::engine::State, id: u64, event: Option<CommandEvent>,
+) -> crate::Result<mm_core::engine::Receipt> {
+    let response = response_of(event)?;
+    let evidence = crate::hash(&serde_json::to_vec(&response).map_err(|error| error.to_string())?);
+    crate::execution::receipt_of(binding, state, id, &response, &evidence)
+}
+
 /// Why a written request has no booked answer: the Core keeps its command
 /// unknown (its risk stays, it is never resent) until private evidence or
 /// reconciliation shows what the venue did.
@@ -34,11 +70,9 @@ pub(crate) const UNKNOWN_PREFIX: &str = "ws-fapi outcome unknown";
 
 /// The answer to a ws-fapi request as the response a REST write would have
 /// produced: an acceptance as status 200 with the order `result`, a stated
-/// refusal or throttle with its status and `{code, msg}`. The ORDERS rate
-/// limits it reports are the account's order counters, shared with REST
-/// (`x-mbx-order-count-<n><unit>`); the connection's request weight is not
-/// REST's and is not booked as it. Err: no answer the outcome rules can
-/// read (unknown, or the session revoked): the outcome is unknown.
+/// refusal or throttle with its status and `{code, msg}`, with the counts
+/// its `rateLimits` report (`counters_of`). Err: no answer the outcome
+/// rules can read (unknown, or the session revoked): the outcome is unknown.
 pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response> {
     let (status, body, rate_limits) = match event {
         Some(CommandEvent::Accepted { result, rate_limits, .. }) => (200, result, rate_limits),
@@ -60,27 +94,22 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         status,
         body: serde_json::to_vec(&body).map_err(|error| error.to_string())?,
         retry_after_seconds: None,
-        counters: order_counters(&rate_limits),
+        counters: counters_of(&rate_limits)?,
         derived: None,
     })
 }
 
-/// The account order counters among `rate_limits`, by the REST header name
-/// the budget books them under.
-fn order_counters(rate_limits: &[RateLimit]) -> BTreeMap<String, u64> {
-    rate_limits.iter()
-        .filter(|limit| limit.kind == "ORDERS")
-        .filter_map(|limit| {
-            let unit = match limit.interval.as_str() {
-                "SECOND" => "s",
-                "MINUTE" => "m",
-                "HOUR" => "h",
-                "DAY" => "d",
-                _ => return None,
-            };
-            Some((format!("x-mbx-order-count-{}{unit}", limit.interval_num), limit.count))
-        })
-        .collect()
+/// The venue's counts in `rate_limits`, by the counter dimension the budget
+/// books them under (`binance_request_load::parse_ws_rate_limits`): the
+/// WebSocket API's own weight pool, and the account order counts shared
+/// with REST.
+fn counters_of(rate_limits: &[RateLimit]) -> crate::Result<BTreeMap<String, u64>> {
+    let rows: Vec<serde_json::Value> = rate_limits.iter().map(|limit| serde_json::json!({
+        "rateLimitType": limit.kind, "interval": limit.interval, "intervalNum": limit.interval_num,
+        "limit": limit.limit, "count": limit.count,
+    })).collect();
+    Ok(crate::binance_request_load::parse_ws_rate_limits(&serde_json::Value::Array(rows))?
+        .into_iter().map(|(dimension, (_, count))| (dimension, count)).collect())
 }
 
 #[cfg(test)]
@@ -96,19 +125,21 @@ mod tests {
     }
 
     /// An acceptance reads as a REST 200 with its order; a refusal as its
-    /// status and code; the account order counter is booked, the
-    /// connection's request weight is not; an unknown answer is no response.
+    /// status and code; the order count and the WebSocket API's own weight
+    /// are counted in their own dimensions; an unknown answer is no response.
     #[test]
     fn answers_read_as_rest_responses() {
         let accepted = response_of(Some(CommandEvent::Accepted {
-            epoch: 0, request_id: "0-1".into(), command_id: 9, attempt: 4, receive_ns: 1,
+            epoch: 0, request_id: "0-1".into(), command_id: 9, attempt: 4, receive_ns: 1, after_unknown: false,
             result: serde_json::json!({ "orderId": 1, "status": "NEW" }), rate_limits: limits(),
         })).unwrap();
         assert_eq!(accepted.status, 200);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&accepted.body).unwrap()["status"], "NEW");
-        assert_eq!(accepted.counters, BTreeMap::from([("x-mbx-order-count-10s".to_string(), 2)]));
+        assert_eq!(accepted.counters, BTreeMap::from([
+            ("x-mbx-order-count-10s".to_string(), 2), ("ws-fapi-used-weight-1m".to_string(), 7),
+        ]));
         let rejected = response_of(Some(CommandEvent::Rejected {
-            epoch: 0, request_id: "0-2".into(), command_id: 9, attempt: 4, receive_ns: 1,
+            epoch: 0, request_id: "0-2".into(), command_id: 9, attempt: 4, receive_ns: 1, after_unknown: false,
             status: 400, code: -5022, msg: "post only".into(), rate_limits: Vec::new(),
         })).unwrap();
         assert_eq!((rejected.status, serde_json::from_slice::<serde_json::Value>(&rejected.body).unwrap()["code"].as_i64()), (400, Some(-5022)));

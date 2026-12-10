@@ -356,7 +356,7 @@ pub(crate) fn settle(
     evidence_hash: &str,
     receive_ns: Option<u64>,
 ) -> Option<String> {
-    use crate::outcome::{Operation, Verdict, account_restriction, classify, disputes_position};
+    use crate::outcome::{account_restriction, disputes_position};
     // The account itself is restricted: no write can succeed, so the
     // account's trading health ends here, beside the command's own
     // (unknown) outcome; only a complete reconciliation clears it.
@@ -367,25 +367,9 @@ pub(crate) fn settle(
     }
     let state = engine.state();
     let action = &state.commands.get(&id)?.command.action;
-    let mut disputed = false;
-    let receipt = match classify(binding, Operation::of(action), response) {
-        Verdict::NotExecuted(rule) => {
-            disputed = matches!(action, Action::Reduce { .. }) && disputes_position(&rule);
-            Ok(refusal(id, evidence_hash.into(), Some(rule)))
-        }
-        // An immediate order is only complete with its executions and final
-        // state; the acknowledgement alone would leave it looking live.
-        Verdict::Accepted(_) if matches!(action, Action::Reduce { .. }) => {
-            Err("reduce acknowledgement awaits execution evidence".into())
-        }
-        Verdict::Accepted(order) => {
-            crate::reconcile::receipt(binding, state, id, &order, state.clock_ns).map(|mut r| {
-                r.evidence = evidence_hash.into();
-                r
-            })
-        }
-        Verdict::Unknown(reason) => Err(reason),
-    };
+    let receipt = receipt_of(binding, state, id, response, evidence_hash);
+    let disputed = matches!(action, Action::Reduce { .. }) && receipt.as_ref()
+        .is_ok_and(|receipt| receipt.rejection_rule.as_deref().is_some_and(disputes_position));
     receipt
         .and_then(|receipt| {
             engine.apply(match receive_ns {
@@ -405,6 +389,30 @@ pub(crate) fn settle(
             Ok(())
         })
         .err()
+}
+/// The receipt a response proves for command `id` (pure): a stated refusal,
+/// or an acceptance with the order it reports; Err when neither is proven
+/// (an immediate reduce's acknowledgement awaits its executions).
+pub(crate) fn receipt_of(
+    binding: &Binding, state: &State, id: u64, response: &Response, evidence_hash: &str,
+) -> Result<Receipt> {
+    use crate::outcome::{Operation, Verdict, classify};
+    let action = &state.commands.get(&id).ok_or("unknown command")?.command.action;
+    match classify(binding, Operation::of(action), response) {
+        Verdict::NotExecuted(rule) => Ok(refusal(id, evidence_hash.into(), Some(rule))),
+        // An immediate order is only complete with its executions and final
+        // state; the acknowledgement alone would leave it looking live.
+        Verdict::Accepted(_) if matches!(action, Action::Reduce { .. }) => {
+            Err("reduce acknowledgement awaits execution evidence".into())
+        }
+        Verdict::Accepted(order) => {
+            crate::reconcile::receipt(binding, state, id, &order, state.clock_ns).map(|mut r| {
+                r.evidence = evidence_hash.into();
+                r
+            })
+        }
+        Verdict::Unknown(reason) => Err(reason),
+    }
 }
 fn refusal(command_id: u64, evidence: String, rejection_rule: Option<String>) -> Receipt {
     Receipt {
