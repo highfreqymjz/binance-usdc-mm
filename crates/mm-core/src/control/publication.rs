@@ -891,10 +891,11 @@ fn propagate(
             if !settlement.rate.contains(settlement.point_rate) {
                 return Err("Funding mean rate outside its support".into());
             }
-            // The model jumps by the cash at the conditional mean rate; the
-            // cash over the rate support is the enclosure: twice the largest
-            // distance of a support end from the point.
-            if wealth_rows && settlement.window_ns != 0
+            // Wealth rows carry the full rate support into the successor.
+            // An exactly zero rate commutes with every economic event: the
+            // boundary changes only the calendar cursor.
+            let zero_rate = settlement.rate.lower == 0.0 && settlement.rate.upper == 0.0;
+            if wealth_rows && settlement.window_ns != 0 && !zero_rate
                 && rows_points.iter().flatten().any(|(state, _)| state.core.inventory != 0)
             {
                 return Err("Unknown: Funding clock window lacks a wealth-transition certificate".into());

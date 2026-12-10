@@ -516,7 +516,7 @@ pub(crate) fn settle_until_flat(
 pub(crate) fn funding_cash(
     state: &ModelState, contract: &crate::contracts::Contract, rate: Interval,
 ) -> Result<Interval> {
-    if state.core.inventory == 0 {
+    if state.core.inventory == 0 || (rate.lower == 0.0 && rate.upper == 0.0) {
         return Ok(Interval::point(0.0));
     }
     let mark = state.core.official_mark_exact_atoms.ok_or("Unknown: Funding needs an Official Mark")?;

@@ -1521,7 +1521,8 @@ pub(crate) struct JointRows {
     pub column: Vec<usize>,
     pub rate: Vec<f64>,
     pub diagonal: Vec<f64>,
-    /// Scored reward rate b_i (USDC per second), with its enclosure.
+    /// Reward rate b_i with its enclosure. Funded value rows use log wealth
+    /// per second.
     pub reward: Vec<Interval>,
     /// Unscored components of b_i: profit, running risk, resources.
     pub components: Vec<ValueVector>,

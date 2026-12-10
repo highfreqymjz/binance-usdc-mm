@@ -3214,11 +3214,10 @@ impl State {
             .ok_or("Unknown: the release lacks covered market memory")?;
         let account = self.control_account_cut(now_ns)?;
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
-        let resolution = match cut.economic_wealth {
-            Some(wealth) => crate::control::interval::Interval::point(cut.money_per_lot_tick)
-                .div_positive(wealth.interval())?.ln_1p()?.lower,
-            None => cut.money_per_lot_tick,
-        };
+        let wealth = cut.economic_wealth
+            .ok_or("Unknown: the release requires reconciled operating wealth")?;
+        let resolution = Interval::point(cut.money_per_lot_tick)
+            .div_positive(wealth.interval())?.ln_1p()?.lower;
         if !(resolution.is_finite() && resolution > 0.0) {
             return Err("Unknown: the wealth valuation resolution is not positive".into());
         }
