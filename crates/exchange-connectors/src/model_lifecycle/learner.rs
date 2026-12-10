@@ -5142,7 +5142,6 @@ fn market_law(
         conditional_exposure,
         features: vec![
             MarketFeature::Intercept, MarketFeature::DepthImbalance { levels: imbalance_levels },
-            MarketFeature::ReferenceImbalance,
         ],
         trained_through: Watermark {
             sequence: candidate.trained_through.sequence,
@@ -6463,7 +6462,7 @@ mod own_book_censoring_tests {
         let frame = mm_core::input::Frame {
             run_id: "rig".into(),
             identity: mm_core::joint::controller::Identity {
-                venue: "binance".into(), account: "rig".into(), instrument: SYMBOL.into(), reference_market: None,
+                venue: "binance".into(), account: "rig".into(), instrument: SYMBOL.into(),
                 settlement_currency: "USDC".into(), rules_version: 1, model_version: 1, mandate_version: 1,
             },
             source: "public/depth".into(), epoch: 1, sequence: 1, receive_ns: after.clock_ns, wall_time_ns: 0,
@@ -6473,7 +6472,7 @@ mod own_book_censoring_tests {
             before_state: &before, applied_state: &after, frame: &frame, training_exclusion: None,
             apply_ns: after.clock_ns, causal_gap: None, record_sequence: 1,
         };
-        assert!(window.push_public(&after, &receipt, false, false)?.is_none());
+        assert!(window.push_public(&after, &receipt, false)?.is_none());
         assert_eq!(window.breaks().get(crate::learning_window::OWN_AMBIGUOUS), Some(&1));
         // The touch law: the move to the new best is censored, not counted.
         let old_best = before.book.bids.keys().next_back().copied().ok_or("no bid before")?;

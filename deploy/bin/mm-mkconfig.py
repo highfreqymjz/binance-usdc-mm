@@ -176,20 +176,8 @@ def linear_assets(row):
 
 def market_identity(body, symbol):
     rows = body["symbols"]
-    base, quote = linear_assets(one(rows, symbol, "symbol"))
-    references = []
-    for row in rows:
-        if not isinstance(row, dict) or row.get("baseAsset") != base or row.get("symbol") == symbol:
-            continue
-        try:
-            rules, *_ = binance(body, row["symbol"])
-            check_rules(rules)
-        except (Refused, KeyError, TypeError):
-            continue
-        references.append({"symbol": row["symbol"], "units": rules["units"]})
-    if len(references) > 1:
-        raise Refused("ambiguous reference instrument")
-    return {"settlement_currency": quote, "reference_market": next(iter(references), None)}
+    _, quote = linear_assets(one(rows, symbol, "symbol"))
+    return {"settlement_currency": quote}
 
 
 def binance(body, symbol):

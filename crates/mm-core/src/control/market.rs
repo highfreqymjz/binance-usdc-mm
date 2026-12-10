@@ -84,9 +84,8 @@ impl MarketState {
         law: &MarketLaw,
         book: &Book,
         own_displayed: &BTreeMap<(i64, i64), i128>,
-        reference_imbalance: Option<f64>,
     ) -> Result<()> {
-        self.observe_book_frontier(law, book, own_displayed, reference_imbalance).map(|_| ())
+        self.observe_book_frontier(law, book, own_displayed).map(|_| ())
     }
 
     /// Return the deepest bid and ask used by the successful projection.
@@ -95,21 +94,12 @@ impl MarketState {
         law: &MarketLaw,
         book: &Book,
         own_displayed: &BTreeMap<(i64, i64), i128>,
-        reference_imbalance: Option<f64>,
     ) -> Result<Option<(i64, i64)>> {
         let mut features = Vec::with_capacity(law.features.len());
         let mut frontier: Option<(i64, i64)> = None;
         for feature in &law.features {
             match feature {
                 MarketFeature::Intercept => features.push(1.0),
-                MarketFeature::DisabledReference => features.push(0.0),
-                MarketFeature::ReferenceImbalance => match reference_imbalance {
-                    Some(value) => features.push(value),
-                    None => {
-                        self.degraded = Some("reference market ticker unavailable".into());
-                        return Ok(None);
-                    }
-                },
                 MarketFeature::DepthImbalance { levels } => {
                     match depth_imbalance_at_frontier(book, *levels, own_displayed)? {
                         Some((value, bid, ask)) => {

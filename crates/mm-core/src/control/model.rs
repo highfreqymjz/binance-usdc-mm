@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 51;
+pub const MODEL_SCHEMA_VERSION: u32 = 52;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -39,6 +39,12 @@ pub(crate) fn is_sha256(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The baseline covariates of the queue-reactive Hawkes law besides the
+/// intercept: the depth imbalance of the traded contract's own book (final
+/// design §2: only its own public streams). The one count the learning
+/// window, the fit and the Official-Mark coordinates are built from.
+pub const MARKET_COVARIATES: usize = 1;
+
 /// A baseline covariate of the queue-reactive Hawkes law, in the order the
 /// fitted `Channel::weights` multiply them. The first is the intercept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,8 +54,6 @@ pub enum MarketFeature {
     /// Signed depth imbalance of the canonical book over `levels` price
     /// levels per side, without own orders: (bid − ask) / (bid + ask).
     DepthImbalance { levels: usize },
-    ReferenceImbalance,
-    DisabledReference,
 }
 
 /// Prospective evidence of the market law on real observations after it was
@@ -358,17 +362,13 @@ impl MarketLaw {
                 return Err("initial memory bound does not match the market law".into());
             }
         }
-        if self.parameters.channels[0].weights.len() != self.features.len() {
+        if self.parameters.channels[0].weights.len() != self.features.len()
+            || self.features.len() != MARKET_COVARIATES + 1
+        {
             return Err("market law weights do not match its covariates".into());
         }
         if self.channel_for_aggressor(1).is_err() || self.channel_for_aggressor(-1).is_err() {
             return Err("market law lacks an aggressor channel".into());
-        }
-        for (index, feature) in self.features.iter().enumerate() {
-            if *feature == MarketFeature::DisabledReference
-                && self.parameters.channels.iter().any(|channel| channel.weights.get(index) != Some(&0.0)) {
-                return Err("disabled reference has a nonzero weight".into());
-            }
         }
         self.trained_through.validate()?;
         if let Some(q) = &self.qualification {

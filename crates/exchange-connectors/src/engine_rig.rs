@@ -472,7 +472,7 @@ pub(crate) fn solve_quoting_release(
             sequences: [1, through.sequence],
             receive_ns: [mark.receive_ns, state.clock_ns],
             exact_atoms: [exact, exact],
-            opening_coordinates: [1.0, 0.0, 0.0, 0.0, 0.0],
+            opening_coordinates: std::array::from_fn(|index| f64::from(u8::from(index == 0))),
             closing_bbo_atoms: Some([100, 102]),
         }],
         depth_transitions: Vec::new(),
