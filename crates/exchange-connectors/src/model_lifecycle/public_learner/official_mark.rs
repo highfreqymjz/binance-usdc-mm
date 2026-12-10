@@ -657,6 +657,18 @@ pub(in crate::model_lifecycle) enum IdentifiedEvent {
 /// best, with that best unchanged and the touch quantities observed on both
 /// sides of the node: the venue's own service of the resting touch queue,
 /// identified without allocation or inference.
+///
+/// Ordinary and RPI: only the ordinary quantity `nq` is carried. The RPI
+/// part of the print (q − nq) executed against RPI orders, which are not in
+/// the BookTicker queue, so it is no service of the displayed touch and is
+/// excluded here, never inferred from q. Confounding: the touch quantities
+/// are the BookTicker's own before and at the node's millisecond; additions
+/// in that millisecond mask service and cancellations look like it, so the
+/// fall of the touch is not attributed to the print beyond what the
+/// consumer declares (`mm_core::joint::service_base`). Native identity: the
+/// venue's aggregate trade id and the individual trade ids it covers, so a
+/// second trade stream (raw trades) can be reconciled with this one by
+/// identity rather than by totals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::model_lifecycle) struct IdentifiedService {
     /// Exchange transaction time, ms.
@@ -670,6 +682,11 @@ pub(in crate::model_lifecycle) struct IdentifiedService {
     /// Ordinary-order quantity of the print (`nq`) in whole contract lots
     /// (venue quantity atoms ÷ lot, the same lots the Hawkes classes use).
     pub ordinary_lots: i64,
+    /// The venue's aggregate trade id (Binance aggTrade `a`).
+    pub aggregate_trade_id: u64,
+    /// The individual trade ids the aggregate covers (aggTrade `f`, `l`),
+    /// when the venue reported them.
+    pub trade_ids: Option<(u64, u64)>,
     /// The resting side's BookTicker quantity before and at the node, in
     /// quantity atoms as the venue published them.
     pub touch_before_atoms: i64,
@@ -853,6 +870,11 @@ struct OpenTrade {
     ms: u64,
     /// Local receipt time of the trade, ns.
     receive_ns: u64,
+    /// The venue's aggregate trade id.
+    trade_id: u64,
+    /// The individual trade ids the aggregate covers, when reported.
+    #[serde(deserialize_with = "Option::deserialize")]
+    trade_ids: Option<(u64, u64)>,
 }
 
 impl TradeImpacts {
@@ -953,7 +975,7 @@ impl TradeImpacts {
         }
         self.push_event(IdentifiedEvent::Service(IdentifiedService {
             transaction_ms: trade.ms, receive_ns: trade.receive_ns, resting_side: side, price_ticks: best_before,
-            ordinary_lots,
+            ordinary_lots, aggregate_trade_id: trade.trade_id, trade_ids: trade.trade_ids,
             touch_before_atoms: quantities_before[side], touch_after_atoms: quantities_at[side],
         }));
     }
@@ -1121,7 +1143,7 @@ impl TradeImpacts {
             let tick = state.config.contract.units().tick;
             let aligned_quantities = (tick > 0 && trade.price % tick == 0)
                 .then(|| (trade.quantity / lot, keyed, trade.price / tick));
-            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns },
+            Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
                 excess as f64, strength, categories)))
         })();
         let Ok((basis, (mut current, lots, strength, categories))) = observed else {
@@ -2477,12 +2499,14 @@ mod identified_service_tests {
         OpenTrade {
             side, category: Some(0), total_category: Some(0), aligned_quantities: quantities,
             joint_weight: 1.0, price: quantities.map_or(0, |(_, _, price)| price), ms: 7, receive_ns: 9,
+            trade_id: 41, trade_ids: Some((300, 302)),
         }
     }
 
     fn service(resting_side: usize, price_ticks: i64, ordinary_lots: i64, before: i64, after: i64) -> IdentifiedEvent {
         IdentifiedEvent::Service(IdentifiedService {
             transaction_ms: 7, receive_ns: 9, resting_side, price_ticks, ordinary_lots,
+            aggregate_trade_id: 41, trade_ids: Some((300, 302)),
             touch_before_atoms: before, touch_after_atoms: after,
         })
     }
