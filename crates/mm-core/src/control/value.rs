@@ -214,6 +214,51 @@ pub(crate) struct CenteredValues {
     /// The verified fast–slow reduction these values came from (§5.0), or
     /// why F = ∅.
     pub reduction: ReductionOutcome,
+    /// How the uniformization that produced them mixed (`Mixing`).
+    pub mixing: Mixing,
+}
+
+/// How a piece's centered uniformization mixed (§5.1: "慢混合或周期性仍可能
+/// 使 m 接近 Λs"; #408 慢混合): the sparse steps m the propagations whose
+/// values were returned took, and Σ Λ·s over them (each propagation's
+/// uniformization rate times its longest remaining time: the Poisson mean
+/// at its last node). m / (Λ s) near or above one means the increments
+/// d_k did not contract before the Poisson mass ran out (slow mixing or a
+/// periodic kernel); well below one, they did. Whether a propagation
+/// observed alternation or stagnation of span(P d − d), whether the lazy
+/// kernel Λ = 2·max departure won, and whether every node met its budget
+/// (false: a deadline left a certified partial value). A reading of the
+/// solve; it changes nothing in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mixing {
+    pub steps: u64,
+    pub poisson_mean: f64,
+    pub alternating: bool,
+    pub lazy: bool,
+    pub complete: bool,
+}
+
+impl Mixing {
+    /// No propagation: the exact L = 0 branch or a value carried as given.
+    pub(crate) const EXACT: Self = Self { steps: 0, poisson_mean: 0.0, alternating: false, lazy: false, complete: true };
+
+    /// Two propagations run one after the other on the same piece (a
+    /// boundary layer, then the reduced or full remainder).
+    pub(crate) fn then(self, next: Self) -> Self {
+        Self {
+            steps: self.steps.saturating_add(next.steps),
+            poisson_mean: self.poisson_mean + next.poisson_mean,
+            alternating: self.alternating || next.alternating,
+            lazy: self.lazy || next.lazy,
+            complete: self.complete && next.complete,
+        }
+    }
+
+    /// m / (Λ s); None without a positive Poisson mean.
+    pub fn ratio(&self) -> Option<f64> {
+        (self.poisson_mean > 0.0).then(|| self.steps as f64 / self.poisson_mean)
+    }
 }
 
 /// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
@@ -377,6 +422,11 @@ struct Propagation {
     tails: Vec<PoissonTails>,
     columns: Vec<ColumnState>,
     work: usize,
+    /// Steps taken, an observed alternating mode, and whether this is the
+    /// lazy kernel (`Mixing`).
+    steps: u64,
+    alternating: bool,
+    lazy: bool,
 }
 
 impl Propagation {
@@ -406,6 +456,9 @@ impl Propagation {
             tails: segment.nodes.iter().map(|seconds| PoissonTails::new(uniform * seconds)).collect::<Result<_>>()?,
             columns,
             work: 0,
+            steps: 0,
+            alternating: false,
+            lazy: false,
         })
     }
 
@@ -422,6 +475,7 @@ impl Propagation {
             .and_then(|cost| cost.checked_mul(active)).ok_or("value propagation work overflow")?;
         work.charge(cost)?;
         self.work = self.work.saturating_add(cost);
+        self.steps = self.steps.saturating_add(1);
         // Load each CSR entry once and apply it to every active column.
         for i in 0..sub.index.len() {
             for column in &mut self.columns {
@@ -501,12 +555,20 @@ impl Propagation {
             std::mem::swap(&mut column.increment, &mut column.next);
             column.increment_error = next_error;
         }
+        self.alternating |= alternating;
         Ok(alternating)
     }
 
     /// If a resource deadline interrupts the solve, retain each column's
     /// certified partial sum and its actual remaining drop-tail error.
     fn finish(mut self, sub: &Available, segment: &Strip<'_>) -> Result<Vec<CenteredValues>> {
+        let mixing = Mixing {
+            steps: self.steps,
+            poisson_mean: self.uniform * segment.nodes.last().copied().unwrap_or(0.0),
+            alternating: self.alternating,
+            lazy: self.lazy,
+            complete: self.complete(),
+        };
         let tails = if self.complete() { Vec::new() } else {
             self.tails.iter_mut().map(PoissonTails::advance).collect::<Result<Vec<_>>>()?
         };
@@ -528,7 +590,7 @@ impl Propagation {
                 }
                 NodeValue { seconds: compact.seconds, values, span_error: compact.span_error }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) })
+            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable), mixing })
         }).collect()
     }
 }
@@ -760,7 +822,7 @@ pub(super) fn propagate_compact(
                         + 8.0 * EPS * (sup(terminal) + seconds * sup(&reward)),
                 }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) })
+            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable), mixing: Mixing::EXACT })
         }).collect();
     }
     let uniform = minimal_safe_rate(departure)?;
@@ -797,7 +859,11 @@ pub(super) fn propagate_compact(
                 // tail probe is used to predict the winning kernel.
                 let refused = work.refusals();
                 match reserve_solver_items::<f64>(work, items) {
-                    Ok(()) => lazy = Some(Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
+                    Ok(()) => {
+                        let mut candidate = Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?;
+                        candidate.lazy = true;
+                        lazy = Some(candidate);
+                    }
                     Err(_) if work.refused_since(refused) => work.recovered(),
                     Err(reason) => return Err(reason),
                 }
@@ -1273,6 +1339,7 @@ pub(super) mod tests {
                 available: vec![true; n],
                 nodes: vec![NodeValue { seconds: 0.0, values: values.to_vec(), span_error: 0.0 }],
                 reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable),
+                mixing: Mixing::EXACT,
             }, 0, &CalendarJump { reward: &reward, successors: &successors }).unwrap();
             let (a, b) = (jump(&terminal), jump(&other));
             let before: Vec<f64> = terminal.iter().zip(&other).map(|(x, y)| x - y).collect();
@@ -1409,6 +1476,7 @@ pub(super) mod tests {
             available: vec![true, true],
             nodes: vec![NodeValue { seconds: 0.0, values: vec![0.0, 2.0], span_error: 0.25 }],
             reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable),
+            mixing: Mixing::EXACT,
         };
         let reward = [Interval::point(1.0), Interval::new(-0.5, -0.3).unwrap()];
         let successors = [vec![(0, 0.5), (1, 0.5)], vec![(1, 1.0)]];

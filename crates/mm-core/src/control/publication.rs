@@ -129,6 +129,7 @@ impl Terminal {
                 seconds: 0.0, values: self.values.clone(), span_error: self.span_error,
             }],
             reduction: super::value::ReductionOutcome::Refused(super::value::ReductionRefusal::NotApplicable),
+            mixing: super::value::Mixing::EXACT,
         }
     }
 
@@ -344,6 +345,7 @@ impl PublishedValue {
                 reward: piece.reward,
                 reduction: piece.values.reduction.clone(),
                 solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
+                mixing: piece.values.mixing,
             }).collect(),
         };
         table.validate()?;
@@ -423,6 +425,8 @@ pub(crate) struct ReleasedPiece {
     pub reduction: super::value::ReductionOutcome,
     /// Sparse work the piece's solve actually took (work units charged).
     pub solve_work: u64,
+    /// How its uniformization mixed: steps m against Λs (§5.1, #408).
+    pub mixing: super::value::Mixing,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -454,6 +458,15 @@ pub struct ReductionSummary {
     pub actual_solve_work: u64,
     /// Unreduced pieces by refusal (`ReductionRefusal`, its variant name).
     pub refusals: std::collections::BTreeMap<String, usize>,
+    /// Mixing of the pieces' solves (`Mixing`, #408 慢混合): the most steps
+    /// m of one piece, the largest m / (Λ s) of a piece, and the pieces
+    /// whose propagation alternated or stagnated, that the lazy kernel
+    /// solved, and that a deadline left partial.
+    pub mixing_steps_max: u64,
+    pub mixing_ratio_max: f64,
+    pub alternating_pieces: usize,
+    pub lazy_pieces: usize,
+    pub incomplete_pieces: usize,
 }
 
 impl ReleasedTable {
@@ -488,6 +501,12 @@ impl ReleasedTable {
         let mut out = ReductionSummary { pieces: self.pieces.len(), ..Default::default() };
         for piece in &self.pieces {
             out.actual_solve_work = out.actual_solve_work.saturating_add(piece.solve_work);
+            let mixing = &piece.mixing;
+            out.mixing_steps_max = out.mixing_steps_max.max(mixing.steps);
+            out.mixing_ratio_max = out.mixing_ratio_max.max(mixing.ratio().unwrap_or(0.0));
+            out.alternating_pieces += usize::from(mixing.alternating);
+            out.lazy_pieces += usize::from(mixing.lazy);
+            out.incomplete_pieces += usize::from(!mixing.complete);
             match &piece.reduction {
                 super::value::ReductionOutcome::Used(report) => {
                     out.reduced_pieces += 1;

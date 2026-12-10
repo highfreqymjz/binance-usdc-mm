@@ -193,6 +193,37 @@ def release_reduction_summary(events):
     return {"releases": len(releases), "readings": releases}
 
 
+def release_mixing_summary(events):
+    """How the installed value releases' solves mixed (final design 5.1;
+    #408 slow mixing), from the reduction readings the operating windows
+    carry: per distinct release, the most steps m of one piece, the largest
+    m / (Lambda s) of a piece (near or above one: the increments did not
+    contract before the Poisson mass ran out, slow mixing or a periodic
+    kernel), and the pieces that alternated or stagnated, that the lazy
+    kernel solved, and that a deadline left partial; with the largest ratio
+    and the totals over the releases. Records only."""
+    seen, releases = set(), []
+    fields = ("mixing_steps_max", "mixing_ratio_max", "alternating_pieces", "lazy_pieces",
+              "incomplete_pieces", "pieces")
+    for event in events:
+        diagnostic = event.get("diagnostic")
+        if event.get("reason") != "operating_window" or not isinstance(diagnostic, dict):
+            continue
+        reduction = diagnostic.get("release_reduction")
+        if not isinstance(reduction, dict) or "mixing_ratio_max" not in reduction:
+            continue
+        key = json.dumps(reduction, sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        releases.append({name: reduction.get(name) for name in fields})
+    ratios = [item["mixing_ratio_max"] for item in releases if isinstance(item["mixing_ratio_max"], (int, float))]
+    total = lambda name: sum(item[name] for item in releases if isinstance(item[name], int))
+    return {"releases": releases, "mixing_ratio_max": max(ratios) if ratios else None,
+            "pieces": total("pieces"), "alternating_pieces": total("alternating_pieces"),
+            "lazy_pieces": total("lazy_pieces"), "incomplete_pieces": total("incomplete_pieces")}
+
+
 def control_renewal_summary(events):
     """Each control installation and each background control solve the run
     log recorded (model_lifecycle records with values): the installations in
@@ -520,6 +551,7 @@ def runtime_summary(run, status, last_report, events):
         "operating_quotes": operating_quote_summary(events),
         "forecast_windows": forecast_windows(events),
         "release_reduction": release_reduction_summary(events),
+        "release_mixing": release_mixing_summary(events),
         "control_renewals": control_renewal_summary(events),
         "latency": latency_summary(events),
         "peak_rss_bytes": report.get("peak_rss_bytes"),
