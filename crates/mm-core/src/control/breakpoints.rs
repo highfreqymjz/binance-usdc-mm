@@ -27,6 +27,30 @@
 //! (`same_law`), else the interval is not proven and the plan's lots are
 //! enumerated one by one (§6.1: direct enumeration is the reference).
 //!
+//! Invariant (review against it whenever the stage or the features
+//! change; `select::tests::a_staged_law_is_its_resized_law_at_every_lots`
+//! checks it at every lots, interior points included). The stage reads
+//! a plan's lots in exactly these places, each a copy:
+//! - `pipeline::plan_intents`: a Post's lots become its
+//!   `RequestedOrder.lots`; an Amend's become `RequestedOrder.lots =
+//!   total_lots − filled`, where `decide::core_plan` set total_lots =
+//!   lots + filled (so the copy is the lots; a saturated remainder is not,
+//!   its feature is not the lots and `same_rows` returns None: lot by lot);
+//! - `joint_fill::State::apply_change` (Send, held intents, Resolve of the
+//!   installation): `RequestedOrder.lots` is carried as is and becomes the
+//!   installed `Order.remaining`.
+//! Nothing else at the stage reads it: the `StageCut` FIFO/phase belief,
+//! `pipeline::immediate_answers` (the answer law by command kind),
+//! `market_events::installation` (ahead = the displayed level),
+//! `pipeline::track_own_levels` (the cut's book), the request reward (one
+//! per Send), the probability error. The two size features are identity
+//! functions of those copies: `generator::features` sets
+//! `axis::REMAINING = order.remaining as f64` and
+//! `axis::REPLACEMENT_LOTS = replacement.lots as f64`. A new read of the
+//! lots, or a size feature that is not the lots itself, breaks the proof:
+//! the per-state axis check and the far-end confirmation catch it at the
+//! points they see, the invariant covers the rest.
+//!
 //! Legality is not part of the proof: every lots is still checked for the
 //! venue, mandate, quota, support and quote gate where it is visited; only
 //! a legal plan inside a proven interval is passed over, counted as proven.

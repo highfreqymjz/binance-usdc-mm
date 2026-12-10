@@ -195,6 +195,10 @@ pub(crate) struct Coverage {
     /// valued plan (`breakpoints`): their B is that plan's, exactly, and a
     /// tie never moves the choice; neither valued nor refused.
     pub proven: u64,
+    /// Work units the breakpoint proofs took (`quantity_intervals`: leaf
+    /// reads and confirming stages): against `proven`, what the passing
+    /// over cost.
+    pub proof_work: u64,
     /// Bid (0) and ask (1), as every side index of the decision.
     pub sides: [SideCoverage; 2],
 }
@@ -660,19 +664,21 @@ fn visit_staged(
                 }
             }
         };
-        let intervals = match (breakpoints, &staged) {
-            (Some(table), StagedPlan::Staged(candidate, all)) if !keep => quantity_intervals(&BreakpointCut {
-                table, plan, candidate, staged: all, domain: &domain, observed: &observed, cuts, stage_cuts: &stage_cuts, law,
-            }, work)?,
-            _ => Vec::new(),
+        // The staged plan, kept (admitted) for the breakpoint proof that
+        // follows its valuation: a proof the resources stop never costs the
+        // plan its value.
+        let kept = match (breakpoints, &staged) {
+            (Some(_), StagedPlan::Staged(candidate, all)) if !keep => {
+                let states: usize = all.iter().map(|staged| staged.states.len()).sum();
+                super::inventory::reserve_solver_items::<(ModelState, f64)>(work, states)?;
+                super::inventory::reserve_solver_items::<Staged>(work, all.len())?;
+                work.reserve(candidate_heap_bytes(candidate))?;
+                Some((candidate.clone(), all.clone()))
+            }
+            _ => None,
         };
         let was_valued = visit(staged, work)?;
         keep_visited |= keep;
-        if was_valued && let Some(regions) = regions.as_mut() {
-            for (side, interval) in intervals {
-                regions.record(plan, side, interval, work)?;
-            }
-        }
         if was_valued {
             coverage.valued = coverage.valued.saturating_add(1);
             if plan.len() == 2 {
@@ -680,6 +686,18 @@ fn visit_staged(
             }
             if let Some(level) = tally.level(&domain, plan) {
                 level.valued += 1;
+            }
+        }
+        if was_valued
+            && let (Some(table), Some((candidate, all)), Some(regions)) = (breakpoints, kept.as_ref(), regions.as_mut())
+        {
+            let before = work.remaining();
+            let intervals = quantity_intervals(&BreakpointCut {
+                table, plan, candidate, staged: all, domain: &domain, observed: &observed, cuts, stage_cuts: &stage_cuts, law,
+            }, work);
+            coverage.proof_work = coverage.proof_work.saturating_add(before.saturating_sub(work.remaining()) as u64);
+            for (side, interval) in intervals? {
+                regions.record(plan, side, interval, work)?;
             }
         }
         Ok(())
