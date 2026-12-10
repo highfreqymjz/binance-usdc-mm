@@ -6,11 +6,11 @@ use crate::Result;
 use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 mod service;
-pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, ServiceCondition, ServiceRow, truncated_service_mean};
+pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCell, PublicServiceLaw, ServiceCondition, ServiceRow, truncated_service_mean};
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 49;
+pub const MODEL_SCHEMA_VERSION: u32 = 50;
 
 /// Minimum resting age certified by the timed Post outcome.
 
