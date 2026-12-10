@@ -289,29 +289,60 @@ impl CountMoments {
     }
 }
 
-/// T/C of `levels` to the endpoint (`seconds`, or the counting's stopping
-/// set if earlier) on rows built with `counting`: the signed block with
-/// K = L¹, u₀ = 1{F ≥ k}, no forcing.
+/// The counted pair (bid, ask) of every row, without the frozen bit: a
+/// leaf's from its class, a stopped row's from `JointRows::stopped`.
+fn counted_pairs(representatives: &Representatives, rows: &JointRows, work: &mut dyn SolverWork) -> Result<Vec<[u64; 2]>> {
+    let leaves = representatives.leaves.len();
+    if leaves + rows.stopped.len() != rows.len() {
+        return Err("T/C rows and leaves differ".into());
+    }
+    reserve_solver_items::<[u64; 2]>(work, rows.len())?;
+    Ok((0..rows.len()).map(|row| {
+        if row < leaves {
+            representatives.leaves[row].class.counted.map(|count| count & !super::generator::COUNT_FROZEN)
+        } else {
+            rows.stopped[row - leaves]
+        }
+    }).collect())
+}
+
+/// E[f(F)] and E[ΔX·f(F)] (ticks) to the endpoint for each terminal
+/// function f of the counted pair F = (F_b, F_a), on rows built with
+/// `counting`: the signed block with K = L¹, u₀ = f(F), no forcing (§5.4:
+/// any functional of the one joint count law, integrated directly).
+pub(crate) fn count_functionals(
+    representatives: &Representatives, rows: &JointRows, functionals: &[&dyn Fn([u64; 2]) -> f64], seconds: f64,
+    value_budget: f64, companion_budget: f64, work: &mut dyn SolverWork,
+) -> Result<SignedBlockValue> {
+    let coupling = rows.price_increment.as_ref().ok_or("T/C rows were built without a counting extension")?;
+    if functionals.is_empty() {
+        return Err("no T/C functional requested".into());
+    }
+    let pairs = counted_pairs(representatives, rows, work)?;
+    reserve_solver_items::<f64>(work, rows.len().checked_mul(2 * functionals.len()).ok_or("T/C size overflow")?)?;
+    let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
+    let zeros = vec![vec![0.0; rows.len()]; functionals.len()];
+    signed_block(&SignedBlock {
+        rows, coupling, start: &start, start_companion: &zeros, forcing: None, forcing_companion: None, seconds,
+        value_budget, companion_budget,
+    }, work)
+}
+
+/// T/C of one side's `levels` to the endpoint: g_k = P(F ≥ k),
+/// w_k = E[ΔX·1{F ≥ k}].
 pub(crate) fn count_moments(
-    representatives: &Representatives, rows: &JointRows, counting: Counting, levels: &[u64], seconds: f64,
+    representatives: &Representatives, rows: &JointRows, counting: Counting, side: usize, levels: &[u64], seconds: f64,
     probability_budget: f64, price_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<CountMoments> {
-    let coupling = rows.price_increment.as_ref().ok_or("T/C rows were built without a counting extension")?;
-    let leaves = representatives.leaves.len();
-    if leaves + rows.stopped.len() != rows.len() || counting.side > 1 || levels.is_empty()
-        || levels.iter().any(|&k| k == 0 || k > counting.cap) || levels.windows(2).any(|pair| pair[0] >= pair[1])
-    {
+    let cap = counting.targets.get(side).copied().flatten().ok_or("T/C side is not counted")?.cap;
+    if levels.is_empty() || levels.iter().any(|&k| k == 0 || k > cap) || levels.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("invalid T/C request".into());
     }
-    let counted = |row: usize| -> u64 {
-        if row < leaves { representatives.leaves[row].class.counted[counting.side] } else { rows.stopped[row - leaves] }
-    };
-    let start: Vec<Vec<f64>> = levels.iter().map(|&k| (0..rows.len()).map(|i| f64::from(u8::from(counted(i) >= k))).collect()).collect();
-    let zeros = vec![vec![0.0; rows.len()]; levels.len()];
-    let solved = signed_block(&SignedBlock {
-        rows, coupling, start: &start, start_companion: &zeros, forcing: None, forcing_companion: None, seconds,
-        value_budget: probability_budget, companion_budget: price_budget,
-    }, work)?;
+    let functionals: Vec<Box<dyn Fn([u64; 2]) -> f64>> = levels.iter()
+        .map(|&k| Box::new(move |pair: [u64; 2]| f64::from(u8::from(pair[side] >= k))) as Box<dyn Fn([u64; 2]) -> f64>)
+        .collect();
+    let references: Vec<&dyn Fn([u64; 2]) -> f64> = functionals.iter().map(|f| f.as_ref()).collect();
+    let solved = count_functionals(representatives, rows, &references, seconds, probability_budget, price_budget, work)?;
     Ok(CountMoments {
         levels: levels.to_vec(),
         available: solved.available,
@@ -322,11 +353,47 @@ pub(crate) fn count_moments(
     })
 }
 
+/// The joint fill law of both sides to the endpoint (§5.4 "E[F_bF_a] 从同一
+/// 联合分布直接积分"): P(F_b > 0, F_a > 0) and E[F_b F_a], each with its X
+/// companion, on rows built with `Counting::both` capped at each order's
+/// real lots (so the product is exact, not truncated).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct JointFills {
+    pub available: Vec<bool>,
+    /// Per row: P(F_b > 0, F_a > 0).
+    pub both: Vec<f64>,
+    /// Per row: E[F_b F_a].
+    pub product: Vec<f64>,
+    /// Per row: E[ΔX · 1{F_b > 0, F_a > 0}] and E[ΔX · F_b F_a], ticks.
+    pub both_price: Vec<f64>,
+    pub product_price: Vec<f64>,
+    pub value_error: f64,
+    pub companion_error: f64,
+}
+
+pub(crate) fn joint_fills(
+    representatives: &Representatives, rows: &JointRows, counting: Counting, seconds: f64,
+    value_budget: f64, companion_budget: f64, work: &mut dyn SolverWork,
+) -> Result<JointFills> {
+    if counting.targets.iter().any(Option::is_none) {
+        return Err("the joint fill law needs both sides counted".into());
+    }
+    let both = |pair: [u64; 2]| f64::from(u8::from(pair[0] > 0 && pair[1] > 0));
+    let product = |pair: [u64; 2]| pair[0] as f64 * pair[1] as f64;
+    let mut solved = count_functionals(representatives, rows, &[&both, &product], seconds, value_budget, companion_budget, work)?;
+    let (product_price, both_price) = (solved.companion.pop().expect("two"), solved.companion.pop().expect("two"));
+    let (product_value, both_value) = (solved.value.pop().expect("two"), solved.value.pop().expect("two"));
+    Ok(JointFills {
+        available: solved.available, both: both_value, product: product_value, both_price, product_price,
+        value_error: solved.value_error, companion_error: solved.companion_error,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::generator::tests::{Law, Wait, base, constraints, economics, execution, mark, self_loop_chain};
-    use super::super::generator::{Coupling, PredictedEvent, StopRule, build_rows};
+    use super::super::generator::{CountTarget, Coupling, PredictedEvent, Representatives, StopRule, build_rows};
     use super::super::joint_fill::{self, Change, tests::test_contract};
     use crate::joint::control::OrderKey;
 
@@ -345,11 +412,11 @@ mod tests {
         } else {
             Vec::new()
         })));
-        let counting = Counting { side: 0, generation: key, cap: 1, stop: StopRule::Horizon };
+        let counting = Counting::one(0, key, 1, StopRule::Horizon);
         let mut representatives = Representatives::default();
         representatives.add_exposure(start, 1.0, 1).unwrap();
         let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        let moments = count_moments(&representatives, &rows, counting, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
         let (t, c) = moments.at(&[(0, 1.0)]).unwrap()[0];
         (t, c, moments)
     }
@@ -388,7 +455,7 @@ mod tests {
     fn self_loop_increments_enter_the_conditional_return() {
         let (fill_rate, move_rate, seconds) = (0.5, 2.0, 1.3);
         let (representatives, rows, counting) = self_loop_chain(fill_rate, move_rate);
-        let moments = count_moments(&representatives, &rows, counting, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
         let (t, c) = moments.at(&[(0, 1.0)]).unwrap()[0];
         let drift = move_rate / 2.0;
         let decay = (-fill_rate * seconds).exp();
@@ -397,7 +464,7 @@ mod tests {
         assert!((c - exact).abs() <= moments.price_error + 1e-14, "{c} {exact}");
         // w'(0) = L¹g₀ = 0 at the unfilled row (g₀ = 0 there, the fill
         // moves no X) and the filled row is absorbing: C is O(s²) at 0.
-        let short = count_moments(&representatives, &rows, counting, &[1], 1e-6, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let short = count_moments(&representatives, &rows, counting, 0, &[1], 1e-6, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
         assert!(short.at(&[(0, 1.0)]).unwrap()[0].1.abs() <= short.price_error + 1e-12);
     }
 
@@ -424,14 +491,14 @@ mod tests {
         } else {
             Vec::new()
         })));
-        let counting = Counting { side: 0, generation: key, cap: 1, stop: StopRule::FirstPrintOrShift };
+        let counting = Counting::one(0, key, 1, StopRule::FirstPrintOrShift);
         let mut representatives = Representatives::default();
         representatives.add_exposure(start, 1.0, 1).unwrap();
         let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
         // One leaf and the two absorbing counts 0 and 1: no state after a stop.
         assert_eq!(representatives.leaves.len(), 1);
-        assert_eq!(rows.stopped, vec![0, 1]);
-        let moments = count_moments(&representatives, &rows, counting, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(rows.stopped, vec![[0, 0], [1, 0]]);
+        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
         let (t, c) = moments.at(&[(0, 1.0)]).unwrap()[0];
         let exact = lambda / (lambda + mu) * -(-(lambda + mu) * seconds).exp_m1();
         assert!((t - exact).abs() <= moments.probability_error + 1e-15, "{t} {exact}");
@@ -458,5 +525,137 @@ mod tests {
         // d/dλ of the forcing part (1 − e^{−λs})/λ is s e^{−λs}/λ − (1 − e^{−λs})/λ².
         let companion = seconds * decay + seconds * decay / lambda - (1.0 - decay) / (lambda * lambda);
         assert!((solved.companion[0][0] - companion).abs() <= solved.companion_error + 1e-14, "{} {companion}", solved.companion[0][0]);
+    }
+
+    /// Freezing the count, not the chain: an order of 2 lots fills 1 at a
+    /// print (λ, X +1), which freezes the count; a later print fills the
+    /// other lot (μ, X +1 again). Frozen: T_1 = 1 − e^{−λs}, T_2 = 0 and
+    /// C_1 = T_1 + P(both prints by s) (X keeps moving to the horizon);
+    /// without a stop T_2 = P(both prints by s),
+    /// P = 1 − (μe^{−λs} − λe^{−μs})/(μ − λ).
+    #[test]
+    fn a_frozen_count_keeps_the_chain_moving_to_the_horizon() {
+        let (lambda, mu, seconds) = (1.2, 0.5, 1.4);
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let key = OrderKey { id: 1, generation: 1 };
+        let mut start = base();
+        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 2 });
+        let law = Law(Box::new(move |state: &ModelState| {
+            let Some(order) = state.core.orders[0] else { return Ok(Vec::new()) };
+            let [bid, ask] = state.core.economic_bbo_atoms.unwrap();
+            let rate = if order.remaining == 2 { lambda } else { mu };
+            let mut changes = execution(0, 100, 1).to_vec();
+            changes.push(Change::EconomicBbo(Some([bid + 1, ask + 1])));
+            Ok(vec![PredictedEvent { rate, marks: vec![mark(1.0, changes, true)] }])
+        }));
+        let both_by = 1.0 - (mu * (-lambda * seconds).exp() - lambda * (-mu * seconds).exp()) / (mu - lambda);
+        let first_by = -(-lambda * seconds).exp_m1();
+        for stop in [StopRule::FreezeCountAtFirstPrintOrShift, StopRule::Horizon] {
+            let counting = Counting::one(0, key, 2, stop);
+            let mut representatives = Representatives::default();
+            representatives.add_exposure(start, 1.0, 1).unwrap();
+            let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
+            assert!(rows.stopped.is_empty());
+            let moments = count_moments(&representatives, &rows, counting, 0, &[1, 2], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+            let read = moments.at(&[(0, 1.0)]).unwrap();
+            let tolerance = |error: f64| error + 1e-14;
+            assert!((read[0].0 - first_by).abs() <= tolerance(moments.probability_error));
+            // X moves +1 at each print, frozen or not.
+            assert!((read[0].1 - (first_by + both_by)).abs() <= tolerance(moments.price_error), "{stop:?} {}", read[0].1);
+            let second = if stop == StopRule::Horizon { both_by } else { 0.0 };
+            assert!((read[1].0 - second).abs() <= tolerance(moments.probability_error), "{stop:?} {}", read[1].0);
+        }
+    }
+
+    /// Both sides counted on one joint law: one event (rate λ) fills both
+    /// orders whole (p: 2 bid lots and 3 ask lots), the bid only (q) or the
+    /// ask only (r); every successor is absorbing. P(F_b > 0, F_a > 0) =
+    /// p(1 − e^{−λs}) but E[F_b F_a] = 6p(1 − e^{−λs}) (caps at the real 2
+    /// and 3 lots keep the product exact); the bid alone (p + q)(1 − e^{−λs});
+    /// nothing moves X.
+    #[test]
+    fn both_sides_counted_give_the_joint_fill_law() {
+        let (lambda, seconds) = (1.2, 0.7);
+        let (p, q, r) = (0.5, 0.3, 0.2);
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let (bid, ask) = (OrderKey { id: 1, generation: 1 }, OrderKey { id: 2, generation: 1 });
+        let mut start = base();
+        start.core.orders = [
+            Some(joint_fill::Order { key: bid, price_ticks: 100, ahead: 0, remaining: 2 }),
+            Some(joint_fill::Order { key: ask, price_ticks: 101, ahead: 0, remaining: 3 }),
+        ];
+        let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders.iter().all(Option::is_some) {
+            let both: Vec<Change> = execution(0, 100, 2).into_iter().chain(execution(1, 101, 3)).collect();
+            vec![PredictedEvent { rate: lambda, marks: vec![
+                mark(p, both, true), mark(q, execution(0, 100, 2).to_vec(), true), mark(r, execution(1, 101, 3).to_vec(), true),
+            ] }]
+        } else {
+            Vec::new()
+        })));
+        let counting = Counting::both(
+            CountTarget { generation: bid, cap: 2 }, CountTarget { generation: ask, cap: 3 }, StopRule::Horizon,
+        );
+        let mut representatives = Representatives::default();
+        representatives.add_exposure(start, 1.0, 1).unwrap();
+        let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
+        let joint = joint_fills(&representatives, &rows, counting, seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let filled = -(-lambda * seconds).exp_m1();
+        assert!((joint.both[0] - p * filled).abs() <= joint.value_error + 1e-15);
+        assert!((joint.product[0] - 6.0 * p * filled).abs() <= joint.value_error + 1e-14);
+        assert!(joint.both_price[0].abs() <= joint.companion_error && joint.product_price[0].abs() <= joint.companion_error);
+        let bid_only = count_moments(&representatives, &rows, counting, 0, &[1, 2], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+        let read = bid_only.at(&[(0, 1.0)]).unwrap();
+        // The whole 2 lots fill at once: P(F_b ≥ 1) = P(F_b ≥ 2).
+        assert!((read[0].0 - (p + q) * filled).abs() <= bid_only.probability_error + 1e-15);
+        assert!((read[1].0 - (p + q) * filled).abs() <= bid_only.probability_error + 1e-15);
+    }
+
+    /// The queue's progress needs the exact queue axis: an order with 2
+    /// lots ahead, removals ahead at ν and prints at λ = ν, the count
+    /// stopping at the first print. It fills only if both lots ahead leave
+    /// before the first print: P(F > 0) = (ν/(ν + λ))² = 0.25. Aggregated
+    /// on the coarse leaf the removals fold back into the start leaf as a
+    /// self-loop and the forecast is 0; with `with_exact_axes` on the ahead
+    /// and remaining axes each queue position is its own leaf and the value
+    /// is exact.
+    #[test]
+    fn exact_queue_axes_keep_the_queue_progress() {
+        use super::super::generator::axis;
+        let (nu, lambda, seconds) = (1.0, 1.0, 60.0);
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let key = OrderKey { id: 1, generation: 1 };
+        let mut start = base();
+        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 2, remaining: 1 });
+        let law = Law(Box::new(move |state: &ModelState| {
+            let Some(order) = state.core.orders[0] else { return Ok(Vec::new()) };
+            let mut print = vec![Change::Serve { side: 0, price_ticks: 100, lots: 1 }];
+            if order.ahead == 0 {
+                print.push(Change::Report { side: 0 });
+            }
+            print.push(Change::EconomicBbo(Some([100, 101])));
+            let mut events = vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, print, true)] }];
+            if order.ahead > 0 {
+                events.push(PredictedEvent { rate: nu, marks: vec![mark(1.0, vec![
+                    Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 },
+                ], true)] });
+            }
+            Ok(events)
+        }));
+        let counting = Counting::one(0, key, 1, StopRule::FirstPrintOrShift);
+        let forecast = |mut representatives: Representatives| -> (f64, f64) {
+            representatives.add_exposure(start, 1.0, 1).unwrap();
+            let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
+            let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, 1e-10, 1e-10, &mut usize::MAX.clone()).unwrap();
+            (moments.at(&[(0, 1.0)]).unwrap()[0].0, moments.probability_error)
+        };
+        let (coarse, coarse_error) = forecast(Representatives::default());
+        assert!(coarse.abs() <= coarse_error + 1e-15, "{coarse}");
+        let exact_axes = [axis::AHEAD[0], axis::REMAINING[0]];
+        let (exact, error) = forecast(Representatives::default().with_exact_axes(&exact_axes).unwrap());
+        let truth = (nu / (nu + lambda)) * (nu / (nu + lambda));
+        assert!((exact - truth).abs() <= error + 1e-12, "{exact} {truth}");
     }
 }
