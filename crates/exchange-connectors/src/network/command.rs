@@ -33,6 +33,13 @@
 //! The documentation states no response order: responses are matched by
 //! id, any number of requests may be in flight and answers may arrive in
 //! any order.
+//!
+//! The caller (A0) must call `poll` regularly: it reads answers, flushes
+//! frames the nonblocking socket buffered (tungstenite's automatic pongs
+//! included) and ends a connection found dead. A frame the socket took,
+//! even only into its write buffer, is sent: its write never reports
+//! `NotSent`, and a failure that may have let bytes out reports the request
+//! `Unknown`.
 use super::{ConnectError, Feed};
 use crate::auth::Credentials;
 use serde_json::Value;
@@ -43,6 +50,12 @@ pub(crate) const WS_FAPI_HOST: &str = "ws-fapi.binance.com";
 pub(crate) const WS_FAPI_PATH: &str = "/ws-fapi/v1";
 /// The venue ends a connection after 24 hours (general info).
 pub(crate) const CONNECTION_LIFETIME_NS: u64 = 24 * 3_600 * 1_000_000_000;
+/// "If the websocket server does not receive a pong frame back from the
+/// connection within a 10 minute period, the connection will be
+/// disconnected" (general info), and the server pings every 3 minutes.
+/// A connection that received no ping for 10 minutes has answered none
+/// for 10 minutes: the venue has ended it, whatever the socket shows.
+pub(crate) const PONG_DEADLINE_NS: u64 = 10 * 60 * 1_000_000_000;
 
 /// The command a write carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,9 +112,11 @@ pub(crate) enum NotSent {
     AuthRevoked,
     /// The process egress policy refuses traffic (compliance halt).
     Egress(String),
-    /// The write could not be signed or encoded.
+    /// The write could not be signed or encoded, or a parameter falls
+    /// outside the characters the signature payload carries unencoded.
     Invalid(String),
-    /// The frame could not be written; the connection is ended.
+    /// The socket took no byte of the frame (its write buffer was full or
+    /// the connection was already closed).
     Transport(String),
 }
 
@@ -125,14 +140,19 @@ pub(crate) enum UnknownCause {
     DeadlinePassed,
     /// The connection ended with the request unanswered.
     EpochEnded,
+    /// A write or read failed, or the connection was found dead, with the
+    /// request possibly delivered and unanswered.
+    Disconnected,
 }
 
 /// What the transport saw of a sent request, or of the session.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CommandEvent {
-    Accepted { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, result: Value, rate_limits: Vec<RateLimit> },
-    Rejected { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, msg: String, rate_limits: Vec<RateLimit> },
-    Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, rate_limits: Vec<RateLimit> },
+    /// `after_unknown`: the request had been reported Unknown (deadline)
+    /// before this answer arrived.
+    Accepted { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, result: Value, rate_limits: Vec<RateLimit>, after_unknown: bool },
+    Rejected { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, msg: String, rate_limits: Vec<RateLimit>, after_unknown: bool },
+    Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, rate_limits: Vec<RateLimit>, after_unknown: bool },
     Unknown { epoch: u64, request_id: String, command_id: u64, attempt: u64, cause: UnknownCause },
     /// The session's key or permissions were revoked: nothing is sent again
     /// until the operator acts.
@@ -146,13 +166,36 @@ pub(crate) enum CommandEvent {
     EpochEnded { epoch: Option<u64>, receive_ns: u64, reason: String },
 }
 
-/// What the module needs of a WebSocket: nonblocking reads, text frames,
-/// pongs. `Feed` in production, a loopback mock in tests.
+/// What became of a frame handed to the socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// Written through.
+    Sent,
+    /// Taken into the write buffer (the nonblocking socket would block):
+    /// it leaves on a later flush. It is sent.
+    Buffered,
+}
+
+/// Why a frame write failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriteError {
+    /// No byte of the frame was taken (buffer full, connection already
+    /// closed): the write did not happen.
+    NotTaken(String),
+    /// The failure may have let bytes out: the request may be delivered.
+    MaybeWritten(String),
+}
+
+/// What the module needs of a WebSocket: nonblocking reads and writes of
+/// text frames, a flush of what the socket buffered. `Feed` in production,
+/// a loopback mock in tests. Pongs are the transport's own (tungstenite
+/// queues one for each ping it reads; `flush` sends it).
 pub(crate) trait Transport {
-    fn send_text(&mut self, text: &str) -> std::result::Result<(), String>;
+    fn send_text(&mut self, text: &str) -> std::result::Result<Written, WriteError>;
+    /// Send what the write buffer holds; a socket that would block is no error.
+    fn flush(&mut self) -> std::result::Result<(), String>;
     /// The next frame, or None when none is waiting.
     fn receive(&mut self) -> std::result::Result<Option<Incoming>, String>;
-    fn pong(&mut self, payload: Vec<u8>) -> std::result::Result<(), String>;
     fn close(&mut self);
 }
 
@@ -164,8 +207,25 @@ pub(crate) enum Incoming {
 }
 
 impl Transport for Feed {
-    fn send_text(&mut self, text: &str) -> std::result::Result<(), String> {
-        self.send(tungstenite::Message::text(text)).map_err(|error| error.to_string())
+    fn send_text(&mut self, text: &str) -> std::result::Result<Written, WriteError> {
+        match self.send(tungstenite::Message::text(text)) {
+            Ok(()) => Ok(Written::Sent),
+            // The message is in tungstenite's write buffer; a later flush
+            // sends it (tungstenite `WebSocket::send`, `WouldBlock`).
+            Err(error) if super::pending(&error) => Ok(Written::Buffered),
+            // Refused before anything was buffered.
+            Err(error @ (tungstenite::Error::WriteBufferFull(_)
+                | tungstenite::Error::AlreadyClosed
+                | tungstenite::Error::ConnectionClosed)) => Err(WriteError::NotTaken(error.to_string())),
+            Err(error) => Err(WriteError::MaybeWritten(error.to_string())),
+        }
+    }
+    fn flush(&mut self) -> std::result::Result<(), String> {
+        match tungstenite::WebSocket::flush(self) {
+            Ok(()) => Ok(()),
+            Err(error) if super::pending(&error) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
     }
     fn receive(&mut self) -> std::result::Result<Option<Incoming>, String> {
         loop {
@@ -180,9 +240,6 @@ impl Transport for Feed {
                 Err(error) => Err(error.to_string()),
             };
         }
-    }
-    fn pong(&mut self, payload: Vec<u8>) -> std::result::Result<(), String> {
-        self.send(tungstenite::Message::Pong(payload.into())).map_err(|error| error.to_string())
     }
     fn close(&mut self) {
         let _ = WebSocketClose::close(self);
@@ -272,6 +329,9 @@ struct Connection<T> {
     logon: Option<String>,
     /// Why its logon was refused, if it was.
     refused: Option<String>,
+    /// The last ping the venue sent, or the handshake start before the
+    /// first one (`PONG_DEADLINE_NS`).
+    last_ping_ns: u64,
 }
 
 /// The one ordinary command channel of the process: at most one sending
@@ -279,6 +339,12 @@ struct Connection<T> {
 /// still reading their requests in flight.
 pub(crate) struct CommandChannel<T> {
     signing: Signing,
+    /// The run (process) these request ids belong to: epochs restart at 0
+    /// with each process, so the WAL tells requests of different runs apart.
+    run: String,
+    /// The largest ORDERS limit the venue reported: no more requests than
+    /// that can be legitimately unanswered on one connection.
+    orders_limit: Option<u64>,
     /// The sending connection.
     current: Option<Connection<T>>,
     /// A successor between its handshake and its readiness (logon).
@@ -297,9 +363,16 @@ pub(crate) struct CommandChannel<T> {
 }
 
 impl<T: Transport> CommandChannel<T> {
-    pub(crate) fn new(signing: Signing) -> Self {
-        Self {
+    /// `run`: an identifier of this process run (the service identity, for
+    /// example), ASCII letters and digits only.
+    pub(crate) fn new(signing: Signing, run: &str) -> std::result::Result<Self, String> {
+        if run.is_empty() || !run.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("invalid run identifier".into());
+        }
+        Ok(Self {
             signing,
+            run: run.to_owned(),
+            orders_limit: None,
             current: None,
             pending: None,
             draining: Vec::new(),
@@ -308,7 +381,12 @@ impl<T: Transport> CommandChannel<T> {
             revoked: false,
             events: VecDeque::new(),
             last_setup_ns: None,
-        }
+        })
+    }
+
+    /// Requests in flight on every connection, for the run log.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.current.iter().chain(&self.draining).map(|connection| connection.in_flight.len()).sum()
     }
 
     /// The epoch of the sending connection.
@@ -329,7 +407,7 @@ impl<T: Transport> CommandChannel<T> {
         if let Some(mut earlier) = self.pending.take() {
             earlier.transport.close();
         }
-        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, refused: None };
+        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, refused: None, last_ping_ns: started_ns };
         match &self.signing {
             Signing::Ed25519 { api_key, signer } => {
                 let mut params = BTreeMap::from([
@@ -339,10 +417,16 @@ impl<T: Transport> CommandChannel<T> {
                 let signature = signer.sign(payload(&params).as_bytes()).map_err(|error| NotSent::Invalid(error.to_string()))?;
                 use base64::Engine;
                 params.insert("signature".into(), base64::engine::general_purpose::STANDARD.encode(signature));
-                let id = format!("logon-{}", self.logons);
+                let id = format!("{}-logon-{}", self.run, self.logons);
                 self.logons += 1;
                 let frame = frame(&id, "session.logon", &params);
-                connection.transport.send_text(&frame).map_err(NotSent::Transport)?;
+                match connection.transport.send_text(&frame) {
+                    Ok(_) => {}
+                    Err(WriteError::NotTaken(error) | WriteError::MaybeWritten(error)) => {
+                        connection.transport.close();
+                        return Err(NotSent::Transport(error));
+                    }
+                }
                 connection.logon = Some(id);
                 self.pending = Some(connection);
             }
@@ -359,7 +443,11 @@ impl<T: Transport> CommandChannel<T> {
         if self.pending.is_some() {
             return false;
         }
-        let lead = self.last_setup_ns.unwrap_or(0);
+        // The successor's setup, measured on the last one, and the time the
+        // latest deadline in flight still needs on this one: requests sent
+        // before the hand-over are answered before the venue ends it.
+        let in_flight = current.in_flight.values().map(|request| request.deadline_ns.saturating_sub(now_ns)).max().unwrap_or(0);
+        let lead = self.last_setup_ns.unwrap_or(0).saturating_add(in_flight);
         now_ns.saturating_add(lead) >= current.started_ns.saturating_add(CONNECTION_LIFETIME_NS)
     }
 
@@ -391,6 +479,14 @@ impl<T: Transport> CommandChannel<T> {
                 return Err(NotSent::Invalid(format!("{reserved} is added by the channel")));
             }
         }
+        // The signature payload carries names and values unencoded: every
+        // command parameter is plain (client order ids are 34 [a-z0-9]
+        // characters, prices and quantities decimals, the rest names and
+        // integers), and anything else is refused rather than signed.
+        let plain = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        if let Some((name, _)) = params.iter().find(|(name, value)| !plain(name) || !plain(value)) {
+            return Err(NotSent::Invalid(format!("parameter {name} is not plain")));
+        }
         params.insert("timestamp".into(), wall_ms.to_string());
         params.insert("recvWindow".into(), crate::rest::BINANCE_RECV_WINDOW_MS.to_string());
         if let Signing::Hmac(credentials) = &self.signing {
@@ -400,20 +496,25 @@ impl<T: Transport> CommandChannel<T> {
         }
         let Some(connection) = self.current.as_mut() else { return Err(NotSent::NoConnection) };
         let epoch = connection.epoch.expect("a sending connection has its epoch");
-        let request_id = format!("{epoch}-{}", connection.next_sequence);
+        let request_id = format!("{}-{epoch}-{}", self.run, connection.next_sequence);
         let text = frame(&request_id, write.method.name(), &params);
-        if let Err(error) = connection.transport.send_text(&text) {
-            // The frame may have been partly written: the connection ends,
-            // and nothing of this write is retried here.
-            if let Some(ended) = self.current.take() {
-                self.end(ended, now_ns, format!("write failed: {error}"));
-            }
+        let written = connection.transport.send_text(&text);
+        if let Err(WriteError::NotTaken(error)) = written {
+            // Nothing was taken: the write did not happen. A closed
+            // connection ends; a full buffer keeps it.
             return Err(NotSent::Transport(error));
         }
         connection.next_sequence += 1;
         connection.in_flight.insert(request_id.clone(), InFlight {
             command_id: write.command_id, attempt: write.attempt, deadline_ns: write.deadline_ns, reported: false,
         });
+        if let Err(WriteError::MaybeWritten(error)) = written {
+            // The frame may have left: it is sent, its outcome unknown, and
+            // the connection ends (nothing of this write is retried here).
+            if let Some(ended) = self.current.take() {
+                self.end(ended, now_ns, format!("write failed: {error}"), UnknownCause::Disconnected);
+            }
+        }
         Ok(Handoff { epoch, request_id, sent_ns: now_ns })
     }
 
@@ -422,38 +523,41 @@ impl<T: Transport> CommandChannel<T> {
     pub(crate) fn poll(&mut self, now_ns: u64, out: &mut Vec<CommandEvent>) {
         if let Some(mut pending) = self.pending.take() {
             match self.read(&mut pending, now_ns) {
-                Ok(()) if self.revoked => self.end(pending, now_ns, "session revoked during logon".into()),
+                Ok(()) if self.revoked => self.end(pending, now_ns, "session revoked during logon".into(), UnknownCause::EpochEnded),
                 Ok(()) if pending.refused.is_some() => {
                     let reason = pending.refused.take().unwrap_or_default();
-                    self.end(pending, now_ns, reason);
+                    self.end(pending, now_ns, reason, UnknownCause::EpochEnded);
                 }
                 Ok(()) if pending.logon.is_none() => self.ready(pending, now_ns),
-                Ok(()) => self.pending = Some(pending),
-                Err(reason) => self.end(pending, now_ns, reason),
+                Ok(()) => match Self::alive(&pending, now_ns, None) {
+                    Ok(()) => self.pending = Some(pending),
+                    Err(reason) => self.end(pending, now_ns, reason, UnknownCause::EpochEnded),
+                },
+                Err(reason) => self.end(pending, now_ns, reason, UnknownCause::EpochEnded),
             }
         }
         if let Some(mut current) = self.current.take() {
-            match self.read(&mut current, now_ns) {
+            match self.read(&mut current, now_ns).and_then(|()| Self::alive(&current, now_ns, self.orders_limit)) {
                 Ok(()) => {
                     self.expire(&mut current, now_ns);
                     self.current = Some(current);
                 }
-                Err(reason) => self.end(current, now_ns, reason),
+                Err(reason) => self.end(current, now_ns, reason, UnknownCause::Disconnected),
             }
         }
         let draining = std::mem::take(&mut self.draining);
         for mut connection in draining {
-            match self.read(&mut connection, now_ns) {
+            match self.read(&mut connection, now_ns).and_then(|()| Self::alive(&connection, now_ns, None)) {
                 Ok(()) => {
                     self.expire(&mut connection, now_ns);
                     // Done once every request is answered or past its deadline.
                     if connection.in_flight.values().all(|request| request.reported) {
-                        self.end(connection, now_ns, "rotated: requests in flight settled".into());
+                        self.end(connection, now_ns, "rotated: requests in flight settled".into(), UnknownCause::EpochEnded);
                     } else {
                         self.draining.push(connection);
                     }
                 }
-                Err(reason) => self.end(connection, now_ns, reason),
+                Err(reason) => self.end(connection, now_ns, reason, UnknownCause::Disconnected),
             }
         }
         out.extend(self.events.drain(..));
@@ -473,16 +577,33 @@ impl<T: Transport> CommandChannel<T> {
         }
     }
 
-    /// Read what one connection has waiting.
+    /// Whether a connection is still alive: a ping within the venue's pong
+    /// deadline, and (on the sending one) no more requests unanswered than
+    /// the ORDERS limit the venue reported admits.
+    fn alive(connection: &Connection<T>, now_ns: u64, orders_limit: Option<u64>) -> std::result::Result<(), String> {
+        if now_ns.saturating_sub(connection.last_ping_ns) > PONG_DEADLINE_NS {
+            return Err("no ping from the venue within its 10-minute pong deadline: the connection is dead".into());
+        }
+        if let Some(limit) = orders_limit
+            && connection.in_flight.len() as u64 > limit
+        {
+            return Err(format!("{} requests unanswered, above the ORDERS limit {limit}", connection.in_flight.len()));
+        }
+        Ok(())
+    }
+
+    /// Read what one connection has waiting, then flush what its socket
+    /// buffered (a command frame that would have blocked, automatic pongs).
     fn read(&mut self, connection: &mut Connection<T>, now_ns: u64) -> std::result::Result<(), String> {
         loop {
             match connection.transport.receive()? {
-                None => return Ok(()),
+                None => break,
                 Some(Incoming::Closed) => return Err("closed by the venue".into()),
-                Some(Incoming::Ping(payload)) => connection.transport.pong(payload)?,
+                Some(Incoming::Ping(_)) => connection.last_ping_ns = now_ns,
                 Some(Incoming::Text(text)) => self.answer(connection, &text, now_ns),
             }
         }
+        connection.transport.flush()
     }
 
     /// One response frame.
@@ -508,33 +629,35 @@ impl<T: Transport> CommandChannel<T> {
         }
         let Some(epoch) = connection.epoch else { return };
         let Some(request) = connection.in_flight.remove(&id) else { return };
-        let (request_id, command_id, attempt) = (id, request.command_id, request.attempt);
+        let (request_id, command_id, attempt, after_unknown) = (id, request.command_id, request.attempt, request.reported);
+        if let Some(limit) = rate_limits.iter().filter(|limit| limit.kind == "ORDERS").map(|limit| limit.limit).max() {
+            self.orders_limit = Some(self.orders_limit.map_or(limit, |known| known.max(limit)));
+        }
         let event = match (status, code) {
             (200, _) => CommandEvent::Accepted {
                 epoch, request_id, command_id, attempt, receive_ns: now_ns,
-                result: response.get("result").cloned().unwrap_or(Value::Null), rate_limits,
+                result: response.get("result").cloned().unwrap_or(Value::Null), rate_limits, after_unknown,
             },
             (_, Some(code @ (-1007 | -1006))) => CommandEvent::Unknown { epoch, request_id, command_id, attempt, cause: UnknownCause::Timeout(code) },
             (418 | 429, code) | (_, code @ Some(-1003 | -1015 | -1008)) => CommandEvent::Throttled {
-                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), rate_limits,
+                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), rate_limits, after_unknown,
             },
             (_, code) => CommandEvent::Rejected {
-                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), msg, rate_limits,
+                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), msg, rate_limits, after_unknown,
             },
         };
         self.events.push_back(event);
     }
 
-    /// End a connection: its unanswered requests are Unknown.
-    fn end(&mut self, mut connection: Connection<T>, now_ns: u64, reason: String) {
+    /// End a connection: its unanswered requests are Unknown with `cause`.
+    fn end(&mut self, mut connection: Connection<T>, now_ns: u64, reason: String, cause: UnknownCause) {
         connection.transport.close();
         for (request_id, request) in std::mem::take(&mut connection.in_flight) {
             if let Some(epoch) = connection.epoch
                 && !request.reported
             {
                 self.events.push_back(CommandEvent::Unknown {
-                    epoch, request_id, command_id: request.command_id, attempt: request.attempt,
-                    cause: UnknownCause::EpochEnded,
+                    epoch, request_id, command_id: request.command_id, attempt: request.attempt, cause,
                 });
             }
         }
@@ -569,17 +692,24 @@ mod tests {
         incoming: Rc<RefCell<VecDeque<Incoming>>>,
         sent: Rc<RefCell<Vec<String>>>,
         closed: Rc<RefCell<bool>>,
+        /// The next write's outcome (Sent when None).
+        next_write: Rc<RefCell<Option<std::result::Result<Written, WriteError>>>>,
+        flushes: Rc<RefCell<u64>>,
     }
     impl Transport for Mock {
-        fn send_text(&mut self, text: &str) -> std::result::Result<(), String> {
-            self.sent.borrow_mut().push(text.to_owned());
+        fn send_text(&mut self, text: &str) -> std::result::Result<Written, WriteError> {
+            let outcome = self.next_write.borrow_mut().take().unwrap_or(Ok(Written::Sent));
+            if !matches!(outcome, Err(WriteError::NotTaken(_))) {
+                self.sent.borrow_mut().push(text.to_owned());
+            }
+            outcome
+        }
+        fn flush(&mut self) -> std::result::Result<(), String> {
+            *self.flushes.borrow_mut() += 1;
             Ok(())
         }
         fn receive(&mut self) -> std::result::Result<Option<Incoming>, String> {
             Ok(self.incoming.borrow_mut().pop_front())
-        }
-        fn pong(&mut self, _: Vec<u8>) -> std::result::Result<(), String> {
-            Ok(())
         }
         fn close(&mut self) {
             *self.closed.borrow_mut() = true;
@@ -617,7 +747,7 @@ mod tests {
     #[test]
     fn out_of_order_answers_reach_their_own_attempts() {
         let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac());
+        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
         channel.adopt(mock.clone(), 0, 10, 1_000).unwrap();
         let first = channel.send(write(1, 1_000), 20, 1_000).unwrap();
         let second = channel.send(write(2, 1_000), 30, 1_000).unwrap();
@@ -634,7 +764,7 @@ mod tests {
         mock.answer(serde_json::json!({ "id": first.request_id, "status": 400, "error": { "code": -5022, "msg": "GTX" } }));
         let events = poll(&mut channel, 40);
         assert!(matches!(&events[0], CommandEvent::EpochStarted { epoch: 0, .. }));
-        assert!(matches!(&events[1], CommandEvent::Accepted { attempt: 2, rate_limits, .. } if rate_limits.len() == 1));
+        assert!(matches!(&events[1], CommandEvent::Accepted { attempt: 2, rate_limits, after_unknown: false, .. } if rate_limits.len() == 1));
         assert!(matches!(&events[2], CommandEvent::Rejected { attempt: 1, code: -5022, .. }));
     }
 
@@ -643,7 +773,7 @@ mod tests {
     #[test]
     fn a_deadline_reports_unknown_once_and_a_late_answer_still_arrives() {
         let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac());
+        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
         channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
         let late = channel.send(write(1, 100), 10, 1_000).unwrap();
         let timed_out = channel.send(write(2, 1_000), 10, 1_000).unwrap();
@@ -653,7 +783,7 @@ mod tests {
         mock.answer(serde_json::json!({ "id": late.request_id, "status": 200, "result": {} }));
         mock.answer(serde_json::json!({ "id": timed_out.request_id, "status": 408, "error": { "code": -1007, "msg": "timeout" } }));
         let events = poll(&mut channel, 400);
-        assert!(matches!(&events[0], CommandEvent::Accepted { attempt: 1, .. }));
+        assert!(matches!(&events[0], CommandEvent::Accepted { attempt: 1, after_unknown: true, .. }));
         assert!(matches!(&events[1], CommandEvent::Unknown { attempt: 2, cause: UnknownCause::Timeout(-1007), .. }));
     }
 
@@ -663,7 +793,7 @@ mod tests {
     #[test]
     fn rotation_drains_the_earlier_epoch() {
         let (old, new) = (Mock::default(), Mock::default());
-        let mut channel = CommandChannel::new(hmac());
+        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
         channel.adopt(old.clone(), 0, 0, 1_000).unwrap();
         let answered = channel.send(write(1, 10_000), 1, 1_000).unwrap();
         let unanswered = channel.send(write(2, 10_000), 1, 1_000).unwrap();
@@ -676,7 +806,7 @@ mod tests {
         old.incoming.borrow_mut().push_back(Incoming::Closed);
         let events = poll(&mut channel, 20);
         assert!(events.iter().any(|event| matches!(event, CommandEvent::Accepted { epoch: 0, attempt: 1, .. })));
-        assert!(events.iter().any(|event| matches!(event, CommandEvent::Unknown { epoch: 0, attempt: 2, cause: UnknownCause::EpochEnded, .. })));
+        assert!(events.iter().any(|event| matches!(event, CommandEvent::Unknown { epoch: 0, attempt: 2, cause: UnknownCause::Disconnected, .. })));
         assert!(events.iter().any(|event| matches!(event, CommandEvent::EpochEnded { epoch: Some(0), .. })));
         assert!(*old.closed.borrow());
         assert_eq!(channel.epoch(), Some(1));
@@ -686,7 +816,7 @@ mod tests {
     #[test]
     fn auth_revoked_stops_sending() {
         let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac());
+        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
         channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
         mock.answer(serde_json::json!({ "id": null, "status": 401, "error": { "code": -2015, "msg": "Invalid API-key, IP, or permissions for action." } }));
         let events = poll(&mut channel, 10);
@@ -705,7 +835,7 @@ mod tests {
             &"302e020100300506032b657004220420d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f44755842"[2 * i..2 * i + 2], 16,
         ).unwrap()).collect();
         let mock = Mock::default();
-        let mut channel = CommandChannel::new(Signing::ed25519("test-key".into(), der).unwrap());
+        let mut channel = CommandChannel::new(Signing::ed25519("test-key".into(), der).unwrap(), "run1").unwrap();
         channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
         let logon: Value = serde_json::from_str(&mock.sent.borrow()[0]).unwrap();
         assert_eq!(logon["method"], "session.logon");
@@ -718,5 +848,64 @@ mod tests {
         let command: Value = serde_json::from_str(&mock.sent.borrow()[1]).unwrap();
         assert!(command["params"].get("signature").is_none() && command["params"].get("apiKey").is_none());
         assert!(command["params"].get("timestamp").is_some() && command["params"].get("recvWindow").is_some());
+    }
+
+    /// #821 B1: a frame the nonblocking socket buffered (WouldBlock) is
+    /// sent: Handoff, in flight, flushed by the next poll. One that may
+    /// have left before a write error is sent too, then Unknown when the
+    /// connection ends; only a frame the socket did not take is NotSent.
+    #[test]
+    fn a_buffered_or_maybe_written_frame_is_sent_and_only_an_untaken_one_is_not() {
+        let mock = Mock::default();
+        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        *mock.next_write.borrow_mut() = Some(Ok(Written::Buffered));
+        let buffered = channel.send(write(1, 10_000), 1, 1_000).unwrap();
+        assert_eq!(channel.in_flight(), 1);
+        poll(&mut channel, 2);
+        assert!(*mock.flushes.borrow() >= 1);
+        *mock.next_write.borrow_mut() = Some(Err(WriteError::NotTaken("buffer full".into())));
+        assert!(matches!(channel.send(write(2, 10_000), 3, 1_000), Err(NotSent::Transport(_))));
+        assert_eq!(channel.in_flight(), 1);
+        *mock.next_write.borrow_mut() = Some(Err(WriteError::MaybeWritten("reset".into())));
+        let maybe = channel.send(write(3, 10_000), 4, 1_000).unwrap();
+        let events = poll(&mut channel, 5);
+        for (attempt, handoff) in [(1, &buffered), (3, &maybe)] {
+            assert!(events.iter().any(|event| matches!(event,
+                CommandEvent::Unknown { attempt: a, request_id, cause: UnknownCause::Disconnected, .. }
+                    if *a == attempt && *request_id == handoff.request_id)));
+        }
+        assert_eq!(channel.epoch(), None);
+        assert_eq!(channel.send(write(4, 10_000), 6, 1_000), Err(NotSent::NoConnection));
+    }
+
+    /// #821 B2: no ping from the venue within its 10-minute pong deadline
+    /// ends the sending connection; a ping keeps it alive. Request ids carry
+    /// the run identifier.
+    #[test]
+    fn a_connection_without_pings_past_the_pong_deadline_is_dead() {
+        let mock = Mock::default();
+        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        let sent = channel.send(write(1, u64::MAX), 1, 1_000).unwrap();
+        assert!(sent.request_id.starts_with("run1-0-"));
+        mock.incoming.borrow_mut().push_back(Incoming::Ping(Vec::new()));
+        poll(&mut channel, PONG_DEADLINE_NS);
+        assert_eq!(channel.epoch(), Some(0));
+        let events = poll(&mut channel, 2 * PONG_DEADLINE_NS + 1);
+        assert!(events.iter().any(|event| matches!(event, CommandEvent::Unknown { attempt: 1, cause: UnknownCause::Disconnected, .. })));
+        assert_eq!(channel.epoch(), None);
+    }
+
+    /// A parameter the signature payload would carry encoded is refused.
+    #[test]
+    fn a_parameter_outside_the_plain_characters_is_refused() {
+        let mock = Mock::default();
+        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        let mut bad = write(1, 1_000);
+        bad.params.insert("newClientOrderId".into(), "a:b".into());
+        assert!(matches!(channel.send(bad, 1, 1_000), Err(NotSent::Invalid(_))));
+        assert!(mock.sent.borrow().is_empty());
     }
 }
