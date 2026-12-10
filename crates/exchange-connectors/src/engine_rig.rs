@@ -97,11 +97,16 @@ impl Rig {
     /// e.g. `Rig::with_mandate("cap", RiskMandate { capital_authorization:
     /// DedicatedAmount(60), ..mandate() })`.
     pub(crate) fn with_mandate(name: &str, mandate: mm_core::risk::RiskMandate) -> RigResult<Self> {
+        Self::with_config(name, config_with(mandate)?)
+    }
+
+    /// A rig under a whole Core configuration (`config_with` adjusted, e.g.
+    /// its request costs).
+    pub(crate) fn with_config(name: &str, config: Config) -> RigResult<Self> {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let directory = std::env::temp_dir()
             .join(format!("mm-rig-{name}-{}-{}", std::process::id(), nonce.as_nanos()));
         std::fs::create_dir(&directory)?;
-        let config = config_with(mandate)?;
         let contract = config.contract.clone();
         let engine = Engine::create(&directory.join("core.wal"), config, 16 * 1024 * 1024)?;
         let binding = crate::execution::Binding {
@@ -363,6 +368,179 @@ mod tests {
         assert!(rig.engine.state().source_sequences.keys().any(|source| source.starts_with("private/")));
         let report = rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
         assert_eq!(rig.engine.state().recovery.as_ref().map(|recovery| recovery.issues.clone()), Some(report.issues));
+        Ok(())
+    }
+
+    /// The flat account of the release chain: the standard market, a cash
+    /// event so a private source exists, a clean reconciliation of a flat,
+    /// cashless position, and an account read with nothing to fund.
+    fn flat_release_rig(name: &str) -> RigResult<(Rig, u64)> {
+        flat_release_rig_with(name, |_| {})
+    }
+
+    fn flat_release_rig_with(name: &str, adjust: impl FnOnce(&mut Config)) -> RigResult<(Rig, u64)> {
+        let mut mandate = mandate();
+        mandate.operating = Some(mm_core::risk::OperatingAuthorization {
+            risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
+            request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
+        });
+        let mut config = config_with(mandate)?;
+        adjust(&mut config);
+        let mut rig = Rig::with_config(name, config)?;
+        let now = rig.standard_market()?;
+        rig.cash(MARKET_MS + 50, "DEPOSIT", "0", "0", now + 1_000_000)?;
+        rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
+        rig.account_health(now + 4_000_000, 10_000_000_000, 101, 0, 0, None)?;
+        Ok((rig, now + 4_000_000))
+    }
+
+    /// The model of the release chain at the committed cut, installed.
+    fn install_test_model(rig: &mut Rig, now: u64) -> RigResult<std::sync::Arc<mm_core::control::model::Model>> {
+        install_test_model_with(rig, now, |_| {})
+    }
+
+    fn install_test_model_with(
+        rig: &mut Rig, now: u64, adjust: impl FnOnce(&mut mm_core::control::model::Model),
+    ) -> RigResult<std::sync::Arc<mm_core::control::model::Model>> {
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
+        let state = rig.engine.state();
+        let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
+        let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
+        let mut model = mm_core::control::model::Model::test_minimal(contract_sha256, 1, expires_ns, through)?;
+        adjust(&mut model);
+        model.validate()?;
+        let model = std::sync::Arc::new(model);
+        rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, now, None)?;
+        Ok(model)
+    }
+
+    /// The Value release of the installed model at the current cut: the
+    /// continuation `local_continuation_from_facts` solves (the exact
+    /// settled flat policy here) and the snapshot `State::control_snapshot`
+    /// publishes from it.
+    fn release_at(
+        rig: &Rig, model: &mm_core::control::model::Model,
+    ) -> RigResult<(std::sync::Arc<mm_core::control::snapshot::LocalContinuation>, mm_core::control::snapshot::ControlSnapshot)> {
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
+        let state = rig.engine.state();
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(None)?;
+        let inputs = mm_core::control::snapshot::ContinuationInputs {
+            official_mark: Err("flat: not read".into()),
+            funding: Err("flat: not read".into()),
+            constraints: Ok(constraints.clone()),
+            solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
+        };
+        let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
+            model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()),
+        )?);
+        let snapshot = state.control_snapshot(model, std::sync::Arc::clone(&continuation), constraints, through)?;
+        Ok((continuation, snapshot))
+    }
+
+    /// Learner release → snapshot → Core install → the one compatible
+    /// release a decision reads: the snapshot built by `State::control_snapshot`
+    /// from the continuation solved for the installed model is accepted by
+    /// `InstallControl` on the same state and is then the applicable
+    /// control of that model.
+    #[test]
+    fn a_value_release_is_published_and_read_as_the_compatible_release() -> RigResult {
+        let (mut rig, now) = flat_release_rig("release")?;
+        let model = install_test_model(&mut rig, now)?;
+        let (_, snapshot) = release_at(&rig, &model)?;
+        assert_eq!(snapshot.schema_version, mm_core::control::snapshot::SNAPSHOT_SCHEMA_VERSION);
+        assert_eq!(snapshot.model_sha256, model.sha256()?);
+        let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
+        rig.engine.install_control(&encoded, now)?;
+        let state = rig.engine.state();
+        let installed = state.applicable_installed_control(state.clock_ns)?;
+        assert_eq!(installed.sha256()?, encoded.value().sha256()?);
+        assert_eq!(installed.active_model_sha256(), model.sha256()?.as_str());
+        Ok(())
+    }
+
+    /// A continuation that values another authorized end than its model is
+    /// not published: Err, never a snapshot.
+    #[test]
+    fn a_release_with_another_operating_end_is_refused() -> RigResult {
+        let (mut rig, now) = flat_release_rig("end")?;
+        let model = install_test_model(&mut rig, now)?;
+        let (continuation, _) = release_at(&rig, &model)?;
+        let mut other = (*continuation).clone();
+        other.operating_end_ns -= 1;
+        let (sequence, chain_sha256) = rig.engine.committed_watermark();
+        let state = rig.engine.state();
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(None)?;
+        let refused = state.control_snapshot(
+            &model, std::sync::Arc::new(other), constraints, mm_core::control::model::Watermark { sequence, chain_sha256 },
+        );
+        let reason = refused.err().ok_or("a release with another operating end was published")?;
+        assert_eq!(reason.to_string(), "Unknown: the continuation values another authorized end than its model");
+        Ok(())
+    }
+
+    /// Renewal: a release built at a later cut is published later and
+    /// replaces the incumbent on install. (Whether to build, and whether a
+    /// refused build keeps the incumbent, is the Learner's decision,
+    /// `snapshot::next_publication`, tested on its own.)
+    #[test]
+    fn a_renewed_release_is_published_later_and_replaces_the_incumbent() -> RigResult {
+        let (mut rig, now) = flat_release_rig("renewal")?;
+        let model = install_test_model(&mut rig, now)?;
+        let (_, first) = release_at(&rig, &model)?;
+        let first = mm_core::engine::Encoded::of(std::sync::Arc::new(first))?;
+        rig.engine.install_control(&first, now)?;
+        // A later cut: a fresh account read.
+        let later = now + 1_000_000_000;
+        rig.account_health(later, 10_000_000_000, 101, 0, 0, None)?;
+        let (_, renewed) = release_at(&rig, &model)?;
+        assert!(renewed.published_at_ns > first.value().published_at_ns);
+        assert_eq!(rig.engine.state().applicable_installed_control(later)?.sha256()?, first.value().sha256()?);
+        let renewed = mm_core::engine::Encoded::of(std::sync::Arc::new(renewed))?;
+        rig.engine.install_control(&renewed, later)?;
+        assert_eq!(rig.engine.state().applicable_installed_control(later)?.sha256()?, renewed.value().sha256()?);
+        Ok(())
+    }
+
+    /// The decision's market applicability ends one nanosecond after the
+    /// last instant Core still takes the cut's oldest market fact as fresh
+    /// (now − received ≤ age): Core reads the market at `until − 1` and
+    /// refuses it as stale at `until`.
+    #[test]
+    fn market_applicability_ends_one_nanosecond_after_cores_freshness() -> RigResult {
+        let (mut rig, now) = flat_release_rig("freshness")?;
+        let age = 1_000_000_000;
+        let model = install_test_model_with(&mut rig, now, |model| model.support.maximum_market_age_ns = age)?;
+        let state = rig.engine.state();
+        let mut oldest = state.book.receive_ns;
+        oldest = oldest.min(state.official_mark.as_ref().ok_or("no Mark")?.receive_ns);
+        oldest = oldest.min(state.funding_forecast.as_ref().ok_or("no Funding forecast")?.receive_ns);
+        let until = state.market_applicable_until_ns(&model);
+        assert_eq!(until, oldest + age + 1);
+        assert!(state.control_inputs(until - 1).is_ok());
+        let stale = state.control_inputs(until).err().ok_or("a stale market was read")?;
+        assert!(stale.to_string().contains("freshness"), "{stale}");
+        Ok(())
+    }
+
+    /// Request windows Core cannot read (a priced dimension without a
+    /// server-counter baseline) make the decision Unknown before its search,
+    /// never a decision that ignores them.
+    #[test]
+    fn unreadable_request_windows_make_the_decision_unknown() -> RigResult {
+        let (mut rig, now) = flat_release_rig_with("windows", |config| {
+            config.requests.command_costs.insert("place".into(), [("requests".to_string(), 1u64)].into());
+        })?;
+        let model = install_test_model(&mut rig, now)?;
+        let (_, snapshot) = release_at(&rig, &model)?;
+        rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, now)?;
+        let (state, cut) = rig.engine.shared_cut()?;
+        // The search's first memory admission fails: were the window check
+        // after the search, this decision would end there instead.
+        let refused = state.decide(state.clock_ns, cut, |_| Err("the search ran before the window check".into()))
+            .err().ok_or("a decision ignored its request windows")?;
+        assert!(refused.to_string().starts_with("Unknown: request windows unavailable"), "{refused}");
         Ok(())
     }
 }

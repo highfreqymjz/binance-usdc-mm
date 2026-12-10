@@ -920,12 +920,17 @@ mod forgetting_tests {
     }
 
     /// The curvature accumulates over the block's labels, not discounted
-    /// at η: after a long quiet span the gain is still 1/ΣJ (a step of
-    /// −g/ΣJ), not that of a fresh start.
+    /// at η: a label at 0 s with J = 99 and no gradient, then one 100 s
+    /// later with g = −0.5, J = 1. Accumulated, H = 100 and the step is
+    /// 0.5/100 = 0.005; discounted at η = 1/s, H would be 99e^{−100} + 1 and
+    /// the step would reach the radius 1/100 s (η = 1.01).
     #[test]
     fn the_curvature_accumulates() {
-        let mut rate = CandidateRate { per_second: 1.0, curvature: 99.0, ..Default::default() };
-        rate.register(0, 100 * SECOND, retained(1e9, 100.0), 1e9);
+        let mut rate = CandidateRate { per_second: 1.0, ..Default::default() };
+        rate.register(0, 0, retained(1e300, 1e-9), 1e300);
+        rate.learn(0, 0, 0.0, 99.0, |step| -step);
+        assert_eq!((rate.per_second(), rate.curvature), (1.0, 99.0));
+        rate.register(0, 100 * SECOND, retained(1e300, 100.0), 1e300);
         rate.learn(0, 100 * SECOND, -0.5, 1.0, |step| -step);
         assert!((rate.per_second() - (1.0 + 0.5 / 100.0)).abs() < 1e-15, "{}", rate.per_second());
     }

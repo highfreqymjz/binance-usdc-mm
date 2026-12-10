@@ -325,22 +325,25 @@ mod tests {
     fn disposal_keeps_pending_and_overlapping_obligations() {
         let order = Order { key: OrderKey { id: 4, generation: 2 }, price_ticks: 100, ahead: 0, remaining: 1 };
         let cancel = PendingCommand { id: 9, kind: CommandKind::Cancel, key: order.key, replacement: None };
+        let contract = test_contract();
+        let policy = DisposalPolicy { contract: &contract };
         let observed = |inventory, orders, in_flight, waiting| Observable {
             condition: 0, inventory, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2],
             own_level: [None; 2], official_mark_exact_atoms: None, orders, in_flight, waiting,
+            ahead_bound: [None; 2], reducing: false, own_remaining: [None; 2],
         };
         // Cancel in flight on the bid, a fill still possible: wait for it.
-        let changes = DisposalPolicy.react(&observed(2, [None, None], [Some(cancel), None], [None; 2])).unwrap();
+        let changes = policy.react(&observed(2, [None, None], [Some(cancel), None], [None; 2])).unwrap();
         assert!(changes.is_empty(), "{changes:?}");
         // The other side's working order is cancelled; still no Reduce.
         let ask = Order { key: OrderKey { id: 5, generation: 1 }, price_ticks: 101, ..order };
-        let changes = DisposalPolicy.react(&observed(2, [None, Some(ask)], [Some(cancel), None], [None; 2])).unwrap();
+        let changes = policy.react(&observed(2, [None, Some(ask)], [Some(cancel), None], [None; 2])).unwrap();
         assert!(matches!(changes.as_slice(), [Change::Send { side: 1, command }]
             if command.kind == CommandKind::Cancel && command.key == ask.key));
         // A held ordinary intent cannot become a venue order after T.
         let post = PendingCommand { id: 11, kind: CommandKind::Post, key: OrderKey { id: 6, generation: 1 }, replacement: None };
         let waiting = DeferredCommand { command: post, after_ack: [9, 0, 0] };
-        let changes = DisposalPolicy.react(&observed(2, [None, None], [Some(cancel), None], [Some(waiting), None])).unwrap();
+        let changes = policy.react(&observed(2, [None, None], [Some(cancel), None], [Some(waiting), None])).unwrap();
         assert!(matches!(changes.as_slice(), [Change::Abandon { side: 0, command: 11 }]));
     }
 }

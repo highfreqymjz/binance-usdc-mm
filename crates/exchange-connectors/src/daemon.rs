@@ -585,8 +585,9 @@ pub fn validate_execution_freshness(
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
 /// - Without `recovery.light`, recovery cycles start at most once per
-///   `refresh_ms`, each sending at least
-///   `auto_recovery::minimum_queries_per_cycle` queries. With it, a light
+///   `refresh_ms`, each sending the reads of one full reconciliation cycle
+///   (`auto_recovery`: its proof wave, account, positions, orders, fills
+///   and cash). With it, a light
 ///   refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
 ///   most once per `refresh_ms`, a full cycle (without the commission read)
 ///   at most once per `full_spacing_ms` and the commission read at most
@@ -2381,6 +2382,9 @@ pub(crate) fn run_stoppable(
                                 .detail(&format!("{:?}: {}", note.phase, note.detail));
                             if let Some(hash) = &note.model_sha256 {
                                 event = event.hash(hash);
+                            }
+                            for (name, value) in note.values {
+                                event = event.value(name, value);
                             }
                             runlog.emit(event);
                         }

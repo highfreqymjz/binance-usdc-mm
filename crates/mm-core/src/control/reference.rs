@@ -57,6 +57,10 @@ pub(crate) struct DecisionKey {
     pub spread_ticks: i64,
     pub touch_lots: [Option<u64>; 2],
     pub sides: [SideView; 2],
+    /// The minimal observable policy memory: per side, the bound on the
+    /// lots ahead of the order the Trader sees (`Observable::ahead_bound`).
+    /// Observations that differ in it are different decision states.
+    pub ahead_bound: [Option<u64>; 2],
 }
 
 fn shape(kind: CommandKind) -> CommandShape {
@@ -94,6 +98,7 @@ impl DecisionKey {
             spread_ticks: best[1] - best[0],
             touch_lots: observed.touch_lots,
             sides,
+            ahead_bound: observed.ahead_bound,
         })
     }
 }
@@ -176,13 +181,28 @@ impl ReactivePolicy for ReferencePolicy {
 /// other side's working and in-flight lots), and per side how many ticks
 /// behind the best a passive price has a conditional law
 /// (the covered queue-removal distances at this cut).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct Domain<'a> {
     pub quote_sides: [bool; 2],
     pub maximum_inventory_lots: u64,
     /// Depth actually covered by the cut, with its distance-specific law.
     /// A model reaction has only its own tracked level behind the best.
     pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2])>,
+    /// The legal sizes of the reference policy's commands
+    /// (`for_each_candidate`): the venue rule of the release
+    /// (`release::VenueSizes`), so reference reactions and live decisions
+    /// share one legal domain; `LotGrid` only in tests.
+    pub sizes: &'a dyn SizeRule,
+}
+
+impl std::fmt::Debug for Domain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Domain")
+            .field("quote_sides", &self.quote_sides)
+            .field("maximum_inventory_lots", &self.maximum_inventory_lots)
+            .field("depth", &self.depth)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Domain<'a> {
@@ -209,10 +229,12 @@ pub(crate) trait SizeRule {
     fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)>;
 }
 
-/// The lot grid alone: every whole lot. The rule of a model reaction,
-/// whose state carries no venue filter.
+/// The lot grid alone: every whole lot. A test rule; production
+/// reactions use the venue's (`release::VenueSizes`).
+#[cfg(test)]
 pub(crate) struct LotGrid;
 
+#[cfg(test)]
 impl SizeRule for LotGrid {
     fn sizes(&self, _: usize, _: i64, _: bool) -> Result<(u64, u64)> {
         Ok((1, u64::MAX))
@@ -238,7 +260,7 @@ impl Level {
 /// One side's legal domain at an observation: Cancel of the seen order,
 /// and per passive price with a law its legal sizes, as Amend of the seen
 /// order or Post when none works.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SideDomain {
     pub cancel: bool,
     pub amend: bool,
@@ -283,7 +305,7 @@ impl SideDomain {
 /// The legal joint domain at an observation (direct enumeration, §6.1):
 /// both sides' domains; the joint plans are Keep, every one-sided command
 /// and every pair whose two prices do not cross.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CandidateDomain {
     pub sides: [SideDomain; 2],
 }
@@ -445,12 +467,33 @@ impl CandidateDomain {
     }
 }
 
-/// Every legal joint relative plan at an observation under the lot grid
-/// (`CandidateDomain::for_each`, `LotGrid`): the enumeration of a model
-/// reaction.
+/// Every legal joint relative plan at an observation under the domain's
+/// size rule (`CandidateDomain::for_each`, `Domain::sizes`: the venue's,
+/// `release::VenueSizes`): the enumeration of a model reaction.
 pub(crate) fn for_each_candidate(
     observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
 ) -> Result<()> {
-    CandidateDomain::of(observed, domain, tick_atoms, &LotGrid, work)?.for_each(work, visit)
+    CandidateDomain::of(observed, domain, tick_atoms, domain.sizes, work)?.for_each(work, visit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::kernel::generator::tests::base;
+
+    /// Observations equal but for the policy memory are different decision
+    /// states: π may answer them differently.
+    #[test]
+    fn decision_key_carries_the_ahead_bound() {
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let mut observed = Observable::of(&state);
+        let unbounded = DecisionKey::of(&observed, 1).unwrap();
+        assert_eq!(unbounded.ahead_bound, observed.ahead_bound);
+        observed.ahead_bound = [Some(3), None];
+        let bounded = DecisionKey::of(&observed, 1).unwrap();
+        assert_eq!(bounded.ahead_bound, [Some(3), None]);
+        assert_ne!(bounded, unbounded);
+    }
 }

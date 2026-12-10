@@ -32,6 +32,11 @@ pub struct ControlInputs<'a> {
     /// Every unresolved command that still owns an order, including waiting
     /// commands: its order keeps its obligation and is valued in flight.
     pub(crate) pending: Vec<PendingCommand>,
+    /// Every protective Reduce the Core holds unresolved at the cut: its
+    /// command unanswered, or its reduce-only order still working (not an
+    /// economic command: `pending` leaves it out). Its order's obligation
+    /// stays real until the venue ends it.
+    pub(crate) reductions: Vec<PendingReduce>,
     pub(crate) reachable_inventory_lots: [i64; 2],
     pub(crate) own_price_bounds: Vec<(i8, i64)>,
     /// The support [lower, upper] of the lots by which the inventory at the
@@ -107,24 +112,47 @@ pub(crate) struct PendingCommand {
     pub amend: Option<(i64, i64)>,
 }
 
-impl PendingCommand {
+/// One protective Reduce unresolved at the cut, as the Core holds it. Its
+/// venue order's id is the command id. Lots and ticks as the Core books
+/// them (`Action::Reduce`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct PendingReduce {
+    pub command_id: u64,
+    /// +1 buys (reduces a short), −1 sells (reduces a long).
+    pub side: i8,
+    /// The requested quantity, lots.
+    pub lots: i64,
+    /// The limit price in ticks; None: a market order.
+    pub limit_ticks: Option<i64>,
+    /// When the Core durably attempted and sent it; None: not yet.
+    pub attempted_ns: Option<u64>,
+    pub sent_ns: Option<u64>,
+    /// Lots the ledger has booked as filled on its order.
+    pub booked_filled_lots: i64,
+    /// Lots an unsettled terminal report says executed beyond the booked
+    /// ones; None: the Core holds no terminal report for the order (its
+    /// unreported execution is not known to the Core).
+    pub unbooked_filled_lots: Option<i64>,
+    /// The command's answer has arrived and its order still works at the
+    /// venue (a resting reduce-only order); false: the command itself is
+    /// unresolved (waiting, prepared, attempted or sent without answer).
+    pub resolved: bool,
 }
 
 impl ControlInputs<'_> {
     /// Commands of `operation` the cut's request windows still admit
     /// before the first of them resets: the fewest over the windows that
     /// charge it, with the pending-command capacity. Hard legal domain
-    /// (final design §2.2); None when a window lacks its server-counter
-    /// baseline, which leaves admission to the Core's own check of the
-    /// command.
-    pub(crate) fn admitted(&self, operation: CommandOperation) -> Option<u64> {
-        let windows = self.request_windows.as_ref().ok()?;
-        Some(
-            windows
-                .iter()
-                .filter_map(|window| window.admits(operation))
-                .fold(u64::from(self.request_headroom), u64::min),
-        )
+    /// (§6.1 request quota). Unknown when a window lacks its server-counter
+    /// baseline: a decision that sends at this cut is then Unknown, never
+    /// one that ignores the windows.
+    pub(crate) fn admitted(&self, operation: CommandOperation) -> Result<u64> {
+        let windows = self.request_windows.as_ref()
+            .map_err(|reason| format!("Unknown: request windows unavailable at the decision cut: {reason}"))?;
+        Ok(windows
+            .iter()
+            .filter_map(|window| window.admits(operation))
+            .fold(u64::from(self.request_headroom), u64::min))
     }
 
 
@@ -887,7 +915,9 @@ pub(crate) fn optimize_live_quotes(
     latest_review_ns: u64,
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
-    quote_legal: impl Fn(&Plan, u64) -> Result<()>,
+    // The engine's send-boundary checks of a plan at the review deadline,
+    // charged to the decision's work.
+    quote_legal: impl Fn(&Plan, u64, &mut dyn super::inventory::SolverWork) -> Result<()>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns
         .checked_sub(inputs.now_ns)
@@ -984,6 +1014,7 @@ pub(crate) fn optimize_live_quotes(
         let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
         let condition = table.condition_partition.project(&rates)?;
         let lattice = &boundary.inventory_lattice;
+        let venue_sizes = super::release::VenueSizes { contract: inputs.contract, tick_atoms: inputs.tick_atoms };
         let decision_law = super::decide::DecisionLaw {
             phases: &phases,
             condition,
@@ -991,20 +1022,26 @@ pub(crate) fn optimize_live_quotes(
                 quote_sides: [inputs.bid_lots.is_some(), inputs.ask_lots.is_some()],
                 maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
                 depth: super::reference::Domain::depth_at_cut(inputs, model.execution.queue_removal.as_ref()),
+                sizes: &venue_sizes,
             },
             constraints: &control.constraints,
         };
         // Executable here: the engine's quote gate, and resting orders and
         // reachable inventory inside the released lattice (checked before
         // staging; a refused plan is outside the legal domain).
-        let legal = |candidate: &Candidate| -> Result<()> {
-            quote_legal(&candidate.plan, review_ns)?;
+        let legal = |candidate: &Candidate, work: &mut dyn super::inventory::SolverWork| -> Result<()> {
+            quote_legal(&candidate.plan, review_ns, work)?;
             check_reachable(&working.propose(inputs, candidate)?)
         };
-        // Executions the ledger has not booked leave the cut's inventory
-        // within a known support and no law over it: every plan is valued
-        // at each inventory of the support, and its B is the least of them
-        // (an unidentified state coordinate, not a parameter enclosure).
+        // The inventory at the cut (`State::unallocated_inventory_lots`):
+        // an unsettled terminal report shifts it by its exact unbooked
+        // quantity (a point: no worst case is taken over it); the possible
+        // fills of protective reduce-only orders and Reduce commands widen
+        // it to an authoritative interval the economic model has no law
+        // over (protection is independent of the model, §2), the one case
+        // where B is the least over the support. Every quantity the Trader
+        // holds a conditional belief over (FIFO position, command phase) is
+        // integrated in the staged law S_a instead (max E[Q], not E[max Q]).
         let support = inputs.unallocated.clone()?;
         let width = support[1].checked_sub(support[0]).and_then(|span| usize::try_from(span).ok())
             .and_then(|span| span.checked_add(1)).ok_or("empty unbooked inventory support")?;
@@ -1015,7 +1052,7 @@ pub(crate) fn optimize_live_quotes(
             cut.inventory_lots = inputs.inventory_lots.checked_add(delta).ok_or("unbooked inventory overflow")?;
             Ok(cut)
         }).collect::<Result<Vec<_>>>()?;
-        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, &legal, &mut work)?;
+        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, &legal, true, &mut work)?;
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage, selection.search_ended.is_some(),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1104,8 +1141,10 @@ pub struct LiveScanCoverage {
     pub plans_domain: u64,
     /// Plans the enumeration reached: valued, or omitted with a reason.
     pub plans_visited: u64,
-    /// Plans the quote gate, request quota or reachable lattice refused.
+    /// Plans the quote gate, request quota, mandate or reachable lattice
+    /// refused; of them, those the request windows refused now.
     pub plans_refused: u64,
+    pub plans_quota_refused: u64,
     /// Plans valued after the baseline, one- and two-sided.
     pub quantities_valued: u64,
     /// Passive prices of both sides whose every legal size was valued.
@@ -1132,6 +1171,7 @@ impl LiveScanCoverage {
             plans_domain: coverage.plans,
             plans_visited: coverage.visited,
             plans_refused: coverage.refused,
+            plans_quota_refused: coverage.quota_refused,
             quantities_valued: coverage.valued.saturating_sub(1),
             prices_valued: coverage.sides[0].valued.saturating_add(coverage.sides[1].valued),
             prices_uncovered: coverage.sides[0].uncovered.saturating_add(coverage.sides[1].uncovered),
@@ -1170,10 +1210,12 @@ pub struct PostSideCoverage {
     pub covered_depth_ticks: u64,
 }
 
-/// The support of the inventory at the cut when unbooked executions or
-/// protective reduce-only fills leave it undetermined (§2): every plan is
-/// valued at each inventory of it, paired with the baseline there, and
-/// its B is the least over them.
+/// The support of the inventory at the cut when the possible fills of
+/// protective reduce-only orders or Reduce commands leave it in an
+/// authoritative interval without a law in the economic model (§2;
+/// unsettled terminal reports only shift it by their exact quantity):
+/// every plan is valued at each inventory of it, paired with the baseline
+/// there, and its B is the least over them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutcomeSupport {
@@ -1319,6 +1361,7 @@ mod tests {
             features: Vec::new(),
             orders,
             pending: Vec::new(),
+            reductions: Vec::new(),
             reachable_inventory_lots: [inventory_lots; 2],
             own_price_bounds: Vec::new(),
             unallocated: Ok([0, 0]),
@@ -1328,7 +1371,9 @@ mod tests {
             cancel_allowed: true,
             money_per_lot_tick: 0.01,
             request_headroom: 10,
-            request_windows: Err("no window baseline in the fixture".into()),
+            // No window charges an economic command: the pending-command
+            // headroom alone bounds them.
+            request_windows: Ok(Vec::new()),
             funding_review_limit_ns: END_NS,
             funding_time_support_ns: [END_NS; 2],
             seconds_to_expiry: 10.0,
@@ -1353,12 +1398,23 @@ mod tests {
     /// (`decide::exposure`), each split at `threshold` on feature `axis`;
     /// `value(class, above)` is the continuation of each half.
     fn release(
-        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, constraints: &OperatingConstraints, axis: usize, threshold: f64,
-        value: &dyn Fn(&ClassKey, bool) -> f64,
+        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, laws: &[crate::Result<PhaseLaw>; 3],
+        constraints: &OperatingConstraints, axis: usize, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> ReleasedTable {
-        let mut work = usize::MAX;
-        let states = decide::exposure(cut, law, &|_| Ok(()), &mut work).unwrap();
-        let classes: std::collections::BTreeSet<ClassKey> = states.iter().map(|(state, _)| ClassKey::of(state)).collect();
+        release_over(cut, &[law], laws, constraints, axis, threshold, value)
+    }
+
+    /// `release` on the classes the plans reach under each of `exposed`.
+    fn release_over(
+        cut: &ControlInputs<'_>, exposed: &[&DecisionLaw<'_>], laws: &[crate::Result<PhaseLaw>; 3],
+        constraints: &OperatingConstraints, axis: usize, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
+    ) -> ReleasedTable {
+        let mut classes = std::collections::BTreeSet::<ClassKey>::new();
+        for law in exposed {
+            let mut work = usize::MAX;
+            let states = decide::exposure(cut, law, &|_, _| Ok(()), &mut work).unwrap();
+            classes.extend(states.iter().map(|(state, _)| ClassKey::of(state)));
+        }
         let (mut leaves, mut values) = (Vec::new(), Vec::new());
         for class in classes {
             for above in [false, true] {
@@ -1375,14 +1431,17 @@ mod tests {
             constraints: constraints.clone(),
             operating_end_ns: END_NS,
             improvements: 0,
+            proposal_weights: None,
             reference: Vec::new(),
             condition_partition: ConditionPartition::coarse(0),
-            command_phases: answered(),
+            command_phases: laws.clone(),
             leaves,
             rows_by_class: (0..n).collect(),
             pieces: vec![ReleasedPiece {
                 start_ns: 0, end_ns: END_NS, available: vec![true; n],
-                nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0, reduction: None,
+                nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0,
+                reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
+                solve_work: 0,
             }],
         };
         table.validate().unwrap();
@@ -1399,17 +1458,23 @@ mod tests {
         cut: &ControlInputs<'_>, maximum_inventory_lots: u64, axis: usize, threshold: f64,
         value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> Selection {
-        let laws = answered();
+        decide_with(cut, answered(), maximum_inventory_lots, axis, threshold, value)
+    }
+
+    fn decide_with(
+        cut: &ControlInputs<'_>, laws: [crate::Result<PhaseLaw>; 3], maximum_inventory_lots: u64, axis: usize,
+        threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
+    ) -> Selection {
         let phases = CommandPhases { laws: laws.each_ref() };
         let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None, sizes: &crate::control::reference::LotGrid },
             constraints: &constraints,
         };
-        let table = release(cut, &law, &constraints, axis, threshold, value);
+        let table = release(cut, &law, &laws, &constraints, axis, threshold, value);
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, &law, &table, &|_| Ok(()), &mut work).unwrap();
+        let selection = decide::decide(cut, &law, &table, &|_, _| Ok(()), true, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         if let Some(index) = selection.choice {
@@ -1534,5 +1599,274 @@ mod tests {
             }).max();
         assert_eq!(largest, Some(2));
         assert_eq!(selection.coverage.sides[1].sizes_beyond_room, 0);
+    }
+
+    /// The decision integrates over the Trader's conditional belief before
+    /// it maximizes (max E[Q], not E[max Q]): a bid at 101 is at the front
+    /// (nothing ahead, continuation .0040) or behind 20 lots (0) with
+    /// probability ½ each. Re-pricing it to 102 puts it at the front
+    /// (.0040, one request). In the front state Keep is better, in the
+    /// back state the amendment; the one common action for the shared
+    /// observation is the amendment, with A = .0039 − E[Q(Keep)] = .0019,
+    /// not the per-state maxima's (.0040 + .0039)/2 − .0020 = .00195.
+    #[test]
+    fn one_common_action_after_conditional_integration() {
+        let venue = venue(101, 104, &[(101, 25), (104, 4)]);
+        let mut order = resting(5, 1, 101, 1, 0);
+        order.queue_ahead = Some(serde_json::from_value(serde_json::json!({ "atoms": [[0, 0.5], [20, 0.5]] })).unwrap());
+        let cut = cut(&venue, 0, vec![order]);
+        // Feature 6: the bid's lots ahead.
+        let selection = decide_at(&cut, 1, 6, 10.0, &|class, behind| match (working(class), behind) {
+            ([true, _], false) => 0.0040,
+            _ => 0.0,
+        });
+        assert_eq!(legs(&selection), vec![JointLeg::Amend { order_id: 5, price_ticks: 102, total_lots: 1 }]);
+        let winner = &selection.valued[selection.choice.unwrap()];
+        assert!((winner.advantage - 0.0019).abs() < 1e-12, "{}", winner.advantage);
+    }
+
+    /// An effect without its report triggers nothing early: a bid Post sent
+    /// at 500 ns has no answer at the cut (its order not seen), so however
+    /// the release values a working bid, no plan cancels, amends or
+    /// re-posts the bid side; only the ask side is enumerated.
+    #[test]
+    fn unreported_effect_triggers_no_early_command() {
+        let venue = venue(101, 104, &[(101, 4), (104, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.pending = vec![PendingCommand {
+            command_id: 300, order_id: 50, operation: CommandOperation::Post, side: 1, booked_filled_lots: 0,
+            fully_filled_generation: None, order_generation: 1, new_generation: None, decision_ns: 400,
+            attempted_ns: Some(450), sent_ns: Some(500), waiting_after_ack: None, post: Some((1, 102, 1)), amend: None,
+        }];
+        // Unanswered commands age in one phase answered at rate 1/s.
+        let laws: [crate::Result<PhaseLaw>; 3] = std::array::from_fn(|_| Ok(PhaseLaw {
+            immediate: [0.0; 3],
+            phases: vec![crate::control::kernel::phases::Phase { answer: [1.0, 0.0, 0.0], advance: 0.0 }],
+            breakpoints: Vec::new(),
+        }));
+        let busy = |class: &ClassKey, side: usize| class.duties[side].working || class.duties[side].in_flight.is_some();
+        let selection = decide_with(&cut, laws, 2, 4, f64::MAX, &|class, _| {
+            0.0050 * f64::from(u8::from(busy(class, 0))) + 0.0010 * f64::from(u8::from(busy(class, 1)))
+        });
+        let bid_leg = |candidate: &Candidate| matches!(&candidate.kind, CandidateKind::Joint { legs }
+            if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, .. } | JointLeg::Cancel { .. } | JointLeg::Amend { .. })));
+        assert!(selection.valued.iter().all(|plan| !bid_leg(&plan.candidate)));
+        assert!(selection.omitted.iter().all(|(candidate, _)| !bid_leg(candidate)));
+        // Coverage counts the bid as side 0: no price enumerated there.
+        assert_eq!(selection.coverage.sides[0].prices, 0);
+        assert!(legs(&selection).iter().all(|leg| matches!(leg, JointLeg::Post { side: -1, .. })));
+    }
+
+    /// The refinement's comparison points: every staged plan after the
+    /// baseline paired with the baseline's law, which is the same for all;
+    /// a budget that ends the enumeration keeps the points before it.
+    #[test]
+    fn comparisons_pair_each_plan_with_the_baseline() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let mut work = usize::MAX;
+        let all = decide::comparisons(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
+        assert!(all.search_ended.is_none() && all.omitted.is_empty());
+        assert_eq!(all.points.len() as u64, all.coverage.plans - 1);
+        let baseline = &all.points[0].baseline;
+        assert!(all.points.iter().all(|point| &point.baseline == baseline && point.action != *baseline));
+        for point in &all.points {
+            let mass: f64 = point.action.iter().map(|(_, mass)| mass).sum();
+            assert!((mass - 1.0).abs() < 1e-12);
+        }
+        // One unit short of the whole enumeration's work: it ends at the
+        // last plan, after the baseline.
+        let mut short = usize::MAX - work - 1;
+        let some = decide::comparisons(&cut, &law, &|_, _| Ok(()), &mut short).unwrap();
+        assert!(some.search_ended.is_some());
+        assert!(some.points.len() < all.points.len() && !some.points.is_empty());
+        assert!(some.points.iter().zip(&all.points).all(|(a, b)| a.action == b.action));
+    }
+
+    /// §6.1 request quota: a window admitting one more Post this second
+    /// bounds the live decision (no two-Post plan is staged, a one-sided
+    /// Post is), while the release's exposure, read by later cuts with
+    /// their own windows, is not bounded by it. A cut whose windows cannot
+    /// be read makes the live decision Unknown, never one that ignores them.
+    #[test]
+    fn request_windows_bound_only_what_is_sent_now() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        cut.request_windows = Ok(vec![RequestWindow {
+            state: crate::request_budget::WindowState {
+                dimension: "orders".into(), window_ms: 1_000, capacity: 10, remaining: 1, in_flight: 0, to_reset_ms: 400,
+            },
+            costs: [1, 1, 1],
+        }]);
+        let two_posts = |candidate: &Candidate| candidate.plan.commands.len() == 2;
+        let selection = decide_at(&cut, 1, 4, f64::MAX, &|class, _| match working(class) {
+            [true, true] => 0.00395,
+            [true, false] => 0.00190,
+            [false, true] => 0.00105,
+            [false, false] => 0.0,
+        });
+        assert!(selection.valued.iter().all(|plan| !two_posts(&plan.candidate)));
+        assert!(selection.omitted.iter().any(|(candidate, _)| two_posts(candidate)));
+        assert!(selection.coverage.quota_refused > 0 && selection.coverage.quota_refused <= selection.coverage.refused);
+        // The quota leaves the bid alone, the best one-sided plan.
+        assert_eq!(legs(&selection).len(), 1);
+        assert!(matches!(legs(&selection)[0], JointLeg::Post { side: 1, .. }));
+        // The exposure keeps the pairs: their states are there for later cuts.
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let mut work = usize::MAX;
+        let states = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
+        assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
+        // Unreadable windows: the live decision is Unknown.
+        cut.request_windows = Err("no server-counter baseline".into());
+        let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
+        let mut work = usize::MAX;
+        let unknown = decide::decide(&cut, &law, &table, &|_, _| Ok(()), true, &mut work).unwrap_err();
+        assert!(unknown.starts_with("Unknown: request windows unavailable"), "{unknown}");
+        // The release's own-cut decision sends nothing: unreadable windows
+        // neither fail it nor bound it.
+        let mut work = usize::MAX;
+        let release_cut = decide::decide(&cut, &law, &table, &|_, _| Ok(()), false, &mut work).unwrap();
+        assert_eq!(release_cut.coverage.quota_refused, 0);
+        assert!(release_cut.valued.iter().any(|plan| plan.candidate.plan.commands.len() == 2));
+    }
+
+    /// A `legal` check that runs out of the decision's resources ends the
+    /// search like any other charge (search_ended, the plans valued before
+    /// it kept); it is no refusal of the plan.
+    #[test]
+    fn legal_exhaustion_ends_the_search() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref() };
+        let constraints = constraints();
+        let law = DecisionLaw {
+            phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            constraints: &constraints,
+        };
+        let table = release(&cut, &law, &laws, &constraints, 4, f64::MAX, &|_, _| 0.0);
+        // The third check exhausts the resources.
+        let checks = std::cell::Cell::new(0);
+        let legal = |_: &Candidate, _: &mut dyn crate::control::inventory::SolverWork| -> Result<()> {
+            checks.set(checks.get() + 1);
+            if checks.get() == 3 { Err("solver resource exhausted: send-boundary check".into()) } else { Ok(()) }
+        };
+        let mut work = usize::MAX;
+        let selection = decide::decide(&cut, &law, &table, &legal, true, &mut work).unwrap();
+        assert!(selection.search_ended.as_deref().is_some_and(|reason| reason.contains("send-boundary")));
+        assert_eq!(selection.coverage.refused, 0);
+        assert_eq!(selection.valued.len(), 3);
+    }
+
+    /// §6.2 refresh evidence on the decision side: under an unchanged law
+    /// every candidate's B is the decision's and nothing moves; under a law
+    /// where commands stay in flight (no answer on sending) a bid Post's
+    /// continuation moves from .0019 (working) to .0010 (in flight), so
+    /// other_change = |(.0010 − .0019) − 0| = .0009 and the weight distance
+    /// is the new stage's; a new law reaching states outside the published
+    /// rows, or a budget that ends the enumeration, gives None.
+    #[test]
+    fn refresh_candidates_bound_the_change() {
+        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
+        let cut = cut(&venue, 0, Vec::new());
+        let constraints = constraints();
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid };
+        let answered_laws = answered();
+        let answered_phases = CommandPhases { laws: answered_laws.each_ref() };
+        let old = DecisionLaw { phases: &answered_phases, condition: 0, domain, constraints: &constraints };
+        let flight_laws: [crate::Result<PhaseLaw>; 3] = std::array::from_fn(|_| Ok(PhaseLaw {
+            immediate: [0.0; 3],
+            phases: vec![crate::control::kernel::phases::Phase { answer: [1.0, 0.0, 0.0], advance: 0.0 }],
+            breakpoints: Vec::new(),
+        }));
+        let flight_phases = CommandPhases { laws: flight_laws.each_ref() };
+        let new = DecisionLaw { phases: &flight_phases, condition: 0, domain, constraints: &constraints };
+        // Continuation per side: a working bid .0019, a bid Post in flight
+        // .0010; an ask working or in flight .00105.
+        let value = |class: &ClassKey, _: bool| {
+            let bid = if class.duties[0].working { 0.0019 } else if class.duties[0].in_flight.is_some() { 0.0010 } else { 0.0 };
+            let ask = if class.duties[1].working || class.duties[1].in_flight.is_some() { 0.00105 } else { 0.0 };
+            bid + ask
+        };
+        let table = release_over(&cut, &[&old, &new], &answered_laws, &constraints, 4, f64::MAX, &value);
+        // Unchanged law: B as decided, nothing moves.
+        let mut work = usize::MAX;
+        let same = decide::refresh_candidates(&cut, &old, &old, &table, &|_, _| Ok(()), &mut work).unwrap().unwrap();
+        let mut work = usize::MAX;
+        let decided = decide::decide(&cut, &old, &table, &|_, _| Ok(()), false, &mut work).unwrap();
+        assert_eq!(same.len(), decided.valued.len() - 1);
+        for (candidate, plan) in same.iter().zip(&decided.valued[1..]) {
+            assert!((candidate.b - plan.bound()).abs() < 1e-15);
+            assert!(candidate.other_change < 1e-15 && candidate.error_change < 1e-15);
+        }
+        // Commands left in flight: the bid alone moves by .0009.
+        let mut work = usize::MAX;
+        let moved = decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut work).unwrap().unwrap();
+        let bid = decided.valued[1..].iter().position(|plan| matches!(&plan.candidate.kind,
+            CandidateKind::Joint { legs } if matches!(legs.as_slice(), [JointLeg::Post { side: 1, .. }]))).unwrap();
+        assert!((moved[bid].other_change - 0.0009).abs() < 1e-12, "{}", moved[bid].other_change);
+        assert!((moved[bid].weight_distance - 2.0).abs() < 1e-12);
+        // Rows the published table lacks: unbounded.
+        let narrow = release(&cut, &old, &answered_laws, &constraints, 4, f64::MAX, &value);
+        let mut work = usize::MAX;
+        assert!(decide::refresh_candidates(&cut, &old, &new, &narrow, &|_, _| Ok(()), &mut work).unwrap().is_none());
+        // A budget one unit short of the whole: unbounded, never partial.
+        let mut probe = usize::MAX;
+        decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut probe).unwrap().unwrap();
+        let mut short = usize::MAX - probe - 1;
+        assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut short).unwrap().is_none());
+    }
+
+    /// #785 review B1: a plan the published law cannot value but the new
+    /// one can is a new opportunity no candidate stands for: the published
+    /// Amend law is Unknown, the new one answers on sending, so every Amend
+    /// of the working bid is Unknown under the published law and valued
+    /// under the new: unbounded (None), never a candidate set without the
+    /// Amends. Different condition leaves are unbounded too (F2).
+    #[test]
+    fn refresh_candidates_new_opportunity_is_unbounded() {
+        let venue = venue(101, 104, &[(101, 4), (104, 4)]);
+        let cut = cut(&venue, 0, vec![resting(5, 1, 101, 1, 0)]);
+        let constraints = constraints();
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid };
+        let mut published_laws = answered();
+        published_laws[2] = Err("Unknown: no Amend answer law in the published model".into());
+        let published_phases = CommandPhases { laws: published_laws.each_ref() };
+        let old = DecisionLaw { phases: &published_phases, condition: 0, domain, constraints: &constraints };
+        let new_laws = answered();
+        let new_phases = CommandPhases { laws: new_laws.each_ref() };
+        let new = DecisionLaw { phases: &new_phases, condition: 0, domain, constraints: &constraints };
+        let value = |class: &ClassKey, _: bool| if class.duties[0].working { 0.0020 } else { 0.0 };
+        let table = release_over(&cut, &[&old, &new], &new_laws, &constraints, 4, f64::MAX, &value);
+        // The published decision omits the Amends as Unknown.
+        let mut work = usize::MAX;
+        let decided = decide::decide(&cut, &old, &table, &|_, _| Ok(()), false, &mut work).unwrap();
+        assert!(decided.omitted.iter().any(|(candidate, reason)| reason.starts_with("Unknown")
+            && matches!(&candidate.kind, CandidateKind::Joint { legs } if legs.iter().any(|leg| matches!(leg, JointLeg::Amend { .. })))));
+        let mut work = usize::MAX;
+        assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut work).unwrap().is_none());
+        // With the Amend law in both, the change is bounded.
+        let mut work = usize::MAX;
+        assert!(decide::refresh_candidates(&cut, &new, &new, &table, &|_, _| Ok(()), &mut work).unwrap().is_some());
+        // Another condition leaf under the new law: unbounded.
+        let elsewhere = DecisionLaw { condition: 1, ..new };
+        let mut work = usize::MAX;
+        assert!(decide::refresh_candidates(&cut, &new, &elsewhere, &table, &|_, _| Ok(()), &mut work).unwrap().is_none());
     }
 }

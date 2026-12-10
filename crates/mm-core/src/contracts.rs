@@ -62,7 +62,13 @@ pub struct Contract {
     /// (`Contract::initial_margin_rate`), never configured separately.
     pub account_policy: AccountPolicy,
     pub maintenance: Vec<crate::risk::Bracket>,
-    /// Conservative account/rule supplied exit + fee reserve per notional.
+    /// Exit and fee reserve per notional, numerator/denominator. Owner
+    /// authorization: the account owner's live policy file sets it
+    /// (`exit_reserve_numerator`/`exit_reserve_denominator`, required by
+    /// `deploy/bin/mm-mkconfig.py` and carried by `mm-mkpolicy.py`; see
+    /// `deploy/README.md`), never a code default. Core adds it to every
+    /// margin requirement (`required_margin`) and to the isolated position's
+    /// maintenance check.
     pub exit_reserve_numerator: i128,
     pub exit_reserve_denominator: i128,
     /// 版本化费率表，绑定产品/账户、来源、有效期与费用舍入。
