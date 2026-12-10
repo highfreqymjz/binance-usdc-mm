@@ -351,6 +351,23 @@ impl ConditionLeaves {
         Ok(partition)
     }
 
+    /// The same stays cut into another partition's boxes (test support: a
+    /// solve stand-in that refines without the evidence).
+    #[cfg(test)]
+    pub(crate) fn with_partition(&self, law: &Parameters, partition: &ConditionPartition, work: &mut dyn SolverWork) -> Result<Self> {
+        partition.validate(law.channels.len())?;
+        let mut leaves = Self {
+            leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
+                lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
+                upper: leaf.upper.iter().map(|bound| bound.unwrap_or(f64::INFINITY)).collect(),
+                points: Vec::new(),
+            }).collect(),
+            stays: self.stays.clone(),
+        };
+        leaves.segment(law, work)?;
+        Ok(leaves)
+    }
+
     /// One coarse leaf covering every intensity.
     #[cfg(test)]
     pub(crate) fn coarse(law: &Parameters, stays: Vec<ConditionStay>) -> Result<Self> {
