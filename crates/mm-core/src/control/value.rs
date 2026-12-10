@@ -24,7 +24,7 @@
 //! is marked unavailable; every other state's successors are available,
 //! so the available states form a closed subsystem.
 
-use super::inventory::{SolverWork, reserve_solver_items, solver_resource_exhausted};
+use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{JointRows, RowStatus};
 use crate::Result;
 
@@ -768,15 +768,17 @@ pub(super) fn propagate_compact(
     let mut lazy: Option<Propagation> = None;
     let mut compared = false;
     loop {
+        let refused = work.refusals();
         let alternating = match primary.step(sub, strip, work) {
             Ok(alternating) => alternating,
-            Err(reason) if solver_resource_exhausted(&reason) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(reason) => return Err(reason),
         };
         if let Some(candidate) = &mut lazy {
+            let refused = work.refusals();
             match candidate.step(sub, strip, work) {
                 Ok(_) => {}
-                Err(reason) if solver_resource_exhausted(&reason) => break,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             }
             if candidate.complete() && (!primary.complete() || candidate.work < primary.work) {
@@ -793,9 +795,10 @@ pub(super) fn propagate_compact(
                 // Race complete certified solves at equal sparse-work rounds.
                 // Actual steps include every column and time node. No short
                 // tail probe is used to predict the winning kernel.
+                let refused = work.refusals();
                 match reserve_solver_items::<f64>(work, items) {
                     Ok(()) => lazy = Some(Propagation::new(strip, sub, lazy_rate, &increments, &centered_terminal, terminal_center_error)?),
-                    Err(reason) if solver_resource_exhausted(&reason) => {}
+                    Err(_) if work.refused_since(refused) => work.recovered(),
                     Err(reason) => return Err(reason),
                 }
             }
@@ -888,9 +891,10 @@ pub(crate) fn occupancy(
         if left <= EPS * total {
             return Ok(Occupancy { occupancy: occupied, law, complete: true, occupancy_error: tail.m1_upper() / uniform * total, law_error: left, used });
         }
+        let refused = work.refusals();
         let stop = used.saturating_add(step) > limit || match work.charge(step) {
             Ok(()) => false,
-            Err(reason) if solver_resource_exhausted(&reason) => true,
+            Err(_) if work.refused_since(refused) => { work.recovered(); true },
             Err(reason) => return Err(reason),
         };
         if stop {
@@ -1338,7 +1342,7 @@ pub(super) mod tests {
     fn alternating_kernel_with_a_huge_mean_completes() {
         let rate = 1e6;
         let rows = chain(2, &[(0, 1, rate), (1, 0, rate)], &[1.0, 0.0]);
-        let mut work = 10_000usize;
+        let mut work = crate::control::inventory::WorkUnits::new(10_000);
         let values = evaluate(&segment(&rows, &[0.0, 0.0], &[0.0, 10.0], 1e-9), &mut work).unwrap();
         let node = &values.nodes[1];
         // d = V₀ − V₁ → 1/(2·rate) (the transient e^{−2·10⁷} is gone).
@@ -1369,7 +1373,7 @@ pub(super) mod tests {
     #[test]
     fn unfinished_budget_still_admits_a_positive_b() {
         let rows = chain(3, &[(0, 1, 1.0), (0, 2, 1.0), (1, 0, 1.0), (1, 2, 1.0), (2, 0, 1.0), (2, 1, 1.0)], &[0.0, 10.0, 0.0]);
-        let mut work = 45usize;
+        let mut work = crate::control::inventory::WorkUnits::new(45);
         let values = evaluate(&segment(&rows, &[0.0; 3], &[1.0], 1e-9), &mut work).unwrap();
         let node = &values.nodes[0];
         assert!(node.span_error > 1e-9, "the budget did not stop the solve");

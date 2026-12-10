@@ -170,6 +170,8 @@ pub(crate) struct PublishedPiece {
     pub interpolation_error: f64,
     /// Span bound of the reward enclosures' effect anywhere in the piece.
     pub enclosure: f64,
+    /// The piece's own reward term of that enclosure.
+    pub reward: EnclosureTerm,
     /// Sparse work its value solve took (the cap of its forward dual).
     pub solve_work: usize,
 }
@@ -189,6 +191,9 @@ pub(crate) struct PublishedValue {
     /// The reference proposals' weights on the final evaluation (§5.3),
     /// when they were computed.
     pub proposal_weights: Option<ProposalWeights>,
+    /// The disposal's reward term of the enclosure the ordinary terminal
+    /// carries from T_g.
+    pub disposal_reward: Option<EnclosureTerm>,
     /// The ordinary terminal G at T (§6.2 refresh defect base).
     switched: Terminal,
     /// The calendar and prices the release solved with: the Funding
@@ -308,6 +313,7 @@ impl PublishedValue {
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
             proposal_weights: self.proposal_weights,
+            disposal_reward: self.disposal_reward,
             condition_partition: condition_partition.clone(),
             command_phases,
             reference: self.bands.first()
@@ -331,6 +337,7 @@ impl PublishedValue {
                 }).collect(),
                 interpolation_error: piece.interpolation_error,
                 enclosure: piece.enclosure,
+                reward: piece.reward,
                 reduction: piece.values.reduction.clone(),
                 solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
             }).collect(),
@@ -369,6 +376,8 @@ pub struct ReleasedTable {
     pub(crate) improvements: usize,
     /// How the release's reference proposals were weighed (§5.3).
     pub(crate) proposal_weights: Option<ProposalWeights>,
+    /// The disposal's reward term of the enclosure carried from T_g.
+    pub(crate) disposal_reward: Option<EnclosureTerm>,
     /// The proved reference policy in force from the release's start (its
     /// first band): where the next release of the same model starts
     /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
@@ -402,6 +411,8 @@ pub(crate) struct ReleasedPiece {
     pub nodes: Vec<ReleasedNode>,
     pub interpolation_error: f64,
     pub enclosure: f64,
+    /// The piece's own reward term of `enclosure` (A5 diagnostic).
+    pub reward: EnclosureTerm,
     /// The verified fast–slow reduction of the piece's solve (§5.0): its
     /// fast/slow rows, nonzeros before/after, structural bound and work
     /// estimates, or why it was solved unreduced.
@@ -444,6 +455,25 @@ pub struct ReductionSummary {
 impl ReleasedTable {
     /// How the release's reference proposals were weighed (§5.3): for the
     /// run log and status (A4). None when they were never computed.
+    /// The reward terms of the release's enclosures, for the run log and
+    /// status (A5 diagnostic): each piece's own (its row named by its
+    /// leaf's class) and the disposal's. Read-only; the solve is unchanged.
+    pub fn enclosure_sources(&self) -> Vec<EnclosureSource> {
+        let pieces = self.pieces.iter().map(|piece| EnclosureSource {
+            disposal: false,
+            piece_start_ns: Some(piece.start_ns),
+            piece_end_ns: Some(piece.end_ns),
+            class: piece.reward.row.and_then(|row| self.leaves.get(usize::try_from(row).ok()?))
+                .map(|leaf| format!("{:?}", leaf.class)),
+            term: piece.reward,
+            enclosure: Some(piece.enclosure),
+        });
+        let disposal = self.disposal_reward.map(|term| EnclosureSource {
+            disposal: true, piece_start_ns: None, piece_end_ns: None, class: None, term, enclosure: None,
+        });
+        pieces.chain(disposal).collect()
+    }
+
     pub fn proposal_weights(&self) -> Option<&ProposalWeights> {
         self.proposal_weights.as_ref()
     }
@@ -625,6 +655,26 @@ impl ReleasedTable {
         }).collect())
     }
 
+    /// Whether every state of `states` reads an available row of this
+    /// table at `at_ns` (the refresh's coverage, §6.2): a state outside
+    /// the rows, on an unavailable row or a time outside the table is not
+    /// covered.
+    pub(crate) fn covers(&self, at_ns: u64, states: &[(ModelState, f64)]) -> Result<bool> {
+        let reader = match self.reader(at_ns) {
+            Ok(reader) => reader,
+            Err(reason) if reason.starts_with("Unknown") => return Ok(false),
+            Err(reason) => return Err(reason),
+        };
+        for (state, _) in states {
+            match reader.read(std::slice::from_ref(&(*state, 1.0))) {
+                Ok(_) => {}
+                Err(reason) if reason.starts_with("Unknown") => return Ok(false),
+                Err(reason) => return Err(reason),
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
         let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
         let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
@@ -684,9 +734,73 @@ impl ReleasedReader<'_> {
     }
 }
 
-fn reward_half(rows: &JointRows, available: &[bool]) -> f64 {
-    (0..rows.len()).filter(|&i| available[i] && rows.status[i] == RowStatus::Built)
-        .map(|i| rows.reward[i].width() / 2.0).filter(|w| w.is_finite()).fold(0.0, f64::max)
+/// The largest half-width of the available built rows' reward intervals,
+/// and the row that has it (first on ties), in the one pass that finds it.
+fn reward_half(rows: &JointRows, available: &[bool]) -> RewardHalf {
+    let mut largest = RewardHalf::default();
+    for i in (0..rows.len()).filter(|&i| available[i] && rows.status[i] == RowStatus::Built) {
+        let half = rows.reward[i].width() / 2.0;
+        if half.is_finite() && half > largest.half {
+            largest = RewardHalf { half, row: Some(i), lower: rows.reward[i].lower, upper: rows.reward[i].upper };
+        }
+    }
+    largest
+}
+
+/// `reward_half`: the half-width and the row (with its reward interval)
+/// that bounds a reward enclosure.
+#[derive(Clone, Copy, Debug, Default)]
+struct RewardHalf {
+    half: f64,
+    row: Option<usize>,
+    lower: f64,
+    upper: f64,
+}
+
+impl RewardHalf {
+    /// The released record of this term: `contribution` = 2 · `multiplier`
+    /// · half, `multiplier` the piece's seconds or the disposal's
+    /// transience factor over its departure rate.
+    fn term(self, multiplier: f64) -> EnclosureTerm {
+        EnclosureTerm {
+            row: self.row.map(|row| row as u64),
+            reward_lower: self.row.map(|_| self.lower),
+            reward_upper: self.row.map(|_| self.upper),
+            half_width: self.half,
+            multiplier,
+            contribution: 2.0 * multiplier * self.half,
+        }
+    }
+}
+
+/// The reward term of an enclosure (A5 diagnostic, read-only): the row
+/// whose reward interval has the largest half-width among the rows the
+/// term covers, that interval, the half-width, its multiplier and its
+/// contribution 2 · multiplier · half-width to the enclosure (USDC).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnclosureTerm {
+    pub row: Option<u64>,
+    pub reward_lower: Option<f64>,
+    pub reward_upper: Option<f64>,
+    pub half_width: f64,
+    pub multiplier: f64,
+    pub contribution: f64,
+}
+
+/// One enclosure source of a release, for the run log and status
+/// (`ReleasedTable::enclosure_sources`): a piece's own reward term (its
+/// rows are the released leaves, `class` names the row's leaf) or the
+/// disposal's (its rows are the disposal strip's, not released).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EnclosureSource {
+    pub disposal: bool,
+    pub piece_start_ns: Option<u64>,
+    pub piece_end_ns: Option<u64>,
+    pub class: Option<String>,
+    pub term: EnclosureTerm,
+    /// The piece's whole enclosure (the carried terminal part included).
+    pub enclosure: Option<f64>,
 }
 
 fn points(representatives: &Representatives) -> Vec<Vec<(ModelState, f64)>> {
@@ -749,7 +863,8 @@ fn propagate(
         let piece_start = boundaries.get(index).map_or(start_ns, |settlement| settlement.at_ns.max(start_ns));
         let seconds = (piece_end - piece_start) as f64 / 1e9;
         if seconds > 0.0 {
-            let enclosure = terminal.enclosure + 2.0 * seconds * reward_half(interval_rows, &terminal.available);
+            let reward = reward_half(interval_rows, &terminal.available).term(seconds);
+            let enclosure = terminal.enclosure + reward.contribution;
             let share = tail_budget * seconds / total_seconds;
             let budget = terminal.span_error + share;
             let nodes: Vec<f64> = match interpolation_budget {
@@ -785,7 +900,7 @@ fn propagate(
                 let error = interpolation_span_error(rows, &finite, spacing, &values.available)?;
                 debug_assert!(error <= interpolation * (1.0 + 1e-9) || spacing == seconds);
                 let solve_work = remaining.saturating_sub(work.remaining());
-                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, solve_work });
+                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, reward, solve_work });
             }
             terminal = next;
         }
@@ -819,6 +934,8 @@ fn closed(rows: &JointRows, available: &[bool]) -> Vec<bool> {
 struct Disposal {
     representatives: Representatives,
     at_operating_end: Terminal,
+    /// The disposal rows' reward term of its enclosure.
+    reward: EnclosureTerm,
 }
 
 /// The remaining seconds of a strip (start, end], positive and finite, or
@@ -847,13 +964,14 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     let departure = (0..rows.len()).filter(|&i| g.available[i] && !settled_rows[i])
         .map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
     let half = reward_half(&rows, &g.available);
-    let enclosure = if departure > 0.0 { 2.0 * half / departure * factor } else { 0.0 };
+    let reward = half.term(if departure > 0.0 { factor / departure } else { 0.0 });
+    let enclosure = reward.contribution;
     let at_cutoff = Terminal { values: g.values, available: g.available, span_error: g.span_error, enclosure };
     let (at_operating_end, _) = propagate(
         &rows, &representatives, at_cutoff, inputs.operating_end_ns, inputs.cutoff_ns, inputs.funding,
         inputs.contract, constraints, budget / 2.0, None, work,
     )?;
-    Ok(Disposal { representatives, at_operating_end })
+    Ok(Disposal { representatives, at_operating_end, reward })
 }
 
 /// The switch jump at T from `ordinary` into the disposal values: its
@@ -1642,10 +1760,19 @@ pub(crate) struct RefreshCandidate {
 }
 
 impl RefreshEvidence {
-    /// Whether the change can alter a decision: a candidate whose action
-    /// difference may move across zero, or two whose order may swap. B
-    /// moves by at most ‖w'_a − w'_0‖₁·change/2 + other_change (A) plus
-    /// error_change (ε).
+    /// Whether the change can alter the decision (§6.2: no opportunity is
+    /// ignored because the current winner is stable). The decision takes
+    /// the largest positive B among the plans the live checks admit (a
+    /// subset of these candidates: the refresh admits every plan, the live
+    /// decision also passes its risk, quote and request-window gates).
+    /// Each B moves by at most its shift s = ‖w'_a − w'_0‖₁·change/2 +
+    /// other_change (A) + error_change (ε). It may change when:
+    /// - a candidate's B may change sign, |B| ≤ s;
+    /// - two candidates that may both be positive (B + s > 0) may swap,
+    ///   |B₁ − B₂| ≤ s₁ + s₂.
+    ///
+    /// Otherwise the largest positive B of every admitted subset is the
+    /// same plan. Two candidates certainly negative may swap freely.
     pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
         let shift = |candidate: &RefreshCandidate| {
             (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change + candidate.error_change)
@@ -1653,7 +1780,9 @@ impl RefreshEvidence {
         };
         candidates.iter().any(|candidate| candidate.b.abs() <= shift(candidate))
             || candidates.iter().enumerate().any(|(i, first)| {
-                candidates[i + 1..].iter().any(|second| (first.b - second.b).abs() <= shift(first) + shift(second))
+                first.b + shift(first) > 0.0 && candidates[i + 1..].iter().any(|second| {
+                    second.b + shift(second) > 0.0 && (first.b - second.b).abs() <= shift(first) + shift(second)
+                })
             })
     }
 }
@@ -1864,12 +1993,13 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         // The disposal is kept while every switched point has its row:
         // its values are then those the proved bands were compared on.
         // The check is charged to the release's work like any other step.
+        let refused = work.refusals();
         let reusable = match disposal_in {
             Some(disposal) => match Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)
                 .and_then(|switch| switch.successors(&disposal.representatives, tick))
             {
                 Ok(_) => Some(disposal),
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Err(reason),
+                Err(reason) if work.refused_since(refused) => return Err(reason),
                 Err(_) => None,
             },
             None => None,
@@ -1899,9 +2029,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         }
         // Merges are judged against the values after the last accepted
         // split (the first solve until one is): no drift by small steps.
+        let refused = work.refusals();
         let mut anchor = match comparison_differences(inputs, evaluated, work) {
             Ok(anchor) => anchor,
-            Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(false),
+            Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(false) },
             Err(reason) => return Err(reason),
         };
         // Rejected proposals may spend at most one complete solve, as
@@ -1923,15 +2054,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     values: &node.values, available, value_span_error: node.span_error, seconds,
                     comparisons: inputs.comparisons, occupation_budget,
                 };
+                let refused = work.refusals();
                 match super::kernel::refine::propose(&mut representatives, &residual, work) {
                     Ok(report) => report,
-                    Err(reason) if reason.starts_with("Unknown") || super::inventory::solver_resource_exhausted(&reason) => break,
+                    Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => { work.recovered(); break },
                     Err(reason) => return Err(reason),
                 }
             };
+            let refused = work.refusals();
             let before = match comparison_differences(inputs, evaluated, work) {
                 Ok(before) => before,
-                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => break,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             };
             let mut accepted = false;
@@ -1950,9 +2083,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 }
                 // The disposal is reused while every switched point keeps
                 // its row (`evaluate_bands`): only the ordinary rows change.
+                let refused = work.refusals();
                 let (next_disposal, next) = match evaluate_bands(refined, ranges, Some(&*disposal), work) {
                     Ok(next) => next,
-                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
+                    Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(changed) },
                     Err(reason) if reason.starts_with("Unknown") => {
                         // This proposal's rows have an unknown; others may not.
                         rejected_spent = rejected_spent.saturating_add(remaining.saturating_sub(work.remaining()));
@@ -1960,9 +2094,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     }
                     Err(reason) => return Err(reason),
                 };
+                let refused = work.refusals();
                 let after = match comparison_differences(inputs, &next, work) {
                     Ok(after) => after,
-                    Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Ok(changed),
+                    Err(_) if work.refused_since(refused) => { work.recovered(); return Ok(changed) },
                     Err(reason) => return Err(reason),
                 };
                 let reference = if split { &before } else { &anchor };
@@ -2006,6 +2141,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             // by the full re-evaluation against the incumbent.
             let Some(band) = paired.iter().position(|tried| !tried) else { break };
             paired[band] = true;
+            let refused = work.refusals();
             let attempt = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
                 let occupancy = weights(inputs, &evaluated, band, work)?;
                 let (exits, outside) = improved(inputs, band, &evaluated, occupancy, Stage::Inventory, false, work)?;
@@ -2040,16 +2176,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     paired = vec![false; ranges.len()];
                 }
                 Ok(None) => {}
-                Err(error) if super::inventory::solver_resource_exhausted(&error) || error.starts_with("Unknown") => break,
+                Err(error) if work.refused_since(refused) || error.starts_with("Unknown") => { work.recovered(); break },
                 Err(error) => return Err(error),
             }
             continue;
         };
+        let refused = work.refusals();
         let (proposal, outside) = match weights(inputs, &evaluated, band, work)
             .and_then(|occupancy| improved(inputs, band, &evaluated, occupancy, stage, true, work))
         {
             Ok(proposal) => proposal,
-            Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(error) => return Err(error),
         };
         if !outside.is_empty() {
@@ -2066,9 +2203,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                     extended.add_exposure(state, flux, tick)?;
                 }
             }
+            let refused = work.refusals();
             match evaluate_bands(extended, &ranges, None, work) {
                 Ok(next) => (disposal, evaluated) = next,
-                Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
+                Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(error) => return Err(error),
             }
             refine_economics(&mut disposal, &mut evaluated, &ranges, work)?;
@@ -2084,6 +2222,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         // π' is compared on the same integration points: every leaf keeps
         // the points π gave it, so the rows differ only by the reactions.
         let mut proposed_representatives = frozen(&evaluated.representatives);
+        let refused = work.refusals();
         let step = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
             let proposed_rows = build_rows(&mut proposed_representatives, inputs.law, &proposal, inputs.economics, None, work)?;
             let (start, end, policy) = ranges[band].clone();
@@ -2128,7 +2267,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 settled_bands[band] = false;
             }
             Ok(None) => settled_bands[band] = true,
-            Err(error) if super::inventory::solver_resource_exhausted(&error) => break,
+            Err(_) if work.refused_since(refused) => { work.recovered(); break },
             Err(error) => return Err(error),
         }
     }
@@ -2139,6 +2278,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         operating_end_ns: inputs.operating_end_ns,
         improvements,
         proposal_weights: evaluated.weights.get().map(|weights| ProposalWeights::of(weights)),
+        disposal_reward: Some(disposal.reward),
         switched: evaluated.switched,
         funding: inputs.funding.iter().copied().filter(|settlement| settlement.at_ns > inputs.now_ns && settlement.at_ns <= inputs.cutoff_ns).collect(),
         constraints: inputs.economics.constraints.clone(),
@@ -2149,6 +2289,25 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refresh re-solves when the decision of any admitted subset may
+    /// change: a candidate may change sign, or two that may be positive
+    /// may swap. Two certainly negative candidates swapping do not trigger.
+    #[test]
+    fn a_refresh_resolves_only_when_the_decision_may_change() {
+        let evidence = RefreshEvidence { at_ns: 0, value_change: 0.02 };
+        let candidate = |b: f64| RefreshCandidate { b, weight_distance: 1.0, other_change: 0.0, error_change: 0.0 };
+        // shift = 0.01 each.
+        assert!(!evidence.may_change(&[candidate(1.0), candidate(0.5), candidate(-0.5)]));
+        // A positive B near zero may change sign.
+        assert!(evidence.may_change(&[candidate(1.0), candidate(1e-6)]));
+        // Two positive candidates within the shifts of each other may swap,
+        // whether or not they lead (the leader may be refused live).
+        assert!(evidence.may_change(&[candidate(1.0), candidate(0.30), candidate(0.305)]));
+        assert!(evidence.may_change(&[candidate(1.0), candidate(0.985)]));
+        // Two certainly negative candidates swap freely.
+        assert!(!evidence.may_change(&[candidate(-0.50), candidate(-0.505)]));
+    }
     use crate::control::kernel::generator::{ClassKey, Leaf};
     use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
@@ -2172,7 +2331,7 @@ mod tests {
         Evaluated {
             representatives,
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
-            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, solve_work: 0 }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0 }],
             weights: std::cell::OnceCell::new(),
             switched: Terminal { values: terminal.clone(), available: vec![true; terminal.len()], span_error: 0.0, enclosure: 0.0 },
         }

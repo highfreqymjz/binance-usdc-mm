@@ -110,6 +110,10 @@ pub struct Status {
     /// bands, bands that fell back to the conditional point law, largest
     /// occupancy error (seconds × probability). None: not computed.
     pub release_proposal_weights: Option<mm_core::control::ProposalWeights>,
+    /// The reward terms of the installed release's enclosures (A5
+    /// diagnostic): each piece's own row of largest reward half-width, and
+    /// the disposal's, with their contributions.
+    pub release_enclosure: Vec<mm_core::control::EnclosureSource>,
     pub learning: Option<host::LearningStatus>,
 }
 
@@ -184,6 +188,8 @@ pub struct Lifecycle {
     /// stopped units, their wall and CPU time): each newer pass is recorded
     /// once, by the difference.
     solves_recorded: Option<(u64, u64, u64, u64)>,
+    /// The release refresh counts (by `RefreshOutcome`) last recorded.
+    refreshes_recorded: Option<std::collections::BTreeMap<String, u64>>,
     /// The fill forecast counts last recorded in the run log.
     forecasts_recorded: Option<learner::ForecastCounts>,
     /// The journal encoding of the control snapshot in force, kept from
@@ -327,6 +333,7 @@ impl Lifecycle {
                 timings: Timings::default(),
                 release_reduction: None,
                 release_proposal_weights: None,
+                release_enclosure: Vec::new(),
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
             writer: StatusWriter::open(state_dir)?,
@@ -337,6 +344,7 @@ impl Lifecycle {
             reduction_of: None,
             solves_recorded: None,
             forecasts_recorded: None,
+            refreshes_recorded: None,
             control_encoding: None,
         })
     }
@@ -507,6 +515,30 @@ impl Lifecycle {
                     }
                     Some(_) => {}
                     None => self.solves_recorded = Some(totals),
+                }
+                // How each solve refreshed the release in force (§6.2,
+                // `RefreshOutcome`): one record per outcome whose count grew
+                // since the last record, named in the detail (an enum name)
+                // with the number of passes. The host's report carries the
+                // counts, so a pass is recorded once whenever it is seen.
+                let refreshes = &learning.status().release_refreshes;
+                match &self.refreshes_recorded {
+                    Some(seen) if seen != refreshes => {
+                        for (outcome, count) in refreshes {
+                            let passes = count.saturating_sub(seen.get(outcome).copied().unwrap_or(0));
+                            if passes > 0 {
+                                notes.push(Note {
+                                    phase: self.status.phase,
+                                    detail: format!("release refresh {outcome}"),
+                                    model_sha256: None,
+                                    values: vec![("release_refresh_passes", i128::from(passes))],
+                                });
+                            }
+                        }
+                        self.refreshes_recorded = Some(refreshes.clone());
+                    }
+                    Some(_) => {}
+                    None => self.refreshes_recorded = Some(refreshes.clone()),
                 }
                 // The fill forecasts of decision labels since the last
                 // record (#754): orders forecast and Unknown by cause, as
@@ -954,6 +986,7 @@ impl Lifecycle {
             let table = state.control.as_ref().and_then(|control| control.active_continuation().released.as_ref());
             self.status.release_reduction = table.map(|table| table.reduction_summary());
             self.status.release_proposal_weights = table.and_then(|table| table.proposal_weights().copied());
+            self.status.release_enclosure = table.map(|table| table.enclosure_sources()).unwrap_or_default();
             self.reduction_of = installed;
         }
         if let Some(control) = &state.control {

@@ -595,7 +595,7 @@ mod tests {
             &[&[], &[(2, 1.0)], &[(1, 1.0)], &[(0, 1.0), (1, 1.0)], &[(0, 1.0)]],
             &[0.0, -1.0, -1.0, -1.0, -1.0], vec![built(); 5],
         );
-        let value = settle_until_flat(&trapped, &[true, false, false, false, false], 1e-6, None, &mut 10_000usize).unwrap();
+        let value = settle_until_flat(&trapped, &[true, false, false, false, false], 1e-6, None, &mut crate::control::inventory::WorkUnits::new(10_000)).unwrap();
         assert_eq!(value.available, vec![true, false, false, false, true]);
         assert!((value.values[4] + 1.0).abs() <= value.span_error);
     }
