@@ -137,6 +137,9 @@ pub enum Reason {
     CommandSessionAnswered,
     /// No ordinary command connection: its key or its start failed.
     CommandConnectionUnavailable,
+    /// An identity check's answer the Core did not book (the command stays
+    /// for reconciliation).
+    CommandIdentityUnbooked,
     WsHeartbeatTimeout,
     WsClosed,
     WsReadFailed,
