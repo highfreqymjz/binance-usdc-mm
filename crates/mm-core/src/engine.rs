@@ -168,6 +168,27 @@ pub(crate) struct AccountMargin {
     held_atoms: i64,
 }
 
+/// The quantity Core's disposal may reduce (final design §5.2): the
+/// position less every same-side quantity that can still execute (an own
+/// order, resting or in flight, with a command pending or not); an
+/// obligation on the opposite side refuses. `position` is signed and
+/// `obligations` are (side, quantity) with side +1 buys, −1 sells, all in
+/// one unit (Core: quantity atoms; the model's disposal: lots). The one
+/// rule of Core's `exit_reduce` and of the model's `DisposalPolicy`.
+pub(crate) fn disposal_available(
+    position: i64, obligations: impl IntoIterator<Item = (i64, i64)>,
+) -> std::result::Result<i64, &'static str> {
+    let side = -position.signum();
+    let mut available = position.checked_abs().ok_or("position_overflow")?;
+    for (obligation_side, quantity) in obligations {
+        if obligation_side != side {
+            return Err("own_order_on_opposite_side");
+        }
+        available = available.saturating_sub(quantity);
+    }
+    Ok(available)
+}
+
 /// A committed record: its journal sequence and the bytes it appended to
 /// the WAL (frame and payload), for the release's WAL growth (A4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3823,6 +3844,38 @@ impl State {
                     amend,
                 }))
             }).collect::<std::result::Result<Vec<_>, _>>()?,
+            // Protective reductions the Core holds unresolved (A3 #PendingReduce):
+            // unanswered Reduce commands and reduce-only orders still working.
+            reductions: {
+                let mut ids: std::collections::BTreeSet<u64> = self.pending_commands()
+                    .filter(|(_, intent)| matches!(intent.command.action, Action::Reduce { .. }))
+                    .map(|(id, _)| id).collect();
+                let unresolved = ids.clone();
+                ids.extend(self.active_orders().filter(|(_, managed)| managed.reduce_only).map(|(id, _)| *id));
+                ids.into_iter().map(|command_id| {
+                    let intent = self.commands.get(&command_id)
+                        .ok_or("a working reduce-only order has no Core Reduce command")?;
+                    let Action::Reduce { side, lots, limit } = intent.command.action else {
+                        return Err("a reduce-only order's command is not a Reduce");
+                    };
+                    // Whole lots or an error, never a truncation.
+                    let whole = |atoms: i64| if atoms % units.lot == 0 {
+                        Ok(atoms / units.lot)
+                    } else {
+                        Err("a reduction's filled quantity is not whole lots")
+                    };
+                    let booked = self.orders.get(&command_id).map_or(0, |managed| managed.order.filled);
+                    let unbooked = self.unsettled_terminal_ids().contains(&command_id)
+                        .then(|| self.terminal_reports.get(&command_id)).flatten()
+                        .map(|report| whole(report.filled - booked)).transpose()?;
+                    Ok(crate::control::select::PendingReduce {
+                        command_id, side, lots, limit_ticks: limit,
+                        attempted_ns: intent.attempted_ns, sent_ns: intent.sent_ns,
+                        booked_filled_lots: whole(booked)?, unbooked_filled_lots: unbooked,
+                        resolved: !unresolved.contains(&command_id),
+                    })
+                }).collect::<std::result::Result<Vec<_>, _>>()?
+            },
             reachable_inventory_lots: [low / units.lot, high / units.lot],
             own_price_bounds: account.obligations.values().flat_map(|order| {
                 order.prices.iter().map(|price| (order.side as i8, price / units.tick))
@@ -6003,18 +6056,14 @@ impl State {
         }
         let position = self.ledger.position;
         let side = -position.signum();
-        let mut available = position.checked_abs().ok_or("position_overflow")?;
         if self.has_unsettled_terminal_reports() {
             return Err("terminal_execution_unreconciled");
         }
         let obligations = self.execution_obligations().map_err(|_| "execution_obligations_unknown")?;
-        for order in obligations.values() {
-            if order.side != side {
-                return Err("own_order_on_opposite_side");
-            }
-            let reserved = i64::try_from(order.size).map_err(|_| "execution_quantity_overflow")?;
-            available = available.saturating_sub(reserved);
-        }
+        let obligations = obligations.values()
+            .map(|order| Ok((i64::from(order.side), i64::try_from(order.size).map_err(|_| "execution_quantity_overflow")?)))
+            .collect::<std::result::Result<Vec<_>, &'static str>>()?;
+        let available = disposal_available(position, obligations)?;
         crate::control::terminal::reduce_for_available(
             &self.config.contract, side as i8, available, || self.reduce_touch(now, side),
         )
