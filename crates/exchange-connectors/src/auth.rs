@@ -21,6 +21,38 @@ impl Credentials {
         Self::new(key, secret.into_bytes())
     }
 }
+
+/// The key type the ordinary command connection (ws-fapi) signs with
+/// (`network::command::Signing`): a type declaration only; the key itself
+/// comes from the environment the operator provisions and is never read
+/// into a log or a file here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandKey {
+    /// Every request signed with the account's HMAC credentials
+    /// (`{VENUE}_API_KEY`, `{VENUE}_API_SECRET`, as REST).
+    Hmac,
+    /// `session.logon` with an Ed25519 key: `{VENUE}_ED25519_API_KEY` and
+    /// the PKCS#8 DER private key at `{VENUE}_ED25519_PRIVATE_KEY_PATH`.
+    Ed25519,
+}
+
+/// The command connection's signing for `key`, from the environment.
+pub(crate) fn command_signing(venue: crate::Venue, key: CommandKey) -> Result<crate::network::command::Signing> {
+    use crate::network::command::Signing;
+    let prefix = venue.name().to_uppercase();
+    match key {
+        CommandKey::Hmac => Ok(Signing::Hmac(std::sync::Arc::new(Credentials::from_env(venue)?))),
+        CommandKey::Ed25519 => {
+            let api_key = std::env::var(format!("{prefix}_ED25519_API_KEY"))
+                .map_err(|_| "Ed25519 API key environment variable missing")?;
+            let path = std::env::var(format!("{prefix}_ED25519_PRIVATE_KEY_PATH"))
+                .map_err(|_| "Ed25519 private key path environment variable missing")?;
+            let der = std::fs::read(path).map_err(|_| "Ed25519 private key unreadable")?;
+            Signing::ed25519(api_key, der)
+        }
+    }
+}
 pub fn encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {

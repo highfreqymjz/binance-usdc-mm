@@ -106,6 +106,14 @@ enum Mode {
         #[arg(long)]
         seconds: Option<u64>,
     },
+    /// The WebSocket API's own request limits (`rateLimits` of one unsigned
+    /// `session.status` on the command endpoint), for the configuration
+    /// generator. Sends no key material.
+    WsLimits {
+        /// Directory checked for, and receiving, compliance_halt.json.
+        #[arg(long, default_value = ".")]
+        state_dir: std::path::PathBuf,
+    },
     /// Public discovery or authenticated read. Secrets come only from environment variables.
     Query {
         #[arg(value_enum)]
@@ -421,6 +429,24 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             std::thread::sleep(Duration::from_millis((*interval_ms).max(1)));
         },
+        Mode::WsLimits { state_dir } => {
+            exchange_connectors::network::arm(state_dir)?;
+            let requested_ms = now_ms()?;
+            let answer = exchange_connectors::command_link::read_ws_rate_limits(
+                Duration::from_millis(cli.timeout_ms), cli.maximum_bytes,
+            )?;
+            write_json(
+                &mut std::io::stdout().lock(),
+                &serde_json::json!({
+                    "schema": "mm-ws-limits-v1",
+                    "venue": cli.venue, "environment": cli.environment,
+                    "status": answer["status"], "rate_limits": answer["rateLimits"],
+                    // This read's own cost in the WebSocket API weight pool.
+                    "weight_spent": {"handshake": 5, "session.status": 2},
+                    "requested_at_ms": requested_ms, "received_at_ms": now_ms()?,
+                }),
+            )
+        }
         Mode::Query {
             query,
             money_decimals,

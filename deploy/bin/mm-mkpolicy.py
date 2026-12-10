@@ -136,7 +136,7 @@ def operating_from(old, mandate, notes):
     return operating
 
 
-def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, notes=None):
+def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, command_key, notes=None):
     binding, core = config["binding"], config["core"]
     contract = core["contract"]
     if binding["contract"] != contract:
@@ -168,6 +168,7 @@ def policy_from(config, deployment, start_ns, expires_ns, cutoff_ns, notes=None)
         "fee_rounding_scale": contract["fee_schedule"]["rounding_scale"],
         "exit_reserve_numerator": contract["exit_reserve_numerator"],
         "exit_reserve_denominator": contract["exit_reserve_denominator"],
+        "command_key": command_key,
     }
 
 
@@ -179,6 +180,9 @@ def main(argv=None):
     ap.add_argument("--expires-ns", required=True, type=int)
     ap.add_argument("--disposal-cutoff-ns", required=True, type=int)
     ap.add_argument("--account-product-access-confirmed", action="store_true")
+    # The key type the ws-fapi command connection signs with (a type only;
+    # the key itself is provisioned in the instance environment).
+    ap.add_argument("--command-key", required=True, choices=("hmac", "ed25519"))
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     try:
@@ -193,7 +197,7 @@ def main(argv=None):
         config = json.loads(raw, object_pairs_hook=unique_object)
         notes = []
         policy = policy_from(config, a.deployment, a.operating_start_not_before_ns,
-                             a.expires_ns, a.disposal_cutoff_ns, notes)
+                             a.expires_ns, a.disposal_cutoff_ns, a.command_key, notes)
         fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
         with os.fdopen(fd, "w") as output:
             json.dump(policy, output, indent=1)

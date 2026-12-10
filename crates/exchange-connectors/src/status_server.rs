@@ -57,6 +57,9 @@ pub(crate) struct RuntimeStatus {
     pub decisions_unknown: u64,
     pub decision_refusals: u64,
     pub trading_sends: crate::rest::TradingSendCounts,
+    /// Why there is no ordinary command connection (ws-fapi), if there is
+    /// none: ordinary commands are not admitted, protection runs on REST.
+    pub command_connection_unavailable: Option<String>,
     pub economic_candidates: u64,
     /// Quote coverage, gap attribution, latency segments, resources and
     /// booked economics of the current window and of the run (#408).

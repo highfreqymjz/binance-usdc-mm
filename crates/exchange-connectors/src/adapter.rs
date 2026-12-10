@@ -5,7 +5,7 @@
 //! naked `send` method: only execution/service handoff may authorize a write.
 use crate::{
     Result,
-    execution::{Binding, WireRequest},
+    execution::{Binding, Wire, WireRequest},
     rest::{Client, Query},
     stream::{Options, Record},
 };
@@ -20,7 +20,7 @@ pub trait ExecutionAdapter: Send + Sync + fmt::Debug {
         callback: &mut dyn FnMut(Record) -> Result<()>,
     ) -> Result<()>;
     /// Pure encoding; does not grant socket, budget or risk authority.
-    fn prepare(&self, binding: &Binding, state: &State, command: &Command) -> Result<WireRequest>;
+    fn prepare(&self, binding: &Binding, state: &State, command: &Command) -> Result<Wire>;
     /// Pure query encoding. Caller must durably admit it before transport.
     fn query_request(
         &self,
