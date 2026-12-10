@@ -3,6 +3,7 @@
 //! the value release. The terminal value G itself is solved on the one joint
 //! generator by the release (`release.rs`); no separate terminal path
 //! evaluator exists.
+use super::interval::Interval;
 use crate::{contracts::Contract, joint::control::Action};
 use serde::Serialize;
 
@@ -113,8 +114,8 @@ pub fn disposal_action(
 /// its outcome law (`touch_limit_fill`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TouchFill {
-    /// Lots executed, at the opposite best and the levels behind it up to
-    /// the limit, in price priority.
+    /// Lots executed, at the opposite best and, past an improved best, at
+    /// the next non-empty level behind it within the limit.
     pub filled_lots: u64,
     /// Lots the venue expires at once (IOC never rests). They stay in the
     /// position; the disposal acts on them again only after the next
@@ -122,10 +123,12 @@ pub struct TouchFill {
     /// market event), with the touch current then (`disposal_action`).
     pub expired_lots: u64,
     /// Σ over filled lots of the distance from the mid X to the execution
-    /// price, in ticks: the `cost_ticks` of `Change::Reduction`. The
-    /// official taker fee is added on top by the taker reduction economics
-    /// (`EventPricing::taker_reduction`: −q·cost·tick − taker fee), never omitted.
-    pub cost_ticks: f64,
+    /// price, in ticks: the `cost_ticks` of `Change::Reduction`. A point
+    /// when every price is known; an enclosure when lots filled at a level
+    /// whose price is known only to lie between the best and the limit.
+    /// The official taker fee is added on top by the taker reduction
+    /// economics (`EventPricing::taker_reduction`), never omitted.
+    pub cost_ticks: Interval,
 }
 
 /// The outcome law of a touch-limit IOC at the effect state: `side` 1 sells
@@ -137,18 +140,30 @@ pub struct TouchFill {
 ///   `lots` expire.
 /// - It sits at the limit, or improved past it with the order no larger
 ///   than the best level: f = min(lots, touch lots) at the best.
-/// - It improved past the limit and the order is larger than the best
-///   level: the venue fills in price priority through every price level
-///   from the best to the limit. The levels behind the best are not state
-///   coordinates; each one's external lots are drawn from `behind_best`,
-///   the law of the level a best reveals when it moves back (the joint
-///   event law's touch depth law on that side, the same source the new
-///   best levels of the generator use), each level independently (a
-///   declared approximation: a tick level the law gives no empty mass is
-///   never empty, so the depth up to the limit may be overstated). The
-///   order fills level by level until it is done; what the levels down to
-///   the limit lack expires. Each branch expansion is charged to `work`.
-///   Only an unavailable law makes the improved case Unknown.
+/// - It improved past the limit (the limit was the best when the order was
+///   sent) and the order is larger than the new best level. The prices
+///   between the new best and the old best were empty when the best moved
+///   (the new best is the first non-empty level), so the depth within the
+///   limit is the new best level and, behind it, the next non-empty level,
+///   at the latest the old best at the limit. Its external lots D are drawn
+///   once from `behind_best`, the law of the level a best reveals when it
+///   moves back (the joint event law's touch depth law on that side, the
+///   generator's own source of new best levels); the order takes min(rest,
+///   D) there and the rest expires — no further levels (a lower bound of
+///   the depth: more levels within the limit appear only after repeated
+///   improvements). That level's price is known only to lie behind the
+///   best and at or before the limit, so its lots cost between one tick
+///   past the best and the limit: the branch cost is that enclosure.
+///   Successors depend only on the filled lots and the reward is linear in
+///   the cost, so branches are merged by filled lots (at most lots + 1),
+///   each with its cost enclosure. Admission: the law's support is charged
+///   to `work` and its branches' memory reserved before they are built.
+///   Only an unavailable law makes this case Unknown.
+///
+/// Declared: after the best level is taken the generator's completion
+/// draws the new best from the same touch depth law, independently of the
+/// level just drawn here, so one depth is drawn twice, as for a market
+/// sweep (`reduction_marks`).
 pub fn touch_limit_fill(
     side: usize, lots: u64, limit_ticks: i64, economic_bbo_atoms: Option<[i64; 2]>,
     touch_lots: [Option<u64>; 2], tick_atoms: i64,
@@ -160,46 +175,43 @@ pub fn touch_limit_fill(
     }
     let [bid, ask] = economic_bbo_atoms.ok_or("Unknown: the touch-limit reduction lacks its economic BBO")?;
     if bid <= 0 || ask <= bid || (ask - bid) % tick_atoms != 0 || bid % tick_atoms != 0 {
-        return Err("invalid economic BBO for a touch-limit reduction".into());
+        return Err("Unknown: the touch-limit reduction's BBO is off the tick grid".into());
     }
     let limit = limit_ticks.checked_mul(tick_atoms).ok_or("reduction limit overflow")?;
-    // Price levels strictly behind the best down (sells) or up (buys) to
-    // the limit, inclusive of the limit.
+    // Ticks from the best back to the limit: negative when the best no
+    // longer reaches it.
     let behind = if side == 1 { (bid - limit) / tick_atoms } else { (limit - ask) / tick_atoms };
     if behind < 0 {
-        return Ok(vec![(1.0, TouchFill { filled_lots: 0, expired_lots: lots, cost_ticks: 0.0 })]);
+        return Ok(vec![(1.0, TouchFill { filled_lots: 0, expired_lots: lots, cost_ticks: Interval::point(0.0) })]);
     }
     let available = touch_lots[1 - side]
         .ok_or("Unknown: the touch-limit reduction lacks the opposite touch depth")?;
-    // Costs in half ticks: a lot at the best is half a spread from X, one
-    // `k` levels behind it k ticks more.
-    // Half a spread, in half ticks, is the spread in ticks.
-    let spread_half_ticks = u64::try_from((ask - bid) / tick_atoms).map_err(|_| "invalid spread")?;
+    // A lot at the best is half a spread from X.
+    let half_spread = (ask - bid) as f64 / (2.0 * tick_atoms as f64);
     let at_best = lots.min(available);
-    let mut branches: std::collections::BTreeMap<(u64, u64), f64> = std::collections::BTreeMap::new();
-    branches.insert((at_best, at_best * spread_half_ticks), 1.0);
-    if lots > at_best && behind > 0 {
-        let law = behind_best()?;
-        for level in 1..=behind as u64 {
-            let level_half_ticks = spread_half_ticks + 2 * level;
-            let mut next = std::collections::BTreeMap::new();
-            for (&(filled, cost), &probability) in &branches {
-                if filled == lots {
-                    *next.entry((filled, cost)).or_insert(0.0) += probability;
-                    continue;
-                }
-                work.charge(law.len())?;
-                for &(depth, share) in &law {
-                    let take = depth.min(lots - filled);
-                    *next.entry((filled + take, cost + take * level_half_ticks)).or_insert(0.0) += probability * share;
-                }
-            }
-            branches = next;
-        }
+    let best_cost = at_best as f64 * half_spread;
+    let rest = lots - at_best;
+    if rest == 0 || behind == 0 {
+        return Ok(vec![(1.0, TouchFill {
+            filled_lots: at_best, expired_lots: rest, cost_ticks: Interval::point(best_cost),
+        })]);
     }
-    Ok(branches.into_iter().map(|((filled, cost), probability)| (probability, TouchFill {
-        filled_lots: filled, expired_lots: lots - filled, cost_ticks: cost as f64 / 2.0,
-    })).collect())
+    let law = behind_best()?;
+    work.charge(law.len())?;
+    let merged = usize::try_from(rest.saturating_add(1)).unwrap_or(usize::MAX).min(law.len());
+    work.reserve(merged.saturating_mul(size_of::<(u64, f64)>() + size_of::<(f64, TouchFill)>()))?;
+    let mut by_take: std::collections::BTreeMap<u64, f64> = std::collections::BTreeMap::new();
+    for &(depth, share) in &law {
+        *by_take.entry(depth.min(rest)).or_insert(0.0) += share;
+    }
+    let behind = behind as f64;
+    by_take.into_iter().map(|(take, probability)| {
+        let cost = Interval::new(
+            best_cost + take as f64 * (half_spread + 1.0),
+            best_cost + take as f64 * (half_spread + behind),
+        )?;
+        Ok((probability, TouchFill { filled_lots: at_best + take, expired_lots: rest - take, cost_ticks: cost }))
+    }).collect()
 }
 
 #[cfg(test)]
@@ -254,55 +266,61 @@ mod disposal_rule_tests {
         branches[0].1
     }
 
+    fn point(filled_lots: u64, expired_lots: u64, cost: f64) -> TouchFill {
+        TouchFill { filled_lots, expired_lots, cost_ticks: Interval::point(cost) }
+    }
+
     /// Sell 3 at the bid 100 with 2 external lots there, ask 102: 2 fill
     /// at 100 (1 tick below X = 101 each, cost 2 ticks), 1 expires. A bid
     /// that fell below the limit fills nothing; one that improved fills the
     /// touch alone when the order fits in it. None of these reads the law
-    /// of the levels behind the best.
+    /// of the level behind the best.
     #[test]
     fn a_touch_ioc_fills_the_touch_and_expires_the_rest() {
         let touch = [Some(2), Some(5)];
         let work = &mut usize::MAX.clone();
         let fill = |side, lots, limit, bbo, touch| touch_limit_fill(side, lots, limit, bbo, touch, 1, &no_law, &mut usize::MAX.clone());
-        assert_eq!(one(fill(1, 3, 100, Some([100, 102]), touch)), TouchFill { filled_lots: 2, expired_lots: 1, cost_ticks: 2.0 });
-        assert_eq!(one(fill(0, 3, 102, Some([100, 102]), touch)), TouchFill { filled_lots: 3, expired_lots: 0, cost_ticks: 3.0 });
-        assert_eq!(one(fill(1, 3, 100, Some([99, 101]), touch)), TouchFill { filled_lots: 0, expired_lots: 3, cost_ticks: 0.0 });
-        assert_eq!(one(fill(1, 2, 100, Some([101, 103]), touch)), TouchFill { filled_lots: 2, expired_lots: 0, cost_ticks: 2.0 });
+        assert_eq!(one(fill(1, 3, 100, Some([100, 102]), touch)), point(2, 1, 2.0));
+        assert_eq!(one(fill(0, 3, 102, Some([100, 102]), touch)), point(3, 0, 3.0));
+        assert_eq!(one(fill(1, 3, 100, Some([99, 101]), touch)), point(0, 3, 0.0));
+        assert_eq!(one(fill(1, 2, 100, Some([101, 103]), touch)), point(2, 0, 2.0));
         // An improved best smaller than the order needs the law behind it:
-        // without one, Unknown.
+        // without one, Unknown; so is a BBO off the tick grid.
         assert!(fill(1, 3, 100, Some([101, 103]), touch).unwrap_err().to_string().starts_with("Unknown"));
         assert!(fill(1, 3, 100, Some([100, 102]), [None, Some(5)]).unwrap_err().to_string().starts_with("Unknown"));
+        assert!(touch_limit_fill(1, 3, 100, Some([100, 102]), touch, 2, &no_law, work).unwrap_err().to_string().starts_with("Unknown"));
         assert!(touch_limit_fill(1, 3, 100, None, touch, 1, &no_law, work).is_err());
     }
 
-    /// The bid improved from the limit 100 to 101 (ask 103, X = 102) with
-    /// one external lot there, and the reduction sells 3: 1 fills at 101
-    /// (1 tick from X), and the level at 100 (2 ticks from X) is drawn from
-    /// the law of the level behind the best, 1 or 3 lots with equal mass.
-    /// Depth 1: 2 filled, cost 1 + 2 = 3 ticks, 1 expires. Depth 3: all 3
-    /// filled, cost 1 + 2·2 = 5 ticks. The branches carry the law's mass,
-    /// summing to one; the expansion is charged to the work budget.
+    /// The bid improved past the limit with one external lot at the new
+    /// best, ask 103 (X = 102); the reduction sells 3. The next non-empty
+    /// level behind the best is drawn once (1 or 3 lots, equal mass) and
+    /// nothing deeper: at most 1 + D lots fill. Its price lies one tick
+    /// behind the best at best and at the limit at worst, so the cost is an
+    /// enclosure with the limit as one end. Limit 100 (one tick behind):
+    /// D = 1 → 2 filled at 1 + 2 = 3 ticks; D = 3 → 3 filled at 1 + 2·2 = 5.
+    /// Limit 99 (two ticks): D = 1 → [1 + 2, 1 + 3] = [3, 4]; D = 3 → 2 more
+    /// lots, [1 + 2·2, 1 + 2·3] = [5, 7]. At most lots + 1 branches; the
+    /// law's support is charged to the work budget.
     #[test]
-    fn an_improved_best_fills_level_by_level_to_the_limit() {
+    fn an_improved_best_fills_the_next_level_once_with_a_cost_enclosure() {
         let behind = || -> crate::Result<Vec<(u64, f64)>> { Ok(vec![(1, 0.5), (3, 0.5)]) };
         let work = &mut 1_000usize;
         let branches = touch_limit_fill(1, 3, 100, Some([101, 103]), [Some(1), Some(5)], 1, &behind, work).unwrap();
-        assert_eq!(branches, vec![
-            (0.5, TouchFill { filled_lots: 2, expired_lots: 1, cost_ticks: 3.0 }),
-            (0.5, TouchFill { filled_lots: 3, expired_lots: 0, cost_ticks: 5.0 }),
-        ]);
+        assert_eq!(branches, vec![(0.5, point(2, 1, 3.0)), (0.5, point(3, 0, 5.0))]);
         assert_eq!(*work, 1_000 - 2);
-        // Two levels behind (limit 99): a branch already done stays done.
         let branches = touch_limit_fill(1, 3, 99, Some([101, 103]), [Some(1), Some(5)], 1, &behind, &mut usize::MAX.clone()).unwrap();
-        let total: f64 = branches.iter().map(|(probability, _)| probability).sum();
-        assert!((total - 1.0).abs() < 1e-12);
-        // Depth 1 at 100, then the last lot at 99 whatever its depth:
-        // 3 filled, 1 + 2 + 3 = 6 ticks, mass 1/2; depth 3 at 100: 5 ticks.
         assert_eq!(branches, vec![
-            (0.5, TouchFill { filled_lots: 3, expired_lots: 0, cost_ticks: 5.0 }),
-            (0.5, TouchFill { filled_lots: 3, expired_lots: 0, cost_ticks: 6.0 }),
+            (0.5, TouchFill { filled_lots: 2, expired_lots: 1, cost_ticks: Interval::new(3.0, 4.0).unwrap() }),
+            (0.5, TouchFill { filled_lots: 3, expired_lots: 0, cost_ticks: Interval::new(5.0, 7.0).unwrap() }),
         ]);
-        // A budget that cannot pay for the expansion refuses it.
+        // Depths beyond the rest merge: many law atoms, at most rest + 1 branches.
+        let wide = || -> crate::Result<Vec<(u64, f64)>> { Ok((1..=10).map(|depth| (depth, 0.1)).collect()) };
+        let branches = touch_limit_fill(1, 3, 99, Some([101, 103]), [Some(1), Some(5)], 1, &wide, &mut usize::MAX.clone()).unwrap();
+        assert_eq!(branches.len(), 2);
+        assert!((branches.iter().map(|(probability, _)| probability).sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!((branches[1].0 - 0.9).abs() < 1e-12 && branches[1].1.filled_lots == 3);
+        // A budget that cannot pay for the law's support refuses it.
         assert!(touch_limit_fill(1, 3, 100, Some([101, 103]), [Some(1), Some(5)], 1, &behind, &mut 1usize).is_err());
     }
 

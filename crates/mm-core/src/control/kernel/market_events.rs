@@ -31,6 +31,7 @@ use super::joint_fill::{Change, CommandKind, Effect};
 use super::phases::PhaseLaw;
 use crate::Result;
 use crate::control::inventory::SolverWork;
+use crate::control::interval::Interval;
 use crate::control::condition::ConditionRow;
 use crate::joint::response::PriceResponse;
 
@@ -422,7 +423,7 @@ pub(crate) fn reduction_marks(
                 mark(probability, changes)
             }).collect()
         } else {
-            vec![mark(1.0, vec![Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: 0.0 }])]
+            vec![mark(1.0, vec![Change::Reduction { side, command: command.id, filled_lots: 0, cost_ticks: Interval::point(0.0) }])]
         }
     } else {
         let law = disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
@@ -438,7 +439,7 @@ pub(crate) fn reduction_marks(
         // cost).
         law.sweep(1 - side, lots)?.into_iter().map(|outcome| {
             let mut changes = vec![Change::Reduction {
-                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
+                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: Interval::point(outcome.cost_ticks),
             }];
             take_touch(outcome.filled_lots, &mut changes);
             mark(outcome.probability, changes)
@@ -1367,11 +1368,18 @@ mod tests {
         crate::control::model::ReportDelayLaw { reports: 4, immediate: 1, delayed_seconds: 2.0 }
     }
 
-    fn reduction_of(mark: &JointMark) -> (u64, f64) {
+    fn reduction_interval(mark: &JointMark) -> (u64, Interval) {
         mark.changes.iter().find_map(|change| match change {
             Change::Reduction { filled_lots, cost_ticks, .. } => Some((*filled_lots, *cost_ticks)),
             _ => None,
         }).unwrap()
+    }
+
+    /// A reduction whose cost is a point.
+    fn reduction_of(mark: &JointMark) -> (u64, f64) {
+        let (filled, cost) = reduction_interval(mark);
+        assert_eq!(cost.lower, cost.upper, "a point cost");
+        (filled, cost.lower)
     }
 
     /// The bid improved from the limit 99 to 100 (ask 101) with one
@@ -1509,7 +1517,7 @@ mod tests {
         let later = marks.iter().find(|mark| !mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();
         let (successor, reward) = super::super::generator::mark_successor(&state, later, &Wait, &economics).unwrap();
         let x = crate::control::reward::EconomicPrice::from_bbo_atoms(100, 101).ok();
-        let (profit, _) = economics.pricing.taker_reduction(x, 1, 3, 1.5).unwrap();
+        let (profit, _) = economics.pricing.taker_reduction(x, 1, 3, Interval::point(1.5)).unwrap();
         assert!((reward.profit.midpoint() - profit.midpoint()).abs() <= 1e-12 * profit.midpoint().abs().max(1.0));
         assert_eq!(successor.core.inventory, 0);
         assert_eq!(successor.core.reduce.map(|reduce| (reduce.command.id, reduce.executed)), Some((command.id, Some(3))));
