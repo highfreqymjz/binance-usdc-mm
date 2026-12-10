@@ -144,8 +144,16 @@ pub struct Driver {
     /// outcome is unknown are checked by identity (`order.status`) before
     /// any other way (final design R4 closing line 12).
     verify_unknown: bool,
-    /// Identity checks in flight: (service id, command id, answer).
-    verifications: Vec<(u64, u64, std::sync::mpsc::Receiver<Result<crate::rest::Response>>)>,
+    /// The counts the command connection's own answers reported (its
+    /// `session.logon`), booked on the next turn that has its accounting
+    /// time, as every command answer is (`execution::record_usage`).
+    session_counters: Vec<std::collections::BTreeMap<String, u64>>,
+    /// Why there is no ordinary command connection (its key or its start
+    /// failed): ordinary commands are not admitted, protection runs as ever.
+    command_unavailable: Option<String>,
+    /// Identity checks in flight: (service id, command id, when it was
+    /// sent, answer).
+    verifications: Vec<(u64, u64, u64, std::sync::mpsc::Receiver<Result<crate::rest::Response>>)>,
     clock: Clock,
     last_renew: Instant,
     maximum_bytes: usize,
@@ -334,6 +342,8 @@ impl Driver {
             commands: None,
             command_io: None,
             verify_unknown: false,
+            session_counters: Vec::new(),
+            command_unavailable: None,
             verifications: Vec::new(),
             dispatch: None,
             send_trace: None,
@@ -377,19 +387,27 @@ impl Driver {
     /// unknown answer leaves the command to the existing reconciliation.
     /// Returns whether a durable step was taken.
     fn verify_identities(
-        &mut self, engine: &mut Engine, session: &Session, now: u64, time: TimeRange,
+        &mut self, engine: &mut Engine, session: &Session, now: u64, time: TimeRange, timestamp_ms: u64,
     ) -> Result<bool> {
         use crate::network::command::{CommandWrite, WsMethod};
         let mut stepped = false;
+        // The session answers' counts, by the path every answer takes.
+        for counters in std::mem::take(&mut self.session_counters) {
+            let response = crate::rest::Response {
+                complete: true, status: 200, body: Vec::new(), retry_after_seconds: None, counters, derived: None,
+            };
+            crate::execution::record_usage(engine, &response, time, Some("ws/session".into()))?;
+            stepped = true;
+        }
         // Answers first.
         let mut index = 0;
         while index < self.verifications.len() {
-            let answer = match self.verifications[index].2.try_recv() {
+            let answer = match self.verifications[index].3.try_recv() {
                 Ok(answer) => Some(answer),
                 Err(std::sync::mpsc::TryRecvError::Empty) => { index += 1; continue; }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
             };
-            let (service, command_id, _) = self.verifications.remove(index);
+            let (service, command_id, sent_ns, _) = self.verifications.remove(index);
             let response = answer.and_then(|answer| answer.ok());
             let evidence = response.as_ref()
                 .map(|response| serde_json::to_vec(response).map(|bytes| crate::hash(&bytes)))
@@ -404,13 +422,13 @@ impl Driver {
                 let action = &engine.state().commands[&command_id].command.action;
                 if let crate::outcome::Verdict::Accepted(order) =
                     crate::outcome::classify(&session.binding, crate::outcome::Operation::of(action), &response)
-                    && let Ok(mut receipt) = crate::reconcile::receipt(&session.binding, engine.state(), command_id, &order, now)
+                    && let Ok(mut receipt) = crate::reconcile::receipt(&session.binding, engine.state(), command_id, &order, sent_ns)
                 {
                     receipt.evidence = evidence;
                     // A receipt the Core does not accept leaves the command to
                     // reconciliation; it never stops this turn.
                     if let Err(reason) = engine.apply(mm_core::engine::Event::Receipt(receipt)) {
-                        self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Command, crate::runlog::Reason::CommandLateAnswer)
+                        self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Command, crate::runlog::Reason::CommandIdentityUnbooked)
                             .command(command_id).detail(&format!("identity check not booked: {reason}")));
                     }
                 }
@@ -424,7 +442,7 @@ impl Driver {
         self.verify_unknown = false;
         let unknown: Vec<u64> = engine.state().commands.iter()
             .filter(|(id, intent)| intent.status == mm_core::engine::CommandStatus::Unknown && intent.is_ordinary()
-                && !self.verifications.iter().any(|(_, command, _)| command == *id))
+                && !self.verifications.iter().any(|(_, command, _, _)| command == *id))
             .map(|(id, _)| *id)
             .collect();
         for command_id in unknown {
@@ -439,13 +457,33 @@ impl Driver {
                 ("symbol".to_string(), session.binding.contract.identity.instrument.clone()),
                 ("origClientOrderId".to_string(), session.binding.client_id(order_id)?),
             ]);
+            // The bounds and the authority of every venue read (as
+            // `service::AsyncReads::poll`): the read completes inside its
+            // accounting window, and this process still holds the write
+            // authority (a process taken over sends nothing).
+            let timeout_ns = u64::try_from(self.client.timeout().as_nanos()).map_err(|_| "timeout overflow")?;
+            let timeout_ms = u64::try_from(self.client.timeout().as_millis()).map_err(|_| "timeout overflow")?;
+            let admission_ns = self.config.maximum_admission_ms.checked_mul(1_000_000).ok_or("admission overflow")?;
+            if timeout_ns > admission_ns
+                || timestamp_ms < time.lower_ms
+                || timestamp_ms.checked_add(self.config.maximum_admission_ms)
+                    .and_then(|at| at.checked_add(timeout_ms))
+                    .is_none_or(|end| end > time.upper_ms)
+            {
+                self.verify_unknown = true;
+                return Ok(stepped);
+            }
+            let sample = self.clock.fencing_sample()?;
+            let guard = self.authority.guard(&self.config.owner, self.term, &sample, timeout_ns)?;
             let service = engine.state().last_service_id.checked_add(1).ok_or("service id overflow")?;
             let request_hash = mm_core::joint::controller::fingerprint(&("order.status", &params))?;
             engine.apply(mm_core::engine::Event::ServiceAttempt(mm_core::service::Attempt {
                 id: service, kind: mm_core::service::Kind::WsOrderStatus, request_hash, now_ns: now, accounting_time: time,
             }))?;
             stepped = true;
-            let timeout_ns = u64::try_from(self.client.timeout().as_nanos()).map_err(|_| "timeout overflow")?;
+            // A read cannot change venue state: the lease is not held over
+            // the network wait (as `service::AsyncReads`).
+            drop(guard);
             let until = std::time::Instant::now().checked_add(self.client.timeout()).ok_or("identity check deadline overflow")?;
             let write = CommandWrite {
                 command_id, attempt: service, method: WsMethod::Status, params,
@@ -462,9 +500,23 @@ impl Driver {
                 let _ = sender.send(answer);
                 if let Some(waker) = &waker { waker.wake(); }
             }).map_err(|_| "identity check worker could not start")?;
-            self.verifications.push((service, command_id, receiver));
+            self.verifications.push((service, command_id, now, receiver));
         }
         Ok(stepped)
+    }
+
+    /// No ordinary command connection (its key or start failed, `reason`):
+    /// ordinary commands are not admitted; protection keeps its REST path.
+    pub(crate) fn command_connection_unavailable(&mut self, reason: String) {
+        self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Fault, crate::runlog::Reason::CommandConnectionUnavailable)
+            .detail(&reason));
+        self.command_unavailable = Some(reason);
+    }
+
+    /// Why ordinary commands are not admitted, when there is no command
+    /// connection (for the status page).
+    pub(crate) fn command_unavailable(&self) -> Option<&str> {
+        self.command_unavailable.as_deref()
     }
 
     /// Start the ordinary command connection (ws-fapi, `CommandIo`): its IO
@@ -478,9 +530,16 @@ impl Driver {
         let now: std::sync::Arc<dyn Fn() -> u64 + Send + Sync> = std::sync::Arc::new(move || {
             base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
         });
-        // The run: the authority term this driver writes under.
+        // The run: the authority term this driver writes under and this
+        // process's start (wall nanoseconds), so request ids never repeat
+        // across restarts under one term.
+        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "system clock before the epoch")?.as_nanos();
+        let run = format!("t{}s{started}", self.term);
+        self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Connection, crate::runlog::Reason::CommandConnectionReady)
+            .detail(&format!("command connection run {run}")));
         let io = std::sync::Arc::new(crate::network::command::CommandIo::start(
-            signing, &format!("t{}", self.term), policy, now, waker, setup_budget,
+            signing, &run, policy, now, waker, setup_budget,
         )?);
         self.commands = Some(io.clone());
         self.command_io = Some(io);
@@ -502,6 +561,14 @@ impl Driver {
                 CommandEvent::EpochEnded { .. } => Reason::CommandConnectionEnded,
                 CommandEvent::AuthRevoked { .. } => Reason::CommandAuthRevoked,
                 CommandEvent::SetupRefused { .. } => Reason::CommandSetupRefused,
+                CommandEvent::SessionAnswered { rate_limits, .. } => {
+                    match crate::command_link::counters_of(rate_limits) {
+                        Ok(counters) => self.session_counters.push(counters),
+                        Err(reason) => self.runlog.emit(Event::new(Category::Connection, Reason::CommandSessionAnswered)
+                            .detail(&format!("unreadable rateLimits: {reason}"))),
+                    }
+                    Reason::CommandSessionAnswered
+                }
                 _ => Reason::CommandLateAnswer,
             };
             self.runlog.emit(Event::new(Category::Connection, reason).detail(&format!("{event:?}")));
@@ -1616,7 +1683,7 @@ impl Driver {
         {
             return Ok(step);
         }
-        if self.verify_identities(engine, session, now, time)? {
+        if self.verify_identities(engine, session, now, time, timestamp)? {
             return Ok(crate::session::Step::Progress);
         }
         let private_ready = engine

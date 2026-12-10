@@ -59,7 +59,7 @@ pub(crate) const PONG_DEADLINE_NS: u64 = 10 * 60 * 1_000_000_000;
 
 /// The command a write carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WsMethod {
+pub enum WsMethod {
     Place,
     Modify,
     Cancel,
@@ -68,7 +68,7 @@ pub(crate) enum WsMethod {
 }
 
 impl WsMethod {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Place => "order.place",
             Self::Modify => "order.modify",
@@ -729,7 +729,10 @@ fn rate_limits(response: &Value) -> Vec<RateLimit> {
 /// a frame arriving: the earliest unreported deadline in flight, the pong
 /// deadline of a connection, or the rotation of the sending one.
 impl<T: Transport> CommandChannel<T> {
-    pub(crate) fn next_wake(&self) -> Option<u64> {
+    /// `rotation`: whether the rotation time counts (not while a successor
+    /// is being connected, a retry is waiting or the channel is halted:
+    /// a rotation time already past would otherwise spin the IO thread).
+    pub(crate) fn next_wake(&self, rotation: bool) -> Option<u64> {
         let connections = self.current.iter().chain(&self.draining).chain(&self.pending);
         let mut next: Option<u64> = None;
         let mut at = |ns: u64| next = Some(next.map_or(ns, |known| known.min(ns)));
@@ -741,6 +744,7 @@ impl<T: Transport> CommandChannel<T> {
         }
         if let Some(current) = &self.current
             && self.pending.is_none()
+            && rotation
         {
             let lead = self.last_setup_ns.unwrap_or(0);
             at(current.started_ns.saturating_add(CONNECTION_LIFETIME_NS).saturating_sub(lead));
@@ -815,7 +819,10 @@ impl CommandIo {
         let (thread_shared, thread_stop, thread_clock) = (std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop), std::sync::Arc::clone(&clock));
         std::thread::Builder::new()
             .name("ws-fapi-commands".into())
-            .spawn(move || io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, setup_budget))
+            .spawn({
+                let interrupt = std::sync::Arc::clone(&interrupt);
+                move || io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, setup_budget, interrupt)
+            })
             .map_err(|error| format!("command IO thread: {error}"))?;
         Ok(Self { shared, stop, interrupt, clock })
     }
@@ -825,7 +832,12 @@ impl CommandIo {
     }
 
     /// Send one write on the caller's thread (see `CommandChannel::send`);
-    /// its first event is then awaited with `wait`.
+    /// its first event is then awaited with `wait`. The caller must call
+    /// `wait` for every Handoff (an event never awaited stays in the
+    /// waiting table), and admits the write first: the ORDERS and weight
+    /// of an ordinary command are the Core's request budget
+    /// (`ws_command_costs`, #814), charged at the Attempt before `send`;
+    /// this channel keeps no balance of its own.
     pub(crate) fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
         let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
         let now_ns = (self.clock)();
@@ -886,7 +898,11 @@ impl Drop for CommandIo {
 }
 
 /// The IO thread: connect when no connection exists, rotate when due, wait
-/// for readiness or the next deadline, read, deliver.
+/// for readiness or the next deadline, read, deliver. It never blocks or
+/// sleeps while a connection may be sending: handshakes run on a helper
+/// thread that interrupts the poll when done, and a back-off is a time the
+/// poll wakes at, not a sleep (#821 C1).
+#[allow(clippy::too_many_arguments)]
 fn io_loop(
     mut poll: mio::Poll,
     shared: std::sync::Arc<(std::sync::Mutex<Shared>, std::sync::Condvar)>,
@@ -895,59 +911,123 @@ fn io_loop(
     policy: ConnectPolicy,
     waker: crate::wake::Waker,
     setup_budget: SetupBudget,
+    interrupt: std::sync::Arc<mio::Waker>,
 ) {
+    type Handshake = std::sync::mpsc::Receiver<std::result::Result<Feed, ConnectError>>;
     let (lock, arrived) = &*shared;
     let lock = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut events = mio::Events::with_capacity(8);
     let mut next_token = 1usize;
     let mut failures = 0u32;
+    // The handshake in progress (its start), and when a retry may start.
+    let mut connecting: Option<(u64, Handshake)> = None;
+    let mut retry_at: Option<u64> = None;
+    // A failure waits `network::reconnect_delay`; a failure that rules
+    // reconnecting out (compliance, 418) halts the channel (#821 C2: only
+    // those and a revoked key halt).
+    let back_off = |error: Option<&ConnectError>, now_ns: u64, failures: &mut u32, retry_at: &mut Option<u64>| -> Option<String> {
+        match super::reconnect_delay(error, *failures) {
+            Some(delay) => {
+                *failures = failures.saturating_add(1);
+                *retry_at = Some(now_ns.saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)));
+                None
+            }
+            None => Some(error.map_or_else(|| "reconnecting ruled out".to_owned(), ToString::to_string)),
+        }
+    };
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         let now_ns = clock();
-        let (connect, halted) = {
+        // A handshake that finished on its helper thread.
+        if let Some((started_ns, handshake)) = &connecting {
+            let started_ns = *started_ns;
+            let finished = match handshake.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(ConnectError::Transport("handshake thread ended".into())))
+                }
+            };
+            if let Some(result) = finished {
+                connecting = None;
+                let registered = result.and_then(|mut feed| {
+                    super::register(&poll, &mut feed, mio::Token(next_token)).map_err(ConnectError::Transport)?;
+                    Ok(feed)
+                });
+                match registered {
+                    Ok(feed) => {
+                        next_token += 1;
+                        let wall_ms = crate::rest::system_wall_ms().unwrap_or(0);
+                        let adopted = lock().channel.adopt(feed, started_ns, clock(), wall_ms);
+                        match adopted {
+                            Ok(()) => failures = 0,
+                            Err(NotSent::AuthRevoked) => {
+                                lock().halted.get_or_insert_with(|| "API key revoked (-2015)".into());
+                            }
+                            // A refused logon budget or a failed logon write
+                            // retries after its back-off.
+                            Err(_) => {
+                                if let Some(reason) = back_off(None, now_ns, &mut failures, &mut retry_at) {
+                                    lock().halted.get_or_insert(reason);
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
+                            lock().halted.get_or_insert(reason);
+                        }
+                    }
+                }
+            }
+        }
+        let (want, halted) = {
             let shared = lock();
             (!shared.channel.connected() || shared.channel.rotation_due(now_ns), shared.halted.is_some())
         };
-        if connect && !halted {
+        // A retry no connection needs any more (the rotation stopped being
+        // due once its requests were answered) is dropped: a retry time
+        // already past would otherwise keep the poll timeout at zero.
+        if !want {
+            retry_at = None;
+        }
+        if want && !halted && connecting.is_none() && retry_at.is_none_or(|at| now_ns >= at) {
+            retry_at = None;
             // The handshake costs WS IP weight: the budget admits it first,
             // and a refusal waits like a failed connection.
-            if let Err(reason) = setup_budget(SetupRequest::Handshake) {
-                lock().session.push_back(CommandEvent::SetupRefused { request: SetupRequest::Handshake, reason });
-                waker.wake();
-                if let Some(delay) = super::reconnect_delay(None, failures) {
-                    failures = failures.saturating_add(1);
-                    std::thread::sleep(delay);
-                }
-                continue;
-            }
-            // The handshake blocks this thread only; writers keep sending
-            // on the connection in force.
-            let started_ns = clock();
-            match connect_feed(policy).and_then(|mut feed| {
-                let token = mio::Token(next_token);
-                super::register(&poll, &mut feed, token).map_err(ConnectError::Transport)?;
-                Ok(feed)
-            }) {
-                Ok(feed) => {
-                    next_token += 1;
-                    failures = 0;
-                    let wall_ms = crate::rest::system_wall_ms().unwrap_or(0);
-                    let mut shared = lock();
-                    let adopted = shared.channel.adopt(feed, started_ns, clock(), wall_ms);
-                    if let Err(refused) = adopted {
-                        shared.halted.get_or_insert_with(|| format!("{refused:?}"));
+            match setup_budget(SetupRequest::Handshake) {
+                Err(reason) => {
+                    lock().session.push_back(CommandEvent::SetupRefused { request: SetupRequest::Handshake, reason });
+                    waker.wake();
+                    if let Some(reason) = back_off(None, now_ns, &mut failures, &mut retry_at) {
+                        lock().halted.get_or_insert(reason);
                     }
                 }
-                Err(error) => match super::reconnect_delay(Some(&error), failures) {
-                    Some(delay) => {
-                        failures = failures.saturating_add(1);
-                        std::thread::sleep(delay);
-                        continue;
+                Ok(()) => {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let wake = std::sync::Arc::clone(&interrupt);
+                    let spawned = std::thread::Builder::new().name("ws-fapi-connect".into()).spawn(move || {
+                        let _ = sender.send(connect_feed(policy));
+                        let _ = wake.wake();
+                    });
+                    match spawned {
+                        Ok(_) => connecting = Some((clock(), receiver)),
+                        Err(error) => {
+                            let error = ConnectError::Transport(format!("handshake thread: {error}"));
+                            if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
+                                lock().halted.get_or_insert(reason);
+                            }
+                        }
                     }
-                    None => lock().halted = Some(error.to_string()),
-                },
+                }
             }
         }
-        let timeout = lock().channel.next_wake().map(|at| std::time::Duration::from_nanos(at.saturating_sub(clock())));
+        // Wake at the channel's next deadline, the retry time, or a frame.
+        let rotation = !halted && connecting.is_none() && retry_at.is_none();
+        let mut next = lock().channel.next_wake(rotation);
+        if let Some(at) = retry_at {
+            next = Some(next.map_or(at, |known| known.min(at)));
+        }
+        let timeout = next.map(|at| std::time::Duration::from_nanos(at.saturating_sub(clock())));
         if poll.poll(&mut events, timeout).is_err() {
             continue;
         }
