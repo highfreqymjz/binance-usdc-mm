@@ -360,6 +360,129 @@ impl Rig {
     }
 }
 
+/// A rig the test quoting model can quote in (#406): T ten minutes
+/// after the cut and T_g five after it, before the next Funding
+/// settlement; an operating authorization with no risk, request or
+/// capital price; 10 000 USDC of account equity (at 1× leverage one lot
+/// at the 101 Mark needs 101 of margin, so the funded lattice is not
+/// flat); the quoting model
+/// (`Model::test_quoting`) installed; its Official Mark evidence with
+/// the quoting price response (`PriceResponse::test_quoting`) and one
+/// receipt pair over the market cut; and the release solved from it,
+/// published by `State::control_snapshot` and installed. Returns the
+/// rig, the model and the decision clock.
+pub(crate) fn quoting_rig(name: &str) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
+    quoting_rig_with(name, |_| {})
+}
+
+/// `quoting_rig` under an adjusted authorization (`edit` runs on the
+/// quoting rig's mandate before the rig is built: an operating stress, a
+/// capital basis, …).
+pub(crate) fn quoting_rig_with(
+    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate),
+) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
+    let mut mandate = mandate();
+    mandate.expires_ns = Some(600_000_000_000);
+    mandate.disposal_cutoff_ns = Some(900_000_000_000);
+    mandate.operating = Some(mm_core::risk::OperatingAuthorization {
+        risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
+        request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
+    });
+    edit(&mut mandate);
+    let mut rig = Rig::with_mandate(name, mandate)?;
+    let now = rig.standard_market()?;
+    // Where this chain can turn Unknown, by the code (not run):
+    // - the reconciliation's equivalent cash 0 assumes the deposit is a
+    //   capital flow, not ledger cash (`Ledger` books self-financing
+    //   gains only); otherwise `equivalent_cash_difference` and the
+    //   position stays unconfirmed;
+    // - `funding_horizon_from_facts` with no Learner predictions: the
+    //   venue forecast alone, no settlement before T_g (the next one is
+    //   an hour after the cut);
+    // - `local_continuation_from_facts`: a flat funded lattice gives the
+    //   exact settled flat policy (no release, the decision Keeps);
+    // - `release_from_facts`: any law of `Model::test_quoting` a row
+    //   needs and finds Unknown leaves that row unavailable;
+    // - `decide`: Keep when no plan has a positive certified B.
+    rig.cash(MARKET_MS + 50, "DEPOSIT", "10000", "10000", now + 1_000_000)?;
+    rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
+    let at = now + 4_000_000;
+    rig.account_health(at, 60_000_000_000, 101, 10_000, 10_000, None)?;
+    let (sequence, chain_sha256) = rig.engine.committed_watermark();
+    let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
+    let state = rig.engine.state();
+    let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
+    let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
+    let units = *state.config.contract.units();
+    let model = std::sync::Arc::new(mm_core::control::model::Model::test_quoting(
+        contract_sha256, 1, expires_ns, through.clone(), units.tick, units.lot,
+    )?);
+    rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, None)?;
+    let (sequence, chain_sha256) = rig.engine.committed_watermark();
+    let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
+    let state = rig.engine.state();
+    let mark = state.official_mark.as_ref().ok_or("no Official Mark")?;
+    let exact = mark.exact_atoms()?;
+    let mark_evidence = mm_core::control::mark_risk::OfficialMarkRiskEvidence {
+        through: through.clone(),
+        conditional_law_sha256: mm_core::joint::controller::fingerprint(&("rig quoting Mark law", &model.market.parameters_sha256))?,
+        future_domain_evidence_sha256: mm_core::joint::controller::fingerprint(&("rig quoting Mark domain", expires_ns))?,
+        market_parameters_sha256: model.market.parameters_sha256.clone(),
+        tick_atoms: units.tick,
+        valid_from_ns: state.clock_ns,
+        operating_end_ns: expires_ns,
+        receipt_pairs: vec![mm_core::control::mark_risk::MarkReceiptPair {
+            sequences: [1, through.sequence],
+            receive_ns: [mark.receive_ns, state.clock_ns],
+            exact_atoms: [exact, exact],
+            opening_coordinates: [1.0, 0.0, 0.0, 0.0, 0.0],
+            closing_bbo_atoms: Some([100, 102]),
+        }],
+        depth_transitions: Vec::new(),
+        price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(model.market.parameters_sha256.clone())?),
+        price_response_unavailable: None,
+    };
+    let funding = state.funding_horizon_from_facts(&model, &through, &[]);
+    let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(Some(10_000.0))?;
+    let inputs = mm_core::control::snapshot::ContinuationInputs {
+        official_mark: Ok(mark_evidence),
+        funding,
+        constraints: Ok(constraints.clone()),
+        solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
+    };
+    let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
+        &model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()),
+    )?);
+    let snapshot = state.control_snapshot(&model, continuation, constraints, through)?;
+    let clock = state.clock_ns;
+    rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, clock)?;
+    Ok((rig, model, clock))
+}
+
+/// The decision at the rig's current cut, committed, and the Attempts of
+/// the commands it prepares (`Engine::take_command`, the Core's durable
+/// send boundary): (record, the Post commands' (command id, order id,
+/// side text, price ticks, lots)).
+#[allow(clippy::type_complexity)]
+pub(crate) fn decide_and_attempt(rig: &mut Rig, now: u64) -> RigResult<(std::sync::Arc<mm_core::engine::DecisionRecord>, Vec<(u64, u64, &'static str, i64, i64)>)> {
+    let (state, cut) = rig.engine.shared_cut()?;
+    let record = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
+    rig.engine.commit_decision(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?, now)?;
+    let accounting = mm_core::request_budget::TimeRange {
+        lower_ms: MARKET_MS + 40 + (now - MARKET_READY_NS) / 1_000_000,
+        upper_ms: MARKET_MS + 44 + (now - MARKET_READY_NS) / 1_000_000,
+    };
+    let mut posts = Vec::new();
+    for command in &record.plan.commands {
+        rig.engine.take_command(command.id, now, accounting)?;
+        if let mm_core::joint::control::Action::Post { key, side, price, lots } = command.action {
+            posts.push((command.id, key.id, if side > 0 { "BUY" } else { "SELL" }, price, lots));
+        }
+    }
+    Ok((record, posts))
+}
+
+
 impl Drop for Rig {
     fn drop(&mut self) {
         // Only the files this rig's journal wrote, then its own (now empty)
@@ -596,118 +719,6 @@ mod tests {
             .err().ok_or("a decision ignored its request windows")?;
         assert!(refused.to_string().starts_with("Unknown: request windows unavailable"), "{refused}");
         Ok(())
-    }
-
-    /// A rig the test quoting model can quote in (#406): T ten minutes
-    /// after the cut and T_g five after it, before the next Funding
-    /// settlement; an operating authorization with no risk, request or
-    /// capital price; 10 000 USDC of account equity (at 1× leverage one lot
-    /// at the 101 Mark needs 101 of margin, so the funded lattice is not
-    /// flat); the quoting model
-    /// (`Model::test_quoting`) installed; its Official Mark evidence with
-    /// the quoting price response (`PriceResponse::test_quoting`) and one
-    /// receipt pair over the market cut; and the release solved from it,
-    /// published by `State::control_snapshot` and installed. Returns the
-    /// rig, the model and the decision clock.
-    fn quoting_rig(name: &str) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
-        let mut mandate = mandate();
-        mandate.expires_ns = Some(600_000_000_000);
-        mandate.disposal_cutoff_ns = Some(900_000_000_000);
-        mandate.operating = Some(mm_core::risk::OperatingAuthorization {
-            risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
-            request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
-        });
-        let mut rig = Rig::with_mandate(name, mandate)?;
-        let now = rig.standard_market()?;
-        // Where this chain can turn Unknown, by the code (not run):
-        // - the reconciliation's equivalent cash 0 assumes the deposit is a
-        //   capital flow, not ledger cash (`Ledger` books self-financing
-        //   gains only); otherwise `equivalent_cash_difference` and the
-        //   position stays unconfirmed;
-        // - `funding_horizon_from_facts` with no Learner predictions: the
-        //   venue forecast alone, no settlement before T_g (the next one is
-        //   an hour after the cut);
-        // - `local_continuation_from_facts`: a flat funded lattice gives the
-        //   exact settled flat policy (no release, the decision Keeps);
-        // - `release_from_facts`: any law of `Model::test_quoting` a row
-        //   needs and finds Unknown leaves that row unavailable;
-        // - `decide`: Keep when no plan has a positive certified B.
-        rig.cash(MARKET_MS + 50, "DEPOSIT", "10000", "10000", now + 1_000_000)?;
-        rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
-        let at = now + 4_000_000;
-        rig.account_health(at, 60_000_000_000, 101, 10_000, 10_000, None)?;
-        let (sequence, chain_sha256) = rig.engine.committed_watermark();
-        let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
-        let state = rig.engine.state();
-        let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
-        let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
-        let units = *state.config.contract.units();
-        let model = std::sync::Arc::new(mm_core::control::model::Model::test_quoting(
-            contract_sha256, 1, expires_ns, through.clone(), units.tick, units.lot,
-        )?);
-        rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, None)?;
-        let (sequence, chain_sha256) = rig.engine.committed_watermark();
-        let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
-        let state = rig.engine.state();
-        let mark = state.official_mark.as_ref().ok_or("no Official Mark")?;
-        let exact = mark.exact_atoms()?;
-        let mark_evidence = mm_core::control::mark_risk::OfficialMarkRiskEvidence {
-            through: through.clone(),
-            conditional_law_sha256: mm_core::joint::controller::fingerprint(&("rig quoting Mark law", &model.market.parameters_sha256))?,
-            future_domain_evidence_sha256: mm_core::joint::controller::fingerprint(&("rig quoting Mark domain", expires_ns))?,
-            market_parameters_sha256: model.market.parameters_sha256.clone(),
-            tick_atoms: units.tick,
-            valid_from_ns: state.clock_ns,
-            operating_end_ns: expires_ns,
-            receipt_pairs: vec![mm_core::control::mark_risk::MarkReceiptPair {
-                sequences: [1, through.sequence],
-                receive_ns: [mark.receive_ns, state.clock_ns],
-                exact_atoms: [exact, exact],
-                opening_coordinates: [1.0, 0.0, 0.0, 0.0, 0.0],
-                closing_bbo_atoms: Some([100, 102]),
-            }],
-            depth_transitions: Vec::new(),
-            price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(model.market.parameters_sha256.clone())?),
-            price_response_unavailable: None,
-        };
-        let funding = state.funding_horizon_from_facts(&model, &through, &[]);
-        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(Some(10_000.0))?;
-        let inputs = mm_core::control::snapshot::ContinuationInputs {
-            official_mark: Ok(mark_evidence),
-            funding,
-            constraints: Ok(constraints.clone()),
-            solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
-        };
-        let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
-            &model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()),
-        )?);
-        let snapshot = state.control_snapshot(&model, continuation, constraints, through)?;
-        let clock = state.clock_ns;
-        rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, clock)?;
-        Ok((rig, model, clock))
-    }
-
-    /// The decision at the rig's current cut, committed, and the Attempts of
-    /// the commands it prepares (`Engine::take_command`, the Core's durable
-    /// send boundary): (record, the Post commands' (command id, order id,
-    /// side text, price ticks, lots)).
-    #[allow(clippy::type_complexity)]
-    fn decide_and_attempt(rig: &mut Rig, now: u64) -> RigResult<(std::sync::Arc<mm_core::engine::DecisionRecord>, Vec<(u64, u64, &'static str, i64, i64)>)> {
-        let (state, cut) = rig.engine.shared_cut()?;
-        let record = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
-        rig.engine.commit_decision(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?, now)?;
-        let accounting = mm_core::request_budget::TimeRange {
-            lower_ms: MARKET_MS + 40 + (now - MARKET_READY_NS) / 1_000_000,
-            upper_ms: MARKET_MS + 44 + (now - MARKET_READY_NS) / 1_000_000,
-        };
-        let mut posts = Vec::new();
-        for command in &record.plan.commands {
-            rig.engine.take_command(command.id, now, accounting)?;
-            if let mm_core::joint::control::Action::Post { key, side, price, lots } = command.action {
-                posts.push((command.id, key.id, if side > 0 { "BUY" } else { "SELL" }, price, lots));
-            }
-        }
-        Ok((record, posts))
     }
 
     /// #406 positive opportunity, both sides: the quoting model at a 2-tick
