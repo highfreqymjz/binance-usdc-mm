@@ -4040,6 +4040,19 @@ impl State {
                     {
                         return Err("candidate command could not activate under current order obligations".into());
                     }
+                    // The legal domain includes the send boundary's own risk
+                    // gate (§6.1: margin, fee reserve, the authorized stress
+                    // loss limit): each risk-increasing command is checked on
+                    // the state with the whole plan prepared by the same
+                    // function the Attempt runs (`check_maker_send_risk`,
+                    // `FundedExposureBase::check`), so a plan the Core would
+                    // refuse to send is truly illegal here, never chosen
+                    // over a sendable one.
+                    for command in &plan.commands {
+                        if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
+                            preview.check_maker_send_risk(&command.action, now_ns)?;
+                        }
+                    }
                     Ok(())
                 },
             )?;
