@@ -1288,7 +1288,7 @@ pub(super) mod tests {
     fn alternating_kernel_with_a_huge_mean_completes() {
         let rate = 1e6;
         let rows = chain(2, &[(0, 1, rate), (1, 0, rate)], &[1.0, 0.0]);
-        let mut work = 10_000usize;
+        let mut work = crate::control::inventory::WorkUnits::new(10_000);
         let values = evaluate(&segment(&rows, &[0.0, 0.0], &[0.0, 10.0], 1e-9), &mut work).unwrap();
         let node = &values.nodes[1];
         // d = V₀ − V₁ → 1/(2·rate) (the transient e^{−2·10⁷} is gone).
@@ -1319,7 +1319,7 @@ pub(super) mod tests {
     #[test]
     fn unfinished_budget_still_admits_a_positive_b() {
         let rows = chain(3, &[(0, 1, 1.0), (0, 2, 1.0), (1, 0, 1.0), (1, 2, 1.0), (2, 0, 1.0), (2, 1, 1.0)], &[0.0, 10.0, 0.0]);
-        let mut work = 45usize;
+        let mut work = crate::control::inventory::WorkUnits::new(45);
         let values = evaluate(&segment(&rows, &[0.0; 3], &[1.0], 1e-9), &mut work).unwrap();
         let node = &values.nodes[0];
         assert!(node.span_error > 1e-9, "the budget did not stop the solve");

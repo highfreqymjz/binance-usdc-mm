@@ -86,29 +86,46 @@ pub fn thread_cpu_ns() -> Option<u64> {
     }
 }
 
-/// A plain work counter: it has no room for a record, so a refusal empties
-/// it and an empty counter reports one refusal (as work: it cannot tell
-/// memory apart; a counter already empty before a call reports none new).
-/// Production solves use `ResourceLimitedWork`.
+/// A plain work counter, for unbounded budgets and numerical callers that
+/// never classify a failure: it has no room to count refusals and reports
+/// none. A finite budget whose exhaustion a caller classifies is
+/// `WorkUnits` (or `ResourceLimitedWork`).
 impl SolverWork for usize {
     fn remaining(&self) -> usize { *self }
     fn charge(&mut self, amount: usize) -> Result<()> {
-        match self.checked_sub(amount) {
-            Some(left) => *self = left,
-            None => {
-                *self = 0;
-                return Err("inventory solver budget exhausted".into());
-            }
-        }
+        *self = self.checked_sub(amount).ok_or("inventory solver budget exhausted")?;
         Ok(())
     }
     fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
-    fn refusals(&self) -> Refusals {
-        if *self == 0 { Refusals { count: 1, last: Some(ResourceRefusal::Work) } } else { Refusals::default() }
+    fn refusals(&self) -> Refusals { Refusals::default() }
+    fn refuse(&mut self, _refusal: ResourceRefusal) {}
+}
+
+/// A finite work count that counts its refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkUnits {
+    remaining: usize,
+    refused: Refusals,
+}
+
+impl WorkUnits {
+    pub fn new(units: usize) -> Self {
+        Self { remaining: units, refused: Refusals::default() }
     }
-    fn refuse(&mut self, _refusal: ResourceRefusal) {
-        *self = 0;
+}
+
+impl SolverWork for WorkUnits {
+    fn remaining(&self) -> usize { self.remaining }
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        let charged = self.remaining.charge(amount);
+        if charged.is_err() {
+            self.refuse(ResourceRefusal::Work);
+        }
+        charged
     }
+    fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
+    fn refusals(&self) -> Refusals { self.refused }
+    fn refuse(&mut self, refusal: ResourceRefusal) { self.refused.record(refusal); }
 }
 
 /// The caller supplies resource observations from the running deployment.

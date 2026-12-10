@@ -856,6 +856,6 @@ mod tests {
         // A command in flight without a working order (a Post): phase only.
         assert_eq!(side_law(None, Some(vec![(0, 1.0)]), work).unwrap(), vec![(None, 0, 1.0)]);
         // The work it reserves is charged against the budget.
-        assert!(side_law(Some(vec![(0, 0.5), (1, 0.5)]), Some(vec![(0, 0.5), (1, 0.5)]), &mut 3usize).is_err());
+        assert!(side_law(Some(vec![(0, 0.5), (1, 0.5)]), Some(vec![(0, 0.5), (1, 0.5)]), &mut crate::control::inventory::WorkUnits::new(3)).is_err());
     }
 }
