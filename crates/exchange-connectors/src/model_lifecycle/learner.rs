@@ -6055,3 +6055,49 @@ mod funding_step_tests {
         assert!(calibration.group_errors(4 * C, 5, 1, &mark(3), &history).0.is_empty());
     }
 }
+
+#[cfg(test)]
+mod operating_window_tests {
+    use super::*;
+
+    const SECOND: u64 = 1_000_000_000;
+
+    fn state_at(clock_ns: u64, model_epoch: u64) -> State {
+        let mut state = State::new(crate::engine_rig::config_with(crate::engine_rig::mandate()).unwrap()).unwrap();
+        state.position_confirmed = true;
+        state.clock_ns = clock_ns;
+        state.model_epoch = model_epoch;
+        state
+    }
+
+    fn tick(receive_ns: u64) -> Event {
+        Event::Ticker(mm_core::facts::Ticker { bid: 100, bid_quantity: 1, ask: 101, ask_quantity: 1, receive_ns })
+    }
+
+    /// The diagnostic window of #410 ends at the release boundary only (a
+    /// model install here), never inside it, and its completed values
+    /// follow their definitions: for a flat, confirmed book with no
+    /// requests and no fills, zero fills, zero maker and request rates,
+    /// zero mean capital and a zero wealth rate over exactly [start, end].
+    /// The window keeps its own counters: it does not reattribute or cut
+    /// the private calibration's labels, which live in `DecisionLabels` with
+    /// their own frozen endpoints.
+    #[test]
+    fn a_window_closes_at_the_release_boundary_and_accumulates_by_definition() {
+        let mut windows = OperatingWindows::default();
+        let (opening, inside, install) = (state_at(SECOND, 1), state_at(5 * SECOND, 1), state_at(9 * SECOND, 2));
+        windows.observe(&opening, &opening, &tick(SECOND), 1.0).unwrap();
+        assert_eq!(windows.window_start_ns, Some(SECOND));
+        windows.observe(&opening, &inside, &tick(5 * SECOND), 1.0).unwrap();
+        assert_eq!(windows.completed_count, 0, "the same release: the window stays open");
+        windows.observe(&inside, &install, &tick(9 * SECOND), 1.0).unwrap();
+        assert_eq!(windows.completed_count, 1);
+        let completed = windows.latest_completed.as_ref().unwrap();
+        assert_eq!((completed.start_ns, completed.end_ns, completed.fills), (SECOND, 9 * SECOND, 0));
+        assert_eq!((completed.maker_rate, completed.request_rate), (0.0, 0.0));
+        assert_eq!(completed.capital_mean, Some(Interval::point(0.0)));
+        assert_eq!(completed.profit_rate_x, Some(Interval::point(0.0)));
+        // The next window opens at the boundary under the new release.
+        assert_eq!(windows.window_start_ns, Some(9 * SECOND));
+    }
+}
