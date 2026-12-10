@@ -7736,9 +7736,19 @@ impl State {
                     let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
                         .map_or(1.0, |law| law.ahead_odds);
                     if trade.price % units.tick == 0 {
+                        // The allocation law in force at the print and the
+                        // resting side's best then (`ExecutionBelief::observe_trade`).
+                        let structural = crate::control::model::ConditionalServiceLaw::default();
+                        let service = self.model.as_ref().map_or(&structural, |model| &model.execution.service);
+                        let resting_best = if trade.side > 0 {
+                            self.book.asks.first_key_value().map(|(price, _)| *price)
+                        } else {
+                            self.book.bids.last_key_value().map(|(price, _)| *price)
+                        }.filter(|price| price % units.tick == 0).map(|price| price / units.tick);
                         self.execution.observe_trade(
                             trade.side, trade.price / units.tick,
                             trade.normal_quantity.map(|quantity| quantity / units.lot), removal_odds,
+                            service, resting_best,
                         )?;
                     }
                 }

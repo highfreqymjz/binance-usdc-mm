@@ -258,6 +258,9 @@ impl ExecutionBelief {
             let mut queue_ahead = prior.and_then(|prior| prior.queue_ahead.clone());
             let mut queue_entering = false;
             let mut queue_track = prior.filter(|_| !revised).and_then(|prior| prior.queue_track.clone());
+            // A window whose conditional expansion is refused memory leaves
+            // the queue law Unknown, never truncated.
+            let mut expansion_refused = false;
             // The entry record: this generation's own, or the one kept for
             // it under the generation whose amendment requested it.
             let mut queue_entry = match prior {
@@ -325,16 +328,16 @@ impl ExecutionBelief {
                             // One depth update: its window's prints, then
                             // the rest of the fall as removals.
                             let fall = (before - now).max(0);
-                            track.pending_prints.sort_unstable();
+                            track.pending_prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
                             let mut printed = 0_i64;
                             let mut prints = Vec::new();
-                            track.pending_prints.retain(|&(ms, lots)| {
+                            track.pending_prints.retain(|&(ms, lots, allocation)| {
                                 // A print at the update's own time belongs to
                                 // it as far as the fall accounts for its lots.
                                 let inside = ms < to || (ms == to && printed.saturating_add(lots) <= fall);
                                 if inside {
                                     printed = printed.saturating_add(lots);
-                                    prints.push((ms, lots));
+                                    prints.push((ms, lots, allocation));
                                 }
                                 !inside
                             });
@@ -343,15 +346,20 @@ impl ExecutionBelief {
                                 before: track.settled.clone(), removals_before: track.ahead_removals,
                                 level_before_lots: before, fall_lots: fall, from_ms: from, to_ms: to, prints,
                             };
-                            let (settled, removals) = window.settle(removal_ahead_odds)?;
-                            track.settled = settled;
-                            track.ahead_removals = window.removals_before.plus(removals);
-                            track.last_window = Some(window);
-                            track.depth_ms = Some(to);
+                            match window.settle(removal_ahead_odds, None)? {
+                                Some((settled, removals)) => {
+                                    track.settled = settled;
+                                    track.ahead_removals = window.removals_before.plus(removals);
+                                    track.last_window = Some(window);
+                                    track.depth_ms = Some(to);
+                                }
+                                // The expansion was refused memory.
+                                None => expansion_refused = true,
+                            }
                         }
                         track.others_level_lots = Some(now);
                         track.settled.cap(now);
-                        queue_ahead = Some(track.view(Some(now)));
+                        queue_ahead = track.view(Some(now));
                     }
                     (_, Some(now), _, Some(to)) => {
                         // Coverage returns or the book was rebuilt: no fall
@@ -359,9 +367,9 @@ impl ExecutionBelief {
                         track.others_level_lots = Some(now);
                         track.depth_ms = Some(to);
                         track.last_window = None;
-                        track.pending_prints.retain(|&(ms, _)| ms > to);
+                        track.pending_prints.retain(|&(ms, ..)| ms > to);
                         track.settled.cap(now);
-                        queue_ahead = Some(track.view(Some(now)));
+                        queue_ahead = track.view(Some(now));
                     }
                     (_, None, ..) => {
                         // The level is not covered: nothing is conditioned.
@@ -389,7 +397,7 @@ impl ExecutionBelief {
                 // update at or after that time has closed its entry window.
                 match entry.rest(effective_ms, remaining_lots, removal_ahead_odds, self.continuous_prints)? {
                     QueueRest::Placed(track) => {
-                        queue_ahead = Some(track.view(track.others_level_lots));
+                        queue_ahead = track.view(track.others_level_lots);
                         queue_track = Some(*track);
                     }
                     QueueRest::Waiting => {
@@ -405,6 +413,10 @@ impl ExecutionBelief {
                 }
             } else {
                 queue_ahead = None;
+            }
+            if expansion_refused {
+                queue_ahead = None;
+                queue_track = None;
             }
             // Once both feeds have observations beyond the entry cut,
             // ordinary settlement can release the detailed entry history.
@@ -454,9 +466,27 @@ impl ExecutionBelief {
     /// queue belief of the orders it could have served is dropped. The
     /// order's own fill arrives on the private stream and sets A = 0 there;
     /// a print never fills an order here.
+    /// One aggregate print. `service` is the allocation law of the model
+    /// installed when the print is observed and `resting_best_ticks` the
+    /// resting side's best price then: each print records the allocation
+    /// probability p_c of its condition for every own order it reaches
+    /// (`ConditionalServiceLaw::allocation_probability`), so a later model
+    /// never re-weighs it. Without the resting best the condition is not
+    /// known and the queue law of the orders it reaches is dropped.
     pub fn observe_trade(
         &mut self, aggressor: i8, price_ticks: i64, ordinary_lots: Option<i64>, removal_ahead_odds: f64,
+        service: &super::model::ConditionalServiceLaw, resting_best_ticks: Option<i64>,
     ) -> Result<()> {
+        let allocation = |order: &OrderBelief, lots: i64| -> Option<f64> {
+            let best = resting_best_ticks?;
+            let side = if order.side > 0 { 0 } else { 1 };
+            Some(service.allocation_probability(super::model::ServiceCondition {
+                side,
+                distance_ticks: if side == 0 { best - price_ticks } else { price_ticks - best },
+                order_lots: u64::try_from(order.remaining_lots).ok()?,
+                ordinary_lots: u64::try_from(lots).ok()?,
+            }))
+        };
         let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
             && order.price_ticks == price_ticks && order.queue_track.as_ref().is_some_and(|track| !track.reached);
         let entering = |order: &OrderBelief| order.side == -aggressor
@@ -467,10 +497,11 @@ impl ExecutionBelief {
         // its effect time when that is known.
         if self.orders.values().any(entering) {
             for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| entering(order)) {
-                let print = ordinary_lots.zip(print_ms);
+                let print = ordinary_lots.zip(print_ms)
+                    .and_then(|(lots, ms)| allocation(order, lots).map(|p| (lots, ms, p)));
                 if order.price_ticks == price_ticks {
                     match (order.queue_entry.as_mut(), print) {
-                        (Some(entry), Some((lots, ms))) if entry.has_room() => entry.prints.push_back((ms, lots)),
+                        (Some(entry), Some((lots, ms, p))) if entry.has_room() => entry.prints.push_back((ms, lots, p)),
                         _ => {
                             order.queue_entry = None;
                             if !order.queue_track.as_ref().is_some_and(|track| track.reached) {
@@ -482,7 +513,7 @@ impl ExecutionBelief {
                 }
                 if order.amend_entry.as_ref().is_some_and(|(_, price, _)| *price == price_ticks) {
                     match (order.amend_entry.as_mut(), print) {
-                        (Some((_, _, entry)), Some((lots, ms))) if entry.has_room() => entry.prints.push_back((ms, lots)),
+                        (Some((_, _, entry)), Some((lots, ms, p))) if entry.has_room() => entry.prints.push_back((ms, lots, p)),
                         _ => order.amend_entry = None,
                     }
                 }
@@ -492,7 +523,8 @@ impl ExecutionBelief {
             return Ok(());
         }
         for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| touched(order)) {
-            let (Some(lots), Some(ms), Some(track)) = (ordinary_lots, print_ms, order.queue_track.as_mut()) else {
+            let p = ordinary_lots.and_then(|lots| allocation(order, lots));
+            let (Some(lots), Some(ms), Some(p), Some(track)) = (ordinary_lots, print_ms, p, order.queue_track.as_mut()) else {
                 order.queue_ahead = None;
                 order.queue_track = None;
                 continue;
@@ -506,7 +538,7 @@ impl ExecutionBelief {
                 match entry.rest(effect, order.remaining_lots, removal_ahead_odds, self.continuous_prints)? {
                     QueueRest::Placed(replayed) => {
                         *track = *replayed;
-                        order.queue_ahead = Some(track.view(track.others_level_lots));
+                        order.queue_ahead = track.view(track.others_level_lots);
                     }
                     _ => {
                         order.queue_ahead = None;
@@ -521,14 +553,18 @@ impl ExecutionBelief {
                 && window.prints.iter().map(|print| print.1).sum::<i64>().saturating_add(lots) <= window.fall_lots);
             if ms > depth_ms || (ms == depth_ms && !closes) {
                 // After the last depth update: served now, settled with the next.
-                track.pending_prints.push((ms, lots));
+                track.pending_prints.push((ms, lots, p));
                 track.printed_lots = track.printed_lots.saturating_add(lots);
             } else if let Some(window) = track.last_window.as_mut().filter(|window| ms > window.from_ms) {
                 // Its window was settled without it: settle it again from
                 // the belief before that window.
-                window.prints.push((ms, lots));
+                window.prints.push((ms, lots, p));
                 track.printed_lots = track.printed_lots.saturating_add(lots);
-                let (settled, removals) = window.settle(window.frozen_odds.unwrap_or(removal_ahead_odds))?;
+                let Some((settled, removals)) = window.settle(window.frozen_odds.unwrap_or(removal_ahead_odds), None)? else {
+                    order.queue_ahead = None;
+                    order.queue_track = None;
+                    continue;
+                };
                 track.settled = settled;
                 track.ahead_removals = window.removals_before.plus(removals);
                 if let Some(now) = track.others_level_lots {
@@ -541,7 +577,7 @@ impl ExecutionBelief {
                 order.queue_track = None;
                 continue;
             }
-            order.queue_ahead = Some(track.view(track.others_level_lots));
+            order.queue_ahead = track.view(track.others_level_lots);
         }
         Ok(())
     }
@@ -582,7 +618,7 @@ pub struct QueueTrack {
     /// The belief conditioned through `depth_ms`.
     pub settled: QueueBelief,
     /// (exchange ms, ordinary lots) of the prints after `depth_ms`.
-    pub pending_prints: Vec<(u64, i64)>,
+    pub pending_prints: Vec<Print>,
     /// The last settled window, for a print of it that arrives late.
     pub last_window: Option<QueueWindow>,
 }
@@ -604,13 +640,16 @@ impl QueueTrack {
 
     /// The belief at the cut: the settled one served by the prints after
     /// its depth update, within the others' displayed level.
-    fn view(&self, others: Option<i64>) -> QueueBelief {
+    /// None when memory for serving the pending prints is not admitted.
+    fn view(&self, others: Option<i64>) -> Option<QueueBelief> {
         let mut belief = self.settled.clone();
-        belief.serve(self.pending_prints.iter().map(|print| print.1).sum());
+        for &(_, lots, allocation) in &self.pending_prints {
+            belief.serve(lots, allocation)?;
+        }
         if let Some(others) = others {
             belief.cap(others);
         }
-        belief
+        Some(belief)
     }
 }
 
@@ -626,8 +665,8 @@ pub struct QueueEntry {
     /// (exchange ms of the depth update, displayed lots, own lots among
     /// them that leave when the generation takes effect).
     updates: imbl::Vector<(u64, i64, i64)>,
-    /// (exchange ms, ordinary lots) of the prints at the price.
-    prints: imbl::Vector<(u64, i64)>,
+    /// The prints at the price (`Print`).
+    prints: imbl::Vector<Print>,
     // Allocation law in force at each closing cut where the odds changed.
     #[serde(default)]
     odds_by_cut: imbl::OrdMap<u64, f64>,
@@ -685,54 +724,80 @@ impl QueueEntry {
     /// the observed addition count, its unobserved times are uniform. Process
     /// each print and the effect in time order. Retain the number of joins
     /// still to come jointly with the depth seen by the entering generation.
-    /// A path cannot consume liquidity before it arrives.
+    /// A path cannot consume liquidity before it arrives. The prints before
+    /// and after the effect serve S_i ~ Binomial(V_i, p_i) (`Print`),
+    /// conditional on their group totals `totals` (the caller enumerates
+    /// them); the queue after the window is the entry depth less the service
+    /// after the effect on the same path.
+    #[allow(clippy::too_many_arguments)]
     fn entry_with_joins(
-        from: u64, to: u64, effect: u64, initial: i64, joins: i64, prints: &[(u64, i64)],
+        from: u64, to: u64, effect: u64, initial: i64, joins: i64,
+        earlier: &[Print], later: &[Print], totals: (i64, i64),
     ) -> Option<(QueueBelief, QueueBelief)> {
-        // Bound the full transition expansion before allocating a binomial
-        // support. Exhaustion leaves the entire entry law unidentified.
-        let mut budget = crate::input::PUBLIC_IDENTITY_WINDOW.pow(2);
-        if usize::try_from(joins).ok()? >= budget { return None; }
-        if prints.is_empty() {
-            let fraction = (effect - from) as f64 / (to - from) as f64;
-            let atoms = binomial(joins, fraction).into_iter()
-                .map(|(added, mass)| (initial + added, mass)).collect();
-            let entry = QueueBelief { atoms };
-            return Some((entry.clone(), entry));
-        }
-        let mut nodes: Vec<_> = prints.iter().map(|&(ms, lots)| (ms, false, lots)).collect();
-        nodes.push((effect, true, 0));
-        nodes.sort_unstable(); // Tied prints precede entry in this structural bridge.
-        let mut states = BTreeMap::from([((joins, None), 1.0)]);
+        let groups = [PrintService::new(earlier)?, PrintService::new(later)?];
+        // (ms, kind, index): kind 0 a print before the effect, 1 the effect,
+        // 2 a print after it. Tied prints precede entry in this structural
+        // bridge.
+        let mut nodes: Vec<(u64, u8, usize)> = earlier.iter().enumerate().map(|(i, print)| (print.0, 0, i)).collect();
+        nodes.push((effect, 1, 0));
+        nodes.extend(later.iter().enumerate().map(|(i, print)| (print.0, 2, i)));
+        nodes.sort_unstable();
+        // (joins to come, entry depth, consumed, service left in the group,
+        // service after the effect) and mass, sorted by key.
+        type Key = (i64, Option<i64>, i64, i64, i64);
+        let mut states: Vec<(Key, f64)> = vec![((joins, None, 0, totals.0, 0), 1.0)];
         let mut previous = from;
-        let mut consumed = 0;
-        let mut after_effect = 0;
-        for (ms, enters, service) in nodes {
+        for (ms, kind, index) in nodes {
             let elapsed = ms - previous;
             let share = if previous == to { 0.0 } else { elapsed as f64 / (to - previous) as f64 };
-            let mut next = BTreeMap::new();
-            for ((remaining, entry), mass) in states {
-                let branches = if share == 0.0 || share == 1.0 { 1 } else { usize::try_from(remaining).ok()?.checked_add(1)? };
-                budget = budget.checked_sub(branches)?;
-                for (added, probability) in binomial(remaining, share) {
+            let mut next: Vec<(Key, f64)> = Vec::new();
+            for ((remaining, entry, consumed, service_left, served_after), mass) in states {
+                let draws = match kind {
+                    1 => vec![(0, 1.0)],
+                    0 => groups[0].conditional(index, service_left),
+                    _ => groups[1].conditional(index, service_left),
+                };
+                let arrivals = binomial(remaining, share);
+                // Admit the memory of this state's successors before
+                // forming them.
+                next.try_reserve(arrivals.len().checked_mul(draws.len().max(1))?).ok()?;
+                for (added, probability) in arrivals {
                     let remaining = remaining - added;
                     let available = initial.checked_add(joins - remaining)?.checked_sub(consumed)?;
-                    if service > available { continue; }
-                    let entry = if enters { Some(available) } else { entry };
-                    *next.entry((remaining, entry)).or_insert(0.0) += mass * probability;
+                    if kind == 1 {
+                        if service_left != 0 { continue; }
+                        next.push(((remaining, Some(available), consumed, totals.1, served_after), mass * probability));
+                        continue;
+                    }
+                    for &(served, weight) in &draws {
+                        if served > available { continue; }
+                        let after = served_after + if kind == 2 { served } else { 0 };
+                        next.push(((remaining, entry, consumed + served, service_left - served, after), mass * probability * weight));
+                    }
                 }
             }
-            if ms > effect { after_effect += service; }
-            consumed += service;
+            next.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            next.dedup_by(|later, earlier| {
+                let same = later.0 == earlier.0;
+                if same { earlier.1 += later.1; }
+                same
+            });
             previous = ms;
             states = next;
         }
-        let mut entry = QueueBelief { atoms: states.into_iter()
-            .filter_map(|((_, ahead), p)| ahead.filter(|_| p > 0.0).map(|a| (a, p))).collect() };
-        if entry.atoms.is_empty() { return None; }
+        let (mut entry_atoms, mut settled_atoms) = (Vec::new(), Vec::new());
+        for ((_, entry, _, service_left, served_after), mass) in states {
+            let (Some(ahead), 0) = (entry, service_left) else { continue };
+            if mass > 0.0 {
+                entry_atoms.push((ahead, mass));
+                settled_atoms.push(((ahead - served_after).max(0), mass));
+            }
+        }
+        if entry_atoms.is_empty() { return None; }
+        let mut entry = QueueBelief { atoms: entry_atoms };
         entry.settle();
-        let mut settled = entry.clone();
-        settled.serve(after_effect);
+        let mut settled = QueueBelief { atoms: settled_atoms };
+        settled.settle();
         Some((entry, settled))
     }
 
@@ -761,41 +826,53 @@ impl QueueEntry {
         if first >= from { return Ok(QueueRest::Unknown); }
         if last <= to { return Ok(QueueRest::Waiting); }
         let (before_level, after_level) = (others(&self.updates[index - 1]), others(&self.updates[index]));
-        let mut prints: Vec<_> = self.prints.iter().copied().collect();
-        prints.sort_unstable_by_key(|print| print.0);
+        let mut prints: Vec<Print> = self.prints.iter().copied().collect();
+        prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let odds_at = |cut| self.odds_by_cut.range(..=cut).next_back().map_or(odds, |(_, value)| *value);
-        let lots_in = |low: u64, high: u64| -> Vec<(u64, i64)> {
+        let lots_in = |low: u64, high: u64| -> Vec<Print> {
             let begin = prints.partition_point(|p| p.0 <= low);
             let end = prints.partition_point(|p| p.0 <= high);
             prints[begin..end].to_vec()
         };
         // A print at E's own millisecond is not known to follow it: it does not serve.
-        let earlier: i64 = self.prints.iter().filter(|print| print.0 > from && print.0 <= effective_ms).map(|print| print.1).sum();
+        let earlier = lots_in(from, effective_ms);
         let later = lots_in(effective_ms, to);
-        let later_lots: i64 = later.iter().map(|print| print.1).sum();
-        let unattributed = before_level - after_level - earlier - later_lots;
         let position = ((effective_ms - from) as f64 / (to - from) as f64).clamp(0.0, 1.0);
+        // The prints' service is random (`Print`): the window's net change
+        // is decomposed for each pair of totals served before and after E.
+        let (Some(early), Some(late)) = (PrintService::new(&earlier), PrintService::new(&later))
+            else { return Ok(QueueRest::Unknown) };
+        let (early_totals, late_totals) = (early.total(), late.total());
         let (mut atoms, mut removals) = (Vec::new(), AheadRemovals::default());
         let mut entry = QueueBelief { atoms: Vec::new() };
-        if unattributed < 0 {
-            let Some((placed, final_queue)) = Self::entry_with_joins(from, to, effective_ms, before_level,
-                -unattributed, &lots_in(from, to)) else { return Ok(QueueRest::Unknown) };
-            entry = placed;
-            atoms = final_queue.atoms;
-        } else {
-            for (split, weight) in binomial(unattributed, position) {
-                let split = split.clamp(0, unattributed.abs());
-                let at_effect = before_level - earlier - split;
-                let removed_after = unattributed - split;
-                let window = QueueWindow {
-                    frozen_odds: Some(odds_at(to)),
-                    before: QueueBelief::point(at_effect), removals_before: AheadRemovals::default(), level_before_lots: at_effect,
-                    fall_lots: later_lots + removed_after, from_ms: effective_ms, to_ms: to, prints: later.clone(),
-                };
-                let (belief, added) = window.settle(odds_at(to))?;
-                entry.atoms.push((at_effect, weight));
-                removals = removals.plus(added.scaled(weight));
-                atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
+        for &(early_served, early_mass) in &early_totals {
+            for &(late_served, late_mass) in &late_totals {
+                let pair = early_mass * late_mass;
+                let unattributed = before_level - after_level - early_served - late_served;
+                if unattributed < 0 {
+                    let Some((placed, final_queue)) = Self::entry_with_joins(from, to, effective_ms, before_level,
+                        -unattributed, &earlier, &later, (early_served, late_served))
+                    else { return Ok(QueueRest::Unknown) };
+                    entry.atoms.extend(placed.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
+                    atoms.extend(final_queue.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
+                } else {
+                    for (split, weight) in binomial(unattributed, position) {
+                        let split = split.clamp(0, unattributed.abs());
+                        let at_effect = before_level - early_served - split;
+                        let removed_after = unattributed - split;
+                        let window = QueueWindow {
+                            frozen_odds: Some(odds_at(to)),
+                            before: QueueBelief::point(at_effect), removals_before: AheadRemovals::default(), level_before_lots: at_effect,
+                            fall_lots: late_served + removed_after, from_ms: effective_ms, to_ms: to, prints: later.clone(),
+                        };
+                        let Some((belief, added)) = window.settle(odds_at(to), Some(late_served))?
+                        else { return Ok(QueueRest::Unknown) };
+                        let weight = pair * weight;
+                        entry.atoms.push((at_effect, weight));
+                        removals = removals.plus(added.scaled(weight));
+                        atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
+                    }
+                }
             }
         }
         entry.settle();
@@ -820,7 +897,7 @@ impl QueueEntry {
                 level_before_lots: level_before, fall_lots: (level_before - level_now).max(0),
                 from_ms: before.0, to_ms: after.0, prints: lots_in(before.0, after.0),
             };
-            let (settled, added) = window.settle(odds_at(after.0))?;
+            let Some((settled, added)) = window.settle(odds_at(after.0), None)? else { return Ok(QueueRest::Unknown) };
             track.settled = settled;
             track.settled.cap(level_now);
             track.ahead_removals = window.removals_before.plus(added);
@@ -848,18 +925,24 @@ pub struct QueueWindow {
     fall_lots: i64,
     from_ms: u64,
     to_ms: u64,
-    prints: Vec<(u64, i64)>,
+    prints: Vec<Print>,
 }
 
 impl QueueWindow {
-    /// The belief after the window and the removals ahead it expects. The
-    /// prints serve V lots; the fall they do not account for is c removed
-    /// lots among the L others. With both, the c removals are spread evenly
-    /// over the window under the base law. Integrate their allocations
-    /// between the actual print times in exchange order.
-    fn settle(&self, odds: f64) -> Result<(QueueBelief, AheadRemovals)> {
-        let printed: i64 = self.prints.iter().map(|print| print.1).sum();
-        let removed = (self.fall_lots - printed).max(0);
+    /// The belief after the window and the removals ahead it expects; None
+    /// when the memory of the expansion is not admitted.
+    /// Print i serves S_i ~ Binomial(V_i, p_i) lots of the level (`Print`);
+    /// the fall the prints do not account for, C = max(fall − ΣS, 0), is c
+    /// removed lots among the L others, spread evenly over the window under
+    /// the base law, so the removal counts between successive prints are
+    /// multinomial (factored into conditional binomials). The joint law is
+    /// enumerated exactly on (removals to come, service to come, others
+    /// left): the total ΣS first (the convolution of the prints' laws, or
+    /// `served_total` when the caller has conditioned on it), then each S_i
+    /// conditional on the service still to come. With every p = 1 this is the
+    /// deterministic decomposition C = max(fall − ΣV, 0). Probability mass is
+    /// conserved: every branch is kept or the whole window is Unknown.
+    fn settle(&self, odds: f64, served_total: Option<i64>) -> Result<Option<(QueueBelief, AheadRemovals)>> {
         let log_odds = odds.ln();
         let remove = |belief: &mut QueueBelief, lots: i64, population: i64| -> Result<AheadRemovals> {
             if lots <= 0 || population <= 0 {
@@ -868,56 +951,82 @@ impl QueueWindow {
             let (expected, slope) = belief.remove(lots, population, odds)?;
             Ok(AheadRemovals { expected_lots: expected, slope_lots: slope, slope_log_odds_lots: slope * log_odds })
         };
-        if printed == 0 || removed == 0 {
-            let mut belief = self.before.clone();
-            belief.serve(printed);
-            let removals = remove(&mut belief, removed, self.level_before_lots)?;
-            return Ok((belief, removals));
-        }
-        // Conditional on the c unobserved removal times being uniform in
-        // this L2 window, their counts between successive prints are
-        // multinomial. Factor that law into conditional binomials; serving
-        // two prints at their mean time would change their FIFO allocation.
         let mut prints = self.prints.clone();
-        prints.sort_unstable_by_key(|p| p.0);
-        // For each remaining removal count, hold its mass and conditional
-        // queue belief. Past exposure is additive, so its expectation can
-        // be accumulated once at the node where it arises.
-        let mut states = BTreeMap::from([(removed, (1.0, self.before.clone()))]);
+        prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let Some(service) = PrintService::new(&prints) else { return Ok(None) };
+        let totals = match served_total {
+            Some(total) => vec![(total, 1.0)],
+            None => service.total(),
+        };
+        // (removals to come, service to come, others left) → (mass, belief).
+        let mut states: BTreeMap<(i64, i64, i64), (f64, QueueBelief)> = BTreeMap::new();
+        for (total, mass) in totals {
+            let removed = (self.fall_lots - total).max(0);
+            merge_state(&mut states, (removed, total, self.level_before_lots), mass, &self.before);
+        }
         let mut exposure = AheadRemovals::default();
         let mut previous = self.from_ms;
-        let mut served = 0_i64;
-        prints.push((self.to_ms, 0));
-        for (ms, lots) in prints {
-            let ms = ms.clamp(previous, self.to_ms);
+        for index in 0..=prints.len() {
+            let last = index == prints.len();
+            let ms = if last { self.to_ms } else { prints[index].0 }.clamp(previous, self.to_ms);
             let fraction = if ms == self.to_ms { 1.0 } else {
                 (ms - previous) as f64 / (self.to_ms - previous) as f64
             };
-            let mut next: BTreeMap<i64, Vec<(i64, f64)>> = BTreeMap::new();
-            for (remaining, (mass, belief)) in states {
-                let population = self.level_before_lots - (removed - remaining) - served;
+            // (state, queue ahead, mass) of every successor atom.
+            let mut next: Vec<((i64, i64, i64), i64, f64)> = Vec::new();
+            for ((remaining, service_left, population), (mass, belief)) in states {
+                let draws = if last { vec![(0, 1.0)] } else { service.conditional(index, service_left) };
                 for (count, probability) in binomial(remaining, fraction) {
                     let branch = mass * probability;
                     if branch == 0.0 { continue; }
                     let mut after = belief.clone();
                     exposure = exposure.plus(remove(&mut after, count, population)?.scaled(branch));
-                    after.serve(lots);
-                    next.entry(remaining - count).or_default().extend(
-                        after.atoms.iter().map(|&(ahead, weight)| (ahead, branch * weight))
-                    );
+                    // Admit the memory of these successors before forming them.
+                    let Some(additional) = after.atoms.len().checked_mul(draws.len()) else { return Ok(None) };
+                    if next.try_reserve(additional).is_err() { return Ok(None) }
+                    for &(served, weight) in &draws {
+                        let key = (remaining - count, service_left - served, population - count - served);
+                        next.extend(after.atoms.iter().map(|&(ahead, w)| (key, (ahead - served).max(0), branch * weight * w)));
+                    }
                 }
             }
-            states = next.into_iter().map(|(remaining, atoms)| {
-                let mass = atoms.iter().map(|(_, p)| p).sum::<f64>();
-                let mut belief = QueueBelief { atoms };
+            next.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            states = BTreeMap::new();
+            for group in next.chunk_by(|a, b| a.0 == b.0) {
+                let mass = group.iter().map(|entry| entry.2).sum::<f64>();
+                let mut belief = QueueBelief { atoms: group.iter().map(|entry| (entry.1, entry.2)).collect() };
                 belief.settle();
-                (remaining, (mass, belief))
-            }).collect();
+                states.insert(group[0].0, (mass, belief));
+            }
             previous = ms;
-            served += lots;
         }
-        let (_, belief) = states.remove(&0).ok_or("queue window lost its conditional mass")?;
-        Ok((belief, exposure))
+        let atoms: Vec<(i64, f64)> = states.into_iter()
+            .filter(|((remaining, service_left, _), _)| *remaining == 0 && *service_left == 0)
+            .flat_map(|(_, (mass, belief))| belief.atoms.into_iter().map(move |(ahead, w)| (ahead, mass * w)))
+            .collect();
+        if atoms.is_empty() {
+            return Err("queue window lost its conditional mass".into());
+        }
+        let mut belief = QueueBelief { atoms };
+        belief.settle();
+        Ok(Some((belief, exposure)))
+    }
+}
+
+/// Add `mass` of `belief` to the state `key`, mixing beliefs by mass.
+fn merge_state(states: &mut BTreeMap<(i64, i64, i64), (f64, QueueBelief)>, key: (i64, i64, i64), mass: f64, belief: &QueueBelief) {
+    match states.get_mut(&key) {
+        Some((held, existing)) => {
+            let total = *held + mass;
+            let mut atoms: Vec<(i64, f64)> = existing.atoms.iter().map(|&(a, w)| (a, w * *held / total)).collect();
+            atoms.extend(belief.atoms.iter().map(|&(a, w)| (a, w * mass / total)));
+            *existing = QueueBelief { atoms };
+            existing.settle();
+            *held = total;
+        }
+        None => {
+            states.insert(key, (mass, belief.clone()));
+        }
     }
 }
 
@@ -1012,11 +1121,6 @@ impl QueueBelief {
         self.atoms.iter().map(|&(lots, mass)| lots as f64 * mass).sum()
     }
 
-    /// The largest lots with mass.
-    pub fn deepest(&self) -> i64 {
-        self.atoms.last().map_or(0, |atom| atom.0)
-    }
-
     /// With a ahead, every lot ahead stays with probability `survival(a)`,
     /// independently: each atom a becomes Binomial(a, survival(a)), exactly
     /// (final design §6: removals before the service of the event; the
@@ -1051,16 +1155,29 @@ impl QueueBelief {
         self.atoms = merged;
     }
 
-    /// Same-price service of `lots` from the front: A' = max(A − V, 0).
-    pub fn serve(&mut self, lots: i64) {
+    /// A print of `lots` ordinary lots at the price with allocation
+    /// probability `allocation`: S ~ Binomial(lots, allocation) of them reach
+    /// the queue from the front, A' = max(A − S, 0), mixed over S on its
+    /// whole support (allocation 1: the shift by `lots`). None, the belief
+    /// unchanged, when the memory of the expansion is not admitted.
+    pub fn serve(&mut self, lots: i64, allocation: f64) -> Option<()> {
         if lots <= 0 {
-            return;
+            return Some(());
         }
-        for atom in &mut self.atoms {
-            atom.0 = (atom.0 - lots).max(0);
+        let law = binomial(lots, allocation);
+        let branches = self.atoms.len().checked_mul(law.len())?;
+        let mut atoms = Vec::new();
+        atoms.try_reserve_exact(branches).ok()?;
+        for &(ahead, weight) in &self.atoms {
+            for &(served, probability) in &law {
+                atoms.push(((ahead - served).max(0), weight * probability));
+            }
         }
+        self.atoms = atoms;
         self.settle();
+        Some(())
     }
+
 
     /// Everything ahead is displayed: A ≤ the others' level.
     pub fn cap(&mut self, level: i64) {
@@ -1277,6 +1394,67 @@ pub fn binomial(n: i64, p: f64) -> Vec<(i64, f64)> {
     terms
 }
 
+/// One ordinary print at an own order's price: (exchange ms, ordinary lots
+/// V, allocation probability p_c). Of its V lots, S ~ Binomial(V, p_c)
+/// reach the displayed FIFO queue at the price; p_c is the
+/// `ConditionalServiceLaw::allocation_probability` of the model installed
+/// when the print was observed (`ExecutionBelief::observe_trade`), never
+/// recomputed under a later law.
+pub type Print = (u64, i64, f64);
+
+/// The service laws of a sequence of prints, S_i ~ Binomial(V_i, p_i)
+/// independent, and the laws of their suffix sums, for drawing each S_i
+/// conditional on the service still to come.
+struct PrintService {
+    laws: Vec<Vec<(i64, f64)>>,
+    /// suffix[i][r] = P(Σ_{j≥i} S_j = r); suffix[n] = δ₀.
+    suffix: Vec<Vec<f64>>,
+}
+
+impl PrintService {
+    /// None when the memory of the convolutions is not admitted.
+    fn new(prints: &[Print]) -> Option<Self> {
+        let laws: Vec<Vec<(i64, f64)>> = prints.iter().map(|print| binomial(print.1, print.2)).collect();
+        let mut suffix: Vec<Vec<f64>> = vec![vec![1.0]];
+        for law in laws.iter().rev() {
+            let last = suffix.last()?;
+            let largest = usize::try_from(law.iter().map(|entry| entry.0).max().unwrap_or(0)).ok()?;
+            let width = last.len().checked_add(largest)?;
+            let mut next = Vec::new();
+            next.try_reserve_exact(width).ok()?;
+            next.resize(width, 0.0);
+            for &(served, probability) in law {
+                let served = usize::try_from(served).ok()?;
+                for (rest, mass) in last.iter().enumerate() {
+                    next[served + rest] += probability * mass;
+                }
+            }
+            suffix.push(next);
+        }
+        suffix.reverse();
+        Some(Self { laws, suffix })
+    }
+
+    /// The law of Σ S_i over its support.
+    fn total(&self) -> Vec<(i64, f64)> {
+        self.suffix[0].iter().enumerate().filter(|entry| *entry.1 > 0.0)
+            .map(|(total, mass)| (total as i64, *mass)).collect()
+    }
+
+    /// P(S_i = s | Σ_{j≥i} S_j = remaining).
+    fn conditional(&self, index: usize, remaining: i64) -> Vec<(i64, f64)> {
+        let at = |law: &Vec<f64>, r: i64| usize::try_from(r).ok().and_then(|r| law.get(r).copied()).unwrap_or(0.0);
+        let here = at(&self.suffix[index], remaining);
+        if !(here > 0.0) {
+            return Vec::new();
+        }
+        self.laws[index].iter().filter_map(|&(served, probability)| {
+            let mass = probability * at(&self.suffix[index + 1], remaining - served);
+            (mass > 0.0).then_some((served, mass / here))
+        }).collect()
+    }
+}
+
 /// Displayed size at the order's own price. A Binance aggregate trade is
 /// one price; it serves only that level, so better levels are not queue
 /// ahead of a same-price print. The public level bounds displayed external
@@ -1346,6 +1524,62 @@ mod tests {
         let (expected, variance) = belief.remove(5, 20, 1.0).unwrap();
         assert_eq!(belief.atoms(), &[(0, 0.5), (15, 0.5)]);
         assert!((expected - 2.5).abs() < 1e-15 && variance == 0.0);
+    }
+
+    /// Allocation 1 is the deterministic shift; allocation ½ of 2 lots
+    /// against A = 2 is S ∈ {0, 1, 2} with ¼, ½, ¼, so A' = {0: ¼, 1: ½, 2: ¼}.
+    #[test]
+    fn serve_mixes_the_allocated_service() {
+        let mut shifted = QueueBelief::point(5);
+        shifted.serve(3, 1.0).unwrap();
+        assert_eq!(shifted, QueueBelief::point(2));
+        let mut mixed = QueueBelief::point(2);
+        mixed.serve(2, 0.5).unwrap();
+        let expected = [(0, 0.25), (1, 0.5), (2, 0.25)];
+        for (atom, want) in mixed.atoms().iter().zip(expected) {
+            assert_eq!(atom.0, want.0);
+            assert!((atom.1 - want.1).abs() < 1e-15);
+        }
+    }
+
+    /// The window decomposition against an independent enumeration: A = 4
+    /// of 6 others, fall 3, one print of 2 lots with allocation ½ at the
+    /// window's close (so the removals precede it). For each S ∈ {0, 1, 2}
+    /// (¼, ½, ¼) the removals are C = 3 − S among 6, then S is served; the
+    /// mixture is the window's belief and its mass is one.
+    #[test]
+    fn the_window_decomposition_matches_an_independent_enumeration() {
+        let window = QueueWindow {
+            frozen_odds: Some(1.0), before: QueueBelief::point(4), removals_before: AheadRemovals::default(),
+            level_before_lots: 6, fall_lots: 3, from_ms: 0, to_ms: 10, prints: vec![(10, 2, 0.5)],
+        };
+        let (belief, _) = window.settle(1.0, None).unwrap().unwrap();
+        let mut atoms = Vec::new();
+        for (served, mass) in [(0, 0.25), (1, 0.5), (2, 0.25)] {
+            let mut path = QueueBelief::point(4);
+            path.remove(3 - served, 6, 1.0).unwrap();
+            path.serve(served, 1.0).unwrap();
+            atoms.extend(path.atoms.iter().map(|&(ahead, w)| (ahead, mass * w)));
+        }
+        let mut expected = QueueBelief { atoms };
+        expected.settle();
+        assert_eq!(belief.atoms().len(), expected.atoms().len());
+        for (got, want) in belief.atoms().iter().zip(expected.atoms()) {
+            assert_eq!(got.0, want.0);
+            assert!((got.1 - want.1).abs() < 1e-14);
+        }
+        assert!((belief.atoms().iter().map(|atom| atom.1).sum::<f64>() - 1.0).abs() < 1e-14);
+        // With allocation 1 it is the deterministic decomposition: C = 1.
+        let deterministic = QueueWindow { prints: vec![(10, 2, 1.0)], ..window };
+        let (belief, _) = deterministic.settle(1.0, None).unwrap().unwrap();
+        let mut path = QueueBelief::point(4);
+        path.remove(1, 6, 1.0).unwrap();
+        path.serve(2, 1.0).unwrap();
+        assert_eq!(belief.atoms().len(), path.atoms().len());
+        for (got, want) in belief.atoms().iter().zip(path.atoms()) {
+            assert_eq!(got.0, want.0);
+            assert!((got.1 - want.1).abs() < 1e-14);
+        }
     }
 
     /// A tail far below binary64 precision of the mode is kept.
