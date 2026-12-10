@@ -275,6 +275,9 @@ pub enum Reason {
     LatencyIngressToAppliedDecision,
     LatencyIngressToSend,
     LatencyLifecycleTick,
+    /// The session's application of a record less its queue filter
+    /// expansion (A0 records it: total − filter units × measured ns/unit).
+    LatencyApplyBesidesQueueFilter,
     /// Socket handoff → the response read (a receipt, not venue effect).
     LatencySendToAck,
     /// Socket handoff of a post → its order's first fill seen, its full
@@ -1248,6 +1251,9 @@ pub enum Stage {
     /// One model lifecycle tick on the event thread (installation,
     /// publication intake, status), every tick.
     LifecycleTick,
+    /// Applying one record less its queue filter expansion (the rest of the
+    /// event that shares the 5 ms SLO with it; #819 QueueFilterBudget).
+    ApplyBesidesQueueFilter,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1288,6 +1294,7 @@ impl Stage {
             Self::IngressToAppliedDecision => 31,
             Self::IngressToSend => 32,
             Self::LifecycleTick => 33,
+            Self::ApplyBesidesQueueFilter => 34,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1326,7 +1333,7 @@ macro_rules! segment {
     };
 }
 /// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 34] = [
+const STAGES: [(Stage, Reason, Option<Segment>); 35] = [
     (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
     (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
     (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
@@ -1361,7 +1368,18 @@ const STAGES: [(Stage, Reason, Option<Segment>); 34] = [
     (Stage::IngressToAppliedDecision, Reason::LatencyIngressToAppliedDecision, segment!("ingress_to_applied_decision")),
     (Stage::IngressToSend, Reason::LatencyIngressToSend, segment!("ingress_to_send")),
     (Stage::LifecycleTick, Reason::LatencyLifecycleTick, segment!("lifecycle_tick")),
+    (Stage::ApplyBesidesQueueFilter, Reason::LatencyApplyBesidesQueueFilter, segment!("apply_besides_queue_filter")),
 ];
+
+/// The P99 (ns) of `Stage::ApplyBesidesQueueFilter` in the last closed
+/// window that recorded it, plus one; 0 while none did. Read by the Learner
+/// for the queue filter budget's share of the 5 ms SLO.
+static APPLY_BESIDES_QUEUE_FILTER_P99: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `APPLY_BESIDES_QUEUE_FILTER_P99`: None until a window measured it.
+pub(crate) fn apply_besides_queue_filter_p99_ns() -> Option<u64> {
+    APPLY_BESIDES_QUEUE_FILTER_P99.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+}
 
 /// Ingress records drained per loop turn. The largest batch of a window is a
 /// lower bound of the queue depth reached in it (bounded by its capacity).
@@ -1543,6 +1561,9 @@ impl Latency {
             let h = std::mem::take(&mut self.stages[i]);
             if h.count == 0 {
                 continue;
+            }
+            if matches!(STAGES[i].0, Stage::ApplyBesidesQueueFilter) {
+                APPLY_BESIDES_QUEUE_FILTER_P99.store(h.quantile(990).saturating_add(1), std::sync::atomic::Ordering::Release);
             }
             if let (Some(segment), Some(event)) = (segment, operating.as_mut()) {
                 event.values.extend([

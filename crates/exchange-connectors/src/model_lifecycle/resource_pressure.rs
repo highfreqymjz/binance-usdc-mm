@@ -92,6 +92,73 @@ thread_local! {
     static SOLVER_RESERVED: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
+/// The decision SLO (final design §7): committed cut → Diff P99 ≤ 5 ms,
+/// queueing included. The queue filter of one event shares it with the rest
+/// of that event's application.
+pub(crate) const DECISION_SLO_NS: u64 = 5_000_000;
+
+/// CPU ns per queue filter entry formed, measured by the Learner's probe
+/// (`ExecutionBelief::queue_filter_work`, thread CPU time) at a real cut, as
+/// f64 bits; 0 while unmeasured.
+static QUEUE_FILTER_NS_PER_UNIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record one probe: `units` entries formed in `cpu_ns` of thread CPU time.
+pub(crate) fn record_queue_filter_probe(units: u64, cpu_ns: u64) {
+    if units > 0 && cpu_ns > 0 {
+        let per_unit = cpu_ns as f64 / units as f64;
+        QUEUE_FILTER_NS_PER_UNIT.store(per_unit.to_bits(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The measured CPU ns per queue filter entry, if a probe measured it.
+pub(crate) fn queue_filter_ns_per_unit() -> Option<f64> {
+    let bits = QUEUE_FILTER_NS_PER_UNIT.load(std::sync::atomic::Ordering::Acquire);
+    (bits != 0).then(|| f64::from_bits(bits)).filter(|ns| ns.is_finite() && *ns > 0.0)
+}
+
+/// The application time of one record less its queue filter expansion, for
+/// `Stage::ApplyBesidesQueueFilter` (A0 records it at the SessionApply
+/// timing point): `apply_ns` − `units` × the measured ns per entry, `units`
+/// the entries that record formed (the difference of the Core's cumulative
+/// count). None before a probe measured the rate.
+pub(crate) fn apply_besides_queue_filter_ns(apply_ns: u64, units: u64) -> Option<u64> {
+    let filter_ns = (units as f64 * queue_filter_ns_per_unit()?).round();
+    Some(apply_ns.saturating_sub(filter_ns.min(u64::MAX as f64) as u64))
+}
+
+/// Memory the queue filter's live successor entries may take now: the
+/// measured headroom (cgroup or RSS) less the solver reservations active,
+/// while the observation is current and no memory pressure is measured.
+pub(crate) fn memory_for_queue_filter() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let host = host();
+        let headroom = host.memory_headroom_bytes.filter(|_| !host.stale && !host.memory_pressured)?;
+        Some(headroom.saturating_sub(RESERVED_ACTIVE.load(SeqCst)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The queue filter budget a model is published with (#819), from measured
+/// quantities only: states = floor(B / bytes per entry), B the memory above;
+/// work = the share of the 5 ms SLO the rest of an event's application
+/// leaves (its measured P99) divided by the measured ns per entry. None
+/// while any measurement is missing or leaves no room: the queue law is then
+/// Unknown in the Core.
+pub(crate) fn queue_filter_budget(
+    other_apply_p99_ns: Option<u64>,
+) -> Option<mm_core::control::model::QueueFilterBudget> {
+    let bytes = u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok().filter(|b| *b > 0)?;
+    let states = memory_for_queue_filter()? / bytes;
+    let share_ns = DECISION_SLO_NS.checked_sub(other_apply_p99_ns?)?;
+    let work = (share_ns as f64 / queue_filter_ns_per_unit()?).floor();
+    let budget = mm_core::control::model::QueueFilterBudget { states, work: work.min(u64::MAX as f64) as u64 };
+    budget.validate().ok().map(|()| budget)
+}
+
 /// Start once during initialization, before the numerical allocation path.
 pub(crate) fn start_observer() {
     #[cfg(target_os = "linux")]
