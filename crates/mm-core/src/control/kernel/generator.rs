@@ -393,13 +393,14 @@ pub(crate) fn features(state: &ModelState, tick_atoms: i64) -> Result<[f64; FEAT
 ///   w = φ ∫_0^s e^{−Qt}(1 − e^{−q(s−t)})/q dt
 ///     = φ [(1 − e^{−Qs})/Q − (e^{−qs} − e^{−Qs})/(Q − q)]/q,
 ///
-/// with its limits at q = Q (the difference quotient → s e^{−Qs}) and q = 0
-/// ((Qs − 1 + e^{−Qs})/Q²). An arrival from the leaf itself, or from a
-/// parent that never leaves, enters at once: φ(1 − e^{−qs})/q. Without a
-/// horizon the long-run weight is φ/(Qq); points that never leave (q = 0)
-/// then hold the leaf's mass and alone carry weight (the declared long-run
-/// limit). The parent is taken at its own departure, once per pass (a
-/// first-order weighting, §4.2), not times its occupation.
+/// with its limits at q = Q (the difference quotient → s e^{−Qs}), q = 0
+/// ((Qs − 1 + e^{−Qs})/Q²) and Q = 0 (a parent that never leaves: entries
+/// spread evenly over the horizon). The leaf itself is a parent like any
+/// other, at its own departure; a real self-loop that leaves the state
+/// unchanged is no arrival. Without a horizon the weights are the leading
+/// term as s → ∞ by growth order (`stay_weights`). The parent is taken at
+/// its own departure, once per pass (a first-order weighting, §4.2), not
+/// times its occupation.
 #[derive(Clone, Debug)]
 pub(crate) struct Leaf {
     pub class: ClassKey,
@@ -409,8 +410,8 @@ pub(crate) struct Leaf {
     pub arrivals: BTreeMap<ModelState, BTreeMap<usize, f64>>,
     /// q_z of the reached points, set when the leaf's row is built.
     pub departure: BTreeMap<ModelState, f64>,
-    /// Q_p of each parent the arrivals come from (its row's departure);
-    /// None for arrivals from the leaf itself (entered at once).
+    /// Q_p of each parent the arrivals come from (its row's departure; the
+    /// leaf itself at its own).
     pub parent_departure: BTreeMap<usize, f64>,
     /// The horizon their stay weights were taken over.
     pub horizon_seconds: Option<f64>,
@@ -421,7 +422,7 @@ pub(crate) struct Leaf {
 #[derive(Clone, Debug)]
 pub(crate) enum Integration {
     Stay(Vec<(ModelState, f64)>),
-    /// Per point, its arrivals (φ, Q of the parent; None: the leaf itself).
+    /// Per point, its arrivals (φ, Q of the parent).
     Arrival(Vec<(ModelState, Vec<(f64, f64)>)>),
 }
 
@@ -441,23 +442,33 @@ impl Integration {
 /// horizon). The leaf itself is a parent like any other, at its own
 /// departure. Below √ε of the dimensionless rates the first-order limits
 /// are used (their truncation is below the rounding of the closed forms).
-pub(crate) fn entered_stay(q: f64, parent: f64, seconds: f64) -> f64 {
+pub(crate) fn entered_stay(q: f64, parent: f64, seconds: f64) -> Result<f64> {
+    if !(q.is_finite() && q >= 0.0 && parent.is_finite() && parent >= 0.0 && seconds.is_finite() && seconds > 0.0) {
+        return Err("invalid entered-stay rates or horizon".into());
+    }
     let small = f64::EPSILON.sqrt();
     let (qs, bigs) = (q * seconds, parent * seconds);
     // ∫_0^s e^{−Qt} dt.
     let entry = if bigs < small { seconds } else { -(-bigs).exp_m1() / parent };
     if qs < small {
         // ∫_0^s e^{−Qt}(s − t) dt = (Qs − 1 + e^{−Qs})/Q².
-        return if bigs < small { seconds * seconds / 2.0 } else { (bigs + (-bigs).exp_m1()) / (parent * parent) };
+        return Ok(if bigs < small { seconds * seconds / 2.0 } else { (bigs + (-bigs).exp_m1()) / (parent * parent) });
     }
-    // ∫_0^s e^{−Qt}e^{−q(s−t)} dt = e^{−qs}(1 − e^{−(Q−q)s})/(Q − q).
-    let gap = parent - q;
-    let quotient = if (gap * seconds).abs() < small {
-        seconds * (-qs).exp()
+    // ∫_0^s e^{−Qt}e^{−q(s−t)} dt = (e^{−qs} − e^{−Qs})/(Q − q)
+    //   = e^{−min(q,Q)s}(1 − e^{−|Q−q|s})/|Q − q|:
+    // the exponent of the smaller rate, so nothing overflows.
+    let (gap, low) = ((parent - q).abs(), q.min(parent));
+    let quotient = if gap * seconds < small {
+        seconds * (-low * seconds).exp()
     } else {
-        (-qs).exp() * -(-gap * seconds).exp_m1() / gap
+        (-low * seconds).exp() * -(-gap * seconds).exp_m1() / gap
     };
-    ((entry - quotient) / q).max(0.0)
+    let stay = (entry - quotient) / q;
+    if !stay.is_finite() {
+        return Err("entered stay is not finite".into());
+    }
+    // The integrand is nonnegative: only rounding goes below zero.
+    Ok(stay.max(0.0))
 }
 
 /// Stay weights of arrival points (`Leaf`). Without a horizon the weights
@@ -467,10 +478,10 @@ pub(crate) fn entered_stay(q: f64, parent: f64, seconds: f64) -> f64 {
 /// 1/(Qq) otherwise; only the points of the highest order present carry
 /// weight. Every coefficient is in the units of the finite-horizon
 /// weights, so no rate is assumed.
-fn stay_weights(arrivals: &[Vec<(f64, f64)>], departure: &[f64], horizon: Option<f64>) -> Vec<f64> {
+fn stay_weights(arrivals: &[Vec<(f64, f64)>], departure: &[f64], horizon: Option<f64>) -> Result<Vec<f64>> {
     if let Some(seconds) = horizon {
         return arrivals.iter().zip(departure).map(|(parents, q)| {
-            parents.iter().map(|&(phi, parent)| phi * entered_stay(*q, parent, seconds)).sum()
+            parents.iter().try_fold(0.0, |sum, &(phi, parent)| Ok(sum + phi * entered_stay(*q, parent, seconds)?))
         }).collect();
     }
     // (order, coefficient) of each point's leading term.
@@ -492,7 +503,7 @@ fn stay_weights(arrivals: &[Vec<(f64, f64)>], departure: &[f64], horizon: Option
         best
     }).collect();
     let top = leading.iter().filter(|(_, weight)| *weight > 0.0).map(|(order, _)| *order).max().unwrap_or(0);
-    leading.into_iter().map(|(order, weight)| if order == top { weight } else { 0.0 }).collect()
+    Ok(leading.into_iter().map(|(order, weight)| if order == top { weight } else { 0.0 }).collect())
 }
 
 impl Leaf {
@@ -511,7 +522,10 @@ impl Leaf {
                     return Vec::new();
                 };
                 let arrivals: Vec<Vec<(f64, f64)>> = points.iter().map(|(_, parents)| parents.clone()).collect();
-                points.iter().zip(stay_weights(&arrivals, &departure, self.horizon_seconds))
+                // Validated when the row was built; a failure here reads as
+                // no stay weights (the row would not have been built).
+                let Ok(weights) = stay_weights(&arrivals, &departure, self.horizon_seconds) else { return Vec::new() };
+                points.iter().zip(weights)
                     .map(|((state, _), weight)| (*state, weight))
                     .filter(|(_, weight)| *weight > 0.0)
                     .collect()
@@ -1136,7 +1150,8 @@ fn point_row(
 }
 
 /// L̄_ij, b̄_i of one leaf: every integration point z with its stay weight
-/// ω_z/W (given, or φ_z/q_z for arrival points), every predicted event and
+/// ω_z/W (given, or the entered occupation of arrival points,
+/// `stay_weights`), every predicted event and
 /// joint mark at z, applied in real order with the reaction on observed
 /// events, projected to its leaf.
 #[allow(clippy::too_many_arguments)]
@@ -1174,7 +1189,7 @@ pub(crate) fn leaf_row(
         departure.push(q);
     }
     let weights = match &arrivals {
-        Some(arrivals) => stay_weights(arrivals, &departure, representatives.horizon_seconds),
+        Some(arrivals) => stay_weights(arrivals, &departure, representatives.horizon_seconds)?,
         None => given,
     };
     let total: f64 = weights.iter().sum();
@@ -1295,8 +1310,6 @@ pub(crate) fn build_rows(
                 continue;
             }
             let flux = outflow.get(&target).unwrap_or(&no_flux);
-            // The parent's departure Q (its row's off-diagonal rate); the
-            // leaf's own arrivals enter at once.
             // The parent's departure Q, its row's rate of leaving the leaf;
             // the leaf itself is a parent like any other.
             let parent_departure = row.as_ref().map_or(0.0, |row| row.entries.values().map(|(rate, _)| rate).sum::<f64>());
@@ -2093,11 +2106,22 @@ pub(crate) mod tests {
             }).sum::<f64>() * h / 3.0
         };
         for (q, big) in [(10.0, 2.0), (2.0, 2.0), (0.0, 2.0), (0.7, 3.0), (0.7, 0.0), (0.0, 0.0)] {
-            let closed = entered_stay(q, big, s);
+            let closed = entered_stay(q, big, s).unwrap();
             assert!((closed - quadrature(q, big)).abs() < 1e-10, "{q} {big} {closed} {}", quadrature(q, big));
         }
         // A parent that never leaves: entries spread evenly over the horizon.
-        assert!((entered_stay(4.0, 0.0, s) - (s - (1.0 - (-2.0f64).exp()) / 4.0) / 4.0).abs() < 1e-15);
+        assert!((entered_stay(4.0, 0.0, s).unwrap() - (s - (1.0 - (-2.0f64).exp()) / 4.0) / 4.0).abs() < 1e-15);
+        // A fast point entered from a slow parent over a long horizon:
+        // (q − Q)s far past the exponent range. The quotient uses the
+        // smaller rate's exponent, so the weight is 1/(Qq) and never a
+        // swallowed overflow.
+        for (q, big, horizon) in [(10.0, 2.0, 89.0), (10.0, 2.0, 3600.0)] {
+            assert!((entered_stay(q, big, horizon).unwrap() - 0.05).abs() < 1e-12);
+        }
+        let fast = entered_stay(1000.0, 1.0, 1.0).unwrap();
+        let exact = ((1.0 - (-1.0f64).exp()) - ((-1000.0f64).exp() - (-1.0f64).exp()) / (1.0 - 1000.0)) / 1000.0;
+        assert!((fast - exact).abs() < 1e-15 && (fast - 6.3175e-4).abs() < 1e-8, "{fast}");
+        assert!(entered_stay(f64::NAN, 1.0, 1.0).is_err() && entered_stay(1.0, 1.0, 0.0).is_err());
     }
 
     /// The stay weights do not depend on the time unit: the reached leaf of
@@ -2143,5 +2167,8 @@ pub(crate) mod tests {
         let (per_millisecond, _) = exit(1e-3, 500.0);
         assert_eq!(points, 2);
         assert!((per_millisecond * 1e3 - per_second).abs() < 1e-9 * per_second, "{per_second} {per_millisecond}");
+        // The absolute exit: an unchanged self-loop counted as an arrival
+        // would move it (independently computed 2.27544/s).
+        assert!((per_second - 2.27544).abs() < 1e-5, "{per_second}");
     }
 }
