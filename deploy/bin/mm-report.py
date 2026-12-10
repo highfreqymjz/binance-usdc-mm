@@ -196,6 +196,7 @@ def control_renewal_summary(events):
     log recorded (model_lifecycle records with values): the installations in
     order with their event-thread time, WAL record bytes, journal size, cut
     age and cover left, and the solves' wall and CPU time. Records only."""
+    refreshes = {}
     installs, solves = [], {"records": 0, "completed": 0, "stopped": 0,
                             "wall_ns_total": 0, "cpu_ns_total": 0,
                             "wall_ns_max": 0, "cpu_ns_max": 0}
@@ -207,6 +208,10 @@ def control_renewal_summary(events):
             installs.append({name: values.get(name) for name in (
                 "install_ns", "wal_sequence", "wal_bytes", "control_encoded_bytes",
                 "control_cut_age_ns", "control_cover_left_ns")})
+        elif "release_refresh_passes" in values:
+            # "release refresh <RefreshOutcome>" (final design 6.2).
+            outcome = str(event.get("detail") or "").rsplit(" ", 1)[-1]
+            refreshes[outcome] = refreshes.get(outcome, 0) + int(values.get("release_refresh_passes", 0) or 0)
         elif "solve_wall_ns" in values:
             wall, cpu = int(values.get("solve_wall_ns", 0) or 0), int(values.get("solve_cpu_ns", 0) or 0)
             solves["records"] += 1
@@ -219,7 +224,7 @@ def control_renewal_summary(events):
     wal = [item["wal_bytes"] for item in installs if isinstance(item.get("wal_bytes"), int)]
     return {"installs": installs, "install_count": len(installs),
             "wal_bytes_total": sum(wal), "wal_bytes_max": max(wal) if wal else None,
-            "solves": solves}
+            "solves": solves, "release_refreshes": refreshes}
 
 
 def ingress_batch_summary(events):
