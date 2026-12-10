@@ -29,9 +29,13 @@
 //! state), nor across an aggregate-trade window that spans the effect of an
 //! own cancel or amend (the old generation can still fill before it).
 //!
-//! Current state: a private row is the raw censored-binomial fit of the
-//! private calibration and replaces the parent; its shrinkage toward the
-//! parent is #725 (A6 private).
+//! Current state: a private row is the censored-binomial maximum-likelihood
+//! fit of the private calibration (`learner::service`), published only when
+//! it is identified (p̂ inside (0, 1), converged, positive observed
+//! information, more likely than each boundary the observations allow) and
+//! not frozen by its budget; an unidentified or frozen cohort publishes no
+//! row and gives way to the parent law. A published row replaces the parent
+//! at its own condition; it is not shrunk toward it.
 
 use crate::Result;
 use serde::{Deserialize, Serialize};
