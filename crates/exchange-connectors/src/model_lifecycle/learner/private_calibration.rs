@@ -3535,6 +3535,30 @@ mod forgetting_member_tests {
         assert!(registered.iter().any(|&bits| f64::from_bits(bits) > 0.0), "A's switches move η");
     }
 
+    /// Without evidence the block does not split, nor switch back and
+    /// forth: share B answers five times at the start and never again, A as
+    /// below. The groups' copies of A agree with the shared one, the
+    /// same-sample gain is never positive, and the shared candidate
+    /// publishes throughout (offline on this sequence: no switch).
+    #[test]
+    fn a_block_without_evidence_does_not_switch() {
+        let mut a = Information::default();
+        let mut b = Information::default();
+        let mut forgetting = Forgetting::default();
+        let mut at = 0;
+        for k in 0..5 {
+            bernoulli(&mut b, &mut forgetting, 1, at, k % 2 == 0);
+            at += SECOND;
+        }
+        for k in 0..20_000u64 {
+            let high = (k / 300) % 2 == 1;
+            bernoulli(&mut a, &mut forgetting, 0, at, if high { k % 10 != 0 } else { k % 10 == 0 });
+            at += SECOND;
+        }
+        let status = forgetting.status();
+        assert_eq!((status.switches, status.split), (0, false), "{status:?}");
+    }
+
     /// The block splits on evidence (§6.3): share A answers once a second
     /// while its rejection rate switches between 0.1 and 0.9 every 300
     /// answers; share B answers once every 3000 of A's. B's identifiability
@@ -3557,7 +3581,7 @@ mod forgetting_member_tests {
                     at += SECOND;
                 }
             }
-            let (mut published, mut shared, mut b_least) = (0.0, 0.0, f64::INFINITY);
+            let (mut published, mut shared, mut b_least, mut split) = (0.0, 0.0, f64::INFINITY, 0u64);
             let loss = |estimate: Option<f64>, outcome: bool| match estimate.filter(|p| *p > 0.0 && *p < 1.0) {
                 Some(p) => -(if outcome { p } else { 1.0 - p }).ln(),
                 None => f64::INFINITY,
@@ -3570,6 +3594,7 @@ mod forgetting_member_tests {
                     shared += loss(a.copies[SHARED].estimate((0.0, 0.0)), outcome);
                 }
                 bernoulli(&mut a, &mut forgetting, 0, at, outcome);
+                split += u64::from(forgetting.status().split);
                 at += SECOND;
                 if with_b && k % 3000 == 2999 {
                     bernoulli(&mut b, &mut forgetting, 1, at, (k / 3000) % 2 == 0);
@@ -3577,15 +3602,16 @@ mod forgetting_member_tests {
                     b_least = b_least.min(b.copies[forgetting.publishing(1)].information - 1.0);
                 }
             }
-            (published / 19_700.0, shared / 19_700.0, forgetting, a, at, b_least)
+            (published / 19_700.0, shared / 19_700.0, forgetting, a, at, b_least, split as f64 / 20_000.0)
         };
         let (alone, alone_shared, alone_forgetting, ..) = run(false);
         let alone_status = alone_forgetting.status();
         assert!(!alone_status.split, "one member has no boundary");
         assert_eq!(alone, alone_shared);
-        let (published, shared, mut forgetting, mut a, mut at, b_least) = run(true);
+        let (published, shared, mut forgetting, mut a, mut at, b_least, split) = run(true);
         let status = forgetting.status();
-        assert!(status.split, "{status:?}");
+        // Offline on this sequence: the split published for 83% of A's labels.
+        assert!(split > 0.5, "{split} {status:?}");
         assert_eq!((status.fast_members, status.slow_members), (1, 1));
         assert!(status.per_second[mm_core::learning::FAST] > status.per_second[SHARED]);
         // A's published loss is near its loss without B, far from the shared one.

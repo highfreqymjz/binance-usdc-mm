@@ -34,7 +34,7 @@
 //! Before a new observation is taken, its forward score and information at
 //! the fit, with ∂φ̂/∂η = Σ ∂w_i s_i / Σ w_i J_i, move the block's η.
 use super::private_calibration::Forgetting;
-use mm_core::learning::{CANDIDATES, CandidateLabel};
+use mm_core::learning::{CANDIDATES, CandidateLabel, SHARED};
 use mm_core::control::execution::QueueBelief;
 use mm_core::control::model::{ConditionalServiceLaw, ServiceCondition, ServiceRow};
 use serde::{Deserialize, Serialize};
@@ -139,12 +139,18 @@ impl Cohort {
         }
     }
 
-    /// The retained weight of the copy the block publishes, aged to
-    /// `now_ns` at its candidate's η (the lazily discounted weight of a
-    /// cohort not seen since): what the cohort holds for the Trader.
+    /// The larger of the retained weights of the two copies the cohort can
+    /// publish — the shared one and its group's — each aged to `now_ns` at
+    /// its candidate's η (the lazily discounted weight of a cohort not seen
+    /// since): a copy the split has decayed is not all the cohort holds,
+    /// since a merge back publishes the shared one. The other group's copy
+    /// is not published for this member (a group without members keeps η
+    /// at zero, and would hold every cohort forever).
     fn aged(&self, now_ns: u64, forgetting: &Forgetting) -> f64 {
-        let candidate = forgetting.publishing(member_key(self.condition));
-        self.retained(candidate).value * forgetting.rho(candidate, now_ns.saturating_sub(self.last_ns) as f64 / 1e9)
+        let seconds = now_ns.saturating_sub(self.last_ns) as f64 / 1e9;
+        [SHARED, forgetting.group(member_key(self.condition))].into_iter()
+            .map(|candidate| self.retained(candidate).value * forgetting.rho(candidate, seconds))
+            .fold(0.0, f64::max)
     }
 
     /// Heap bytes this cohort holds behind its slot in the cohorts vector,
@@ -871,7 +877,7 @@ struct Fitted {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mm_core::learning::SHARED;
+    use mm_core::learning::FAST;
 
     const LIMITS: (usize, usize) = (usize::MAX, usize::MAX);
 
@@ -990,9 +996,13 @@ mod tests {
     #[test]
     fn the_weakest_longest_unseen_cohort_is_evicted() {
         let mut forgetting = Forgetting::default();
-        forgetting.register(SHARED, 0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
-        forgetting.learn(0, 0, [Some(CandidateLabel { gradient: -1.0, information: 1.0, loss: &|step| -step }), None, None]);
-        assert_eq!(forgetting.per_second(SHARED), 1.0);
+        // η = 1/s in the shared candidate and in the group the cohorts sit in.
+        for candidate in [SHARED, FAST] {
+            forgetting.register(candidate, 0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
+        }
+        let label = || Some(CandidateLabel { gradient: -1.0, information: 1.0, loss: &|step| -step });
+        forgetting.learn(0, 0, [label(), label(), None]);
+        assert_eq!((forgetting.per_second(SHARED), forgetting.per_second(FAST)), (1.0, 1.0));
         forgetting.retire(0);
         let front = QueueBelief::point(0);
         let (a, b, c) = (at(4), at(5), at(6));
@@ -1050,5 +1060,30 @@ mod tests {
         assert_eq!((calibration.evicted, calibration.resource_omissions), (0, 1));
         assert_eq!(calibration.cohorts.len(), 1);
         assert_eq!(calibration.law(&forgetting).rows[0].condition, a);
+    }
+
+    /// A cohort is judged by every copy it can publish: with the shared η
+    /// at 1/s and its group's at zero, a cohort of 50 observations unseen
+    /// for 60 s has decayed in the shared copy (50e^{−60}) but holds 50 in
+    /// its group's, so a new condition's single observation that would need
+    /// its room is refused.
+    #[test]
+    fn a_cohort_decayed_in_one_copy_is_kept_for_the_other() {
+        let mut forgetting = Forgetting::default();
+        forgetting.register(SHARED, 0, 0, mm_core::learning::Discounted { value: 10.0, d_value: -10.0 }, 10.0);
+        forgetting.learn(0, 0, [Some(CandidateLabel { gradient: -1.0, information: 1.0, loss: &|step| -step }), None, None]);
+        assert_eq!((forgetting.per_second(SHARED), forgetting.per_second(FAST)), (1.0, 0.0));
+        forgetting.retire(0);
+        let front = QueueBelief::point(0);
+        let (a, c) = (at(4), at(6));
+        let mut calibration = ServiceCalibration::default();
+        // All at one instant: no elapsed time, so no η moves.
+        for k in 0..50u64 {
+            calibration.observe(a, 1 + k % 2, &front, 0, &mut forgetting, LIMITS.0, LIMITS.1);
+        }
+        let held = 2 * (calibration.cohorts.capacity() * SLOT + calibration.cohorts[0].heap_bytes().unwrap() + MEMBER);
+        calibration.observe(c, 1, &front, 60_000_000_000, &mut forgetting, LIMITS.0, held);
+        assert_eq!((calibration.evicted, calibration.resource_omissions), (0, 1));
+        assert_eq!(calibration.cohorts.len(), 1);
     }
 }
