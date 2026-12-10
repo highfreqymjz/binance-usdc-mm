@@ -599,7 +599,9 @@ mod capital_rig_tests {
 
 /// "Switching the command protocol does not change the account's rules"
 /// (#410): the same durable Core command, encoded for REST
-/// (`execution::command_parameters`) and for ws-fapi (`command_link::ws_request`),
+/// (`execution::command_parameters`, the parameters both transports name the
+/// same; a quote and an amendment have only the ws-fapi form) and for
+/// ws-fapi (`command_link::ws_request`),
 /// and the same venue answers read back through each
 /// (`execution::receipt_of` / `command_link::ws_receipt`), give the same
 /// order, the same receipts and the same unknowns.
@@ -656,11 +658,28 @@ mod protocol_counterexamples {
     fn a_gtx_post_is_the_same_order_and_the_same_receipts_on_both_transports() -> RigResult {
         let (mut rig, _, now) = quoting_rig("protocol-post")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
-        let &(id, order_id, _, _, _) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
+        let &(id, order_id, _, price, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
         let state: &State = rig.engine.state();
         let binding = rig.binding();
         let command = state.commands.get(&id).ok_or("Post not durable")?.command.clone();
         let parameters = command_parameters(binding, state, &command)?;
+        // The ws request as prepare makes it: a LIMIT GTX buy of the decided
+        // lots at the decided price (the rig's tick and lot are one atom,
+        // no decimals), under the order's own client id, acknowledged only.
+        match crate::execution::prepare(binding, state, &command)? {
+            crate::execution::Wire::Ws { method, params } => {
+                assert_eq!(method, WsMethod::Place);
+                for (field, value) in [
+                    ("type", "LIMIT".to_string()), ("timeInForce", "GTX".to_string()), ("side", "BUY".to_string()),
+                    ("price", price.to_string()), ("quantity", lots.to_string()),
+                    ("newClientOrderId", binding.client_id(order_id)?), ("newOrderRespType", "ACK".to_string()),
+                    ("symbol", binding.contract.identity.instrument.clone()),
+                ] {
+                    assert_eq!(params.get(field), Some(&value), "{field}");
+                }
+            }
+            crate::execution::Wire::Rest(wire) => return Err(format!("an ordinary Post went by REST: {wire:?}").into()),
+        }
         let (method, ws) = ws_request(binding, state, &command)?.ok_or("an ordinary Post goes by ws-fapi")?;
         // LIMIT, GTX, the same price, quantity (decimal strings) and client
         // order id as the venue's order parameters; the ws request only asks
@@ -735,8 +754,11 @@ mod protocol_counterexamples {
         let (method, ws) = ws_request(&binding, &state, &command)?.ok_or("an ordinary amendment goes by ws-fapi")?;
         assert_eq!(method, WsMethod::Modify);
         assert_eq!(ws, parameters);
-        for field in ["price", "quantity", "origClientOrderId", "modifyId"] {
-            assert!(ws.contains_key(field), "{field}");
+        for (field, value) in [
+            ("price", (price - 1).to_string()), ("quantity", lots.to_string()), ("side", "BUY".to_string()),
+            ("origClientOrderId", binding.client_id(key.id)?), ("modifyId", id.to_string()),
+        ] {
+            assert_eq!(ws.get(field), Some(&value), "{field}");
         }
         assert_eq!(ws["origClientOrderId"], binding.client_id(key.id)?);
         // -5022 on a modify may have cancelled the order: unknown on both.
@@ -841,9 +863,49 @@ mod protocol_counterexamples {
             Wire::Ws { .. } => return Err("a reduce-only disposal went by ws-fapi".into()),
         }
         assert_eq!(kind(&state, &reduce), Some("reduce"));
-        // The WebSocket API weight behind a ws-fapi cancel ("IP Weight 1");
-        // a place or a modify counts only in the order counts REST shares.
-        assert_eq!(crate::binance_request_load::WS_ORDER_CANCEL.ip_weight, 1);
+        // The production cost of each kind: the configured command costs the
+        // Core admits an Attempt by (`Intent::cost_kind`), with the floors
+        // `validate_capability_costs` holds them to. A place and an
+        // amendment count one order and no weight; an economic cancel one
+        // weight in the WebSocket API pool only; a REST cancel one in each
+        // weight pool (the venue counts REST order requests against the
+        // WebSocket API limit too).
+        use mm_core::request_budget::{Costs, Limit, ManagedRequests};
+        const REST: &str = "x-mbx-used-weight-1m";
+        const ORDERS: &str = "x-mbx-order-count-10s";
+        const WS: &str = "ws-fapi-used-weight-1m";
+        let costs = |entries: &[(&str, u64)]| -> Costs { entries.iter().map(|(dimension, cost)| (dimension.to_string(), *cost)).collect() };
+        let limits = std::collections::BTreeMap::from([
+            (REST.to_string(), Limit { window_ms: 60_000, capacity: 2_400 }),
+            (ORDERS.to_string(), Limit { window_ms: 10_000, capacity: 300 }),
+            (WS.to_string(), Limit { window_ms: 60_000, capacity: 2_400 }),
+        ]);
+        let configured = std::collections::BTreeMap::from([
+            ("place".to_string(), costs(&[(ORDERS, 1)])),
+            ("amend".to_string(), costs(&[(ORDERS, 1)])),
+            ("reduce".to_string(), costs(&[(ORDERS, 1)])),
+            ("ws_cancel".to_string(), costs(&[(WS, 1)])),
+            ("cancel".to_string(), costs(&[(REST, 1), (WS, 1)])),
+            ("deadman".to_string(), costs(&[(REST, 10)])),
+            ("public_read".to_string(), costs(&[(REST, 20)])),
+            ("listen_key".to_string(), costs(&[(REST, 1)])),
+            ("ws_command_handshake".to_string(), costs(&[(WS, 5)])),
+            ("ws_command_logon".to_string(), costs(&[(WS, 2)])),
+            ("ws_order_status".to_string(), costs(&[(WS, 1)])),
+        ]);
+        let requests = ManagedRequests::new(1, limits.clone(), configured.clone(), 64, 8)?;
+        crate::binance_request_load::validate_capability_costs(&requests)?;
+        for (command, kind) in [(&economic, "ws_cancel"), (&protective, "cancel"), (&reduce, "reduce")] {
+            let intent = state.commands.get(&command.id).ok_or("command not durable")?;
+            assert_eq!(intent.cost_kind().0, kind);
+        }
+        assert_eq!(configured["place"], costs(&[(ORDERS, 1)]));
+        assert_eq!(configured["ws_cancel"], costs(&[(WS, 1)]));
+        // Counterexample: a REST cancel not counted in the WebSocket pool
+        // is refused by the floors.
+        let mut lax = configured;
+        lax.insert("cancel".to_string(), costs(&[(REST, 1)]));
+        assert!(crate::binance_request_load::validate_capability_costs(&ManagedRequests::new(1, limits, lax, 64, 8)?).is_err());
         Ok(())
     }
 
