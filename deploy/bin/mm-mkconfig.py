@@ -431,8 +431,7 @@ def publish_config(directory, config, binary, venue, symbol):
 
 def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity):
     required = {"deployment", "account", "account_policy", "account_product_access_confirmed", "money_decimals",
-                "quantity_decimals", "exit_reserve_numerator", "exit_reserve_denominator",
-                "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
+                "quantity_decimals", "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
     if not isinstance(policy, dict) or set(policy) != required:
         raise Refused("Live policy requires " + ", ".join(sorted(required)))
     # The ws-fapi command connection's key type, declared by the approver in
@@ -488,8 +487,7 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                           ("--money-decimals", str(money)))["normalized"]
     if tiers.get("money_decimals") != money or not tiers.get("maintenance"):
         raise Refused("missing account maintenance brackets in the authorized settlement scale")
-    contract = {key: policy[key] for key in ("money_decimals", "account_policy",
-                                            "exit_reserve_numerator", "exit_reserve_denominator", "capabilities")}
+    contract = {key: policy[key] for key in ("money_decimals", "account_policy", "capabilities")}
     contract.update(
         identity={"venue": args.venue, "instrument": args.symbol, "account": policy["account"],
                   **identity, "rules_version": 1, "model_version": 1, "mandate_version": 1},

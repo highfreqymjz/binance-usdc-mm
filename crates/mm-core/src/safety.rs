@@ -93,7 +93,11 @@ pub struct Health {
     pub rules_version: u64,
     /// Confirmed isolated resources in the ledger's money units; never future transfers.
     pub isolated_equity: i128,
-    pub maintenance_and_exit: i128,
+    /// What that equity must cover: maintenance (isolated) or the margin
+    /// requirement (cross) plus the safety exit liability of the held
+    /// position on the observed book (`State::exit_liability`). None while
+    /// the liability is not certifiable: the health is then not valid.
+    pub maintenance_and_exit: Option<i128>,
     pub free_margin: i128,
 }
 impl Health {
@@ -113,9 +117,8 @@ impl Health {
             && self.mark > 0
             && self.rules_version == rules
             && self.isolated_equity >= 0
-            && self.maintenance_and_exit >= 0
             && self.free_margin >= 0
-            && self.isolated_equity >= self.maintenance_and_exit
+            && self.maintenance_and_exit.is_some_and(|required| required >= 0 && self.isolated_equity >= required)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,10 +289,10 @@ impl Safety {
             .ok_or("loss reservation overflow")?;
         if loss > mandate.maximum_loss_product_atoms
             || h.free_margin < 0
-            || h.isolated_equity < h.maintenance_and_exit
+            || h.maintenance_and_exit.is_some_and(|required| h.isolated_equity < required)
         {
             return Err(format!(
-                "shared loss/margin budget exceeded: loss {loss}/{} free margin {} isolated equity {}/{}",
+                "shared loss/margin budget exceeded: loss {loss}/{} free margin {} isolated equity {}/{:?}",
                 mandate.maximum_loss_product_atoms,
                 h.free_margin,
                 h.isolated_equity,

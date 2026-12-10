@@ -69,7 +69,6 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
             },
             "account_policy": { "leverage": 1, "margin_mode": "isolated", "position_mode": "one_way", "auto_add_margin": false },
             "maintenance": [{ "floor": 0, "cap": 1_000_000_000, "rate_numerator": 0, "rate_denominator": 1, "cumulative": 0 }],
-            "exit_reserve_numerator": 0, "exit_reserve_denominator": 1,
             "fee_schedule": {
                 "venue": "binance", "instrument": SYMBOL, "account": "rig", "source": "test",
                 "version": 1, "effective_ms": 1, "expires_ms": null, "maker_fee_millibp": 0,

@@ -529,7 +529,7 @@ mod tests {
                     "leverage": 1, "margin_mode": "isolated", "position_mode": "one_way",
                     "auto_add_margin": false
                 },
-                "maintenance": [], "exit_reserve_numerator": 0, "exit_reserve_denominator": 1
+                "maintenance": []
             },
             "mandate": {
                 "loss_reference_equity_product_atoms": 100,
