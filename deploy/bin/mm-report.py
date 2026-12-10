@@ -588,6 +588,19 @@ def censoring_summary(control, public):
                     shares.append(dropped / total if total else None)
                 out["exit_depth_unscored_share"] = shares
         out["touch_depth_censored"] = control.get("touch_depth_censored")
+    labels = control.get("decision_labels") if isinstance(control, dict) else None
+    counts = labels.get("counts") if isinstance(labels, dict) else None
+    if isinstance(counts, dict):
+        # Decision labels whose step an own command ended before its
+        # endpoint: not scored (control-learner.json own_action_censoring
+        # states what that rests on), with their share of the labels opened.
+        opened = counts.get("opened")
+        for name in ("truncated_by_own_action", "unordered_command_effect"):
+            value = counts.get(name)
+            out["labels_" + name] = value
+            out["labels_" + name + "_share_of_opened"] = (
+                value / opened if isinstance(value, int) and isinstance(opened, int) and opened > 0 else None)
+        out["own_action_censoring"] = labels.get("own_action_censoring")
     breaks = _find(public, "window_breaks")
     if isinstance(breaks, dict):
         ambiguous = int(breaks.get(OWN_AMBIGUOUS, 0) or 0)
