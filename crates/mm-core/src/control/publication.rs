@@ -325,6 +325,7 @@ impl PublishedValue {
                 .map(|band| band.policy.decisions.iter().map(|(key, plan)| (*key, plan.clone())).collect())
                 .unwrap_or_default(),
             leaves: self.representatives.leaves.iter().map(|leaf| ReleasedLeaf {
+                state: leaf.point.map(|point| point.digest()),
                 class: leaf.class,
                 lower: leaf.lower.iter().map(|value| bound(*value)).collect(),
                 upper: leaf.upper.iter().map(|value| bound(*value)).collect(),
@@ -402,6 +403,10 @@ pub struct ReleasedTable {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleasedLeaf {
+    /// A canonical row's exact state (`ModelState::digest`); None for an
+    /// aggregate leaf, which holds the states of its box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     pub class: super::kernel::generator::ClassKey,
     pub lower: Vec<Option<f64>>,
     pub upper: Vec<Option<f64>>,
@@ -609,9 +614,19 @@ impl ReleasedTable {
         let point = super::kernel::generator::features(state, self.tick_atoms)?;
         let first = self.rows_by_class.partition_point(|&row| self.leaves[row].class < class);
         let last = self.rows_by_class.partition_point(|&row| self.leaves[row].class <= class);
+        // A canonical row is the state itself: matched exactly first.
+        if self.rows_by_class[first..last].iter().any(|&row| self.leaves[row].state.is_some()) {
+            let digest = state.digest();
+            if let Some(&row) = self.rows_by_class[first..last].iter()
+                .find(|&&row| self.leaves[row].state.as_deref() == Some(digest.as_str()))
+            {
+                return Ok(Some(row));
+            }
+        }
+        // Otherwise the aggregate leaf whose box holds it.
         let mut found = self.rows_by_class[first..last].iter().copied().filter(|&row| {
             let leaf = &self.leaves[row];
-            (0..point.len()).all(|axis| {
+            leaf.state.is_none() && (0..point.len()).all(|axis| {
                 leaf.lower[axis].is_none_or(|lower| lower <= point[axis])
                     && leaf.upper[axis].is_none_or(|upper| point[axis] < upper)
             })
@@ -988,7 +1003,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, constraints, work)?;
     // The disposal rows serve the strip (T, T_g]: their reached points'
     // stay weights are taken over it.
-    let mut representatives = Representatives::default();
+    let mut representatives = Representatives::canonical();
     representatives.horizon_seconds = strip_seconds(inputs.operating_end_ns, inputs.cutoff_ns);
     switch.add_points(&mut representatives, tick)?;
     let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
@@ -2025,7 +2040,9 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let (disposal_budget, tail_budget, interpolation_budget) = (inputs.budget / 4.0, inputs.budget / 4.0, inputs.budget / 2.0);
     // The ordinary rows serve the strip from the cut to T: the reached
     // points' stay weights are taken over it (A1 #743).
-    let mut representatives = Representatives::default();
+    // The canonical generator (`Representatives::canonical`): each
+    // canonical state reached is its own row, solved directly.
+    let mut representatives = Representatives::canonical();
     representatives.horizon_seconds = strip_seconds(inputs.now_ns, inputs.operating_end_ns);
     for (state, weight) in inputs.exposure {
         representatives.add_exposure(*state, *weight, tick)?;
@@ -2077,6 +2094,11 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let mut changed = false;
         let seconds = (inputs.operating_end_ns - inputs.now_ns) as f64 / 1e9;
         if inputs.comparisons.is_empty() {
+            return Ok(false);
+        }
+        // Canonical rows are exact states: there is no aggregation to
+        // refine unless the resources sent states to aggregate leaves.
+        if evaluated.representatives.is_canonical() && !evaluated.representatives.canonical_exhausted {
             return Ok(false);
         }
         // Merges are judged against the values after the last accepted

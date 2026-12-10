@@ -810,7 +810,13 @@ fn verified(
     let recovery_rounding = gamma_bound(sub.longest_row.max(1) * depth + 4) * 2.0 * (value_sup + sup(&accrued));
     let worst = segment.nodes.iter().map(|&s| structural(s)).fold(0.0_f64, f64::max);
     let numeric_budget = (segment.budget - worst - enclosure_recovery - recovery_rounding) * (1.0 - 8.0 * EPS);
-    if !(numeric_budget > 0.0) {
+    // The reduced solve's nodes carry the terminal's error and the reward
+    // enclosure 2·s·half(1 + κ) whatever the steps (`Propagation::
+    // unreachable`): a numeric budget not above that floor at the last
+    // node can never be met, so the reduction is refused here and the full
+    // generator is solved instead.
+    let floor = (segment.terminal_span_error + 2.0 * seconds * half * (1.0 + kappa)) * (1.0 + 4.0 * EPS);
+    if !(numeric_budget > floor) {
         stage(ReductionRefusal::BoundOverBudget);
         return Ok(None);
     }

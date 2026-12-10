@@ -1031,6 +1031,16 @@ pub(crate) fn installation(
     depth: Option<&crate::control::model::QueueRemovalLaw>, work: &mut dyn SolverWork,
 ) -> Result<Vec<(Vec<Change>, f64)>> {
     let requested = command.replacement.ok_or("installation lacks its requested order")?;
+    // An amendment's acceptance needs the generation it amends to be the
+    // working order when the venue applies it. If that order has left
+    // (filled out or removed while the request was in flight), the venue
+    // rejects the request for an unknown order: the answer is a rejection,
+    // and no generation is installed.
+    if let super::joint_fill::CommandKind::Amend { previous_generation } = command.kind
+        && core.orders[side].is_none_or(|order| order.key.id != command.key.id || order.key.generation != previous_generation)
+    {
+        return Ok(vec![(vec![Change::Resolve { side, command: command.id, effect: Effect::Reject }], 1.0)]);
+    }
     let bbo = core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an installation")?;
     if tick_atoms <= 0 || bbo.iter().any(|atoms| atoms % tick_atoms != 0) {
         return Err("BBO is not on the tick grid".into());

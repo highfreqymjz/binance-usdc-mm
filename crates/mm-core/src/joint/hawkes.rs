@@ -5,6 +5,23 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// ψ(x) for x > 0: the recurrence ψ(x) = ψ(x + 1) − 1/x up to x ≥ 6,
+/// then the asymptotic series ln x − 1/(2x) − Σ B_{2k}/(2k x^{2k}) to
+/// x^{−12}, whose truncation is below 1e-16 there.
+fn digamma(mut x: f64) -> Result<f64> {
+    if !(x.is_finite() && x > 0.0) {
+        return Err("digamma outside (0, ∞)".into());
+    }
+    let mut shift = 0.0;
+    while x < 6.0 {
+        shift -= 1.0 / x;
+        x += 1.0;
+    }
+    let inverse = 1.0 / (x * x);
+    let series = inverse * (1.0 / 12.0 - inverse * (1.0 / 120.0 - inverse * (1.0 / 252.0 - inverse * (1.0 / 240.0 - inverse * (1.0 / 132.0)))));
+    Ok(shift + x.ln() - 0.5 / x - series)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Mark {
     pub quantity: i64,
@@ -156,6 +173,47 @@ impl MarkLaw {
             return Some((lo, self.tail_probability * survival * fraction));
         }
         None
+    }
+
+    /// E[g(Q)] for g(q) = q/(q + s) (`Channel::excitation_strength`) under
+    /// this law, every offset together (g reads the quantity only). A bin
+    /// is uniform over its quantities: Σ_{q=a}^{b} s/(q + s) =
+    /// s(ψ(b + s + 1) − ψ(a + s)). The tail Q = start + n, n ~ Geometric(p),
+    /// is summed term by term until the remainder, at most (1 − p)^N times
+    /// the next term's s/(start + N + s), is below ε times the sum.
+    pub fn mean_strength(&self, scale: f64) -> Result<f64> {
+        self.validate()?;
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err("invalid excitation scale".into());
+        }
+        let mut mean = 0.0;
+        for bin in self.bins.iter().filter(|bin| bin.probability > 0.0) {
+            let width = (bin.upper - bin.lower + 1) as f64;
+            let complement = scale * (digamma(bin.upper as f64 + scale + 1.0)? - digamma(bin.lower as f64 + scale)?);
+            mean += bin.probability * (1.0 - complement / width);
+        }
+        if self.tail_probability > 0.0 {
+            let p = self.tail_success;
+            let survive = 1.0 - p;
+            let mut weight = p;
+            let mut n = 0u64;
+            let mut complement = 0.0;
+            loop {
+                let term = scale / (self.tail_start as f64 + n as f64 + scale);
+                complement += weight * term;
+                weight *= survive;
+                n += 1;
+                let remainder = weight / p * scale / (self.tail_start as f64 + n as f64 + scale);
+                if remainder <= f64::EPSILON * complement || weight == 0.0 {
+                    break;
+                }
+            }
+            mean += self.tail_probability * (1.0 - complement);
+        }
+        if !(mean.is_finite() && (0.0..=1.0 + 1e-12).contains(&mean)) {
+            return Err("mean excitation strength is not a probability-weighted strength".into());
+        }
+        Ok(mean.min(1.0))
     }
 
     /// Finite physical support, conditional on the current removable quantities.
@@ -349,6 +407,51 @@ impl Parameters {
             .map(|r| r.iter().map(|a| Self::integrated_entry(a)).collect())
             .collect()
     }
+    /// The stationary mean memory E[h_jk] of the subcritical law with its
+    /// covariates held at `features`: the mean rates solve
+    /// Λ = μ(x) + B Λ with B_ej = Σ_k a_ejk E[g_j] (each event of channel j
+    /// adds β_k g to h_jk, which decays at β_k, so E[h_jk] = Λ_j E[g_j]).
+    /// This is an expectation, the initial condition of omitted
+    /// prehistory, not a bound on any realization. Solved by Gaussian
+    /// elimination with partial pivoting; a law whose mean rates are not
+    /// finite and nonnegative (not subcritical under B) is refused.
+    pub fn stationary_mean_memory(&self, features: &[f64]) -> Result<Vec<Vec<f64>>> {
+        let n = self.channels.len();
+        let mu = self.baseline(features)?;
+        let strength = self.channels.iter().map(|channel| channel.marks.mean_strength(channel.mark_scale)).collect::<Result<Vec<f64>>>()?;
+        // (I − B) Λ = μ.
+        let mut matrix: Vec<Vec<f64>> = (0..n).map(|e| (0..n).map(|j| {
+            let a: f64 = self.excitation[e][j].iter().sum();
+            f64::from(u8::from(e == j)) - a * strength[j]
+        }).collect()).collect();
+        let mut rhs = mu;
+        for column in 0..n {
+            let pivot = (column..n).max_by(|&a, &b| matrix[a][column].abs().total_cmp(&matrix[b][column].abs()))
+                .ok_or("empty Hawkes law")?;
+            if !(matrix[pivot][column].abs() > 0.0) {
+                return Err("the Hawkes law's mean rates are not determined (I − B singular)".into());
+            }
+            matrix.swap(column, pivot);
+            rhs.swap(column, pivot);
+            for row in column + 1..n {
+                let factor = matrix[row][column] / matrix[column][column];
+                for k in column..n {
+                    matrix[row][k] -= factor * matrix[column][k];
+                }
+                rhs[row] -= factor * rhs[column];
+            }
+        }
+        let mut rates = vec![0.0; n];
+        for row in (0..n).rev() {
+            let tail: f64 = (row + 1..n).map(|k| matrix[row][k] * rates[k]).sum();
+            rates[row] = (rhs[row] - tail) / matrix[row][row];
+        }
+        if rates.iter().any(|rate| !(rate.is_finite() && *rate >= 0.0)) {
+            return Err("the Hawkes law is not subcritical at its mean strength".into());
+        }
+        Ok(rates.iter().zip(&strength).map(|(rate, g)| vec![rate * g; self.beta.len()]).collect())
+    }
+
     pub fn baseline(&self, features: &[f64]) -> Result<Vec<f64>> {
         self.check_baseline_features(features)?;
         self.channels
@@ -736,6 +839,22 @@ impl MarkContext {
 #[cfg(test)]
 mod conditional_mark_tests {
     use super::*;
+
+    /// E[g] against direct summation (bins uniform, geometric tail).
+    #[test]
+    fn mean_strength_matches_direct_summation() {
+        let marks = MarkLaw {
+            bins: vec![MarkBin { lower: 1, upper: 3, offset: 0, probability: 0.5 }, MarkBin { lower: 4, upper: 9, offset: 1, probability: 0.2 }],
+            tail_start: 10, tail_probability: 0.3, tail_success: 0.2, tail_offset: 0, fit_events: 1.0, fit_tail_events: 1.0,
+        };
+        let s = 2.5;
+        let g = |q: f64| q / (q + s);
+        let direct = 0.5 * (1..=3).map(|q| g(q as f64)).sum::<f64>() / 3.0
+            + 0.2 * (4..=9).map(|q| g(q as f64)).sum::<f64>() / 6.0
+            + 0.3 * (0..4000).map(|n| 0.2 * 0.8f64.powi(n) * g(10.0 + n as f64)).sum::<f64>();
+        let mean = marks.mean_strength(s).unwrap();
+        assert!((mean - direct).abs() < 1e-13, "{mean} vs {direct}");
+    }
 
     #[test]
     fn joint_decay_preserves_compensator_and_endpoint() {

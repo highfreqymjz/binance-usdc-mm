@@ -100,18 +100,65 @@ impl PoissonTail {
     }
 }
 
-/// Stable tails of one Poisson mean along m = 0, 1, 2, … . Below the mean
-/// the lower CDF is accumulated as a positive sum, and
-/// M1 = (x − m)S + x p_m, M2 = ((x − m)² + m)S + x(x − m)p_m are sums of
-/// nonnegative terms. Above the mean the three tails are summed upward
-/// directly, with a geometric remainder bound once the term ratio is
-/// below one. No moment is formed as a difference of tails.
+/// Tails of one Poisson mean x: S(m) = Pr(N > m), M1(m) = E[(N − m)₊] and the
+/// factorial moment M2(m) = E[(N − m)₊((N − m)₊ − 1)], each with an absolute
+/// error bound, for any m in O(1) after an O(√x) table (Fox–Glynn).
+///
+/// Weights. From the mode μ = ⌊x⌋ with w_μ = 1, w_{k+1} = w_k x/(k + 1) and
+/// w_{k−1} = w_k k/x; each step adds at most 2ε to a weight's relative
+/// error, so |ŵ_k/w_k − 1| ≤ 2ε|k − μ| (to first order, the constant 1.01
+/// covering the higher terms). No weight below the stopping level is formed,
+/// so no weight underflows.
+///
+/// Truncation. Right of R the ratio is at most r = x/(R + 1) < 1, so
+/// w_{R+i} ≤ w_R r^i; left of L it is at most ρ = L/x < 1 (L < x), so
+/// Σ_{k<L} w_k ≤ w_L ρ/(1 − ρ). R grows until the right remainder of M2 at
+/// m = 0, w_R[R²r/q + 2Rr/q² + r(1 + r)/q³] (q = 1 − r), is at most ε W,
+/// and L falls until the left remainder times max(L, 1)² is at most ε W
+/// (or L = 0), W = Σ_{L ≤ k ≤ R} ŵ_k. The true total T = Σ_k w_k then lies
+/// in [W, W + E] with E the sum of both mass remainders, and
+/// p̂_k = ŵ_k/W carries the normalization error δ = E/W besides its
+/// rounding.
+///
+/// Tails. On [L − 1, R], with p̂ = 0 outside [L, R], backward from R:
+///   S(m) = S(m + 1) + p̂_{m+1},  M1(m) = M1(m + 1) + S(m),
+///   M2(m) = M2(m + 1) + 2 M1(m + 1),
+/// identities of the tails, each a sum of nonnegative terms. Below L − 1 the
+/// truncated weights vanish, so with n = L − 1 − m:
+///   S(m) = S(L − 1),  M1(m) = M1(L − 1) + n S(L − 1),
+///   M2(m) = M2(L − 1) + 2n M1(L − 1) + n(n − 1) S(L − 1).
+/// Above R every tail is 0 and its error the right remainder at m = R.
+/// The error of a tail is its value times the normalization and rounding
+/// errors, plus the right remainder of that tail at m (D = R − m above),
+/// plus, below L − 1, the left mass (times (L − m) for M1 and (L − m)² for
+/// M2) of the terms between m and L that the table omits.
 #[derive(Clone, Debug)]
 pub(crate) struct PoissonTails {
-    mean: f64,
     next: u64,
-    cdf: f64,
-    cdf_error: f64,
+    table: std::sync::Arc<TailTable>,
+}
+
+#[derive(Debug)]
+struct TailTable {
+    mean: f64,
+    /// L and R.
+    left: u64,
+    right: u64,
+    /// p̂_k for k in [L, R].
+    probability: Vec<f64>,
+    /// S, M1, M2 at m = L − 1 + i (i = 0 is m = L − 1, absent when L = 0).
+    tails: Vec<[f64; 3]>,
+    /// The first m of `tails`.
+    first: u64,
+    /// δ: the normalization error relative to the normalized values.
+    normalization: f64,
+    /// The left mass remainder Σ_{k<L} w_k / W.
+    left_mass: f64,
+    /// ŵ_R / W and r = x/(R + 1), for the right remainders.
+    right_weight: f64,
+    right_ratio: f64,
+    /// max |k − μ| over the table: the weights' recurrence steps.
+    reach: u64,
 }
 
 impl PoissonTails {
@@ -119,66 +166,192 @@ impl PoissonTails {
         if !(mean.is_finite() && mean >= 0.0) {
             return Err("invalid Poisson mean".into());
         }
-        Ok(Self { mean, next: 0, cdf: 0.0, cdf_error: 0.0 })
+        Ok(Self { next: 0, table: std::sync::Arc::new(TailTable::new(mean)?) })
     }
 
     /// The tail at the next m (0 on the first call).
     pub(crate) fn advance(&mut self) -> Result<PoissonTail> {
         let m = self.next;
         self.next = m.checked_add(1).ok_or("Poisson tail index overflow")?;
-        let x = self.mean;
+        Ok(self.table.at(m))
+    }
+
+    /// The tail at any m, in O(1).
+    pub(crate) fn at(&self, m: u64) -> PoissonTail {
+        self.table.at(m)
+    }
+
+    /// p_m with an upper bound on its relative error, the contract of
+    /// `poisson_pmf`: from the table in O(1) on [L, R], by `poisson_pmf`
+    /// outside it.
+    pub(crate) fn pmf(&self, m: u64) -> (f64, f64) {
+        self.table.pmf(m)
+    }
+
+}
+
+impl TailTable {
+    fn new(x: f64) -> Result<Self> {
         if x == 0.0 {
-            return Ok(PoissonTail { survival: 0.0, survival_error: 0.0, m1: 0.0, m1_error: 0.0, m2: 0.0, m2_error: 0.0 });
+            return Ok(Self {
+                mean: 0.0, left: 0, right: 0, probability: vec![1.0], tails: vec![[0.0; 3]], first: 0,
+                normalization: 0.0, left_mass: 0.0, right_weight: 0.0, right_ratio: 0.0, reach: 0,
+            });
         }
-        let (p, p_relative) = poisson_pmf(m, x);
-        let mf = m as f64;
-        if mf <= x {
-            // Underflowed early terms are below the smallest normal each.
-            self.cdf_error += EPS * (self.cdf + p) + p_relative * p + f64::MIN_POSITIVE;
-            self.cdf += p;
-            let survival = (1.0 - self.cdf).max(0.0);
-            let survival_error = self.cdf_error + EPS;
-            let gap = x - mf;
-            let m1 = gap * survival + x * p;
-            let m1_error = gap * survival_error + x * p * p_relative + 4.0 * EPS * m1;
-            let m2 = (gap * gap + mf) * survival + x * gap * p;
-            let m2_error = (gap * gap + mf) * survival_error + x * gap * p * p_relative + 8.0 * EPS * m2;
-            return Ok(PoissonTail { survival, survival_error, m1, m1_error, m2, m2_error });
+        if x > (u64::MAX / 4) as f64 {
+            return Err("Poisson mean beyond the tail table's index range".into());
         }
-        // Keep the CDF current for completeness of the state.
-        self.cdf += p;
-        let (mut survival, mut m1, mut m2) = (0.0, 0.0, 0.0);
-        let mut term = p;
-        let mut relative = p_relative;
-        let mut j = m;
+        let mode = x.floor() as u64;
+        // Right weights from the mode (index 0 is the mode).
+        let mut right_weights = vec![1.0_f64];
+        let mut total = 1.0_f64;
+        let right_remainder = |w: f64, r_index: u64| -> (f64, f64) {
+            // (mass remainder, M2 remainder at m = 0), r < 1 since R ≥ ⌊x⌋.
+            let r = x / (r_index as f64 + 1.0);
+            let q = 1.0 - r;
+            let big = r_index as f64;
+            (w * r / q, w * (big * big * r / q + 2.0 * big * r / (q * q) + r * (1.0 + r) / (q * q * q)))
+        };
         loop {
-            j = j.checked_add(1).ok_or("Poisson tail index overflow")?;
-            term *= x / j as f64;
-            relative += 2.0 * EPS;
-            let offset = (j - m) as f64;
-            survival += term;
-            m1 += offset * term;
-            m2 += offset * (offset - 1.0) * term;
-            // a_j = offset² p_j dominates every term from here on; its
-            // ratio is decreasing in j.
-            let ratio = ((offset + 1.0) / offset).powi(2) * x / (j + 1) as f64;
-            let dominant = offset * offset * term;
-            if ratio < 1.0 {
-                let remainder = dominant * ratio / (1.0 - ratio);
-                if remainder <= EPS * survival || dominant == 0.0 || remainder < f64::MIN_POSITIVE {
-                    let rounding = (relative + 4.0 * EPS * (j - m) as f64)
-                        .max(relative);
-                    return Ok(PoissonTail {
-                        survival,
-                        survival_error: survival * rounding + remainder,
-                        m1,
-                        m1_error: m1 * rounding + remainder,
-                        m2,
-                        m2_error: m2 * rounding + remainder,
-                    });
-                }
+            let index = mode + right_weights.len() as u64 - 1;
+            let w = right_weights[right_weights.len() - 1];
+            let (_, m2) = right_remainder(w, index);
+            if m2 <= EPS * total || w == 0.0 {
+                break;
             }
+            let next = w * x / (index as f64 + 1.0);
+            right_weights.try_reserve(1).map_err(|_| "Poisson tail table allocation refused")?;
+            right_weights.push(next);
+            total += next;
         }
+        let right = mode + right_weights.len() as u64 - 1;
+        // Left weights below the mode.
+        let mut left_weights = Vec::<f64>::new();
+        let mut left = mode;
+        let mut lowest = 1.0_f64;
+        let left_remainder = |w: f64, l: u64| -> f64 {
+            if l == 0 {
+                return 0.0;
+            }
+            let rho = l as f64 / x;
+            if rho < 1.0 { w * rho / (1.0 - rho) } else { f64::INFINITY }
+        };
+        loop {
+            let reach = (left.max(1) as f64).powi(2);
+            if left == 0 || left_remainder(lowest, left) * reach <= EPS * total {
+                break;
+            }
+            let next = lowest * left as f64 / x;
+            left_weights.try_reserve(1).map_err(|_| "Poisson tail table allocation refused")?;
+            left_weights.push(next);
+            total += next;
+            lowest = next;
+            left -= 1;
+        }
+        let w_total = total;
+        let left_mass_scaled = left_remainder(lowest, left);
+        let right_w = right_weights[right_weights.len() - 1];
+        let (right_mass_scaled, _) = right_remainder(right_w, right);
+        let normalization = (left_mass_scaled + right_mass_scaled) / w_total;
+        // p̂ on [L, R].
+        let length = usize::try_from(right - left + 1).map_err(|_| "Poisson tail table size overflow")?;
+        let mut probability = Vec::new();
+        probability.try_reserve(length).map_err(|_| "Poisson tail table allocation refused")?;
+        for w in left_weights.iter().rev() {
+            probability.push(w / w_total);
+        }
+        for w in &right_weights {
+            probability.push(w / w_total);
+        }
+        // Tails on [L − 1, R] backward (m = L − 1 only when L > 0).
+        let first = left.saturating_sub(1);
+        let count = usize::try_from(right - first + 1).map_err(|_| "Poisson tail table size overflow")?;
+        let mut tails = Vec::new();
+        tails.try_reserve(count).map_err(|_| "Poisson tail table allocation refused")?;
+        tails.resize(count, [0.0; 3]);
+        let (mut s, mut m1, mut m2) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for m in (first..right).rev() {
+            let previous_m1 = m1;
+            s += probability[(m + 1 - left) as usize];
+            m2 += 2.0 * previous_m1;
+            m1 += s;
+            tails[(m - first) as usize] = [s, m1, m2];
+        }
+        Ok(Self {
+            mean: x, left, right, probability, tails, first, normalization,
+            left_mass: left_mass_scaled / w_total,
+            right_weight: right_w / w_total,
+            right_ratio: x / (right as f64 + 1.0),
+            reach: (mode - left).max(right - mode),
+        })
+    }
+
+    /// Relative rounding of a table value at m: the weights' recurrence,
+    /// the division by W (its own sum's rounding), and the backward sums
+    /// from R down to m (three per step, nonnegative terms).
+    fn rounding(&self, m: u64) -> f64 {
+        let steps = self.right.saturating_sub(m) as f64;
+        1.01 * EPS * (2.0 * self.reach as f64 + (self.right - self.left + 1) as f64 + 3.0 * steps + 4.0)
+    }
+
+    /// The right remainders (S, M1, M2) beyond R at m ≤ R.
+    fn right_remainders(&self, m: u64) -> [f64; 3] {
+        if self.right_weight == 0.0 {
+            return [0.0; 3];
+        }
+        let r = self.right_ratio;
+        let q = 1.0 - r;
+        let d = self.right.saturating_sub(m) as f64;
+        let w = self.right_weight;
+        [
+            w * r / q,
+            w * (d * r / q + r / (q * q)),
+            w * (d * d * r / q + 2.0 * d * r / (q * q) + r * (1.0 + r) / (q * q * q)),
+        ]
+    }
+
+    fn at(&self, m: u64) -> PoissonTail {
+        if self.mean == 0.0 {
+            return PoissonTail { survival: 0.0, survival_error: 0.0, m1: 0.0, m1_error: 0.0, m2: 0.0, m2_error: 0.0 };
+        }
+        if m >= self.right {
+            let [s, m1, m2] = self.right_remainders(self.right);
+            return PoissonTail { survival: 0.0, survival_error: s, m1: 0.0, m1_error: m1, m2: 0.0, m2_error: m2 };
+        }
+        let (values, left_gap, extra) = if m >= self.first {
+            (self.tails[(m - self.first) as usize], 0.0, 0.0)
+        } else {
+            // Closed form below L − 1 (the table starts at L − 1 ≥ 0 here).
+            let [s, m1, m2] = self.tails[0];
+            let n = (self.first - m) as f64;
+            let values = [s, m1 + n * s, m2 + 2.0 * n * m1 + n * (n - 1.0) * s];
+            (values, (self.left - m) as f64, 6.0 * EPS)
+        };
+        let relative = self.normalization + self.rounding(m) + extra;
+        let right = self.right_remainders(m);
+        let error = |value: f64, remainder: f64, gap_power: i32| {
+            (value * relative + remainder + self.left_mass * left_gap.powi(gap_power) * f64::from(u8::from(left_gap > 0.0)))
+                * (1.0 + 4.0 * EPS)
+        };
+        PoissonTail {
+            survival: values[0],
+            survival_error: error(values[0], right[0], 0),
+            m1: values[1],
+            m1_error: error(values[1], right[1], 1),
+            m2: values[2],
+            m2_error: error(values[2], right[2], 2),
+        }
+    }
+
+    fn pmf(&self, m: u64) -> (f64, f64) {
+        if self.mean == 0.0 {
+            return (f64::from(u8::from(m == 0)), 0.0);
+        }
+        if m < self.left || m > self.right {
+            return poisson_pmf(m, self.mean);
+        }
+        let p = self.probability[(m - self.left) as usize];
+        (p, (self.normalization + self.rounding(self.right)) * (1.0 + 4.0 * EPS))
     }
 }
 
@@ -468,6 +641,8 @@ struct ColumnState {
     /// span(P d − d) of the previous step: the hold tail's own residual.
     change: f64,
     nodes: Vec<NodeState>,
+    /// The nodes not done yet, ascending: a done node leaves the walk.
+    open: Vec<usize>,
 }
 
 /// What a propagation needs of its segment: the strip nodes, the span
@@ -526,6 +701,7 @@ impl Propagation {
                     input: segment.terminal_span_error + 2.0 * seconds * reward_half,
                     done: None,
                 }).collect(),
+                open: (0..segment.nodes.len()).collect(),
             }
         }).collect();
         Ok(Self {
@@ -549,41 +725,55 @@ impl Propagation {
     }
 
     fn complete(&self) -> bool {
-        self.columns.iter().all(|column| column.nodes.iter().all(|node| node.done.is_some()))
+        self.columns.iter().all(|column| column.open.is_empty())
+    }
+
+    /// Whether some open node can no longer meet the budget: its carried
+    /// error 2·accumulation + carried + input never decreases (each step
+    /// adds to the first two, the last is fixed), and both stopping rules
+    /// need that error times (1 + 4ε) within the budget. Such a solve can
+    /// only end at the resources, so it stops here with its valid partial
+    /// bound (`finish`) instead of stepping to the deadline.
+    fn unreachable(&self, segment: &Strip<'_>) -> bool {
+        self.columns.iter().any(|column| column.open.iter().any(|&index| {
+            let node = &column.nodes[index];
+            (2.0 * node.accumulation + node.carried + node.input) * (1.0 + 4.0 * EPS) > segment.budget
+        }))
     }
 
     /// Charge all active columns, node accumulations and sparse work before
     /// doing it. The return value identifies an observed alternating mode.
     fn step(&mut self, sub: &Available, segment: &Strip<'_>, work: &mut dyn SolverWork) -> Result<bool> {
-        let active = self.columns.iter().filter(|column| column.nodes.iter().any(|node| node.done.is_none())).count();
-        let cost = sub.column.len().checked_add(sub.index.len())
-            .and_then(|cost| cost.checked_add(sub.index.len().checked_mul(segment.nodes.len())?))
-            .and_then(|cost| cost.checked_mul(active)).ok_or("value propagation work overflow")?;
+        let active: Vec<bool> = self.columns.iter().map(|column| !column.open.is_empty()).collect();
+        let cost = self.columns.iter().filter(|column| !column.open.is_empty()).try_fold(0usize, |total, column| {
+            sub.column.len().checked_add(sub.index.len())?
+                .checked_add(sub.index.len().checked_mul(column.open.len())?)
+                .and_then(|cost| total.checked_add(cost))
+        }).ok_or("value propagation work overflow")?;
         work.charge(cost)?;
         self.work = self.work.saturating_add(cost);
         self.steps = self.steps.saturating_add(1);
         // Load each CSR entry once and apply it to every active column.
         for i in 0..sub.index.len() {
-            for column in &mut self.columns {
-                if column.nodes.iter().any(|node| node.done.is_none()) {
-                    column.next[i] = self.stay[i] * column.increment[i];
-                }
+            for (column, _) in self.columns.iter_mut().zip(&active).filter(|(_, active)| **active) {
+                column.next[i] = self.stay[i] * column.increment[i];
             }
             for entry in sub.row_start[i]..sub.row_start[i + 1] {
                 let rate = sub.rate[entry] / self.uniform;
                 let target = sub.column[entry];
-                for column in &mut self.columns {
-                    if column.nodes.iter().any(|node| node.done.is_none()) {
-                        column.next[i] += rate * column.increment[target];
-                    }
+                for (column, _) in self.columns.iter_mut().zip(&active).filter(|(_, active)| **active) {
+                    column.next[i] += rate * column.increment[target];
                 }
             }
         }
-        let tails = self.tails.iter_mut().map(PoissonTails::advance).collect::<Result<Vec<_>>>()?;
+        // The tails at this step's index k (the first step reads k = 0),
+        // in O(1) per open node.
+        let k = self.steps - 1;
         let matvec_gamma = gamma_bound(sub.longest_row + 2) + 2.0 * EPS;
         let mut alternating = false;
+        let tails = &self.tails;
         for column in &mut self.columns {
-            if column.nodes.iter().all(|node| node.done.is_some()) {
+            if column.open.is_empty() {
                 continue;
             }
             center(&mut column.next);
@@ -602,11 +792,11 @@ impl Propagation {
             alternating |= change_span > increment_span.max(next_span)
                 || (change_span > 0.0 && change_span >= column.change);
             column.change = change_span;
-            for (node_index, state) in column.nodes.iter_mut().enumerate() {
-                if state.done.is_some() {
-                    continue;
-                }
-                let tail = tails[node_index];
+            let open = std::mem::take(&mut column.open);
+            let mut still = Vec::with_capacity(open.len());
+            for node_index in open {
+                let state = &mut column.nodes[node_index];
+                let tail = tails[node_index].at(k);
                 let accumulated = 2.0 * state.accumulation + state.carried + state.input;
                 let drop = tail.m1_upper() * (increment_span + column.increment_error);
                 let hold = tail.m2_upper() / 2.0 * (change_span + next_error + column.increment_error);
@@ -637,7 +827,11 @@ impl Propagation {
                         + tail.survival_error * sup(&column.increment);
                     state.carried += tail.survival * column.increment_error;
                 }
+                if state.done.is_none() {
+                    still.push(node_index);
+                }
             }
+            column.open = still;
             std::mem::swap(&mut column.increment, &mut column.next);
             column.increment_error = next_error;
         }
@@ -647,7 +841,7 @@ impl Propagation {
 
     /// If a resource deadline interrupts the solve, retain each column's
     /// certified partial sum and its actual remaining drop-tail error.
-    fn finish(mut self, sub: &Available, segment: &Strip<'_>) -> Result<Vec<CenteredValues>> {
+    fn finish(self, sub: &Available, segment: &Strip<'_>) -> Result<Vec<CenteredValues>> {
         let x = self.uniform * segment.nodes.last().copied().unwrap_or(0.0);
         // A boundary-layer strip also stops at the rounding level (the drop
         // tail no larger than the accumulated rounding): its baseline room
@@ -665,8 +859,9 @@ impl Propagation {
             lazy: self.lazy,
             complete: self.complete(),
         };
-        let tails = if self.complete() { Vec::new() } else {
-            self.tails.iter_mut().map(PoissonTails::advance).collect::<Result<Vec<_>>>()?
+        // A node left open reads the drop tail at the next index.
+        let tails: Vec<PoissonTail> = if self.complete() { Vec::new() } else {
+            self.tails.iter().map(|tails| tails.at(self.steps)).collect()
         };
         self.columns.into_iter().map(|column| {
             let mut mask = vec![false; segment.rows];
@@ -926,6 +1121,9 @@ pub(super) fn propagate_compact(
     let mut lazy: Option<Propagation> = None;
     let mut compared = false;
     loop {
+        if primary.unreachable(strip) && lazy.as_ref().is_none_or(|candidate| candidate.unreachable(strip)) {
+            break;
+        }
         let refused = work.refusals();
         let alternating = match primary.step(sub, strip, work) {
             Ok(alternating) => alternating,
@@ -972,7 +1170,8 @@ pub(super) fn propagate_compact(
             }
         }
     }
-    // A deadline preserves the completed/partial primary with its bound.
+    // A deadline, or a budget no step can meet, preserves the partial
+    // primary with its bound.
     primary.steps = primary.steps.saturating_add(lazy.as_ref().map_or(0, |candidate| candidate.steps));
     primary.finish(sub, strip)
 }
@@ -1051,7 +1250,7 @@ pub(crate) fn occupancy(
     let mut k = 0u64;
     loop {
         let tail = tails.advance()?;
-        let (pmf, _) = poisson_pmf(k, x);
+        let (pmf, _) = tails.pmf(k);
         for i in 0..n {
             occupied[i] += tail.survival / uniform * current[i];
             law[i] += pmf * current[i];
@@ -1468,6 +1667,44 @@ pub(super) mod tests {
 
     /// Stable tails: against direct summation at a small mean, and without
     /// underflow at a huge mean (E[(N − x)₊] ≈ √(x/2π)).
+    /// Fox–Glynn tails against direct summation of the exact law (each
+    /// p_k from ln Γ, summed upward over the whole support) at every m from
+    /// 0 past the table, at small, moderate and large means: every value is
+    /// within its certified error, and every error is small.
+    #[test]
+    fn fox_glynn_tails_match_direct_summation_within_their_errors() {
+        for &x in &[0.03_f64, 0.7, 3.5, 40.0, 599.0, 12_345.6] {
+            let top = (x + 40.0 * x.sqrt() + 60.0) as usize;
+            let reference: Vec<(f64, f64)> = (0..=top).map(|k| poisson_pmf(k as u64, x)).collect();
+            let pmf: Vec<f64> = reference.iter().map(|&(p, _)| p).collect();
+            // The reference's own relative error (its ln Γ and exponent).
+            let reference_relative = reference.iter().fold(0.0_f64, |most, &(_, relative)| most.max(relative));
+            let tails = PoissonTails::new(x).unwrap();
+            let stride = if x > 1000.0 { 37 } else { 1 };
+            for m in (0..top - 1).step_by(stride) {
+                let survival: f64 = pmf[m + 1..].iter().sum();
+                let m1: f64 = (m + 1..=top).map(|n| (n - m) as f64 * pmf[n]).sum();
+                let m2: f64 = (m + 1..=top).map(|n| ((n - m) * (n - m - 1)) as f64 * pmf[n]).sum();
+                let tail = tails.at(m as u64);
+                // The direct sums carry their own rounding (n terms).
+                let slack = |value: f64| (reference_relative + 1e-13) * value.max(1.0) + 1e-300;
+                assert!((tail.survival - survival).abs() <= tail.survival_error + slack(survival), "x {x} S({m}) {} vs {survival}", tail.survival);
+                assert!((tail.m1 - m1).abs() <= tail.m1_error + slack(m1), "x {x} M1({m}) {} vs {m1}", tail.m1);
+                assert!((tail.m2 - m2).abs() <= tail.m2_error + slack(m2), "x {x} M2({m}) {} vs {m2}", tail.m2);
+                assert!(tail.survival_error <= 1e-9 && tail.m1_error <= 1e-9 * x.max(1.0) && tail.m2_error <= 1e-9 * (x * x).max(1.0),
+                    "x {x} m {m}: errors {} {} {}", tail.survival_error, tail.m1_error, tail.m2_error);
+                let (p, relative) = tails.pmf(m as u64);
+                assert!((p - pmf[m]).abs() <= (relative + reference[m].1 + 1e-13) * pmf[m].max(p) + 1e-300, "x {x} p({m})");
+            }
+            // The streaming reading is the indexed one.
+            let mut stream = PoissonTails::new(x).unwrap();
+            for m in 0..50u64 {
+                let (a, b) = (stream.advance().unwrap(), tails.at(m));
+                assert_eq!((a.survival, a.m1, a.m2), (b.survival, b.m1, b.m2));
+            }
+        }
+    }
+
     #[test]
     fn poisson_tails_are_stable_at_small_and_huge_means() {
         let x: f64 = 3.5;

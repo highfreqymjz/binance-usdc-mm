@@ -2,20 +2,31 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以下面「最终收尾」为准（每条写明实际做过的验证）；数学验收、协议验收与目标机性能仍为 NotVerified。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
-## 最终收尾（2026-12-10，分支 `claude/r4-final-closeout`，基于 main `62f0c58d`，未推送、无 PR）
+## 最终收尾（2026-12-10，分支 `claude/r4-final-closeout`，基于 main `62f0c58d`，已推送，PR #878 未合并）
 提交（按顺序）与实际验证，没有一项是生产验收：
 - `3575edf7` 恢复 main 的 Linux 构建：`background::note_stopped` 恢复原职责（后台线程上停止中的单元计数、记 STOPS/LAST_STOP，供 `Unit::record` 与 `BackgroundStatus::stopped`），`resource_pressure::check_solver_memory` 调用者保持；市场律测试夹具的维度统一来自 `MarketFeature::law`/`test_values`/`test_weights` 与 `Model::test_minimal/test_quoting`。验证：`cargo zigbuild --target x86_64-unknown-linux-gnu --workspace --all-targets` 通过；macOS `cargo build --workspace --all-targets --locked` 通过；新增单测通过。
 - `840fc8c2` 安全退出责任替代所有者 `exit_reserve` 比率：`State::exit_liability` = 减仓侧覆盖簿扫价滑点（不含自有挂单，×名义乘数）+ taker 费储备；保证金义务、隔离维持+退出、FundedExposureBase、清算停机、健康 `maintenance_and_exit`（未知为 None，`valid()` 要求 Some）全部改读它；期望退出成本仍在 V 的处置终端。`Contract` 删字段并 `deny_unknown_fields`；mkconfig/mkpolicy/README 删除。验证：macOS 构建通过；mm-core 过滤测试 6 过 2 败（两败在 origin/main 已存在）。
 - `5c5a35a8` 删除固定 3000 ms Official-Mark 年龄门（`PriceBandGate`、`Config.price_band_gate`）：`State::current_official_mark()` = Mark 流无已识别缺口且最新接收即该 Mark；报价边界、财富、终端处置深度改读它；可能生效前失效的订单由命令结果律（-4016/-4024 已归为确定未下单）与相位模型计价。验证：macOS 构建通过。
-- `1382a24a` 拆分 `statistical_confidence`：模型选择（公共 Hawkes 试用对 Poisson 约化、Official-Mark 条件价格响应对零预测）用前瞻得分的符号；再估/重发布（Hawkes Wald 距离、触价律、公共服务层、Official-Mark 偏离、队列过滤资源参考）用 `statistics::departure_identified`（DerSimonian–Laird 矩估计：标准化偏离平方和超过自由度）；未观测前史记忆界用确定性平稳期望（`StationarySubcriticalHawkesExpectation`）。`chi_squared_quantile`、`comparison_bound`、`PublicLearning.statistical_confidence` 删除，mkconfig 拒绝旧字段。注：提交说明写的 model schema 56 有误，实际为 55。验证：macOS 构建通过；mm-core `statistics/service/response` 过滤测试 9 过 1 败（`moments::the_tilt_response_is_the_derivative_of_the_tilted_chain`，未调查是否为既有失败）。
+- `1382a24a` 拆分 `statistical_confidence`：模型选择（公共 Hawkes 试用对 Poisson 约化、Official-Mark 条件价格响应对零预测）用前瞻得分的符号；再估/重发布（Hawkes Wald 距离、触价律、公共服务层、Official-Mark 偏离、队列过滤资源参考）用 `statistics::departure_identified`（DerSimonian–Laird 矩估计：标准化偏离平方和超过自由度）；未观测前史当时用确定性平稳期望作界（`StationarySubcriticalHawkesExpectation`，语义错误，已由 `0f44f415` 改为条件均值初始化）。`chi_squared_quantile`、`comparison_bound`、`PublicLearning.statistical_confidence` 删除，mkconfig 拒绝旧字段。注：提交说明写的 model schema 56 有误，实际为 55。验证：macOS 构建通过；mm-core `statistics/service/response` 过滤测试 9 过 1 败（`moments::the_tilt_response_is_the_derivative_of_the_tilted_chain`，未调查是否为既有失败）。
 - `b5a85646` 发布求解终止：剖析（release 构建，`engine_rig` 正双侧机会测试）发现 `build_rows` 让一个叶在「已建行」与 Missing 之间无限交替直到发布期限；Missing 在一次构建内吸收，`band_rows` 在冻结不再增加点时停止；穿越盘口的触价位移标记按不可能事件条件化。验证：release `engine_rig::` 7 过 8 败——6 个仍为 `publication deadline`（剩余耗时来源未定位），1 个 `health cannot bypass complete account reconciliation`，1 个其他；**正双侧机会 → Desired/Attempt 尚未在真实决策链上证明**。
 - `a35a57fd` 线程放置：按目标机允许 CPU、`/sys` 物理核/SMT 拓扑与 `/proc/interrupts` 决定是否给事件线程独占物理核（≥2 个完整物理核才绑，选中断最少者，兄弟线程空置，其余线程在其余 CPU），源码不指定 CPU 号；状态 `learning.background.placement`。已核实后台阻塞等待（`wait_for_slot`、`wait_for_replay`）只在学习/观察线程上。未编译、未测试。
 - `6c42f5ce` 一次性兼容学习证据导入（`learning_import`、`evidence_import`）：同标的前提；按块语义（公共律/执行/授权相关）、策略与执行协议身份、块内是否引用前任账本记录（非零序号/链哈希）、本构建类型能否解码、时间先后判断；导入记录随统计保存防止重复计数；mkconfig 沿用前任时钟原点。未编译、未测试。
 - `bd431ad2` FIFO 资源拒绝率 = 拒绝 ÷ 过滤评估（`queue_filter_evaluations`、`queue_filter_refusal_rate`）。未在目标机测量，因此未实现任何状态合并或近似（收尾 §9 要求先有实测瓶颈）。未编译、未测试。
-- 本提交：`STATE_VERSION` 198→199（合约、健康与 Mark 门的持久格式已变）；R3 节号注释改指现行规范；本状态页。
+- `98268775`：`STATE_VERSION` 198→199（合约、健康与 Mark 门的持久格式已变）；R3 节号注释改指现行规范；本状态页初版。
+- `6dd2c6b2` select 精确数量断点对逐 lot 穷举的三个对照测试（内部最优、最大尺寸边界、截断搜索保留已估正计划）。未运行。
+- `cf287cd1` macOS/Linux 编译修复（`import_offered` 的 fingerprint 按用途泛型；placement 拓扑代码仅 Linux）。验证：`cargo check --workspace --all-targets` 与 Linux zigbuild 通过。
+- `7e71e19f` 叶不是自身父叶（到达点只来自其他叶）；`b81ef2b4` 后继状态订单代数的精确 α-重命名（保持相等、次序、相邻与锚点）。验证：release `engine_rig::` 仍 7 过 8 败（7 个 `publication deadline`）；叶内积分点从最多 48 万降到 ≤27、标记 ≤405、单行 0 ms——叶内闭包爆炸消除，超时另有原因。
+- `0f44f415` 价值发布：
+  - 超时根因（CPU 采样 + 停止判据探针）：Schur 约化路径的 13 行系统（Λ≈1/s，视界 599 s）数值预算 1.85149361e8 低于不可消除的终端误差 1.85149378e8，节点永远不能停止，26 万步空转到期限。修复：约化在数值预算不超过「终端误差 + 2·s·half(1+κ)」时以 BoundOverBudget 拒绝；通用传播在任一未完成节点的单调误差已超预算时停止并交回有效部分界。
+  - `PoissonTails` 改为 Fox–Glynn：众数起递推、截断与归一化误差认证、S/M1/M2（阶乘矩）正项反向累计、L 以下闭式、O(1) 查询；已完成节点退出传播循环；pmf 同表。
+  - 规范状态直接求解：`Representatives::canonical` 为发布与处置的默认表示，每个规范状态一行、只建一次、权重为一，无到达通量/停留权重/占用；资源拒绝再开新行后才落入类聚合叶（残差细化只在此时运行）；发布表按规范状态摘要精确查找。价格保留为精确坐标：手续费按价格逐档取整、保证金分档，严格仿射平移不成立。
+  - Amend 被接受时旧代数已离开 → 场所拒绝（不安装）；参考 Amend 到 0 手被拒绝（同 Post）。
+  - Hawkes 未观测前史：平稳条件均值 Λ=(I−B)⁻¹μ(x)、E[h]=Λ·E[g] 在首次观测协变量时初始化记忆（`MarketState::omitted_prehistory_from_ns`）；原「上界」证据改为前史截点 `PrehistoryCut`。
+  - 验证：`cargo check --workspace --all-targets --locked` 无警告。在规范模式与 Amend 修复之前的 release `engine_rig::` 为 7 过 8 败、全部不再超时、15 个测试 0.72 s 跑完（7 个 `invalid replacement generation`——即上述 Amend 缺陷，1 个 `health cannot bypass complete account reconciliation`）。规范模式及 Amend 修复之后未运行测试；Fox–Glynn 对照测试最后一次在 x=599 失败（参照 pmf 自身误差超过旧容差，容差已改，未复跑）。
+- FIFO 饱和点核对：`saturated_tail` 的饱和量 = r + 该档全部外部量 ≥ A + r + B，价格响应按观测饱和成交的联合标记条件积分，不随 FIFO 饱和截断；未改。
 - 基线：origin/main `62f0c58d` 的测试本身约 61 个失败（exchange-connectors 36/111），原因含夹具标的不一致、请求计时策略、命令窗口成本缺失、发布期限等；按维护者「不需要修复测试」指示，此后未继续修测试。
-- 版本：STATE 199、MODEL 55、SNAPSHOT 113、control-learner-v70、trader-learning-v18。部署必须新实例、新 WAL。
-- 未完成：正双侧机会的真实决策链证明与剩余发布耗时；精确数量断点与独立小域穷举对照测试；完整测试与生产 release build；东京只读验收（需维护者授权，不发普通单）。Relative γ/W* 与 maximum_loss、Hawkes 稳定性证书、联合报价、私有反馈按收尾要求保留未改。
+- 版本：STATE 200、MODEL 56、SNAPSHOT 113、control-learner-v70、trader-learning-v18。部署必须新实例、新 WAL。
+- 未完成：正双侧机会 → Desired/Attempt 的真实决策链证明（规范模式下未运行）；规范状态实际规模、生成元非零项、内存与目标机资源测量；有证 FSP 层未实现（资源不足时由聚合层承担）；旧聚合数据结构（stay_weights、到达通量、refine）仍作为资源后备保留未删；完整测试与生产 release build；东京只读验收（需维护者授权，不发普通单）。Relative γ/W* 与 maximum_loss、Hawkes 稳定性证书、联合报价、私有反馈按收尾要求保留未改。
 
 ## 历史交接（2026-12-09，main `9cea4122`）
 - R4 最终审计（r4-reviews/r4-final-audit.md）列出的缺口已全部以 PR 关闭并合并：跨市场参考流删除（#850）、搜索顺序与上一赢家（#852/#853）、参考策略深档（#857/#867/#868）、数量精确断点（#861）、无界成交量尾部 Bin(V,p(V))（#851）、相位断点 k=1..n（#854）、REST 审计与账户/持仓读走 WS（#856）、报告 markout/盯市对照/私有延迟（#859）、无来源常数（#858/#862/#863/#864/#866）、数据驱动标记分桶与 trade_lots（#872）、Jeffreys 尾部成功率（#873）、得分增益按遗忘衰减（#874）、深度不平衡档数 L 数据驱动并删除 imbalance_levels（#875/#876）、撤单删失按交易时间归属（#869）、Mark 基差量化到价格原子（#860，支撑只取决于原子范围，保证金逐位不变）。

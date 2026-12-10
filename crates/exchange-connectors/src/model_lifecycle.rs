@@ -449,7 +449,7 @@ impl Lifecycle {
     }
     fn memory_readiness(state: &State) -> Result<()> {
         let model = state.model.as_ref().ok_or("no installed model")?;
-        model.market.memory_error_at(state.model_since_ns, state.clock_ns)?;
+        model.market.prehistory_cut_at(state.model_since_ns, state.clock_ns)?;
         Ok(())
     }
     /// Whether the installed epoch needs retirement before learning can resume.
@@ -750,7 +750,7 @@ impl Lifecycle {
                 if engine.state().model_fault.is_some() {
                     return Ok(());
                 }
-                let Some(bound) = model.market.memory_initialization_bound.as_ref() else {
+                let Some(bound) = model.market.prehistory_cut.as_ref() else {
                     self.status.refusal = Some("market installation awaits initialization evidence".into());
                     return Ok(());
                 };
