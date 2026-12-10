@@ -48,12 +48,6 @@ pub fn validate(binding: &Binding, raw: &Value) -> Result<Option<u64>> {
     let c = &binding.contract;
     let spec =
         crate::protocol::metadata::compile(raw, &c.identity.instrument, c.identity.rules_version)?;
-    if let Some(reference) = &c.identity.reference_market {
-        let other = crate::protocol::metadata::compile(raw, &reference.symbol, c.identity.rules_version)?;
-        if reference.units != other.rules.units || reference.symbol == c.identity.instrument || other.status != "TRADING" || other.base_asset != spec.base_asset {
-            return Err("reference market differs from bound underlying or is unavailable".into());
-        }
-    }
     if spec.status != "TRADING"
         || spec.margin_asset != c.identity.settlement_currency
         || mm_core::joint::controller::fingerprint(&spec.rules)?

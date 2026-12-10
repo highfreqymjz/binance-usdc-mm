@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 51;
+pub const MODEL_SCHEMA_VERSION: u32 = 52;
 
 /// Minimum resting age certified by the timed Post outcome.
 
@@ -48,8 +48,6 @@ pub enum MarketFeature {
     /// Signed depth imbalance of the canonical book over `levels` price
     /// levels per side, without own orders: (bid − ask) / (bid + ask).
     DepthImbalance { levels: usize },
-    ReferenceImbalance,
-    DisabledReference,
 }
 
 /// Prospective evidence of the market law on real observations after it was
@@ -363,12 +361,6 @@ impl MarketLaw {
         }
         if self.channel_for_aggressor(1).is_err() || self.channel_for_aggressor(-1).is_err() {
             return Err("market law lacks an aggressor channel".into());
-        }
-        for (index, feature) in self.features.iter().enumerate() {
-            if *feature == MarketFeature::DisabledReference
-                && self.parameters.channels.iter().any(|channel| channel.weights.get(index) != Some(&0.0)) {
-                return Err("disabled reference has a nonzero weight".into());
-            }
         }
         self.trained_through.validate()?;
         if let Some(q) = &self.qualification {

@@ -84,7 +84,7 @@ pub struct PublicEvent {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub core_trade_clock_rejected: bool,
     pub trade: Option<PublicTradeMark>,
-    pub covariates: [f64; 2],
+    pub covariates: [f64; 1],
 }
 impl PublicEvent {
     /// Batch-qualified trade time. Equal sampled receive times remain in the
@@ -117,7 +117,7 @@ pub struct PublicRun {
     pub start: f64,
     /// Last observed covariate at the left edge after trimming.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub start_covariates: Option<[f64; 2]>,
+    pub start_covariates: Option<[f64; 1]>,
     /// Largest known pre-sort trade time before the retained receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_sampled_trade_ns: Option<u64>,
@@ -191,14 +191,13 @@ impl Assembler {
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
         core_trade_clock_rejected: bool,
-        with_reference: bool,
     ) -> Result<Option<PublicPiece>> {
         let frame = batch.frame;
         let observation = frame.facts.iter().find_map(|fact| match fact {
             mm_core::input::Fact::PublicObservation(value) => Some(value),
             _ => None,
         });
-        let sample = match self.accept(state, batch, with_reference) {
+        let sample = match self.accept(state, batch) {
             Ok(sample) => sample,
             Err(reason) => {
                 self.end(&reason);
@@ -254,8 +253,7 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
-        with_reference: bool,
-    ) -> Result<Option<(f64, f64, [f64; 2], bool)>> {
+    ) -> Result<Option<(f64, f64, [f64; 1], bool)>> {
         let frame = batch.frame;
         if let Some(reason) = &batch.training_exclusion {
             return Err(format!("training receipt excluded: {reason}"));
@@ -334,19 +332,12 @@ impl Assembler {
         self.last_time = Some(time);
         let imbalance = depth_imbalance(&state.book, self.spec.imbalance_levels, own)?
             .ok_or("traded market depth imbalance unavailable")?;
-        let reference = if with_reference && state.config.contract.identity.reference_market.is_some() {
-            state.reference_imbalance(frame.receive_ns, self.spec.maximum_market_age_ns)
-                .ok_or("reference market ticker unavailable")?
-        } else {
-            // Baseline training omits the reference coordinate.
-            0.0
-        };
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
         if !continues {
             count(&mut self.breaks, "prior");
         }
-        Ok(Some((start, time, [imbalance, reference], continues)))
+        Ok(Some((start, time, [imbalance], continues)))
     }
 }
 

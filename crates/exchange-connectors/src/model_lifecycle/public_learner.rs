@@ -44,7 +44,7 @@ use mm_core::{
 pub(in crate::model_lifecycle) mod official_mark;
 
 const WINDOW_FORMAT: &str = "public-runs-v4";
-const BATCH_OBSERVATION: &str = "covered-marked-counts-reference-market-v4";
+const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const CANDIDATE_VERSION: u32 = 27;
@@ -245,7 +245,7 @@ mod evidence_tests {
                     side: if seed >> 63 == 0 { 1 } else { -1 }, lots: 1 + (seed >> 60 & 3) as i64,
                     normal_quantity_atoms: None,
                 }),
-                covariates: [0.0, 0.0],
+                covariates: [0.0],
             });
         }
         let mut state = super::PublicState::default();
@@ -256,7 +256,7 @@ mod evidence_tests {
         state.held = events.len();
         state.collected = events.len() as u64;
         state.runs.push_back(PublicRun {
-            start: 0.0, start_covariates: Some([0.0, 0.0]), start_sampled_trade_ns: None, events: std::sync::Arc::new(events),
+            start: 0.0, start_covariates: Some([0.0]), start_sampled_trade_ns: None, events: std::sync::Arc::new(events),
         });
         state.position = Some((10, [7; 32]));
         let job = state.start_fit(&policy, "contract", "SOLUSDC").expect("a fit is due");
@@ -489,15 +489,6 @@ impl ProspectiveScore {
         }
     }
 
-}
-
-fn without_reference_market(mut parameters: Parameters) -> Parameters {
-    for channel in &mut parameters.channels {
-        if let Some(weight) = channel.weights.get_mut(2) {
-            *weight = 0.0;
-        }
-    }
-    parameters
 }
 
 /// Published law and qualification.
@@ -738,11 +729,9 @@ impl PublicState {
             gate.end("receive_clock_regressed");
         }
         // The Core journal holds no original wire bytes: canonical identity.
-        // The window is held until a law is published; the trainer, from its
-        // fit's cut on, also reads the reference coordinate the fit omits.
+        // The window is held until a law is published.
         let windowing = !self.qualified && !self.adopting;
-        let with_reference = self.adopting || self.trainer.is_some();
-        let piece = gate.push_public(state, batch, core_trade_clock_rejected, with_reference)?;
+        let piece = gate.push_public(state, batch, core_trade_clock_rejected)?;
         let coverage_open = gate.has_open_run();
         if let Some(piece) = piece {
             if !piece.continues || self.run_serial == 0 {
@@ -796,9 +785,6 @@ impl PublicState {
                 for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
                     *count += observed;
                 }
-                // Baseline fits omit the reference coordinate.
-                let mut event = event;
-                event.covariates[1] = 0.0;
                 Arc::make_mut(&mut run.events).push_back(event);
                 if let Some(bound) = bound {
                     self.evict_beyond(bound);
@@ -1592,7 +1578,7 @@ fn fit_public_market(
         cap_multiple: plan.cap_multiple,
         options: plan.options.clone(),
         time_resolution,
-        covariates: 2,
+        covariates: 1,
         execution_latency: plan.execution_latency_seconds.unwrap_or(time_resolution),
     };
     // The fit stands still between objective evaluations while the event
@@ -1635,7 +1621,7 @@ fn fit_public_market(
     })
 }
 
-fn public_segment(start: f64, covariates: [f64; 2]) -> fitting::EventWindow {
+fn public_segment(start: f64, covariates: [f64; 1]) -> fitting::EventWindow {
     fitting::EventWindow {
         start,
         end: start,
@@ -1668,9 +1654,6 @@ fn fit(
         .parameters
         .take()
         .ok_or_else(|| format!("public Hawkes fit: {} ({})", fit.status, fit.note))?;
-    // This fit only saw the reference-free warmup window. Fix its inactive weight
-    // before seeding the online estimator that can subsequently learn a reference effect.
-    let parameters = without_reference_market(parameters);
     if window_records == 0
         || fit.train_events == 0
         || fit.poisson_rates.len() != parameters.channels.len()

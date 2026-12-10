@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 190;
+pub const STATE_VERSION: u32 = 191;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -802,7 +802,6 @@ pub enum EventOf<C, M, D, R, F> {
     /// Full late public trade evidence for statistical reconstruction only.
     HistoricalPublicTrade(crate::facts::PublicTrade),
     Ticker(crate::facts::Ticker),
-    ReferenceTicker(crate::facts::Ticker),
     ServiceRenewed {
         id: u64,
         now_ns: u64,
@@ -1333,14 +1332,13 @@ impl<'a> Obligations<'a> {
 
 /// What the market covariates were last observed on (`State::refresh_market`):
 /// the installed law, the canonical depth inside coverage, the own displayed
-/// quantities, the reference imbalance and the public coverage. Equal inputs
+/// quantities and the public coverage. Equal inputs
 /// give equal covariates, so they are not recomputed.
 #[derive(Debug, Clone)]
 struct MarketInputs {
     model: Arc<Model>,
     book: crate::facts::Book,
     own_displayed: Arc<BTreeMap<(i64, i64), i128>>,
-    reference_imbalance: Option<f64>,
     gap: bool,
 }
 
@@ -1349,7 +1347,6 @@ impl MarketInputs {
         Arc::ptr_eq(&self.model, &other.model)
             && self.book.shares_queue_depth(&other.book)
             && Arc::ptr_eq(&self.own_displayed, &other.own_displayed)
-            && self.reference_imbalance.map(f64::to_bits) == other.reference_imbalance.map(f64::to_bits)
             && self.gap == other.gap
     }
 }
@@ -1635,8 +1632,6 @@ pub struct State {
     pub last_public_trade: Option<crate::facts::PublicTrade>,
     #[serde(deserialize_with = "required_option")]
     pub last_ticker: Option<crate::facts::Ticker>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub last_reference_ticker: Option<crate::facts::Ticker>,
     /// The ledger position agreed with a complete account snapshot and no
     /// trip, timeout, restart or rule change has cast doubt on it since.
     /// Own fills keep it true: they move ledger and account together.
@@ -2255,7 +2250,6 @@ impl State {
             requests,
             last_public_trade: None,
             last_ticker: None,
-            last_reference_ticker: None,
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
             reduce_refusals: 0,
@@ -3874,11 +3868,7 @@ impl State {
     }
 
     fn has_model_input_gap(&self) -> bool {
-        let needs_reference = self.model.as_ref().is_some_and(|model| {
-            model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-        });
-        self.public_sources.iter().any(|(source, cursor)| cursor.identified_gap()
-            && (needs_reference || source != crate::input::PublicStream::ReferenceBookTicker.source()))
+        self.public_sources.values().any(crate::input::PublicCursor::identified_gap)
     }
 
     /// Official eligibility and execution safety for a quote, rechecked at
@@ -3917,7 +3907,6 @@ impl State {
             return Ok(());
         }
         let inputs = MarketInputs {
-            reference_imbalance: self.reference_imbalance(self.clock_ns, model.support.maximum_market_age_ns),
             own_displayed: self.own_displayed_index()?.totals.clone(),
             book: self.book.clone(),
             gap: self.has_model_input_gap(),
@@ -3935,7 +3924,7 @@ impl State {
         } else if inputs.gap {
             market.degrade("identified public history gap");
         } else {
-            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, inputs.reference_imbalance)?;
+            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed)?;
         }
         self.market_inputs = Some(inputs);
         Ok(())
@@ -4052,7 +4041,7 @@ impl State {
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
-    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
+    fn support_gate(&self, model: &Model, action: &Action, obligations: Option<Obligations<'_>>) -> Result<()> {
         let support = &model.support;
         let (kind, lots) = match action {
             Action::Post { lots, .. } => ("post", *lots),
@@ -4063,11 +4052,6 @@ impl State {
             return Err(format!(
                 "OutOfDomain: {kind} of {lots} lots outside the model support"
             ));
-        }
-        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-            && self.reference_imbalance(now_ns, support.maximum_market_age_ns).is_none()
-        {
-            return Err("reference market ticker outside the model freshness".into());
         }
         // Both bounds of the own part of the book (§4.3): the market is in
         // the support only if it is whichever way the unconfirmed own
@@ -4084,26 +4068,6 @@ impl State {
         }
         Ok(())
     }
-    /// Fresh reference futures top-of-book quantity imbalance.
-    pub fn reference_imbalance(&self, now_ns: u64, maximum_age_ns: u64) -> Option<f64> {
-        use crate::input::PublicStream;
-        self.config.contract.identity.reference_market.as_ref()?;
-        let ticker = self.last_reference_ticker.as_ref()?;
-        let stream = PublicStream::ReferenceBookTicker;
-        let cursor = self.public_sources.get(stream.source())?;
-        if cursor.identified_gap() || cursor.last_receive_ns != ticker.receive_ns {
-            return None;
-        }
-        if now_ns.checked_sub(ticker.receive_ns)? > maximum_age_ns
-            || ticker.bid_quantity <= 0 || ticker.ask_quantity <= 0
-        {
-            return None;
-        }
-        let bid = ticker.bid_quantity as f64;
-        let ask = ticker.ask_quantity as f64;
-        Some((bid - ask) / (bid + ask))
-    }
-
     /// The external touch of the canonical book at the latest official mark,
     /// with every own order that may show removed (the upper bound of
     /// `OwnDisplayedIndex`).
@@ -4202,11 +4166,6 @@ impl State {
             if received > now_ns || now_ns - received > age {
                 return Err(format!("canonical {name} outside the model freshness"));
             }
-        }
-        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-            && self.reference_imbalance(now_ns, age).is_none()
-        {
-            return Err("reference market ticker outside the model freshness".into());
         }
         let support = &model.support;
         let touch = self.external_touch()?;
@@ -4657,7 +4616,7 @@ impl State {
     /// market only within the model's freshness of the oldest of them, the
     /// same rule Core applies to every cut (`control_inputs_for_model`:
     /// book and Official Mark; `current_inventory_funding`: the Funding
-    /// forecast; the reference ticker where the model reads it). A later
+    /// forecast). A later
     /// fact that does not renew them (a Fill, say) does not extend it.
     pub fn market_applicable_until_ns(&self, model: &Model) -> u64 {
         let mut oldest = self.book.receive_ns;
@@ -4666,11 +4625,6 @@ impl State {
         }
         if let Some(forecast) = &self.funding_forecast {
             oldest = oldest.min(forecast.receive_ns);
-        }
-        if model.market.features.contains(&crate::control::model::MarketFeature::ReferenceImbalance)
-            && let Some(ticker) = &self.last_reference_ticker
-        {
-            oldest = oldest.min(ticker.receive_ns);
         }
         // Core keeps a fact fresh while now − received ≤ age, so the cut
         // applies through received + age inclusive: it lapses one
@@ -5417,7 +5371,7 @@ impl State {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
             let model = model.ok_or("OutOfDomain: no model declares a support")?;
-            self.support_gate(model, action, now_ns, obligations)?;
+            self.support_gate(model, action, obligations)?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
@@ -6190,7 +6144,7 @@ impl State {
         }
         let result = crate::joint::controller::fingerprint(&(
             (self.book.epoch, self.book.sequence, self.book.receive_ns, &self.book.invalid),
-            (&self.last_ticker, &self.last_public_trade, &self.last_reference_ticker),
+            (&self.last_ticker, &self.last_public_trade),
             (&self.official_mark, &self.reference_price, &self.funding_forecast),
             (&self.health, self.position_confirmed, self.ledger.position, self.ledger.cash_product_atoms),
             pending_command_headroom,
@@ -7269,7 +7223,6 @@ impl State {
                     }
                     Event::Ticker(ticker.clone())
                 }
-                Fact::ReferenceTicker(ticker) => Event::ReferenceTicker(ticker.clone()),
                 Fact::BookSnapshot(s) => Event::BookSnapshot(s.clone()),
                 Fact::BookDelta(d) => Event::BookDelta(d.clone()),
                 Fact::BookInvalid(reason) => Event::BookInvalid {
@@ -8038,16 +7991,6 @@ impl State {
                 }
                 // Kept in the WAL for conditional reconstruction; never
                 // replace the latest causally available market trade.
-            }
-            Event::ReferenceTicker(ticker) => {
-                if ticker.bid <= 0 || ticker.ask <= ticker.bid
-                    || ticker.bid_quantity <= 0 || ticker.ask_quantity <= 0
-                    || self.last_reference_ticker.as_ref().is_some_and(|old| old.receive_ns > ticker.receive_ns)
-                {
-                    return Err("invalid or backward reference market ticker".into());
-                }
-                self.clock(ticker.receive_ns)?;
-                self.last_reference_ticker = Some(ticker.clone());
             }
             Event::Ticker(ticker) => {
                 self.clock(ticker.receive_ns)?;
@@ -11098,7 +11041,6 @@ impl Engine {
                 | Event::PublicTrade(_)
                 | Event::HistoricalPublicTrade(_)
                 | Event::Ticker(_)
-                | Event::ReferenceTicker(_)
                 | Event::BookSnapshot(_)
                 | Event::BookDelta(_)
                 | Event::HealthSystem { .. }
@@ -11141,7 +11083,6 @@ impl Engine {
                             | Fact::PublicTrade(_)
                             | Fact::HistoricalPublicTrade(_)
                             | Fact::Ticker(_)
-                            | Fact::ReferenceTicker(_)
                             | Fact::BookSnapshot(_)
                             | Fact::BookDelta(_)
                     )
@@ -11184,7 +11125,6 @@ impl Engine {
             | Event::PublicTrade(_)
             | Event::HistoricalPublicTrade(_)
             | Event::Ticker(_)
-                | Event::ReferenceTicker(_)
             | Event::BookSnapshot(_)
             | Event::BookDelta(_) => Class::Routine,
             _ => Class::Safety,

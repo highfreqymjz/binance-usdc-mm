@@ -350,13 +350,6 @@ pub fn run_with_clock(
     }
     options.binding.validate()?;
     let symbol = options.binding.contract.identity.instrument.as_str();
-    let reference_market = options
-        .binding
-        .contract
-        .identity
-        .reference_market
-        .as_ref()
-        .map(|reference| reference.symbol.as_str());
     let scope = Scope::new(
         &options.binding.contract.identity,
         *options.binding.contract.units(),
@@ -455,7 +448,7 @@ pub fn run_with_clock(
                 listen_key = Some(key);
                 vec![route]
             } else {
-                venue.public_websocket_routes(symbol, reference_market)?
+                venue.public_websocket_routes(symbol)?
             };
             // One session is every route of this worker: any route failing
             // ends them all, and the next attempt starts from a fresh snapshot.
