@@ -77,6 +77,102 @@ impl ModelState {
     }
 }
 
+/// Exact identity canonicalization of a model state's order generations
+/// (alpha-renaming). The Core's identities are untouched: only the
+/// generator's successor states are renamed (`apply_mark`).
+///
+/// The model reads a generation only through three relations, and a
+/// constant: equality (`OrderKey` matches of fills, receipts, the ahead
+/// bound, the seen remainder, an Amend's `previous_generation`), order
+/// (`previous_generation < key.generation`), the successor `g + 1` a
+/// reference Amend creates from the working order (`reference::materialize`)
+/// and the generation 1 of a reference Post. A counting extension also
+/// compares fills with its targets' generations, held outside the state.
+///
+/// For each order id the generations the state references, with the
+/// anchors (1 and the counting targets of that id), are renamed by an
+/// order-preserving map g ↦ c(g) that fixes every anchor, keeps the
+/// generations at and below the last anchor as they are, and above it keeps
+/// adjacent generations adjacent (c = c(prev) + 1) and closes every larger
+/// gap to 2 (c = c(prev) + 2). Equality and order are preserved by any
+/// order-preserving injection; whether g + 1 coincides with a referenced
+/// generation is preserved because adjacency is; the anchors are fixed.
+/// So with g the renaming, F(gz, ge) = gF(z, e) and r(gz, ge) = r(z, e):
+/// renamed states have the same transitions, rewards, observations and
+/// counts. The map is idempotent (its own image is already in that form).
+/// An Amend chain grows the generation without bound; renamed, a state that
+/// differs only by the chain's length is one state.
+pub(crate) fn canonical_generations(mut core: State, anchors: &[OrderKey]) -> State {
+    use std::collections::{BTreeMap as Map, BTreeSet as Set};
+    let mut referenced: Map<u64, Set<u64>> = Map::new();
+    {
+        let mut note = |key: OrderKey| { referenced.entry(key.id).or_default().insert(key.generation); };
+        let command = |command: &joint_fill::PendingCommand, note: &mut dyn FnMut(OrderKey)| {
+            note(command.key);
+            if let joint_fill::CommandKind::Amend { previous_generation } = command.kind {
+                note(OrderKey { id: command.key.id, generation: previous_generation });
+            }
+        };
+        for side in 0..2 {
+            if let Some(order) = core.orders[side] { note(order.key) }
+            if let Some(pending) = &core.pending[side] { command(pending, &mut note) }
+            if let Some(deferred) = &core.deferred[side] { command(&deferred.command, &mut note) }
+            if let Some((key, _)) = core.ahead_bound[side] { note(key) }
+            if let Some((key, _)) = core.seen_remaining[side] { note(key) }
+            if let Some(unreported) = &core.unreported[side] { note(unreported.view.key) }
+        }
+        if let Some(reduce) = &core.reduce { command(&reduce.command, &mut note) }
+    }
+    if referenced.is_empty() {
+        return core;
+    }
+    let mut maps: Map<u64, Map<u64, u64>> = Map::new();
+    let mut identity = true;
+    for (id, generations) in &referenced {
+        let fixed: Set<u64> = std::iter::once(1).chain(anchors.iter().filter(|key| key.id == *id).map(|key| key.generation)).collect();
+        let last_anchor = *fixed.iter().next_back().expect("1 is an anchor");
+        let mut map = Map::new();
+        let (mut previous, mut canonical) = (last_anchor, last_anchor);
+        for &generation in generations {
+            if generation <= last_anchor {
+                map.insert(generation, generation);
+                continue;
+            }
+            canonical += if generation == previous + 1 { 1 } else { 2 };
+            previous = generation;
+            identity &= canonical == generation;
+            map.insert(generation, canonical);
+        }
+        maps.insert(*id, map);
+    }
+    if identity {
+        return core;
+    }
+    let rename = |key: OrderKey| OrderKey { id: key.id, generation: maps[&key.id][&key.generation] };
+    let command = |command: &mut joint_fill::PendingCommand| {
+        if let joint_fill::CommandKind::Amend { previous_generation } = &mut command.kind {
+            *previous_generation = maps[&command.key.id][previous_generation];
+        }
+        command.key = rename(command.key);
+    };
+    for side in 0..2 {
+        if let Some(order) = &mut core.orders[side] { order.key = rename(order.key) }
+        if let Some(pending) = &mut core.pending[side] { command(pending) }
+        if let Some(deferred) = &mut core.deferred[side] { command(&mut deferred.command) }
+        if let Some((key, _)) = &mut core.ahead_bound[side] { *key = rename(*key) }
+        if let Some((key, _)) = &mut core.seen_remaining[side] { *key = rename(*key) }
+        if let Some(unreported) = &mut core.unreported[side] { unreported.view.key = rename(unreported.view.key) }
+    }
+    if let Some(reduce) = &mut core.reduce { command(&mut reduce.command) }
+    core
+}
+
+/// The generations a canonicalization must keep (`canonical_generations`):
+/// the counting targets, compared with fills from outside the state.
+fn identity_anchors(counting: Option<Counting>) -> Vec<OrderKey> {
+    counting.map_or_else(Vec::new, |counting| counting.targets.iter().flatten().map(|target| target.generation).collect())
+}
+
 /// The bit of a counted-fills coordinate that marks the count frozen by a
 /// `StopRule::FreezeCountAtFirstPrintOrShift` stop (counts stay far below it).
 pub(crate) const COUNT_FROZEN: u64 = 1 << 63;
@@ -1421,6 +1517,7 @@ fn apply_mark(
         })),
         _ => [None; 2],
     };
+    let next = canonical_generations(next, &identity_anchors(counting));
     Ok(Successor { state: ModelState::normalized_counts(next, phase, counts), reward, x_increment })
 }
 
@@ -1622,6 +1719,7 @@ fn point_row(
 ) -> Result<(LeafRow, f64)> {
     let mut row = LeafRow::empty();
     let mut departure = 0.0;
+    let canonical_self = ModelState { core: canonical_generations(state.core, &identity_anchors(counting)), phase: state.phase };
     events.clear();
     law.predict(state, events, work)?;
     // Running capital time of the point's actual orders.
@@ -1696,7 +1794,9 @@ fn point_row(
                     Projection::NewClass => return Err("Unknown: residual point reaches an unpublished class".into()),
                 }
             };
-            let departs = stopped.is_some() || successor.state != *state;
+            // Compared up to identity renaming: an exposure point keeps the
+            // Core's generations, its successors are canonical.
+            let departs = stopped.is_some() || successor.state != canonical_self;
             if departs {
                 departure += flux;
             }
