@@ -65,7 +65,7 @@ const EPS: f64 = f64::EPSILON;
 /// settlement may happen anywhere in it, which moves the value by at most
 /// P(an event in the window)·span(cash) ≤ Λ·width·2·max|cash|, carried in
 /// the enclosure.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FundingSettlement {
     pub at_ns: u64,
     pub window_ns: u64,
@@ -124,7 +124,7 @@ impl Terminal {
             nodes: vec![NodeValue {
                 seconds: 0.0, values: self.values.clone(), span_error: self.span_error,
             }],
-            reduction: None,
+            reduction: super::value::ReductionOutcome::Refused(super::value::ReductionRefusal::NotApplicable),
         }
     }
 
@@ -189,6 +189,15 @@ pub(crate) struct PublishedValue {
     /// The reference proposals' weights on the final evaluation (§5.3),
     /// when they were computed.
     pub proposal_weights: Option<ProposalWeights>,
+    /// The ordinary terminal G at T (§6.2 refresh defect base).
+    switched: Terminal,
+    /// The calendar and prices the release solved with: the Funding
+    /// settlements through T_g and the scored constraints. A refresh on any
+    /// other calendar is not bounded here (§6.2: calendar changes trigger
+    /// on their own).
+    funding: Vec<FundingSettlement>,
+    constraints: OperatingConstraints,
+    contract: crate::contracts::Contract,
 }
 
 /// How the reference proposals were weighed (§5.3, maintainer 12-09):
@@ -276,11 +285,27 @@ impl PublishedValue {
                 interpolation_error: piece.interpolation_error,
                 enclosure: piece.enclosure,
                 reduction: piece.values.reduction.clone(),
+                solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
             }).collect(),
         };
         table.validate()?;
         Ok(table)
     }
+}
+
+/// One released row at a time (`ReleasedTable::row_values`): its
+/// responsibility class (market condition leaf, inventory in lots, a
+/// working order and a command in flight per side), its centered value
+/// (USDC) and the span error of the read.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReleasedRowValue {
+    pub row: usize,
+    pub condition: usize,
+    pub inventory: i64,
+    pub working: [bool; 2],
+    pub in_flight: [bool; 2],
+    pub value: f64,
+    pub span_error: f64,
 }
 
 /// The released value table (§5 "one value release"): the leaves a state
@@ -331,9 +356,11 @@ pub(crate) struct ReleasedPiece {
     pub interpolation_error: f64,
     pub enclosure: f64,
     /// The verified fast–slow reduction of the piece's solve (§5.0): its
-    /// fast/slow rows, nonzeros before/after, structural bound and work,
-    /// recorded with the release; None when F = ∅.
-    pub reduction: Option<super::value::ReductionReport>,
+    /// fast/slow rows, nonzeros before/after, structural bound and work
+    /// estimates, or why it was solved unreduced.
+    pub reduction: super::value::ReductionOutcome,
+    /// Sparse work the piece's solve actually took (work units charged).
+    pub solve_work: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -344,11 +371,59 @@ pub(crate) struct ReleasedNode {
     pub span_error: f64,
 }
 
+/// The reduction readings of one release (§5.0; #408 pre-deployment
+/// measurement), summed over its ordinary pieces: how many were solved
+/// reduced, their rows and nonzeros before/after, the largest structural
+/// bound (USDC), the work estimates of the reduced pieces, the sparse work
+/// every piece's solve actually took, and why the others were not reduced.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReductionSummary {
+    pub pieces: usize,
+    pub reduced_pieces: usize,
+    pub fast_rows: usize,
+    pub slow_rows: usize,
+    pub nonzeros_before: usize,
+    pub nonzeros_after: usize,
+    pub structural_error_max: f64,
+    pub unreduced_work_estimate: f64,
+    pub reduced_work_estimate: f64,
+    /// Work units charged to the release's `SolverWork` by the pieces'
+    /// solves (sparse mat-vec entries and rows; not seconds).
+    pub actual_solve_work: u64,
+    /// Unreduced pieces by refusal (`ReductionRefusal`, its variant name).
+    pub refusals: std::collections::BTreeMap<String, usize>,
+}
+
 impl ReleasedTable {
     /// How the release's reference proposals were weighed (§5.3): for the
     /// run log and status (A4). None when they were never computed.
     pub fn proposal_weights(&self) -> Option<&ProposalWeights> {
         self.proposal_weights.as_ref()
+    }
+
+    /// The release's reduction readings (`ReductionSummary`): for the run
+    /// log and status (A4).
+    pub fn reduction_summary(&self) -> ReductionSummary {
+        let mut out = ReductionSummary { pieces: self.pieces.len(), ..Default::default() };
+        for piece in &self.pieces {
+            out.actual_solve_work = out.actual_solve_work.saturating_add(piece.solve_work);
+            match &piece.reduction {
+                super::value::ReductionOutcome::Used(report) => {
+                    out.reduced_pieces += 1;
+                    out.fast_rows += report.fast_rows;
+                    out.slow_rows += report.slow_rows;
+                    out.nonzeros_before += report.nonzeros_before;
+                    out.nonzeros_after += report.nonzeros_after;
+                    out.structural_error_max = out.structural_error_max.max(report.structural_error);
+                    out.unreduced_work_estimate += report.unreduced_work;
+                    out.reduced_work_estimate += report.reduced_work;
+                }
+                super::value::ReductionOutcome::Refused(refusal) => {
+                    *out.refusals.entry(format!("{refusal:?}")).or_insert(0) += 1;
+                }
+            }
+        }
+        out
     }
 
     /// The reference the next release of the same model starts from.
@@ -399,9 +474,7 @@ impl ReleasedTable {
             return Err("invalid released row index".into());
         }
         for piece in &self.pieces {
-            if let Some(reduction) = &piece.reduction {
-                reduction.validate()?;
-            }
+            piece.reduction.validate()?;
             if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
                 || piece.nodes.first().map(|node| node.seconds) != Some(0.0)
                 || piece.nodes.windows(2).any(|pair| !(pair[0].seconds < pair[1].seconds))
@@ -436,6 +509,41 @@ impl ReleasedTable {
             return Err("released leaves overlap".into());
         }
         Ok(leaf)
+    }
+
+    /// Every available row of the release at `at_ns` with its class and
+    /// value (the piece's node or the linear interpolant between its nodes,
+    /// as decisions read it; centered USDC, comparable within one call)
+    /// and the span error of the read: for rig assertions and diagnostics
+    /// (A0 #406), e.g. that two responsibility classes under one market
+    /// condition carry different values and each reads its own row.
+    pub fn row_values(&self, at_ns: u64) -> Result<Vec<ReleasedRowValue>> {
+        let reader = self.reader(at_ns)?;
+        let (left, right) = (reader.left, reader.right);
+        let between = !(right.seconds == reader.remaining || left.seconds == right.seconds);
+        let fraction = if between { (reader.remaining - left.seconds) / (right.seconds - left.seconds) } else { 1.0 };
+        let span_error = if between {
+            left.span_error.max(right.span_error) + reader.piece.interpolation_error
+        } else {
+            right.span_error
+        };
+        Ok((0..self.leaves.len()).filter(|&row| reader.piece.available[row]).map(|row| {
+            let class = &self.leaves[row].class;
+            let value = if between {
+                left.values[row] + fraction * (right.values[row] - left.values[row])
+            } else {
+                right.values[row]
+            };
+            ReleasedRowValue {
+                row,
+                condition: class.condition,
+                inventory: class.inventory,
+                working: [class.duties[0].working, class.duties[1].working],
+                in_flight: [class.duties[0].in_flight.is_some(), class.duties[1].in_flight.is_some()],
+                value,
+                span_error,
+            }
+        }).collect())
     }
 
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
@@ -632,13 +740,23 @@ struct Disposal {
     at_operating_end: Terminal,
 }
 
+/// The remaining seconds of a strip (start, end], positive and finite, or
+/// None for an empty strip (the long-run stay weights).
+fn strip_seconds(start_ns: u64, end_ns: u64) -> Option<f64> {
+    let seconds = end_ns.saturating_sub(start_ns) as f64 / 1e9;
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+}
+
 /// Steps 2–4: the disposal rows from the switched points of `ordinary`,
 /// G at T_g, then back to T.
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let constraints = inputs.economics.constraints;
     let tick = inputs.economics.tick_atoms;
     let switch = Switch::new(ordinary, &DisposalPolicy { contract: inputs.contract }, constraints, work)?;
+    // The disposal rows serve the strip (T, T_g]: their reached points'
+    // stay weights are taken over it.
     let mut representatives = Representatives::default();
+    representatives.horizon_seconds = strip_seconds(inputs.operating_end_ns, inputs.cutoff_ns);
     switch.add_points(&mut representatives, tick)?;
     let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
     let settled_rows: Vec<bool> = representatives.leaves.iter().map(|leaf| settled(&leaf.class)).collect();
@@ -688,6 +806,9 @@ struct Evaluated {
     pieces: Vec<PublishedPiece>,
     /// The proposal weights of every band (`all_occupancy`), on first use.
     weights: std::cell::OnceCell<Vec<Option<(Vec<f64>, f64)>>>,
+    /// The value at T after the switch into the disposal (the ordinary
+    /// terminal G): the base of the §6.2 refresh defect.
+    switched: Terminal,
 }
 
 /// Rows of every band on one representation. Each band's build may reach
@@ -718,6 +839,7 @@ fn ordinary_values(
     tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
     let (mut terminal, _, _) = switch_terminal(inputs, &representatives, disposal, work)?;
+    let switched = terminal.clone();
     let total = (inputs.operating_end_ns - inputs.now_ns) as f64;
     let mut pieces = Vec::new();
     for band in bands.iter().rev() {
@@ -729,7 +851,7 @@ fn ordinary_values(
         pieces.extend(band_pieces);
         terminal = next;
     }
-    Ok(Evaluated { representatives, bands, pieces, weights: std::cell::OnceCell::new() })
+    Ok(Evaluated { representatives, bands, pieces, switched, weights: std::cell::OnceCell::new() })
 }
 
 /// Records the observation a reaction policy is asked about; reacts Keep.
@@ -877,6 +999,8 @@ fn improved(
     let node = piece.values.nodes.len() - 1;
     let values = &piece.values;
     let span_error = values.nodes[node].span_error;
+    // The span of the values read, once per band (ValueRead::span).
+    let span = super::value::span_of(&values.nodes[node].values, &values.available);
     // Per observation: per plan (index in first-seen legal order), the
     // integrated scores weighed by occupancy flux and by the fallback
     // point law; the observation's occurrences and occupancy flux.
@@ -918,24 +1042,25 @@ fn improved(
                     // level behind the best but its own order's: a reaction
                     // there has no depth law (`Domain::depth_at_cut`).
                     let domain = Domain { depth: None, ..inputs.domain };
-                    for_each_candidate(&observed, &domain, tick, work, &mut |plan, _| {
+                    for_each_candidate(&observed, &domain, tick, work, &mut |plan, work| {
                         let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
-                        let (q, error) = match score_reaction(state, mark, changes, evaluated, values, node, span_error, economics)? {
-                            Reaction::Value(q, error) => (q, error),
+                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, span, economics)? {
+                            Reaction::Value(value) => value,
                             Reaction::Outside(successor) => {
                                 outside.push((successor, flux));
                                 return Ok(());
                             }
                             Reaction::Unavailable => return Ok(()),
                         };
+                        // Each new row of the plan's integrated law is admitted
+                        // before the two weightings store it.
+                        reserve_solver_items::<(usize, f64)>(work, 2 * value.weights.len())?;
                         let position = *index.entry(plan.to_vec()).or_insert_with(|| {
-                            entry.push([Integrated::default(); 2]);
+                            entry.push([Integrated::default(), Integrated::default()]);
                             entry.len() - 1
                         });
                         for (slot, weight) in entry[position].iter_mut().zip([reached, flux]) {
-                            slot.q += weight * q;
-                            slot.error += weight * error;
-                            slot.seen += 1;
+                            slot.add(weight, &value);
                         }
                         Ok(())
                     })?;
@@ -951,10 +1076,10 @@ fn improved(
     for (key, (index, integrated)) in scores {
         let (count, reached) = occurrences[&key];
         let weighing = usize::from(reached <= 0.0);
-        let plans: Vec<Integrated> = integrated.iter().map(|pair| pair[weighing]).collect();
+        let plans: Vec<Integrated> = integrated.iter().map(|pair| pair[weighing].clone()).collect();
         let present = current.decisions.get(&key).cloned().unwrap_or_default();
         let Some(&present_index) = index.get(&present) else { continue };
-        let Some(chosen) = common_action(&plans, present_index, count, strict) else { continue };
+        let Some(chosen) = common_action(&plans, present_index, count, strict, span_error)? else { continue };
         let Some((plan, _)) = index.iter().find(|(_, position)| **position == chosen) else { continue };
         if plan.is_empty() {
             next.decisions.remove(&key);
@@ -1054,43 +1179,100 @@ fn weights<'a>(inputs: &ReleaseInputs<'_>, evaluated: &'a Evaluated, band: usize
     Ok(evaluated.weights.get().and_then(|all| all.get(band)).and_then(|band| band.as_ref()).map(|(weights, _)| weights.as_slice()))
 }
 
-/// One plan's score at one observation, integrated over every hidden
-/// state (integration point and mark) that gives the observation: Σ weight·Q,
-/// Σ weight·error, and the number of hidden states it was valued at.
-#[derive(Clone, Copy, Debug, Default)]
+/// One plan's value at one observation, integrated over every hidden
+/// state (integration point and mark) that gives the observation, built
+/// from the decision's own per-state `decide::PlanValue`s
+/// (`decide::score`): Σ weight·Q, Σ weight·(reward half-width), the
+/// weighted successor rows, the weight total and the hidden states it was
+/// valued at. The integrated law is the mixture of its successors, so its
+/// value weights are the mixture of theirs.
+#[derive(Clone, Debug, Default)]
 struct Integrated {
     q: f64,
-    error: f64,
+    rounding: f64,
+    truncation: f64,
+    weights: BTreeMap<usize, f64>,
+    total: f64,
+    /// Σ weight·|Q|: the magnitude whose summation rounding is an error.
+    magnitude: f64,
     seen: usize,
+}
+
+impl Integrated {
+    fn add(&mut self, weight: f64, value: &super::decide::PlanValue) {
+        self.q += weight * value.q;
+        self.magnitude += (weight * value.q).abs();
+        self.rounding += weight * value.rounding;
+        self.truncation += weight * value.truncation;
+        for &(row, mass) in &value.weights {
+            *self.weights.entry(row).or_insert(0.0) += weight * mass;
+        }
+        self.total += weight;
+        self.seen += 1;
+    }
+
+    /// The integrated plan as one `decide::PlanValue` read at `span_error`.
+    fn value(&self, span_error: f64) -> Option<super::decide::PlanValue> {
+        (self.total > 0.0).then(|| super::decide::PlanValue {
+            q: self.q / self.total,
+            weights: self.weights.iter().map(|(&row, &mass)| (row, mass / self.total)).collect(),
+            span_error,
+            truncation: self.truncation / self.total,
+            // The mixture's own rounding: Σ weight·Q over `seen` hidden
+            // states and the division by the total.
+            rounding: self.rounding / self.total
+                + 2.0 * EPS * (self.seen as f64 + 2.0) * self.magnitude / self.total,
+        })
+    }
 }
 
 /// The one common action of an observation history (maintainer 12-09):
 /// integrate over the hidden states first, then maximize — max E[Q], never
 /// E[max Q] (a maximum per hidden state the Trader cannot see). Only plans
-/// valued at every hidden state (`count`) compete. Strict: a plan must beat
-/// the present one beyond both errors and is ranked by Q − error; not
-/// strict: the largest Q, the present plan included. Ties go to the first
-/// in the stable legal order (`plans` is in first-enumerated order).
-fn common_action(plans: &[Integrated], present: usize, count: usize, strict: bool) -> Option<usize> {
-    let base = plans.get(present)?;
-    if base.seen != count {
-        return None;
+/// valued at every hidden state (`count`) compete. Strict: the decision's
+/// own numbers and rule — A and ε_num against the present plan from
+/// `decide::advantage`, chosen by `decide::choose_by_advantage` (the one
+/// implementation the live decision uses). Not strict: the largest Q, the
+/// present plan included, ties first. `plans` is in first-enumerated order.
+fn common_action(
+    plans: &[Integrated], present: usize, count: usize, strict: bool, span_error: f64,
+) -> Result<Option<usize>> {
+    let Some(base) = plans.get(present).filter(|base| base.seen == count).and_then(|base| base.value(span_error)) else {
+        return Ok(None);
+    };
+    if strict {
+        // The decision's own rule (`decide::choose_by_advantage`, which
+        // `decide::choose` calls): (A, ε) against the present plan, in the
+        // stable legal order; the first largest B = A − ε > 0.
+        let mut indices = Vec::with_capacity(plans.len());
+        let mut items = Vec::with_capacity(plans.len());
+        for (i, plan) in plans.iter().enumerate() {
+            if i == present || plan.seen != count {
+                continue;
+            }
+            let Some(value) = plan.value(span_error) else { continue };
+            indices.push(i);
+            items.push(super::decide::advantage(&value, &base)?);
+        }
+        return Ok(super::decide::choose_by_advantage(items).map(|chosen| indices[chosen]));
     }
+    // Not strict: the largest integrated Q, the present plan included,
+    // ties to the first.
     let mut best: Option<(usize, f64)> = None;
     for (i, plan) in plans.iter().enumerate() {
-        if plan.seen != count || (strict && !(plan.q - plan.error > base.q + base.error)) {
+        if plan.seen != count {
             continue;
         }
-        let score = if strict { plan.q - plan.error } else { plan.q };
-        if best.is_none_or(|(_, top)| score > top) {
-            best = Some((i, score));
+        let Some(value) = plan.value(span_error) else { continue };
+        if best.is_none_or(|(_, top)| value.q > top) {
+            best = Some((i, value.q));
         }
     }
-    best.map(|(i, _)| i)
+    Ok(best.map(|(i, _)| i))
 }
 
 enum Reaction {
-    Value(f64, f64),
+    Value(super::decide::PlanValue),
     /// The successor lies in no row yet.
     Outside(ModelState),
     Unavailable,
@@ -1101,7 +1283,7 @@ enum Reaction {
 #[allow(clippy::too_many_arguments)]
 fn score_reaction(
     state: &ModelState, mark: &JointMark, changes: Vec<Change>, evaluated: &Evaluated, values: &CenteredValues,
-    node: usize, span_error: f64, economics: &RowEconomics<'_>,
+    node: usize, span_error: f64, span: f64, economics: &RowEconomics<'_>,
 ) -> Result<Reaction> {
     let (successor, reward) = match mark_successor(state, mark, &Fixed(changes), economics) {
         Ok(successor) => successor,
@@ -1119,8 +1301,18 @@ fn score_reaction(
         }
         return Ok(Reaction::Unavailable);
     }
-    let scored = economics.constraints.score(&reward)?;
-    Ok(Reaction::Value(scored.midpoint() + values.nodes[node].values[row], scored.width() / 2.0 + span_error / 2.0))
+    // The decision's own Q(a) = j + wᵀV (`decide::score`) on the reaction's
+    // one successor: its reward is the staged immediate reward.
+    let staged = super::pipeline::Staged { states: vec![(successor, 1.0)], immediate: reward, error: 0.0 };
+    let read = ValueRead {
+        value: values.nodes[node].values[row], weights: vec![(row, 1.0)], span_error,
+        span,
+    };
+    match super::decide::score(economics.constraints, &staged, read) {
+        Ok(value) => Ok(Reaction::Value(value)),
+        Err(reason) if reason.starts_with("Unknown") => Ok(Reaction::Unavailable),
+        Err(reason) => Err(reason),
+    }
 }
 
 /// The representation with each leaf's current integration points as its
@@ -1337,6 +1529,195 @@ fn gamma(terms: usize) -> f64 {
     k / (1.0 - k)
 }
 
+/// Evidence for a background refresh (§6.2): a bound on how far the value
+/// a decision reads at `at_ns` moves when the frozen model is replaced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RefreshEvidence {
+    pub at_ns: u64,
+    /// Span bound of V_new − V̂_old at `at_ns` over the published rows.
+    pub value_change: f64,
+}
+
+/// One evaluated legal candidate as the refresh judges it. With the
+/// differences against the baseline (subscript a − 0), the new action
+/// difference minus the published one is
+///   ΔA = Δj + w'ᵀV' − wᵀV = Δj + w'ᵀ(V' − V) + (w' − w)ᵀV,
+/// so `weight_distance` is the NEW stage's ‖w'_a − w'_0‖₁ (it carries the
+/// value change: |w'ᵀΔV| ≤ ‖w'_a − w'_0‖₁·change/2, the difference of two
+/// laws summing to zero) and `other_change` bounds
+/// |Δj_a − Δj_0| + |((w'_a − w'_0) − (w_a − w_0))ᵀ V| on the published V
+/// (immediate reward and projection; USDC), both computed by the decision
+/// side (A3) from the new and old stage of the same plan (§6.2 "实际
+/// Δj,Δw 也进入 ΔA"). `b` is the published B = A − ε; B also moves with
+/// ε: `error_change` bounds |ε'_a − ε_a|, ε' the numerical error of the
+/// new stage's action difference read on the published table (its weights,
+/// rounding and truncation; `decide::advantage`), computed by A3 likewise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RefreshCandidate {
+    pub b: f64,
+    pub weight_distance: f64,
+    pub other_change: f64,
+    pub error_change: f64,
+}
+
+impl RefreshEvidence {
+    /// Whether the change can alter a decision: a candidate whose action
+    /// difference may move across zero, or two whose order may swap. B
+    /// moves by at most ‖w'_a − w'_0‖₁·change/2 + other_change (A) plus
+    /// error_change (ε).
+    pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
+        let shift = |candidate: &RefreshCandidate| {
+            (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change + candidate.error_change)
+                * (1.0 + 4.0 * EPS)
+        };
+        candidates.iter().any(|candidate| candidate.b.abs() <= shift(candidate))
+            || candidates.iter().enumerate().any(|(i, first)| {
+                candidates[i + 1..].iter().any(|second| (first.b - second.b).abs() <= shift(first) + shift(second))
+            })
+    }
+}
+
+impl PublishedValue {
+    /// The refresh defect of §6.2 on the same states, references and
+    /// calendar: the old values put into the new frozen equation,
+    /// R_new = Δb + ΔL V_old, on every ordinary band from T back to
+    /// `at_ns`, and the terminal change ΔG at T from the new disposal on
+    /// the same switched points. span(δV) ≤ span(ΔG) + ∫ span(R_new): e^{sL}
+    /// and the normalized calendar jumps are span non-expansive. R_new is
+    /// affine between nodes of the published (piecewise linear) values, so
+    /// the span at the endpoints bounds it, plus (dep_new + dep_old) times
+    /// the read error (the old numerical defect). The read error at
+    /// `at_ns` is added once. None: the new law reaches a state the old
+    /// rows do not have, or the change is not boundable on them — the
+    /// release must be recomputed (§6.2 "不可界定...明确失效/重算").
+    pub(crate) fn refresh_evidence(
+        &self, inputs: &ReleaseInputs<'_>, at_ns: u64, work: &mut dyn SolverWork,
+    ) -> Result<Option<RefreshEvidence>> {
+        if !(inputs.now_ns <= at_ns && at_ns < self.operating_end_ns) || inputs.operating_end_ns != self.operating_end_ns {
+            return Ok(None);
+        }
+        // Another settlement set or window, other constraint prices or
+        // another contract: not bounded here (the calendar or authorization
+        // change triggers the recompute on its own). A settlement of the same
+        // set at another forecast rate changes its jump reward:
+        // δV(t⁻) = J δV(t⁺) + Δr, the successor law J unchanged (checked),
+        // so it adds span(Δr) (J is span non-expansive).
+        let calendar: Vec<FundingSettlement> = inputs.funding.iter().copied()
+            .filter(|settlement| settlement.at_ns > at_ns && settlement.at_ns <= inputs.cutoff_ns).collect();
+        let published: Vec<FundingSettlement> = self.funding.iter().copied().filter(|settlement| settlement.at_ns > at_ns).collect();
+        if calendar.len() != published.len()
+            || calendar.iter().zip(&published).any(|(new, old)| (new.at_ns, new.window_ns) != (old.at_ns, old.window_ns))
+            || *inputs.economics.constraints != self.constraints || *inputs.contract != self.contract
+        {
+            return Ok(None);
+        }
+        let representatives = frozen(&self.representatives);
+        let n = representatives.leaves.len();
+        let mut jump_change = 0.0_f64;
+        let rows_points = points(&representatives);
+        for (new, old) in calendar.iter().zip(&published) {
+            if new.point_rate == old.point_rate {
+                continue;
+            }
+            let jump = |rate: f64| funding_jump(&rows_points, inputs.contract, Interval::point(rate), inputs.economics.constraints);
+            let ((new_reward, new_successors), (old_reward, old_successors)) = (jump(new.point_rate)?, jump(old.point_rate)?);
+            if new_successors != old_successors {
+                return Ok(None);
+            }
+            // The rows that have a value just before this settlement: those
+            // of the piece ending at it (the ordinary terminal's at T or later).
+            let available = self.pieces.iter().find(|piece| piece.end_ns == new.at_ns)
+                .map_or(&self.switched.available, |piece| &piece.values.available);
+            let (mut low, mut high, mut magnitude) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+            for ((a, b), _) in new_reward.iter().zip(&old_reward).zip(available).filter(|(_, available)| **available) {
+                if !(a.lower.is_finite() && a.upper.is_finite() && b.lower.is_finite() && b.upper.is_finite()) {
+                    // An available row's jump reward without a value: not
+                    // bounded here. Unavailable rows have no value to move.
+                    return Ok(None);
+                }
+                let gap = a.midpoint() - b.midpoint();
+                low = low.min(gap);
+                high = high.max(gap);
+                magnitude = magnitude.max(a.midpoint().abs()).max(b.midpoint().abs());
+            }
+            if low <= high {
+                jump_change += (high - low) + 4.0 * EPS * magnitude;
+            }
+        }
+        let new_disposal = disposal(inputs, &representatives, inputs.budget / 4.0, work)?;
+        let (switched, _, _) = switch_terminal(inputs, &representatives, &new_disposal, work)?;
+        let old = &self.switched;
+        if switched.values.len() != n || (0..n).any(|i| old.available[i] && !switched.available[i]) {
+            return Ok(None);
+        }
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in (0..n).filter(|&i| old.available[i]) {
+            let gap = switched.values[i] - old.values[i];
+            low = low.min(gap);
+            high = high.max(gap);
+        }
+        let mut change = if low <= high { high - low } else { 0.0 }
+            + switched.span_error + old.span_error + switched.enclosure + old.enclosure + jump_change;
+        let mut read_error = None;
+        for band in &self.bands {
+            if band.end_ns <= at_ns {
+                continue;
+            }
+            let mut scratch = representatives.clone();
+            let new_rows = build_rows(&mut scratch, inputs.law, &band.policy, inputs.economics, None, work)?;
+            if scratch.leaves.len() != n || new_rows.len() != n {
+                return Ok(None);
+            }
+            let (old_rows, new_rows) = (midpoint(&band.rows), midpoint(&new_rows));
+            for piece in self.pieces.iter().filter(|piece| piece.start_ns >= band.start_ns && piece.end_ns <= band.end_ns && piece.end_ns > at_ns) {
+                let available = &piece.values.available;
+                if (0..n).any(|i| available[i] && (new_rows.status[i] != RowStatus::Built
+                    || new_rows.column[new_rows.row_start[i]..new_rows.row_start[i + 1]].iter().any(|&j| !available[j])))
+                {
+                    return Ok(None);
+                }
+                let departure = |rows: &JointRows| (0..n).filter(|&i| available[i]).map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
+                let rates = departure(&new_rows) + departure(&old_rows);
+                // Remaining seconds inside the piece at `at_ns`.
+                let reach = (piece.end_ns - at_ns.max(piece.start_ns)) as f64 / 1e9;
+                let mut grid: Vec<f64> = piece.values.nodes.iter().map(|node| node.seconds).filter(|&s| s < reach).collect();
+                grid.push(reach);
+                work.charge(grid.len().saturating_mul(new_rows.column.len() + old_rows.column.len() + n))?;
+                let mut previous: Option<(f64, f64)> = None;
+                for &seconds in &grid {
+                    let (values, error) = read_piece(piece, seconds);
+                    let (mut r_low, mut r_high, mut magnitude) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+                    for i in (0..n).filter(|&i| available[i]) {
+                        let mut residual = new_rows.reward[i].midpoint() - old_rows.reward[i].midpoint();
+                        for (rows, sign) in [(&new_rows, 1.0), (&old_rows, -1.0)] {
+                            for entry in rows.row_start[i]..rows.row_start[i + 1] {
+                                let term = sign * rows.rate[entry] * (values[rows.column[entry]] - values[i]);
+                                residual += term;
+                                magnitude = magnitude.max(term.abs());
+                            }
+                        }
+                        r_low = r_low.min(residual);
+                        r_high = r_high.max(residual);
+                    }
+                    // Between nodes the true V_old leaves the linear read by
+                    // the piece's interpolation error (none in a node read).
+                    let span = if r_low <= r_high { r_high - r_low } else { 0.0 }
+                        + 2.0 * rates * (error + piece.interpolation_error) + gamma(new_rows.column.len() + old_rows.column.len() + 4) * 2.0 * magnitude * n as f64;
+                    if let Some((before, before_span)) = previous {
+                        change += (seconds - before) * before_span.max(span);
+                    }
+                    previous = Some((seconds, span));
+                    if piece.start_ns <= at_ns && seconds == reach {
+                        read_error = Some(error);
+                    }
+                }
+            }
+        }
+        let Some(read_error) = read_error else { return Ok(None) };
+        Ok(Some(RefreshEvidence { at_ns, value_change: (change + read_error) * (1.0 + 8.0 * EPS) }))
+    }
+}
+
 /// Build the release (module doc).
 /// The release at the finest span budget the resources reach (§5:
 /// "误差预算按实际动作差分辨率、算术精度和计算资源决定"). The first build
@@ -1379,7 +1760,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let tick = inputs.economics.tick_atoms;
     // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
     let (disposal_budget, tail_budget, interpolation_budget) = (inputs.budget / 4.0, inputs.budget / 4.0, inputs.budget / 2.0);
+    // The ordinary rows serve the strip from the cut to T: the reached
+    // points' stay weights are taken over it (A1 #743).
     let mut representatives = Representatives::default();
+    representatives.horizon_seconds = strip_seconds(inputs.now_ns, inputs.operating_end_ns);
     for (state, weight) in inputs.exposure {
         representatives.add_exposure(*state, *weight, tick)?;
     }
@@ -1397,10 +1781,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             .collect();
         // The disposal is kept while every switched point has its row:
         // its values are then those the proved bands were compared on.
-        let reusable = disposal_in.filter(|disposal| {
-            Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, &mut usize::MAX.clone())
-                .and_then(|switch| switch.successors(&disposal.representatives, tick)).is_ok()
-        });
+        // The check is charged to the release's work like any other step.
+        let reusable = match disposal_in {
+            Some(disposal) => match Switch::new(&representatives, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints, work)
+                .and_then(|switch| switch.successors(&disposal.representatives, tick))
+            {
+                Ok(_) => Some(disposal),
+                Err(reason) if super::inventory::solver_resource_exhausted(&reason) => return Err(reason),
+                Err(_) => None,
+            },
+            None => None,
+        };
         let disposal = match reusable {
             Some(disposal) => disposal.clone(),
             None => disposal(inputs, &representatives, disposal_budget, work)?,
@@ -1666,13 +2057,17 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         operating_end_ns: inputs.operating_end_ns,
         improvements,
         proposal_weights: evaluated.weights.get().map(|weights| ProposalWeights::of(weights)),
+        switched: evaluated.switched,
+        funding: inputs.funding.iter().copied().filter(|settlement| settlement.at_ns > inputs.now_ns && settlement.at_ns <= inputs.cutoff_ns).collect(),
+        constraints: inputs.economics.constraints.clone(),
+        contract: inputs.contract.clone(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::kernel::generator::{ClassKey, FEATURES, Leaf};
+    use crate::control::kernel::generator::{ClassKey, Leaf};
     // The one JointRows test constructor (value::tests::chain).
     use crate::control::value::tests::chain;
 
@@ -1682,10 +2077,7 @@ mod tests {
         let mut representatives = Representatives::default();
         let class = ClassKey::of(&crate::control::kernel::generator::tests::base());
         for _ in 0..rows.len() {
-            representatives.leaves.push(Leaf {
-                class, lower: [f64::NEG_INFINITY; FEATURES], upper: [f64::INFINITY; FEATURES],
-                exposure: Vec::new(), arrivals: BTreeMap::new(), departure: BTreeMap::new(),
-            });
+            representatives.leaves.push(Leaf::whole(class));
         }
         let terminal = vec![0.0; rows.len()];
         let nodes: Vec<f64> = (0..=10).map(f64::from).collect();
@@ -1699,6 +2091,7 @@ mod tests {
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
             pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, solve_work: 0 }],
             weights: std::cell::OnceCell::new(),
+            switched: Terminal { values: terminal.clone(), available: vec![true; terminal.len()], span_error: 0.0, enclosure: 0.0 },
         }
     }
 
@@ -1728,30 +2121,39 @@ mod tests {
 
     /// Maintainer 12-09: one common action per observation history. Two
     /// hidden states of one observation, each with weight 1/2: plan a
-    /// earns (2, −2), b (−2, 2), c (0.5, 0.5), Wait (0, 0). The maximum per
-    /// hidden state would take a in one and b in the other, E[max Q] = 2;
-    /// the Trader cannot tell them apart, and max E[Q] = 0.5 is c's.
+    /// earns (2, −2), b (−2, 2), c (0.5, 0.5), Wait (0, 0); each hidden
+    /// state's successor is its own row. The maximum per hidden state would
+    /// take a in one and b in the other, E[max Q] = 2; the Trader cannot
+    /// tell them apart, and max E[Q] = 0.5 is c's, chosen by B = A − ε from
+    /// `decide::advantage` (ε = ‖w_a − w_0‖₁E_V/2 + the rest).
     #[test]
     fn integrate_over_hidden_states_before_maximizing() {
         let hidden = [0.5, 0.5];
         let q = [[0.0, 0.0], [2.0, -2.0], [-2.0, 2.0], [0.5, 0.5]];
-        let plans: Vec<Integrated> = q.iter().map(|values| Integrated {
-            q: values.iter().zip(&hidden).map(|(value, weight)| value * weight).sum(),
-            error: 0.0,
-            seen: 2,
-        }).collect();
+        let span_error = 1e-6;
+        let plan = |plan: usize, values: &[f64; 2], seen: usize| {
+            let mut integrated = Integrated::default();
+            for (h, value) in values.iter().enumerate().take(seen) {
+                let read = crate::control::decide::PlanValue {
+                    q: *value, weights: vec![(2 * plan + h, 1.0)], span_error, truncation: 0.0, rounding: 0.0,
+                };
+                integrated.add(hidden[h], &read);
+            }
+            integrated
+        };
+        let plans: Vec<Integrated> = q.iter().enumerate().map(|(i, values)| plan(i, values, 2)).collect();
         let per_state_max: f64 = (0..2).map(|h| q.iter().map(|plan| plan[h]).fold(f64::NEG_INFINITY, f64::max) * hidden[h]).sum();
         assert_eq!(per_state_max, 2.0);
-        assert_eq!(common_action(&plans, 0, 2, true), Some(3));
-        assert_eq!(common_action(&plans, 0, 2, false), Some(3));
+        assert_eq!(common_action(&plans, 0, 2, true, span_error).unwrap(), Some(3));
+        assert_eq!(common_action(&plans, 0, 2, false, span_error).unwrap(), Some(3));
         // A plan not valued at every hidden state does not compete.
         let mut partial = plans.clone();
-        partial[3].seen = 1;
-        assert_eq!(common_action(&partial, 0, 2, true), None);
+        partial[3] = plan(3, &q[3], 1);
+        assert_eq!(common_action(&partial, 0, 2, true, span_error).unwrap(), None);
         // Ties go to the first in the stable legal order.
-        let tied = [Integrated { q: 0.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }, Integrated { q: 1.0, error: 0.0, seen: 1 }];
-        assert_eq!(common_action(&tied, 0, 1, true), Some(1));
-        assert_eq!(common_action(&tied, 0, 1, false), Some(1));
+        let tied: Vec<Integrated> = [[0.0, 0.0], [1.0, 1.0], [1.0, 1.0]].iter().enumerate().map(|(i, v)| plan(i, v, 2)).collect();
+        assert_eq!(common_action(&tied, 0, 2, true, span_error).unwrap(), Some(1));
+        assert_eq!(common_action(&tied, 0, 2, false, span_error).unwrap(), Some(1));
     }
 
     /// §4.2 step 3: a split is kept only when the rebuilt solve moves some
@@ -1772,5 +2174,110 @@ mod tests {
         assert!(!confirmed(false, &before, &lost));
         let lost_moved = [None, Some((0.004, 0.001)), None];
         assert!(!confirmed(true, &before, &lost_moved));
+    }
+
+    /// Maintainer 12-09 policy memory: two hidden queues ahead of the same
+    /// shown order with the same observable bound give one DecisionKey (one
+    /// common action, integrated over both); another bound is another key
+    /// (integrated apart). The latent ahead itself never reaches the key.
+    #[test]
+    fn ahead_bound_keys_the_integration_and_hidden_ahead_does_not() {
+        use crate::control::kernel::generator::Observable;
+        use crate::control::kernel::joint_fill::Order;
+        let key = crate::joint::control::OrderKey { id: 7, generation: 1 };
+        let state = |ahead: u64, bound: u64| {
+            let mut state = crate::control::kernel::generator::tests::base();
+            state.core.economic_bbo_atoms = Some([100, 104]);
+            state.core.orders[0] = Some(Order { key, price_ticks: 100, ahead, remaining: 1 });
+            state.core.ahead_bound[0] = Some((key, bound));
+            state
+        };
+        let decision = |state: &ModelState| DecisionKey::of(&Observable::of(state), 1).unwrap();
+        // Same bound, different hidden ahead: one key.
+        assert_eq!(decision(&state(0, 5)), decision(&state(4, 5)));
+        // Different bound: different keys, integrated apart.
+        assert_ne!(decision(&state(4, 5)), decision(&state(4, 2)));
+        // On one key the hidden states are integrated before choosing: a
+        // plan better for one hidden ahead and worse for the other is
+        // judged on the mixture (here c, with the larger mixture value).
+        let span_error = 1e-6;
+        let plan = |plan: usize, values: [f64; 2]| {
+            let mut integrated = Integrated::default();
+            for (hidden, value) in values.iter().enumerate() {
+                let read = crate::control::decide::PlanValue {
+                    q: *value, weights: vec![(2 * plan + hidden, 1.0)], span_error, truncation: 0.0, rounding: 0.0,
+                };
+                integrated.add(0.5, &read);
+            }
+            integrated
+        };
+        let plans = vec![plan(0, [0.0, 0.0]), plan(1, [1.0, -1.5]), plan(2, [0.2, 0.2])];
+        assert_eq!(common_action(&plans, 0, 2, true, span_error).unwrap(), Some(2));
+    }
+
+    /// §6.2: a refresh matters only where the bounded value change can
+    /// move a candidate's B across zero or swap two candidates.
+    #[test]
+    fn refresh_evidence_flags_only_decisions_it_can_change() {
+        let evidence = RefreshEvidence { at_ns: 0, value_change: 0.002 };
+        let candidate = |b: f64, weight_distance: f64, other_change: f64| RefreshCandidate { b, weight_distance, other_change, error_change: 0.0 };
+        assert!(evidence.may_change(&[candidate(0.0005, 2.0, 0.0)]));
+        assert!(!evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.003, 1.0, 0.0)]));
+        assert!(evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.0085, 1.0, 0.0)]));
+        // A change of the immediate reward alone (Δj) can flip B.
+        assert!(evidence.may_change(&[candidate(0.01, 0.0, 0.011)]));
+        // Review counterexample: the new stage's ‖w'_a − w'_0‖₁ = 1.5 (not
+        // the published 0.5) carries the cross term: change 0.004 moves A by
+        // up to 0.003 + other 0.001 ≥ B = 0.0025.
+        let refresh = RefreshEvidence { at_ns: 0, value_change: 0.004 };
+        assert!(refresh.may_change(&[candidate(0.0025, 1.5, 0.001)]));
+        assert!(!refresh.may_change(&[candidate(0.0025, 0.5, 0.0)]));
+        // Review counterexample F-a: B = 0.003 (A 0.004, ε 0.001) with
+        // shift 0.002 in A stays positive, but ε' up to 0.004 (|Δε| 0.003)
+        // can make B' negative: the ε change counts.
+        let with_error = RefreshCandidate { b: 0.003, weight_distance: 1.0, other_change: 0.0, error_change: 0.003 };
+        assert!(refresh.may_change(&[with_error]));
+        assert!(!refresh.may_change(&[RefreshCandidate { error_change: 0.0, ..with_error }]));
+    }
+
+    /// A Regular Funding settlement exactly at T belongs to the ordinary
+    /// piece ending at T (half-open (start, end]) and only to it: the
+    /// disposal range (T, T_g] leaves it out, so the chained propagation
+    /// charges it once. Row 0 holds one long lot (cash −q·M·f), row 1 none.
+    #[test]
+    fn a_settlement_at_t_is_charged_once_in_the_ordinary_piece() {
+        let contract = crate::control::kernel::joint_fill::tests::test_contract();
+        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
+        let rows = chain(2, &[(0, 1, 0.5), (1, 0, 0.5)], &[0.0, 0.0]);
+        let mut representatives = Representatives::default();
+        for inventory in [1, 0] {
+            let mut state = crate::control::kernel::generator::tests::base();
+            state.core.inventory = inventory;
+            let mut leaf = Leaf::whole(ClassKey::of(&state));
+            leaf.exposure = vec![(state, 1.0)];
+            representatives.leaves.push(leaf);
+        }
+        let operating_end_ns = 2_000_000_000;
+        let cutoff_ns = 3_000_000_000;
+        let settlement = FundingSettlement { at_ns: operating_end_ns, window_ns: 0, rate: Interval::point(1e-4), point_rate: 1e-4 };
+        let terminal = || Terminal { values: vec![0.0, 0.0], available: vec![true, true], span_error: 0.0, enclosure: 0.0 };
+        let run = |start: u64, end: u64, from: Terminal, funding: &[FundingSettlement]| {
+            propagate(&rows, &representatives, from, start, end, funding, &contract, &constraints, 1e-9, None, &mut usize::MAX.clone())
+                .unwrap().0
+        };
+        let gap = |terminal: &Terminal| terminal.values[0] - terminal.values[1];
+        // The disposal range (T, T_g] does not apply it.
+        let disposal_with = run(operating_end_ns, cutoff_ns, terminal(), &[settlement]);
+        let disposal_without = run(operating_end_ns, cutoff_ns, terminal(), &[]);
+        assert_eq!(disposal_with.values, disposal_without.values);
+        // The ordinary piece ending at T applies it, once.
+        let ordinary_with = run(0, operating_end_ns, disposal_with.clone(), &[settlement]);
+        let ordinary_without = run(0, operating_end_ns, disposal_without, &[]);
+        let (cash, _) = funding_jump(&[vec![(representatives.leaves[0].exposure[0].0, 1.0)]], &contract, settlement.rate, &constraints).unwrap();
+        let charged = gap(&ordinary_with) - gap(&ordinary_without);
+        // e^{sL} shrinks a row gap by e^{−s·(0.5+0.5)} over the 2 s piece.
+        let expected = cash[0].midpoint() * (-2.0_f64).exp();
+        assert!(cash[0].midpoint() != 0.0);
+        assert!((charged - expected).abs() <= 1e-9 + 1e-9 * expected.abs(), "{charged} vs {expected}");
     }
 }

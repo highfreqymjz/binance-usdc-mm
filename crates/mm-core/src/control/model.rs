@@ -1720,6 +1720,52 @@ impl Model {
 /// The cut the caller forms must track the touch (a covered book) for
 /// quotes at the best; the disposal depth law is absent (disposal then
 /// prices at the tracked touch).
+///
+/// Derivation that a positive-B Post is reachable (read from the code, not
+/// run: the maintainer allows `cargo check` only), with the rig's cut of
+/// zero inventory, a covered book of about 5 lots at a two-tick spread,
+/// the Official-Mark evidence holding `PriceResponse::test_quoting` with
+/// no unavailability, a `maximum_seconds` of at least the evidence's
+/// operating span (`OfficialMarkRiskEvidence::validate`: the response must
+/// cover `(operating_end_ns − valid_from_ns)/1e9`), and nonempty receipt
+/// pairs (each with its closing BBO and positive coverage), and a fee and
+/// μ under which half a spread
+/// per fill is worth more than its fee and risk:
+/// 1. `ProductionLaw::from_model`: `built_through` covers the exposure cut
+///    (both are `through`); `condition::build_evidence_rows` gets one
+///    complete stay of 1000 s, so the coarse partition's one leaf has
+///    exposure and a `ConditionRow::Built`; empty `events` keep the
+///    multiplier 1. The price response's `market_parameters_sha256` is
+///    this law's. Both channels are aggressor channels. The command phase
+///    laws form (`PhaseLaw::of`: shares known, rejection and termination
+///    0, the last point resolves all, so no tail bound is needed).
+///    `ShiftLaw::of` has covered touch exposure (1000 s), no unresolved
+///    frame and four whole-tick marks; `MarkUpdateLaw::of` reads the
+///    rig's receipt pairs.
+/// 2. `ProductionLaw::predict` at the cut and its successors:
+///    queue removals and levels use `queue_removal` (positive level and
+///    lot seconds) on the tracked touch; the Mark coordinate is present
+///    (rig); `trades`: λ⁰ = 2·σ(0) = 1/s per channel, the one-lot bin has
+///    all the mark mass (tail 0), `aligned_trade_shares(channel, 1)`
+///    returns the one aligned mark with no unresolved share, ordinary 1
+///    lot, the touch unchanged, so the trade row resolves; the own
+///    order's service uses `allocation_probability` (public base p = 1
+///    without a private row); `shifts` uses the four marks, including the
+///    one-side-away marks a vacated best needs, with `touch_depth`
+///    (5 lots, both sides and directions) for the new level; `commands`
+///    uses the phase laws for the Post in flight; `reports` uses
+///    `report_delay` (immediate) for own fills.
+/// 3. Stage and value: a Post at or inside the spread is installed at its
+///    effect (`market_events::installation`: inside the spread nothing is
+///    ahead; at the best the tracked touch lots are ahead), filled by
+///    one-lot prints at 1/s after the queue ahead is served, earning half
+///    the spread less the fee, with no mean price jump (the response has
+///    zero jumps) and no excitation; the inventory then reverts through the
+///    same laws. Against Keep (no order), A(Post) is the discounted half
+///    spread less fees and risk, positive under the rig's fee and μ, and
+///    ε_num is the solver's arithmetic error, so B = A − ε_num > 0.
+/// Where the rig's cut or configuration departs from these conditions, the
+/// step named above is where the row turns Unknown.
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Model {
     pub fn test_quoting(

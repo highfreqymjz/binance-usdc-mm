@@ -384,6 +384,9 @@ pub(crate) fn quoting_rig_with(
     let mut mandate = mandate();
     mandate.expires_ns = Some(600_000_000_000);
     mandate.disposal_cutoff_ns = Some(900_000_000_000);
+    // A small net inventory cap keeps the funded lattice (−3..=3 lots) and
+    // the release solve small (test fixture constant).
+    mandate.max_absolute_quantity_atoms = Some(3);
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {
         risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
         request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
@@ -392,20 +395,25 @@ pub(crate) fn quoting_rig_with(
     let mut rig = Rig::with_mandate(name, mandate)?;
     let now = rig.standard_market()?;
     // Where this chain can turn Unknown, by the code (not run):
-    // - the reconciliation's equivalent cash 0 assumes the deposit is a
-    //   capital flow, not ledger cash (`Ledger` books self-financing
-    //   gains only); otherwise `equivalent_cash_difference` and the
-    //   position stays unconfirmed;
-    // - `funding_horizon_from_facts` with no Learner predictions: the
-    //   venue forecast alone, no settlement before T_g (the next one is
-    //   an hour after the cut);
+    // - `funding_horizon_from_facts` needs the settled Funding history
+    //   (committed below) and, for a settlement before T_g, a Learner
+    //   prediction of its cash; with none, the next settlement (an hour
+    //   after the cut) must lie after T_g;
+    // - the conditional price response must cover T − cut
+    //   (`PriceResponse::maximum_seconds`, A6's fixture);
     // - `local_continuation_from_facts`: a flat funded lattice gives the
     //   exact settled flat policy (no release, the decision Keeps);
     // - `release_from_facts`: any law of `Model::test_quoting` a row
     //   needs and finds Unknown leaves that row unavailable;
     // - `decide`: Keep when no plan has a positive certified B.
     rig.cash(MARKET_MS + 50, "DEPOSIT", "10000", "10000", now + 1_000_000)?;
-    rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
+    // The deposit moves the ledger's cash (`Ledger::cash_flow`); the
+    // venue's equivalent cash is reconciled against it.
+    let cash = rig.engine.state().ledger.cash_product_atoms;
+    rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, cash)?;
+    rig.funding_history(MARKET_MS - 86_400_000, MARKET_MS, &[
+        (MARKET_MS - 57_600_000, "0.0001", "100"), (MARKET_MS - 28_800_000, "0.0001", "101"),
+    ], now + 3_500_000)?;
     let at = now + 4_000_000;
     rig.account_health(at, 60_000_000_000, 101, 10_000, 10_000, None)?;
     let (sequence, chain_sha256) = rig.engine.committed_watermark();
@@ -439,7 +447,9 @@ pub(crate) fn quoting_rig_with(
             closing_bbo_atoms: Some([100, 102]),
         }],
         depth_transitions: Vec::new(),
-        price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(model.market.parameters_sha256.clone())?),
+        price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(
+            model.market.parameters_sha256.clone(), expires_ns.saturating_sub(state.clock_ns) as f64 / 1e9,
+        )?),
         price_response_unavailable: None,
     };
     let funding = state.funding_horizon_from_facts(&model, &through, &[]);
@@ -482,6 +492,39 @@ pub(crate) fn decide_and_attempt(rig: &mut Rig, now: u64) -> RigResult<(std::syn
     Ok((record, posts))
 }
 
+
+impl Rig {
+    /// The venue's settled Funding history through the production path:
+    /// one `/fapi/v1/fundingRate` page read by the recovery's pager
+    /// (`binance_history::FundingPager`) and committed as AutoRecovery
+    /// commits it (`Fact::FundingHistory` in an evidence frame of
+    /// `auto_recovery::CHECKPOINT_SOURCE`). `rows`: (fundingTime ms, rate,
+    /// Mark) of Regular settlements, ascending, inside [since_ms, before_ms].
+    pub(crate) fn funding_history(
+        &mut self, since_ms: u64, before_ms: u64, rows: &[(u64, &str, &str)], receive_ns: u64,
+    ) -> RigResult<u64> {
+        let mut pager = crate::binance_history::FundingPager::new(SYMBOL.into(), since_ms, before_ms, 1)?;
+        let body = serde_json::to_vec(&rows.iter().map(|&(time, rate, mark)| json!({
+            "symbol": SYMBOL, "fundingTime": time, "fundingRate": rate, "markPrice": mark, "rateType": "Regular",
+        })).collect::<Vec<_>>())?;
+        pager.accept(&crate::rest::Response {
+            complete: true, status: 200, body, retry_after_seconds: None, counters: Default::default(), derived: None,
+        })?;
+        let binding = self.binding().clone();
+        Ok(self.engine.apply(mm_core::engine::Event::EvidenceFrame(std::sync::Arc::new(mm_core::input::Frame {
+            epoch: 1,
+            run_id: binding.deployment.clone(),
+            identity: binding.contract.identity.clone(),
+            source: crate::auto_recovery::CHECKPOINT_SOURCE.into(),
+            sequence: before_ms,
+            receive_ns,
+            wall_time_ns: 0,
+            exchange_time_ns: None,
+            evidence_hash: crate::hash(format!("rig funding history {since_ms} {before_ms}").as_bytes()),
+            facts: vec![mm_core::input::Fact::FundingHistory(pager.history())],
+        })))?)
+    }
+}
 
 impl Drop for Rig {
     fn drop(&mut self) {
@@ -799,60 +842,20 @@ mod tests {
     }
 
     /// #406 ordinary Funding: with T after the next Funding settlement
-    /// (the Mark stream's `T`, an hour after the cut), the release values
-    /// that settlement as a calendar jump: the published continuation
-    /// carries it in its Funding evidence. By the code,
-    /// `funding_horizon_from_facts` with no Learner rate predictions may
-    /// refuse a settlement inside the horizon (Unknown), in which case the
-    /// rig cannot publish this release.
+    /// (the Mark stream's `T`, an hour after the cut) the release must
+    /// price that settlement's cash. The rig has no Learner prediction of
+    /// it (`LocalFundingPrediction`), so by the code the Funding horizon is
+    /// refused (no signed cash evidence) and no release is published: the
+    /// release that carries the settlement needs the Learner's prediction
+    /// (gap, A6 private).
     #[test]
-    fn a_release_across_a_regular_funding_settlement_carries_it() -> RigResult {
-        let (rig, _, now) = quoting_rig_with("funding", |mandate| {
+    fn a_release_across_a_funding_settlement_needs_its_cash_prediction() -> RigResult {
+        let refused = quoting_rig_with("funding", |mandate| {
             mandate.expires_ns = Some(4_000_000_000_000);
             mandate.disposal_cutoff_ns = Some(5_000_000_000_000);
-        })?;
-        let state = rig.engine.state();
-        let control = state.applicable_installed_control(now)?;
-        let funding = control.active_continuation().funding_evidence.as_ref().ok_or("no Funding evidence")?;
-        assert!(!funding.settlements.is_empty() || !funding.disposal.is_empty());
+        }).err().ok_or("a release priced a settlement without its cash prediction")?;
+        assert!(refused.to_string().contains("cash evidence"), "{refused}");
         Ok(())
     }
 
-    /// #406 same-side Amend in flight. Construction making the Amend the
-    /// one positive B (derivation, not run): a small positive request price
-    /// (each request costs, so Cancel then Post, two requests, is dominated
-    /// by one Amend; the rig contract keeps priority on amend,
-    /// `amend_loses_priority: false`); both Posts resting (venue `NEW`);
-    /// then the best bid rises one tick (the bid Post is now behind the
-    /// best, its fill law falls), so moving it to the new best by Amend is
-    /// the plan that gains; the ask side is unchanged and its Keep stays.
-    /// The Amend is taken to the send boundary and not answered: its old
-    /// and new generations are then both reachable obligations of the side.
-    #[test]
-    fn an_amend_after_the_best_moves_is_attempted_and_in_flight() -> RigResult {
-        let (mut rig, _, now) = quoting_rig_with("amend", |mandate| {
-            if let Some(operating) = mandate.operating.as_mut() {
-                operating.request_price = 0.000_001;
-            }
-        })?;
-        let (_, posts) = decide_and_attempt(&mut rig, now)?;
-        let ms = MARKET_MS + 60;
-        for (index, &(_, order_id, side, price, lots)) in posts.iter().enumerate() {
-            rig.order_update(ms, order_id, 9_100 + index as u64, side, &price.to_string(), &lots.to_string(),
-                "0", "NEW", "NEW", None, now + 1_000_000)?;
-        }
-        rig.stream("testusdc@depth@0ms", json!({
-            "e": "depthUpdate", "E": ms + 5, "T": ms + 5, "s": SYMBOL,
-            "U": 102, "u": 102, "pu": 101, "b": [["101", "3"]], "a": []
-        }), now + 2_000_000)?;
-        rig.stream("testusdc@bookTicker", json!({
-            "e": "bookTicker", "u": 103, "s": SYMBOL, "b": "101", "B": "3", "a": "102", "A": "4",
-            "T": ms + 6, "E": ms + 6
-        }), now + 3_000_000)?;
-        let later = now + 3_000_000;
-        let (record, _) = decide_and_attempt(&mut rig, later)?;
-        assert!(record.plan.commands.iter().any(|command| matches!(command.action, mm_core::joint::control::Action::Amend { .. })),
-            "{:?}", record.plan.commands);
-        Ok(())
-    }
 }

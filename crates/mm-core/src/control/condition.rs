@@ -351,6 +351,23 @@ impl ConditionLeaves {
         Ok(partition)
     }
 
+    /// The same stays cut into another partition's boxes (test support: a
+    /// solve stand-in that refines without the evidence).
+    #[cfg(test)]
+    pub(crate) fn with_partition(&self, law: &Parameters, partition: &ConditionPartition, work: &mut dyn SolverWork) -> Result<Self> {
+        partition.validate(law.channels.len())?;
+        let mut leaves = Self {
+            leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
+                lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
+                upper: leaf.upper.iter().map(|bound| bound.unwrap_or(f64::INFINITY)).collect(),
+                points: Vec::new(),
+            }).collect(),
+            stays: self.stays.clone(),
+        };
+        leaves.segment(law, work)?;
+        Ok(leaves)
+    }
+
     /// One coarse leaf covering every intensity.
     #[cfg(test)]
     pub(crate) fn coarse(law: &Parameters, stays: Vec<ConditionStay>) -> Result<Self> {
@@ -589,9 +606,12 @@ pub(crate) fn build_evidence_rows(
     Ok((leaves, rows))
 }
 
+#[cfg(test)]
 impl ConditionLeaves {
     /// Split a leaf at `threshold` on channel `axis`; every stay is cut
     /// again at the new boundary, and both parts keep at least one segment.
+    /// Test support: production refinement passes `split_partition` to the
+    /// solve, which cuts the stays once.
     pub(crate) fn split(&mut self, law: &Parameters, leaf: usize, axis: usize, threshold: f64, work: &mut dyn SolverWork) -> Result<usize> {
         let parent = self.leaves.get(leaf).ok_or("unknown condition leaf")?.clone();
         if axis >= parent.lower.len() || !threshold.is_finite()

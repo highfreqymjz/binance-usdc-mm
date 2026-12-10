@@ -30,7 +30,7 @@ use crate::Result;
 
 mod reduction;
 
-pub(crate) use reduction::ReductionReport;
+pub(crate) use reduction::{ReductionOutcome, ReductionRefusal};
 
 const EPS: f64 = f64::EPSILON;
 
@@ -211,9 +211,9 @@ pub(crate) struct NodeValue {
 pub(crate) struct CenteredValues {
     pub available: Vec<bool>,
     pub nodes: Vec<NodeValue>,
-    /// The verified fast–slow reduction these values came from (§5.0),
-    /// None when F = ∅.
-    pub reduction: Option<ReductionReport>,
+    /// The verified fast–slow reduction these values came from (§5.0), or
+    /// why F = ∅.
+    pub reduction: ReductionOutcome,
 }
 
 /// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
@@ -520,7 +520,7 @@ impl Propagation {
                 }
                 NodeValue { seconds: compact.seconds, values, span_error: compact.span_error }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes, reduction: None })
+            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) })
         }).collect()
     }
 }
@@ -532,10 +532,13 @@ impl Propagation {
 /// uniformization runs on every available row.
 pub(crate) fn evaluate(segment: &Segment<'_>, work: &mut dyn SolverWork) -> Result<CenteredValues> {
     let checked = check_segment(segment, None)?;
-    if let Some(reduced) = reduction::evaluate_reduced(segment, &checked, work)? {
-        return Ok(reduced);
-    }
-    evaluate_columns(segment, checked, None, work)?.pop().ok_or_else(|| "missing value column".into())
+    let refusal = match reduction::evaluate_reduced(segment, &checked, work)? {
+        Ok(reduced) => return Ok(reduced),
+        Err(refusal) => refusal,
+    };
+    let mut values = evaluate_columns(segment, checked, None, work)?.pop().ok_or("missing value column")?;
+    values.reduction = ReductionOutcome::Refused(refusal);
+    Ok(values)
 }
 
 /// Row-major economic moments on one frozen conditional chain. All columns
@@ -662,7 +665,7 @@ pub(super) fn propagate_compact(
                         + 8.0 * EPS * (sup(terminal) + seconds * sup(&reward)),
                 }
             }).collect();
-            Ok(CenteredValues { available: mask, nodes, reduction: None })
+            Ok(CenteredValues { available: mask, nodes, reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable) })
         }).collect();
     }
     let uniform = minimal_safe_rate(departure)?;
@@ -1252,7 +1255,7 @@ pub(super) mod tests {
         let after = CenteredValues {
             available: vec![true, true],
             nodes: vec![NodeValue { seconds: 0.0, values: vec![0.0, 2.0], span_error: 0.25 }],
-            reduction: None,
+            reduction: ReductionOutcome::Refused(ReductionRefusal::NotApplicable),
         };
         let reward = [Interval::point(1.0), Interval::new(-0.5, -0.3).unwrap()];
         let successors = [vec![(0, 0.5), (1, 0.5)], vec![(1, 1.0)]];
@@ -1279,7 +1282,7 @@ pub(super) mod tests {
         }
         let values = evaluate(&segment(&rows, &terminal, &nodes, 1e-6), &mut usize::MAX.clone()).unwrap();
         within(&values.nodes[1], &[1.0 - (-1.0_f64).exp(), 1.0], 1e-15);
-        assert!(values.reduction.is_none());
+        assert!(!values.reduction.is_used());
     }
 
     /// A fast transient phase (exit 10⁴/s) between two slow states: the
@@ -1370,11 +1373,11 @@ pub(super) mod tests {
         let start = usize::MAX / 2;
         let mut unlimited = start;
         let complete = evaluate(&seg, &mut unlimited).unwrap();
-        assert!(complete.reduction.is_some());
+        assert!(complete.reduction.is_used());
         let needed = start - unlimited;
         let mut work = needed - 1;
         let partial = evaluate(&seg, &mut work).unwrap();
-        assert!(partial.reduction.is_some(), "the reduced partial value was dropped");
+        assert!(partial.reduction.is_used(), "the reduced partial value was dropped");
         let truth = rk4(&rows, &terminal, 5.0, 2_000_000);
         within(&partial.nodes[1], &truth, 1e-9);
     }
@@ -1425,6 +1428,75 @@ pub(super) mod tests {
         assert!(forward.complete);
         let total: f64 = forward.occupancy.iter().sum();
         assert!((total - 1e4).abs() <= 1e-6 * 1e4);
+    }
+
+    /// §5.0 across a Funding settlement: two reduced pieces joined by a
+    /// normalized calendar jump (a cash reward per row, the identity law)
+    /// carry the first piece's error non-expansively, and agree with the
+    /// unreduced pieces within the carried bounds.
+    #[test]
+    fn reduction_errors_carry_across_a_funding_jump() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, 0.0, 0.0]);
+        let nodes = [0.0, 3.0];
+        let piece = |terminal: &[f64], error: f64, reduce: bool| -> CenteredValues {
+            let seg = Segment { rows: &rows, terminal, terminal_span_error: error, terminal_available: None, nodes: &nodes, budget: 1e-2 };
+            let checked = check_segment(&seg, None).unwrap();
+            if reduce {
+                let (values, _) = reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
+                values
+            } else {
+                evaluate_columns(&seg, checked, None, &mut usize::MAX.clone()).unwrap().pop().unwrap()
+            }
+        };
+        // The fast state settles with the state it exits to (same position).
+        let cash = [Interval::point(0.2), Interval::point(-0.1), Interval::point(-0.1)];
+        let identity = [vec![(0, 1.0)], vec![(1, 1.0)], vec![(2, 1.0)]];
+        let jump = CalendarJump { reward: &cash, successors: &identity };
+        let mut last = Vec::new();
+        for reduce in [true, false] {
+            let after = piece(&[0.0, 0.0, 0.0], 0.0, reduce);
+            let jumped = calendar_jump(&after, 1, &jump).unwrap();
+            let before = piece(&jumped.values, jumped.span_error, reduce);
+            assert!(before.nodes[1].span_error >= jumped.span_error);
+            last.push(before.nodes[1].clone());
+        }
+        let (a, b) = (&last[0], &last[1]);
+        for i in 0..3 {
+            let gap = (a.values[i] - a.values[0]) - (b.values[i] - b.values[0]);
+            assert!(gap.abs() <= a.span_error + b.span_error, "row {i}: {gap}");
+        }
+    }
+
+    /// §5.0 BBO risk inside the fast block: the fast state pays a running
+    /// risk −2/s while it lasts (≈ 10⁻⁴ s per visit); the reduction keeps it
+    /// in ŷ (b_red = b_S + L_SF ŷ) and agrees with the unreduced solve.
+    #[test]
+    fn running_risk_inside_the_fast_block_is_kept() {
+        let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, -2.0, 0.0]);
+        let terminal = [0.0, 0.0, 0.0];
+        let seg = segment(&rows, &terminal, &[0.0, 5.0], 1e-2);
+        let checked = check_segment(&seg, None).unwrap();
+        let (reduced, _) = reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
+        let truth = rk4(&rows, &terminal, 5.0, 2_000_000);
+        within(&reduced.nodes[1], &truth, 1e-9);
+    }
+
+    /// §5.0 hidden observation: a hidden command phase (fast, no reward)
+    /// ends in one of two observable states (0.3 / 0.7). The Trader acts on
+    /// the observable states only; the recovered hidden value is their
+    /// exit-law mixture X̂Ṽ_S, within the bound of the truth.
+    #[test]
+    fn hidden_phase_is_recovered_by_its_exit_law() {
+        let rows = chain(4, &[(0, 1, 1.0), (1, 2, 3e3), (1, 3, 7e3), (2, 0, 2.0), (3, 0, 0.5)], &[0.0, 0.0, 1.0, -0.5]);
+        let terminal = [0.0, 0.0, 0.0, 0.0];
+        let seg = segment(&rows, &terminal, &[0.0, 4.0], 1e-2);
+        let checked = check_segment(&seg, None).unwrap();
+        let (reduced, report) = reduction::try_reduce(&seg, &checked, &mut usize::MAX.clone()).unwrap().unwrap();
+        assert_eq!(report.fast_rows, 1);
+        let node = &reduced.nodes[1];
+        let mixture = 0.3 * node.values[2] + 0.7 * node.values[3];
+        assert!((node.values[1] - mixture).abs() <= 1e-12 * (1.0 + mixture.abs()));
+        within(node, &rk4(&rows, &terminal, 4.0, 2_000_000), 1e-9);
     }
 
     /// A closed class inside the fast candidate set (two fast states that
