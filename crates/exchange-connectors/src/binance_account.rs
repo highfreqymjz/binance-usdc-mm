@@ -856,4 +856,50 @@ mod protocol_counterexamples {
             mm_core::request_budget::Costs::from([("ws-fapi-used-weight-1m".to_string(), 1)]));
         Ok(())
     }
+
+    /// The identity check of an unknown ordinary command
+    /// (`command_link::identity_receipt`, what `Driver::verify_identities`
+    /// books from an `order.status` answer): a Post whose order the venue
+    /// reports is booked; an amendment whose order the venue still reports
+    /// unchanged (the old price) is not inferred and stays for
+    /// reconciliation; a command no longer unknown is skipped, so nothing is
+    /// booked twice.
+    #[test]
+    fn identity_checks_book_matches_only_and_once() -> RigResult {
+        use crate::command_link::identity_receipt;
+        use mm_core::engine::CommandStatus;
+        let (mut rig, _, now) = quoting_rig("protocol-identity")?;
+        let (_, posts) = decide_and_attempt(&mut rig, now)?;
+        let &(post_id, order_id, _, price, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
+        let binding = rig.binding().clone();
+        let mut state: State = rig.engine.state().clone();
+        let query_ns = state.clock_ns + 1;
+        let post = state.commands.get(&post_id).ok_or("Post not durable")?.clone();
+        let rest = prepare_rest(&binding, &state, &post.command)?;
+        let client_id = binding.client_id(order_id)?;
+        let reported = rest_answer(200, order(&rest.parameters, &client_id, MARKET_MS + 60));
+        // The Post unknown, the venue reports its order: booked.
+        state.commands.get_mut(&post_id).ok_or("Post missing")?.status = CommandStatus::Unknown;
+        let booked = identity_receipt(&binding, &state, post_id, &reported, query_ns).ok_or("a matching order is booked")?;
+        assert_eq!(format!("{:?}", booked.outcome), "Accepted");
+        // Resolved already (the receipt came by another path): skipped.
+        state.commands.get_mut(&post_id).ok_or("Post missing")?.status = CommandStatus::Confirmed;
+        assert!(identity_receipt(&binding, &state, post_id, &reported, query_ns).is_none());
+        // An amendment of the order, one tick lower, unknown; the venue still
+        // reports the order at the old price: its effect is not shown, so
+        // nothing is inferred and reconciliation decides.
+        let Action::Post { key, .. } = post.command.action else { return Err("not a Post".into()) };
+        let id = state.commands.keys().next_back().copied().unwrap_or(0) + 1;
+        let mut amend = post.clone();
+        amend.command = Command {
+            id, after_ack: Vec::new(),
+            action: Action::Amend { key, new_generation: key.generation + 1, price: price - 1, total_lots: lots },
+        };
+        amend.status = CommandStatus::Unknown;
+        state.commands.insert(id, amend);
+        assert!(identity_receipt(&binding, &state, id, &reported, query_ns).is_none(), "an unchanged order is no amendment");
+        // A refusal or no 200 answer books nothing either.
+        assert!(identity_receipt(&binding, &state, id, &rest_answer(400, serde_json::json!({ "code": -2013, "msg": "x" })), query_ns).is_none());
+        Ok(())
+    }
 }

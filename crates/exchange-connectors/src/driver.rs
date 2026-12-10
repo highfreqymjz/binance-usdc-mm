@@ -414,23 +414,17 @@ impl Driver {
                 .transpose().map_err(|error| error.to_string())?;
             engine.apply(mm_core::engine::Event::ServiceResult { id: service, evidence_hash: evidence.clone() })?;
             stepped = true;
-            let unknown = engine.state().commands.get(&command_id)
-                .is_some_and(|intent| intent.status == mm_core::engine::CommandStatus::Unknown);
-            if let (Some(response), Some(evidence), true) = (response, evidence, unknown)
-                && response.status == 200
+            if let (Some(response), Some(evidence)) = (response, evidence)
+                && let Some(mut receipt) = crate::command_link::identity_receipt(
+                    &session.binding, engine.state(), command_id, &response, sent_ns,
+                )
             {
-                let action = &engine.state().commands[&command_id].command.action;
-                if let crate::outcome::Verdict::Accepted(order) =
-                    crate::outcome::classify(&session.binding, crate::outcome::Operation::of(action), &response)
-                    && let Ok(mut receipt) = crate::reconcile::receipt(&session.binding, engine.state(), command_id, &order, sent_ns)
-                {
-                    receipt.evidence = evidence;
-                    // A receipt the Core does not accept leaves the command to
-                    // reconciliation; it never stops this turn.
-                    if let Err(reason) = engine.apply(mm_core::engine::Event::Receipt(receipt)) {
-                        self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Command, crate::runlog::Reason::CommandIdentityUnbooked)
-                            .command(command_id).detail(&format!("identity check not booked: {reason}")));
-                    }
+                receipt.evidence = evidence;
+                // A receipt the Core does not accept leaves the command to
+                // reconciliation; it never stops this turn.
+                if let Err(reason) = engine.apply(mm_core::engine::Event::Receipt(receipt)) {
+                    self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Command, crate::runlog::Reason::CommandIdentityUnbooked)
+                        .command(command_id).detail(&format!("identity check not booked: {reason}")));
                 }
             }
         }

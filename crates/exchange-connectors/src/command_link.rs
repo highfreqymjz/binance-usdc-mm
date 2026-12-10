@@ -108,6 +108,29 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
     Ok(answer)
 }
 
+/// What an identity check (`order.status` of an ordinary command whose
+/// outcome is unknown, `Driver::verify_identities`) books: the receipt of the
+/// order the venue reports when the command is still unknown, the answer is
+/// a 200 with an order the outcome rules accept, and that order matches the
+/// command (`reconcile::receipt`); None leaves the command to
+/// reconciliation — no order, a refusal, an order that does not show the
+/// command's effect (an amendment whose order is unchanged), or a command
+/// already resolved (nothing is booked twice). `query_started_ns` is when
+/// the check was sent. Pure, for the protocol counterexamples.
+pub(crate) fn identity_receipt(
+    binding: &crate::execution::Binding, state: &mm_core::engine::State, command_id: u64, response: &Response,
+    query_started_ns: u64,
+) -> Option<mm_core::engine::Receipt> {
+    let intent = state.commands.get(&command_id)?;
+    if intent.status != mm_core::engine::CommandStatus::Unknown || response.status != 200 {
+        return None;
+    }
+    match crate::outcome::classify(binding, crate::outcome::Operation::of(&intent.command.action), response) {
+        crate::outcome::Verdict::Accepted(order) => crate::reconcile::receipt(binding, state, command_id, &order, query_started_ns).ok(),
+        _ => None,
+    }
+}
+
 /// Why a written request has no booked answer: the Core keeps its command
 /// unknown (its risk stays, it is never resent) until private evidence or
 /// reconciliation shows what the venue did.
