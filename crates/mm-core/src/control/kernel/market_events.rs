@@ -349,10 +349,11 @@ impl ProductionLaw<'_> {
 /// * a touch-limit IOC fills by the one disposal rule
 ///   (`terminal::touch_limit_fill`), the rest expiring: at the opposite
 ///   best, and, when that best improved past the limit and the order is
-///   larger than it, level by level up to the limit with each level behind
-///   the best drawn from the touch depth law of a best that moves back
-///   (`TouchDepthLaw::after`, worsened) — one mark per (filled, cost)
-///   outcome. The filled lots leave the tracked opposite best; a best it
+///   larger than it, at the one next non-empty level behind it, whose lots
+///   are drawn once from the touch depth law of a best that moves back
+///   (`TouchDepthLaw::after`, worsened) and whose cost is an enclosure
+///   between one tick past the best and the limit — one mark per filled
+///   lot count (branches merged by filled lots, the cost an interval). The filled lots leave the tracked opposite best; a best it
 ///   empties moves away by the completion of the levels (deeper levels are
 ///   not state coordinates, as for a sweep). Depth basis: the model's displayed lots
 ///   are whole lots rounded up from the bookTicker quantity, Core's are the
