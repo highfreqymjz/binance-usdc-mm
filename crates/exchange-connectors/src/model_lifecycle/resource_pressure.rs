@@ -102,11 +102,46 @@ pub(crate) const DECISION_SLO_NS: u64 = 5_000_000;
 /// f64 bits; 0 while unmeasured.
 static QUEUE_FILTER_NS_PER_UNIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Running mean and variance (Welford) of one measured quantity.
+#[derive(Clone, Copy, Default)]
+struct Moments {
+    n: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Moments {
+    fn push(&mut self, x: f64) {
+        self.n += 1;
+        let delta = x - self.mean;
+        self.mean += delta / self.n as f64;
+        self.m2 += delta * (x - self.mean);
+    }
+    /// The interval mean ± z · standard error; None below two samples.
+    fn interval(&self, z: f64) -> Option<(f64, f64)> {
+        (self.n >= 2).then(|| {
+            let error = z * (self.m2 / (self.n - 1) as f64 / self.n as f64).sqrt();
+            (self.mean - error, self.mean + error)
+        })
+    }
+}
+
+/// The queue filter measurements since the budget in force was published:
+/// CPU ns per entry (one sample per probe) and the live entries the memory
+/// admits (one sample per budget evaluation).
+static QUEUE_FILTER_SAMPLES: std::sync::Mutex<(Moments, Moments)> =
+    std::sync::Mutex::new((Moments { n: 0, mean: 0.0, m2: 0.0 }, Moments { n: 0, mean: 0.0, m2: 0.0 }));
+
+fn queue_filter_samples() -> std::sync::MutexGuard<'static, (Moments, Moments)> {
+    QUEUE_FILTER_SAMPLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Record one probe: `units` entries formed in `cpu_ns` of thread CPU time.
 pub(crate) fn record_queue_filter_probe(units: u64, cpu_ns: u64) {
     if units > 0 && cpu_ns > 0 {
         let per_unit = cpu_ns as f64 / units as f64;
         QUEUE_FILTER_NS_PER_UNIT.store(per_unit.to_bits(), std::sync::atomic::Ordering::Release);
+        queue_filter_samples().0.push(per_unit);
     }
 }
 
@@ -148,15 +183,58 @@ pub(crate) fn memory_for_queue_filter() -> Option<u64> {
 /// leaves (its measured P99) divided by the measured ns per entry. None
 /// while any measurement is missing or leaves no room: the queue law is then
 /// Unknown in the Core.
+///
+/// `published`: the budget of the model in force. It is kept while every
+/// measurement since its publication is consistent with it at
+/// `confidence`: the published states inside the interval of the measured
+/// live entries, and the published work inside the interval the measured
+/// ns per entry gives (mean ± z·SE, z² the χ²(1) quantile at `confidence`,
+/// the statistical confidence of the configuration). Otherwise the point
+/// estimate replaces it and the samples start again. Below two samples the
+/// published budget stays; with none published the first estimate is used.
 pub(crate) fn queue_filter_budget(
     other_apply_p99_ns: Option<u64>,
+    published: Option<mm_core::control::model::QueueFilterBudget>,
+    confidence: f64,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
-    let bytes = u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok().filter(|b| *b > 0)?;
-    let states = memory_for_queue_filter()? / bytes;
-    let share_ns = DECISION_SLO_NS.checked_sub(other_apply_p99_ns?)?;
-    let work = (share_ns as f64 / queue_filter_ns_per_unit()?).floor();
-    let budget = mm_core::control::model::QueueFilterBudget { states, work: work.min(u64::MAX as f64) as u64 };
-    budget.validate().ok().map(|()| budget)
+    use mm_core::control::model::QueueFilterBudget;
+    let bytes = u64::try_from(QueueFilterBudget::bytes_per_state()).ok().filter(|b| *b > 0)?;
+    let memory = memory_for_queue_filter();
+    let mut samples = queue_filter_samples();
+    if let Some(memory) = memory {
+        samples.1.push((memory / bytes) as f64);
+    }
+    let estimate = (|| {
+        let share_ns = DECISION_SLO_NS.checked_sub(other_apply_p99_ns?)?;
+        let states = memory? / bytes;
+        let work = (share_ns as f64 / queue_filter_ns_per_unit()?).floor();
+        let budget = QueueFilterBudget { states, work: work.min(u64::MAX as f64) as u64 };
+        budget.validate().ok().map(|()| (budget, share_ns))
+    })();
+    let Some(published) = published else {
+        if estimate.is_some() {
+            *samples = Default::default();
+        }
+        return estimate.map(|(budget, _)| budget);
+    };
+    let Some((budget, share_ns)) = estimate else { return Some(published) };
+    let Ok(z2) = mm_core::joint::statistics::chi_squared_quantile(confidence, 1) else { return Some(published) };
+    let z = z2.sqrt();
+    let consistent = match (samples.0.interval(z), samples.1.interval(z)) {
+        (Some((ns_low, ns_high)), Some((states_low, states_high))) => {
+            let work_high = if ns_low > 0.0 { share_ns as f64 / ns_low } else { f64::INFINITY };
+            let work_low = share_ns as f64 / ns_high;
+            (states_low..=states_high).contains(&(published.states as f64))
+                && (work_low..=work_high).contains(&(published.work as f64))
+        }
+        // Too few samples to refute it.
+        _ => true,
+    };
+    if consistent {
+        return Some(published);
+    }
+    *samples = Default::default();
+    Some(budget)
 }
 
 /// Start once during initialization, before the numerical allocation path.

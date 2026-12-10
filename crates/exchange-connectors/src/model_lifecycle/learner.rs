@@ -5343,14 +5343,16 @@ fn public_base<'a>(
 /// quantities (`resource_pressure::queue_filter_budget`). None while any is
 /// missing (cold start): the Core then rejects every expansion and the
 /// queue law is Unknown.
-fn queue_filter_budget_at(state: &State) -> Option<mm_core::control::model::QueueFilterBudget> {
+fn queue_filter_budget_at(
+    state: &State, published: Option<mm_core::control::model::QueueFilterBudget>, confidence: f64,
+) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::inventory::thread_cpu_ns;
     let started = thread_cpu_ns();
     let units = state.execution.queue_filter_work().ok();
     if let (Some(units), Some(started), Some(ended)) = (units, started, thread_cpu_ns()) {
         super::resource_pressure::record_queue_filter_probe(units, ended.saturating_sub(started));
     }
-    super::resource_pressure::queue_filter_budget(crate::runlog::apply_besides_queue_filter_p99_ns())
+    super::resource_pressure::queue_filter_budget(crate::runlog::apply_besides_queue_filter_p99_ns(), published, confidence)
 }
 
 /// The public service layer to publish (#801 C1): the installed layer while
@@ -5718,15 +5720,16 @@ impl ControlSolver {
                     // host measures now (A4): the probe's CPU time per entry
                     // at this cut, the memory headroom and the rest of an
                     // event's application within the 5 ms SLO.
-                    let queue_filter_budget = queue_filter_budget_at(state);
+                    let queue_filter_budget = queue_filter_budget_at(
+                        state, previous_model.and_then(|previous| previous.queue_filter_budget), public.statistical_confidence,
+                    );
                     let unchanged = revised_market.is_none() && match previous_model {
                         Some(previous) => {
                             let prior = &previous.execution;
-                            // A budget measured for the first time, or one no
-                            // longer measurable, is a change; other values
-                            // move with every measurement and are published
-                            // with the next rebuilt model.
-                            previous.queue_filter_budget.is_some() == queue_filter_budget.is_some() &&
+                            // The budget is kept until the measurements since
+                            // its publication refute it (`queue_filter_budget`):
+                            // only a refuted or first budget rebuilds.
+                            previous.queue_filter_budget == queue_filter_budget &&
                             // Publish the observation watermark even when the
                             // new observations leave the mean rate unchanged.
                             previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
