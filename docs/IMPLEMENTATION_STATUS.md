@@ -2,6 +2,13 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。本轮基线为 `95e1f1bc057b9b0da5aed0a37ad3f6fb7f364d6a`，下面的更新为未提交工作树代码。按维护者要求，本轮未运行测试或编译。源码接线核对与 `git diff --check` 已执行，不能据此认定构建、数学验收或目标机性能通过。所有工作包仍为 NotVerified。
 
+## 当前交接（2026-12-09，main `6c3141f7`）
+- R4 最终审计（r4-reviews/r4-final-audit.md）列出的缺口已全部以 PR 关闭并合并：跨市场参考流删除（#850）、搜索顺序与上一赢家（#852/#853）、参考策略深档（#857/#867/#868）、数量精确断点（#861）、无界成交量尾部 Bin(V,p(V))（#851）、相位断点 k=1..n（#854）、REST 审计与账户/持仓读走 WS（#856）、报告 markout/盯市对照/私有延迟（#859）、无来源常数（#858/#862/#863/#864/#866）、数据驱动标记分桶与 trade_lots（#872）、Jeffreys 尾部成功率（#873）、得分增益按遗忘衰减（#874）、深度不平衡档数 L 数据驱动并删除 imbalance_levels（#875/#876）、撤单删失按交易时间归属（#869）、Mark 基差量化到价格原子（#860，支撑只取决于原子范围，保证金逐位不变）。
+- 版本：STATE 197、MODEL 54、SNAPSHOT 112、CANDIDATE 29、control-learner-v69、public-market-learner-v14、trader-learning-v18。部署必须新实例、新 WAL。
+- 开放 PR：无。每次合并后 `cargo check --workspace --all-features --all-targets` exit 0、无警告；按维护者要求未运行测试。
+- 下一步：最终复审（r4-reviews/r4-final-audit-2.md）→ 部署方案报维护者（不部署、不发单，等批准）。
+- 待维护者决定：`exit_reserve_numerator/denominator`（A0 建议删除，属授权/风险字段）；Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 默认 3000 ms；statistical_confidence 0.99；background_allowance=0 的启动检查。
+
 ## 最终收尾交接（未验收）
 执行 [最终规范收尾](FINAL_SYSTEM_DESIGN.md#r4-最终收尾最快相容通信与机会覆盖)，保留当前 PR 工作，A0/A7 先确保完整 check/test 及已知正 B 真实端到端；A0/A4 并行 ws-fapi 普通命令接管、REST 调用清单及流核验，A3 精确断点/优先搜索，A1/A6 联合信念/尾部/服务和价格校准，A2 完成参考/Schur/兼容增量价值，A5/A0 终端与授权责任。按依赖合并，#411 清理旧普通 REST 发送与无消费者代码，#408 运行完整测试和目标机测量；不设独立统计任务、不未经批准实际发单。新增要求均 NotVerified，用户只读 RTT 不是下单性能证据。历史状态记录不覆盖本段。
 
