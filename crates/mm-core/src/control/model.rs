@@ -603,7 +603,8 @@ pub struct ExecutionEvidence {
 /// ahead of an own order leaves relative to one behind it. This one ω is
 /// the odds of the removal allocation of the queue belief (Fisher's
 /// noncentral hypergeometric law, `QueueBelief::remove`), the rate ratio of
-/// the forward law (`ahead_rate`) and the parameter the labels estimate
+/// the forward law (a lot of a ahead in a level of L leaves at
+/// ωκL/(ωa + L − a)) and the parameter the labels estimate
 /// (`AheadRemovals`), from the removals ahead of own resting generations
 /// that their fills and the prints identify. ω = 1 without own evidence:
 /// the base law itself.
@@ -839,28 +840,6 @@ impl QueueRemovalLaw {
             return Err("Unknown: the displayed level this far behind the best lacks exposure".into());
         }
         Ok((evidence.removed_lots[side] / lot_seconds, evidence.added_lots[side] / seconds))
-    }
-
-    /// The rate at which one of `ahead` lots ahead of an own order leaves
-    /// a level of `level` external lots whose base removal rate is `rate`
-    /// per lot: ωκL/(ωa + L − a), as `ahead_rate` at the best.
-    pub fn ahead_rate_at(&self, rate: f64, ahead: u64, level: u64) -> f64 {
-        let ahead = ahead as f64;
-        let level = (level as f64).max(ahead);
-        if level <= 0.0 {
-            return rate * self.ahead_odds;
-        }
-        rate * self.ahead_odds * level / (self.ahead_odds * ahead + level - ahead)
-    }
-
-    pub fn ahead_rate(&self, side: i8, ahead: i64, level: i64) -> f64 {
-        let ahead = ahead.max(0) as f64;
-        let level = (level.max(0) as f64).max(ahead);
-        let rate = self.per_lot_second[usize::from(side < 0)];
-        if level <= 0.0 {
-            return rate * self.ahead_odds;
-        }
-        rate * self.ahead_odds * level / (self.ahead_odds * ahead + level - ahead)
     }
 
     pub fn validate(&self) -> Result<()> {
