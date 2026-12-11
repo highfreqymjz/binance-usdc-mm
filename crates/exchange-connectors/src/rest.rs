@@ -160,20 +160,14 @@ pub fn binance_clock_offset(sent_ms: u64, received_ms: u64, body: &[u8]) -> Resu
         signed(server)? - signed(sent_ms)?,
     ))
 }
-/// Whether a measured offset interval is inside the clock bound the request
-/// budget assumes (`server_uncertainty_ms`) and leaves signed requests
-/// acceptable: our timestamp must not be `BINANCE_AHEAD_MS` ahead of the
-/// server, nor further behind than `recvWindow`.
-pub fn check_binance_clock(offset: (i64, i64), server_uncertainty_ms: u64) -> Result<()> {
-    let bound = i64::try_from(server_uncertainty_ms).map_err(|_| "uncertainty overflow")?;
+/// Whether a measured offset interval leaves signed requests acceptable:
+/// our timestamp must not be `BINANCE_AHEAD_MS` ahead of the server, nor
+/// further behind than `recvWindow`. Its uncertainty is calibrated from the
+/// interval itself (`clock_check::calibrate`), never configured.
+pub fn check_binance_clock(offset: (i64, i64)) -> Result<()> {
     let (lower, upper) = offset;
     if lower > upper {
         return Err("inverted server clock offset interval".into());
-    }
-    if lower < -bound || upper > bound {
-        return Err(format!(
-            "server clock offset {lower}..{upper} ms exceeds server_uncertainty_ms {bound}"
-        ));
     }
     if lower <= -BINANCE_AHEAD_MS
         || upper >= i64::try_from(BINANCE_RECV_WINDOW_MS).map_err(|_| "overflow")?
@@ -184,15 +178,15 @@ pub fn check_binance_clock(offset: (i64, i64), server_uncertainty_ms: u64) -> Re
     }
     Ok(())
 }
-/// Whether a measured offset interval lies wholly outside the clock bound
+/// Whether a measured offset interval lies wholly outside the bound
 /// `check_binance_clock` requires: every offset it admits is out of bounds.
-pub fn binance_clock_outside(offset: (i64, i64), server_uncertainty_ms: u64) -> Result<bool> {
-    let bound = i64::try_from(server_uncertainty_ms).map_err(|_| "uncertainty overflow")?;
+pub fn binance_clock_outside(offset: (i64, i64)) -> Result<bool> {
     let (lower, upper) = offset;
     if lower > upper {
         return Err("inverted server clock offset interval".into());
     }
-    Ok(lower > bound || upper < -bound)
+    Ok(upper <= -BINANCE_AHEAD_MS
+        || lower >= i64::try_from(BINANCE_RECV_WINDOW_MS).map_err(|_| "overflow")?)
 }
 /// What a deadman receipt needs on top of one network round trip before the
 /// kernel sees it: the durable attempt record, the worker thread handing the

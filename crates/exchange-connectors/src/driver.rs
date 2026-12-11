@@ -30,7 +30,6 @@ pub struct Config {
     pub clock_epoch: String,
     pub lease_ms: u64,
     pub maximum_admission_ms: u64,
-    pub server_uncertainty_ms: u64,
 }
 #[derive(Clone)]
 pub struct Clock {
@@ -281,7 +280,6 @@ impl Driver {
         // Startup has no network side channel. The first server clock read
         // uses the same durable admission/raw/proof path as periodic checks.
         let mut check = crate::clock_check::ClockCheck::new(
-            config.server_uncertainty_ms,
             timeout_ms,
             config.maximum_admission_ms,
             Instant::now(),
@@ -651,6 +649,7 @@ impl Driver {
             return Err("initial server clock authority unavailable".into());
         }
         let io = RecoveryTransport {
+            uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
             client: &self.client,
             credentials: &self.credentials,
             authority: &self.authority,
@@ -743,8 +742,8 @@ impl Driver {
                 .as_millis(),
         )
         .map_err(|_| "UTC overflow")?;
-        // The venue's clock is within `server_uncertainty_ms` of ours.
-        let uncertainty = self.config.server_uncertainty_ms;
+        // The venue's clock is within its calibrated uncertainty of ours.
+        let uncertainty = crate::clock_check::uncertainty_ms(engine.state());
         if matches!(status, 418 | 429) {
             engine.apply(mm_core::engine::Event::RequestThrottled {
                 upper_server_ms: now.saturating_add(uncertainty),
@@ -1533,7 +1532,7 @@ impl Driver {
             return Ok(crate::session::Step::Progress);
         }
         let accounting_policy = mm_core::input::AccountingTimePolicy {
-            uncertainty_ms: self.config.server_uncertainty_ms,
+            uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
             admission_ms: self.config.maximum_admission_ms,
             timeout_ms: u64::try_from(self.client.timeout().as_millis())
                 .map_err(|_| "write timeout overflow")?,
@@ -1745,6 +1744,7 @@ impl Driver {
             }
             if self.recovery.is_some() || self.refresh.is_some() {
                 let mut io = RecoveryTransport {
+                    uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
                     client: &self.client,
                     credentials: &self.credentials,
                     authority: &self.authority,
@@ -2187,6 +2187,9 @@ pub(crate) fn renewal_lost(engine: &Engine, before: Option<u64>, after: Option<u
 }
 
 struct RecoveryTransport<'a> {
+    /// The calibrated venue clock uncertainty when this transport was made
+    /// (`clock_check::uncertainty_ms`).
+    uncertainty_ms: u64,
     exclusive_since_ms: u64,
     proof_hash: String,
     client: &'a Client,
@@ -2213,7 +2216,7 @@ impl RecoveryTransport<'_> {
         .map_err(|_| "UTC overflow")?;
         Ok(DispatchOptions {
             accounting_time: mm_core::input::AccountingTimePolicy {
-                uncertainty_ms: self.config.server_uncertainty_ms,
+                uncertainty_ms: self.uncertainty_ms,
                 admission_ms: self.config.maximum_admission_ms,
                 timeout_ms: u64::try_from(self.client.timeout().as_millis())
                     .map_err(|_| "recovery timeout overflow")?,

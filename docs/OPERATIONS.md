@@ -388,10 +388,10 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   sudo systemd-run --quiet --wait --pipe -p User=mm -p EnvironmentFile=/etc/mm/NEW.env \
     python3 -I /opt/mm/current/bin/mm-mkconfig.py --venue binance --symbol SOLUSDC \
     --out /var/lib/mm/NEW --live-policy /etc/mm/NEW.policy.json \
-    --server-uncertainty-ms "$CLOCK_BOUND_MS" --exclusive-request-scopes
+    --exclusive-request-scopes
   ```
 
-  `CLOCK_BOUND_MS` 取步骤 3 chrony 实测偏差上界。生成器核对账户的持仓模式、保证金模式、杠杆和自动追加保证金状态，与已审策略不符即拒绝；完成前已调用 `validate-execution`。通过：输出 `config.json` 路径。
+  时钟不确定度不再配置：运行时以每次 `/fapi/v1/time` 往返的发送/接收时刻夹出偏移区间，按区间幅度、毫秒分辨率与内核最大调频 500 ppm 自动校准，并在证据有效期满前重测（`clock_check::calibrate`）。生成器核对账户的持仓模式、保证金模式、杠杆和自动追加保证金状态，与已审策略不符即拒绝；完成前已调用 `validate-execution`。通过：输出 `config.json` 路径。
 - [ ] 空 WAL：`/var/lib/mm/NEW` 下没有 `core.wal`、`core.wal.ckpt*`、`trader-learning-v*.json.gz`、`emergency/`。`mm-real-run` 在 `core.wal` 不存在时不带 `--resume` 启动，Core 从交易所账户事实（`execution.recovery.inception_ms` 起）建账；Trader 的学习状态按「学习统计的持久化」第 3 种结果从新 WAL 首条记录起完整记录，`history_lost` 应为空。
 
 ### 5. 启动授权（deploy/README.md「Execution 启动授权文件」）

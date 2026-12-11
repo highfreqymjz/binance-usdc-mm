@@ -1377,7 +1377,7 @@ pub(crate) fn run_stoppable(
     crate::driver::refuse_while_cooling_down(
         engine.state().requests.budget.blocked_until_ms,
         wall() / 1_000_000,
-        execution.server_uncertainty_ms,
+        crate::clock_check::uncertainty_ms(engine.state()),
     )?;
     // A stop file or signal received during startup is taken at every
     // remaining startup step, not only

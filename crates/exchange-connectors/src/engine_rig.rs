@@ -171,7 +171,7 @@ impl Rig {
         let offset = crate::rest::binance_clock_offset(sent_ms, received_ms, body.as_bytes())?;
         let observation = crate::clock_check::clock_observation(
             &self.engine.state().config.contract, body.as_bytes(), receive_ns, request_started_ns,
-            received_ms * 1_000_000, request_started_ns.checked_add(validity_ns), offset, uncertainty_ms,
+            received_ms * 1_000_000, request_started_ns.checked_add(validity_ns), offset, Some(uncertainty_ms),
             // Admission (1 s) bounds the venue's acceptance window and
             // covers the write timeout (50 ms): `AccountingTimePolicy::range`.
             std::time::Duration::from_millis(1_000), std::time::Duration::from_millis(50),

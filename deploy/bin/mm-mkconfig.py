@@ -3,7 +3,6 @@
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL [--bin PATH]
                       --out DIR --live-policy PATH
-                      --server-uncertainty-ms N
                       --exclusive-request-scopes
 
 The runtime fetches public exchangeInfo using the instance network guard.
@@ -361,11 +360,10 @@ def initialize_public_learning(config, rules, origin):
     config["public_learning"] = {"time_origin_ns": origin}
 
 
-def public_request_policy(limits, server_uncertainty_ms):
-    if type(server_uncertainty_ms) is not int or not 0 < server_uncertainty_ms <= U64:
-        raise Refused("server-uncertainty-ms must be a positive u64 integer")
-    return {"bootstrap": {"exclusive_scopes": sorted(limits)},
-            "server_uncertainty_ms": server_uncertainty_ms}
+def public_request_policy(limits):
+    # The venue clock uncertainty is calibrated at runtime from each
+    # measured round trip (clock_check::calibrate), never configured.
+    return {"bootstrap": {"exclusive_scopes": sorted(limits)}}
 
 
 def publish_config(directory, config, binary, venue, symbol):
@@ -530,8 +528,7 @@ def prepare_live(args, directory):
     config = live_initial_config(policy, args, rules, multiplier, band, market, directory, market_identity(body, args.symbol))
     limits.update(read_ws_limits(args.bin, args.venue, args.symbol, directory))
     rebuild_request_limits(config["core"]["requests"], limits)
-    config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"],
-                                                      args.server_uncertainty_ms))
+    config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"]))
     origin = time.time_ns()
     initialize_public_learning(config, rules, origin)
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
@@ -552,14 +549,12 @@ def main(argv=None):
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
     ap.add_argument("--live-policy", required=True, help="reviewed Live account and funding authority for a fresh instance")
-    ap.add_argument("--server-uncertainty-ms", required=True, type=int,
-                    help="operator-declared server clock uncertainty bound, verified at runtime")
     ap.add_argument("--exclusive-request-scopes", action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
     a = ap.parse_args(argv)
     try:
-        if not a.exclusive_request_scopes or a.server_uncertainty_ms <= 0:
-            raise Refused("Live first install needs exclusive request scopes and positive clock uncertainty")
+        if not a.exclusive_request_scopes:
+            raise Refused("Live first install needs exclusive request scopes")
         out = os.path.abspath(a.out)
         os.makedirs(out, mode=0o750, exist_ok=True)
         print(json.dumps(prepare_live(a, out), indent=1))
