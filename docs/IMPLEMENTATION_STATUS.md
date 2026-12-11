@@ -32,7 +32,15 @@
 | 模型与部署配置中的 `maximum_inventory_lots` | Core 以已核账权益、可用保证金、当前保证金分档、退出成本及可能成交的未决责任推导库存域。发布和前台共用此域，并检查发布表的库存和 gross 覆盖。 |
 | `minimum_spread_ticks` | 正价差是盘口结构条件。Core 与公开学习继续拒绝零或负价差。 |
 | `maximum_spread_ticks` | Core 与公开学习直接读取交易所价格域的最大价格并转换为 tick，沿用原生产生成器的上限公式。 |
-| `public_learning.maximum_market_age_ns` 外层副本 | daemon 启动校验、公开学习窗口与 Official Mark 学习读取 `public_learning.support.maximum_market_age_ns`。 |
+| `maximum_market_age_ns`（模型支持与 `public_learning.support`）、`MAXIMUM_EXECUTION_MARKET_AGE_NS`、`REFERENCE_PERIOD(S_PER_TTL)` | 按数据源有效性：Official Mark 至其最早可能交易所事件时间加连续性界 `MARK_CONTINUITY_NS`（`markPrice@1s` 两个发布周期），并受时钟证明约束；深度沿用传输健康。决策适用期为其读取的最早来源有效期（`review_ns`），延迟决策、风险意图、决策 worker、学习切面保留与 Official-Mark 接收连续性改读它。Mark 价格支持域由交易所 `min_price`/`max_price` 推导（`MarketSupport::of_limits`）。 |
+| `price_move_bps` 压力情景、`CapitalAuthorization`、`OperatingConstraints` | 偿付与处置由已核账财富、保证金分档与退出成本直接给出；`mandate.operating` 只表示 5x 逐仓单向的运营授权。 |
+| `maximum_reservations`、`maximum_windows` | 一次请求跨越的窗口数由 Binance `recvWindow` 上限 60000 ms 与该维度窗口推导；在途预约由准入时对每个可能窗口的官方容量检查约束。 |
+| `DEFAULT_QUEUE_CAPACITY`、`MAXIMUM_BATCH_RECORDS` | 入口队列容量 = 实测未预留内存（Linux）或物理内存 /（两队列 × 2 × 最大记录字节）；broker 队列由请求容量推导；每轮批处理仅受排空时间约束。 |
+| `server_uncertainty_ms`、5 分钟时钟检查、3 次失败、2 s 重试 | 每次 `/fapi/v1/time` 往返夹出偏移区间，`clock_check::calibrate` 给出不确定度（区间幅度 + 1 ms 分辨率 + 寿命内的内核最大调频 500 ppm 漂移）与证据寿命；寿命满前重测，失败在一个准入周期后重试，证据过期未替换或区间整体落在 `recvWindow` 外时锁存停机。 |
+| `maximum_pages`、`refresh_ms`、`full_refresh_ms`、`full_spacing_ms`、`commission_refresh_ms` | 加载时推导（`derive_recovery_cadence`）：轻刷新取健康期内最长可续期周期；完整核账在 `full_valid_ms − health_ttl_ms` 到期，事件提前触发；最短间隔为通过全部请求预算检查的最短周期（二分）；佣金按完整核账证据有效期重读。历史分页读到完成，每页经预算准入，周期受 `maximum_cycle_ms` 约束。 |
+| `timeout_ms`、`ping_interval_ms`、`silence_timeout_ms`、`reconnects` | 加载时推导（`derive_network_timing`）：超时 = 准入上界；轻刷新与 ping 共享健康余量 S，取使官方预算占用最小的分割 `p = S√b/(√a+√b)`，并低于核账周期、行情健康与 Binance 一分钟 ping 上限，且须装入消息窗口；静默 = ping + 超时；重连不计次，每次连接经官方连接额度准入。 |
+| `ValueVector.running_risk` | 价值是终端财富效用，不另设运行风险分量或系数；BBO 跳变仍须两侧经济 BBO 可识别。 |
+| `public_learning.execution_latency_seconds` | 公开拟合的衰减下限取实测接收时钟分辨率。 |
 | `learning_import` 和两个导入 CLI 参数 | 新实例从自己的账本形成学习状态。同实例保留现有检查点与 WAL 恢复入口。 |
 | `mm-mkpolicy.py --from-config` | 账户负责人提供新实例的显式 Live 授权，配置生成器及 Rust 继续校验。 |
 | 固定退避倍增次数 | 请求账本按实际节流次数倍增，使用现有冷却上限进行饱和截断。启动恢复与正常记账共用窗口计算。 |
@@ -41,13 +49,13 @@
 
 轻量刷新和完整核账按现行生产调度共同使用，配置缺少 `execution.recovery.light` 会被拒绝。
 
-Binance USDⓈ-M 官方文档分别规定行情连接每秒最多 10 条入站消息，命令 WebSocket API 的 ping/pong 每秒最多 5 条。命令握手消耗 5 IP 权重，订单计数按 UID 与 REST 共享，IP 权重池按官方重叠规则计账。现行 `ws-connect-local`（30 次/分钟）与 `ws-message-local`（32 条/秒）是本地聚合窗口。Broker 的消息窗口由同一进程的流 worker 共享。行情流现按连接滚动计数 ping/pong，并为响应服务端 ping 保留一个额度。命令连接和部署只读探测分别按官方 5 条/秒检查自动 pong，超限关闭底层 TCP，交易命令的未决责任沿用既有 Unknown 处理。两个本地窗口仍生效。 [行情流协议](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Connect) · [命令 WebSocket API 限流](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits)
+Binance USDⓈ-M 官方文档分别规定行情连接每秒最多 10 条入站消息，命令 WebSocket API 的 ping/pong 每秒最多 5 条。命令握手消耗 5 IP 权重，订单计数按 UID 与 REST 共享，IP 权重池按官方重叠规则计账。生成配置的 `ws-connect-local`（300 次/5 分钟）与 `ws-message-local`（10 条/秒，覆盖全部连接，是按连接规则的保守聚合）取官方值。Broker 的消息窗口由同一进程的流 worker 共享。行情流现按连接滚动计数 ping/pong，并为响应服务端 ping 保留一个额度。命令连接和部署只读探测分别按官方 5 条/秒检查自动 pong，超限关闭底层 TCP，交易命令的未决责任沿用既有 Unknown 处理。两个本地窗口仍生效。 [行情流协议](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Connect) · [命令 WebSocket API 限流](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits)
 
-深度簿有效期来自本路连接、快照和增量连续性。普通报价与模型恢复核对原生 Mark 的事件时间、接收时间及官方时钟证明。Funding 预测绑定同一 Mark 更新，额外受其结算窗口限制。Mark 及部分决策排队路径仍保留原模型年龄上限。
+深度簿有效期来自本路连接、快照和增量连续性。普通报价与模型恢复核对原生 Mark 的事件时间、接收时间及官方时钟证明，Mark 有效期按其发布连续性界。Funding 预测绑定同一 Mark 更新，额外受其结算窗口限制。
 
 减仓拒绝目前按回执区分账户限制、可能的执行未知和需要核账的确定拒绝。Binance `-2022`、`-2024`、`-4118` 的确定减仓拒绝在同一持久回执事务内使持仓确认失效。继续减仓须有在拒绝之后启动并成功完成的完整核账。同一持仓下，同一减仓动作在拒绝之后启动的完整核账成功后再次被明确拒绝时锁存撤单保护。持仓改变时按新事实重新计算。重试受完整核账的准入与退避、交易所请求额度和未决命令约束。
 
-当前仍保留固定请求账本容量。人工压力情景、按数据源判定有效性、自动时钟与核账、运行时资源准入和自适应误差仍待完成。本节依据工作树源码与差异核对，尚无编译、测试或现场性能结果。
+误差预算按实际产生的误差来源分配（`ErrorBudget`，只收紧主导来源）。仍保留的配置：`health_ttl_ms`（行情与账户）、`maximum_cycle_ms`、`maximum_admission_ms`、`lease_ms`、`full_valid_ms`、`countdown_ms`、`delivery_budget_ms`、`model_lifecycle.recovery.cancel_ttl_ns`、`MAXIMUM_DRAIN`（50 ms）与流失败退避（250 ms 倍增至 10 s）；它们是授权/安全时限或尚未推导的调度常数，见 PR #882 的缺口说明。`cargo check --workspace --all-targets --locked` 无警告；`cargo test` 的失败项与基线对照见 PR #882；尚无 Linux release 构建或现场测量。
 
 ## 规范收敛（2026-12-10，分支 `claude/r4-canonical-convergence`，基于 main `d856aa10`，合并 `codex/r4-dynamic-equity` `f873132b`）
 本节取代下面「最终收尾」中关于聚合后备、残差细化与数量断点的条目。验证只有编译：按维护者指示未运行任何测试。
