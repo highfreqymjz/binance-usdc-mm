@@ -765,6 +765,9 @@ impl ReleasedReader<'_> {
                 let right = if right_wealth > left_wealth {
                     (wealth.midpoint() - left_wealth) / (right_wealth - left_wealth)
                 } else { 0.0 };
+                if !(right.is_finite() && (0.0..=1.0).contains(&right)) {
+                    return Ok(None);
+                }
                 let left = 1.0 - right;
                 let mut span = 0.0_f64;
                 for (node, (low, high)) in nodes.iter().zip(extrema) {
