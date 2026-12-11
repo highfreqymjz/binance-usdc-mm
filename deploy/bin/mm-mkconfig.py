@@ -428,9 +428,12 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     if policy["account_product_access_confirmed"] is not True:
         raise Refused("account product eligibility must be confirmed")
     mandate = policy["mandate"]
-    if (args.symbol != "SOLUSDC" or mandate.get("capital_authorization") != "dedicated_account_equity"
-            or not isinstance(mandate.get("operating"), dict)):
-        raise Refused("Live expects SOLUSDC and a dedicated account equity mandate")
+    if args.symbol != "SOLUSDC" or mandate.get("operating") != {}:
+        raise Refused("Live expects SOLUSDC and an operating authorization ({}; the dedicated account's "
+                      "equity is the only capital mode and no stress scenario is configured)")
+    for retired in ("capital_authorization",):
+        if retired in mandate:
+            raise Refused(f"mandate.{retired} is retired: the dedicated account's equity is the only capital mode")
     end = mandate.get("expires_ns")
     cutoff = mandate.get("disposal_cutoff_ns")
     if type(end) is not int or type(cutoff) is not int or not time.time_ns() < end <= cutoff <= U64:

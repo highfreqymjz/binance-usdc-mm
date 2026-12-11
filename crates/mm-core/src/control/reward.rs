@@ -577,32 +577,6 @@ impl MakerFee {
     }
 }
 
-/// Compatibility marker carried by value snapshots. Production has one
-/// economic objective and no configurable risk or resource multipliers.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperatingConstraints {
-    #[cfg(test)]
-    #[serde(skip)]
-    pub running_risk: f64,
-    #[cfg(test)]
-    #[serde(skip)]
-    pub resources: Vec<f64>,
-}
-impl OperatingConstraints {
-    pub fn validate(&self) -> Result<()> {
-        #[cfg(test)]
-        if (!self.resources.is_empty() && self.resources.len() != RESOURCE_DIMENSIONS.len())
-            || !self.running_risk.is_finite() || self.running_risk < 0.0
-            || self.resources.iter().any(|&weight| !weight.is_finite() || weight < 0.0)
-        {
-            return Err("invalid diagnostic constraints".into());
-        }
-        Ok(())
-    }
-
-
-}
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,4 @@
-use crate::{
-    Result,
-    control::reward::OperatingConstraints,
-};
+use crate::Result;
 use serde::{Deserialize, Serialize};
 
 
@@ -15,7 +12,6 @@ fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
-    pub capital_authorization: CapitalAuthorization,
     /// Ordinary operating permission, including any authorized stress scenario.
     /// Absence disables new ordinary operating risk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,40 +37,18 @@ pub struct RiskMandate {
     pub exit_policy: Option<String>,
 }
 
-/// Permission to operate under the dynamic funds domain, with an optional
-/// approved stress scenario. Production valuation uses net wealth growth.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperatingAuthorization {
-    /// Approved deterministic price scenario for the funds and exit coverage checks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operating_stress: Option<OperatingStress>,
-}
-
+/// Permission to operate under the dynamic funds domain. Its presence is
+/// the permission; solvency, margin, exit and pending duties come from the
+/// reconciled account, the exchange's rules and the model, never from a
+/// configured price scenario. Production valuation uses net wealth growth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OperatingStress {
-    pub price_move_bps: u32,
-}
+pub struct OperatingAuthorization {}
 
 impl OperatingAuthorization {
     pub fn validate(&self) -> Result<()> {
-        if self.operating_stress.is_some_and(|stress| !(1..10_000).contains(&stress.price_move_bps)) {
-            return Err("invalid operating stress move".into());
-        }
         Ok(())
     }
-
-    pub fn constraints(&self) -> Result<OperatingConstraints> {
-        self.validate()?;
-        Ok(OperatingConstraints::default())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CapitalAuthorization {
-    DedicatedAccountEquity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,9 +188,10 @@ mod tests {
 
     #[test]
     fn the_operating_authorization_rejects_retired_economic_weights() {
+        assert!(serde_json::from_str::<OperatingAuthorization>(r#"{}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<OperatingAuthorization>(
             r#"{"operating_stress":{"price_move_bps":500}}"#,
-        ).unwrap().validate().is_ok());
+        ).is_err());
         assert!(serde_json::from_str::<OperatingAuthorization>(
             r#"{"request_price":1.0}"#,
         ).is_err());
@@ -224,8 +199,7 @@ mod tests {
 
     fn mandate() -> RiskMandate {
         RiskMandate {
-            capital_authorization: CapitalAuthorization::DedicatedAccountEquity,
-            operating: Some(OperatingAuthorization { operating_stress: None }),
+            operating: Some(OperatingAuthorization {}),
             operating_start_not_before_ns: None,
             provenance: "test".into(),
             expires_ns: Some(10),

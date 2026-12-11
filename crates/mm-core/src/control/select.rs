@@ -1469,7 +1469,6 @@ mod tests {
     use crate::control::pipeline::CommandPhases;
     use crate::control::publication::{ReleasedNode, ReleasedPiece, ReleasedTable};
     use crate::control::reference::Domain;
-    use crate::control::reward::{OperatingConstraints, REQUESTS, RESOURCE_DIMENSIONS};
 
     const SPAN_ERROR: f64 = 0.00005;
     const END_NS: u64 = 10_000_000_000;
@@ -1551,12 +1550,6 @@ mod tests {
         }
     }
 
-    /// One request costs .0001 USDC; no running risk in the walk-through.
-    fn constraints() -> OperatingConstraints {
-        let mut resources = vec![0.0; RESOURCE_DIMENSIONS.len()];
-        resources[REQUESTS] = 0.0001;
-        OperatingConstraints { running_risk: 0.0, resources }
-    }
 
     /// Every command answered on sending (the venue's immediate atom).
     fn answered() -> [crate::Result<PhaseLaw>; 3] {
@@ -1590,8 +1583,7 @@ mod tests {
     /// state, each valued `value(state)`: the representation production
     /// releases.
     fn release_rows(
-        cut: &ControlInputs<'_>, exposed: &[&DecisionLaw<'_>], laws: &[crate::Result<PhaseLaw>; 3],
-        constraints: &OperatingConstraints, value: &dyn Fn(&ModelState) -> f64,
+        cut: &ControlInputs<'_>, exposed: &[&DecisionLaw<'_>], laws: &[crate::Result<PhaseLaw>; 3], value: &dyn Fn(&ModelState) -> f64,
     ) -> ReleasedTable {
         let mut states = std::collections::BTreeSet::<ModelState>::new();
         for law in exposed {
@@ -1605,7 +1597,6 @@ mod tests {
         let node = |seconds: f64| ReleasedNode { seconds, values: values.clone(), span_error: SPAN_ERROR };
         let table = ReleasedTable {
             tick_atoms: 1,
-            constraints: constraints.clone(),
             operating_end_ns: END_NS,
             improvements: 0,
             proposal_weights: None,
@@ -1634,29 +1625,26 @@ mod tests {
     /// The release on the states the cut's legal plans reach, each valued
     /// `value(class, measure ≥ threshold)`.
     fn release(
-        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, laws: &[crate::Result<PhaseLaw>; 3],
-        constraints: &OperatingConstraints, measure: Measure, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
+        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, laws: &[crate::Result<PhaseLaw>; 3], measure: Measure, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> ReleasedTable {
-        release_over(cut, &[law], laws, constraints, measure, threshold, value)
+        release_over(cut, &[law], laws, measure, threshold, value)
     }
 
     /// `release` on the states the plans reach under each of `exposed`.
     fn release_over(
-        cut: &ControlInputs<'_>, exposed: &[&DecisionLaw<'_>], laws: &[crate::Result<PhaseLaw>; 3],
-        constraints: &OperatingConstraints, measure: Measure, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
+        cut: &ControlInputs<'_>, exposed: &[&DecisionLaw<'_>], laws: &[crate::Result<PhaseLaw>; 3], measure: Measure, threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> ReleasedTable {
-        release_rows(cut, exposed, laws, constraints, &|state| value(&ClassKey::of(state), measure(state) >= threshold))
+        release_rows(cut, exposed, laws, &|state| value(&ClassKey::of(state), measure(state) >= threshold))
     }
 
     /// A release whose values split `measure` at every one of `thresholds`
     /// (ascending): band 0 below the first, band k between thresholds k−1
     /// and k, the last at or above the last. `value(class, band)`.
     fn release_bands(
-        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, laws: &[crate::Result<PhaseLaw>; 3],
-        constraints: &OperatingConstraints, measure: Measure, thresholds: &[f64], value: &dyn Fn(&ClassKey, usize) -> f64,
+        cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, laws: &[crate::Result<PhaseLaw>; 3], measure: Measure, thresholds: &[f64], value: &dyn Fn(&ClassKey, usize) -> f64,
     ) -> ReleasedTable {
         assert!(!thresholds.is_empty() && thresholds.windows(2).all(|pair| pair[0] < pair[1]));
-        release_rows(cut, &[law], laws, constraints, &|state| {
+        release_rows(cut, &[law], laws, &|state| {
             let at = measure(state);
             value(&ClassKey::of(state), thresholds.iter().filter(|&&threshold| at >= threshold).count())
         })
@@ -1692,12 +1680,11 @@ mod tests {
         threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> Selection {
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None, sizes: &crate::control::reference::LotGrid },
         };
-        let table = release(cut, &law, &laws, &constraints, measure, threshold, value);
+        let table = release(cut, &law, &laws, measure, threshold, value);
         let mut work = usize::MAX;
         let selection = decide::decide(cut, &law, &table, None, &|_, _| Ok(()), true, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
@@ -1732,12 +1719,11 @@ mod tests {
         let cut = cut(&venue, 0, Vec::new());
         let laws = answered();
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
         };
-        let table = release(&cut, &law, &laws, &constraints, flat, f64::MAX, &|_, _| 0.0);
+        let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
         let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap().points;
         assert!(!exposure.is_empty());
@@ -1781,13 +1767,12 @@ mod tests {
         cut.ask_lots = Some(6);
         let laws = answered();
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
         };
         let bid_lots: Measure = bid_remaining;
-        let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| match (working(class), above) {
+        let table = release(&cut, &law, &laws, bid_lots, 3.5, &|class, above| match (working(class), above) {
             ([true, true], true) => 0.00040,
             ([true, true], false) => 0.00010,
             ([true, false], true) => 0.00008,
@@ -1814,13 +1799,12 @@ mod tests {
         cut.ask_lots = Some(0);
         let laws = answered();
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, false], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
         };
         let worth = |lots: u64| -> f64 { match lots { 1 => 0.00020, 2 => 0.00030, 3 => 0.00090, 4 => 0.00040, 5 => 0.00025, 6 => 0.00035, _ => 0.0 } };
-        let table = release_rows(&cut, &[&law], &laws, &constraints, &|state| {
+        let table = release_rows(&cut, &[&law], &laws, &|state| {
             state.core.orders[0].map_or(0.0, |order| worth(order.remaining))
                 .max(state.core.pending[0].and_then(|command| command.replacement).map_or(0.0, |requested| worth(requested.lots)))
         });
@@ -1851,13 +1835,12 @@ mod tests {
         cut.ask_lots = Some(6);
         let laws = answered();
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
         };
         let bid_lots: Measure = bid_remaining;
-        let table = release_bands(&cut, &law, &laws, &constraints, bid_lots, &[2.5, 4.5], &|class, band| match (working(class), band) {
+        let table = release_bands(&cut, &law, &laws, bid_lots, &[2.5, 4.5], &|class, band| match (working(class), band) {
             ([true, true], 1) => 0.00045,
             ([true, true], _) => 0.00012,
             ([true, false], 1) => 0.00009,
@@ -1879,13 +1862,12 @@ mod tests {
         cut.ask_lots = Some(6);
         let laws = answered();
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
         };
         let ask_lots: Measure = ask_remaining;
-        let table = release_bands(&cut, &law, &laws, &constraints, ask_lots, &[1.5, 5.5], &|class, band| match (working(class), band) {
+        let table = release_bands(&cut, &law, &laws, ask_lots, &[1.5, 5.5], &|class, band| match (working(class), band) {
             ([true, true], 2) => 0.00050,
             ([true, true], 1) => 0.00015,
             ([true, true], _) | ([false, true], _) | ([true, false], _) => 0.00005,
@@ -1908,13 +1890,12 @@ mod tests {
         cut.ask_lots = Some(6);
         let laws = answered();
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
         };
         let bid_lots: Measure = bid_remaining;
-        let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| match (working(class), above) {
+        let table = release(&cut, &law, &laws, bid_lots, 3.5, &|class, above| match (working(class), above) {
             ([true, true], true) => 0.00040,
             ([true, true], false) => 0.00010,
             ([true, false], _) | ([false, true], _) => 0.00005,
@@ -2109,7 +2090,6 @@ mod tests {
         // The exposure keeps the pairs: their states are there for later cuts.
         let laws = answered();
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
@@ -2119,7 +2099,7 @@ mod tests {
         assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
         // Unreadable windows: the live decision is Unknown.
         cut.request_windows = Err("no server-counter baseline".into());
-        let table = release(&cut, &law, &laws, &constraints, flat, f64::MAX, &|_, _| 0.0);
+        let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
         let unknown = decide::decide(&cut, &law, &table, None, &|_, _| Ok(()), true, &mut work).unwrap_err();
         assert!(unknown.starts_with("Unknown: request windows unavailable"), "{unknown}");
@@ -2140,12 +2120,11 @@ mod tests {
         let cut = cut(&venue, 0, Vec::new());
         let laws = answered();
         let phases = CommandPhases { laws: laws.each_ref() };
-        let constraints = constraints();
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
         };
-        let table = release(&cut, &law, &laws, &constraints, flat, f64::MAX, &|_, _| 0.0);
+        let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         // The third check exhausts the resources.
         let checks = std::cell::Cell::new(0);
         let legal = |_: &Candidate, _: &mut dyn crate::control::inventory::SolverWork| -> Result<()> {

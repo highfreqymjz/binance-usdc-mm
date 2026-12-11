@@ -2941,11 +2941,10 @@ impl State {
             let funding_refusal = inputs.funding.as_ref().err().cloned();
             let missing = [
                 (inputs.official_mark.is_err(), inputs.official_mark.as_ref().err().map_or("conditional Official Mark risk", String::as_str)),
-                (inputs.constraints.is_err(), inputs.constraints.as_ref().err().map_or("committed operating constraint prices", String::as_str)),
             ];
             let missing = missing.iter().filter_map(|&(absent, name)| absent.then_some(name.to_owned())).collect::<Vec<_>>();
-            let (Ok(mark), Ok(constraints), Ok(funding_scope), solver) =
-                (inputs.official_mark, inputs.constraints, inputs.funding, inputs.solver)
+            let (Ok(mark), Ok(funding_scope), solver) =
+                (inputs.official_mark, inputs.funding, inputs.solver)
             else {
                 let components = missing.iter().map(String::as_str)
                     .chain(funding_refusal.as_deref()).collect::<Vec<_>>().join(", ");
@@ -2963,7 +2962,6 @@ impl State {
             if !through.covers(&mark.through) {
                 return Err("Unknown: continuation inputs exceed the committed evidence watermark".into());
             }
-            constraints.validate()?;
             if Some(funding_scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns {
                 return Err("Unknown: horizon Funding evidence values another disposal cutoff".into());
             }
@@ -3063,7 +3061,7 @@ impl State {
                 maximum_command_attempts,
             };
             let (released, fee_schedule_until_ns, solve, refresh) = self.release_from_facts(
-                model, &mark, &funding_scope, &constraints, &lattice, now_ns, end, incumbent, &mut work,
+                model, &mark, &funding_scope, &lattice, now_ns, end, incumbent, &mut work,
             )?;
             // The release's rows are priced on the official fee schedule
             // usable at this cut: it is not reused past that schedule's end
@@ -3080,7 +3078,7 @@ impl State {
             }
             let solve_bytes_per_state = work.admitted_bytes() as f64 / states as f64;
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
-                "continuation-facts-v8", through, &cut_sha, &mark, &constraints,
+                "continuation-facts-v9", through, &cut_sha, &mark,
                 &funding_scope, &boundary, now_ns, valid_until_ns,
             ))?;
             let continuation = LocalContinuation {
@@ -3139,7 +3137,6 @@ impl State {
     fn release_from_facts(
         &self, model: &Model, mark: &crate::control::mark_risk::OfficialMarkRiskEvidence,
         funding: &crate::control::snapshot::HorizonFundingEvidence,
-        constraints: &crate::control::reward::OperatingConstraints,
         lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64,
         incumbent: Option<IncumbentRelease<'_>>,
         work: &mut dyn crate::control::inventory::SolverWork,
@@ -3222,7 +3219,7 @@ impl State {
             } else {
                 publication::build(&inputs, work)?
             };
-            let table = published.table(tick, constraints, partition, law.phases.clone())?;
+            let table = published.table(tick, partition, law.phases.clone())?;
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
             let selection = plans.map(|plans| plans.score(&cut, &table, work)).transpose()?;
@@ -3372,8 +3369,6 @@ impl State {
     /// and the held position's stress loss. Obligations are added one by
     /// one; the result equals evaluating them all in one pass.
     fn funded_exposure_base(&self, _now: u64, health: &AccountHealth, position: i64) -> Result<FundedExposureBase> {
-        let contract = &self.config.contract;
-        let mandate = &self.config.mandate;
         let mark = health.mark_price;
         let position_notional = self.config.contract.notional(
             mark, position.checked_abs().ok_or("position overflow")?,
@@ -3386,26 +3381,17 @@ impl State {
         if wealth <= 0 {
             return Err("no reconciled operating equity".into());
         }
-        let stress = mandate.operating.as_ref().and_then(|a| a.operating_stress);
         if !self.position_confirmed || self.has_unsettled_terminal_reports()
             || self.safety.health.is_none()
             || self.ledger.missing_fees() != 0
         {
             return Err("contingent loss requires reconciled inventory, orders and fees".into());
         }
-        let move_atoms = i64::try_from(crate::contracts::ratio_ceil(
-            i128::from(mark), i128::from(stress.map_or(0, |scenario| scenario.price_move_bps)), 10_000,
-        )?).map_err(|_| "stress price move overflow")?;
-        let lower_mark = mark.checked_sub(move_atoms).filter(|price| *price > 0)
-            .ok_or("stress price band has no positive lower endpoint")?;
-        let upper_mark = mark.checked_add(move_atoms).ok_or("stress price overflow")?;
+        // The funded domain is priced at the reconciled Mark: no configured
+        // price scenario widens it (solvency, margin tiers, exit liability
+        // and pending duties carry the account's real risk).
         let held = position.checked_abs().ok_or("position overflow")?;
-        let held_loss = if move_atoms == 0 { 0 } else { contract.notional(move_atoms, held)? };
-        let endpoint_loss = if position >= 0 { [held_loss, 0] } else { [0, held_loss] };
-        Ok(FundedExposureBase {
-            wealth, lower_mark, upper_mark, position, held,
-            endpoint_loss, endpoint_price_loss: endpoint_loss,
-        })
+        Ok(FundedExposureBase { wealth, mark, position, held, fill_loss: 0, fill_price_loss: 0 })
     }
 
     /// The equity that margins the open position and what it must cover:
@@ -3667,8 +3653,7 @@ impl State {
     /// The one constructor of a Value release (final design §6.2): the
     /// immutable `ControlSnapshot` that publishes `continuation`, solved by
     /// `local_continuation_from_facts` for `model` at this state's committed
-    /// cut `evidence_through`, under this state's authorization and the
-    /// constraint prices `constraints`. Model and Value are one compatible
+    /// cut `evidence_through`, under this state's authorization. Model and Value are one compatible
     /// whole: the snapshot names `model` and is checked against it
     /// (`check_control_binding`) and against this cut's Funding domain
     /// (`check_inventory_funding`) before it is returned; nothing partial
@@ -3679,7 +3664,6 @@ impl State {
     /// due halfway (`ControlSnapshot::renewal_due`).
     pub fn control_snapshot(
         &self, model: &Model, continuation: Arc<crate::control::snapshot::LocalContinuation>,
-        constraints: crate::control::reward::OperatingConstraints,
         evidence_through: crate::control::model::Watermark,
     ) -> Result<ControlSnapshot> {
         if continuation.operating_end_ns != model.expires_ns {
@@ -3709,7 +3693,6 @@ impl State {
             expires_ns: model.expires_ns,
             evidence_through,
             continuation,
-            constraints,
         };
         self.check_control_binding(model, &snapshot)?;
         self.check_inventory_funding(model, &snapshot, published_at_ns)?;
@@ -4902,22 +4885,10 @@ impl State {
         let units = contract.units();
         let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
             .ok_or("Official Mark money scale overflow")?;
-        let mut minimum_mark = i128::from(model.support.minimum_mark_ticks) * i128::from(units.tick);
+        let minimum_mark = i128::from(model.support.minimum_mark_ticks) * i128::from(units.tick);
         // Market support uses floored ticks. Valuation uses every exact
         // Official Mark in those ticks: the closure of the last tick.
-        let mut maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick);
-        let stress = self.config.mandate.operating.as_ref().and_then(|scope| scope.operating_stress);
-        if let Some(stress) = stress {
-            let mark_ticks = i128::from(self.official_mark.as_ref()
-                .ok_or("Unknown: valuation needs a current Official Mark")?.floor_ticks(units.tick)?);
-            let low_ticks = mark_ticks - crate::contracts::ratio_ceil(mark_ticks, i128::from(stress.price_move_bps), 10_000)?;
-            let high_ticks = mark_ticks + 1 + crate::contracts::ratio_ceil(mark_ticks + 1, i128::from(stress.price_move_bps), 10_000)?;
-            minimum_mark = minimum_mark.max(low_ticks * i128::from(units.tick));
-            maximum_mark = maximum_mark.min(high_ticks * i128::from(units.tick));
-            if minimum_mark > maximum_mark {
-                return Err("Unknown: current Official Mark lies outside the model market support".into());
-            }
-        }
+        let maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick);
         let mark = Interval::from_integer(minimum_mark).hull(Interval::from_integer(maximum_mark));
         let money = Interval::from_integer(contract.notional(1, units.lot)?)
             .div_positive(Interval::from_integer(money_scale))?;
@@ -4928,22 +4899,7 @@ impl State {
     /// within the authorized operating stress move, inside the model's market
     /// support (the same domain as `official_mark_support_money_per_lot`).
     pub fn valuation_mark_ticks(&self, model: &Model) -> Result<crate::control::interval::Interval> {
-        use crate::control::interval::Interval;
-        let support = model.support.mark_ticks_interval()?;
-        let Some(stress) = self.config.mandate.operating.as_ref().and_then(|scope| scope.operating_stress) else {
-            return Ok(support);
-        };
-        let mark_ticks = i128::from(self.official_mark.as_ref()
-            .ok_or("Unknown: valuation needs a current Official Mark")?.floor_ticks(self.config.contract.units().tick)?);
-        let low = mark_ticks - crate::contracts::ratio_ceil(mark_ticks, i128::from(stress.price_move_bps), 10_000)?;
-        let high = mark_ticks + 1 + crate::contracts::ratio_ceil(mark_ticks + 1, i128::from(stress.price_move_bps), 10_000)?;
-        let domain = Interval::from_integer(low).hull(Interval::from_integer(high));
-        let lower = domain.lower.max(support.lower);
-        let upper = domain.upper.min(support.upper);
-        if lower > upper {
-            return Err("Unknown: current Official Mark lies outside the model market support".into());
-        }
-        Interval::new(lower, upper)
+        model.support.mark_ticks_interval()
     }
 
     /// The current Official Mark lies in a priced valuation domain.
@@ -12413,42 +12369,37 @@ struct RiskCut {
 #[derive(Clone, Copy)]
 struct FundedExposureBase {
     wealth: i128,
-    lower_mark: i64,
-    upper_mark: i64,
+    /// The reconciled Mark the domain is priced at.
+    mark: i64,
     /// The signed position the base holds; `held` is its size.
     position: i64,
     held: i64,
-    endpoint_loss: [i128; 2],
-    endpoint_price_loss: [i128; 2],
+    /// What filling every obligation would cost against the Mark: the
+    /// price below (bids) or above (asks) it plus the fee reserve, and the
+    /// price part alone.
+    fill_loss: i128,
+    fill_price_loss: i128,
 }
 
 impl FundedExposureBase {
     fn add_obligation(&mut self, state: &State, now: u64, id: u64, display: &OwnDisplay) -> Result<()> {
         let contract = &state.config.contract;
-        let (lower_mark, upper_mark) = (self.lower_mark, self.upper_mark);
+        let mark = self.mark;
         if state.orders.get(&id).is_some_and(|order| order.reduce_only) {
             return Err("new exposure awaits settlement of reduce-only obligations".into());
         }
-        let quantity = i64::try_from(display.size).map_err(|_| "stress quantity overflow")?;
-        for ((total, price_total), stressed_mark) in self.endpoint_loss.iter_mut()
-            .zip(self.endpoint_price_loss.iter_mut()).zip([lower_mark, upper_mark])
-        {
-            let mut order_loss = 0;
-            let mut order_price_loss = 0;
-            for order_price in display.prices.iter() {
-                let adverse = if display.side > 0 {
-                    order_price.saturating_sub(stressed_mark)
-                } else {
-                    stressed_mark.saturating_sub(order_price)
-                };
-                let price_loss = if adverse > 0 { contract.notional(adverse, quantity)? } else { 0 };
-                let fee = contract.execution_fee_reserve(order_price, quantity, false, now)?;
-                order_price_loss = order_price_loss.max(price_loss);
-                order_loss = order_loss.max(price_loss.checked_add(fee).ok_or("stress loss overflow")?);
-            }
-            *total = total.checked_add(order_loss).ok_or("stress loss overflow")?;
-            *price_total = price_total.checked_add(order_price_loss).ok_or("stress loss overflow")?;
+        let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
+        let mut order_loss = 0;
+        let mut order_price_loss = 0;
+        for order_price in display.prices.iter() {
+            let adverse = if display.side > 0 { order_price.saturating_sub(mark) } else { mark.saturating_sub(order_price) };
+            let price_loss = if adverse > 0 { contract.notional(adverse, quantity)? } else { 0 };
+            let fee = contract.execution_fee_reserve(order_price, quantity, false, now)?;
+            order_price_loss = order_price_loss.max(price_loss);
+            order_loss = order_loss.max(price_loss.checked_add(fee).ok_or("fill loss overflow")?);
         }
+        self.fill_loss = self.fill_loss.checked_add(order_loss).ok_or("fill loss overflow")?;
+        self.fill_price_loss = self.fill_price_loss.checked_add(order_price_loss).ok_or("fill loss overflow")?;
         Ok(())
     }
 
@@ -12459,15 +12410,14 @@ impl FundedExposureBase {
     ) -> Result<()> {
         let contract = &state.config.contract;
         let mark = health.mark_price;
-        let (wealth, upper_mark, held) = (self.wealth, self.upper_mark, self.held);
-        let (endpoint_loss, endpoint_price_loss) = (self.endpoint_loss, self.endpoint_price_loss);
+        let (wealth, upper_mark, held) = (self.wealth, self.mark, self.held);
         let margin_price = upper_mark.max(price);
         let maximum_inventory = low.checked_abs().ok_or("stress inventory overflow")?
             .max(high.checked_abs().ok_or("stress inventory overflow")?);
         // The safety exit slippage of each reachable extreme on the
         // observed book against the Mark (`State::exit_liability`; the
-        // stress move is in the endpoint losses, the reduce-only fee of the
-        // largest reachable inventory in `disposal_fee`).
+        // obligations' fill cost is in `fill_loss`, the reduce-only fee of
+        // the largest reachable inventory in `disposal_fee`).
         let slippage = |position: i64| -> Result<i128> {
             Ok(state.exit_liability(position, mark, upper_mark, now)?.slippage)
         };
@@ -12475,9 +12425,8 @@ impl FundedExposureBase {
         let held_exit = slippage(self.position)?;
         let disposal_fee = contract.execution_fee_reserve(upper_mark, maximum_inventory, true, now)?;
         let disposal = exit.checked_add(disposal_fee).ok_or("stress disposal overflow")?;
-        let loss = endpoint_loss[0].max(endpoint_loss[1]).checked_add(disposal)
-            .ok_or("stress loss overflow")?;
-        let stressed_wealth = wealth.checked_sub(loss).ok_or("stress wealth overflow")?;
+        let loss = self.fill_loss.checked_add(disposal).ok_or("contingent loss overflow")?;
+        let stressed_wealth = wealth.checked_sub(loss).ok_or("contingent wealth overflow")?;
         let held_notional = contract.notional(upper_mark, held)?;
         let (equity, required, covered_exit) = if let Some(own) = health.position_equity {
             // Isolated: filling the obligations moves their initial margin
@@ -12501,8 +12450,7 @@ impl FundedExposureBase {
         };
         // The obligations check charges the exit slippage; the price loss of
         // filled orders and the reduce-only fee are reserved here.
-        let additional_funding = endpoint_price_loss[0].max(endpoint_price_loss[1])
-            .checked_add(disposal_fee).ok_or("stress funding overflow")?;
+        let additional_funding = self.fill_price_loss.checked_add(disposal_fee).ok_or("contingent funding overflow")?;
         funding.reserve_fee(additional_funding)?;
         // Every reachable inventory lies between the held position and zero:
         // no fill adds exposure, and neither the reachable inventory nor the

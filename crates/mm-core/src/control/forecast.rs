@@ -483,7 +483,7 @@ fn solve(
 mod tests {
     use super::*;
     use crate::control::kernel::generator::PredictedEvent;
-    use crate::control::kernel::generator::tests::{Law, base, constraints, economics, execution, mark};
+    use crate::control::kernel::generator::tests::{Law, base, economics, execution, mark};
     use crate::control::kernel::joint_fill::{Order, tests::test_contract};
 
     const BID: OrderKey = OrderKey { id: 1, generation: 1 };
@@ -516,7 +516,7 @@ mod tests {
     fn the_count_freezes_and_x_runs_to_the_endpoint() {
         let (lambda, mu, jump, seconds) = (1.5, 0.7, -1, 0.9);
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 0, remaining: 1 });
         let forecast = fill_forecast(&law(lambda, mu, jump), &[(start, 1.0)], &[(0, BID, 1)], seconds,
@@ -541,7 +541,7 @@ mod tests {
     fn two_orders_share_one_joint_count_law() {
         let (lambda, mu, seconds) = (1.0, 0.5, 1.2);
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 0, remaining: 1 });
         start.core.orders[1] = Some(Order { key: ASK, price_ticks: 101, ahead: 0, remaining: 1 });
@@ -566,7 +566,7 @@ mod tests {
     fn a_cancellation_ahead_moves_the_queue_towards_a_fill() {
         let (nu, lambda, seconds) = (1.0, 1.0, 60.0);
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 2, remaining: 1 });
         let law = Law(Box::new(move |state: &ModelState| {

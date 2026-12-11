@@ -32,8 +32,6 @@ use crate::Result;
 use crate::control::inventory::{SolverWork, reserve_solver_items};
 use crate::control::interval::Interval;
 use crate::control::reward::{CAPITAL_SECONDS, EconomicPrice, REQUESTS, ValueVector};
-#[cfg(test)]
-use crate::control::reward::OperatingConstraints;
 use crate::joint::control::OrderKey;
 use std::collections::BTreeMap;
 
@@ -2572,13 +2570,6 @@ pub(crate) mod tests {
     use super::*;
     use joint_fill::tests::test_contract;
 
-    pub(crate) fn constraints() -> OperatingConstraints {
-        OperatingConstraints {
-            running_risk: 0.5,
-            resources: vec![0.25, 0.0],
-        }
-    }
-
     pub(crate) fn base() -> ModelState {
         let mark = crate::facts::OfficialMark::from_venue(100, 0, 0, 1).unwrap();
         let core = State {
@@ -2668,7 +2659,7 @@ pub(crate) mod tests {
         [Change::Serve { side, price_ticks, lots }, Change::Report { side }]
     }
 
-    pub(crate) fn economics(contract: &crate::contracts::Contract, _constraints: &OperatingConstraints) -> RowEconomics<'static> {
+    pub(crate) fn economics(contract: &crate::contracts::Contract) -> RowEconomics<'static> {
         // Leaked for the test's lifetime only.
         let contract: &'static crate::contracts::Contract = Box::leak(Box::new(contract.clone()));
         RowEconomics {
@@ -2691,7 +2682,7 @@ pub(crate) mod tests {
     #[test]
     fn one_public_event_acts_on_both_sides_with_its_joint_law() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders = [Some(order(1, 100, 1)), Some(order(2, 101, 1))];
         let truncated = |sign: f64| -> f64 {
@@ -2748,7 +2739,7 @@ pub(crate) mod tests {
     #[test]
     fn the_reference_policy_reacts_only_to_observed_events() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders[0] = Some(order(1, 100, 1));
         for observed in [true, false] {
@@ -2793,7 +2784,7 @@ pub(crate) mod tests {
     #[test]
     fn a_mixed_queue_belief_is_not_read_at_its_mean() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
             Some(working) => {
                 let fill = poisson_at_least(5.0, working.ahead + 1);
@@ -2878,7 +2869,7 @@ pub(crate) mod tests {
     #[test]
     fn a_partial_fill_keeps_the_rest_working_and_prices_the_filled_lots() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders[0] = Some(order(1, 100, 2));
         let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
@@ -2905,7 +2896,7 @@ pub(crate) mod tests {
     #[test]
     fn a_joint_fill_and_price_move_value_the_fill_at_the_closing_bbo() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.inventory = 1;
         start.core.economic_bbo_atoms = Some([100, 102]);
@@ -2929,7 +2920,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unnormalized_mark_law_is_refused() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let law = Law(Box::new(|_: &ModelState| Ok(vec![PredictedEvent {
             rate: 1.0, marks: vec![mark(0.9, vec![Change::EconomicBbo(Some([101, 102]))], true)],
         }])));
@@ -3013,7 +3004,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unreported_effect_triggers_no_early_reaction() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut effected = base();
         let key = OrderKey { id: 3, generation: 1 };
         effected.core.pending[0] = Some(joint_fill::PendingCommand {

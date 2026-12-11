@@ -389,7 +389,7 @@ pub(crate) struct ValueRead {
 impl PublishedValue {
     /// The published table: what decisions read and the WAL records.
     pub(crate) fn table(
-        &self, tick_atoms: i64, constraints: &super::reward::OperatingConstraints,
+        &self, tick_atoms: i64,
         condition_partition: &super::condition::ConditionPartition,
         command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
     ) -> Result<ReleasedTable> {
@@ -398,7 +398,6 @@ impl PublishedValue {
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
         let table = ReleasedTable {
             tick_atoms,
-            constraints: constraints.clone(),
             operating_end_ns: self.operating_end_ns,
             improvements: self.improvements,
             proposal_weights: self.proposal_weights,
@@ -459,8 +458,6 @@ pub struct ReleasedRowValue {
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
     pub(crate) tick_atoms: i64,
-    /// The constraint prices its rewards were scored with.
-    pub(crate) constraints: super::reward::OperatingConstraints,
     pub(crate) operating_end_ns: u64,
     pub(crate) improvements: usize,
     /// How the release's reference proposals were weighed (§5.3).
@@ -670,7 +667,6 @@ impl ReleasedTable {
         let channels = self.condition_partition.boxes.first().map_or(0, |leaf| leaf.lower.len());
         self.condition_partition.validate(channels)?;
         let n = self.rows.len();
-        self.constraints.validate()?;
         if let Some(weights) = &self.proposal_weights {
             weights.validate()?;
         }

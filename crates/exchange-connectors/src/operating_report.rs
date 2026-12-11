@@ -526,7 +526,6 @@ mod tests {
         journal::TailPolicy,
         operating_ledger::{BookingBatch, CashBooking},
         request_budget::{Limit, ManagedRequests, RequestBudget},
-        risk::CapitalAuthorization,
     };
     use serde_json::json;
 
@@ -564,7 +563,6 @@ mod tests {
                 "maintenance": []
             },
             "mandate": {
-                "capital_authorization": CapitalAuthorization::DedicatedAccountEquity,
                 "provenance": "report test",
                 "expires_ns": null, "quote_sides": null, "exit_policy": null
             },

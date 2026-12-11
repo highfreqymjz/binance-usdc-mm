@@ -22,7 +22,7 @@ use mm_core::{
             MarketMemoryInitialization, PrehistoryCut, PrehistoryInitialization,
             Model, Watermark,
         },
-        reward::{EconomicPrice, OperatingConstraints, booked_money},
+        reward::{EconomicPrice, booked_money},
         snapshot::ControlSnapshot,
     },
     joint::controller::fingerprint,
@@ -5007,7 +5007,6 @@ pub(super) struct LearnerState {
     terminal_disposal: Option<TerminalDisposalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_zero_time_observation: Option<ZeroTimeObservation>,
-    constraints: Option<OperatingConstraints>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
 }
@@ -5270,14 +5269,7 @@ impl LearnerState {
         }
         self.previous = Some((sequence, hash));
         self.statistics.observe(before, after, event);
-        if let Some(authorization) = authorization {
-            self.constraints = match authorization.constraints() {
-                Ok(constraints) => Some(constraints),
-                Err(reason) => {
-                    self.last_refusal = Some(reason);
-                    None
-                }
-            };
+        if authorization.is_some() {
             if let Err(reason) = self.windows.observe(before, after, event, money_scale) {
                 self.windows.interrupt();
                 self.last_refusal = Some(reason);
@@ -6058,7 +6050,6 @@ impl ControlSolver {
                     let now_ns = state.clock_ns;
                     reference.active_model_sha256() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
-                        && current.constraints.as_ref() == Some(&reference.constraints)
                         && !reference.renewal_due(now_ns)
                         && reference.covers(now_ns)
                         && state.check_control_applicability(m, reference, now_ns).is_ok()
@@ -6083,8 +6074,6 @@ impl ControlSolver {
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
                     funding,
-                    constraints: current.constraints.clone()
-                        .ok_or_else(|| "operating constraint prices have no committed evidence".to_string()),
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                 };
                 let (continuation, solve, refresh) = state.local_continuation_from_facts(
@@ -6140,14 +6129,13 @@ impl ControlSolver {
                     sequence: *seq,
                     chain_sha256: mm_core::journal::hex(hash),
                 };
-                if let Some(constraints) = current.constraints.clone() {
+                {
                     let evidence_until_ns = m.expires_ns
                         .min(continuation.valid_until_ns)
                         .min(continuation.operating_end_ns);
                     let incumbent_usable = last_snapshot.is_some_and(|previous| {
                         previous.active_model_sha256() == sha.as_str()
                             && previous.authorization_sha256 == authorization_sha256
-                            && previous.constraints == constraints
                             && previous.active_continuation().matches_solve_inputs(continuation)
                             && previous.covers(now_ns)
                             && previous.active_valid_until_ns() <= evidence_until_ns
@@ -6167,7 +6155,7 @@ impl ControlSolver {
                     let (next, refusal) = mm_core::control::snapshot::next_publication(
                         snapshot.take(), incumbent_usable, renewal_due,
                         || if m.evidence_covered_by(&evidence_through) {
-                            state.control_snapshot(m, Arc::clone(continuation), constraints.clone(), evidence_through.clone())
+                            state.control_snapshot(m, Arc::clone(continuation), evidence_through.clone())
                         } else {
                             Err("Unknown: the local operating evidence cut does not cover the model evidence".into())
                         },
@@ -6201,9 +6189,6 @@ impl ControlSolver {
                     if !m.evidence_covered_by(&evidence_through) {
                         current.last_refusal = Some("Unknown: the local operating evidence cut does not cover the model evidence".into());
                     }
-                } else {
-                    snapshot = None;
-                    current.last_refusal = Some("Unknown: operating constraint prices have no committed evidence".into());
                 }
             } else if !serving {
                 snapshot = None;
