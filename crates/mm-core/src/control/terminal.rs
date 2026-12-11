@@ -9,20 +9,25 @@ use super::{
 };
 
 use crate::{contracts::Contract, joint::control::Action};
+use serde::Serialize;
 
 /// The venue position is flat and no unresolved command can create
 /// inventory. Receipts and reports remain operational obligations, but
 /// their already executed economics are in the state's wealth.
 pub(super) fn wealth_is_final(state: &State) -> bool {
-    state.inventory == 0
-        && state.orders.iter().all(Option::is_none)
-        && state.deferred.iter().all(|waiting| {
-            waiting.is_none_or(|waiting| waiting.command.kind == CommandKind::Cancel)
+    state.inventory == 0 && !has_opening_obligation(state)
+}
+
+fn has_opening_obligation(state: &State) -> bool {
+    state.orders.iter().any(Option::is_some)
+        || state.deferred.iter().any(|waiting| {
+            waiting.is_some_and(|waiting| waiting.command.kind != CommandKind::Cancel)
         })
-        && state.pending.iter().zip(&state.awaiting_receipt).all(|(pending, receipt)| {
-            pending.is_none_or(|command| command.kind == CommandKind::Cancel || receipt.is_some())
+        || state.pending.iter().zip(&state.awaiting_receipt).any(|(pending, receipt)| {
+            receipt.is_none() && pending.is_some_and(|command| command.kind != CommandKind::Cancel)
         })
 }
+
 /// One zero-continuation row per calendar phase. At entry the event
 /// reward has already used the path's actual wealth. The unit coordinate
 /// here represents every positive wealth with an identical zero continuation.
@@ -57,11 +62,9 @@ pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
     }
 }
 
-use serde::Serialize;
-
-/// At the valuation cutoff, price the remaining position against a fully
-/// covered executable touch. This marks the residual liability at that
-/// instant; the actual protective order still follows its execution clock.
+/// At the valuation cutoff, price the remaining position against an
+/// executable touch or sweep covering the full quantity. This marks the
+/// residual liability at that instant. Actual execution follows its clock.
 pub(super) fn covered_closeout(
     state: &ModelState, contract: &Contract, economics: &super::kernel::generator::RowEconomics<'_>,
     cutoff_ns: u64, sweep: Option<&super::model::DisposalDepthLaw>,
@@ -72,9 +75,7 @@ pub(super) fn covered_closeout(
     if wealth_is_final(core) {
         return Ok(Some(Interval::point(0.0)));
     }
-    if core.inventory == 0 || core.orders.iter().any(Option::is_some)
-        || core.pending.iter().any(Option::is_some) || core.deferred.iter().any(Option::is_some)
-        || core.unreported.iter().any(Option::is_some)
+    if core.inventory == 0 || has_opening_obligation(core)
         || !contract.fee_schedule.as_ref().is_some_and(|fees| fees.usable_at(cutoff_ns / 1_000_000))
     {
         return Ok(None);
@@ -96,6 +97,14 @@ pub(super) fn covered_closeout(
         }
         (request.price_ticks != 0).then_some(request.price_ticks)
     } else {
+        // A new reduction must still be eligible under the observable
+        // disposal policy. Administrative obligations can coexist with a
+        // reduction already in flight, but may still block a new send.
+        if core.pending.iter().any(Option::is_some) || core.deferred.iter().any(Option::is_some)
+            || core.unreported.iter().any(Option::is_some)
+        {
+            return Ok(None);
+        }
         match disposal_action(contract, core.inventory, core.economic_bbo_atoms)? {
             DisposalAction::TouchLimit { lots: covered, price_ticks, .. } if covered == lots => Some(price_ticks),
             DisposalAction::Market { lots: covered, .. } if covered == lots => None,

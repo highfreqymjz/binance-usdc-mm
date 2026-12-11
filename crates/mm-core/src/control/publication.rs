@@ -1187,14 +1187,19 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
         for (row, leaf) in representatives.leaves.iter().enumerate() {
             let Some(state) = leaf.point.filter(|state| state.funding_cursor == funding_cursor) else { continue };
             work.charge(1)?;
-            if let Some(value) = super::terminal::covered_closeout(
+            let refusals = work.refusals();
+            let value = match super::terminal::covered_closeout(
                 &state, inputs.contract, inputs.disposal_economics, inputs.cutoff_ns, inputs.law.disposal_depth(), work,
-            )? {
-                terminal.values[row] = value.midpoint();
-                terminal.available[row] = true;
-                let distance = value.sub(Interval::point(terminal.values[row]))?;
-                terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
-            }
+            ) {
+                Ok(Some(value)) => value,
+                Ok(None) => continue,
+                Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refusals) => continue,
+                Err(reason) => return Err(reason),
+            };
+            terminal.values[row] = value.midpoint();
+            terminal.available[row] = true;
+            let distance = value.sub(Interval::point(terminal.values[row]))?;
+            terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
         }
         let reward = reward_half(&rows, &terminal.available).term(0.0);
         (terminal, reward)
