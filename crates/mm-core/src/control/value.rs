@@ -562,6 +562,9 @@ pub(super) struct Available {
 
 pub(super) fn available(rows: &JointRows, terminal_available: Option<&[bool]>) -> Result<Available> {
     let n = rows.len();
+    if terminal_available.is_some_and(|mask| mask.len() != n) {
+        return Err("terminal availability vector does not match generator rows".into());
+    }
     // Reverse reachability from every row that is not built.
     let mut predecessors = vec![Vec::new(); n];
     for i in 0..n {
