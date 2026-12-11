@@ -629,9 +629,6 @@ impl WsWriter {
             match handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     drop(limit);
-                    // The moment the write leaves for its socket is a fact
-                    // of the command (`Event::Sent`), committed by `poll`.
-                    sent_ns.store(final_now, Ordering::Release);
                     let write = crate::network::command::CommandWrite {
                         command_id: self.command_id,
                         attempt: self.attempt.ok_or("ws-fapi write without its Attempt")?,
@@ -639,10 +636,25 @@ impl WsWriter {
                         params: std::mem::take(&mut self.params),
                         deadline_ns: limit_deadline,
                     };
-                    let sent = self.commands.send(write);
+                    let sent = self.commands.send_validated(write, &mut || {
+                        let handoff_now = self.clock.now_ns()?;
+                        let handoff_sample = self.clock.fencing_sample()?;
+                        if !final_window(
+                            self.before, self.maximum_admission_ns, self.timeout_ns, limit_deadline,
+                            handoff_now, &final_sample, &handoff_sample, &guard.lease, protector_deadline,
+                        ) {
+                            return Err("asynchronous socket handoff window expired".into());
+                        }
+                        Ok(())
+                    });
                     guard.finish();
                     match sent {
                         Ok(request) => {
+                            // The command channel stamps the actual frame
+                            // handoff, after signing and encoding. Persist
+                            // that timestamp rather than the earlier permit
+                            // check time.
+                            sent_ns.store(request.sent_ns, Ordering::Release);
                             self.sent = Some(request);
                             Ok(())
                         }
@@ -1123,7 +1135,6 @@ impl AsyncDispatch {
         if sent_ns == 0 {
             return Ok(());
         }
-        self.sent_recorded = true;
         // The writer's clock is the service clock the attempt was stamped
         // with; a handoff that does not follow that attempt is reported
         // and left out, not made a fault of the order path.
@@ -1131,10 +1142,12 @@ impl AsyncDispatch {
             intent.sent_ns.is_none() && intent.attempted_ns.is_some_and(|attempted| attempted <= sent_ns)
         });
         if !follows {
+            self.sent_recorded = true;
             eprintln!("command {}: socket handoff at {sent_ns} ns does not follow its attempt; not recorded", self.id);
             return Ok(());
         }
         engine.apply(Event::Sent { command_id: self.id, sent_ns })?;
+        self.sent_recorded = true;
         Ok(())
     }
     pub(crate) fn is_cancel(&self) -> bool {
@@ -1201,6 +1214,9 @@ impl AsyncDispatch {
                 writer.take(&self.handoff, self.completion_deadline).ok_or(std::sync::mpsc::TryRecvError::Empty)
             }
         };
+        // Inline dispatch can publish its handoff during this poll. Record
+        // it before applying an immediately available venue response.
+        self.record_sent(engine)?;
         let result = match polled {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => {

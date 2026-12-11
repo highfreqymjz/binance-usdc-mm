@@ -15,44 +15,19 @@
 //! commands and their executions keep their real lifecycle; nothing is
 //! cleared without its event.
 //!
-//! Settled states (flat, no order, no command) have zero remaining value:
-//! wealth already booked is not charged again. Protection keeps its own
-//! authority past T_g, so an unsettled state continues the same disposal
-//! until settled: on the disposal subgraph with settled boundary 0,
-//!
-//!   −L_C G = b_C,
-//!
-//! solved by the uniformized Neumann series G = Σ_n P^n b/Λ (P = I + L/Λ
-//! restricted to the unsettled states, sub-stochastic). Transience is
-//! proved, not assumed: with s_n = P^n 1 the survival of the uniformized
-//! chain, once ρ = max s_N < 1, ‖P^j‖∞ ≤ ρ^⌊j/N⌋ and Σ_j ‖P^j‖∞ ≤ N/(1−ρ),
-//! so the tail after K terms is at most ‖P^K b/Λ‖∞ N/(1−ρ) and the reward
-//! enclosure and rounding are carried by the same factor. A state whose row
-//! is missing, or that reaches one, has no value. A calendar change after
-//! T_g that the solve does not model (`after_cutoff`) is bounded by the
-//! probability the disposal is still unsettled at that time, from the same
-//! survival sequence, times its largest jump value.
-//!
-//! The span error of G is twice its sup error; `value::evaluate` carries it
-//! back from T_g to T and, after the switch, through the ordinary segment.
+//! At T_g, a terminal row needs a net-wealth closeout certificate from
+//! `terminal::covered_closeout`. A settled wealth state has zero remaining
+//! growth. Uncertified obligations keep their value unavailable.
 
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
-    ClassKey, JointRows, ModelState, Observable, ReactivePolicy, Representatives, RowStatus,
+    ModelState, Observable, ReactivePolicy, Representatives,
 };
 use super::kernel::joint_fill::{Change, CommandKind, PendingCommand, RequestedOrder};
-use super::reward::{OperatingConstraints, REQUESTS, ValueVector};
-use super::value::{CalendarJump, poisson_pmf};
+use super::value::CalendarJump;
 use crate::Result;
 use crate::joint::control::OrderKey;
-
-const EPS: f64 = f64::EPSILON;
-
-fn gamma(terms: usize) -> f64 {
-    let n = terms as f64 * EPS;
-    n / (1.0 - n)
-}
 
 /// Model command identities of the disposal's commands. They live only in
 /// model states (never sent: the Trader's real commands carry Core
@@ -202,17 +177,8 @@ impl super::reference::SizeRule for VenueSizes<'_> {
     }
 }
 
-/// A class whose remaining value is zero: flat, no order, no command.
-pub(crate) fn settled(class: &ClassKey) -> bool {
-    class.inventory == 0 && class.duties.iter().all(|duty| {
-        !duty.working && duty.in_flight.is_none() && duty.effect_known.is_none() && duty.waiting.is_none()
-            && !duty.unreported
-    })
-}
-
 /// The switch at T: every ordinary row's canonical state takes the
-/// disposal reaction (its requests scored once, here, for a state without
-/// wealth) and lands on the disposal row of the continuation state it
+/// disposal reaction and lands on the disposal row of the continuation state it
 /// reaches. A wealth state that has not crossed every ordinary Funding
 /// boundary (`funding_cursor`) cannot enter the disposal strip: its row has
 /// no successor (it is unavailable at the jump). `add_points` first
@@ -222,13 +188,13 @@ pub(crate) struct Switch {
     /// Per ordinary row: the disposal state its reaction reaches, if it
     /// enters the strip.
     points: Vec<Option<ModelState>>,
-    /// Per ordinary row: the scored reward of the reaction's requests.
+    /// Per ordinary row: the switch's immediate log-wealth increment.
     pub reward: Vec<Interval>,
 }
 
 impl Switch {
     pub(crate) fn new(
-        ordinary: &Representatives, policy: &dyn ReactivePolicy, constraints: &OperatingConstraints,
+        ordinary: &Representatives, policy: &dyn ReactivePolicy,
         funding_cursor: usize, work: &mut dyn SolverWork,
     ) -> Result<Self> {
         reserve_solver_items::<(Option<ModelState>, Interval)>(work, ordinary.len())?;
@@ -237,23 +203,22 @@ impl Switch {
         for node in &ordinary.nodes {
             work.charge(1)?;
             let state = node.state;
-            if state.wealth.is_some() && state.funding_cursor != funding_cursor {
+            if state.wealth.is_none() {
+                points.push(None);
+                reward.push(Interval::point(0.0));
+                continue;
+            }
+            if state.funding_cursor != funding_cursor {
                 points.push(None);
                 reward.push(Interval::point(0.0));
                 continue;
             }
             let mut next = state;
-            let mut requests = 0u32;
             for change in policy.react(&Observable::of(&state))? {
-                if matches!(change, Change::Send { .. }) {
-                    requests += 1;
-                }
                 next.core.apply_change([0; 2], change)?;
             }
-            let mut value = ValueVector::zero();
-            value.resources[REQUESTS] = Interval::point(f64::from(requests));
             points.push(Some(policy.continuation_state(next.without_transient())));
-            reward.push(if state.wealth.is_none() { constraints.score(&value)? } else { Interval::point(0.0) });
+            reward.push(Interval::point(0.0));
         }
         Ok(Self { points, reward })
     }
@@ -286,225 +251,8 @@ impl Switch {
     }
 }
 
-/// A calendar change after T_g the disposal solve does not model: the
-/// seconds from T_g to it and the largest absolute value it can add to an
-/// unsettled state (e.g. the Regular Funding cash of the largest position
-/// at the largest rate).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AfterCutoff {
-    pub seconds: f64,
-    pub largest_value: f64,
-}
-
-/// G of the continued disposal: absolute values (settled rows 0), their
-/// availability, and the span bound on their error.
-#[derive(Clone, Debug)]
-pub(crate) struct SettlementValue {
-    pub values: Vec<f64>,
-    pub available: Vec<bool>,
-    pub span_error: f64,
-    /// N and ρ of the transience proof.
-    pub block: usize,
-    pub contraction: f64,
-}
-
-/// Solve −L_C G = b_C on the disposal rows with settled rows as the zero
-/// boundary (module doc). `settled_rows[i]` marks the boundary rows.
-pub(crate) fn settle_until_flat(
-    rows: &JointRows, settled_rows: &[bool], budget: f64, after_cutoff: Option<AfterCutoff>,
-    work: &mut dyn SolverWork,
-) -> Result<SettlementValue> {
-    let n = rows.len();
-    if settled_rows.len() != n || !(budget.is_finite() && budget > 0.0) {
-        return Err("disposal settlement shape".into());
-    }
-    rows.validate()?;
-    // Availability: a built row whose successors all have values.
-    let mut available: Vec<bool> = (0..n).map(|i| {
-        settled_rows[i] || (rows.status[i] == RowStatus::Built
-            && rows.reward[i].lower.is_finite() && rows.reward[i].upper.is_finite())
-    }).collect();
-    loop {
-        let mut changed = false;
-        for i in 0..n {
-            if available[i] && !settled_rows[i]
-                && rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j])
-            {
-                available[i] = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    // A row that cannot reach a settled row never settles: it, and every
-    // row that can reach it, has no value (the transience proof below
-    // then holds on what remains).
-    let mut reaches = settled_rows.to_vec();
-    loop {
-        let mut changed = false;
-        for i in 0..n {
-            if !reaches[i] && available[i]
-                && rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| reaches[j])
-            {
-                reaches[i] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    for i in 0..n {
-        available[i] &= reaches[i];
-    }
-    loop {
-        let mut changed = false;
-        for i in 0..n {
-            if available[i] && !settled_rows[i]
-                && rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j])
-            {
-                available[i] = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let transient: Vec<usize> = (0..n).filter(|&i| available[i] && !settled_rows[i]).collect();
-    let mut values = vec![f64::NAN; n];
-    for i in 0..n {
-        if settled_rows[i] {
-            values[i] = 0.0;
-        }
-    }
-    if transient.is_empty() {
-        return Ok(SettlementValue { values, available, span_error: 0.0, block: 0, contraction: 0.0 });
-    }
-    let departure = transient.iter().map(|&i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
-    if !(departure > 0.0 && departure.is_finite()) {
-        // An unsettled state with no event never settles.
-        return Err("Unknown: an unsettled disposal state has no event toward settlement".into());
-    }
-    let lambda = departure;
-    reserve_solver_items::<f64>(work, 6 * n)?;
-    // P x on the unsettled rows; settled successors contribute 0.
-    let apply = |x: &[f64], out: &mut [f64], round_up: bool| -> f64 {
-        let mut largest_error = 0.0_f64;
-        for &i in &transient {
-            let (start, end) = (rows.row_start[i], rows.row_start[i + 1]);
-            let stay = 1.0 + rows.diagonal[i] / lambda;
-            let mut sum = stay * x[i];
-            let mut magnitude = (stay * x[i]).abs();
-            for k in start..end {
-                let j = rows.column[k];
-                if !settled_rows[j] {
-                    let term = rows.rate[k] / lambda * x[j];
-                    sum += term;
-                    magnitude += term.abs();
-                }
-            }
-            let error = gamma(2 * (end - start) + 4) * magnitude;
-            out[i] = if round_up { sum + error } else { sum };
-            largest_error = largest_error.max(error);
-        }
-        largest_error
-    };
-    let sup = |x: &[f64]| transient.iter().map(|&i| x[i].abs()).fold(0.0_f64, f64::max);
-    // Transience: survival s_n = P^n 1 (rounded upward) until max s_N < 1.
-    let mut survival = vec![0.0; n];
-    for &i in &transient {
-        survival[i] = 1.0;
-    }
-    let mut scratch = vec![0.0; n];
-    let mut survival_max = vec![1.0_f64];
-    let (block, contraction) = loop {
-        work.charge(rows.column.len() + n)?;
-        apply(&survival, &mut scratch, true);
-        std::mem::swap(&mut survival, &mut scratch);
-        let largest = sup(&survival).min(1.0);
-        survival_max.push(largest);
-        if largest < 1.0 - 1e-12 {
-            break (survival_max.len() - 1, largest);
-        }
-    };
-    let factor = block as f64 / (1.0 - contraction);
-    // Neumann series of b/Λ with the reward midpoints.
-    let mut term = vec![0.0; n];
-    let mut reward_half = 0.0_f64;
-    for &i in &transient {
-        term[i] = rows.reward[i].midpoint() / lambda;
-        reward_half = reward_half.max(rows.reward[i].width() / 2.0 / lambda);
-    }
-    let mut total = vec![0.0; n];
-    let mut rounding = 0.0_f64;
-    let tail = loop {
-        for &i in &transient {
-            total[i] += term[i];
-            rounding += gamma(1) * total[i].abs();
-        }
-        // The budget bounds the truncation and rounding; the reward
-        // enclosure is the model's own and is carried in the error.
-        let tail = sup(&term) * factor;
-        if 2.0 * (tail + rounding * factor) <= budget {
-            break tail;
-        }
-        if 2.0 * rounding * factor > budget {
-            return Err(format!(
-                "Unknown: the disposal rounding ({:.3e}) exceeds the numerical budget",
-                2.0 * rounding * factor
-            ));
-        }
-        work.charge(rows.column.len() + n)?;
-        let error = apply(&term, &mut scratch, false);
-        rounding += error;
-        std::mem::swap(&mut term, &mut scratch);
-    };
-    for &i in &transient {
-        values[i] = total[i];
-    }
-    let mut sup_error = tail + (reward_half + rounding) * factor;
-    if let Some(after) = after_cutoff {
-        if !(after.seconds.is_finite() && after.seconds >= 0.0 && after.largest_value.is_finite()) {
-            return Err("invalid calendar change after the disposal cutoff".into());
-        }
-        // P(unsettled at Δ) ≤ Σ_n Pois(ΛΔ; n) ‖P^n‖∞.
-        let mean = lambda * after.seconds;
-        let norm = |n: usize| -> f64 {
-            if n < survival_max.len() {
-                survival_max[n]
-            } else {
-                contraction.powi(i32::try_from(n / block).unwrap_or(i32::MAX))
-            }
-        };
-        let mut probability = 0.0;
-        let mut mass = 0.0;
-        let mut k = 0u64;
-        loop {
-            let (pmf, pmf_error) = poisson_pmf(k, mean);
-            probability += (pmf + pmf_error) * norm(k as usize);
-            mass += pmf - pmf_error;
-            k += 1;
-            work.charge(1)?;
-            // Remaining Poisson mass, beyond its mean, at most 1 − mass and
-            // weighted by a non-increasing norm.
-            if k as f64 > mean && (1.0 - mass).max(0.0) * norm(k as usize) <= 1e-3 * budget / after.largest_value.abs().max(1e-300) {
-                probability += (1.0 - mass).max(0.0) * norm(k as usize);
-                break;
-            }
-        }
-        sup_error += probability.min(1.0) * after.largest_value.abs();
-    }
-    Ok(SettlementValue {
-        values, available, span_error: 2.0 * sup_error * (1.0 + 4.0 * EPS), block, contraction,
-    })
-}
-
-/// A Regular Funding settlement as a calendar jump of one segment: each
-/// row's scored cash −u·q·M·f at its canonical state; the state is
-/// unchanged (each row succeeds to itself). A model state's Mark may be the
+/// Regular Funding cash −u·q·M·f at a canonical state.
+/// A model state's Mark may be the
 /// forward law's half-atom ceiling of the true one
 /// (`mark_risk::quantized_basis`): the cash encloses M over the half atom
 /// below it, the reward enclosure carrying that error.
@@ -536,31 +284,26 @@ pub(crate) fn funded_calendar_successor(
 
 /// The Funding jump over canonical rows: each row's state receives its
 /// Funding cash; a wealth state moves to the row of its funded successor
-/// (wealth advanced, cursor past `ordinal`), a state without wealth stays
-/// on its row with the scored cash. A row holding inventory without a
+/// (wealth advanced, cursor past `ordinal`). A row without wealth or holding inventory without a
 /// Mark, outside this boundary, or whose funded successor is no row is
 /// unavailable (an infinite reward, no successor).
 pub(crate) fn funding_jump(
     states: &[ModelState], contract: &crate::contracts::Contract, rate: Interval,
-    ordinal: usize, constraints: &OperatingConstraints,
+    ordinal: usize,
 ) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
     let exact: std::collections::BTreeMap<_, _> = states.iter().enumerate()
         .filter(|(_, state)| state.wealth.is_some())
         .map(|(row, state)| (state.canonical(), row)).collect();
     let mut rewards = Vec::with_capacity(states.len());
     let mut successors = Vec::with_capacity(states.len());
-    for (row, &state) in states.iter().enumerate() {
+    for &state in states {
         let jumped = (|| -> Result<Option<(Interval, usize)>> {
             let cash = match funding_cash(&state, contract, rate) {
                 Ok(cash) => cash,
                 Err(reason) if reason.starts_with("Unknown") => return Ok(None),
                 Err(reason) => return Err(reason),
             };
-            let Some(wealth) = state.wealth else {
-                let mut value = ValueVector::zero();
-                value.profit = cash;
-                return Ok(Some((constraints.score(&value)?, row)));
-            };
+            let Some(wealth) = state.wealth else { return Ok(None) };
             let successor = match funded_calendar_successor(state, ordinal, cash) {
                 Ok(successor) => successor,
                 Err(reason) if reason.starts_with("Unknown") => return Ok(None),
@@ -587,74 +330,11 @@ pub(crate) fn funding_jump(
 mod tests {
     use super::*;
 
-    fn rows(entries: &[&[(usize, f64)]], reward: &[f64], status: Vec<RowStatus>) -> JointRows {
-        let mut rows = JointRows {
-            row_start: vec![0], column: Vec::new(), rate: Vec::new(), diagonal: Vec::new(),
-            reward: Vec::new(), components: Vec::new(), price_increment: None, stopped: Vec::new(), status,
-            tilt_response: None,
-        };
-        for (row, &value) in entries.iter().zip(reward) {
-            let mut departure = 0.0;
-            for &(column, rate) in *row {
-                rows.column.push(column);
-                rows.rate.push(rate);
-                departure += rate;
-            }
-            rows.row_start.push(rows.column.len());
-            rows.diagonal.push(-departure);
-            rows.reward.push(Interval::point(value));
-            rows.components.push(ValueVector::zero());
-        }
-        rows
-    }
 
-    /// Row 0 settled; row 1 settles at rate 2 paying −3/s; row 2 moves to
-    /// row 1 at rate 0.5 paying −1/s and returns to itself through row 3
-    /// (rate 1 each way, −2/s in row 3): G₁ = −3/2, and with
-    /// 1.5 G₂ = −1 + 0.5 G₁ + G₃ and G₃ = −2 + G₂, so G₂ = −6 + G₁ = −7.5.
-    /// A missing row 4 and row 5 reaching it have no value.
-    #[test]
-    fn settlement_value_solves_the_absorbing_equation_with_a_proved_tail() {
-        let built = || RowStatus::Built;
-        let rows = rows(
-            &[&[(1, 1.0)], &[(0, 2.0)], &[(1, 0.5), (3, 1.0)], &[(2, 1.0)], &[], &[(0, 1.0), (4, 1.0)]],
-            &[0.0, -3.0, -1.0, -2.0, 0.0, -1.0],
-            vec![built(), built(), built(), built(), RowStatus::Missing("Unknown: test".into()), built()],
-        );
-        let settled = [true, false, false, false, false, false];
-        let value = settle_until_flat(&rows, &settled, 1e-9, None, &mut usize::MAX.clone()).unwrap();
-        let g1 = -1.5;
-        // 1.5 G₂ = −1 + 0.5 G₁ + G₃, G₃ = −2 + G₂  ⇒  0.5 G₂ = −3 + 0.5 G₁.
-        let g2 = 2.0 * (-3.0 + 0.5 * g1);
-        let g3 = -2.0 + g2;
-        assert_eq!(value.available, vec![true, true, true, true, false, false]);
-        for (row, exact) in [(0, 0.0), (1, g1), (2, g2), (3, g3)] {
-            assert!((value.values[row] - exact).abs() <= value.span_error, "{row}: {} {exact}", value.values[row]);
-        }
-        assert!(value.span_error <= 1e-9 && value.contraction < 1.0);
-        // An unsettled closed class never settles: no value, not a number;
-        // a row that can fall into it has none either.
-        let trapped = super::tests::rows(
-            &[&[], &[(2, 1.0)], &[(1, 1.0)], &[(0, 1.0), (1, 1.0)], &[(0, 1.0)]],
-            &[0.0, -1.0, -1.0, -1.0, -1.0], vec![built(); 5],
-        );
-        let value = settle_until_flat(&trapped, &[true, false, false, false, false], 1e-6, None, &mut crate::control::inventory::WorkUnits::new(10_000)).unwrap();
-        assert_eq!(value.available, vec![true, false, false, false, true]);
-        assert!((value.values[4] + 1.0).abs() <= value.span_error);
-    }
 
-    /// A late calendar change adds at most P(unsettled at Δ) × its value:
-    /// for one row settling at rate 2, P = e^{−2Δ}.
-    #[test]
-    fn calendar_change_after_the_cutoff_is_bounded_by_the_unsettled_mass() {
-        let rows = rows(&[&[], &[(0, 2.0)]], &[0.0, -3.0], vec![RowStatus::Built, RowStatus::Built]);
-        let base = settle_until_flat(&rows, &[true, false], 1e-9, None, &mut usize::MAX.clone()).unwrap();
-        let late = settle_until_flat(&rows, &[true, false], 1e-6,
-            Some(AfterCutoff { seconds: 3.0, largest_value: 10.0 }), &mut usize::MAX.clone()).unwrap();
-        let added = late.span_error / 2.0 - base.span_error / 2.0;
-        assert!(added >= 10.0 * (-6.0f64).exp() * 0.999, "{added}");
-        assert!(late.span_error <= 2.0 * (1e-6 + 10.0 * (-6.0f64).exp()) * 1.01 + base.span_error, "{}", late.span_error);
-    }
+
+
+
 
     /// The disposal cancels each seen order first, then reduces exactly as
     /// Core's one rule (`terminal::disposal_action`) does at the observed

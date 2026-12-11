@@ -1012,8 +1012,8 @@ enum Outcome {
         /// `ControlSolver::take_release_refresh` after the pass: how the
         /// release in force was refreshed (reused, or why it was solved anew).
         release_refresh: Option<mm_core::engine::RefreshOutcome>,
-        /// `ControlSolver::take_release_level_law_atoms` after the pass.
-        level_law_atoms: Option<usize>,
+        /// Canonical-state measurements from the final release.
+        release_metrics: Option<mm_core::engine::ReleaseMetrics>,
     },
 }
 
@@ -1065,7 +1065,7 @@ fn work(
                     reconciliation: solver.take_reconciliation().map(|reconciliation| (generation, reconciliation)),
                     exit_depth_required: solver.take_exit_depth_required(),
                     release_refresh: solver.take_release_refresh(),
-                    level_law_atoms: solver.take_release_level_law_atoms(),
+                    release_metrics: solver.take_release_metrics(),
                 }
             }
             Job::Status => {
@@ -1142,6 +1142,8 @@ pub struct LearningStatus {
     /// `market_events::untracked_level`, about 6√(α/κ)+1 atoms each).
     pub last_level_law_atoms: Option<usize>,
     pub largest_level_law_atoms: usize,
+    /// Last final-release canonical-state and realtime value coverage counts.
+    pub release_metrics: Option<mm_core::engine::ReleaseMetrics>,
     /// The fill forecast counts of the statistics at the last pass (by
     /// cause and exact queue leaves; cumulative), with the orders whose
     /// corrected forecast stood without its tilt response.
@@ -1541,7 +1543,7 @@ impl Driver {
             }
             Outcome::Solved {
                 publication, refusal, awaits, measured,
-                touch_evaluated, unreleased_model, reconciliation, exit_depth_required, release_refresh, level_law_atoms,
+                touch_evaluated, unreleased_model, reconciliation, exit_depth_required, release_refresh, release_metrics,
             } => {
                 self.solving = false;
                 self.status.solves += 1;
@@ -1571,9 +1573,10 @@ impl Driver {
                 // on the solve's copy: the funded domain it needs comes back.
                 // The refresh of the release in force, once per pass: the
                 // lifecycle writes it into its per-solve run log record.
-                if let Some(atoms) = level_law_atoms {
-                    self.status.last_level_law_atoms = Some(atoms);
-                    self.status.largest_level_law_atoms = self.status.largest_level_law_atoms.max(atoms);
+                if let Some(metrics) = release_metrics {
+                    self.status.last_level_law_atoms = Some(metrics.level_law_atoms);
+                    self.status.largest_level_law_atoms = self.status.largest_level_law_atoms.max(metrics.level_law_atoms);
+                    self.status.release_metrics = Some(metrics);
                 }
                 if let Some(refresh) = release_refresh {
                     self.status.last_release_refresh = Some(refresh);

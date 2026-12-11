@@ -1,12 +1,10 @@
-//! The one reward of a random step (final design §8, K4):
+//! Economic ledger quantities for one event step (final design §2, §8).
 //!
-//!   r = D − μR − ν·c,
-//!   D = u q (X_H − X_t) + u Σ_j s_j f_j (X_H − p_j) − Fee + Funding,
-//!   R = Σ_j (u q_(j−))² (ΔX_j)²,
-//!
-//! with c the venue requests and the capital money·seconds the step really
-//! occupies. `ValueVector` carries (D, R, c) of one step;
-//! `OperatingConstraints::score` is the only place they are weighted.
+//! `ValueVector` carries self-financing cash/profit, risk diagnostics and
+//! resource usage. Funded economic rows score the complete wealth transition
+//! with log utility. Risk and resource coordinates remain available for
+//! diagnostics and legal-domain accounting, never as additive economic
+//! penalties.
 //!
 //! Order of events. A step is accumulated in the order its events happen:
 //! each BBO price move charges risk on the inventory immediately before
@@ -587,28 +585,13 @@ impl OperatingConstraints {
         Ok(())
     }
 
-    /// Scalar projection for forecasts and fixtures without a wealth axis.
-    /// Funded value rows use the complete log wealth transition.
-    pub fn score(&self, value: &ValueVector) -> Result<Interval> {
-        self.validate()?;
-        value.validate()?;
-        #[cfg(test)]
-        {
-            let mut score = value.profit.sub(value.running_risk.scale(self.running_risk)?)?;
-            for (component, &weight) in value.resources.into_iter().zip(&self.resources) {
-                score = score.sub(component.scale(weight)?)?;
-            }
-            Ok(score)
-        }
-        #[cfg(not(test))]
-        Ok(value.profit)
-    }
+
 }
 
 #[cfg(test)]
 mod tests {
     //! Counterexamples of #410: the X/M potential, partitioned fees, risk on
-    //! either inventory sign with a still Mark, and the one weighted reward.
+    //! either inventory sign with a still Mark, and the ledger decomposition.
     //! Test contract: tick = lot = 1 atom, money at 2 decimals, so a value of
     //! price atoms × quantity atoms is 1/100 USDC.
     use super::*;
@@ -791,26 +774,6 @@ mod tests {
         // Jump on q = 4, sell 4 (flat), jump back: only the first jump is risk.
         let (_, after_fill) = economic_quote_change(&contract, 0, Some(b), Some(a)).unwrap();
         close(long_risk.add(after_fill).unwrap(), 0.0064);
-    }
-
-    /// r = D − μR − νᵀc is the one weighting, linear in the step so that
-    /// b = b_D − μ b_R − νᵀ b_c and the sum of two steps scores as the sum.
-    #[test]
-    fn the_net_reward_is_one_linear_weighting() {
-        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.001, 2e-6] };
-        let step = |profit: f64, risk: f64, requests: f64, capital: f64| ValueVector {
-            profit: Interval::point(profit),
-            running_risk: Interval::point(risk),
-            resources: [Interval::point(requests), Interval::point(capital)],
-        };
-        let a = step(0.27, 0.0064, 1.0, 1000.0);
-        let b = step(-0.05, 0.01, 2.0, 0.0);
-        close(constraints.score(&a).unwrap(), 0.27 - 0.0032 - 0.001 - 0.002);
-        let sum = constraints.score(&a.add(&b).unwrap()).unwrap();
-        close(sum, constraints.score(&a).unwrap().lower + constraints.score(&b).unwrap().lower);
-        let bad = OperatingConstraints { running_risk: -1.0, resources: vec![0.0, 0.0] };
-        assert!(bad.score(&a).is_err());
-        assert!(OperatingConstraints { running_risk: 0.0, resources: vec![0.0] }.validate().is_err());
     }
 
     /// One venue millisecond with BBO jumps and fills of unidentified

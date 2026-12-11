@@ -5648,16 +5648,14 @@ pub(super) struct ControlSolver {
     /// How the last solve refreshed the release in force (§6.2), for the
     /// host's run log (`take_release_refresh`).
     release_refresh: Option<mm_core::engine::RefreshOutcome>,
-    /// The most atoms a deep installation's level law took in the last
-    /// solved release (`ReleaseSolve::level_law_atoms`), for the run log.
-    release_level_law_atoms: Option<usize>,
+    /// Final release state-space, coverage, sparse size and resident bytes.
+    release_metrics: Option<mm_core::engine::ReleaseMetrics>,
 }
 
 impl ControlSolver {
-    /// The most atoms a deep installation's level law took in the last
-    /// solved release, once, for the host's run log.
-    pub(super) fn take_release_level_law_atoms(&mut self) -> Option<usize> {
-        self.release_level_law_atoms.take()
+    /// Measurements from the final canonical release, once, for host status.
+    pub(super) fn take_release_metrics(&mut self) -> Option<mm_core::engine::ReleaseMetrics> {
+        self.release_metrics.take()
     }
 
     /// How the last solve refreshed the release in force (reused, or why
@@ -6147,7 +6145,7 @@ impl ControlSolver {
             let (continuation, fresh_solve) = match continuation {
                 Ok(Some((continuation, solve, refresh))) => {
                     self.release_refresh = refresh;
-                    self.release_level_law_atoms = solve.as_ref().map(|solve| solve.level_law_atoms());
+                    self.release_metrics = solve.as_ref().map(|solve| solve.metrics());
                     (Ok(Some(continuation)), solve)
                 }
                 Ok(None) => (Ok(None), None),

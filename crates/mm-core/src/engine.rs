@@ -161,29 +161,56 @@ pub struct WalCommit {
     pub wal_bytes: u64,
 }
 
-/// What a release solve keeps for the evidence-driven refresh of §6.2:
-/// the solved value (`publication::PublishedValue`, rows and value bands,
-/// kept as solved, never recomputed) and the condition partition it was
-/// solved on. Held by the Learner beside the snapshot that publishes it;
-/// its memory is resident while it is held (`PublishedValue` rows).
+/// Measurements retained from a completed canonical value solve.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct ReleaseMetrics {
+    pub canonical_states: usize,
+    pub wealth_intervals: usize,
+    pub generator_nonzeros: usize,
+    pub representation_bytes: u64,
+    pub table_bytes: u64,
+    pub currently_covered_states: usize,
+    pub level_law_atoms: usize,
+}
+
 #[derive(Clone)]
 pub struct ReleaseSolve {
-    pub(crate) published: Arc<crate::control::publication::PublishedValue>,
-    pub(crate) partition: crate::control::condition::ConditionPartition,
-    /// The solver work the whole solve took (every refinement round and
-    /// the final solve, `SolverWork::remaining` before less after): what a
-    /// refresh of it may cost at most.
-    pub(crate) solve_work: usize,
     /// The most atoms a deep installation's level law took in the solve's
     /// passes (`market_events::untracked_level`; 1 for followed levels, 0
     /// without an installation): the branching scale of deep reactions.
     pub(crate) level_law_atoms: usize,
+    /// Canonical generator size of the final published release.
+    pub(crate) canonical_states: usize,
+    pub(crate) wealth_intervals: usize,
+    pub(crate) generator_nonzeros: usize,
+    pub(crate) representation_bytes: u64,
+    pub(crate) table_bytes: u64,
+    pub(crate) currently_covered_states: usize,
 }
 
 impl ReleaseSolve {
     /// `level_law_atoms`, for the run log.
     pub fn level_law_atoms(&self) -> usize {
         self.level_law_atoms
+    }
+
+    pub fn canonical_states(&self) -> usize { self.canonical_states }
+    pub fn wealth_intervals(&self) -> usize { self.wealth_intervals }
+    pub fn generator_nonzeros(&self) -> usize { self.generator_nonzeros }
+    pub fn representation_bytes(&self) -> u64 { self.representation_bytes }
+    pub fn table_bytes(&self) -> u64 { self.table_bytes }
+    pub fn currently_covered_states(&self) -> usize { self.currently_covered_states }
+
+    pub fn metrics(&self) -> ReleaseMetrics {
+        ReleaseMetrics {
+            canonical_states: self.canonical_states,
+            wealth_intervals: self.wealth_intervals,
+            generator_nonzeros: self.generator_nonzeros,
+            representation_bytes: self.representation_bytes,
+            table_bytes: self.table_bytes,
+            currently_covered_states: self.currently_covered_states,
+            level_law_atoms: self.level_law_atoms,
+        }
     }
 }
 
@@ -201,58 +228,6 @@ pub enum RefreshOutcome {
     Unbounded,
     /// The refresh would cost more than the solve it refreshes: solved anew.
     Capped,
-}
-
-/// A refresh's share of a pass's solver work (`State::release_from_facts`):
-/// charged to the pass and capped at `left` units.
-struct CappedWork<'a> {
-    inner: &'a mut dyn crate::control::inventory::SolverWork,
-    left: usize,
-    /// Refusals this share gave itself (its cap, an allocation in it),
-    /// apart from the pass's.
-    refused: crate::control::inventory::Refusals,
-}
-
-impl crate::control::inventory::SolverWork for CappedWork<'_> {
-    fn remaining(&self) -> usize {
-        self.left.min(self.inner.remaining())
-    }
-    fn charge(&mut self, amount: usize) -> Result<()> {
-        let Some(left) = self.left.checked_sub(amount) else {
-            self.refuse(crate::control::inventory::ResourceRefusal::Work);
-            return Err("solver resource exhausted: the refresh would cost more than the solve it refreshes".into());
-        };
-        self.left = left;
-        self.inner.charge(amount)
-    }
-    fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
-        self.inner.reserve(additional_bytes)
-    }
-    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
-        self.inner.reserve_memory(additional_bytes)
-    }
-    fn time_left(&self) -> Option<std::time::Duration> {
-        self.inner.time_left()
-    }
-    /// The share's own refusals and the pass's together; the last cause
-    /// is the share's own when the share refused last (its cap is checked
-    /// before the pass is charged).
-    fn refusals(&self) -> crate::control::inventory::Refusals {
-        let inner = self.inner.refusals();
-        crate::control::inventory::Refusals {
-            count: self.refused.count.saturating_add(inner.count),
-            handled: self.refused.handled.saturating_add(inner.handled),
-            last: self.refused.last.or(inner.last),
-        }
-    }
-    fn refuse(&mut self, refusal: crate::control::inventory::ResourceRefusal) {
-        self.refused.count = self.refused.count.saturating_add(1);
-        self.refused.last = Some(refusal);
-    }
-    fn recovered(&mut self) {
-        self.refused.handled = self.refused.count;
-        self.inner.recovered();
-    }
 }
 
 /// The release in force, offered to the next solve for reuse (§6.2): the
@@ -3183,22 +3158,15 @@ impl State {
 
     /// The one value release (#407 A2) at this cut: the frozen model's
     /// event law (`ProductionLaw::from_model`), the decision exposure of
-    /// every legal plan at the cut (`decide::exposure`), the ordinary
+    /// every legal plan at the cut (`decide::release_exposure`), the ordinary
     /// economics (official maker schedule) and the disposal's (official
     /// taker schedule for its reduce-only reductions), the Funding
-    /// calendar through T_g at its conditional mean rates, and the bound of
-    /// the first settlement after T_g at the venue's rate bounds. Solved at
+    /// calendar through T_g at its supported rates, and the net-wealth
+    /// terminal closeout certificate. Solved at
     /// the finest span budget the resources reach (`publication::refine`).
     ///
-    /// Evidence-driven refresh (§6.2): with the release in force
-    /// (`incumbent`), the new law's inputs are built on its partition and
-    /// its solve bounds how far the new frozen model moves the values
-    /// (`PublishedValue::refresh_evidence`) and every legal candidate's B,
-    /// published against new (`decide::refresh_candidates`); when both
-    /// bound it and no candidate's sign or ranking may change
-    /// (`RefreshEvidence::may_change` false), the published table and its
-    /// solve are reused, unrecomputed. Anything not bounded (None, an
-    /// error) solves anew.
+    /// Wealth-coordinate reuse requires a certified bound on the changed
+    /// successors. Until such a certificate is available, solve anew.
     #[allow(clippy::too_many_arguments)]
     fn release_from_facts(
         &self, model: &Model, mark: &crate::control::mark_risk::OfficialMarkRiskEvidence,
@@ -3235,8 +3203,8 @@ impl State {
         // measured under it (final design §12), and the disposal's taker
         // schedule (`RowEconomics::ordinary` / `disposal`). The schedule's
         // usable-until instant bounds the release's validity (A0 wiring).
-        let (economics, ordinary_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, constraints, tick, now_ns)?;
-        let (disposal_economics, disposal_until_ns) = kernel::generator::RowEconomics::disposal(contract, model, constraints, tick, now_ns)?;
+        let (economics, ordinary_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, tick, now_ns)?;
+        let (disposal_economics, disposal_until_ns) = kernel::generator::RowEconomics::disposal(contract, model, tick, now_ns)?;
         let fee_schedule_until_ns = match (ordinary_until_ns, disposal_until_ns) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -3252,28 +3220,18 @@ impl State {
                 point_rate: settlement.point_rate,
             }).collect();
         settlements.sort_by_key(|settlement| settlement.at_ns);
-        // The first settlement after T_g: at most the cash of the largest
-        // position at the venue's largest rate over the priced Mark domain.
-        let bounds = self.funding_history.as_ref().and_then(|history| history.rate_bounds(contract))
-            .ok_or("Unknown: the venue's Funding rate bounds are unavailable")?;
-        let per_lot = self.inventory_funding_cash_per_long_lot(model, bounds)?;
-        let largest_lots = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs());
-        let largest_value = per_lot.mul(Interval::from_integer(i128::from(largest_lots)))?;
-        let after_cutoff = release::AfterCutoff {
-            seconds: funding.after_disposal_earliest_ns.saturating_sub(funding.disposal_cutoff_ns) as f64 / 1e9,
-            largest_value: largest_value.lower.abs().max(largest_value.upper.abs()),
-        };
         let parameters = &model.market.parameters;
         // One release of the model on a condition partition: the law, the
         // decision exposure and the reference on those leaves, the value
         // (one build at the action resolution, or refined to the finest
-        // span the resources reach), and the decision at the cut on it.
+        // span the resources reach). Only partition comparison needs a
+        // decision at this cut.
         // The most atoms a deep installation's level law took in any solve
         // of this pass (`ProductionLaw::level_law_atoms`), for the run log.
         let level_law_atoms = std::sync::atomic::AtomicUsize::new(0);
         let solve = |partition: &crate::control::condition::ConditionPartition, finest: bool,
                      work: &mut dyn crate::control::inventory::SolverWork|
-            -> Result<(publication::ReleasedTable, decide::Selection, crate::control::condition::ConditionLeaves, publication::PublishedValue)>
+            -> Result<(publication::ReleasedTable, Option<decide::Selection>, crate::control::condition::ConditionLeaves, publication::PublishedValue)>
         {
             let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
             let events = law.as_law();
@@ -3281,14 +3239,14 @@ impl State {
             let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
             // The cut's depth domain under this law's depth queue.
             let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
-            let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
+            let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
-            let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
+            let (exposure, plans) = decide::release_exposure(&cut, &decision_law, &|_, _| Ok(()), !finest, work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
                 exposure: &exposure.points, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
-                funding: &settlements, after_cutoff: Some(after_cutoff), budget: resolution,
+                funding: &settlements, budget: resolution,
                 domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
             };
             let published = if finest {
@@ -3299,110 +3257,44 @@ impl State {
             let table = published.table(tick, constraints, partition, law.phases.clone())?;
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
-            let selection = decide::decide(&cut, &decision_law, &table, None, &|_, _| Ok(()), false, work)?;
+            let selection = plans.map(|plans| plans.score(&cut, &table, work)).transpose()?;
             level_law_atoms.fetch_max(law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             Ok((table, selection, law.chain.0.clone(), published))
         };
-        // The release in force, reused when the new law provably changes no
-        // decision and the table values every state this cut's plans reach
-        // (module doc above). Its rows stay resident through this pass.
-        let mut refresh = None;
-        if let Some(incumbent) = incumbent {
-            work.reserve_memory(usize::try_from(incumbent.solve.published.heap_bytes()).unwrap_or(usize::MAX))?;
-            // The refresh may cost at most what the whole solve it refreshes
-            // took (`ReleaseSolve::solve_work`), so a failed refresh leaves
-            // a new solve at least the rest of the pass's budget.
-            let mut refresh_work = CappedWork { inner: &mut *work, left: incumbent.solve.solve_work, refused: Default::default() };
-            let work: &mut dyn crate::control::inventory::SolverWork = &mut refresh_work;
-            let refused = work.refusals();
-            let outcome = (|| -> Result<RefreshOutcome> {
-                let partition = &incumbent.solve.partition;
-                let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
-                let events = law.as_law();
-                let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
-                let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
-                let new_law = decide::DecisionLaw {
-                    phases: &phases, condition,
-                    domain: reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain },
-                    constraints,
-                };
-                // The published law: the table's command phases on its own
-                // partition, the cut's condition under the model it was
-                // solved for.
-                let old_phases = pipeline::CommandPhases { laws: incumbent.table.command_phases.each_ref() };
-                let rates = crate::control::condition::intensities(&incumbent.model.market.parameters, &cut.memory_h, &cut.features)?;
-                let old_law = decide::DecisionLaw {
-                    phases: &old_phases,
-                    condition: incumbent.table.condition_partition.project(&rates)?,
-                    domain: reference::Domain {
-                        depth: reference::Domain::depth_at_cut(&cut, incumbent.model.execution.queue_removal.as_ref()), ..domain
-                    },
-                    constraints,
-                };
-                // Coverage: every state a legal plan of this cut reaches
-                // under the law the live decision reads the table with has
-                // an available row; a state outside them needs a new solve
-                // (which adds it as an exposure point). An enumeration the
-                // resources ended covers nothing it did not visit.
-                let exposure = decide::exposure(&cut, &old_law, &|_, _| Ok(()), work)?;
-                if exposure.ended.is_some() || !incumbent.table.covers(now_ns, &exposure.points)? {
-                    return Ok(RefreshOutcome::CoverageMiss);
-                }
-                // The refresh bounds the value change on the rows of the
-                // solve; it reads no exposure point.
-                let inputs = publication::ReleaseInputs {
-                    law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-                    exposure: &exposure.points, exposure_ended: None, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
-                    funding: &settlements, after_cutoff: Some(after_cutoff), budget: resolution,
-                    domain, depth_law: law.queue, reference: incumbent.table.reference_policy(),
-                };
-                let Some(evidence) = incumbent.solve.published.refresh_evidence(&inputs, now_ns, work)? else {
-                    return Ok(RefreshOutcome::Unbounded);
-                };
-                let Some(candidates) = decide::refresh_candidates(&cut, &old_law, &new_law, incumbent.table, &|_, _| Ok(()), work)? else {
-                    return Ok(RefreshOutcome::Unbounded);
-                };
-                Ok(if evidence.may_change(&candidates) { RefreshOutcome::MayChange } else { RefreshOutcome::Reused })
-            })();
-            // Anything but a bounded unchanged decision solves anew (never a
-            // stale table): out of its allowance, the refresh is Capped; any
-            // other refusal leaves the change Unbounded.
-            let outcome = match outcome {
-                Ok(outcome) => outcome,
-                Err(_) if work.refused_since(refused) => {
-                    work.recovered();
-                    RefreshOutcome::Capped
-                }
-                Err(_) => RefreshOutcome::Unbounded,
-            };
-            if outcome == RefreshOutcome::Reused {
-                // The reused table is copied into the new continuation.
-                work.reserve_memory(usize::try_from(incumbent.table.heap_bytes()).unwrap_or(usize::MAX))?;
-                return Ok((incumbent.table.clone(), fee_schedule_until_ns, incumbent.solve.clone(), Some(outcome)));
-            }
-            refresh = Some(outcome);
-        }
+        // A monetary refresh defect cannot certify changed wealth rows.
+        // Recompute directly without enumerating the cut for a refused reuse.
+        let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
         // §4 step 3, residual refinement (`decide::refine_condition_partition`),
         // each candidate's cost measured by wall time.
         let started = std::time::Instant::now();
-        let work_before = work.remaining();
         let (_, selection, leaves, _) = solve(&crate::control::condition::ConditionPartition::coarse(parameters.channels.len()), false, work)?;
         let partition = decide::refine_condition_partition(
-            parameters, (selection, leaves, started.elapsed()),
+            parameters, (selection.ok_or("condition comparison is missing its selection")?, leaves, started.elapsed()),
             &mut |candidate, work| {
                 let began = std::time::Instant::now();
-                let solved = solve(candidate, false, work).map(|(_, selection, leaves, _)| (selection, leaves));
+                let solved = solve(candidate, false, work).and_then(|(_, selection, leaves, _)| {
+                    Ok((selection.ok_or("condition comparison is missing its selection")?, leaves))
+                });
                 (solved, began.elapsed())
             },
             work,
         )?;
         let (table, _, _, published) = solve(&partition, true, work)?;
-        // The new solve is resident beside the one in force until the
-        // Learner replaces it.
-        work.reserve_memory(usize::try_from(published.heap_bytes()).unwrap_or(usize::MAX))?;
-        let solve_work = work_before.saturating_sub(work.remaining());
         let level_law_atoms = level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
-        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition, solve_work, level_law_atoms }, refresh))
+        let canonical_states = published.representatives.nodes.len();
+        let wealth_intervals = published.representatives.nodes.iter()
+            .filter_map(|node| node.state.wealth).collect::<std::collections::BTreeSet<_>>().len();
+        let generator_nonzeros = published.bands.iter().map(|band| band.rows.column.len())
+            .fold(0usize, usize::saturating_add);
+        let representation_bytes = published.representatives.heap_bytes();
+        let table_bytes = table.heap_bytes();
+        let currently_covered_states = table.pieces.iter()
+            .find(|piece| piece.start_ns <= now_ns && now_ns < piece.end_ns)
+            .map_or(0, |piece| piece.available.iter().filter(|available| **available).count());
+        Ok((table, fee_schedule_until_ns, ReleaseSolve {
+            level_law_atoms, canonical_states, wealth_intervals, generator_nonzeros,
+            representation_bytes, table_bytes, currently_covered_states,
+        }, refresh))
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved
@@ -4895,7 +4787,7 @@ impl State {
                 first_excluded = Some(window.0);
             }
             // A window ending after T_g is the first the release does not
-            // apply; it bounds what it can add (`AfterCutoff`).
+            // apply; it bounds what it can add at the terminal closeout.
             if window.1 > cutoff_ns {
                 after_disposal = window.0;
                 break;
@@ -5166,7 +5058,7 @@ impl State {
             return Err("Unknown: an unpriced Funding settlement may start before the operating end".into());
         }
         // The release's disposal settlements (T, T_g], earliest first, then
-        // the first it bounds without applying (`AfterCutoff`).
+        // the first it bounds without applying at the terminal closeout.
         for priced in scope.disposal.iter().rev() {
             if priced.settlement_ms != settlement_ms
                 || settlement_window.0 < priced.earliest_ns || settlement_window.1 > priced.latest_ns

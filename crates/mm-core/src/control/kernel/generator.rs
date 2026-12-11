@@ -11,9 +11,10 @@
 //!   L_ij = Σ_{e,m} λ_e(z_i) p(m|z_i,e) 1{z'_π = z_j},  i ≠ j,
 //!   L_ii = −Σ_{j≠i} L_ij,   b_i = Σ λ p g + running,
 //!
-//! g the scored net reward of the event (X move of the pre-jump inventory
-//! with its risk, Maker executions against X at the venue fee, requests),
-//! running the scored capital time. A real self-loop (a successor equal to
+//! Funded rows use g = ln(1 + ΔW/W) for the complete self-financing
+//! event. Risk, request counts and capital time remain ledger diagnostics.
+//! Statistical counting rows carry cash and fill functionals.
+//! A real self-loop (a successor equal to
 //! its state) keeps its reward and price increment; the generator has no
 //! virtual self-loops. A row whose event law or successor cannot be read is
 //! marked Missing, never filled with zeros or a self-loop; rows the
@@ -30,14 +31,23 @@ use super::joint_fill::{self, Change, EventPricing, State};
 use crate::Result;
 use crate::control::inventory::{SolverWork, reserve_solver_items};
 use crate::control::interval::Interval;
-use crate::control::reward::{CAPITAL_SECONDS, EconomicPrice, OperatingConstraints, REQUESTS, ValueVector};
+use crate::control::reward::{CAPITAL_SECONDS, EconomicPrice, REQUESTS, ValueVector};
+#[cfg(test)]
+use crate::control::reward::OperatingConstraints;
 use crate::joint::control::OrderKey;
 use std::collections::BTreeMap;
 
 /// Exact key of a strictly positive, outward-rounded wealth enclosure in
 /// settlement currency. Positive binary64 bit order is numeric order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub(crate) struct WealthKey([u64; 2]);
+
+impl<'de> serde::Deserialize<'de> for WealthKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let bits = <[u64; 2] as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(Self(bits).interval()).map_err(serde::de::Error::custom)
+    }
+}
 
 impl WealthKey {
     pub(crate) const UNIT: Self = Self([1.0_f64.to_bits(); 2]);
@@ -743,12 +753,10 @@ fn stopped_counts(target: usize, counting: &Counting) -> [u64; 2] {
     [code / span, code % span]
 }
 
-/// Economic inputs of the rows: the event pricing, the authorized prices
-/// of the scored reward, the price tick, and the calendar segment start
+/// Economic inputs of the rows: event pricing, the price tick, and the calendar segment start
 /// the fee schedule and reserves are read at.
 pub(crate) struct RowEconomics<'a> {
     pub pricing: EventPricing<'a>,
-    pub constraints: &'a OperatingConstraints,
     pub tick_atoms: i64,
     pub segment_ns: u64,
 }
@@ -763,13 +771,13 @@ impl<'a> RowEconomics<'a> {
     /// must not be reused past it.
     pub(crate) fn ordinary(
         contract: &'a crate::contracts::Contract, model: &crate::control::model::Model,
-        constraints: &'a OperatingConstraints, tick_atoms: i64, segment_ns: u64,
+        tick_atoms: i64, segment_ns: u64,
     ) -> Result<(Self, Option<u64>)> {
         let maker_fee = crate::control::reward::MakerFee::new(contract, segment_ns)?
             .with_fee_residual_law(&model.execution.fee_residual)?;
         Ok((Self {
             pricing: EventPricing { contract, maker_fee, taker_fee: None },
-            constraints, tick_atoms, segment_ns,
+            tick_atoms, segment_ns,
         }, fee_schedule_until(contract, segment_ns)?))
     }
 
@@ -779,9 +787,9 @@ impl<'a> RowEconomics<'a> {
     /// taker executions). Same usable-until instant.
     pub(crate) fn disposal(
         contract: &'a crate::contracts::Contract, model: &crate::control::model::Model,
-        constraints: &'a OperatingConstraints, tick_atoms: i64, segment_ns: u64,
+        tick_atoms: i64, segment_ns: u64,
     ) -> Result<(Self, Option<u64>)> {
-        let (mut economics, until) = Self::ordinary(contract, model, constraints, tick_atoms, segment_ns)?;
+        let (mut economics, until) = Self::ordinary(contract, model, tick_atoms, segment_ns)?;
         economics.pricing.taker_fee = Some(crate::control::reward::MakerFee::taker(contract, segment_ns)?);
         Ok((economics, until))
     }
@@ -1098,7 +1106,7 @@ fn node_row(
             let hold = economics.pricing.hold(&state.core, mark, Interval::point(1.0), economics.segment_ns)?;
             row.components.resources[CAPITAL_SECONDS] = row.components.resources[CAPITAL_SECONDS]
                 .add(hold.resources[CAPITAL_SECONDS])?;
-            row.reward = row.reward.add(economics.constraints.score(&hold)?)?;
+            row.reward = row.reward.add(hold.profit)?;
         } else if state.core.inventory != 0 || !state.core.settled() {
             return Err("Unknown: a state with exposure has no Official Mark for its capital".into());
         }
@@ -1139,7 +1147,8 @@ fn node_row(
             let scored = if let Some(wealth) = state.wealth {
                 crate::control::reward::log_wealth_transition(wealth.interval(), successor.reward.profit)?.1
             } else {
-                economics.constraints.score(&successor.reward)?
+                successor.reward.validate()?;
+                successor.reward.profit
             };
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
@@ -1257,10 +1266,18 @@ pub(crate) fn build_rows(
             Ok(row) => (row, RowStatus::Built),
             Err(status) => (NodeRow::empty(), status),
         };
-        reserve_solver_items::<(usize, f64)>(work, row.entries.len())?;
+        // Expansion may have exhausted its time budget. Materializing the
+        // completed rows must still enforce memory admission while retaining
+        // the Unbuilt frontier for dependency propagation.
+        let entry_bytes = row.entries.len().checked_mul(std::mem::size_of::<(usize, (f64, f64))>())
+            .ok_or("generator entry allocation size overflow")?;
+        work.reserve_memory(entry_bytes)?;
         if rows.tilt_response.is_some() {
             // Two couplings per side on L's pattern, and the placed map.
-            reserve_solver_items::<(usize, f64)>(work, row.entries.len().saturating_mul(5))?;
+            let tilt_bytes = row.entries.len().checked_mul(5)
+                .and_then(|count| count.checked_mul(std::mem::size_of::<(usize, f64)>()))
+                .ok_or("generator tilt allocation size overflow")?;
+            work.reserve_memory(tilt_bytes)?;
         }
         let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
         entries.sort_unstable_by_key(|(target, _)| *target);
@@ -1493,15 +1510,13 @@ pub(crate) mod tests {
         [Change::Serve { side, price_ticks, lots }, Change::Report { side }]
     }
 
-    pub(crate) fn economics(contract: &crate::contracts::Contract, constraints: &OperatingConstraints) -> RowEconomics<'static> {
+    pub(crate) fn economics(contract: &crate::contracts::Contract, _constraints: &OperatingConstraints) -> RowEconomics<'static> {
         // Leaked for the test's lifetime only.
         let contract: &'static crate::contracts::Contract = Box::leak(Box::new(contract.clone()));
-        let constraints: &'static OperatingConstraints = Box::leak(Box::new(constraints.clone()));
         RowEconomics {
             pricing: EventPricing {
                 contract, maker_fee: crate::control::reward::MakerFee::new(contract, 1_000_000).unwrap(), taker_fee: None,
             },
-            constraints,
             tick_atoms: 1,
             segment_ns: 1_000_000,
         }
@@ -1874,16 +1889,15 @@ pub(crate) mod tests {
         let model = crate::control::model::Model::test_minimal(
             "ab".repeat(32), "TEST", 0, u64::MAX, crate::control::model::Watermark { sequence: 1, chain_sha256: "cd".repeat(32) },
         ).unwrap();
-        let constraints = constraints();
-        let (ordinary, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        let (ordinary, until) = RowEconomics::ordinary(&contract, &model, 1, 2_000_000).unwrap();
         assert!(ordinary.pricing.taker_fee.is_none() && until.is_none() && ordinary.segment_ns == 2_000_000);
-        let (disposal, _) = RowEconomics::disposal(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        let (disposal, _) = RowEconomics::disposal(&contract, &model, 1, 2_000_000).unwrap();
         assert!(disposal.pricing.taker_fee.is_some());
         assert_eq!(disposal.pricing.maker_fee, ordinary.pricing.maker_fee);
         contract.fee_schedule.as_mut().unwrap().expires_ms = Some(5);
-        let (_, until) = RowEconomics::ordinary(&contract, &model, &constraints, 1, 2_000_000).unwrap();
+        let (_, until) = RowEconomics::ordinary(&contract, &model, 1, 2_000_000).unwrap();
         assert_eq!(until, Some(5_000_000));
-        assert!(RowEconomics::ordinary(&contract, &model, &constraints, 1, 5_000_000).is_err());
+        assert!(RowEconomics::ordinary(&contract, &model, 1, 5_000_000).is_err());
     }
 
     /// The reduction's size, limit and unreported execution are state

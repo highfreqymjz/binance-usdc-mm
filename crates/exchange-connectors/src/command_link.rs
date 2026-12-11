@@ -20,8 +20,10 @@ use std::collections::BTreeMap;
 /// IO owner (A4), which reads the connection and routes each answer to the
 /// request it belongs to.
 pub(crate) trait CommandSender: Send + Sync {
-    /// Hand `write` to the sending connection now.
-    fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent>;
+    /// Validate the dispatch window at the transport's handoff boundary.
+    fn send_validated(
+        &self, write: CommandWrite, validate: &mut dyn FnMut() -> crate::Result<()>,
+    ) -> std::result::Result<Handoff, NotSent>;
     /// The answer to `handoff` if it has come, without waiting.
     fn take(&self, handoff: &Handoff) -> Option<CommandEvent>;
     /// Stop awaiting `handoff`: a later answer goes to the session queue.
@@ -29,8 +31,10 @@ pub(crate) trait CommandSender: Send + Sync {
 }
 
 impl CommandSender for crate::network::command::CommandIo {
-    fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
-        crate::network::command::CommandIo::send(self, write)
+    fn send_validated(
+        &self, write: CommandWrite, validate: &mut dyn FnMut() -> crate::Result<()>,
+    ) -> std::result::Result<Handoff, NotSent> {
+        crate::network::command::CommandIo::send_validated(self, write, validate)
     }
     fn take(&self, handoff: &Handoff) -> Option<CommandEvent> {
         crate::network::command::CommandIo::take(self, handoff)

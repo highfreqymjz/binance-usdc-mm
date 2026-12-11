@@ -998,7 +998,7 @@ pub(crate) fn fill_forecasts_of_decision(
     // (`RowEconomics::ordinary`, as `release_from_facts`) at the release's
     // own instant: its continuation's valid_from, the cut it was solved at.
     let (economics, _fee_schedule_until_ns) = super::kernel::generator::RowEconomics::ordinary(
-        inputs.contract, model, &table.constraints, inputs.tick_atoms, continuation.valid_from_ns,
+        inputs.contract, model, inputs.tick_atoms, continuation.valid_from_ns,
     )?;
     order_fill_forecasts(&states, targets, bbo, &corrected, &base, &economics, seconds, endpoint_ns, work)
 }
@@ -1124,7 +1124,6 @@ pub(crate) fn optimize_live_quotes(
                 depth: super::reference::Domain::depth_at_cut(inputs, model.execution.queue_removal.as_ref()),
                 sizes: &venue_sizes,
             },
-            constraints: &control.constraints,
         };
         // Executable here: the engine's quote gate, and resting orders and
         // reachable inventory inside the released lattice (checked before
@@ -1491,7 +1490,7 @@ mod tests {
         let (bid, ask) = (venue.ticker.bid, venue.ticker.ask);
         ControlInputs {
             now_ns: 1_000,
-            economic_wealth: None,
+            economic_wealth: Some(super::super::kernel::generator::WealthKey::UNIT),
             official_mark: &venue.mark,
             mark_domain_ticks: Interval::point(((bid + ask) / 2) as f64),
             inventory_lots,
@@ -1673,7 +1672,6 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let table = release(cut, &law, &laws, &constraints, measure, threshold, value);
         let mut work = usize::MAX;
@@ -1714,16 +1712,16 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let table = release(&cut, &law, &laws, &constraints, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
         let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap().points;
         assert!(!exposure.is_empty());
-        assert!(table.covers(0, &exposure).unwrap());
+        let reader = table.reader(0).unwrap();
+        assert!(reader.read(&exposure).is_ok());
         let mut far = exposure[0].0;
         far.core.inventory = 5;
-        assert!(!table.covers(0, &[(far, 1.0)]).unwrap());
+        assert!(reader.read(&[(far, 1.0)]).unwrap_err().starts_with("Unknown"));
     }
 
     #[test]
@@ -1763,7 +1761,6 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let bid_lots: Measure = bid_remaining;
         let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| match (working(class), above) {
@@ -1797,7 +1794,6 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, false], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let worth = |lots: u64| -> f64 { match lots { 1 => 0.00020, 2 => 0.00030, 3 => 0.00090, 4 => 0.00040, 5 => 0.00025, 6 => 0.00035, _ => 0.0 } };
         let table = release_rows(&cut, &[&law], &laws, &constraints, &|state| {
@@ -1835,7 +1831,6 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let bid_lots: Measure = bid_remaining;
         let table = release_bands(&cut, &law, &laws, &constraints, bid_lots, &[2.5, 4.5], &|class, band| match (working(class), band) {
@@ -1864,7 +1859,6 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let ask_lots: Measure = ask_remaining;
         let table = release_bands(&cut, &law, &laws, &constraints, ask_lots, &[1.5, 5.5], &|class, band| match (working(class), band) {
@@ -1894,7 +1888,6 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let bid_lots: Measure = bid_remaining;
         let table = release(&cut, &law, &laws, &constraints, bid_lots, 3.5, &|class, above| match (working(class), above) {
@@ -2096,7 +2089,6 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let mut work = usize::MAX;
         let states = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap().points;
@@ -2128,7 +2120,6 @@ mod tests {
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
-            constraints: &constraints,
         };
         let table = release(&cut, &law, &laws, &constraints, flat, f64::MAX, &|_, _| 0.0);
         // The third check exhausts the resources.
@@ -2144,99 +2135,7 @@ mod tests {
         assert_eq!(selection.valued.len(), 3);
     }
 
-    /// §6.2 refresh evidence on the decision side: under an unchanged law
-    /// every candidate's B is the decision's and nothing moves; under a law
-    /// where commands stay in flight (no answer on sending) a bid Post's
-    /// continuation moves from .0019 (working) to .0010 (in flight), so
-    /// other_change = |(.0010 − .0019) − 0| = .0009 and the weight distance
-    /// is the new stage's; a new law reaching states outside the published
-    /// rows, or a budget that ends the enumeration, gives None.
-    #[test]
-    fn refresh_candidates_bound_the_change() {
-        let venue = venue(100, 103, &[(100, 4), (103, 4)]);
-        let cut = cut(&venue, 0, Vec::new());
-        let constraints = constraints();
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid };
-        let answered_laws = answered();
-        let answered_phases = CommandPhases { laws: answered_laws.each_ref() };
-        let old = DecisionLaw { phases: &answered_phases, condition: 0, domain, constraints: &constraints };
-        let flight_laws: [crate::Result<PhaseLaw>; 3] = std::array::from_fn(|_| Ok(PhaseLaw {
-            immediate: [0.0; 3],
-            phases: vec![crate::control::kernel::phases::Phase { answer: [1.0, 0.0, 0.0], advance: 0.0 }],
-            breakpoints: Vec::new(),
-        }));
-        let flight_phases = CommandPhases { laws: flight_laws.each_ref() };
-        let new = DecisionLaw { phases: &flight_phases, condition: 0, domain, constraints: &constraints };
-        // Continuation per side: a working bid .0019, a bid Post in flight
-        // .0010; an ask working or in flight .00105.
-        let value = |class: &ClassKey, _: bool| {
-            let bid = if class.duties[0].working { 0.0019 } else if class.duties[0].in_flight.is_some() { 0.0010 } else { 0.0 };
-            let ask = if class.duties[1].working || class.duties[1].in_flight.is_some() { 0.00105 } else { 0.0 };
-            bid + ask
-        };
-        let table = release_over(&cut, &[&old, &new], &answered_laws, &constraints, flat, f64::MAX, &value);
-        // Unchanged law: B as decided, nothing moves.
-        let mut work = usize::MAX;
-        let same = decide::refresh_candidates(&cut, &old, &old, &table, &|_, _| Ok(()), &mut work).unwrap().unwrap();
-        let mut work = usize::MAX;
-        let decided = decide::decide(&cut, &old, &table, None, &|_, _| Ok(()), false, &mut work).unwrap();
-        assert_eq!(same.len(), decided.valued.len() - 1);
-        for (candidate, plan) in same.iter().zip(&decided.valued[1..]) {
-            assert!((candidate.b - plan.bound()).abs() < 1e-15);
-            assert!(candidate.other_change < 1e-15 && candidate.error_change < 1e-15);
-        }
-        // Commands left in flight: the bid alone moves by .0009.
-        let mut work = usize::MAX;
-        let moved = decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut work).unwrap().unwrap();
-        let bid = decided.valued[1..].iter().position(|plan| matches!(&plan.candidate.kind,
-            CandidateKind::Joint { legs } if matches!(legs.as_slice(), [JointLeg::Post { side: 1, .. }]))).unwrap();
-        assert!((moved[bid].other_change - 0.0009).abs() < 1e-12, "{}", moved[bid].other_change);
-        assert!((moved[bid].weight_distance - 2.0).abs() < 1e-12);
-        // Rows the published table lacks: unbounded.
-        let narrow = release(&cut, &old, &answered_laws, &constraints, flat, f64::MAX, &value);
-        let mut work = usize::MAX;
-        assert!(decide::refresh_candidates(&cut, &old, &new, &narrow, &|_, _| Ok(()), &mut work).unwrap().is_none());
-        // A budget one unit short of the whole: unbounded, never partial.
-        let mut probe = usize::MAX;
-        decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut probe).unwrap().unwrap();
-        let mut short = crate::control::inventory::WorkUnits::new(usize::MAX - probe - 1);
-        assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut short).unwrap().is_none());
-    }
 
-    /// #785 review B1: a plan the published law cannot value but the new
-    /// one can is a new opportunity no candidate stands for: the published
-    /// Amend law is Unknown, the new one answers on sending, so every Amend
-    /// of the working bid is Unknown under the published law and valued
-    /// under the new: unbounded (None), never a candidate set without the
-    /// Amends. Different condition leaves are unbounded too (F2).
-    #[test]
-    fn refresh_candidates_new_opportunity_is_unbounded() {
-        let venue = venue(101, 104, &[(101, 4), (104, 4)]);
-        let cut = cut(&venue, 0, vec![resting(5, 1, 101, 1, 0)]);
-        let constraints = constraints();
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid };
-        let mut published_laws = answered();
-        published_laws[2] = Err("Unknown: no Amend answer law in the published model".into());
-        let published_phases = CommandPhases { laws: published_laws.each_ref() };
-        let old = DecisionLaw { phases: &published_phases, condition: 0, domain, constraints: &constraints };
-        let new_laws = answered();
-        let new_phases = CommandPhases { laws: new_laws.each_ref() };
-        let new = DecisionLaw { phases: &new_phases, condition: 0, domain, constraints: &constraints };
-        let value = |class: &ClassKey, _: bool| if class.duties[0].working { 0.0020 } else { 0.0 };
-        let table = release_over(&cut, &[&old, &new], &new_laws, &constraints, flat, f64::MAX, &value);
-        // The published decision omits the Amends as Unknown.
-        let mut work = usize::MAX;
-        let decided = decide::decide(&cut, &old, &table, None, &|_, _| Ok(()), false, &mut work).unwrap();
-        assert!(decided.omitted.iter().any(|(candidate, reason)| reason.starts_with("Unknown")
-            && matches!(&candidate.kind, CandidateKind::Joint { legs } if legs.iter().any(|leg| matches!(leg, JointLeg::Amend { .. })))));
-        let mut work = usize::MAX;
-        assert!(decide::refresh_candidates(&cut, &old, &new, &table, &|_, _| Ok(()), &mut work).unwrap().is_none());
-        // With the Amend law in both, the change is bounded.
-        let mut work = usize::MAX;
-        assert!(decide::refresh_candidates(&cut, &new, &new, &table, &|_, _| Ok(()), &mut work).unwrap().is_some());
-        // Another condition leaf under the new law: unbounded.
-        let elsewhere = DecisionLaw { condition: 1, ..new };
-        let mut work = usize::MAX;
-        assert!(decide::refresh_candidates(&cut, &new, &elsewhere, &table, &|_, _| Ok(()), &mut work).unwrap().is_none());
-    }
+
+
 }

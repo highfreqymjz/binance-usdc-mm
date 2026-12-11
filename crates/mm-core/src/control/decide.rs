@@ -43,7 +43,6 @@ use super::kernel::joint_fill::{Change, CommandKind};
 use super::pipeline::{CommandPhases, StageCut, Staged, core_cut_state};
 use super::publication::{ReleasedTable, ValueRead};
 use super::reference::{CandidateDomain, Domain, RelativeCommand, SizeRule, materialize};
-use super::reward::OperatingConstraints;
 use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg};
 use super::value::action_difference_error;
 use crate::Result;
@@ -58,7 +57,6 @@ pub(crate) struct DecisionLaw<'a> {
     /// The cut's public condition leaf (`pipeline::cut_condition`).
     pub condition: usize,
     pub domain: Domain<'a>,
-    pub constraints: &'a OperatingConstraints,
 }
 
 /// score(plan, cut, release) (§1): Q(a) = j_a + Σ w_a V and what bounds
@@ -76,20 +74,19 @@ pub(crate) struct PlanValue {
     pub rounding: f64,
 }
 
-fn immediate_value(constraints: &OperatingConstraints, staged: &Staged) -> Result<Interval> {
-    if staged.states.first().is_some_and(|(state, _)| state.wealth.is_some()) {
-        staged.immediate.profit.validate()?;
-        Ok(staged.immediate.profit)
-    } else {
-        constraints.score(&staged.immediate)
+fn immediate_value(staged: &Staged) -> Result<Interval> {
+    if staged.states.is_empty() || staged.states.iter().any(|(state, mass)| *mass > 0.0 && state.wealth.is_none()) {
+        return Err("Unknown: economic plan has no reconciled wealth state".into());
     }
+    staged.immediate.profit.validate()?;
+    Ok(staged.immediate.profit)
 }
 
 /// Q(a) of a staged plan read on the release (pure).
-pub(crate) fn score(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<PlanValue> {
+pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
     // Invalid weights are the decision's; a request reward that does not
     // score is this plan's arithmetic.
-    let immediate = immediate_value(constraints, staged)
+    let immediate = immediate_value(staged)
         .map_err(|reason| format!("Unknown: numerically unresolved: the plan's request reward: {reason}"))?;
     let q = immediate.midpoint() + read.value;
     let truncation = staged.error * read.span;
@@ -694,31 +691,109 @@ pub(crate) struct Exposure {
 /// enumeration the resources end keeps the states of the plans it visited
 /// and says so (`Exposure::ended`); one that visits no plan with a staged
 /// law is the release's error.
+#[cfg(test)]
 pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
-    let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
-        if let StagedPlan::Staged(_, staged) = plan {
-            for staged in staged {
-                let total: f64 = staged.states.iter().map(|(_, mass)| mass).sum();
-                for (state, mass) in staged.states {
-                    if mass > 0.0 {
-                        if !points.contains_key(&state) {
-                            super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
-                        }
-                        *points.entry(state).or_insert(0.0) += mass / total;
+    Ok(release_exposure(cut, law, legal, false, work)?.0)
+}
+
+/// Seed the release and optionally retain the same staged plans for
+/// comparing condition partitions after the value table is built.
+pub(crate) fn release_exposure(
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    compare: bool, work: &mut dyn SolverWork,
+) -> Result<(Exposure, Option<PartitionPlans>)> {
+    let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
+    let mut plans = Vec::new();
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
+        let StagedPlan::Staged(candidate, staged) = plan else {
+            return Ok(false);
+        };
+        for stage in &staged {
+            let total: f64 = stage.states.iter().map(|(_, mass)| mass).sum();
+            if !(total.is_finite() && total > 0.0)
+                || stage.states.iter().any(|(_, mass)| !mass.is_finite() || *mass < 0.0)
+            {
+                return Err("release exposure needs a nonnegative state law".into());
+            }
+            for &(state, mass) in &stage.states {
+                if mass > 0.0 {
+                    if !points.contains_key(&state) {
+                        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
                     }
+                    *points.entry(state).or_insert(0.0) += mass / total;
                 }
             }
-            return Ok(true);
         }
-        Ok(false)
+        if compare {
+            // StageCut already admitted the state buffers and candidate
+            // construction admitted its command storage.
+            reserve_selection_entry(&mut plans, 0, work)?;
+            plans.push((candidate, staged));
+        }
+        Ok(true)
     })?;
     if points.is_empty() {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    Ok(Exposure { points: points.into_iter().collect(), ended })
+    let retained = compare.then(|| PartitionPlans { plans, ended: ended.clone(), coverage });
+    Ok((Exposure { points: points.into_iter().collect(), ended }, retained))
+}
+
+/// Staged laws retained for the action-difference comparison only.
+pub(crate) struct PartitionPlans {
+    plans: Vec<(Candidate, Vec<Staged>)>,
+    ended: Option<String>,
+    coverage: Coverage,
+}
+
+impl PartitionPlans {
+    pub(crate) fn score(
+        self, cut: &ControlInputs<'_>, table: &ReleasedTable,
+        work: &mut dyn SolverWork,
+    ) -> Result<Selection> {
+        if cut.tick_atoms != table.tick_atoms {
+            return Err("Unknown: the released value table uses another tick".into());
+        }
+        let reader = table.reader(cut.now_ns)?;
+        let mut selector = Selector::new();
+        let mut coverage = self.coverage;
+        coverage.valued = 0;
+        coverage.pairs_valued = 0;
+        // Enumeration attests visitation. Per-price complete valuation
+        // requires every retained size to read successfully.
+        for side in &mut coverage.sides {
+            side.valued = 0;
+        }
+        for (index, (candidate, staged)) in self.plans.into_iter().enumerate() {
+            let pair = candidate.plan.commands.len() == 2;
+            let refused = work.refusals();
+            let scored = (|| {
+                work.charge(1)?;
+                let values = staged.iter()
+                    .map(|stage| reader.read(&stage.states).and_then(|read| score(stage, read)))
+                    .collect::<Result<Vec<_>>>();
+                selector.push(candidate, values, work)
+            })();
+            match scored {
+                Ok(true) => {
+                    coverage.valued = coverage.valued.saturating_add(1);
+                    if pair {
+                        coverage.pairs_valued = coverage.pairs_valued.saturating_add(1);
+                    }
+                }
+                Ok(false) => {}
+                Err(reason) if index != 0 && (exhausted(work) || work.refused_since(refused)) => {
+                    work.recovered();
+                    return Ok(selector.finish(Some(reason), coverage));
+                }
+                Err(reason) => return Err(reason),
+            }
+        }
+        Ok(selector.finish(self.ended, coverage))
+    }
 }
 
 /// The least advantage interval over the inventories of an unbooked
@@ -828,6 +903,7 @@ impl Selector {
 /// cut's request windows must be readable and bound the plans; a decision
 /// on a release's own cut (its refinement comparison) sends nothing and
 /// is not bounded by that instant's quota (`visit_staged`).
+#[cfg(test)]
 pub(crate) fn decide(
     cut: &ControlInputs<'_>,
     law: &DecisionLaw<'_>,
@@ -873,7 +949,7 @@ pub(crate) fn decide_over_support(
             }
             Err((candidate, staged)) => {
                 let values = staged.iter()
-                    .map(|staged| reader.read(&staged.states).and_then(|read| score(law.constraints, staged, read)))
+                    .map(|staged| reader.read(&staged.states).and_then(|read| score(staged, read)))
                     .collect::<Result<Vec<_>>>();
                 selector.push(candidate, values, work)
             }
@@ -969,225 +1045,6 @@ pub(crate) fn refine_condition_partition(
     Ok(leaves.partition())
 }
 
-/// One plan's value on the published table split as the refresh reads
-/// it: j (its request reward), Σ w V (the value read) and the score.
-struct SplitValue {
-    j: f64,
-    read: f64,
-    value: PlanValue,
-    /// The staged law's probability error (TV), whose ε term is e·span(V).
-    mass_error: f64,
-}
-
-fn split_value(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<SplitValue> {
-    let read_value = read.value;
-    let value = score(constraints, staged, read)?;
-    let j = immediate_value(constraints, staged)?.midpoint();
-    Ok(SplitValue { j, read: read_value, value, mass_error: staged.error })
-}
-
-/// ‖a − b‖₁ of two sparse laws on the table's rows (ascending rows).
-fn weight_distance(a: &[(usize, f64)], b: &[(usize, f64)]) -> f64 {
-    let (mut i, mut k, mut total) = (0, 0, 0.0);
-    while i < a.len() || k < b.len() {
-        match (a.get(i), b.get(k)) {
-            (Some(&(row_a, w_a)), Some(&(row_b, w_b))) if row_a == row_b => {
-                total += (w_a - w_b).abs();
-                i += 1;
-                k += 1;
-            }
-            (Some(&(row_a, w_a)), Some(&(row_b, _))) if row_a < row_b => {
-                total += w_a.abs();
-                i += 1;
-            }
-            (Some(_), Some(&(_, w_b))) | (None, Some(&(_, w_b))) => {
-                total += w_b.abs();
-                k += 1;
-            }
-            (Some(&(_, w_a)), None) => {
-                total += w_a.abs();
-                i += 1;
-            }
-            (None, None) => break,
-        }
-    }
-    total
-}
-
-/// The decision side of the §6.2 evidence-driven refresh
-/// (`publication::RefreshEvidence::may_change`): every legal plan at the
-/// cut, staged once under the published law (`old`) and once under the
-/// new frozen model (`new`), both read on the published table (`table`,
-/// its constraint prices), against the baseline staged the same two ways.
-/// Each plan valued under the published law is a candidate:
-///
-///   b = A − ε (old stage),  weight_distance = ‖w'_a − w'_0‖₁ + 2(e'_a + e'_0) (new stage),
-///   other_change = |Δj_a − Δj_0| + |(Δw_a − Δw_0)ᵀV|,  error_change = |ε' − ε|,
-///
-/// Δ new minus old, A and ε by `advantage` (USDC), plus the roundoff of
-/// the differences. The release's momentary quota bounds nothing here.
-/// Every staging, read and retained value is charged to `work`.
-///
-/// None: the change cannot be bounded on these candidates and the
-/// release must be recomputed (§6.2) — never a partial set:
-/// - the two laws do not share the cut's legal domain, condition leaf or
-///   constraint prices (a plan legal under one only, or values read on
-///   other leaves), or the cut's inventory is an unbooked support (one cut
-///   per inventory: `decide_over_support`);
-/// - the resources end the enumeration;
-/// - a plan valued under the published law is Unknown under the new one
-///   (its stage, a state outside the published rows, or its arithmetic),
-///   or the baseline is;
-/// - a legal plan the published law cannot value (its stage, read or
-///   arithmetic is Unknown) is valued under the new one: a new
-///   opportunity no candidate stands for.
-///
-/// A plan Unknown under both (stage, read or arithmetic) is no candidate
-/// of either decision. The baseline's Unknown under the published law is
-/// an error (no published decision). e' is the new stage's probability
-/// error (TV): ε's truncation term e'·span read on the refreshed values
-/// moves by at most e'·change, carried in `weight_distance`.
-pub(crate) fn refresh_candidates(
-    cut: &ControlInputs<'_>, old: &DecisionLaw<'_>, new: &DecisionLaw<'_>, table: &ReleasedTable,
-    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
-) -> Result<Option<Vec<super::publication::RefreshCandidate>>> {
-    if table.tick_atoms != cut.tick_atoms {
-        return Err("Unknown: the released value table uses another tick".into());
-    }
-    if cut.unallocated != Ok([0, 0]) || old.condition != new.condition || old.constraints != new.constraints {
-        return Ok(None);
-    }
-    let reader = table.reader(cut.now_ns)?;
-    let constraints = old.constraints;
-    // The same legal domain under both laws (a deeper level with a law
-    // under one only is a plan the other cannot stand for).
-    let refused = work.refusals();
-    let same_domain = cut_domain(cut, old, work).and_then(|(_, old_domain, _)| {
-        cut_domain(cut, new, work).map(|(_, new_domain, _)| old_domain == new_domain)
-    });
-    match same_domain {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => { work.recovered(); return Ok(None) },
-        Err(reason) => return Err(reason),
-    }
-    let refused = work.refusals();
-    let new_cut = match StageCut::new(cut, new.condition, new.phases, work) {
-        Ok(stage_cut) => stage_cut,
-        Err(reason) if reason.starts_with("Unknown") || work.refused_since(refused) => { work.recovered(); return Ok(None) },
-        Err(reason) => return Err(reason),
-    };
-    // The plan under the new law, read on the published table: Ok(None)
-    // when Unknown there.
-    let renew = |candidate: &Candidate, work: &mut dyn SolverWork| -> Result<Option<SplitValue>> {
-        let keep = candidate.plan.commands.is_empty();
-        let renewed = new_cut.stage(cut, (!keep).then_some(&candidate.plan), new.phases, work)
-            .map(|mut staged| {
-                for (state, _) in &mut staged.states {
-                    *state = state.without_transient();
-                }
-                staged
-            })
-            .and_then(|staged| reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)));
-        match renewed {
-            Ok(value) => Ok(Some(value)),
-            Err(reason) if reason.starts_with("Unknown") => {
-                work.recovered();
-                Ok(None)
-            }
-            Err(reason) => Err(reason),
-        }
-    };
-    let mut candidates: Vec<super::publication::RefreshCandidate> = Vec::new();
-    let mut baseline: Option<(SplitValue, SplitValue)> = None;
-    let mut unbounded = false;
-    const UNBOUNDED: &str = "refresh: the change is not bounded on the published candidates";
-    let visit_refused = work.refusals();
-    let visited = visit_staged(std::slice::from_ref(cut), old, None, None, legal, false, work, &mut |plan, work| {
-        let (candidate, published) = match plan {
-            StagedPlan::Refused(..) => return Ok(false),
-            StagedPlan::Unvalued(candidate, _) => (candidate, None),
-            StagedPlan::Staged(candidate, staged) => {
-                let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a refresh stages one cut")?;
-                let keep = candidate.plan.commands.is_empty();
-                match reader.read(&staged.states).and_then(|read| split_value(constraints, &staged, read)) {
-                    Ok(value) => (candidate, Some(value)),
-                    Err(reason) if reason.starts_with("Unknown") && !keep => {
-                        work.recovered();
-                        (candidate, None)
-                    }
-                    Err(reason) => return Err(reason),
-                }
-            }
-        };
-        let renewed = renew(&candidate, work)?;
-        let (published, renewed) = match (published, renewed) {
-            (Some(published), Some(renewed)) => (published, renewed),
-            // Unknown under both: no candidate of either decision.
-            (None, None) => return Ok(false),
-            // Valued under one law only: not bounded by these candidates.
-            _ => {
-                unbounded = true;
-                return Err(UNBOUNDED.into());
-            }
-        };
-        let Some((base_old, base_new)) = &baseline else {
-            if !candidate.plan.commands.is_empty() {
-                return Err("the first candidate is not the baseline".into());
-            }
-            let weights = published.value.weights.len() + renewed.value.weights.len();
-            super::inventory::reserve_solver_items::<(usize, f64)>(work, weights)?;
-            baseline = Some((published, renewed));
-            return Ok(true);
-        };
-        // The published arithmetic failing skips the candidate (it is no
-        // candidate of the published decision); the new one is unbounded.
-        // Valued under one law only, by its arithmetic as by its stage:
-        // unbounded; under neither: no candidate.
-        let (a_old, e_old, e_new) = match (advantage(&published.value, &base_old.value), advantage(&renewed.value, &base_new.value)) {
-            (Ok((a_old, e_old)), Ok((_, e_new))) => (a_old, e_old, e_new),
-            (Err(_), Err(_)) => return Ok(false),
-            _ => {
-                unbounded = true;
-                return Err(UNBOUNDED.into());
-            }
-        };
-        let dj = (renewed.j - published.j) - (base_new.j - base_old.j);
-        let dv = (renewed.read - published.read) - (base_new.read - base_old.read);
-        let magnitudes = renewed.j.abs() + published.j.abs() + base_new.j.abs() + base_old.j.abs()
-            + renewed.read.abs() + published.read.abs() + base_new.read.abs() + base_old.read.abs();
-        let candidate_value = super::publication::RefreshCandidate {
-            b: a_old - e_old,
-            // The new stage's distance, plus the truncation term of ε read
-            // on the refreshed values: e'·span(V') ≤ e'·(span(V) + change),
-            // so (e'_a + e'_0)·change enters the shift as 2(e'_a + e'_0)
-            // times change/2 (#785 review F4).
-            weight_distance: weight_distance(&renewed.value.weights, &base_new.value.weights)
-                + 2.0 * (renewed.mass_error + base_new.mass_error),
-            other_change: dj.abs() + dv.abs() + 8.0 * EPS * magnitudes,
-            error_change: (e_new - e_old).abs() * (1.0 + 4.0 * EPS),
-        };
-        if !(candidate_value.b.is_finite() && candidate_value.other_change.is_finite() && candidate_value.error_change.is_finite()) {
-            unbounded = true;
-            return Err(UNBOUNDED.into());
-        }
-        reserve_selection_entry(&mut candidates, 0, work)?;
-        candidates.push(candidate_value);
-        Ok(true)
-    });
-    match visited {
-        Err(_) if unbounded => {
-            work.recovered();
-            Ok(None)
-        }
-        Err(_) if work.refused_since(visit_refused) => { work.recovered(); Ok(None) },
-        Err(reason) => Err(reason),
-        Ok((Some(_), _)) => Ok(None),
-        Ok((None, _)) if baseline.is_none() => Err("the refresh reached no baseline".into()),
-        Ok((None, _)) => Ok(Some(candidates)),
-    }
-}
-
 /// The advantage interval of a valued plan as the decision records it.
 pub(crate) fn advantage_interval(valued: &Valued) -> Result<Interval> {
     Interval::new(valued.advantage - valued.error, valued.advantage + valued.error)
@@ -1233,30 +1090,24 @@ mod tests {
         Valued { candidate, advantage, error }
     }
 
-    /// §8: the constraint prices of the walk-through (one request costs .0001 USDC).
-    fn constraints() -> OperatingConstraints {
-        let mut resources = vec![0.0; crate::control::reward::RESOURCE_DIMENSIONS.len()];
-        resources[REQUESTS] = 0.0001;
-        OperatingConstraints { running_risk: 0.0, resources }
-    }
-
     /// S_a with `requests` sent now and its value read on one row.
     fn staged_read(requests: f64, value: f64, row: usize, span_error: f64) -> (Staged, ValueRead) {
         let mut immediate = ValueVector::zero();
         immediate.resources[REQUESTS] = Interval::point(requests);
-        let staged = Staged { states: vec![(base(), 1.0)], immediate, error: 0.0 };
+        let mut state = base();
+        state.wealth = Some(crate::control::kernel::generator::WealthKey::UNIT);
+        let staged = Staged { states: vec![(state, 1.0)], immediate, error: 0.0 };
         (staged, ValueRead { value, weights: vec![(row, 1.0)], span_error, span: 0.01 })
     }
 
     fn select(plans: Vec<(Candidate, Result<(f64, f64)>)>) -> Result<Selection> {
-        let constraints = constraints();
         let mut selector = Selector::new();
         let mut work = usize::MAX;
         for (row, (candidate, read)) in plans.into_iter().enumerate() {
             let requests = candidate.plan.commands.len() as f64;
             let value = read.and_then(|(value, span_error)| {
                 let (staged, read) = staged_read(requests, value, row, span_error);
-                score(&constraints, &staged, read).map(|value| vec![value])
+                score(&staged, read).map(|value| vec![value])
             });
             selector.push(candidate, value, &mut work)?;
         }
@@ -1298,9 +1149,9 @@ mod tests {
     }
 
     /// §8 positive opportunity (X = 100, bid 99.99 / ask 100.01): with
-    /// Q − Q(Wait) = .00180, .00095, .00375 for Bid, Ask, Both (request
-    /// cost included) and ε = .00005, the production score chooses both
-    /// sides. The values read hold everything but the requests sent now.
+    /// Q − Q(Wait) = .00190, .00105, .00395 for Bid, Ask, Both and
+    /// ε = .00005: the production score chooses both sides. Request
+    /// counts remain diagnostics.
     #[test]
     fn positive_opportunity_posts_both_sides() {
         let selection = select(vec![
@@ -1310,7 +1161,7 @@ mod tests {
             (joint(vec![bid(9999), ask(10001)]), Ok((0.00395, 0.00005))),
         ]).unwrap();
         let advantages: Vec<f64> = selection.valued.iter().map(|plan| plan.advantage).collect();
-        for (got, want) in advantages.iter().zip([0.0, 0.00180, 0.00095, 0.00375]) {
+        for (got, want) in advantages.iter().zip([0.0, 0.00190, 0.00105, 0.00395]) {
             assert!((got - want).abs() < 1e-12, "{got} vs {want}");
         }
         // ‖w_a − w_0‖₁ = 2 on distinct rows: ε = E_V plus the roundoff.
@@ -1325,17 +1176,17 @@ mod tests {
         let selection = select(vec![
             (baseline(), Ok((0.0, 0.00005))),
             (joint(vec![bid(9999)]), Ok((-0.0004, 0.00005))),
-            (joint(vec![ask(10001)]), Ok((0.0001, 0.00005))),
-            (joint(vec![bid(9999), ask(10001)]), Ok((0.0001, 0.00005))),
+            (joint(vec![ask(10001)]), Ok((0.00001, 0.00005))),
+            (joint(vec![bid(9999), ask(10001)]), Ok((0.00001, 0.00005))),
         ]).unwrap();
-        // The ask's A = 0 after its request and the pair's is negative.
+        // Every nonnegative point advantage is below its numerical error.
         assert!(selection.valued.iter().skip(1).all(|plan| plan.bound() <= 0.0));
         assert_eq!(selection.choice, None);
     }
 
     /// §8 Keep versus re-queueing at the same spread: the requeued order's
     /// continuation is .0011 lower (T = .40, C = −.0008 against .55,
-    /// −.0012) and it pays one request: Keep is .0012 better and stays.
+    /// −.0012): Keep is .0011 better and stays.
     #[test]
     fn good_queue_keeps() {
         let keep = Candidate { label_style: CandidateLabelStyle::Keep, ..baseline() };
@@ -1343,7 +1194,7 @@ mod tests {
             (keep, Ok((0.0030, 0.00001))),
             (joint(vec![JointLeg::Amend { order_id: 7, price_ticks: 9999, total_lots: 1 }]), Ok((0.0019, 0.00001))),
         ]).unwrap();
-        assert!((selection.valued[1].advantage + 0.0012).abs() < 1e-12);
+        assert!((selection.valued[1].advantage + 0.0011).abs() < 1e-12);
         assert_eq!(selection.choice, None);
     }
 
@@ -1378,10 +1229,9 @@ mod tests {
         assert!(least(&[]).is_err());
         // Through the selector: the plan valued at both inventories against
         // the baseline at each.
-        let constraints = constraints();
         let at = |requests: f64, value: f64, row: usize| {
             let (staged, read) = staged_read(requests, value, row, 0.00001);
-            score(&constraints, &staged, read).unwrap()
+            score(&staged, read).unwrap()
         };
         let mut selector = Selector::new();
         let mut work = usize::MAX;
@@ -1389,8 +1239,8 @@ mod tests {
         selector.push(joint(vec![bid(9999)]), Ok(vec![at(1.0, 0.0031, 2), at(1.0, 0.0021, 3)]), &mut work).unwrap();
         assert!(selector.push(joint(vec![ask(10001)]), Ok(vec![at(1.0, 0.0031, 2)]), &mut work).is_err());
         let selection = selector.finish(None, Coverage::default());
-        // A = .0030 at the first inventory and .0010 at the second.
-        assert!((selection.valued[1].bound() - (0.0010 - 0.00001)).abs() < 1e-12);
+        // A = .0031 at the first inventory and .0011 at the second.
+        assert!((selection.valued[1].bound() - (0.0011 - 0.00001)).abs() < 1e-12);
         assert_eq!(selection.choice, Some(1));
     }
 

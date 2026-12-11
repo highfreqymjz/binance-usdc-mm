@@ -61,7 +61,7 @@ pub struct HorizonFundingEvidence {
     pub disposal: Vec<HorizonFundingSettlement>,
     /// Earliest possible start of the first settlement after `disposal`.
     /// Its window ends after T_g; the release bounds what it can add
-    /// (`release::AfterCutoff`).
+    /// through the terminal closeout certificate.
     pub after_disposal_earliest_ns: u64,
 }
 

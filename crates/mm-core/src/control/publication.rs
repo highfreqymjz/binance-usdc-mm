@@ -10,7 +10,7 @@
 //!   2. switch at T: every ordinary row's canonical state takes the
 //!      disposal reaction (`release::Switch`), whose states are the
 //!      disposal rows' exposure; disposal rows under `DisposalPolicy`;
-//!   3. G at T_g: −L_C G = b_C with settled rows 0 (`settle_until_flat`);
+//!   3. G at T_g: log-wealth closeout certificates (`terminal::covered_closeout`);
 //!   4. disposal from T_g back to T with the Funding settlements in
 //!      (T, T_g] as calendar jumps;
 //!   5. the switch jump at T, then the ordinary rows from T back to the
@@ -46,8 +46,7 @@ use super::kernel::generator::{
 };
 use super::kernel::joint_fill::Change;
 use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, for_each_candidate, materialize};
-use super::release::{AfterCutoff, DisposalPolicy, Switch, funding_jump, settle_until_flat, settled};
-use super::reward::OperatingConstraints;
+use super::release::{DisposalPolicy, Switch, funding_jump};
 use super::value::{
     CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, improvement_residual,
     interpolation_span_error,
@@ -95,7 +94,6 @@ pub(crate) struct ReleaseInputs<'a> {
     pub cutoff_ns: u64,
     /// Ascending; those in (now, T_g] are applied.
     pub funding: &'a [FundingSettlement],
-    pub after_cutoff: Option<AfterCutoff>,
     /// Span budget of the published value.
     pub budget: f64,
     /// The legal relative domain of the reference's reactions.
@@ -198,16 +196,6 @@ pub(crate) struct PublishedValue {
     /// The disposal's reward term of the enclosure the ordinary terminal
     /// carries from T_g.
     pub disposal_reward: Option<EnclosureTerm>,
-    /// The ordinary terminal G at T (§6.2 refresh defect base).
-    switched: Terminal,
-    /// The calendar and prices the release solved with: the Funding
-    /// settlements through T_g and the scored constraints. A refresh on any
-    /// other calendar is not bounded here (§6.2: calendar changes trigger
-    /// on their own).
-    funding: Vec<FundingSettlement>,
-    constraints: OperatingConstraints,
-    /// The contract's fingerprint (not a resident copy of it).
-    contract_sha256: String,
     /// `ReleaseInputs::exposure_ended`.
     exposure_ended: Option<String>,
 }
@@ -242,51 +230,6 @@ impl ProposalWeights {
 }
 
 use super::inventory::{btree_heap, string_heap, vec_heap};
-
-fn rows_heap(rows: &JointRows) -> u64 {
-    let mut bytes = vec_heap(&rows.row_start).saturating_add(vec_heap(&rows.column)).saturating_add(vec_heap(&rows.rate))
-        .saturating_add(vec_heap(&rows.diagonal)).saturating_add(vec_heap(&rows.reward)).saturating_add(vec_heap(&rows.components))
-        .saturating_add(vec_heap(&rows.status)).saturating_add(vec_heap(&rows.stopped));
-    if let Some(coupling) = &rows.price_increment {
-        bytes = bytes.saturating_add(vec_heap(&coupling.row_start)).saturating_add(vec_heap(&coupling.column))
-            .saturating_add(vec_heap(&coupling.value)).saturating_add(vec_heap(&coupling.diagonal));
-    }
-    for status in &rows.status {
-        if let RowStatus::Missing(reason) = status {
-            bytes = bytes.saturating_add(string_heap(reason));
-        }
-    }
-    bytes
-}
-
-fn policy_heap(policy: &ReferencePolicy) -> u64 {
-    policy.decisions.values().fold(btree_heap(&policy.decisions), |bytes, plan| bytes.saturating_add(vec_heap(plan)))
-}
-
-impl PublishedValue {
-    /// Heap bytes of this resident release (A0 keeps one for the §6.2
-    /// refresh; A4's memory budget and b_state double buffer count it):
-    /// every Vec and String buffer by its capacity, exactly; B-tree maps by
-    /// their node bound (`inventory::btree_heap`; a B-tree's allocation is
-    /// not observable exactly); nested heaps included. The struct itself is
-    /// not heap and not counted.
-    pub(crate) fn heap_bytes(&self) -> u64 {
-        let mut bytes = self.representatives.heap_bytes().saturating_add(vec_heap(&self.bands)).saturating_add(vec_heap(&self.pieces));
-        for band in &self.bands {
-            bytes = bytes.saturating_add(rows_heap(&band.rows)).saturating_add(policy_heap(&band.policy));
-        }
-        for piece in &self.pieces {
-            bytes = bytes.saturating_add(vec_heap(&piece.values.available)).saturating_add(vec_heap(&piece.values.nodes));
-            for node in &piece.values.nodes {
-                bytes = bytes.saturating_add(vec_heap(&node.values));
-            }
-        }
-        bytes.saturating_add(vec_heap(&self.switched.values)).saturating_add(vec_heap(&self.switched.available))
-            .saturating_add(vec_heap(&self.funding))
-            .saturating_add(string_heap(&self.contract_sha256))
-            .saturating_add(self.exposure_ended.as_ref().map_or(0, string_heap))
-    }
-}
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
 /// difference error), with the span bound of the values read.
@@ -355,7 +298,7 @@ impl PublishedValue {
 /// One released row at a time (`ReleasedTable::row_values`): its
 /// responsibility class (market condition leaf, inventory in lots, a
 /// working order and a command in flight per side), its centered value
-/// (USDC) and the span error of the read.
+/// (dimensionless log-wealth growth) and the span error of the read.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReleasedRowValue {
     pub row: usize,
@@ -673,26 +616,6 @@ impl ReleasedTable {
         }).collect())
     }
 
-    /// Whether every state of `states` reads an available row of this
-    /// table at `at_ns` (the refresh's coverage, §6.2): a state outside
-    /// the rows, on an unavailable row or a time outside the table is not
-    /// covered.
-    pub(crate) fn covers(&self, at_ns: u64, states: &[(ModelState, f64)]) -> Result<bool> {
-        let reader = match self.reader(at_ns) {
-            Ok(reader) => reader,
-            Err(reason) if reason.starts_with("Unknown") => return Ok(false),
-            Err(reason) => return Err(reason),
-        };
-        for (state, _) in states {
-            match reader.read(std::slice::from_ref(&(*state, 1.0))) {
-                Ok(_) => {}
-                Err(reason) if reason.starts_with("Unknown") => return Ok(false),
-                Err(reason) => return Err(reason),
-            }
-        }
-        Ok(true)
-    }
-
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
         let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
         let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
@@ -726,7 +649,7 @@ impl ReleasedReader<'_> {
             return Err("value read needs a nonnegative normalized state law".into());
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
-        for (state, mass) in states {
+        for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
             let row = self.table.project(state).ok_or("Unknown: a decision state lies outside the released rows")?;
             if !self.piece.available[row] {
                 return Err(format!("Unknown: value of row {row} is unavailable"));
@@ -877,7 +800,7 @@ fn funding_clock_bound(
 #[allow(clippy::too_many_arguments)]
 fn propagate(
     rows: &JointRows, representatives: &Representatives, mut terminal: Terminal, start_ns: u64, end_ns: u64,
-    funding: &[FundingSettlement], contract: &crate::contracts::Contract, constraints: &OperatingConstraints,
+    funding: &[FundingSettlement], contract: &crate::contracts::Contract,
     tail_budget: f64, interpolation_budget: Option<f64>, work: &mut dyn SolverWork,
 ) -> Result<(Terminal, Vec<PublishedPiece>)> {
     let mut boundaries: Vec<_> = funding.iter().copied().enumerate()
@@ -885,13 +808,12 @@ fn propagate(
     boundaries.sort_by_key(|(ordinal, settlement)| std::cmp::Reverse((settlement.at_ns, *ordinal)));
     let total_seconds = (end_ns - start_ns) as f64 / 1e9;
     let rows_states = states(representatives);
-    let wealth_rows = rows_states.iter().any(|state| state.wealth.is_some());
     let interval_rows = rows;
     let mid = midpoint(rows);
     let rows = &mid;
-    let needs_reverse = interpolation_budget.is_some() || (wealth_rows && boundaries.iter().any(|(_, event)| {
+    let needs_reverse = interpolation_budget.is_some() || boundaries.iter().any(|(_, event)| {
         event.window_ns != 0 && (event.rate.lower != 0.0 || event.rate.upper != 0.0)
-    }));
+    });
     let reverse = needs_reverse.then(|| ReverseDependencies::new(rows, work)).transpose()?;
     // Every piece of this call solves the same rows (`value::ReductionMemo`).
     let mut memo = super::value::ReductionMemo::default();
@@ -909,13 +831,13 @@ fn propagate(
             // An exactly zero rate commutes with every economic event: the
             // boundary changes only the calendar cursor.
             let zero_rate = settlement.rate.lower == 0.0 && settlement.rate.upper == 0.0;
-            let moving_wealth = wealth_rows && settlement.window_ns != 0 && !zero_rate
+            let moving_wealth = settlement.window_ns != 0 && !zero_rate
                 && rows_states.iter().any(|state| {
                     state.wealth.is_some() && state.funding_cursor == ordinal && state.core.inventory != 0
                 });
-            let transition_rate = if wealth_rows { settlement.rate } else { Interval::point(settlement.point_rate) };
-            let (reward, mut successors) = funding_jump(&rows_states, contract, transition_rate, ordinal, constraints)?;
-            let (support, _) = funding_jump(&rows_states, contract, settlement.rate, ordinal, constraints)?;
+            let transition_rate = settlement.rate;
+            let (support, mut successors) = funding_jump(&rows_states, contract, transition_rate, ordinal)?;
+            let reward = support.clone();
             let wealth_timing = if moving_wealth {
                 let earliest = settlement.at_ns.checked_sub(settlement.window_ns)
                     .ok_or("invalid Funding clock window")?;
@@ -938,14 +860,7 @@ fn propagate(
             let width = reward.iter().zip(&support).filter(|(point, _)| point.lower.is_finite())
                 .map(|(point, support)| 2.0 * (support.upper - point.lower).max(point.lower - support.lower))
                 .fold(rounding, f64::max);
-            let departure = (0..rows.len()).filter(|&i| terminal.available[i])
-                .map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
-            let largest = support.iter().filter(|cash| cash.lower.is_finite())
-                .map(|cash| cash.lower.abs().max(cash.upper.abs())).fold(0.0_f64, f64::max);
-            let timing = if wealth_rows { wealth_timing } else {
-                departure * settlement.window_ns as f64 / 1e9 * 2.0 * largest
-            };
-            let width = width + timing;
+            let width = width + wealth_timing;
             let after = terminal.centered();
             let jumped = calendar_jump(&after, 0, &CalendarJump { reward: &reward, successors: &successors })?;
             terminal = Terminal {
@@ -1108,7 +1023,7 @@ fn operating_cutoff_switch(
 ) -> Result<Switch> {
     let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.operating_end_ns);
     Switch::new(
-        ordinary, &DisposalPolicy { contract: inputs.contract }, inputs.economics.constraints,
+        ordinary, &DisposalPolicy { contract: inputs.contract },
         funding_cursor, work,
     )
 }
@@ -1116,7 +1031,6 @@ fn operating_cutoff_switch(
 /// Steps 2–4: the disposal rows from the switched states of `ordinary`,
 /// G at T_g, then back to T.
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
-    let constraints = inputs.economics.constraints;
     let switch = operating_cutoff_switch(inputs, ordinary, work)?;
     let mut representatives = Representatives::default();
     switch.add_points(&mut representatives, work)?;
@@ -1127,53 +1041,38 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
             break rows;
         }
     };
-    let settled_rows: Vec<bool> = representatives.nodes.iter().map(|node| settled(&node.class)).collect();
-    let wealth_rows = ordinary.nodes.iter().any(|node| node.state.wealth.is_some());
-    let (at_cutoff, reward) = if wealth_rows {
-        let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.cutoff_ns);
-        let mut terminal = Terminal {
-            values: vec![0.0; rows.len()],
-            available: vec![false; rows.len()],
-            span_error: 0.0,
-            enclosure: 0.0,
-        };
-        for (row, node) in representatives.nodes.iter().enumerate() {
-            let state = node.state;
-            if state.funding_cursor != funding_cursor {
-                continue;
-            }
-            work.charge(1)?;
-            let refusals = work.refusals();
-            let value = match super::terminal::covered_closeout(
-                &state, inputs.contract, inputs.disposal_economics, inputs.cutoff_ns, inputs.law.disposal_depth(), work,
-            ) {
-                Ok(Some(value)) => value,
-                Ok(None) => continue,
-                Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refusals) => continue,
-                Err(reason) => return Err(reason),
-            };
-            terminal.values[row] = value.midpoint();
-            terminal.available[row] = true;
-            let distance = value.sub(Interval::point(terminal.values[row]))?;
-            terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
-        }
-        let reward = reward_half(&rows, &terminal.available).term(0.0);
-        (terminal, reward)
-    } else {
-        let g = settle_until_flat(&midpoint(&rows), &settled_rows, budget / 2.0, inputs.after_cutoff, work)?;
-        // The enclosure carried by the same transience factor N/(1 − ρ).
-        let factor = if g.block == 0 { 0.0 } else { g.block as f64 / (1.0 - g.contraction) };
-        let departure = (0..rows.len()).filter(|&i| g.available[i] && !settled_rows[i])
-            .map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
-        let half = reward_half(&rows, &g.available);
-        let reward = half.term(if departure > 0.0 { factor / departure } else { 0.0 });
-        let enclosure = reward.contribution;
-        let at_cutoff = Terminal { values: g.values, available: g.available, span_error: g.span_error, enclosure };
-        (at_cutoff, reward)
+    let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.cutoff_ns);
+    let mut terminal = Terminal {
+        values: vec![0.0; rows.len()],
+        available: vec![false; rows.len()],
+        span_error: 0.0,
+        enclosure: 0.0,
     };
+    for (row, node) in representatives.nodes.iter().enumerate() {
+        let state = node.state;
+        if state.funding_cursor != funding_cursor {
+            continue;
+        }
+        work.charge(1)?;
+        let refusals = work.refusals();
+        let value = match super::terminal::covered_closeout(
+            &state, inputs.contract, inputs.disposal_economics, inputs.cutoff_ns, inputs.law.disposal_depth(), work,
+        ) {
+            Ok(Some(value)) => value,
+            Ok(None) => continue,
+            Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refusals) => continue,
+            Err(reason) => return Err(reason),
+        };
+        terminal.values[row] = value.midpoint();
+        terminal.available[row] = true;
+        let distance = value.sub(Interval::point(terminal.values[row]))?;
+        terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
+    }
+    let reward = reward_half(&rows, &terminal.available).term(0.0);
+    let (at_cutoff, reward) = (terminal, reward);
     let (at_operating_end, _) = propagate(
         &rows, &representatives, at_cutoff, inputs.operating_end_ns, inputs.cutoff_ns, inputs.funding,
-        inputs.contract, constraints, budget / 2.0, None, work,
+        inputs.contract, budget / 2.0, None, work,
     )?;
     Ok(Disposal { representatives, at_operating_end, reward })
 }
@@ -1247,7 +1146,7 @@ fn ordinary_values(
         let share = tail_budget * (band.end_ns - band.start_ns) as f64 / total;
         let (next, band_pieces) = propagate(
             &band.rows, &representatives, terminal, band.start_ns, band.end_ns, inputs.funding, inputs.contract,
-            inputs.economics.constraints, share, Some(interpolation_budget), work,
+            share, Some(interpolation_budget), work,
         )?;
         pieces.extend(band_pieces);
         terminal = next;
@@ -1435,18 +1334,17 @@ fn improved(
 /// (weights rank proposals only; acceptance is proved separately).
 fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut dyn SolverWork) -> Result<Vec<Option<(Vec<f64>, f64)>>> {
     let n = evaluated.representatives.len();
-    let wealth_rows = inputs.exposure.iter().any(|(state, _)| state.wealth.is_some());
     let mut out = vec![None; evaluated.bands.len()];
     // A time window bounds values but does not identify the forward
     // occupation of the pre- and post-settlement wealth coordinates.
-    if wealth_rows && inputs.funding.iter().any(|funding| funding.at_ns <= inputs.operating_end_ns && funding.window_ns != 0) {
+    if inputs.funding.iter().any(|funding| funding.at_ns <= inputs.operating_end_ns && funding.window_ns != 0) {
         return Ok(out);
     }
     let mut law = vec![0.0; n];
     for (state, weight) in inputs.exposure {
         match evaluated.representatives.index(state) {
             Some(row) => law[row] += weight,
-            None if wealth_rows && *weight > 0.0 => return Ok(out),
+            None if *weight > 0.0 => return Ok(out),
             None => {}
         }
     }
@@ -1491,15 +1389,15 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
                 at = until;
             }
             if let Some((ordinal, settlement)) = settlement {
-                let transition_rate = if wealth_rows { settlement.rate } else { Interval::point(settlement.point_rate) };
-                let (_, successors) = funding_jump(&rows_states, inputs.contract, transition_rate, ordinal, inputs.economics.constraints)?;
+                let transition_rate = settlement.rate;
+                let (_, successors) = funding_jump(&rows_states, inputs.contract, transition_rate, ordinal)?;
                 let mut moved = vec![0.0; n];
                 for (row, mass) in law.iter().enumerate() {
                     match successors.get(row).filter(|list| !list.is_empty()) {
                         Some(list) => for &(target, weight) in list {
                             moved[target] += mass * weight;
                         },
-                        None if wealth_rows && *mass > 0.0 => return Ok(out),
+                        None if *mass > 0.0 => return Ok(out),
                         None => moved[row] += mass,
                     }
                 }
@@ -1644,7 +1542,7 @@ fn score_reaction(
         value: values.nodes[node].values[row], weights: vec![(row, 1.0)], span_error,
         span,
     };
-    match super::decide::score(economics.constraints, &staged, read) {
+    match super::decide::score(&staged, read) {
         Ok(value) => Ok(Reaction::Value(value)),
         Err(reason) if reason.starts_with("Unknown") => Ok(Reaction::Unavailable),
         Err(reason) => Err(reason),
@@ -1858,212 +1756,6 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
 fn gamma(terms: usize) -> f64 {
     let k = terms as f64 * EPS;
     k / (1.0 - k)
-}
-
-/// Evidence for a background refresh (§6.2): a bound on how far the value
-/// a decision reads at `at_ns` moves when the frozen model is replaced.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct RefreshEvidence {
-    pub at_ns: u64,
-    /// Span bound of V_new − V̂_old at `at_ns` over the published rows.
-    pub value_change: f64,
-}
-
-/// One evaluated legal candidate as the refresh judges it. With the
-/// differences against the baseline (subscript a − 0), the new action
-/// difference minus the published one is
-///   ΔA = Δj + w'ᵀV' − wᵀV = Δj + w'ᵀ(V' − V) + (w' − w)ᵀV,
-/// so `weight_distance` is the NEW stage's ‖w'_a − w'_0‖₁ (it carries the
-/// value change: |w'ᵀΔV| ≤ ‖w'_a − w'_0‖₁·change/2, the difference of two
-/// laws summing to zero) and `other_change` bounds
-/// |Δj_a − Δj_0| + |((w'_a − w'_0) − (w_a − w_0))ᵀ V| on the published V
-/// (immediate reward and projection; USDC), both computed by the decision
-/// side (A3) from the new and old stage of the same plan (§6.2 "实际
-/// Δj,Δw 也进入 ΔA"). `b` is the published B = A − ε; B also moves with
-/// ε: `error_change` bounds |ε'_a − ε_a|, ε' the numerical error of the
-/// new stage's action difference read on the published table (its weights,
-/// rounding and truncation; `decide::advantage`), computed by A3 likewise.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct RefreshCandidate {
-    pub b: f64,
-    pub weight_distance: f64,
-    pub other_change: f64,
-    pub error_change: f64,
-}
-
-impl RefreshEvidence {
-    /// Whether the change can alter the decision (§6.2: no opportunity is
-    /// ignored because the current winner is stable). The decision takes
-    /// the largest positive B among the plans the live checks admit (a
-    /// subset of these candidates: the refresh admits every plan, the live
-    /// decision also passes its risk, quote and request-window gates).
-    /// Each B moves by at most its shift s = ‖w'_a − w'_0‖₁·change/2 +
-    /// other_change (A) + error_change (ε). It may change when:
-    /// - a candidate's B may change sign, |B| ≤ s;
-    /// - two candidates that may both be positive (B + s > 0) may swap,
-    ///   |B₁ − B₂| ≤ s₁ + s₂.
-    ///
-    /// Otherwise the largest positive B of every admitted subset is the
-    /// same plan. Two candidates certainly negative may swap freely.
-    pub(crate) fn may_change(&self, candidates: &[RefreshCandidate]) -> bool {
-        let shift = |candidate: &RefreshCandidate| {
-            (candidate.weight_distance * self.value_change / 2.0 + candidate.other_change + candidate.error_change)
-                * (1.0 + 4.0 * EPS)
-        };
-        candidates.iter().any(|candidate| candidate.b.abs() <= shift(candidate))
-            || candidates.iter().enumerate().any(|(i, first)| {
-                first.b + shift(first) > 0.0 && candidates[i + 1..].iter().any(|second| {
-                    second.b + shift(second) > 0.0 && (first.b - second.b).abs() <= shift(first) + shift(second)
-                })
-            })
-    }
-}
-
-impl PublishedValue {
-    /// The refresh defect of §6.2 on the same states, references and
-    /// calendar: the old values put into the new frozen equation,
-    /// R_new = Δb + ΔL V_old, on every ordinary band from T back to
-    /// `at_ns`, and the terminal change ΔG at T from the new disposal on
-    /// the same switched points. span(δV) ≤ span(ΔG) + ∫ span(R_new): e^{sL}
-    /// and the normalized calendar jumps are span non-expansive. R_new is
-    /// affine between nodes of the published (piecewise linear) values, so
-    /// the span at the endpoints bounds it, plus (dep_new + dep_old) times
-    /// the read error (the old numerical defect). The read error at
-    /// `at_ns` is added once. None: the new law reaches a state the old
-    /// rows do not have, or the change is not boundable on them — the
-    /// release must be recomputed (§6.2 "不可界定...明确失效/重算").
-    pub(crate) fn refresh_evidence(
-        &self, inputs: &ReleaseInputs<'_>, at_ns: u64, work: &mut dyn SolverWork,
-    ) -> Result<Option<RefreshEvidence>> {
-        // A certified reuse must compare the same wealth-coordinate cash
-        // successors. The monetary refresh defect does not certify this.
-        if inputs.exposure.iter().any(|(state, _)| state.wealth.is_some()) {
-            return Ok(None);
-        }
-        if !(inputs.now_ns <= at_ns && at_ns < self.operating_end_ns) || inputs.operating_end_ns != self.operating_end_ns {
-            return Ok(None);
-        }
-        // Another settlement set or window, other constraint prices or
-        // another contract: not bounded here (the calendar or authorization
-        // change triggers the recompute on its own). A settlement of the same
-        // set at another forecast rate changes its jump reward:
-        // δV(t⁻) = J δV(t⁺) + Δr, the successor law J unchanged (checked),
-        // so it adds span(Δr) (J is span non-expansive).
-        let calendar: Vec<FundingSettlement> = inputs.funding.iter().copied()
-            .filter(|settlement| settlement.at_ns > at_ns && settlement.at_ns <= inputs.cutoff_ns).collect();
-        let published: Vec<FundingSettlement> = self.funding.iter().copied().filter(|settlement| settlement.at_ns > at_ns).collect();
-        if calendar.len() != published.len()
-            || calendar.iter().zip(&published).any(|(new, old)| (new.at_ns, new.window_ns) != (old.at_ns, old.window_ns))
-            || *inputs.economics.constraints != self.constraints
-            || crate::joint::controller::fingerprint(inputs.contract)? != self.contract_sha256
-        {
-            return Ok(None);
-        }
-        let representatives = &self.representatives;
-        let n = representatives.len();
-        let mut jump_change = 0.0_f64;
-        let rows_states = states(representatives);
-        for (new, old) in calendar.iter().zip(&published) {
-            if new.point_rate == old.point_rate {
-                continue;
-            }
-            let jump = |rate: f64| funding_jump(&rows_states, inputs.contract, Interval::point(rate), 0, inputs.economics.constraints);
-            let ((new_reward, new_successors), (old_reward, old_successors)) = (jump(new.point_rate)?, jump(old.point_rate)?);
-            if new_successors != old_successors {
-                return Ok(None);
-            }
-            // The rows that have a value just before this settlement: those
-            // of the piece ending at it (the ordinary terminal's at T or later).
-            let available = self.pieces.iter().find(|piece| piece.end_ns == new.at_ns)
-                .map_or(&self.switched.available, |piece| &piece.values.available);
-            let (mut low, mut high, mut magnitude) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
-            for ((a, b), _) in new_reward.iter().zip(&old_reward).zip(available).filter(|(_, available)| **available) {
-                if !(a.lower.is_finite() && a.upper.is_finite() && b.lower.is_finite() && b.upper.is_finite()) {
-                    // An available row's jump reward without a value: not
-                    // bounded here. Unavailable rows have no value to move.
-                    return Ok(None);
-                }
-                let gap = a.midpoint() - b.midpoint();
-                low = low.min(gap);
-                high = high.max(gap);
-                magnitude = magnitude.max(a.midpoint().abs()).max(b.midpoint().abs());
-            }
-            if low <= high {
-                jump_change += (high - low) + 4.0 * EPS * magnitude;
-            }
-        }
-        let new_disposal = disposal(inputs, representatives, inputs.budget / 4.0, work)?;
-        let (switched, _, _) = switch_terminal(inputs, representatives, &new_disposal, work)?;
-        let old = &self.switched;
-        if switched.values.len() != n || (0..n).any(|i| old.available[i] && !switched.available[i]) {
-            return Ok(None);
-        }
-        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-        for i in (0..n).filter(|&i| old.available[i]) {
-            let gap = switched.values[i] - old.values[i];
-            low = low.min(gap);
-            high = high.max(gap);
-        }
-        let mut change = if low <= high { high - low } else { 0.0 }
-            + switched.span_error + old.span_error + switched.enclosure + old.enclosure + jump_change;
-        let mut read_error = None;
-        for band in &self.bands {
-            if band.end_ns <= at_ns {
-                continue;
-            }
-            let mut scratch = representatives.clone();
-            let new_rows = build_rows(&mut scratch, inputs.law, &band.policy, inputs.economics, None, work)?;
-            if scratch.len() != n || new_rows.len() != n {
-                return Ok(None);
-            }
-            let (old_rows, new_rows) = (midpoint(&band.rows), midpoint(&new_rows));
-            for piece in self.pieces.iter().filter(|piece| piece.start_ns >= band.start_ns && piece.end_ns <= band.end_ns && piece.end_ns > at_ns) {
-                let available = &piece.values.available;
-                if (0..n).any(|i| available[i] && (new_rows.status[i] != RowStatus::Built
-                    || new_rows.column[new_rows.row_start[i]..new_rows.row_start[i + 1]].iter().any(|&j| !available[j])))
-                {
-                    return Ok(None);
-                }
-                let departure = |rows: &JointRows| (0..n).filter(|&i| available[i]).map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
-                let rates = departure(&new_rows) + departure(&old_rows);
-                // Remaining seconds inside the piece at `at_ns`.
-                let reach = (piece.end_ns - at_ns.max(piece.start_ns)) as f64 / 1e9;
-                let mut grid: Vec<f64> = piece.values.nodes.iter().map(|node| node.seconds).filter(|&s| s < reach).collect();
-                grid.push(reach);
-                work.charge(grid.len().saturating_mul(new_rows.column.len() + old_rows.column.len() + n))?;
-                let mut previous: Option<(f64, f64)> = None;
-                for &seconds in &grid {
-                    let (values, error) = read_piece(piece, seconds);
-                    let (mut r_low, mut r_high, mut magnitude) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
-                    for i in (0..n).filter(|&i| available[i]) {
-                        let mut residual = new_rows.reward[i].midpoint() - old_rows.reward[i].midpoint();
-                        for (rows, sign) in [(&new_rows, 1.0), (&old_rows, -1.0)] {
-                            for entry in rows.row_start[i]..rows.row_start[i + 1] {
-                                let term = sign * rows.rate[entry] * (values[rows.column[entry]] - values[i]);
-                                residual += term;
-                                magnitude = magnitude.max(term.abs());
-                            }
-                        }
-                        r_low = r_low.min(residual);
-                        r_high = r_high.max(residual);
-                    }
-                    // Between nodes the true V_old leaves the linear read by
-                    // the piece's interpolation error (none in a node read).
-                    let span = if r_low <= r_high { r_high - r_low } else { 0.0 }
-                        + 2.0 * rates * (error + piece.interpolation_error) + gamma(new_rows.column.len() + old_rows.column.len() + 4) * 2.0 * magnitude * n as f64;
-                    if let Some((before, before_span)) = previous {
-                        change += (seconds - before) * before_span.max(span);
-                    }
-                    previous = Some((seconds, span));
-                    if piece.start_ns <= at_ns && seconds == reach {
-                        read_error = Some(error);
-                    }
-                }
-            }
-        }
-        let Some(read_error) = read_error else { return Ok(None) };
-        Ok(Some(RefreshEvidence { at_ns, value_change: (change + read_error) * (1.0 + 8.0 * EPS) }))
-    }
 }
 
 /// Build the release (module doc).
@@ -2296,10 +1988,6 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         improvements,
         proposal_weights: evaluated.weights.get().map(|weights| ProposalWeights::of(weights)),
         disposal_reward: Some(disposal.reward),
-        switched: evaluated.switched,
-        funding: inputs.funding.iter().copied().filter(|settlement| settlement.at_ns > inputs.now_ns && settlement.at_ns <= inputs.cutoff_ns).collect(),
-        constraints: inputs.economics.constraints.clone(),
-        contract_sha256: crate::joint::controller::fingerprint(inputs.contract)?,
         exposure_ended: inputs.exposure_ended.map(str::to_owned),
     })
 }
@@ -2308,24 +1996,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 mod tests {
     use super::*;
 
-    /// The refresh re-solves when the decision of any admitted subset may
-    /// change: a candidate may change sign, or two that may be positive
-    /// may swap. Two certainly negative candidates swapping do not trigger.
-    #[test]
-    fn a_refresh_resolves_only_when_the_decision_may_change() {
-        let evidence = RefreshEvidence { at_ns: 0, value_change: 0.02 };
-        let candidate = |b: f64| RefreshCandidate { b, weight_distance: 1.0, other_change: 0.0, error_change: 0.0 };
-        // shift = 0.01 each.
-        assert!(!evidence.may_change(&[candidate(1.0), candidate(0.5), candidate(-0.5)]));
-        // A positive B near zero may change sign.
-        assert!(evidence.may_change(&[candidate(1.0), candidate(1e-6)]));
-        // Two positive candidates within the shifts of each other may swap,
-        // whether or not they lead (the leader may be refused live).
-        assert!(evidence.may_change(&[candidate(1.0), candidate(0.30), candidate(0.305)]));
-        assert!(evidence.may_change(&[candidate(1.0), candidate(0.985)]));
-        // Two certainly negative candidates swap freely.
-        assert!(!evidence.may_change(&[candidate(-0.50), candidate(-0.505)]));
-    }
+
     use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
     use crate::control::value::tests::chain;
@@ -2455,30 +2126,7 @@ mod tests {
         assert_eq!(common_action(&plans, 0, 2, true, span_error).unwrap(), Some(2));
     }
 
-    /// §6.2: a refresh matters only where the bounded value change can
-    /// move a candidate's B across zero or swap two candidates.
-    #[test]
-    fn refresh_evidence_flags_only_decisions_it_can_change() {
-        let evidence = RefreshEvidence { at_ns: 0, value_change: 0.002 };
-        let candidate = |b: f64, weight_distance: f64, other_change: f64| RefreshCandidate { b, weight_distance, other_change, error_change: 0.0 };
-        assert!(evidence.may_change(&[candidate(0.0005, 2.0, 0.0)]));
-        assert!(!evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.003, 1.0, 0.0)]));
-        assert!(evidence.may_change(&[candidate(0.01, 2.0, 0.0), candidate(0.0085, 1.0, 0.0)]));
-        // A change of the immediate reward alone (Δj) can flip B.
-        assert!(evidence.may_change(&[candidate(0.01, 0.0, 0.011)]));
-        // Review counterexample: the new stage's ‖w'_a − w'_0‖₁ = 1.5 (not
-        // the published 0.5) carries the cross term: change 0.004 moves A by
-        // up to 0.003 + other 0.001 ≥ B = 0.0025.
-        let refresh = RefreshEvidence { at_ns: 0, value_change: 0.004 };
-        assert!(refresh.may_change(&[candidate(0.0025, 1.5, 0.001)]));
-        assert!(!refresh.may_change(&[candidate(0.0025, 0.5, 0.0)]));
-        // Review counterexample F-a: B = 0.003 (A 0.004, ε 0.001) with
-        // shift 0.002 in A stays positive, but ε' up to 0.004 (|Δε| 0.003)
-        // can make B' negative: the ε change counts.
-        let with_error = RefreshCandidate { b: 0.003, weight_distance: 1.0, other_change: 0.0, error_change: 0.003 };
-        assert!(refresh.may_change(&[with_error]));
-        assert!(!refresh.may_change(&[RefreshCandidate { error_change: 0.0, ..with_error }]));
-    }
+
 
     /// A Regular Funding settlement exactly at T belongs to the ordinary
     /// piece ending at T (half-open (start, end]) and only to it: the
@@ -2487,20 +2135,27 @@ mod tests {
     #[test]
     fn a_settlement_at_t_is_charged_once_in_the_ordinary_piece() {
         let contract = crate::control::kernel::joint_fill::tests::test_contract();
-        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.25, 0.0] };
-        let rows = chain(2, &[(0, 1, 0.5), (1, 0, 0.5)], &[0.0, 0.0]);
+        let rows = chain(4, &[(0, 1, 0.5), (1, 0, 0.5)], &[0.0; 4]);
         let mut representatives = Representatives::default();
+        let rate = Interval::point(1e-4);
         for inventory in [1, 0] {
             let mut state = crate::control::kernel::generator::tests::base();
             state.core.inventory = inventory;
+            state.wealth = Some(crate::control::kernel::generator::WealthKey::UNIT);
             representatives.add_exposure(state, 1.0, &mut usize::MAX.clone()).unwrap();
+        }
+        for row in 0..2 {
+            let state = representatives.nodes[row].state;
+            let cash = super::super::release::funding_cash(&state, &contract, rate).unwrap();
+            let funded = super::super::release::funded_calendar_successor(state, 0, cash).unwrap();
+            representatives.add_exposure(funded, 1.0, &mut usize::MAX.clone()).unwrap();
         }
         let operating_end_ns = 2_000_000_000;
         let cutoff_ns = 3_000_000_000;
         let settlement = FundingSettlement { at_ns: operating_end_ns, window_ns: 0, rate: Interval::point(1e-4), point_rate: 1e-4 };
-        let terminal = || Terminal { values: vec![0.0, 0.0], available: vec![true, true], span_error: 0.0, enclosure: 0.0 };
+        let terminal = || Terminal { values: vec![0.0; 4], available: vec![true; 4], span_error: 0.0, enclosure: 0.0 };
         let run = |start: u64, end: u64, from: Terminal, funding: &[FundingSettlement]| {
-            propagate(&rows, &representatives, from, start, end, funding, &contract, &constraints, 1e-9, None, &mut usize::MAX.clone())
+            propagate(&rows, &representatives, from, start, end, funding, &contract, 1e-9, None, &mut usize::MAX.clone())
                 .unwrap().0
         };
         let gap = |terminal: &Terminal| terminal.values[0] - terminal.values[1];
@@ -2511,7 +2166,7 @@ mod tests {
         // The ordinary piece ending at T applies it, once.
         let ordinary_with = run(0, operating_end_ns, disposal_with.clone(), &[settlement]);
         let ordinary_without = run(0, operating_end_ns, disposal_without, &[]);
-        let (cash, _) = funding_jump(&[representatives.nodes[0].state], &contract, settlement.rate, 0, &constraints).unwrap();
+        let (cash, _) = funding_jump(&states(&representatives), &contract, settlement.rate, 0).unwrap();
         let charged = gap(&ordinary_with) - gap(&ordinary_without);
         // e^{sL} shrinks a row gap by e^{−s·(0.5+0.5)} over the 2 s piece.
         let expected = cash[0].midpoint() * (-2.0_f64).exp();

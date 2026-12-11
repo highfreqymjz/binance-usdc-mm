@@ -50,7 +50,25 @@ impl Interval {
         if other == Self::point(0.0) {
             return Ok(self);
         }
-        Self::rounded(self.lower + other.lower, self.upper + other.upper)
+        // TwoSum recovers the exact rounding residual of a binary64 sum.
+        // Widen only the endpoint rounded inward. Exact cash changes then
+        // retain their exact wealth key across economically neutral cycles.
+        let endpoint = |a: f64, b: f64, lower: bool| -> Result<f64> {
+            let sum = a + b;
+            if !sum.is_finite() {
+                return Err("cell interval addition overflow".into());
+            }
+            let b_virtual = sum - a;
+            let residual = (a - (sum - b_virtual)) + (b - b_virtual);
+            Ok(if lower && residual < 0.0 {
+                sum.next_down()
+            } else if !lower && residual > 0.0 {
+                sum.next_up()
+            } else {
+                sum
+            })
+        };
+        Self::new(endpoint(self.lower, other.lower, true)?, endpoint(self.upper, other.upper, false)?)
     }
     fn neg(self) -> Self {
         Self {
