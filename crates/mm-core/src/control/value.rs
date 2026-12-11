@@ -1051,8 +1051,34 @@ fn evaluate_columns(
     }
     let terminal: Vec<f64> = sub.index.iter().map(|&i| rows.boundary_value[i]
         .map_or(segment.terminal[i], Interval::midpoint)).collect();
-    let boundary_span = sub.index.iter().filter_map(|&i| rows.boundary_value[i])
-        .map(Interval::width).fold(0.0_f64, f64::max);
+    // A boundary is absorbing. Starting in the interior, its radius
+    // contributes only on first exit. Integrating the radius-weighted
+    // exit intensity up to exit bounds that expected radius at each time.
+    let mut boundary_radius = 0.0_f64;
+    let mut second_boundary_radius = 0.0_f64;
+    let mut boundary_intensity = 0.0_f64;
+    let radius = |row: usize| -> Result<f64> {
+        let Some(boundary) = rows.boundary_value[row] else { return Ok(0.0) };
+        let midpoint = Interval::point(boundary.midpoint());
+        Ok(midpoint.sub(Interval::point(boundary.lower))?.upper
+            .max(Interval::point(boundary.upper).sub(midpoint)?.upper))
+    };
+    for &row in &sub.index {
+        let row_radius = radius(row)?;
+        second_boundary_radius = second_boundary_radius.max(boundary_radius.min(row_radius));
+        boundary_radius = boundary_radius.max(row_radius);
+        if rows.boundary_value[row].is_some() {
+            continue;
+        }
+        let mut intensity = Interval::point(0.0);
+        for edge in rows.row_start[row]..rows.row_start[row + 1] {
+            let target_radius = radius(rows.column[edge])?;
+            if target_radius > 0.0 {
+                intensity = intensity.add(Interval::point(target_radius).scale(rows.rate[edge])?)?;
+            }
+        }
+        boundary_intensity = boundary_intensity.max(intensity.upper);
+    }
     let columns = (0..checked.columns).map(|column| {
         let reward: Vec<f64> = sub.index.iter().map(|&i| {
             rewards.map_or_else(|| rows.reward[i].midpoint(), |rewards| rewards[i][column])
@@ -1064,10 +1090,22 @@ fn evaluate_columns(
     }).collect();
     let strip = Strip {
         nodes: segment.nodes, budget: segment.budget,
-        terminal_span_error: segment.terminal_span_error + boundary_span,
+        terminal_span_error: segment.terminal_span_error,
         rows: n, to_rounding: false,
     };
-    propagate_compact(&sub, &strip, &terminal, columns, checked.items, work)
+    let mut solved = propagate_compact(&sub, &strip, &terminal, columns, checked.items, work)?;
+    if boundary_radius > 0.0 {
+        for column in &mut solved {
+            for node in &mut column.nodes {
+                // Starting on a leaf incurs its radius immediately. All
+                // interior states share the smaller time-dependent bound.
+                let interior = (node.seconds * boundary_intensity).next_up().min(boundary_radius);
+                let extra = Interval::point(boundary_radius).add(Interval::point(interior.max(second_boundary_radius)))?;
+                node.span_error = Interval::point(node.span_error).add(extra)?.upper;
+            }
+        }
+    }
+    Ok(solved)
 }
 
 /// The centered uniformization on one compact closed CSR: per reward
