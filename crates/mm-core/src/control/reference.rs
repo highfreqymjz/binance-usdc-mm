@@ -171,6 +171,10 @@ pub(crate) struct ReferencePolicy {
 }
 
 impl ReactivePolicy for ReferencePolicy {
+    fn reuse_wealth_domains(&self) -> bool {
+        true
+    }
+
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         if self.decisions.is_empty() || observed.economic_bbo_atoms.is_none() {
             return Ok(Vec::new());

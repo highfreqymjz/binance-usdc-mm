@@ -1430,7 +1430,7 @@ fn improved(
                     let domain = Domain { depth: Domain::depth_in_model(inputs.depth_law), ..inputs.domain };
                     for_each_candidate(&observed, &domain, tick, work, &mut |plan, work| {
                         let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
-                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, span, economics)? {
+                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, span, piece.enclosure, economics)? {
                             Reaction::Value(value) => value,
                             Reaction::Outside(successor) => {
                                 outside.push((successor, flux));
@@ -1677,14 +1677,15 @@ enum Reaction {
 #[allow(clippy::too_many_arguments)]
 fn score_reaction(
     state: &ModelState, mark: &JointMark, changes: Vec<Change>, evaluated: &Evaluated, values: &CenteredValues,
-    node: usize, span_error: f64, span: f64, economics: &RowEconomics<'_>,
+    node: usize, span_error: f64, span: f64, enclosure: f64, economics: &RowEconomics<'_>,
 ) -> Result<Reaction> {
     let (successor, reward) = match mark_successor(state, mark, &Fixed(changes), economics) {
         Ok(successor) => successor,
         Err(error) if error.starts_with("Unknown") => return Ok(Reaction::Unavailable),
         Err(error) => return Err(error),
     };
-    let Some(row) = evaluated.representatives.index(&successor) else {
+    let Some(row) = evaluated.representatives.index(&successor)
+        .or_else(|| evaluated.representatives.enclosing_index(&successor)) else {
         return Ok(Reaction::Outside(successor));
     };
     if !values.available[row] {
@@ -1698,7 +1699,10 @@ fn score_reaction(
         span,
     };
     match super::decide::score(&staged, read) {
-        Ok(value) => Ok(Reaction::Value(value)),
+        Ok(mut value) => {
+            value.rounding = Interval::point(value.rounding).add(Interval::point(enclosure))?.upper;
+            Ok(Reaction::Value(value))
+        }
         Err(reason) if reason.starts_with("Unknown") => Ok(Reaction::Unavailable),
         Err(reason) => Err(reason),
     }
@@ -1719,8 +1723,7 @@ fn improvement_split(
         return Ok(None);
     }
     let range = &current.bands[band];
-    // The same midpoint model the values solve.
-    let (current_rows, proposed_rows) = (midpoint(&range.rows), midpoint(proposed_rows));
+    let current_rows = &range.rows;
     let mut nodes: Vec<(u64, bool)> = Vec::new();
     for piece in current.pieces.iter().filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns) {
         let available = &piece.values.available;
@@ -1739,7 +1742,7 @@ fn improvement_split(
             let proven = closed_both && {
                 work.charge(proposed_rows.column.len() + current_rows.column.len() + n)?;
                 improvement_residual(
-                    &current_rows, &proposed_rows, &node.values,
+                    current_rows, proposed_rows, &node.values,
                     node.span_error + piece.interpolation_error + piece.enclosure, available,
                 )?
             };
@@ -1849,7 +1852,10 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
         }
         (sum, magnitude)
     };
-    let reward_gap = new_rows.reward[anchor].midpoint() - old_rows.reward[anchor].midpoint();
+    let reward_gap = other.rows.reward[anchor].sub(range.rows.reward[anchor])?;
+    let reward_gap_mid = reward_gap.midpoint();
+    let reward_gap_error = reward_gap.sub(Interval::point(reward_gap_mid))?;
+    let reward_gap_error = reward_gap_error.upper.max(-reward_gap_error.lower);
     let (mut c_low, mut c_high) = (0.0_f64, 0.0_f64);
     let mut start: Option<(Vec<f64>, f64)> = None;
     // δV just after the previous piece's start, per row (lower, upper).
@@ -1868,16 +1874,18 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
         for &seconds in &grid {
             let (old_values, old_error) = read_piece(old, seconds);
             let (new_values, new_error) = read_piece(new, seconds);
+            let old_error = old_error + old.enclosure;
+            let new_error = new_error + new.enclosure;
             let delta: Vec<f64> = (0..n).map(|j| {
                 (new_values[j] - new_values[anchor]) - (old_values[j] - old_values[anchor])
             }).collect();
             let (new_flow, new_magnitude) = flow(&new_rows, &delta);
             let (plus, plus_magnitude) = flow(&new_rows, &old_values);
             let (minus, minus_magnitude) = flow(&old_rows, &old_values);
-            let g = new_flow + reward_gap + plus - minus;
-            let g_error = new_departure * (old_error + new_error) + (new_departure + old_departure) * old_error
+            let g = new_flow + reward_gap_mid + plus - minus;
+            let g_error = reward_gap_error + new_departure * (old_error + new_error) + (new_departure + old_departure) * old_error
                 + gamma(old_rows.row_start[anchor + 1] - old_rows.row_start[anchor] + new_rows.row_start[anchor + 1] - new_rows.row_start[anchor] + 4)
-                    * (new_magnitude + plus_magnitude + minus_magnitude + reward_gap.abs());
+                    * (new_magnitude + plus_magnitude + minus_magnitude + reward_gap_mid.abs());
             if let Some((before, before_g, before_error)) = previous {
                 let width = seconds - before;
                 let integral = width * (before_g + g) / 2.0;

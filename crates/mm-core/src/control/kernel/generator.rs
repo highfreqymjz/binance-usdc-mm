@@ -648,7 +648,7 @@ impl Representatives {
         self.by_physical.get(&physical)?.get(&value).copied()
     }
 
-    fn enclosing_index(&self, state: &ModelState) -> Option<usize> {
+    pub(crate) fn enclosing_index(&self, state: &ModelState) -> Option<usize> {
         let (physical, value) = self.coordinates(state);
         let wealth = value.wealth?.interval();
         let first = ValueCoordinate { wealth: None, ..value };
