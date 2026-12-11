@@ -20,12 +20,13 @@
 //! errors of G and b carried through the non-expansive propagation. Only
 //! CSR mat-vecs and centering are used; no P^n, no dense matrix.
 //!
-//! A state whose row is not built, or that reaches one, has no value: it
-//! is marked unavailable; every other state's successors are available,
-//! so the available states form a closed subsystem.
+//! A state whose row is not built has no value unless an all-horizon
+//! certified boundary enclosure is supplied. Such a row is an absorbing
+//! projection leaf, and its enclosure is charged to the propagation span.
 
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{JointRows, RowStatus};
+use crate::control::interval::Interval;
 use crate::Result;
 
 mod reduction;
@@ -570,7 +571,8 @@ pub(super) fn available(rows: &JointRows, terminal_available: Option<&[bool]>) -
     }
     let mut blocked = vec![false; n];
     let mut stack: Vec<usize> = (0..n)
-        .filter(|&i| rows.status[i] != RowStatus::Built || terminal_available.is_some_and(|mask| !mask[i]))
+        .filter(|&i| (rows.status[i] != RowStatus::Built && rows.boundary_value[i].is_none())
+            || terminal_available.is_some_and(|mask| !mask[i]))
         .collect();
     for &i in &stack {
         blocked[i] = true;
@@ -1046,7 +1048,10 @@ fn evaluate_columns(
     if sub.index.is_empty() {
         return Err("Unknown: no row of the segment has a value".into());
     }
-    let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
+    let terminal: Vec<f64> = sub.index.iter().map(|&i| rows.boundary_value[i]
+        .map_or(segment.terminal[i], Interval::midpoint)).collect();
+    let boundary_span = sub.index.iter().filter_map(|&i| rows.boundary_value[i])
+        .map(Interval::width).fold(0.0_f64, f64::max);
     let columns = (0..checked.columns).map(|column| {
         let reward: Vec<f64> = sub.index.iter().map(|&i| {
             rewards.map_or_else(|| rows.reward[i].midpoint(), |rewards| rewards[i][column])
@@ -1056,7 +1061,11 @@ fn evaluate_columns(
         };
         (reward, half)
     }).collect();
-    let strip = Strip { nodes: segment.nodes, budget: segment.budget, terminal_span_error: segment.terminal_span_error, rows: n, to_rounding: false };
+    let strip = Strip {
+        nodes: segment.nodes, budget: segment.budget,
+        terminal_span_error: segment.terminal_span_error + boundary_span,
+        rows: n, to_rounding: false,
+    };
     propagate_compact(&sub, &strip, &terminal, columns, checked.items, work)
 }
 
@@ -1389,7 +1398,10 @@ pub(crate) fn improvement_residual(
     {
         return Err("invalid improvement residual input".into());
     }
-    if let Some(row) = (0..n).find(|&i| available[i] && (current.status[i] != RowStatus::Built || proposed.status[i] != RowStatus::Built)) {
+    let modeled = |rows: &JointRows, i: usize| rows.status[i] == RowStatus::Built || rows.boundary_value[i].is_some();
+    if let Some(row) = (0..n).find(|&i| available[i]
+        && (!modeled(current, i) || !modeled(proposed, i)
+            || current.boundary_value[i] != proposed.boundary_value[i])) {
         return Err(format!("Unknown: improvement residual reads row {row}, which is not built"));
     }
     for rows in [current, proposed] {
@@ -1441,7 +1453,8 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
     rows.validate()?;
     let n = rows.len();
     if terminal.len() != n || available.len() != n || !(spacing.is_finite() && spacing >= 0.0)
-        || (0..n).any(|i| available[i] && (rows.status[i] != RowStatus::Built || !terminal[i].is_finite()
+        || (0..n).any(|i| available[i]
+            && ((rows.status[i] != RowStatus::Built && rows.boundary_value[i].is_none()) || !terminal[i].is_finite()
             || rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j])))
     {
         return Err("invalid interpolation error input".into());
@@ -1462,9 +1475,13 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
         (out, error)
     };
     let masked = |vector: &[f64]| -> Vec<f64> {
-        (0..n).filter(|&i| available[i]).map(|i| vector[i]).collect()
+        (0..n).filter(|&i| available[i]).map(|i| {
+            rows.boundary_value[i].map_or(vector[i], Interval::midpoint)
+        }).collect()
     };
-    let terminal: Vec<f64> = (0..n).map(|i| if available[i] { terminal[i] } else { 0.0 }).collect();
+    let terminal: Vec<f64> = (0..n).map(|i| if available[i] {
+        rows.boundary_value[i].map_or(terminal[i], Interval::midpoint)
+    } else { 0.0 }).collect();
     let (mut first, first_error) = apply(&terminal);
     let mut reward_half = 0.0_f64;
     for i in (0..n).filter(|&i| available[i]) {

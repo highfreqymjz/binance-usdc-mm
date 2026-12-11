@@ -832,6 +832,10 @@ pub(crate) struct JointRows {
     /// diagonal of real self-loops. Built with a counting extension.
     pub price_increment: Option<Coupling>,
     pub status: Vec<RowStatus>,
+    /// A certified enclosure for an unexpanded row's value throughout the
+    /// release horizon. Such rows are absorbing leaves in value projection.
+    /// No enclosure means the row remains Unknown.
+    pub boundary_value: Vec<Option<Interval>>,
     /// The counted pair (bid, ask) of each absorbing stopped row, appended
     /// after the state rows (a counting extension with an absorbing stop).
     pub stopped: Vec<[u64; 2]>,
@@ -1254,6 +1258,7 @@ pub(crate) fn build_rows(
         components: Vec::new(),
         price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
         status: Vec::new(),
+        boundary_value: Vec::new(),
         stopped: stopped.clone(),
         tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
             let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
@@ -1335,6 +1340,7 @@ pub(crate) fn build_rows(
         rows.reward.push(row.reward);
         rows.components.push(row.components);
         rows.status.push(status);
+        rows.boundary_value.push(None);
     }
     rows.validate()?;
     Ok(rows)
@@ -1349,6 +1355,7 @@ impl JointRows {
             .saturating_add(vec_heap(&self.column)).saturating_add(vec_heap(&self.rate))
             .saturating_add(vec_heap(&self.diagonal)).saturating_add(vec_heap(&self.reward))
             .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
+            .saturating_add(vec_heap(&self.boundary_value))
             .saturating_add(vec_heap(&self.stopped));
         if let Some(coupling) = &self.price_increment {
             bytes = bytes.saturating_add(vec_heap(&coupling.row_start)).saturating_add(vec_heap(&coupling.column))
@@ -1385,6 +1392,7 @@ impl JointRows {
             components: vec![ValueVector::zero(); n],
             price_increment: None,
             status: vec![RowStatus::Built; n],
+            boundary_value: vec![None; n],
             stopped: Vec::new(),
             tilt_response: None,
         };
@@ -1401,6 +1409,7 @@ impl JointRows {
     pub(crate) fn validate(&self) -> Result<()> {
         let n = self.len();
         if self.row_start.len() != n + 1 || self.reward.len() != n || self.status.len() != n
+            || self.boundary_value.len() != n
             || self.components.len() != n || self.column.len() != self.rate.len()
             || self.row_start.last() != Some(&self.column.len())
         {
@@ -1417,6 +1426,12 @@ impl JointRows {
             let departure: f64 = self.rate[start..end].iter().sum();
             if (self.diagonal[i] + departure).abs() > 4.0 * f64::EPSILON * departure.max(1.0) {
                 return Err("generator row does not sum to zero".into());
+            }
+            if let Some(boundary) = self.boundary_value[i] {
+                boundary.validate()?;
+                if self.status[i] != RowStatus::Unbuilt || departure != 0.0 || self.reward[i] != Interval::point(0.0) {
+                    return Err("certified boundary must be an empty unbuilt row".into());
+                }
             }
         }
         if let Some(coupling) = &self.price_increment

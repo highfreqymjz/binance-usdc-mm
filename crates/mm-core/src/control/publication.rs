@@ -1572,8 +1572,12 @@ fn improvement_split(
     for piece in current.pieces.iter().filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns) {
         let available = &piece.values.available;
         let n = available.len();
+        let boundary_matches = |i: usize| {
+            current_rows.boundary_value[i] == proposed_rows.boundary_value[i]
+                && current_rows.boundary_value[i].is_some()
+        };
         let closed_both = (0..n).filter(|&i| available[i]).all(|i| {
-            proposed_rows.status[i] == RowStatus::Built
+            (proposed_rows.status[i] == RowStatus::Built || boundary_matches(i))
                 && proposed_rows.column[proposed_rows.row_start[i]..proposed_rows.row_start[i + 1]].iter().all(|&j| available[j])
         });
         for node in &piece.values.nodes {
@@ -1662,8 +1666,13 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
         return Ok(false);
     }
     let available: Vec<bool> = (0..n).map(|i| old_pieces.iter().all(|piece| piece.values.available[i])).collect();
+    let modeled_in_both = |i: usize| {
+        (new_rows.status[i] == RowStatus::Built && old_rows.status[i] == RowStatus::Built)
+            || (new_rows.boundary_value[i].is_some()
+                && new_rows.boundary_value[i] == old_rows.boundary_value[i])
+    };
     if (0..n).any(|i| available[i] && new_pieces.iter().any(|piece| !piece.values.available[i]))
-        || (0..n).any(|i| available[i] && (new_rows.status[i] != RowStatus::Built || old_rows.status[i] != RowStatus::Built))
+        || (0..n).any(|i| available[i] && !modeled_in_both(i))
     {
         return Ok(false);
     }
