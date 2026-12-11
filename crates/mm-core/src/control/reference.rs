@@ -397,7 +397,9 @@ impl SideDomain {
 
     /// The number of one-sided commands.
     pub(crate) fn count(&self) -> u128 {
-        u128::from(self.cancel) + self.levels.iter().map(|level| u128::from(level.sizes())).sum::<u128>()
+        self.levels.iter().fold(u128::from(self.cancel), |count, level| {
+            count.saturating_add(u128::from(level.sizes()))
+        })
     }
 }
 
@@ -522,14 +524,17 @@ impl CandidateDomain {
     /// pairs whose prices do not cross.
     pub(crate) fn count(&self) -> u128 {
         let [bid, ask] = &self.sides;
-        let mut pairs = u128::from(bid.cancel) * ask.count() + u128::from(ask.cancel) * bid.count()
-            - u128::from(bid.cancel && ask.cancel);
+        let mut pairs = u128::from(bid.cancel).saturating_mul(ask.count())
+            .saturating_add(u128::from(ask.cancel).saturating_mul(bid.count()))
+            .saturating_sub(u128::from(bid.cancel && ask.cancel));
         for bid_level in &bid.levels {
             for ask_level in ask.levels.iter().filter(|ask_level| bid_level.price_ticks < ask_level.price_ticks) {
-                pairs += u128::from(bid_level.sizes()) * u128::from(ask_level.sizes());
+                pairs = pairs.saturating_add(
+                    u128::from(bid_level.sizes()).saturating_mul(u128::from(ask_level.sizes())),
+                );
             }
         }
-        1 + bid.count() + ask.count() + pairs
+        1_u128.saturating_add(bid.count()).saturating_add(ask.count()).saturating_add(pairs)
     }
 
     /// Every joint plan streamed to `visit` without forming the product,
