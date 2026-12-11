@@ -281,7 +281,7 @@ impl PublishedValue {
             }
         }
         bytes.saturating_add(vec_heap(&self.switched.values)).saturating_add(vec_heap(&self.switched.available))
-            .saturating_add(vec_heap(&self.funding)).saturating_add(vec_heap(&self.constraints.resources))
+            .saturating_add(vec_heap(&self.funding))
             .saturating_add(string_heap(&self.contract_sha256))
     }
 }
@@ -646,7 +646,7 @@ impl ReleasedTable {
     /// nested heaps included (the table holds no B-tree). The struct itself
     /// is not heap and not counted.
     pub fn heap_bytes(&self) -> u64 {
-        let mut bytes = vec_heap(&self.constraints.resources).saturating_add(vec_heap(&self.reference))
+        let mut bytes = vec_heap(&self.reference)
             .saturating_add(vec_heap(&self.condition_partition.boxes)).saturating_add(vec_heap(&self.leaves))
             .saturating_add(vec_heap(&self.rows_by_class)).saturating_add(vec_heap(&self.pieces));
         for (_, plan) in &self.reference {

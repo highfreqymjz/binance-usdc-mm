@@ -563,38 +563,45 @@ impl MakerFee {
     }
 }
 
-/// Risk and resource shadow prices used by the operating constraint contract.
-/// Net profit has unit weight. The request weight prices the authorized
-/// operating constraint, while actual venue windows determine eligibility.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Compatibility marker carried by value snapshots. Production has one
+/// economic objective and no configurable risk or resource multipliers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingConstraints {
-    /// Settlement currency per currency squared (inverse currency).
+    #[cfg(test)]
+    #[serde(skip)]
     pub running_risk: f64,
-    /// Settlement currency per request, then inverse seconds for capital time.
+    #[cfg(test)]
+    #[serde(skip)]
     pub resources: Vec<f64>,
 }
 impl OperatingConstraints {
     pub fn validate(&self) -> Result<()> {
-        if self.resources.len() != RESOURCE_DIMENSIONS.len()
-            || [self.running_risk]
-                .iter()
-                .chain(&self.resources)
-                .any(|&weight| !weight.is_finite() || weight < 0.0)
+        #[cfg(test)]
+        if (!self.resources.is_empty() && self.resources.len() != RESOURCE_DIMENSIONS.len())
+            || !self.running_risk.is_finite() || self.running_risk < 0.0
+            || self.resources.iter().any(|&weight| !weight.is_finite() || weight < 0.0)
         {
-            return Err("invalid operating constraints".into());
+            return Err("invalid diagnostic constraints".into());
         }
         Ok(())
     }
-    /// Apply the authorized risk and resource prices once to net profit.
+
+    /// Scalar projection for forecasts and fixtures without a wealth axis.
+    /// Funded value rows use the complete log wealth transition.
     pub fn score(&self, value: &ValueVector) -> Result<Interval> {
         self.validate()?;
         value.validate()?;
-        let mut score = value.profit.sub(value.running_risk.scale(self.running_risk)?)?;
-        for (component, &weight) in value.resources.into_iter().zip(&self.resources) {
-            score = score.sub(component.scale(weight)?)?;
+        #[cfg(test)]
+        {
+            let mut score = value.profit.sub(value.running_risk.scale(self.running_risk)?)?;
+            for (component, &weight) in value.resources.into_iter().zip(&self.resources) {
+                score = score.sub(component.scale(weight)?)?;
+            }
+            Ok(score)
         }
-        Ok(score)
+        #[cfg(not(test))]
+        Ok(value.profit)
     }
 }
 

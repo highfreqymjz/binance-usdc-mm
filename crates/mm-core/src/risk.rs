@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    control::reward::{OperatingConstraints, RESOURCE_COUNT},
+    control::reward::OperatingConstraints,
 };
 use serde::{Deserialize, Serialize};
 
@@ -67,7 +67,7 @@ impl OperatingAuthorization {
 
     pub fn constraints(&self) -> Result<OperatingConstraints> {
         self.validate()?;
-        Ok(OperatingConstraints { running_risk: 0.0, resources: vec![0.0; RESOURCE_COUNT] })
+        Ok(OperatingConstraints::default())
     }
 }
 
