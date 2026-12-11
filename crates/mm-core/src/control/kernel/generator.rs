@@ -100,6 +100,16 @@ impl PhysicalState {
 }
 
 impl ModelState {
+    /// The canonical physical identity used by event prediction. Wealth and
+    /// the Funding cursor live in the value coordinate and never affect this
+    /// key.
+    fn physical_state(self, anchors: &[OrderKey]) -> PhysicalState {
+        PhysicalState {
+            core: canonical_generations(self.core, anchors),
+            phase: self.phase,
+        }
+    }
+
     /// Strip the coordinates that are not state axes. With a counting
     /// extension the counted fills of the target generation stay.
     pub(crate) fn normalized(core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
@@ -636,10 +646,7 @@ impl Representatives {
     }
 
     fn coordinates(&self, state: &ModelState) -> (PhysicalState, ValueCoordinate) {
-        let physical = PhysicalState {
-            core: canonical_generations(state.core, &self.anchors),
-            phase: state.phase,
-        };
+        let physical = state.physical_state(&self.anchors);
         let value = ValueCoordinate { funding_cursor: state.funding_cursor, wealth: state.wealth };
         (physical, value)
     }
