@@ -1240,9 +1240,6 @@ fn fee_schedule_until(contract: &crate::contracts::Contract, at_ns: u64) -> Resu
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowStatus {
     Built,
-    /// A positive-rate event proves nonpositive successor wealth. The
-    /// finite-valued solver must exclude this row and its predecessors.
-    Ruin,
 
     /// The event law or a successor could not be read; the row is absent
     /// and every value depending on it is unavailable.
@@ -2019,7 +2016,14 @@ pub(crate) fn build_rows(
             let refused = work.refusals();
             let state = representatives.nodes[index].state;
             let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
-                Ok(row) if row.ruin => Err(RowStatus::Ruin),
+                // A positive-rate event whose economic-price (BBO proxy)
+                // wealth is nonpositive does not certify account ruin: the
+                // settled account (Official Mark, isolated margin, the
+                // disposal it would take) is not that proxy. The row is
+                // Unknown, never a certified −∞ and never a finite value.
+                Ok(row) if row.ruin => Err(RowStatus::Missing(
+                    "Unknown: economic-price wealth reaches zero on a positive-rate event; \
+                     the price proxy does not certify account ruin".into())),
                 Ok(row) => Ok(row),
                 Err(_) if work.refused_since(refused) => {
                     work.recovered();
@@ -2391,7 +2395,7 @@ impl JointRows {
     /// is the exit's log-wealth utility `value` and its terminal wealth the
     /// closeout's `wealth`; after the exit the position is flat with no
     /// order, so the value is constant in time. Rows with a known law
-    /// (`Built`), an unknown law (`Missing`) or a ruin are never exit rows.
+    /// (`Built`) or an unknown law (`Missing`) are never exit rows.
     pub(crate) fn certify_exit_boundary(&mut self, row: usize, value: Interval, wealth: Interval) -> Result<()> {
         value.validate()?;
         wealth.validate()?;

@@ -17,7 +17,7 @@
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以上述「当前收敛状态」为准。以下历史段落保留当时事实，不再作为执行合同。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
 ## 配置合同收敛（工作树，基于 `6f260e9c`）
-本工作树的版本为 STATE 215、MODEL 62、SNAPSHOT 118（发布表新增财富包络与逐段退出行；STATE 215 删除请求账本的 `maximum_reservations`/`maximum_windows`，MODEL 62 删除 `maximum_market_age_ns`，SNAPSHOT 118 删除 `ValueVector.running_risk`）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
+本工作树的版本为 STATE 216、MODEL 62、SNAPSHOT 118（发布表新增财富包络与逐段退出行；STATE 215 删除请求账本的 `maximum_reservations`/`maximum_windows`，MODEL 62 删除 `maximum_market_age_ns`，SNAPSHOT 118 删除 `ValueVector.running_risk`）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
 
 
 | 已删除 | 生产消费者与来源 |
@@ -54,6 +54,8 @@ Binance USDⓈ-M 官方文档分别规定行情连接每秒最多 10 条入站�
 深度簿有效期来自本路连接、快照和增量连续性。普通报价与模型恢复核对原生 Mark 的事件时间、接收时间及官方时钟证明，Mark 有效期按其发布连续性界。Funding 预测绑定同一 Mark 更新，额外受其结算窗口限制。
 
 减仓拒绝目前按回执区分账户限制、可能的执行未知和需要核账的确定拒绝。Binance `-2022`、`-2024`、`-4118` 的确定减仓拒绝在同一持久回执事务内使持仓确认失效。继续减仓须有在拒绝之后启动并成功完成的完整核账。同一持仓下，同一减仓动作在拒绝之后启动的完整核账成功后再次被明确拒绝时锁存撤单保护。持仓改变时按新事实重新计算。重试受完整核账的准入与退避、交易所请求额度和未决命令约束。
+
+审计修正（PR #882 评审）：准入上限按 网络 + 决策（5 ms SLO）+ 落盘/交接（100 ms）拆分，网络超时 = 余量，前台决策预算即决策份额，无正预算不启动搜索；入口队列按记录实际保留字节准入，公共/私有各占一半可用内存；截断行的退出边界改由处置策略自身求解（`disposal_from`：命令相位、联合生成元、Funding、终端平仓）从各段端点估值，不再用当前盘口平仓；触发退出的发布在平仓后不得再开风险（`exit_basis_sha256`，STATE 216），须新发布；财富插值仅在同一相容单元内认证（同一物理状态与 Funding 游标、同为续行或同为退出边界、两端终端财富严格为正），否则切分为 Unknown；经济价格代理下的非正财富只判 Unknown，不再标记为已证破产（删除 `RowStatus::Ruin`）。已证最终破产的 −∞ 支配排序（将正概率到达已证破产的候选排除而非整体 Unknown）尚需结算层证书，未实现。
 
 误差预算按实际产生的误差来源分配（`ErrorBudget`，只收紧主导来源）。仍保留的配置：`health_ttl_ms`（行情与账户）、`maximum_cycle_ms`、`maximum_admission_ms`、`lease_ms`、`full_valid_ms`、`countdown_ms`、`delivery_budget_ms`、`model_lifecycle.recovery.cancel_ttl_ns`、`MAXIMUM_DRAIN`（50 ms）与流失败退避（250 ms 倍增至 10 s）；它们是授权/安全时限或尚未推导的调度常数，见 PR #882 的缺口说明。`cargo check --workspace --all-targets --locked` 无警告；`cargo test` 的失败项与基线对照见 PR #882；尚无 Linux release 构建或现场测量。
 
