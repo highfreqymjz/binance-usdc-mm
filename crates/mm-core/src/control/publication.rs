@@ -1295,6 +1295,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     if inputs.law.wealth_independent() {
         representatives.interpolate_wealth(wealth_spacing(budget)?)?;
     }
+    representatives.expansion_horizon = Some((inputs.cutoff_ns - inputs.operating_end_ns) as f64 / 1e9);
     switch.add_points(&mut representatives, work)?;
     let mut rows = loop {
         let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
@@ -2197,6 +2198,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     if inputs.law.wealth_independent() {
         representatives.interpolate_wealth(wealth_spacing(interpolation_budget)?)?;
     }
+    representatives.expansion_horizon = Some((inputs.operating_end_ns - inputs.now_ns) as f64 / 1e9);
     for (state, weight) in inputs.exposure {
         representatives.add_exposure(*state, *weight, work)?;
     }

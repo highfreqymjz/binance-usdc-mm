@@ -641,6 +641,9 @@ pub(crate) struct Representatives {
     /// Node spacing of each interpolated physical state and calendar phase,
     /// fixed at its first node: the largest power of two ≤ δ·w₀.
     lattice: BTreeMap<(PhysicalState, usize), f64>,
+    /// Seconds of the horizon the rows serve, for the expansion priority
+    /// (`build_rows`). None: the embedded chain's reach, undamped.
+    pub(crate) expansion_horizon: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1036,6 +1039,16 @@ impl Representatives {
 
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Every row of `row`'s physical state (all wealth nodes and calendar
+    /// phases), ascending.
+    fn physical_rows(&self, row: usize) -> Vec<usize> {
+        let Some(node) = self.nodes.get(row) else { return Vec::new() };
+        let physical = node.state.physical_state(&self.anchors);
+        let mut rows: Vec<usize> = self.by_physical.get(&physical).map_or_else(Vec::new, |coordinates| coordinates.values().copied().collect());
+        rows.sort_unstable();
+        rows
     }
 
     /// Heap bytes of the representation (memory accounting of a resident
@@ -1602,6 +1615,34 @@ impl NodeRow {
     }
 }
 
+/// A pending row in the expansion queue, by its reach bound (ties: the
+/// lower row first, so equal priorities keep registration order).
+#[derive(Clone, Copy, Debug)]
+struct Priority {
+    reach: f64,
+    row: usize,
+}
+
+impl PartialEq for Priority {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Priority {}
+
+impl PartialOrd for Priority {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Priority {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.reach.total_cmp(&other.reach).then_with(|| other.row.cmp(&self.row))
+    }
+}
+
 /// The tilt response of one row (`NodeRow::tilt`).
 #[derive(Clone, Debug, Default)]
 struct TiltRow {
@@ -1903,15 +1944,9 @@ pub(crate) fn build_rows(
     let seeds = representatives.nodes.len();
     reserve_solver_items::<usize>(work, seeds)?;
     reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, seeds)?;
-    let mut order: Vec<_> = (0..seeds).collect();
-    // Work on the largest declared exposure first. Preserve stable row
-    // indices for incoming edges, Funding successors and publication.
-    if counting.is_none() {
-        order.sort_unstable_by(|&a, &b| {
-            representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
-                .then_with(|| a.cmp(&b))
-        });
-    }
+    // Row indices stay stable (incoming edges, Funding successors and
+    // publication); only the expansion order follows the priority.
+    let order: Vec<usize> = (0..seeds).collect();
     let mut built = Vec::with_capacity(seeds);
     built.resize_with(seeds, || Err(RowStatus::Unbuilt));
     let mut events = Vec::new();
@@ -1927,71 +1962,93 @@ pub(crate) fn build_rows(
             Err(error) => return Err(error),
         }
     }
-    let group_successors = counting.is_none() && law.wealth_independent()
-        && representatives.nodes.iter().any(|node| node.state.wealth.is_some());
-    let mut batch_start = 0;
-    let mut batch_end = seeds;
-    let mut grow_order = true;
-    let mut next = 0;
-    while next < representatives.nodes.len() {
-        if group_successors && next == batch_end {
-            // Expansion order is local to this batch; incoming edges keep
-            // their registration indices. Reuse the smaller workspace if
-            // the pending layer cannot fit in a single batch.
-            batch_start = next;
-            order.clear();
-            let pending = representatives.nodes.len() - next;
-            if grow_order && pending > order.capacity() {
-                let refused = work.refusals();
-                let growth = reserve_solver_items::<usize>(work, pending - order.capacity())
-                    .and_then(|()| order.try_reserve_exact(pending).map_err(|_| {
-                        crate::control::inventory::allocation_refused(work, "solver resource exhausted: physical expansion order")
-                    }));
-                match growth {
-                    Ok(()) => {}
-                    Err(_) if work.refused_since(refused) => {
-                        work.recovered();
-                        grow_order = false;
+    // Expansion priority (finite-state projection, §3 of the closeout
+    // contract): an upper bound on the probability that the decision
+    // exposure reaches the row within the horizon. Seeds carry their
+    // exposure share; a row r with reach r_w and departure D passes
+    // r_w·(1 − e^{−D·H})·rate_t/D to each successor t (the probability that
+    // its first event falls in the horizon and goes to t, a bound since
+    // the time already spent is ignored). The rows the decision depends
+    // on most are expanded first; the pending nodes of one physical state
+    // are expanded together, sharing its prediction and successors.
+    reserve_solver_items::<f64>(work, seeds)?;
+    reserve_solver_items::<bool>(work, seeds)?;
+    reserve_solver_items::<Priority>(work, seeds)?;
+    let total_exposure: f64 = representatives.nodes.iter().map(|node| node.exposure).sum();
+    let mut reach: Vec<f64> = representatives.nodes.iter().map(|node| node.exposure / total_exposure).collect();
+    let mut expanded = vec![false; seeds];
+    let mut queue: std::collections::BinaryHeap<Priority> = order.iter()
+        .map(|&row| Priority { reach: reach[row], row }).collect();
+    let horizon = representatives.expansion_horizon;
+    'expansion: while let Some(Priority { row: popped, .. }) = queue.pop() {
+        if expanded.get(popped).copied().unwrap_or(false) {
+            continue;
+        }
+        let group = representatives.physical_rows(popped);
+        for index in std::iter::once(popped).chain(group.into_iter().filter(|&row| row != popped)) {
+            if expanded.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if expanded.len() <= index {
+                expanded.resize(index + 1, false);
+            }
+            expanded[index] = true;
+            let refused = work.refusals();
+            let state = representatives.nodes[index].state;
+            let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
+                Ok(row) if row.ruin => Err(RowStatus::Ruin),
+                Ok(row) => Ok(row),
+                Err(_) if work.refused_since(refused) => {
+                    work.recovered();
+                    break 'expansion;
+                }
+                Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
+                Err(error) => return Err(error),
+            };
+            if let Ok(built_row) = &row {
+                let departure: f64 = built_row.entries.values().map(|(rate, _)| rate).sum::<f64>()
+                    + built_row.frontier.iter().map(|mark| mark.rate).sum::<f64>();
+                if departure > 0.0 && departure.is_finite() {
+                    let leaving = horizon.map_or(1.0, |seconds| -(-departure * seconds).exp_m1());
+                    let passed = reach.get(index).copied().unwrap_or(0.0) * leaving / departure;
+                    let grown = representatives.len().saturating_sub(reach.len());
+                    let refused = work.refusals();
+                    let room = work.reserve_memory(grown.saturating_mul(
+                        std::mem::size_of::<f64>() + std::mem::size_of::<bool>(),
+                    ));
+                    match room {
+                        Ok(()) => reach.resize(representatives.len(), 0.0),
+                        Err(_) if work.refused_since(refused) => work.recovered(),
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
+                    for (&target, &(rate, _)) in &built_row.entries {
+                        if target < reach.len() && !expanded.get(target).copied().unwrap_or(false) {
+                            reach[target] += passed * rate;
+                            // A target the queue cannot hold is left
+                            // unexpanded (Unbuilt), never mis-ordered.
+                            let refused = work.refusals();
+                            match work.reserve_memory(std::mem::size_of::<Priority>()) {
+                                Ok(()) => queue.push(Priority { reach: reach[target], row: target }),
+                                Err(_) if work.refused_since(refused) => work.recovered(),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
                 }
             }
-            batch_end = representatives.nodes.len().min(next.saturating_add(order.capacity()));
-            order.extend(batch_start..batch_end);
-            order.sort_unstable_by(|&a, &b| {
-                PhysicalState::of(&representatives.nodes[a].state)
-                    .cmp(&PhysicalState::of(&representatives.nodes[b].state))
-                    .then_with(|| a.cmp(&b))
-            });
-            built.resize_with(batch_end, || Err(RowStatus::Unbuilt));
-        }
-        let index = order.get(next - batch_start).copied().unwrap_or(next);
-        let refused = work.refusals();
-        let state = representatives.nodes[index].state;
-        let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
-            Ok(row) if row.ruin => Err(RowStatus::Ruin),
-            Ok(row) => Ok(row),
-            Err(_) if work.refused_since(refused) => {
-                work.recovered();
-                break;
+            // A memory refusal leaves this row truncated, with its unadmitted
+            // marks kept on its frontier (`Frontier`), and the build goes on:
+            // the rows already registered are expanded as far as memory lets
+            // them, each truncated row carrying its own frontier. Only the
+            // work budget ends the build.
+            let work_stopped = row.as_ref().is_ok_and(|row| row.work_stopped);
+            if built.len() <= index {
+                built.resize_with(index + 1, || Err(RowStatus::Unbuilt));
             }
-            Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
-            Err(error) => return Err(error),
-        };
-        // A memory refusal leaves this row truncated, with its unadmitted
-        // marks kept on its frontier (`Frontier`), and the build goes on:
-        // the rows already registered are expanded as far as memory lets
-        // them, each truncated row carrying its own frontier. Only the work
-        // budget ends the build.
-        let work_stopped = row.as_ref().is_ok_and(|row| row.work_stopped);
-        if index < built.len() {
             built[index] = row;
-        } else {
-            built.push(row);
-        }
-        next += 1;
-        if work_stopped {
-            break;
+            if work_stopped {
+                break 'expansion;
+            }
         }
     }
     let nodes = representatives.nodes.len();
