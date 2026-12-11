@@ -1056,23 +1056,33 @@ fn evaluate_columns(
     // exit intensity up to exit bounds that expected radius at each time.
     let mut boundary_radius = 0.0_f64;
     let mut boundary_intensity = 0.0_f64;
-    let mut radii = vec![0.0; n];
-    for &row in &sub.index {
-        if let Some(boundary) = rows.boundary_value[row] {
-            let midpoint = Interval::point(boundary.midpoint());
-            let radius = midpoint.sub(Interval::point(boundary.lower))?.upper
-                .max(Interval::point(boundary.upper).sub(midpoint)?.upper);
-            radii[row] = radius;
-            boundary_radius = boundary_radius.max(radius);
-        }
-    }
+    let mut radii = Vec::new();
     let mut exit_intensities = Vec::new();
-    if boundary_radius > 0.0 {
+    if sub.index.iter().any(|&row| {
+        rows.boundary_value[row].is_some_and(|boundary| boundary.lower < boundary.upper)
+    }) {
+        reserve_solver_items::<f64>(work, n)?;
+        reserve_solver_items::<(f64, f64)>(work, sub.index.len())?;
+        radii.try_reserve_exact(n).map_err(|_| super::inventory::allocation_refused(
+            work, "solver resource exhausted: boundary radii",
+        ))?;
+        radii.resize(n, 0.0);
+        exit_intensities.try_reserve_exact(sub.index.len()).map_err(|_| super::inventory::allocation_refused(
+            work, "solver resource exhausted: boundary exit intensities",
+        ))?;
+        for &row in &sub.index {
+            if let Some(boundary) = rows.boundary_value[row] {
+                let midpoint = Interval::point(boundary.midpoint());
+                let radius = midpoint.sub(Interval::point(boundary.lower))?.upper
+                    .max(Interval::point(boundary.upper).sub(midpoint)?.upper);
+                radii[row] = radius;
+                boundary_radius = boundary_radius.max(radius);
+            }
+        }
         let bound_work = sub.index.len().saturating_mul(
             1usize.saturating_add(segment.nodes.len().saturating_mul(checked.columns)),
         ).saturating_add(sub.column.len());
         work.charge(bound_work)?;
-        exit_intensities.reserve_exact(sub.index.len());
         for &row in &sub.index {
             let mut intensity = Interval::point(0.0);
             let mut departure = Interval::point(0.0);
