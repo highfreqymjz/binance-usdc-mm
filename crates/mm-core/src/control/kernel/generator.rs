@@ -1433,7 +1433,15 @@ impl JointRows {
             }
             if let Some(boundary) = self.boundary_value[i] {
                 boundary.validate()?;
-                if self.status[i] != RowStatus::Unbuilt || departure != 0.0 || self.reward[i] != Interval::point(0.0) {
+                let price_empty = self.price_increment.as_ref()
+                    .is_none_or(|coupling| coupling.diagonal[i] == 0.0);
+                let tilt_empty = self.tilt_response.as_ref().is_none_or(|responses| responses.iter().all(|response| {
+                    response.rate.diagonal[i] == 0.0 && response.increment.diagonal[i] == 0.0
+                }));
+                if self.status[i] != RowStatus::Unbuilt || departure != 0.0
+                    || start != end || self.reward[i] != Interval::point(0.0)
+                    || self.components[i] != ValueVector::zero() || !price_empty || !tilt_empty
+                {
                     return Err("certified boundary must be an empty unbuilt row".into());
                 }
             }
@@ -1443,6 +1451,14 @@ impl JointRows {
                 || coupling.value.len() != self.rate.len() || coupling.diagonal.len() != n)
         {
             return Err("generator price increment does not share the generator pattern".into());
+        }
+        if self.tilt_response.as_ref().is_some_and(|responses| responses.iter().any(|response| {
+            [&response.rate, &response.increment].iter().any(|coupling| {
+                coupling.row_start != self.row_start || coupling.column != self.column
+                    || coupling.value.len() != self.rate.len() || coupling.diagonal.len() != n
+            })
+        })) {
+            return Err("generator tilt response does not share the generator pattern".into());
         }
         // Stopped pairs are in the order of their codes (bid, then ask):
         // strictly increasing, so distinct.
