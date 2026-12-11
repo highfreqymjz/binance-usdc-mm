@@ -617,10 +617,11 @@ impl StageCut {
     /// A flat cut has zero log reward from submitting ordinary orders.
     /// Immediate answers can install or remove orders and move the BBO,
     /// but they cannot fill. At most four branches are made per side.
-    pub(crate) fn zero_reward_support(&self) -> Option<usize> {
-        (self.obligations.inventory == 0).then(|| {
-            self.belief.len().saturating_mul(self.reduce_phase.len()).saturating_mul(16)
-        })
+    pub(crate) fn zero_reward_support(&self) -> Option<(usize, f64)> {
+        (self.obligations.inventory == 0).then(|| (
+            self.belief.len().saturating_mul(self.reduce_phase.len()).saturating_mul(16),
+            self.probability_tv,
+        ))
     }
 
     pub(crate) fn new(

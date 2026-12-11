@@ -873,7 +873,11 @@ impl Selector {
             if !continuation.is_finite() {
                 continue;
             }
+            let span = reader.value_span_upper().unwrap_or(f64::INFINITY);
+            let baseline_error = baseline.span_error + baseline.truncation + baseline.rounding;
+            let error = stage.error * span + baseline_error;
             let upper = Interval::point(continuation).add(Interval::point(immediate.upper))
+                .and_then(|bound| bound.add(Interval::point(error)))
                 .and_then(|bound| bound.sub(Interval::point(baseline.q)));
             if upper.is_ok_and(|upper| upper.upper.next_up() <= self.incumbent) {
                 return true;
@@ -884,7 +888,8 @@ impl Selector {
 
     fn entire_region_dominated(&self, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
         !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
-            let Some(support) = cut.zero_reward_support() else { return false };
+            let Some((support, probability_error)) = cut.zero_reward_support() else { return false };
+            if probability_error != 0.0 { return false; }
             let Ok(continuation) = reader.score_upper(support.saturating_mul(2)) else { return false };
             Interval::point(continuation).sub(Interval::point(baseline.q))
                 .is_ok_and(|bound| bound.upper <= self.incumbent)
@@ -893,7 +898,8 @@ impl Selector {
 
     fn pending_region_dominated(&self, side: usize, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
         !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
-            let Some(support) = cut.zero_reward_support() else { return false };
+            let Some((support, probability_error)) = cut.zero_reward_support() else { return false };
+            if probability_error != 0.0 { return false; }
             let Some(continuation) = reader.pending_score_upper(side, support.saturating_mul(2)) else { return false };
             Interval::point(continuation).sub(Interval::point(baseline.q))
                 .is_ok_and(|bound| bound.upper <= self.incumbent)

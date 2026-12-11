@@ -691,7 +691,19 @@ impl ReleasedReader<'_> {
             return Ok(f64::INFINITY);
         }
         let rounding = Interval::point(self.magnitude).scale(operations * 2.0)?;
-        Ok(Interval::point(maximum).add(rounding)?.upper)
+        let numerical = Interval::point(self.left.span_error.max(self.right.span_error))
+            .add(Interval::point(self.piece.interpolation_error))?
+            .add(Interval::point(self.piece.enclosure))?
+            .add(rounding)?;
+        Ok(Interval::point(maximum).add(numerical)?.upper)
+    }
+
+    pub(crate) fn value_span_upper(&self) -> Result<f64> {
+        Interval::point(self.span)
+            .add(Interval::point(self.piece.enclosure).scale(2.0)?)?
+            .add(Interval::point(self.left.span_error.max(self.right.span_error)).scale(2.0)?)?
+            .add(Interval::point(self.piece.interpolation_error).scale(2.0)?)
+            .map(|span| span.upper)
     }
 
     #[cfg(test)]
