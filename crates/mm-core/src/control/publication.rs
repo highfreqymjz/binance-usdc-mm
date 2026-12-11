@@ -648,6 +648,11 @@ pub(crate) struct ReleasedReader<'a> {
     span: f64,
 }
 
+struct WealthProjection {
+    rows: [(usize, f64); 2],
+    residual: f64,
+}
+
 impl ReleasedReader<'_> {
     #[cfg(test)]
     pub(crate) fn read(&self, states: &[(ModelState, f64)]) -> Result<ValueRead> {
@@ -661,7 +666,7 @@ impl ReleasedReader<'_> {
         self.read_wealth(states, true)
     }
 
-    fn enclosing_row(&self, state: &ModelState) -> Result<Option<(usize, f64)>> {
+    fn project_wealth(&self, state: &ModelState) -> Result<Option<WealthProjection>> {
         let key = state.canonical();
         let Some(wealth) = key.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
         let physical = |row: usize| (self.table.rows[row].core, self.table.rows[row].phase);
@@ -675,7 +680,7 @@ impl ReleasedReader<'_> {
             .filter(|(_, domain)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
             .min_by(|a, b| a.1.width().total_cmp(&b.1.width()))
         {
-            return Ok(Some((row, 0.0)));
+            return Ok(Some(WealthProjection { rows: [(row, 1.0), (row, 0.0)], residual: 0.0 }));
         }
 
         // The serialized state index orders each physical state's wealth
@@ -683,7 +688,8 @@ impl ReleasedReader<'_> {
         // certify a query that spans several cells without extrapolation.
         let mut covered = wealth.lower;
         let mut anchor = None;
-        let mut span = 0.0_f64;
+        let nodes = [self.left, self.right];
+        let mut extrema = [(f64::INFINITY, f64::NEG_INFINITY); 2];
         for (row, domain) in domains {
             if domain.lower > covered {
                 break;
@@ -691,16 +697,31 @@ impl ReleasedReader<'_> {
             if domain.upper <= covered {
                 continue;
             }
-            let first = *anchor.get_or_insert(row);
-            for node in [self.left, self.right] {
-                let difference = Interval::point(node.values[row]).sub(Interval::point(node.values[first]))?;
-                span = span.max(difference.upper.max(-difference.lower));
+            let (first, left_wealth) = *anchor.get_or_insert((row, domain.midpoint()));
+            for (node, (low, high)) in nodes.iter().zip(&mut extrema) {
+                *low = low.min(node.values[row]);
+                *high = high.max(node.values[row]);
             }
             covered = domain.upper;
             if covered >= wealth.upper {
+                let right_wealth = domain.midpoint();
+                let right = if right_wealth > left_wealth {
+                    ((wealth.midpoint() - left_wealth) / (right_wealth - left_wealth)).clamp(0.0, 1.0)
+                } else { 0.0 };
+                let left = 1.0 - right;
+                let mut span = 0.0_f64;
+                for (node, (low, high)) in nodes.iter().zip(extrema) {
+                    let value = Interval::point(node.values[first]).scale(left)?
+                        .add(Interval::point(node.values[row]).scale(right)?)?;
+                    let difference = Interval::new(low, high)?.sub(value)?;
+                    span = span.max(difference.upper.max(-difference.lower));
+                }
                 let error = Interval::point(self.left.span_error.max(self.right.span_error))
                     .add(Interval::point(self.piece.interpolation_error))?;
-                return Ok(Some((first, Interval::point(span).add(error)?.upper)));
+                return Ok(Some(WealthProjection {
+                    rows: [(first, left), (row, right)],
+                    residual: Interval::point(span).add(error)?.upper,
+                }));
             }
         }
         Ok(None)
@@ -720,10 +741,13 @@ impl ReleasedReader<'_> {
                 Some(row) if self.piece.available[row] => row,
                 _ if allow_enclosure => {
                     enclosed = true;
-                    let (row, span) = self.enclosing_row(state)?
+                    let projection = self.project_wealth(state)?
                         .ok_or("Unknown: a decision state lies outside the released wealth domain")?;
-                    wealth_span = wealth_span.max(span);
-                    row
+                    wealth_span = wealth_span.max(projection.residual);
+                    for (row, weight) in projection.rows.into_iter().filter(|(_, weight)| *weight > 0.0) {
+                        *law.entry(row).or_insert(0.0) += (mass / total) * weight;
+                    }
+                    continue;
                 }
                 Some(row) => row,
                 None => return Err("Unknown: a decision state lies outside the released rows".into()),
