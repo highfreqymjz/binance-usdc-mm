@@ -35,7 +35,7 @@
 | `maximum_market_age_ns`（模型支持与 `public_learning.support`）、`MAXIMUM_EXECUTION_MARKET_AGE_NS`、`REFERENCE_PERIOD(S_PER_TTL)` | 按数据源有效性：Official Mark 至其最早可能交易所事件时间加连续性界 `MARK_CONTINUITY_NS`（`markPrice@1s` 两个发布周期），并受时钟证明约束；深度沿用传输健康。决策适用期为其读取的最早来源有效期（`review_ns`），延迟决策、风险意图、决策 worker、学习切面保留与 Official-Mark 接收连续性改读它。Mark 价格支持域由交易所 `min_price`/`max_price` 推导（`MarketSupport::of_limits`）。 |
 | `price_move_bps` 压力情景、`CapitalAuthorization`、`OperatingConstraints` | 偿付与处置由已核账财富、保证金分档与退出成本直接给出；`mandate.operating` 只表示 5x 逐仓单向的运营授权。 |
 | `maximum_reservations`、`maximum_windows` | 一次请求跨越的窗口数由 Binance `recvWindow` 上限 60000 ms 与该维度窗口推导；在途预约由准入时对每个可能窗口的官方容量检查约束。 |
-| `DEFAULT_QUEUE_CAPACITY`、`MAXIMUM_BATCH_RECORDS` | 入口队列容量 = 实测未预留内存（Linux）或物理内存 /（两队列 × 2 × 最大记录字节）；broker 队列由请求容量推导；每轮批处理仅受排空时间约束。 |
+| `DEFAULT_QUEUE_CAPACITY`、`MAXIMUM_BATCH_RECORDS` | 入口队列按字节准入：每条记录按其实际保留字节（解码结构与堆分配，`Record::retained_bytes`）入队计费、出队退还；公共与私有流各占可用内存（Linux 实测未预留余量加回队列自身占用，否则物理内存）的一半，互不挤占；超额即识别缺口（公共重订阅、私有停止）；broker 队列由请求容量推导；每轮批处理仅受排空时间约束。 |
 | `server_uncertainty_ms`、5 分钟时钟检查、3 次失败、2 s 重试 | 每次 `/fapi/v1/time` 往返夹出偏移区间，`clock_check::calibrate` 给出不确定度（区间幅度 + 1 ms 分辨率 + 寿命内的内核最大调频 500 ppm 漂移）与证据寿命；寿命满前重测，失败在一个准入周期后重试，证据过期未替换或区间整体落在 `recvWindow` 外时锁存停机。 |
 | `maximum_pages`、`refresh_ms`、`full_refresh_ms`、`full_spacing_ms`、`commission_refresh_ms` | 加载时推导（`derive_recovery_cadence`）：轻刷新取健康期内最长可续期周期；完整核账在 `full_valid_ms − health_ttl_ms` 到期，事件提前触发；最短间隔为通过全部请求预算检查的最短周期（二分）；佣金按完整核账证据有效期重读。历史分页读到完成，每页经预算准入，周期受 `maximum_cycle_ms` 约束。 |
 | `timeout_ms`、`ping_interval_ms`、`silence_timeout_ms`、`reconnects` | 加载时推导（`derive_network_timing`）：超时 = 准入上界；轻刷新与 ping 共享健康余量 S，取使官方预算占用最小的分割 `p = S√b/(√a+√b)`，并低于核账周期、行情健康与 Binance 一分钟 ping 上限，且须装入消息窗口；静默 = ping + 超时；重连不计次，每次连接经官方连接额度准入。 |

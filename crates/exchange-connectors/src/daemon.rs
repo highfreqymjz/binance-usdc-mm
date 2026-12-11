@@ -48,6 +48,8 @@ struct Ingress {
     /// The stream workers' clock: `base_ns` plus the time since `origin`.
     origin: Instant,
     base_ns: u64,
+    /// Credited as records leave the queues.
+    bytes: Arc<IngressBytes>,
 }
 
 impl Ingress {
@@ -57,8 +59,10 @@ impl Ingress {
         inflight: [Arc<std::sync::atomic::AtomicU64>; 2],
         origin: Instant,
         base_ns: u64,
+        bytes: Arc<IngressBytes>,
     ) -> Self {
         Self {
+            bytes,
             queues: [public, private],
             heads: [None, None],
             closed: [false, false],
@@ -73,6 +77,9 @@ impl Ingress {
         if self.heads[side].is_none() && !self.closed[side] {
             match self.queues[side].try_recv() {
                 Ok(handed) => {
+                    if let Ok(record) = &handed {
+                        self.bytes.release(side, record.retained_bytes());
+                    }
                     let order = match &handed {
                         Ok(record) => record.receive_ns,
                         Err(_) => self.base_ns.saturating_add(
@@ -469,23 +476,48 @@ pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
-/// Capacity of each ingress queue (public, private), derived from the host:
-/// the memory the queues may hold, the measured unreserved headroom on Linux
+/// Byte admission of the two ingress queues (review on #882: no uniform slot
+/// cost, no fixed frame count). Each record is charged its actual retained
+/// bytes (`stream::Record::retained_bytes`) when queued and credited when the
+/// service takes it. The public and private streams hold separate shares,
+/// so a public burst never takes the private stream's memory: each may hold
+/// half of the memory the queues may use, read at every admission — the
+/// live measured unreserved headroom on Linux
 /// (`resource_pressure::unreserved_memory_headroom`, solver reservations
-/// already deducted) or else the physical memory, is shared by the two
-/// queues, and every record in one is counted at twice its largest size
-/// (`maximum_record_bytes`: the received bytes and their decoded copy). A
-/// full queue refuses a record (an identified gap), never blocks a stream.
-pub fn ingress_queue_capacity(maximum_record_bytes: usize) -> Result<usize> {
-    let memory = crate::model_lifecycle::resource_pressure::unreserved_memory_headroom()
-        .map_or_else(physical_memory_bytes, Ok)?;
-    let per_record = u64::try_from(maximum_record_bytes).map_err(|_| "record size overflow")?
-        .checked_mul(2 * 2).filter(|bytes| *bytes > 0).ok_or("invalid maximum_record_bytes")?;
-    let capacity = usize::try_from(memory / per_record).unwrap_or(usize::MAX);
-    if capacity == 0 {
-        return Err(format!("{memory} bytes of memory hold no ingress record of {maximum_record_bytes} bytes"));
+/// deducted; the queues' own bytes are already outside it and are added
+/// back) or else the physical memory. A record over its share is refused (an
+/// identified gap: public resubscribes, private stops), never blocks a
+/// stream. Backlog bytes are the measure of arrival rate against service
+/// capacity: a consumer keeping up holds few.
+pub struct IngressBytes {
+    used: [std::sync::atomic::AtomicU64; 2],
+    physical: u64,
+}
+impl IngressBytes {
+    pub fn new() -> Result<Self> {
+        Ok(Self { used: Default::default(), physical: physical_memory_bytes()? })
     }
-    Ok(capacity)
+    fn share(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        match crate::model_lifecycle::resource_pressure::unreserved_memory_headroom() {
+            Some(headroom) => headroom
+                .saturating_add(self.used[0].load(Relaxed))
+                .saturating_add(self.used[1].load(Relaxed)) / 2,
+            None => self.physical / 2,
+        }
+    }
+    /// Charges `bytes` to `side` (0 public, 1 private) if they fit its share.
+    pub fn admit(&self, side: usize, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let share = self.share();
+        self.used[side].try_update(AcqRel, std::sync::atomic::Ordering::Acquire, |used| {
+            used.checked_add(bytes).filter(|total| *total <= share)
+        }).is_ok()
+    }
+    pub fn release(&self, side: usize, bytes: u64) {
+        let _ = self.used[side].try_update(std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire, |used| Some(used.saturating_sub(bytes)));
+    }
 }
 fn physical_memory_bytes() -> Result<u64> {
     // SAFETY: sysconf reads process-independent configuration values.
@@ -1572,16 +1604,16 @@ pub(crate) fn run_stoppable(
     let stop = Arc::new(AtomicBool::new(false));
     // One bounded queue per stream, so a full public queue never refuses a
     // private record; the two are taken in receive order (`Ingress`).
-    let queue_capacity = ingress_queue_capacity(config.maximum_record_bytes)?;
-    let (tx_public, rx_public) = mpsc::sync_channel(queue_capacity);
-    let (tx_private, rx_private) = mpsc::sync_channel(queue_capacity);
+    let ingress_bytes = Arc::new(IngressBytes::new()?);
+    let (tx_public, rx_public) = mpsc::channel();
+    let (tx_private, rx_private) = mpsc::channel();
     // Receive stamps read by the public and private stream workers and not
     // yet handed to this thread (see `stream::Options::inflight`).
     let inflight = [
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     ];
-    let mut ingress = Ingress::new(rx_public, rx_private, inflight.clone(), origin, base_ns);
+    let mut ingress = Ingress::new(rx_public, rx_private, inflight.clone(), origin, base_ns, ingress_bytes.clone());
     // What ends this thread's idle park (#409 K0): a queued stream record,
     // a finished decision, a durable order attempt, a venue response.
     let service_waker = crate::wake::Waker::current();
@@ -1640,6 +1672,7 @@ pub(crate) fn run_stoppable(
             continue;
         }
         let tx = if private { tx_private.clone() } else { tx_public.clone() };
+        let bytes = ingress_bytes.clone();
         let waker = service_waker.clone();
         let options = stream::Options {
             binding: stream_binding.clone(),
@@ -1678,7 +1711,17 @@ pub(crate) fn run_stoppable(
                 // (`stream::Body`); the service never reads its bytes.
                 let connection = r.connection;
                 let disconnect = matches!(r.body, stream::Body::Ended { .. });
-                match tx.try_send(Ok(r)) {
+                let side = usize::from(private);
+                let cost = r.retained_bytes();
+                let sent = if bytes.admit(side, cost) {
+                    tx.send(Ok(r)).map_err(|_| {
+                        bytes.release(side, cost);
+                        mpsc::TrySendError::Disconnected(())
+                    })
+                } else {
+                    Err(mpsc::TrySendError::Full(()))
+                };
+                match sent {
                     Ok(()) => {
                         waker.unpark();
                         Ok(())

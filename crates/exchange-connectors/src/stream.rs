@@ -120,6 +120,58 @@ pub enum Body {
     /// The connection ended, for `reason`.
     Ended { private: bool, reason: String },
 }
+impl Record {
+    /// The memory this record holds while queued: its own size, the boxed
+    /// frame and every heap allocation of the decoded frame (vector and
+    /// string capacities; facts by their serialized size, which bounds the
+    /// strings they own). Ingress admits records by these bytes, not by a
+    /// uniform slot cost (`daemon::IngressBytes`).
+    pub fn retained_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        fn string(value: &String) -> usize { value.capacity() }
+        fn optional(value: &Option<String>) -> usize { value.as_ref().map_or(0, string) }
+        let body = match &self.body {
+            Body::Public(frame) => {
+                let event = match &frame.event {
+                    Ok(event) => match &event.content {
+                        protocol::market::Content::Snapshot { bids, asks }
+                        | protocol::market::Content::Depth { bids, asks, .. } =>
+                            (bids.capacity() + asks.capacity()) * size_of::<mm_core::facts::Level>(),
+                        protocol::market::Content::Trade(_) => 0,
+                        protocol::market::Content::Facts(facts) => facts.capacity() * size_of::<mm_core::input::Fact>()
+                            + facts.iter().map(|fact| serde_json::to_vec(fact).map_or(usize::MAX / 4, |bytes| bytes.len()))
+                                .fold(0usize, usize::saturating_add),
+                    },
+                    Err(protocol::market::Reject::Book(reason) | protocol::market::Reject::Frame(reason)) => string(reason),
+                };
+                size_of::<PublicFrame>() + string(&frame.evidence_sha256) + event
+            }
+            Body::Private(evidence) => size_of::<Result<PrivateEvidence>>() + match evidence.as_ref() {
+                Ok(evidence) => {
+                    let fills = evidence.fills.capacity() * size_of::<private::Fill>()
+                        + evidence.fills.iter().map(|fill| string(&fill.external_id) + optional(&fill.client_id)
+                            + string(&fill.exchange_order_id) + string(&fill.symbol) + optional(&fill.fee_currency)
+                            + string(&fill.evidence_hash)).sum::<usize>();
+                    let orders = evidence.orders.capacity() * size_of::<private::Order>()
+                        + evidence.orders.iter().map(|order| optional(&order.client_id) + string(&order.exchange_order_id)
+                            + string(&order.symbol) + string(&order.evidence_hash)).sum::<usize>();
+                    let account = evidence.account.as_ref().map_or(0, |account| optional(&account.reason)
+                        + account.balances.as_ref().map_or(0, |balances| balances.capacity() * size_of::<private::Balance>()
+                            + balances.iter().map(|b| optional(&b.asset) + optional(&b.wallet) + optional(&b.change)).sum::<usize>())
+                        + account.positions.as_ref().map_or(0, |positions| positions.capacity() * size_of::<private::Position>()
+                            + positions.iter().map(|p| optional(&p.symbol) + optional(&p.position_side) + optional(&p.margin_type)
+                                + optional(&p.amount) + optional(&p.entry_price)).sum::<usize>()));
+                    fills + orders + account + string(&evidence.event) + string(&evidence.evidence_hash)
+                        + optional(&evidence.update.execution) + optional(&evidence.update.status)
+                }
+                Err(reason) => string(reason),
+            },
+            Body::PrivateReady | Body::Heartbeat { .. } => 0,
+            Body::Ended { reason, .. } => string(reason),
+        };
+        u64::try_from(size_of::<Self>().saturating_add(body)).unwrap_or(u64::MAX)
+    }
+}
 impl Body {
     pub fn private(&self) -> bool {
         match self {
