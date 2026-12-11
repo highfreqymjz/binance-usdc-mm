@@ -1265,6 +1265,8 @@ pub(crate) struct JointRows {
     /// L¹: rate-weighted X increments in ticks, CSR off-diagonal plus the
     /// diagonal of real self-loops. Built with a counting extension.
     pub price_increment: Option<Coupling>,
+    /// Each row's marks with their cash changes (`CashMarks`).
+    pub cash: CashMarks,
     pub status: Vec<RowStatus>,
     /// A certified enclosure for an unexpanded row's value throughout the
     /// release horizon. Such rows are absorbing leaves in value projection.
@@ -1345,6 +1347,16 @@ pub(crate) struct FrontierMark {
 pub(crate) struct TiltCoupling {
     pub rate: Coupling,
     pub increment: Coupling,
+}
+
+/// The marks of each built row with their cash changes, CSR by row (rows
+/// past the built ones have none): target row, rate, cash enclosure.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CashMarks {
+    pub row_start: Vec<usize>,
+    pub target: Vec<usize>,
+    pub rate: Vec<f64>,
+    pub cash: Vec<Interval>,
 }
 
 /// A coupling block K of a signed block system [[L, 0], [K, L]]: CSR
@@ -1590,6 +1602,10 @@ struct NodeRow {
     /// The row's interpolated wealth reads and wealth-final entries.
     reads: Vec<RowRead>,
     entries: BTreeMap<usize, (f64, f64)>,
+    /// Every projected mark with its cash change (USDC), self-loops
+    /// included: (target, rate·share, cash enclosure). The cumulative cash
+    /// moments (`value::moments`) need d and d² per mark, not per target.
+    cash: Vec<(usize, f64, Interval)>,
     self_increment: f64,
     /// The tilt response of the entries, per side: (∂rate, ∂rate·ΔX) by
     /// target, and ∂ of the self-loop increment (a counting extension with
@@ -1627,6 +1643,7 @@ impl NodeRow {
             frontier: Vec::new(),
             reads: Vec::new(),
             entries: BTreeMap::new(),
+            cash: Vec::new(),
             self_increment: 0.0,
             tilt: None,
             components: ValueVector::zero(),
@@ -1910,6 +1927,11 @@ fn node_row(
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
             for (target, share) in read.targets() {
                 let rate = flux * share;
+                if rate > 0.0 {
+                    work.reserve_memory(std::mem::size_of::<(usize, f64, Interval)>())?;
+                    row.cash.try_reserve(1).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: cash marks"))?;
+                    row.cash.push((target, rate, successor.reward.profit));
+                }
                 if target == index {
                     row.self_increment += rate * successor.x_increment;
                 } else {
@@ -2104,6 +2126,7 @@ pub(crate) fn build_rows(
         reward: Vec::new(),
         components: Vec::new(),
         price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
+        cash: CashMarks::default(),
         status: Vec::new(),
         boundary_value: Vec::with_capacity(boundary_rows),
         frontier: Vec::new(),
@@ -2131,6 +2154,12 @@ pub(crate) fn build_rows(
         if !row.frontier.is_empty() {
             rows.frontier.push(Frontier { row: rows.status.len(), marks: row.frontier, complete: row.frontier_complete });
         }
+        for &(target, rate, cash) in &row.cash {
+            rows.cash.target.push(place(target));
+            rows.cash.rate.push(rate);
+            rows.cash.cash.push(cash);
+        }
+        rows.cash.row_start.push(rows.cash.target.len());
         let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
         entries.sort_unstable_by_key(|(target, _)| *target);
         let mut departure = 0.0;
@@ -2475,6 +2504,7 @@ impl JointRows {
             row_start, column, rate, diagonal, reward,
             components: vec![ValueVector::zero(); n],
             price_increment: None,
+            cash: CashMarks { row_start: vec![0; n + 1], ..CashMarks::default() },
             status: vec![RowStatus::Built; n],
             boundary_value: vec![None; n],
             frontier: Vec::new(),
