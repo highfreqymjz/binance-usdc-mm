@@ -178,6 +178,7 @@ pub(crate) struct AsyncReads {
     pending: Vec<PendingRead>,
     completed_id: Option<u64>,
     capacity: usize,
+    ws_worker: Option<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>>,
 }
 impl Default for AsyncReads {
     fn default() -> Self {
@@ -198,7 +199,36 @@ impl AsyncReads {
             pending: Vec::new(),
             completed_id: None,
             capacity: capacity.max(1),
+            ws_worker: None,
         }
+    }
+
+    fn dispatch_ws(&mut self, task: impl FnOnce() + Send + 'static) -> Result<()> {
+        if self.ws_worker.is_none() {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(self.capacity);
+            let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+            for index in 0..self.capacity {
+                let worker_receiver = std::sync::Arc::clone(&receiver);
+                std::thread::Builder::new()
+                    .name(format!("account-read-ws-{index}"))
+                    .spawn(move || {
+                        crate::model_lifecycle::placement::leave_event_core();
+                        loop {
+                            let task = worker_receiver.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .recv();
+                            match task {
+                                Ok(task) => task(),
+                                Err(_) => return,
+                            }
+                        }
+                    })
+                    .map_err(|_| "unable to start account read worker")?;
+            }
+            self.ws_worker = Some(sender);
+        }
+        self.ws_worker.as_ref().expect("worker initialized")
+            .send(Box::new(task)).map_err(|_| "account read worker stopped".into())
     }
     /// Whether a command-connection read of `method` with `params`
     /// (`poll_ws`) is in flight.
@@ -566,13 +596,7 @@ impl AsyncReads {
             let answer = result.map(|response: Response| Answer::prepare(id, response, maximum_response_bytes, None));
             let _ = sender.send((answer, arrived));
         };
-        std::thread::Builder::new()
-            .name("account-read-ws".into())
-            .spawn(move || {
-                crate::model_lifecycle::placement::leave_event_core();
-                worker()
-            })
-            .map_err(|_| "unable to start recovery read worker")?;
+        self.dispatch_ws(worker)?;
         self.pending.push(PendingRead {
             abandoned: false,
             kind,
