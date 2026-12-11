@@ -52,9 +52,8 @@ pub struct PublicLearning {
     /// Fixed origin of the model clock (ns).
     pub time_origin_ns: u64,
     /// Market support of an accepted record (spread, mark and reference
-    /// ranges); its order and inventory bounds are not read here.
+    /// ranges).
     pub support: MarketSupport,
-    pub maximum_market_age_ns: u64,
     /// Measured execution timescale, when available. Public-only fits use the
     /// observed receipt clock resolution as the decay floor.
     #[serde(default)]
@@ -63,11 +62,10 @@ pub struct PublicLearning {
 
 impl PublicLearning {
     pub fn validate(&self) -> Result<()> {
-        if self.maximum_market_age_ns == 0
-            || self.execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0)
+        if self.execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0)
         {
             return Err(
-                "invalid public learning policy: a positive age bound and a positive latency"
+                "invalid public learning policy: execution latency must be finite and positive"
                     .into(),
             );
         }
@@ -78,7 +76,6 @@ impl PublicLearning {
         let spec = Spec {
             time_origin_ns: self.time_origin_ns,
             support: self.support.clone(),
-            maximum_market_age_ns: self.maximum_market_age_ns,
         };
         spec.validate()?;
         Ok(spec)
@@ -272,10 +269,9 @@ mod evidence_tests {
         let policy = super::PublicLearning {
             time_origin_ns: 0,
             support: mm_core::control::model::MarketSupport {
-                minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 1, maximum_mark_ticks: 10,
-                maximum_market_age_ns: 1_000_000_000, maximum_order_lots: 10, maximum_inventory_lots: 10,
+                minimum_mark_ticks: 1, maximum_mark_ticks: 10,
+                maximum_market_age_ns: 1_000_000_000,
             },
-            maximum_market_age_ns: 1_000_000_000,
             execution_latency_seconds: None,
         };
         // Exponential gaps at two events a second (a fixed LCG stream).
@@ -811,21 +807,6 @@ struct DepthLevelsReport {
 }
 
 impl PublicState {
-    /// Public statistics selected from a predecessor: no cut of this
-    /// ledger, no stream admission, and the online scores interrupted (a
-    /// coverage break across the ledgers).
-    pub(super) fn adopt_import(&mut self) -> Result<()> {
-        self.position = None;
-        self.gate = None;
-        self.run_serial = self.run_serial.wrapping_add(1);
-        self.interrupt_scores()
-    }
-
-    /// The local receipt time of the last observation these statistics hold.
-    pub(super) fn last_receive_ns(&self) -> u64 {
-        self.last_receive_ns
-    }
-
     fn interrupt_scores(&mut self) -> Result<()> {
         if self.adopting {
             self.deferred.push(DeferredScore::Interrupt);
@@ -1013,7 +994,7 @@ impl PublicState {
             self.official_mark.consume(batch, mark_coordinates, policy, forgetting_rate)?;
         } else if coverage_open {
             self.official_mark.expire_preceding_receipt(
-                batch.record_sequence, receive_ns, policy.maximum_market_age_ns,
+                batch.record_sequence, receive_ns, policy.support.maximum_market_age_ns,
             );
         }
         self.last_receive_ns = receive_ns;

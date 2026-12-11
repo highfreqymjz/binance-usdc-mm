@@ -477,7 +477,7 @@ mod capital_rig_tests {
     }
 
     fn funded_lots(rig: &Rig) -> RigResult<i64> {
-        let (lattice, _) = rig.engine.state().funded_continuation_domain(NOW_NS, 100)?;
+        let (lattice, _) = rig.engine.state().funded_continuation_domain(NOW_NS)?;
         assert_eq!(-*lattice.start(), *lattice.end(), "both sides are authorized");
         Ok(*lattice.end())
     }

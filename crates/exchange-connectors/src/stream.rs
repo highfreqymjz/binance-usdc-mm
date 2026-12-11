@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    collections::{BTreeSet},
+    collections::VecDeque,
     sync::{
         Arc,
         Mutex,
@@ -116,7 +116,7 @@ pub enum Body {
     /// The private subscription is established.
     PrivateReady,
     /// A pong: the connection is alive.
-    Heartbeat { private: bool },
+    Heartbeat { private: bool, depth: bool },
     /// The connection ended, for `reason`.
     Ended { private: bool, reason: String },
 }
@@ -125,7 +125,7 @@ impl Body {
         match self {
             Self::Public(_) => false,
             Self::Private(_) | Self::PrivateReady => true,
-            Self::Heartbeat { private } | Self::Ended { private, .. } => *private,
+            Self::Heartbeat { private, .. } | Self::Ended { private, .. } => *private,
         }
     }
     /// The record's name in the run log.
@@ -134,8 +134,8 @@ impl Body {
             Self::Public(_) => "public",
             Self::Private(_) => "private",
             Self::PrivateReady => "private_ready",
-            Self::Heartbeat { private: false } => "public_heartbeat",
-            Self::Heartbeat { private: true } => "private_heartbeat",
+            Self::Heartbeat { private: false, .. } => "public_heartbeat",
+            Self::Heartbeat { private: true, .. } => "private_heartbeat",
             Self::Ended { private: false, .. } => "disconnect",
             Self::Ended { private: true, .. } => "private_disconnect",
         }
@@ -330,13 +330,42 @@ impl Drop for Keepalive {
 
 /// Disconnect reason of a planned rotation.
 pub const BINANCE_CONNECTION_LIFETIME_REASON: &str = "planned Binance connection rotation";
+/// Binance USDⓈ-M WebSocket Market Streams, Connect: at most ten
+/// client messages per second on one connection. These feed URLs carry
+/// subscriptions in the path, leaving client ping/pong as normal writes.
+const BINANCE_STREAM_MESSAGES_PER_SECOND: usize = 10;
+
+#[derive(Default)]
+struct StreamMessageWindow {
+    admitted: VecDeque<Instant>,
+}
+
+impl StreamMessageWindow {
+    fn admit(&mut self, now: Instant, answering_ping: bool) -> Result<()> {
+        while self.admitted.front().is_some_and(|sent| {
+            now.saturating_duration_since(*sent) >= Duration::from_secs(1)
+        }) {
+            self.admitted.pop_front();
+        }
+        // Leave room for a server ping before sending an optional probe.
+        let limit = BINANCE_STREAM_MESSAGES_PER_SECOND - usize::from(!answering_ping);
+        if self.admitted.len() >= limit {
+            return Err("Binance stream connection message window full".into());
+        }
+        self.admitted.push_back(now);
+        Ok(())
+    }
+}
+
 /// One WebSocket of a worker session and its liveness clocks.
 struct Link {
     feed: network::Feed,
     batch_receive_time: bool,
+    depth: bool,
     last_message: Instant,
     last_ping: Instant,
     pending_since: Option<Instant>,
+    messages: StreamMessageWindow,
 }
 fn now_ms() -> Result<u64> {
     u64::try_from(
@@ -476,6 +505,7 @@ pub fn run_with_clock(
     if let Some(ping_now) = &options.ping_now {
         ping_now.bind(&poll)?;
     }
+    let mut gate_events = mio::Events::with_capacity(1);
     let mut unstable = 0u32;
     let mut attempt = 0u32;
     loop {
@@ -487,7 +517,7 @@ pub fn run_with_clock(
                 return Ok(());
             }
             let _ = poll.poll(
-                &mut mio::Events::with_capacity(1),
+                &mut gate_events,
                 Some(Duration::from_millis(50)),
             );
         }
@@ -558,9 +588,11 @@ pub fn run_with_clock(
                 links.push(Link {
                     feed,
                     batch_receive_time: !private && path.contains("@aggTrade"),
+                    depth: path.starts_with("/public/"),
                     last_message: time.now(),
                     last_ping: time.now(),
                     pending_since: None,
+                    messages: StreamMessageWindow::default(),
                 });
             }
             // The venue's lifetime runs from the connect, not the snapshot.
@@ -596,7 +628,6 @@ pub fn run_with_clock(
                 ready_at = Some(time.now());
                 emit(attempt, Body::PrivateReady, clock(false)?)?;
             }
-            let mut _subscriptions: BTreeSet<String> = BTreeSet::new();
             // The listen key is kept alive off this read loop (its keepalive
             // is a blocking REST request): stopped when the session ends.
             let keepalive = match &listen_key {
@@ -612,6 +643,8 @@ pub fn run_with_clock(
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
             let mut backlog = true;
+            let registered = links.len() + usize::from(options.ping_now.is_some());
+            let mut events = mio::Events::with_capacity(registered.max(1));
             while elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
                 let now = time.now();
                 let mut wake = connected + lifetime;
@@ -627,7 +660,6 @@ pub fn run_with_clock(
                         .unwrap_or(Duration::from_millis(50))
                         .max(Duration::from_millis(10))
                 };
-                let mut events = mio::Events::with_capacity(4);
                 let _ = poll.poll(&mut events, Some(read_timeout));
                 if options.restart.requested(attempt) {
                     return Err("protocol recovery requested; fresh subscription required".into());
@@ -706,6 +738,7 @@ pub fn run_with_clock(
                             tungstenite::Message::Ping(_) => {
                                 // tungstenite queued the pong while reading;
                                 // write it now (Binance: within 10 minutes).
+                                link.messages.admit(time.now(), true)?;
                                 let ticket = crate::broker::permit(
                                     &options.broker,
                                     mm_core::service::Kind::WsMessage,
@@ -719,7 +752,7 @@ pub fn run_with_clock(
                                 }
                             }
                             tungstenite::Message::Pong(_) => {
-                                emit(attempt, Body::Heartbeat { private }, receive_ns)?;
+                                emit(attempt, Body::Heartbeat { private, depth: link.depth }, receive_ns)?;
                             }
                             _ => {}
                         }
@@ -743,7 +776,10 @@ pub fn run_with_clock(
                         // sent: skip it and try again next interval. The
                         // silence timeout still ends a dead connection. On
                         // Tokyo Live one slow WAL fsync dropped both streams.
-                        match crate::broker::permit(&options.broker, mm_core::service::Kind::WsMessage) {
+                        let ticket = link.messages.admit(time.now(), false).and_then(|()| {
+                            crate::broker::permit(&options.broker, mm_core::service::Kind::WsMessage)
+                        });
+                        match ticket {
                             Ok(ticket) => {
                                 let result = link.feed.send(tungstenite::Message::Ping(Vec::new().into()));
                                 crate::broker::finish(ticket, result.is_ok(), None, None);

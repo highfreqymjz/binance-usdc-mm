@@ -107,10 +107,9 @@ pub fn begin(
     requests: &mut ManagedRequests,
     attempt: &Attempt,
     generation: Option<u64>,
-    maximum: usize,
 ) -> Result<()> {
     if records.contains_key(&attempt.id)
-        || records.len() >= maximum
+        || records.len() >= requests.budget.maximum_reservations
         || attempt.request_hash.len() != 64
         || !attempt.request_hash.bytes().all(|c| c.is_ascii_hexdigit())
     {

@@ -22,6 +22,7 @@ pub struct Session {
     pub binding: Binding,
     last_private_transport_ns: u64,
     last_public_transport_ns: u64,
+    last_depth_transport_ns: u64,
     last_public_connection: Option<u32>,
     /// The public transport epoch the journal held when this session began.
     public_epoch: u64,
@@ -303,6 +304,7 @@ impl Session {
             binding,
             last_private_transport_ns: 0,
             last_public_transport_ns: 0,
+            last_depth_transport_ns: 0,
             last_public_connection: None,
             public_epoch: engine
                 .state()
@@ -422,7 +424,7 @@ impl Session {
             .checked_mul(1_000_000)
             .ok_or("health ttl overflow")?;
         let (book, trade, reference) =
-            mm_core::health::public(state, self.last_public_transport_ns, ttl, now_ns)?;
+            mm_core::health::public(state, self.last_depth_transport_ns, ttl, now_ns)?;
         let private_invalid = state.halted.iter().find(|r| {
             matches!(
                 r.as_str(),
@@ -599,7 +601,9 @@ impl Session {
             let maximum_age_ns = engine.state().model.as_ref()
                 .map_or(u64::MAX, |model| model.support.maximum_market_age_ns);
             match worker.poll()? {
-                Some(finished) if now_ns.saturating_sub(finished.cut_ns) > maximum_age_ns => {
+                Some(finished) if now_ns.saturating_sub(finished.cut_ns) > maximum_age_ns
+                    || finished.evaluated.as_ref().is_ok_and(|record| now_ns >= record.value().review_ns) =>
+                {
                     self.decision_notes.borrow_mut().push(DecisionNote {
                         sequence,
                         wal_sequence: engine.wal_sequence(),
@@ -1085,6 +1089,14 @@ impl Session {
         // Any frame on the public connection proves it alive at `receive_ns`;
         // health derived while committing this frame must already see that.
         let previous = std::mem::replace(&mut self.last_public_transport_ns, receive_ns);
+        let previous_depth = self.last_depth_transport_ns;
+        if event.as_ref().is_ok_and(|(_, observation)| matches!(
+            observation.stream,
+            mm_core::input::PublicStream::DepthDelta | mm_core::input::PublicStream::DepthSnapshot
+                | mm_core::input::PublicStream::BookTicker
+        )) {
+            self.last_depth_transport_ns = receive_ns;
+        }
         // The snapshot bridge state the frame leads to, adopted once the
         // core has accepted the frame (or there is nothing to commit).
         let mut awaiting_bridge = None;
@@ -1128,6 +1140,7 @@ impl Session {
             Err(reason) => {
                 if !facts_committed {
                     self.last_public_transport_ns = previous;
+                    self.last_depth_transport_ns = previous_depth;
                 }
                 // A rejected source event cannot leave a previously usable
                 // model quoting through an unidentified gap or conflict.
@@ -1622,6 +1635,7 @@ impl Session {
             reason: reason.into(),
         })?;
         self.last_public_transport_ns = 0;
+        self.last_depth_transport_ns = 0;
         self.market.disconnect()?;
         if engine.state().market.is_some() && engine.state().model_unavailable.is_none() {
             engine.apply(Event::ModelUnavailable {
@@ -1644,12 +1658,15 @@ impl Session {
         &mut self,
         engine: &mut Engine,
         private: bool,
+        depth: bool,
         now_ns: u64,
         apply_ns: u64,
     ) -> Result<u64> {
         self.binding.bind_engine(engine)?;
         let source = if private {
             "private/transport"
+        } else if depth {
+            "public/transport/depth"
         } else {
             "public/transport"
         };
@@ -1690,6 +1707,9 @@ impl Session {
             self.last_private_transport_ns = now_ns;
         } else {
             self.last_public_transport_ns = now_ns;
+            if depth {
+                self.last_depth_transport_ns = now_ns;
+            }
         }
         Ok(sequence)
     }
@@ -2031,14 +2051,15 @@ impl DecisionWorker {
                 crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
                 while let Ok(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
-                    // A deferred record applies only within the model's market
-                    // freshness of its cut; the search takes at most half of
-                    // it, leaving the rest for the snapshot's queueing and the
-                    // event thread's application.
-                    let waited = clock.and_then(DecisionClock::now_ns)
-                        .map_or(0, |now_ns| now_ns.saturating_sub(cut_ns));
-                    let budget = state.model.as_ref()
-                        .map_or(u64::MAX, |model| model.support.maximum_market_age_ns.saturating_sub(waited) / 2);
+                    // Yield time for durable application before the cut
+                    // expires. Queueing already spent counts against it.
+                    let now_ns = clock.and_then(DecisionClock::now_ns).unwrap_or(cut_ns).max(cut_ns);
+                    let budget = state.model.as_ref().map_or(0, |model| {
+                        state.market_applicable_until_ns(model, cut_ns)
+                            .min(model.expires_ns)
+                            .min(cut_ns.saturating_add(model.support.maximum_market_age_ns))
+                            .saturating_sub(now_ns) / 2
+                    });
                     mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

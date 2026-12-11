@@ -258,13 +258,9 @@ pub struct ConfigFile {
     /// `model_lifecycle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
-    /// A predecessor's learning evidence, offered once to a new ledger's
-    /// first formation (`model_lifecycle::evidence_import`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub learning_import: Option<crate::model_lifecycle::evidence_import::LearningImport>,
     /// The key type the ordinary command connection (ws-fapi) signs with.
     pub command_key: crate::auth::CommandKey,
-    #[serde(default = "default_wal_bytes")]
+    /// Disk-derived WAL budget generated for this instance.
     pub maximum_core_wal_bytes: u64,
     /// `strict` (default) refuses a WAL with an incomplete final record;
     /// `repair_torn` quarantines and drops that one record on resume.
@@ -303,10 +299,8 @@ pub struct ConfigFile {
     /// Interval between client WebSocket pings; on a quiet market the pong is
     /// the only evidence that the connection is alive, so the feed health TTL
     /// (`core.safety_policy.health_ttl_ms`) must exceed it.
-    #[serde(default = "default_ping_interval_ms")]
     pub ping_interval_ms: u64,
     /// A connection without any inbound frame for this long is dead.
-    #[serde(default = "default_silence_timeout_ms")]
     pub silence_timeout_ms: u64,
 }
 /// The service clock is monotonic and, on macOS and Linux, stops while the
@@ -473,29 +467,12 @@ pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
-fn default_wal_bytes() -> u64 {
-    1 << 30
-}
 /// Capacity of each ingress queue (public, private). About 16x the largest
-/// burst in the recorded Binance throughput profile. Memory per queue:
-/// 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about 10 MiB), plus
-/// each queued record's raw frame, about 26 MiB when full.
+/// burst in the recorded Binance throughput profile.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
-/// Upper bound of one preallocated ingress queue slot.
-pub const INGRESS_SLOT_BYTES: usize = 152;
 /// Ingress records the service applies per loop turn before it serves the
 /// model, the driver and the control socket again.
 const MAXIMUM_BATCH_RECORDS: usize = 4096;
-fn default_ping_interval_ms() -> u64 {
-    ConfigFile::default_stream_tuning()
-        .ping_interval
-        .as_millis() as u64
-}
-fn default_silence_timeout_ms() -> u64 {
-    ConfigFile::default_stream_tuning()
-        .silence_timeout
-        .as_millis() as u64
-}
 /// Longest normal interval between reference/mark pushes: ticker
 /// and Binance `markPrice@1s` both publish about once a second.
 const REFERENCE_PERIOD_MS: u64 = 1_000;
@@ -560,10 +537,10 @@ pub fn validate_execution_freshness(
     }
     match maximum_market_age_ns {
         None if !execution.emergency_only => {
-            Err("execution that may quote requires model_lifecycle.mandate.maximum_market_age_ns".into())
+            Err("execution that may quote requires public_learning.support.maximum_market_age_ns".into())
         }
         Some(age) if age == 0 || age > MAXIMUM_EXECUTION_MARKET_AGE_NS => Err(format!(
-            "model_lifecycle.mandate.maximum_market_age_ns ({age}) must be positive and at most \
+            "public_learning.support.maximum_market_age_ns ({age}) must be positive and at most \
              {MAXIMUM_EXECUTION_MARKET_AGE_NS} with execution; health_ttl_ms is feed \
              liveness, not market freshness"
         )),
@@ -590,11 +567,7 @@ pub fn validate_execution_freshness(
 ///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
-/// - Without `recovery.light`, recovery cycles start at most once per
-///   `refresh_ms`, each sending the reads of one full reconciliation cycle
-///   (`auto_recovery`: its proof wave, account, positions, orders, fills
-///   and cash). With it, a light
-///   refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
+/// - A light refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
 ///   most once per `refresh_ms`, a full cycle (without the commission read)
 ///   at most once per `full_spacing_ms` and the commission read at most
 ///   once per `commission_refresh_ms`. With the deadman renewals they must
@@ -696,37 +669,26 @@ pub fn validate_execution_timing(
     let full = crate::auto_recovery::FULL_QUERIES_WITHOUT_COMMISSION;
     let commission = u64::from(crate::auto_recovery::reads_commission(binding));
     use crate::binance_request_load::{Work, work_cost_with_floor};
-    let cycles: Vec<(&str, u64, u64, Vec<Work>)> = match &recovery.light {
-        None => vec![(
-            "recovery cycles",
-            full + commission,
+    let light = &recovery.light;
+    let cycles: Vec<(&str, u64, u64, Vec<Work>)> = vec![
+        (
+            "light refreshes",
+            crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH,
             recovery.refresh_ms,
+            vec![Work::Light],
+        ),
+        ("full cycles", full, light.full_spacing_ms, vec![Work::Full]),
+        (
+            "commission reads",
+            commission,
+            light.commission_refresh_ms,
             if commission > 0 {
-                vec![Work::Full, Work::Commission]
+                vec![Work::Commission]
             } else {
-                vec![Work::Full]
+                Vec::new()
             },
-        )],
-        Some(light) => vec![
-            (
-                "light refreshes",
-                crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH,
-                recovery.refresh_ms,
-                vec![Work::Light],
-            ),
-            ("full cycles", full, light.full_spacing_ms, vec![Work::Full]),
-            (
-                "commission reads",
-                commission,
-                light.commission_refresh_ms,
-                if commission > 0 {
-                    vec![Work::Commission]
-                } else {
-                    Vec::new()
-                },
-            ),
-        ],
-    };
+        ),
+    ];
     let query_costs = core
         .requests
         .command_costs
@@ -803,36 +765,6 @@ fn private_report_delay_ns(state: &mm_core::engine::State, event_ms: u64, receiv
 }
 /// Binance closes a connection that sends no ping for a minute.
 const BINANCE_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
-/// Pure public observations are fsynced in batches bounded by a record count
-/// and an age. Every order, cancel or service request is still preceded by a
-/// durable record whose fsync covers every earlier Core
-/// record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct GroupCommitConfig {
-    /// false: every record is fsynced on its own, as before.
-    pub enabled: bool,
-    pub maximum_records: usize,
-    pub maximum_age_ms: u64,
-}
-impl Default for GroupCommitConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            maximum_records: 1024,
-            maximum_age_ms: 5,
-        }
-    }
-}
-impl GroupCommitConfig {
-    fn bounds(&self) -> Option<GroupCommit> {
-        self.enabled.then(|| GroupCommit {
-            maximum_records: self.maximum_records,
-            maximum_age: Duration::from_millis(self.maximum_age_ms),
-            ..GroupCommit::default()
-        })
-    }
-}
 #[derive(Serialize)]
 pub struct Report {
     pub environment: crate::Environment,
@@ -970,9 +902,6 @@ impl ConfigFile {
                 .as_millis(),
         )?;
         self.core.requests.budget.validate_throttle()?;
-        if self.execution.clock_check_interval_ms == 0 {
-            return Err("execution.clock_check_interval_ms must be positive".into());
-        }
         let (soft, _) = self.core_wal_reserves();
         // The wal_budget halt latches one maximum record before the watermark;
         // without that room the service would start halted.
@@ -1034,7 +963,7 @@ impl ConfigFile {
         }
         validate_execution_freshness(
             execution,
-            self.public_learning.as_ref().map(|public| public.maximum_market_age_ns),
+            self.public_learning.as_ref().map(|public| public.support.maximum_market_age_ns),
         )?;
         execution.recovery.validate()?;
         validate_execution_timing(self, execution)?;
@@ -1279,8 +1208,7 @@ pub(crate) fn run_stoppable(
             .clone()
             .ok_or("the service runs only a configuration loaded by its approved SHA-256")?,
     })?;
-    let group = GroupCommitConfig::default().bounds();
-    engine.set_group_commit(group)?;
+    engine.set_group_commit(Some(GroupCommit::default()))?;
     // Learning observes every record from here on; the statistics are first
     // formed through the head just committed.
     // An emergency takeover never waits on a statistics rebuild.
@@ -1982,9 +1910,17 @@ pub(crate) fn run_stoppable(
                         }
                     }
                 }
-                if drained > 0 && draining.elapsed() >= MAXIMUM_DRAIN {
-                    drain_cut = true;
-                    break;
+                if drained > 0 {
+                    let elapsed = draining.elapsed();
+                    // Use this turn's mean cost only to yield early.
+                    // It is not a guarantee about the next record.
+                    let observed_per_record = elapsed / drained as u32;
+                    if elapsed >= MAXIMUM_DRAIN
+                        || observed_per_record >= MAXIMUM_DRAIN.saturating_sub(elapsed)
+                    {
+                        drain_cut = true;
+                        break;
+                    }
                 }
                 // Overloads first: they decide what the next record is worth.
                 if overload_private.latest().is_some() {
@@ -2112,7 +2048,7 @@ pub(crate) fn run_stoppable(
                         let private_frame = matches!(record.body, stream::Body::Private(_));
                         let public_alive = matches!(
                             record.body,
-                            stream::Body::Public(_) | stream::Body::Heartbeat { private: false }
+                            stream::Body::Public(_) | stream::Body::Heartbeat { private: false, .. }
                         );
                         let filter_units_before = engine.state().queue_filter_units_total();
                         let applying = Instant::now();
@@ -2120,10 +2056,10 @@ pub(crate) fn run_stoppable(
                         // and is handed to the Core as it is.
                         let applied = match record.body {
                             stream::Body::PrivateReady => session
-                                .transport_at(&mut engine, true, record.receive_ns, now)
+                                .transport_at(&mut engine, true, false, record.receive_ns, now)
                                 .map(|_| ()),
-                            stream::Body::Heartbeat { private } => session
-                                .transport_at(&mut engine, private, record.receive_ns, now)
+                            stream::Body::Heartbeat { private, depth } => session
+                                .transport_at(&mut engine, private, depth, record.receive_ns, now)
                                 .map(|_| ()),
                             stream::Body::Ended { private, .. } => {
                                 session.disconnect(&mut engine, private)

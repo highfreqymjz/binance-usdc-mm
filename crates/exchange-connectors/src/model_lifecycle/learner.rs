@@ -5010,56 +5010,9 @@ pub(super) struct LearnerState {
     constraints: Option<OperatingConstraints>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
-    /// The predecessor's evidence these statistics began from, once
-    /// (`evidence_import`); saved so a later formation never imports again
-    /// what its own checkpoint already holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    imported: Option<super::evidence_import::ImportRecord>,
 }
 
 impl LearnerState {
-    /// Statistics selected from a predecessor: nothing in them is bound to
-    /// a cut of this ledger yet; what is open in them is closed on the first
-    /// record observed (`close_import`).
-    pub(super) fn adopt_import(&mut self, record: super::evidence_import::ImportRecord) {
-        self.position = None;
-        self.previous = None;
-        self.constraints = None;
-        self.terminal_disposal = None;
-        self.last_refusal = None;
-        self.imported = Some(record);
-    }
-
-    /// Close what imported statistics hold open, as a restart closes it
-    /// (`resume_after_gap`, without a cut of this ledger to bind): immature
-    /// labels interrupted, open queue generations and the open inventory
-    /// episode censored, sent commands interrupted, the open operating
-    /// window dropped. `state` is the state before this ledger's first
-    /// observed record.
-    pub(super) fn close_import(&mut self, state: &Arc<State>) -> Result<()> {
-        self.memory_continuity_interrupted = true;
-        let interruption = Event::Restart;
-        let records = mm_core::learning::execution_increments(state, &interruption, state)?;
-        for record in &records {
-            self.execution.consume(record);
-        }
-        self.execution.queue_removal.interrupt_unobserved_span();
-        self.execution.entry.invalidate_decision_fill_history();
-        self.execution.labels.resume_after_gap(state, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
-        self.execution.interrupt(state);
-        for track in self.execution.tracks.values_mut() {
-            track.resting_ns = None;
-        }
-        self.statistics.observe(state, state, &interruption);
-        self.inventory_exits.observe(state, state, &interruption);
-        self.windows.interrupt();
-        Ok(())
-    }
-
-    pub(super) fn imported(&self) -> Option<&super::evidence_import::ImportRecord> {
-        self.imported.as_ref()
-    }
-
     /// The fill forecast counts of the decision labels (by cause and exact
     /// queue leaves), for the run log's per-window deltas (A4).
     pub(super) fn forecast_counts(&self) -> ForecastCounts {
@@ -5496,7 +5449,6 @@ struct Status<'a> {
     /// Inventory mark-to-market against the risk proxy, and the fills'
     /// markouts, over the completed windows (`ExposureComparison`).
     exposure_comparison: &'a ExposureComparison,
-    constraints: Option<&'a OperatingConstraints>,
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     funding_forecast_pairs: u64,
     funding_forecasts_evicted_before_label: u64,
@@ -6088,7 +6040,7 @@ impl ControlSolver {
             // This solve runs on a copy: the host applies the requirement to
             // the observing statistics (`take_exit_depth_required`).
             if let Some((_, _, state)) = solve_cut.as_ref()
-                && let Ok((lattice, _)) = state.funded_continuation_domain(state.clock_ns, m.support.maximum_inventory_lots)
+                && let Ok((lattice, _)) = state.funded_continuation_domain(state.clock_ns)
                 && let Ok(lots) = usize::try_from(lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()))
             {
                 self.exit_depth_required = Some(lots);
@@ -6235,9 +6187,12 @@ impl ControlSolver {
                         mm_core::control::snapshot::RefusalUpdate::Set(reason) => current.last_refusal = Some(reason),
                     }
                     if let Some(candidate) = snapshot.as_ref() {
-                        let coverage = state.inventory_lattice(
-                            now_ns, m.support.maximum_inventory_lots, continuation.maximum_gross_lots,
-                        ).and_then(|lattice| candidate.continuation.inventory_boundary.require_lattice_coverage(&lattice));
+                        let coverage = state.funded_continuation_domain(now_ns).and_then(|(lattice, gross)| {
+                            if gross > candidate.continuation.maximum_gross_lots {
+                                return Err("funded gross domain exceeds the priced continuation".into());
+                            }
+                            candidate.continuation.inventory_boundary.require_lattice_coverage(&lattice)
+                        });
                         if let Err(reason) = coverage {
                             snapshot = None;
                             current.last_refusal = Some(format!("inventory lattice: {reason}"));
@@ -6334,7 +6289,6 @@ impl ControlSolver {
                 windows_completed: current.windows.completed_count,
                 latest_completed_window: current.windows.latest_completed.as_ref(),
                 exposure_comparison: &current.windows.comparison,
-                constraints: current.constraints.as_ref(),
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 funding_forecast_pairs: current.funding_forecast_calibration.matched,
                 funding_forecasts_evicted_before_label: current.funding_forecast_calibration.skipped_unlabelled,
@@ -6668,10 +6622,9 @@ mod own_book_censoring_tests {
         let spec = crate::learning_window::Spec {
             time_origin_ns: 0,
             support: mm_core::control::model::MarketSupport {
-                minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 1, maximum_mark_ticks: 10,
-                maximum_market_age_ns: 1_000_000_000, maximum_order_lots: 10, maximum_inventory_lots: 10,
+                minimum_mark_ticks: 1, maximum_mark_ticks: 10,
+                maximum_market_age_ns: 1_000_000_000,
             },
-            maximum_market_age_ns: 1_000_000_000,
         };
         let mut window = crate::learning_window::Assembler::new(spec, 1)?;
         let frame = mm_core::input::Frame {

@@ -8,7 +8,7 @@ pub mod public_learner;
 pub(crate) mod background;
 pub(crate) mod placement;
 mod evidence_checkpoint;
-pub mod evidence_import;
+
 pub(crate) mod host;
 pub(crate) mod resource_pressure;
 
@@ -474,20 +474,12 @@ impl Lifecycle {
     }
     /// Coverage is back after an outage: the book is healthy, the mark is
     /// fresh, no public source has an identified gap.
-    fn coverage_returned(state: &State, now_ns: u64, maximum_market_age_ns: u64) -> bool {
+    fn coverage_returned(state: &State, model: &mm_core::control::model::Model, now_ns: u64) -> bool {
         state.model_unavailable.is_some()
             && state.model_fault.is_none()
-            && state.book.invalid.is_none()
-            && state
-                .system_health
-                .as_ref()
-                .is_none_or(|health| health.book.is_healthy(now_ns))
+            && state.current_depth_until_ns(now_ns).is_some()
             && !state.public_sources.values().any(mm_core::input::PublicCursor::identified_gap)
-            && state.official_mark.as_ref().is_some_and(|mark| {
-                mark.receive_ns <= now_ns && now_ns - mark.receive_ns <= maximum_market_age_ns
-            })
-            && state.book.receive_ns <= now_ns
-            && now_ns - state.book.receive_ns <= maximum_market_age_ns
+            && state.current_mark_until_ns(model, now_ns).is_some()
     }
     /// One turn of the lifecycle on the single writer, at a quiet point of
     /// the loop. Every state change is a journaled Core event; a refused one
@@ -522,7 +514,7 @@ impl Lifecycle {
         }
         // Coverage returned: re-form the memory from rest.
         if let Some(model) = engine.state().model.clone()
-            && Self::coverage_returned(engine.state(), now_ns, model.support.maximum_market_age_ns)
+            && Self::coverage_returned(engine.state(), &model, now_ns)
         {
             let recover_started = std::time::Instant::now();
             let recovered = engine.recover_market(now_ns);

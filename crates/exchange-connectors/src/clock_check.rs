@@ -3,7 +3,7 @@
 //!
 //! The driver first measures through durable request admission before it
 //! opens the stream/signed-request gate. A host clock can drift or step later.
-//! Every `execution.clock_check_interval_ms` the driver measures again: the
+//! The clock monitor schedules periodic measurements: the
 //! request is admitted through the request budget like any other service
 //! read, and none is sent while a rate-limit cooldown may still hold. When
 //! the offset leaves `server_uncertainty_ms`, or a signed request would fall
@@ -25,8 +25,8 @@ use std::{
 
 /// Core halt latched when the venue clock offset is out of bounds or unverified.
 pub(crate) const SERVER_CLOCK_HALT: &str = "server_clock_offset";
-/// Default `execution.clock_check_interval_ms`.
-pub(crate) const DEFAULT_CLOCK_CHECK_INTERVAL_MS: u64 = 300_000;
+/// Interval of the existing clock evidence refresh contract.
+const CLOCK_CHECK_INTERVAL_MS: u64 = 300_000;
 /// Measurements failing in a row (transport, HTTP or admission) after which
 /// the offset counts as unverified.
 pub(crate) const MAXIMUM_CLOCK_CHECK_FAILURES: u32 = 3;
@@ -81,19 +81,18 @@ impl ClockCheck {
     /// Schedule a measurement an interval after `now`; a new driver calls
     /// `request_now` to acquire its initial clock proof immediately.
     pub(crate) fn new(
-        interval_ms: u64,
         uncertainty_ms: u64,
         timeout_ms: u64,
         admission_ms: u64,
         now: Instant,
     ) -> Result<Self> {
-        if interval_ms == 0 || timeout_ms == 0 || admission_ms < timeout_ms {
+        if timeout_ms == 0 || admission_ms < timeout_ms {
             return Err(
-                "clock interval/timeout must be positive and admission must cover timeout".into(),
+                "clock timeout must be positive and admission must cover timeout".into(),
             );
         }
-        let interval = Duration::from_millis(interval_ms);
-        let validity_ns = interval_ms
+        let interval = Duration::from_millis(CLOCK_CHECK_INTERVAL_MS);
+        let validity_ns = CLOCK_CHECK_INTERVAL_MS
             .checked_add(admission_ms)
             .and_then(|v| v.checked_add(timeout_ms))
             .and_then(|v| v.checked_mul(1_000_000))
@@ -121,14 +120,14 @@ impl ClockCheck {
     /// Starts a measurement when one is due: none in flight, the interval
     /// passed, and no recorded rate-limit cooldown may still hold at
     /// `wall_ms` (venue time within `uncertainty_ms` of it). `admit` books
-    /// the request in the request budget and returns its service id;
+    /// the request in the request budget and returns its expiring ticket;
     /// `send` runs on its own thread.
     pub(crate) fn start(
         &mut self,
         engine: &mut Engine,
         now: Instant,
         wall_ms: u64,
-        admit: impl FnOnce(&mut Engine) -> Result<u64>,
+        admit: impl FnOnce(&mut Engine) -> Result<crate::broker::Ticket>,
         send: impl FnOnce() -> Result<Measured> + Send + 'static,
     ) -> Result<Option<Outcome>> {
         if self.inflight.is_some() || now < self.next_due {
@@ -141,8 +140,8 @@ impl ClockCheck {
         self.next_due = now
             .checked_add(self.interval)
             .ok_or("clock interval overflow")?;
-        let id = match admit(engine) {
-            Ok(id) => id,
+        let ticket = match admit(engine) {
+            Ok(ticket) => ticket,
             Err(reason) => {
                 return self
                     .fail(engine, format!("clock check not admitted: {reason}"))
@@ -154,7 +153,9 @@ impl ClockCheck {
         engine.commit_pending()?;
         let permit_deadline = now
             .checked_add(self.admission)
-            .ok_or("clock permit overflow")?;
+            .ok_or("clock permit overflow")?
+            .min(ticket.expires);
+        let id = ticket.id;
         let deadline = permit_deadline
             .checked_add(self.timeout)
             .ok_or("clock completion overflow")?;

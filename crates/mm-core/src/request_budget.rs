@@ -128,8 +128,6 @@ impl Default for ThrottlePolicy {
         }
     }
 }
-/// Doublings stop here; the ceiling is reached long before.
-const MAXIMUM_THROTTLE_DOUBLINGS: u32 = 32;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBudget {
     pub token_buckets: BTreeMap<String, TokenBucket>,
@@ -259,8 +257,8 @@ impl RequestBudget {
             }
             self.validate_costs(&r.costs)?;
             for (dimension, cost) in &r.costs {
-                let starts = self.windows(dimension, r.interval)?;
-                if r.windows.get(dimension) != Some(&starts) {
+                let starts = self.window_starts(dimension, r.interval)?;
+                if r.windows.get(dimension).is_none_or(|saved| !starts.clone().eq(saved.iter().copied())) {
                     return Err("restored request windows differ from accounting domain".into());
                 }
                 for start in starts {
@@ -348,7 +346,12 @@ impl RequestBudget {
         }
         Ok(Some((latest_end, request.serial, id.to_owned())))
     }
-    fn windows(&self, dimension: &str, time: TimeRange) -> Result<Vec<u64>> {
+    /// Window starts intersecting the inclusive server-time evidence range.
+    pub fn window_starts(
+        &self,
+        dimension: &str,
+        time: TimeRange,
+    ) -> Result<impl Iterator<Item = u64> + Clone + use<>> {
         time.validate()?;
         validate_limits(self.version, &self.limits)?;
         let limit = self
@@ -364,12 +367,10 @@ impl RequestBudget {
         if count > self.maximum_windows as u64 {
             return Err("time uncertainty exceeds accounting window capacity".into());
         }
-        (first..=last)
-            .map(|n| {
-                n.checked_mul(limit.window_ms)
-                    .ok_or("window start overflow".into())
-            })
-            .collect()
+        let width = limit.window_ms;
+        // last was obtained by dividing upper_ms by width, so even
+        // the largest emitted start is representable and <= upper_ms.
+        Ok((first..=last).map(move |index| index * width))
     }
     /// Advance the budget clock; returns `time` with its lower bound raised
     /// to the proven one, the range a request admitted now is sent within.
@@ -468,7 +469,7 @@ impl RequestBudget {
                 }
             }
             for dimension in next.limits.keys() {
-                for start in next.windows(dimension, time)? {
+                for start in next.window_starts(dimension, time)? {
                     let count = *received
                         .get(&(dimension.clone(), start))
                         .ok_or("incomplete current-window evidence")?;
@@ -506,7 +507,7 @@ impl RequestBudget {
             }
             let dimensions: Vec<_> = next.limits.keys().cloned().collect();
             for dimension in dimensions {
-                for start in next.windows(&dimension, time)? {
+                for start in next.window_starts(&dimension, time)? {
                     if start < exclusive_since_ms {
                         return Err("exclusive window predates quiet boundary".into());
                     }
@@ -549,7 +550,7 @@ impl RequestBudget {
                 }) {
                 return Ok(true);
             }
-            for start in self.windows(dimension, admitted)? {
+            for start in self.window_starts(dimension, admitted)? {
                 if start < exclusive_since_ms {
                     return Err("exclusive window predates quiet boundary".into());
                 }
@@ -604,7 +605,7 @@ impl RequestBudget {
                     return Err("shared venue token capacity exceeded".into());
                 }
             }
-            for start in self.windows(dimension, time)? {
+            for start in self.window_starts(dimension, time)? {
                 let usage = self
                     .usage
                     .get(dimension)
@@ -698,7 +699,7 @@ impl RequestBudget {
             let mut windows = BTreeMap::new();
             // All dimensions are validated before the transaction commits.
             for (dimension, cost) in &costs {
-                let starts = next.windows(dimension, time)?;
+                let starts: Vec<_> = next.window_starts(dimension, time)?.collect();
                 for start in &starts {
                     let bucket = next
                         .usage
@@ -941,7 +942,7 @@ impl RequestBudget {
                     .get(dimension)
                     .ok_or("unknown counter dimension")?
                     .window_ms;
-                for start in next.windows(dimension, time)? {
+                for start in next.window_starts(dimension, time)? {
                     if start
                         .checked_add(width)
                         .is_some_and(|end| end <= next.latest_server_lower_ms)
@@ -976,7 +977,7 @@ impl RequestBudget {
                     continue;
                 };
                 if reservation.reflected.contains(dimension)
-                    || next.windows(dimension, time)?.as_slice() != [*start]
+                    || !next.window_starts(dimension, time)?.eq([*start])
                 {
                     continue;
                 }
@@ -1032,10 +1033,8 @@ impl RequestBudget {
             None if ban => self.throttle.maximum_ms,
             None => {
                 let first = self.longest_window_ms() + self.throttle.margin_ms;
-                let doublings = self.throttle_streak.min(MAXIMUM_THROTTLE_DOUBLINGS);
-                first
-                    .saturating_mul(1u64 << doublings)
-                    .min(self.throttle.maximum_ms)
+                let factor = 2_u64.saturating_pow(self.throttle_streak);
+                first.saturating_mul(factor).min(self.throttle.maximum_ms)
             }
         };
         Ok(upper_server_ms.saturating_add(wait))

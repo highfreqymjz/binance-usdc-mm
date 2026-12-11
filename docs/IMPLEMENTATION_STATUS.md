@@ -14,6 +14,30 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以上述「当前收敛状态」为准。以下历史段落保留当时事实，不再作为执行合同。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
+## 配置合同收敛（工作树，基于 `6f260e9c`）
+本工作树的版本为 STATE 204、MODEL 61、SNAPSHOT 116。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
+
+
+| 已删除 | 生产消费者与来源 |
+| --- | --- |
+| Live 授权中的 `quantity_decimals` | `mm-mkconfig.py` 从 Binance `LOT_SIZE.stepSize` 推导数量精度，写入合约规则。 |
+| 模型与部署配置中的 `maximum_order_lots` | Core 的普通报价候选域和发单前检查使用合约规则的 `max_quantity / lot`。候选还受资金余量与模型估值覆盖约束。模型 schema 为 61。 |
+| 模型与部署配置中的 `maximum_inventory_lots` | Core 以已核账权益、可用保证金、当前保证金分档、退出成本及可能成交的未决责任推导库存域。发布和前台共用此域，并检查发布表的库存和 gross 覆盖。 |
+| `minimum_spread_ticks` | 正价差是盘口结构条件。Core 与公开学习继续拒绝零或负价差。 |
+| `maximum_spread_ticks` | Core 与公开学习直接读取交易所价格域的最大价格并转换为 tick，沿用原生产生成器的上限公式。 |
+| `public_learning.maximum_market_age_ns` 外层副本 | daemon 启动校验、公开学习窗口与 Official Mark 学习读取 `public_learning.support.maximum_market_age_ns`。 |
+| `learning_import` 和两个导入 CLI 参数 | 新实例从自己的账本形成学习状态。同实例保留现有检查点与 WAL 恢复入口。 |
+| `mm-mkpolicy.py --from-config` | 账户负责人提供新实例的显式 Live 授权，配置生成器及 Rust 继续校验。 |
+| 固定退避倍增次数 | 请求账本按实际节流次数倍增，使用现有冷却上限进行饱和截断。启动恢复与正常记账共用窗口计算。 |
+
+已将 WAL 批提交默认值统一到 Core。配置生成器从目标目录磁盘派生 WAL 预算，Rust 拒绝缺少该值的配置并按运行时可用空间复核。已删除 `execution.recovery.retained_since_ms`，核账起点仍受账户起始边界与账本水位约束，并校验 Binance 历史保留窗口。
+
+轻量刷新和完整核账按现行生产调度共同使用，配置缺少 `execution.recovery.light` 会被拒绝。
+
+Binance USDⓈ-M 官方文档分别规定行情连接每秒最多 10 条入站消息，命令 WebSocket API 的 ping/pong 每秒最多 5 条。命令握手消耗 5 IP 权重，订单计数按 UID 与 REST 共享，IP 权重池按官方重叠规则计账。现行 `ws-connect-local`（30 次/分钟）与 `ws-message-local`（32 条/秒）是本地聚合窗口。Broker 的消息窗口由同一进程的流 worker 共享。行情流现按连接滚动计数 ping/pong，并为响应服务端 ping 保留一个额度。命令连接和部署只读探测分别按官方 5 条/秒检查自动 pong，超限关闭底层 TCP，交易命令的未决责任沿用既有 Unknown 处理。两个本地窗口仍生效。 [行情流协议](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Connect) · [命令 WebSocket API 限流](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits)
+
+当前仍保留单一行情年龄阈值及固定请求账本容量。人工压力情景、按数据源判定有效性、自动时钟与核账、运行时资源准入和自适应误差仍待完成。本节依据工作树源码与差异核对，尚无编译、测试或现场性能结果。
+
 ## 规范收敛（2026-12-10，分支 `claude/r4-canonical-convergence`，基于 main `d856aa10`，合并 `codex/r4-dynamic-equity` `f873132b`）
 本节取代下面「最终收尾」中关于聚合后备、残差细化与数量断点的条目。验证只有编译：按维护者指示未运行任何测试。
 - `c27d8310` P0 数量证明冲突：规范行是 `Leaf::whole`（无界盒），`breakpoints::same_rows` 因此对整侧返回 `[minimum, maximum]`，一个数量的值被当作整侧的值。删除 `control/breakpoints.rs`、`decide_lot_by_lot`、`quantity_intervals`、`BreakpointCut`、`Coverage.proven/proof_work`、`LevelCount.proven`、`LiveScanCoverage.quantities_proven/breakpoint_proof_work`；`select_over_support` 并入 `decide_over_support`。现在每侧每个合法整数数量都直接估值。新增回归测试 `canonical_rows_value_every_lots_of_a_side`（未运行）。
@@ -34,7 +58,6 @@
 - `1382a24a` 拆分 `statistical_confidence`：模型选择（公共 Hawkes 试用对 Poisson 约化、Official-Mark 条件价格响应对零预测）用前瞻得分的符号；再估/重发布（Hawkes Wald 距离、触价律、公共服务层、Official-Mark 偏离、队列过滤资源参考）用 `statistics::departure_identified`（DerSimonian–Laird 矩估计：标准化偏离平方和超过自由度）；未观测前史当时用确定性平稳期望作界（`StationarySubcriticalHawkesExpectation`，语义错误，已由 `0f44f415` 改为条件均值初始化）。`chi_squared_quantile`、`comparison_bound`、`PublicLearning.statistical_confidence` 删除，mkconfig 拒绝旧字段。注：提交说明写的 model schema 56 有误，实际为 55。验证：macOS 构建通过；mm-core `statistics/service/response` 过滤测试 9 过 1 败（`moments::the_tilt_response_is_the_derivative_of_the_tilted_chain`，未调查是否为既有失败）。
 - `b5a85646` 发布求解终止：剖析（release 构建，`engine_rig` 正双侧机会测试）发现 `build_rows` 让一个叶在「已建行」与 Missing 之间无限交替直到发布期限；Missing 在一次构建内吸收，`band_rows` 在冻结不再增加点时停止；穿越盘口的触价位移标记按不可能事件条件化。验证：release `engine_rig::` 7 过 8 败——6 个仍为 `publication deadline`（剩余耗时来源未定位），1 个 `health cannot bypass complete account reconciliation`，1 个其他；**正双侧机会 → Desired/Attempt 尚未在真实决策链上证明**。
 - `a35a57fd` 线程放置：按目标机允许 CPU、`/sys` 物理核/SMT 拓扑与 `/proc/interrupts` 决定是否给事件线程独占物理核（≥2 个完整物理核才绑，选中断最少者，兄弟线程空置，其余线程在其余 CPU），源码不指定 CPU 号；状态 `learning.background.placement`。已核实后台阻塞等待（`wait_for_slot`、`wait_for_replay`）只在学习/观察线程上。未编译、未测试。
-- `6c42f5ce` 一次性兼容学习证据导入（`learning_import`、`evidence_import`）：同标的前提；按块语义（公共律/执行/授权相关）、策略与执行协议身份、块内是否引用前任账本记录（非零序号/链哈希）、本构建类型能否解码、时间先后判断；导入记录随统计保存防止重复计数；mkconfig 沿用前任时钟原点。未编译、未测试。
 - `bd431ad2` FIFO 资源拒绝率 = 拒绝 ÷ 过滤评估（`queue_filter_evaluations`、`queue_filter_refusal_rate`）。未在目标机测量，因此未实现任何状态合并或近似（收尾 §9 要求先有实测瓶颈）。未编译、未测试。
 - `98268775`：`STATE_VERSION` 198→199（合约、健康与 Mark 门的持久格式已变）；R3 节号注释改指现行规范；本状态页初版。
 - `6dd2c6b2` select 精确数量断点对逐 lot 穷举的三个对照测试（内部最优、最大尺寸边界、截断搜索保留已估正计划）。未运行。

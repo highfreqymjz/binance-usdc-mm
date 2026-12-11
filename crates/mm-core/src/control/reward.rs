@@ -19,9 +19,8 @@ use serde::{Deserialize, Serialize};
 
 /// Resource dimensions of `ValueVector::resources`, in order.
 ///
-/// `venue_requests`: one priced request per Post, Amend or Cancel sent.
-/// Protective reductions consume the separate hard safety budget. The
-/// Learner records those attempts alongside the priced request count.
+/// `venue_requests`: a diagnostic count of ordinary Post, Amend and Cancel
+/// attempts. Request admission and protective reserves use the request ledger.
 ///
 /// `capital_money_seconds`: position margin, working opening-order margin,
 /// and the remaining positive fee liability reserved for those orders,

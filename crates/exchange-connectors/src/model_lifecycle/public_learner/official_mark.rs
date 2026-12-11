@@ -2012,7 +2012,7 @@ impl Learning {
             return;
         };
         let continues = self.response_last_ns.is_some_and(|last| end.receive_ns.checked_sub(last)
-            .is_some_and(|ns| ns > 0 && ns <= policy.maximum_market_age_ns))
+            .is_some_and(|ns| ns > 0 && ns <= policy.support.maximum_market_age_ns))
             && self.response_open.first().is_some_and(|open| open.start.epoch == end.epoch
                 && open.start.connection == end.connection
                 && open.start.market_parameters_sha256 == end.market_parameters_sha256);
@@ -2173,7 +2173,7 @@ impl Learning {
         if let Some(previous) = &self.previous {
             // WAL order distinguishes receipts with equal receive timestamps.
             let duration = current.receive_ns.checked_sub(previous.receive_ns)
-                .filter(|&ns| ns <= policy.maximum_market_age_ns);
+                .filter(|&ns| ns <= policy.support.maximum_market_age_ns);
             if previous.epoch == current.epoch && previous.connection == current.connection
                 && let Some(duration) = duration
             {

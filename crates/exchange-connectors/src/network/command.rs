@@ -234,6 +234,7 @@ pub(crate) trait Transport {
     /// The next frame, or None when none is waiting.
     fn receive(&mut self) -> std::result::Result<Option<Incoming>, String>;
     fn close(&mut self);
+    fn abort(&mut self) { self.close(); }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +282,14 @@ impl Transport for Feed {
     fn close(&mut self) {
         let _ = WebSocketClose::close(self);
     }
+    fn abort(&mut self) {
+        use std::net::Shutdown;
+        let _ = match &self.get_mut().sock {
+            super::Socket::Startup { stream, .. } => stream.shutdown(Shutdown::Both),
+            super::Socket::Polling(stream) => stream.shutdown(Shutdown::Both),
+        };
+    }
+
 }
 
 /// `tungstenite::WebSocket::close` under a name that does not collide with
@@ -351,6 +360,27 @@ struct InFlight {
     reported: bool,
 }
 
+/// Binance USDⓈ-M WebSocket API: at most five ping/pong frames per
+/// second. The command client only responds to venue pings.
+#[derive(Default)]
+pub(crate) struct CommandPongWindow(VecDeque<std::time::Instant>);
+
+impl CommandPongWindow {
+    pub(crate) fn admit(&mut self) -> crate::Result<()> {
+        let now = std::time::Instant::now();
+        while self.0.front().is_some_and(|sent| {
+            now.saturating_duration_since(*sent) >= std::time::Duration::from_secs(1)
+        }) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= 5 {
+            return Err("Binance command connection ping/pong window full".into());
+        }
+        self.0.push_back(now);
+        Ok(())
+    }
+}
+
 struct Connection<T> {
     /// Assigned when the connection becomes ready to send (after its
     /// handshake and logon): epochs count sending connections only.
@@ -369,6 +399,9 @@ struct Connection<T> {
     /// The last ping the venue sent, or the handshake start before the
     /// first one (`PONG_DEADLINE_NS`).
     last_ping_ns: u64,
+    pongs: CommandPongWindow,
+    /// Socket already shut down because a refused automatic pong may be queued.
+    aborted: bool,
 }
 
 /// The one ordinary command channel of the process: at most one sending
@@ -463,7 +496,7 @@ impl<T: Transport> CommandChannel<T> {
         if let Some(mut earlier) = self.pending.take() {
             earlier.transport.close();
         }
-        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, refused: None, last_ping_ns: started_ns };
+        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
         if self.signing.session()
             && let Err(refused) = self.admit(SetupRequest::SessionLogon)
         {
@@ -670,7 +703,14 @@ impl<T: Transport> CommandChannel<T> {
             match connection.transport.receive()? {
                 None => break,
                 Some(Incoming::Closed) => return Err("closed by the venue".into()),
-                Some(Incoming::Ping(_)) => connection.last_ping_ns = now_ns,
+                Some(Incoming::Ping(_)) => {
+                    if let Err(reason) = connection.pongs.admit() {
+                        connection.transport.abort();
+                        connection.aborted = true;
+                        return Err(reason);
+                    }
+                    connection.last_ping_ns = now_ns;
+                }
                 Some(Incoming::Text(text)) => self.answer(connection, &text, now_ns),
             }
         }
@@ -723,7 +763,9 @@ impl<T: Transport> CommandChannel<T> {
 
     /// End a connection: its unanswered requests are Unknown with `cause`.
     fn end(&mut self, mut connection: Connection<T>, now_ns: u64, reason: String, cause: UnknownCause) {
-        connection.transport.close();
+        if !connection.aborted {
+            connection.transport.close();
+        }
         for (request_id, request) in std::mem::take(&mut connection.in_flight) {
             if let Some(epoch) = connection.epoch
                 && !request.reported

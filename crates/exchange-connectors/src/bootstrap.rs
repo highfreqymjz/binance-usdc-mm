@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub exclusive_scopes: Vec<String>,
-    pub transport_drain_ms: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proof {
@@ -22,9 +21,14 @@ pub struct Proof {
     pub exclusive_since_ms: u64,
     pub upper_counters: Vec<CounterSnapshot>,
 }
-pub fn prepare(engine: &Engine, policy: &Policy, time: TimeRange) -> Result<Proof> {
+pub fn prepare(
+    engine: &Engine,
+    policy: &Policy,
+    time: TimeRange,
+    transport_timeout_ms: u64,
+) -> Result<Proof> {
     let budget = &engine.state().requests.budget;
-    if time.lower_ms > time.upper_ms || policy.transport_drain_ms == 0 {
+    if time.lower_ms > time.upper_ms || transport_timeout_ms == 0 {
         return Err("invalid bootstrap time/drain bound".into());
     }
     let scopes: BTreeSet<_> = policy.exclusive_scopes.iter().cloned().collect();
@@ -36,15 +40,7 @@ pub fn prepare(engine: &Engine, policy: &Policy, time: TimeRange) -> Result<Proo
     let mut counters = Vec::new();
     let mut until = time.upper_ms;
     for (dimension, limit) in &budget.limits {
-        let first = time.lower_ms / limit.window_ms;
-        let last = time.upper_ms / limit.window_ms;
-        if last - first >= budget.maximum_windows as u64 {
-            return Err("bootstrap uncertainty exceeds window capacity".into());
-        }
-        for window in first..=last {
-            let start = window
-                .checked_mul(limit.window_ms)
-                .ok_or("bootstrap window overflow")?;
+        for start in budget.window_starts(dimension, time)? {
             let end = start
                 .checked_add(limit.window_ms)
                 .ok_or("bootstrap window overflow")?;
@@ -71,7 +67,7 @@ pub fn prepare(engine: &Engine, policy: &Policy, time: TimeRange) -> Result<Proo
         );
     }
     until = until
-        .checked_add(policy.transport_drain_ms)
+        .checked_add(transport_timeout_ms)
         .ok_or("bootstrap drain overflow")?;
     let exclusive_since_ms = until;
     for limit in budget.limits.values() {

@@ -17,15 +17,10 @@ pub(crate) struct Spec {
     /// Immutable origin of the model clock; record times are seconds after it.
     pub time_origin_ns: u64,
     pub support: MarketSupport,
-    pub maximum_market_age_ns: u64,
 }
 impl Spec {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.maximum_market_age_ns == 0 {
-            return Err("learning window needs a market age bound".into());
-        }
-        self.support.validate()?;
-        Ok(())
+        self.support.validate()
     }
 }
 
@@ -293,23 +288,18 @@ impl Assembler {
         if own_ambiguous_within(state, self.levels)? {
             return Err(OWN_AMBIGUOUS.into());
         }
-        let mark = state.official_mark.as_ref();
+        let mark = state.current_official_mark();
         let inputs = state.reference_price.is_some()
             && mark.is_some()
-            && match &state.system_health {
-                Some(h) => h.book.is_healthy(batch.apply_ns),
-                None => state.book.invalid.is_none(),
-            };
+            && state.current_depth_until_ns(batch.apply_ns).is_some();
         if !inputs {
             self.end("market_inputs_unavailable");
             return Ok(None);
         }
         let mark = mark.expect("checked");
         let now_ns = batch.apply_ns;
-        for received in [state.book.receive_ns, mark.receive_ns] {
-            if received > now_ns || now_ns - received > self.spec.maximum_market_age_ns {
-                return Err("canonical market evidence outside the window freshness".into());
-            }
+        if now_ns.checked_sub(mark.receive_ns).is_none_or(|age| age > self.spec.support.maximum_market_age_ns) {
+            return Err("canonical Mark outside the window freshness".into());
         }
         let units = state.config.contract.units();
         let own = state.own_displayed_bounds()?;
@@ -322,8 +312,8 @@ impl Assembler {
         )?;
         let support = &self.spec.support;
         let spread = touch.spread_ticks();
-        if spread < support.minimum_spread_ticks
-            || spread > support.maximum_spread_ticks
+        if spread <= 0
+            || spread > state.config.contract.limits.quote_spread_ceiling_ticks()
             || touch.mark_floor_ticks < support.minimum_mark_ticks
             || touch.mark_floor_ticks > support.maximum_mark_ticks
         {

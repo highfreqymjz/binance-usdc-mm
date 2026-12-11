@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 57;
+pub const MODEL_SCHEMA_VERSION: u32 = 61;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1625,14 +1625,10 @@ impl ExecutionLaw {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketSupport {
-    pub minimum_spread_ticks: i64,
-    pub maximum_spread_ticks: i64,
     pub minimum_mark_ticks: i64,
     pub maximum_mark_ticks: i64,
     /// Oldest canonical book, mark or trade the model conditions on.
     pub maximum_market_age_ns: u64,
-    pub maximum_order_lots: i64,
-    pub maximum_inventory_lots: i64,
 }
 impl MarketSupport {
     /// The exact Official Marks, in ticks, whose tick floor lies in the
@@ -1643,13 +1639,9 @@ impl MarketSupport {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.minimum_spread_ticks <= 0
-            || self.maximum_spread_ticks < self.minimum_spread_ticks
-            || self.minimum_mark_ticks <= 0
+        if self.minimum_mark_ticks <= 0
             || self.maximum_mark_ticks < self.minimum_mark_ticks
             || self.maximum_market_age_ns == 0
-            || self.maximum_order_lots <= 0
-            || self.maximum_inventory_lots <= 0
         {
             return Err("invalid market support".into());
         }
@@ -1921,13 +1913,9 @@ impl Model {
             },
         };
         let support = MarketSupport {
-            minimum_spread_ticks: 1,
-            maximum_spread_ticks: i64::MAX / 2,
             minimum_mark_ticks: 1,
             maximum_mark_ticks: i64::MAX / 2,
             maximum_market_age_ns: u64::MAX,
-            maximum_order_lots: i64::MAX / 2,
-            maximum_inventory_lots: i64::MAX / 2,
         };
         let model = Self::new(contract_sha256, market, execution, support, expires_ns, through);
         model.validate()?;

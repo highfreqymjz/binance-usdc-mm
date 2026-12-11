@@ -16,8 +16,8 @@ fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
     pub capital_authorization: CapitalAuthorization,
-    /// The approved weights of the net reward (`OperatingAuthorization`).
-    /// Absent: no ordinary operating risk is eligible.
+    /// Ordinary operating permission, including any authorized stress scenario.
+    /// Absence disables new ordinary operating risk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating: Option<OperatingAuthorization>,
     /// Approves starting the operating period at the first complete flat
@@ -105,8 +105,8 @@ impl RiskMandate {
         }
         Ok(())
     }
-    /// The mandate states everything new risk needs (§4.3): T, T_g, quoted
-    /// sides, gross and holding limits and the exit policy g.
+    /// Required authorization for new risk (§4.3): T, T_g, quoted sides
+    /// and the approved exit policy. Core derives the funded exposure domain.
     pub fn complete(&self) -> Result<()> {
         self.validate()?;
         if self.expires_ns.is_none()
@@ -128,21 +128,19 @@ impl RiskMandate {
     }
 
     /// Additional ordinary quote lots inside the currently reachable hard
-    /// exposure domain. Model support, the signed net cap and a fixed gross
-    /// authorization all constrain this result. Account margin and
-    /// price-specific venue filters are applied by the caller at the actual
-    /// candidate price. Economic capital-time remains a scored path resource.
+    /// exposure domain of the reconciled funded lattice. The caller checks
+    /// margin and venue filters again at the actual candidate price.
     pub(crate) fn quote_capacity_lots(
         &self,
         side: i8,
         reachable_atoms: (i64, i64),
         lot_atoms: i64,
-        supported_inventory_lots: i64,
+        funded_inventory_lots: &std::ops::RangeInclusive<i64>,
     ) -> Result<Option<i64>> {
         if !matches!(side, -1 | 1)
             || reachable_atoms.0 > reachable_atoms.1
             || lot_atoms <= 0
-            || supported_inventory_lots < 0
+            || funded_inventory_lots.is_empty()
             || reachable_atoms.0 % lot_atoms != 0
             || reachable_atoms.1 % lot_atoms != 0
         {
@@ -154,12 +152,11 @@ impl RiskMandate {
         }
 
         let lot = i128::from(lot_atoms);
-        let support_atoms = i128::from(supported_inventory_lots) * lot;
         let (low, high) = (i128::from(reachable_atoms.0), i128::from(reachable_atoms.1));
         let support_room = if side > 0 {
-            support_atoms - high
+            i128::from(*funded_inventory_lots.end()) * lot - high
         } else {
-            support_atoms + low
+            low - i128::from(*funded_inventory_lots.start()) * lot
         };
         let capacity = (support_room.max(0) / lot)
             .min(i128::from(i64::MAX));
@@ -241,7 +238,7 @@ mod tests {
     #[test]
     fn quote_capacity_obeys_the_model_support_in_each_direction() {
         let account = mandate();
-        assert_eq!(account.quote_capacity_lots(1, (0, 6), 1, 10).unwrap(), Some(4));
-        assert_eq!(account.quote_capacity_lots(-1, (0, 6), 1, 10).unwrap(), Some(10));
+        assert_eq!(account.quote_capacity_lots(1, (0, 6), 1, &(-10..=10)).unwrap(), Some(4));
+        assert_eq!(account.quote_capacity_lots(-1, (0, 6), 1, &(-10..=10)).unwrap(), Some(10));
     }
 }

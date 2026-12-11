@@ -61,6 +61,13 @@ impl LimitRules {
         }
         Ok(())
     }
+    /// Upper bound on the spread supported by this venue's price domain.
+    /// A disabled venue maximum leaves the representable atom bound.
+    pub fn quote_spread_ceiling_ticks(&self) -> i64 {
+        let upper_price = if self.max_price == 0 { i64::MAX } else { self.max_price };
+        upper_price / self.units.tick
+    }
+
     pub fn check(&self, price: i64, quantity: i64, reduce_only: bool) -> super::Result<()> {
         self.validate()?;
         if price <= 0

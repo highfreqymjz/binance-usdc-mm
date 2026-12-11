@@ -754,11 +754,10 @@ mod tests {
         let age = 1_000_000_000;
         let model = install_test_model_with(&mut rig, now, |model| model.support.maximum_market_age_ns = age)?;
         let state = rig.engine.state();
-        let mut oldest = state.book.receive_ns;
-        oldest = oldest.min(state.official_mark.as_ref().ok_or("no Mark")?.receive_ns);
-        oldest = oldest.min(state.funding_forecast.as_ref().ok_or("no Funding forecast")?.receive_ns);
-        let until = state.market_applicable_until_ns(&model);
-        assert_eq!(until, oldest + age + 1);
+        let mark = state.current_mark_until_ns(&model, now).ok_or("no current Mark deadline")?;
+        let depth = state.current_depth_until_ns(now).ok_or("no depth health")?;
+        let until = state.market_applicable_until_ns(&model, now);
+        assert_eq!(until, depth.min(mark));
         assert!(state.control_inputs(until - 1).is_ok());
         let stale = state.control_inputs(until).err().ok_or("a stale market was read")?;
         assert!(stale.to_string().contains("freshness"), "{stale}");

@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 203;
+pub const STATE_VERSION: u32 = 204;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -2667,50 +2667,28 @@ impl State {
         Ok((low, high))
     }
 
-    /// Inventory lattice for the Learner's frozen account cut. The legal
-    /// domain for an individual quote is checked separately at its price.
-    pub fn inventory_lattice(
-        &self,
-        now_ns: u64,
-        maximum_inventory_lots: i64,
-        maximum_gross_lots: u32,
-    ) -> Result<std::ops::RangeInclusive<i64>> {
-        let account = self.control_account_cut(now_ns)?;
-        self.inventory_lattice_from(
-            now_ns, maximum_inventory_lots, maximum_gross_lots, account.reachable, account.margin(),
-        )
-    }
-
-    /// Use the reconciled funded lattice and all executable obligations to size the
-    /// local path domain. This is evidence for valuation, never a new allocation.
-    pub fn funded_continuation_domain(&self, now_ns: u64, model_limit: i64)
+    /// The reconciled inventory lattice and gross obligations used to size
+    /// a continuation. The gross count must fit the continuation's encoding.
+    pub fn funded_continuation_domain(&self, now_ns: u64)
         -> Result<(std::ops::RangeInclusive<i64>, u32)> {
-        let supported = u32::try_from(model_limit.min(i64::from(u32::MAX)))
-            .map_err(|_| "invalid inventory support")?;
         let account = self.control_account_cut(now_ns)?;
-        let lattice = self.inventory_lattice_from(
-            now_ns, model_limit, supported, account.reachable, account.margin(),
-        )?;
+        let lattice = self.funded_inventory_lattice(now_ns, &account)?;
         let inventory = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs());
         let lot = self.config.contract.units().lot;
         let outstanding = account.reachable.1.checked_sub(account.reachable.0)
             .ok_or("joint order quantity overflow")?;
-        if lot <= 0 || outstanding < 0 || outstanding % lot != 0 {
-            return Err("order portfolio is outside the funded lot lattice".into());
-        }
         let gross = inventory.checked_add((outstanding / lot) as u64)
-            .ok_or("funded gross support overflow")?.min(u64::from(supported));
-        Ok((lattice, gross as u32))
+            .ok_or("funded gross support overflow")?;
+        let gross = u32::try_from(gross).map_err(|_| "funded gross lots exceed continuation encoding")?;
+        Ok((lattice, gross))
     }
 
-    fn inventory_lattice_from(
+    fn funded_inventory_lattice(
         &self,
         now_ns: u64,
-        maximum_inventory_lots: i64,
-        maximum_gross_lots: u32,
-        (low, high): (i64, i64),
-        account: Option<(AccountMargin, i64)>,
+        account: &ControlAccountCut,
     ) -> Result<std::ops::RangeInclusive<i64>> {
+        let (low, high) = account.reachable;
         self.check_risk_horizon(now_ns)?;
         if !self.position_confirmed || self.unsettled_terminal_ids().iter().any(|id| {
             self.orders.get(id).is_none_or(|managed| {
@@ -2727,20 +2705,16 @@ impl State {
         if lot <= 0 || low % lot != 0 || high % lot != 0 || self.ledger.position % lot != 0 {
             return Err("Unknown: account obligations outside the inventory lot lattice".into());
         }
-        let (margin, price) = account
+        let (margin, price) = account.margin()
             .ok_or("Unknown: inventory lattice requires a reconciled private account")?;
         let outstanding = high.checked_sub(low).ok_or("inventory obligation overflow")? / lot;
         let net_extension = self.ledger.position.checked_sub(low)
             .zip(high.checked_sub(self.ledger.position))
             .map(|(sell, buy)| sell.max(buy) / lot)
             .ok_or("inventory extension overflow")?;
-        let gross_cap = i64::from(maximum_gross_lots);
-        let net_cap = maximum_inventory_lots;
-        if net_cap < 0 || gross_cap < 0 {
-            return Err("invalid inventory lattice support".into());
-        }
-        let capacity = net_cap.min(gross_cap.saturating_sub(outstanding).max(0))
-            .min(i64::MAX / lot - outstanding);
+        // Arithmetic ceiling only. The search admits size through the
+        // account's money and venue margin checks below.
+        let capacity = i64::MAX / lot - outstanding;
         // The exit liability of a reachable inventory of `net` atoms in
         // every direction the inventory can take: long where buying is
         // authorized or a long is held, short likewise. Uncertifiable
@@ -2758,12 +2732,31 @@ impl State {
             }
             Ok([reachable, *held_exit.as_ref().map_err(|reason| reason.to_string())?])
         };
-        let (mut funded, mut upper) = (0, capacity);
+        let can_fund = |lots: i64| {
+            let gross = (lots + outstanding) * lot;
+            let net = (lots + net_extension) * lot;
+            contract.notional(price, net)
+                .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
+                .and_then(|_| exit(net))
+                .and_then(|exit| margin.check_obligations(contract, price, gross, exit))
+                .is_ok()
+        };
+        // Bracket the capacity near the account's actual funded size before
+        // bisecting. The arithmetic ceiling can be many orders of magnitude
+        // above the position this cut can carry.
+        let mut funded = 0;
+        let mut upper = capacity.min(1);
+        while upper > funded {
+            if !can_fund(upper) {
+                upper -= 1;
+                break;
+            }
+            funded = upper;
+            upper = upper.saturating_mul(2).min(capacity);
+        }
         while funded < upper {
             let middle = upper - (upper - funded) / 2;
-            let gross = (middle + outstanding) * lot;
-            let net = (middle + net_extension) * lot;
-            if exit(net).and_then(|exit| margin.check_obligations(contract, price, gross, exit)).is_ok() {
+            if can_fund(middle) {
                 funded = middle;
             } else {
                 upper = middle - 1;
@@ -2773,9 +2766,6 @@ impl State {
         // shrinks, including the interval between the position and flat.
         let minimum = (low / lot).min(if mandate.allows_side(-1) { -funded } else { 0 });
         let maximum = (high / lot).max(if mandate.allows_side(1) { funded } else { 0 });
-        if minimum < -maximum_inventory_lots || maximum > maximum_inventory_lots {
-            return Err("Unknown: live inventory obligations exceed model support".into());
-        }
         Ok(minimum..=maximum)
     }
 
@@ -2939,7 +2929,7 @@ impl State {
         if now_ns != self.clock_ns || !model.evidence_covered_by(through) {
             return Err("Unknown: continuation must start at the committed account and model evidence cut".into());
         }
-        let (lattice, maximum_gross_lots) = self.funded_continuation_domain(now_ns, model.support.maximum_inventory_lots)?;
+        let (lattice, maximum_gross_lots) = self.funded_continuation_domain(now_ns)?;
         let settled_flat = lattice == (0..=0) && self.confirmed_flat_disposal(now_ns);
         let end = if settled_flat {
             model.expires_ns
@@ -3949,17 +3939,24 @@ impl State {
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
-    fn support_gate(&self, model: &Model, action: &Action, obligations: Option<Obligations<'_>>) -> Result<()> {
+    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
         let support = &model.support;
         let (kind, lots) = match action {
             Action::Post { lots, .. } => ("post", *lots),
             Action::Amend { total_lots, .. } => ("amend", *total_lots),
             _ => return Ok(()),
         };
-        if lots <= 0 || lots > support.maximum_order_lots {
+        let contract = &self.config.contract;
+        if lots <= 0 || lots > contract.limits.max_quantity / contract.units().lot {
             return Err(format!(
-                "OutOfDomain: {kind} of {lots} lots outside the model support"
+                "OutOfDomain: {kind} of {lots} lots outside the venue order quantity limit"
             ));
+        }
+        if self.current_depth_until_ns(now_ns).is_none() {
+            return Err("OutOfDomain: canonical depth outside transport freshness or coverage".into());
+        }
+        if self.current_mark_until_ns(model, now_ns).is_none() {
+            return Err("OutOfDomain: canonical Mark outside source or receive freshness".into());
         }
         // Both bounds of the own part of the book (§4.3): the market is in
         // the support only if it is whichever way the unconfirmed own
@@ -3967,7 +3964,7 @@ impl State {
         let (overlay, certain) = obligations.map_or((&[][..], &[][..]), |obligations| (obligations.overlay, obligations.certain));
         for touch in [self.external_touch_with(overlay)?, self.external_touch_certain(certain)?] {
             let spread = touch.spread_ticks();
-            if spread < support.minimum_spread_ticks || spread > support.maximum_spread_ticks {
+            if spread <= 0 || spread > contract.limits.quote_spread_ceiling_ticks() {
                 return Err("OutOfDomain: spread outside the model support".into());
             }
             if touch.mark_floor_ticks < support.minimum_mark_ticks || touch.mark_floor_ticks > support.maximum_mark_ticks {
@@ -3976,6 +3973,27 @@ impl State {
         }
         Ok(())
     }
+    /// Ordinary decisions require snapshot coverage and a gap-free native
+    /// depth source. A connected socket alone does not prove either.
+    pub fn has_current_depth_coverage(&self) -> bool {
+        self.book.invalid.is_none()
+            && self.book.coverage.is_some()
+            && self.public_sources.get(crate::input::PublicStream::DepthDelta.source())
+                .is_some_and(|cursor| !cursor.identified_gap())
+    }
+
+    /// Exclusive depth deadline from the connection carrying the book.
+    pub fn current_depth_until_ns(&self, now_ns: u64) -> Option<u64> {
+        if !self.has_current_depth_coverage() || self.book.receive_ns > now_ns {
+            return None;
+        }
+        let health = &self.system_health.as_ref()?.book;
+        if !health.is_healthy(now_ns) || health.last_receive_ns.is_none_or(|at| at > now_ns) {
+            return None;
+        }
+        health.valid_until_ns
+    }
+
     /// The external touch of the canonical book at the latest official mark,
     /// with every own order that may show removed (the upper bound of
     /// `OwnDisplayedIndex`).
@@ -4065,22 +4083,18 @@ impl State {
         let contract = &self.config.contract;
         let units = contract.units();
         units.validate()?;
-        let age = model.support.maximum_market_age_ns;
-        let mark = self
-            .official_mark
-            .as_ref()
-            .ok_or("official mark evidence missing")?;
-        for (name, received) in [("book", self.book.receive_ns), ("mark", mark.receive_ns)] {
-            if received > now_ns || now_ns - received > age {
-                return Err(format!("canonical {name} outside the model freshness"));
-            }
+        if self.current_depth_until_ns(now_ns).is_none() {
+            return Err("canonical depth outside current coverage or transport freshness".into());
+        }
+        if self.current_mark_until_ns(model, now_ns).is_none() {
+            return Err("canonical Mark outside source or receive freshness".into());
         }
         let support = &model.support;
         let touch = self.external_touch()?;
         for touch in [&touch, &self.external_touch_certain(&[])?] {
             let spread = touch.spread_ticks();
-            if spread < support.minimum_spread_ticks
-                || spread > support.maximum_spread_ticks
+            if spread <= 0
+                || spread > contract.limits.quote_spread_ceiling_ticks()
                 || touch.mark_floor_ticks < support.minimum_mark_ticks
                 || touch.mark_floor_ticks > support.maximum_mark_ticks
             {
@@ -4115,9 +4129,6 @@ impl State {
             return Err("position is not a lot multiple".into());
         }
         let inventory_lots = self.ledger.position / units.lot;
-        if inventory_lots.unsigned_abs() > support.maximum_inventory_lots as u64 {
-            return Err("inventory outside the model support".into());
-        }
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
         let money_per_lot_tick = contract.notional(units.tick, units.lot)? as f64 / money_scale;
         contract
@@ -4127,18 +4138,17 @@ impl State {
             .ok_or("no eligible official fee schedule")?;
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
+        let lattice = self.funded_inventory_lattice(now_ns, account)?;
         let legal = |side: i8| -> Result<Option<i64>> {
             let Some(room) = self.config.mandate.quote_capacity_lots(
                 side,
                 account.reachable,
                 units.lot,
-                support.maximum_inventory_lots,
+                &lattice,
             )? else {
                 return Ok(None);
             };
-            let max_lots = room
-                .min(support.maximum_order_lots)
-                .min(contract.limits.max_quantity / units.lot);
+            let max_lots = room.min(contract.limits.max_quantity / units.lot);
             self.margin_headroom_lots(account, side, max_lots.max(0))
         };
         let bid_lots = legal(1)?;
@@ -4431,7 +4441,7 @@ impl State {
             // facts it read lapse or a calendar node (`deadline`); a new
             // relevant event supersedes it earlier. Certificate, send limit,
             // labels and compute budget all use this.
-            let review_ns = self.market_applicable_until_ns(model).min(deadline);
+            let review_ns = self.market_applicable_until_ns(model, now_ns).min(deadline);
             // The legal domain's candidate-independent parts, once per
             // decision (`check_live_plan`).
             let risk = self.risk_cut(now_ns);
@@ -4503,25 +4513,37 @@ impl State {
             service_identity_sequence: self.service_identity.as_ref().map(|identity| identity.sequence),
         })
     }
-    /// The end of the cut's market applicability (final design §6.1: there
-    /// is no fixed review span or H). The cut's market facts stand for the
-    /// market only within the model's freshness of the oldest of them, the
-    /// same rule Core applies to every cut (`control_inputs_for_model`:
-    /// book and Official Mark; `current_inventory_funding`: the Funding
-    /// forecast). A later
-    /// fact that does not renew them (a Fill, say) does not extend it.
-    pub fn market_applicable_until_ns(&self, model: &Model) -> u64 {
-        let mut oldest = self.book.receive_ns;
-        if let Some(mark) = &self.official_mark {
-            oldest = oldest.min(mark.receive_ns);
+    fn current_exchange_clock(&self, now_ns: u64) -> Option<&crate::input::AuthorityObservation> {
+        let endpoint = "/fapi/v1/time";
+        self.authority_sources.get(endpoint).filter(|proof| {
+            !self.authority_faults.contains_key(endpoint)
+                && proof.receive_ns <= now_ns
+                && proof.valid_until_ns.is_some_and(|until| now_ns < until)
+        })
+    }
+
+    /// Stop using a Mark when either its receipt or the earliest plausible
+    /// exchange event time falls outside the model's current age bound.
+    pub fn current_mark_until_ns(&self, model: &Model, now_ns: u64) -> Option<u64> {
+        let mark = self.current_official_mark()?;
+        let source = self.public_sources.get(crate::input::PublicStream::Mark.source())?;
+        let clock = self.current_exchange_clock(now_ns)?;
+        let (earliest_event, _) = clock.exchange_clock_bounds_ns(source.last.as_ref()?.event_ms?)?;
+        if earliest_event > mark.receive_ns || mark.receive_ns > now_ns {
+            return None;
         }
-        if let Some(forecast) = &self.funding_forecast {
-            oldest = oldest.min(forecast.receive_ns);
-        }
-        // Core keeps a fact fresh while now − received ≤ age, so the cut
-        // applies through received + age inclusive: it lapses one
-        // nanosecond later.
-        oldest.saturating_add(model.support.maximum_market_age_ns).saturating_add(1)
+        let end = earliest_event.min(mark.receive_ns)
+            .saturating_add(model.support.maximum_market_age_ns).saturating_add(1)
+            .min(clock.valid_until_ns?);
+        (now_ns < end).then_some(end)
+    }
+
+    /// Earliest expiry of depth transport and the native Mark used at this cut.
+    /// Funding shares the Mark update and has separate calendar/clock bounds.
+    pub fn market_applicable_until_ns(&self, model: &Model, now_ns: u64) -> u64 {
+        let depth = self.current_depth_until_ns(now_ns).unwrap_or(now_ns);
+        let mark = self.current_mark_until_ns(model, now_ns).unwrap_or(now_ns);
+        depth.min(mark)
     }
 
     /// The next reset of a request window in use (`WindowState::to_reset_ms`,
@@ -4612,10 +4634,12 @@ impl State {
     /// unchanged, and the solve host schedules a new solve.
     pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
         self.check_inventory_funding_current(model, control, now_ns)?;
-        let lattice = self.inventory_lattice(
-            now_ns, model.support.maximum_inventory_lots, control.active_continuation().maximum_gross_lots,
-        )?;
-        control.active_continuation().inventory_boundary.require_lattice_coverage(&lattice).map_err(|reason| {
+        let (lattice, gross) = self.funded_continuation_domain(now_ns)?;
+        let continuation = control.active_continuation();
+        if gross > continuation.maximum_gross_lots {
+            return Err("Unknown: the funded gross domain left the priced continuation".into());
+        }
+        continuation.inventory_boundary.require_lattice_coverage(&lattice).map_err(|reason| {
             format!("Unknown: the current inventory and account domain left the priced lattice: {reason}")
         })
     }
@@ -4678,17 +4702,18 @@ impl State {
     {
         let forecast = self.funding_forecast.as_ref()
             .ok_or("Unknown: Funding forecast unavailable at the decision cut")?;
-        let age = now_ns.checked_sub(forecast.receive_ns)
-            .ok_or("Unknown: Funding forecast received after the decision cut")?;
-        if age > model.support.maximum_market_age_ns {
-            return Err("Unknown: Funding forecast outside model freshness".into());
+        let mark = self.current_official_mark()
+            .ok_or("Unknown: Funding requires the current Mark stream update")?;
+        let native_sequence = self.public_sources.get(crate::input::PublicStream::Mark.source())
+            .and_then(|cursor| cursor.native_sequence);
+        if forecast.receive_ns != mark.receive_ns || native_sequence != Some(forecast.event_ms) {
+            return Err("Unknown: Funding forecast belongs to another Mark stream update".into());
         }
-        let endpoint = "/fapi/v1/time";
-        let clock = self.authority_sources.get(endpoint)
-            .filter(|proof| !self.authority_faults.contains_key(endpoint)
-                && proof.receive_ns <= now_ns
-                && proof.valid_until_ns.is_some_and(|until| now_ns < until))
+        let clock = self.current_exchange_clock(now_ns)
             .ok_or("Unknown: Funding requires a current official clock proof")?;
+        if self.current_mark_until_ns(model, now_ns).is_none() {
+            return Err("Unknown: Funding forecast outside source or receive freshness".into());
+        }
         let bounds = clock.exchange_clock_bounds_ns(forecast.next_funding_ms)
             .ok_or("Unknown: Funding settlement clock is unbounded")?;
         if bounds.0 <= now_ns {
@@ -5263,7 +5288,7 @@ impl State {
         if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             self.check_model_available()?;
             let model = model.ok_or("OutOfDomain: no model declares a support")?;
-            self.support_gate(model, action, obligations)?;
+            self.support_gate(model, action, now_ns, obligations)?;
             self.authority_rate_gate(now_ns)?;
             if !self.authority_faults.is_empty() {
                 return Err("official source unavailable".into());
@@ -6871,7 +6896,7 @@ impl State {
         // covariates' coverage), so replay derives it.
         if let Some((frame, applied_ns, before)) = public_frame
             && self.source_sequences.get(&frame.source).map(|(sequence, _)| *sequence) != before
-            && let Some(health) = crate::health::after_public_frame(self, frame.receive_ns, applied_ns)
+            && let Some(health) = crate::health::after_public_frame(self, &frame.source, frame.receive_ns, applied_ns)
         {
             self.system_health = Some(health);
         }
@@ -7235,19 +7260,7 @@ impl State {
                 } else {
                     None
                 };
-                // A service record lives exactly as long as its
-                // `service/{id}` reservation (`RetireRequests`), so the
-                // request budget's reservation bound is its bound; the
-                // order-command bound would refuse clock checks and
-                // reconnects during a busy start-up minute.
-                let maximum = self.requests.budget.maximum_reservations;
-                crate::service::begin(
-                    &mut self.services,
-                    &mut self.requests,
-                    attempt,
-                    generation,
-                    maximum,
-                )?;
+                crate::service::begin(&mut self.services, &mut self.requests, attempt, generation)?;
             }
             Event::ServiceRenewed {
                 id,

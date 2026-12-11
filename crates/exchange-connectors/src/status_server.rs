@@ -208,7 +208,6 @@ pub(crate) fn publish(
                 control_sha256: None,
                 control_valid_until_ns: None,
                 control_continuation_evidence_sha256: None,
-                control_constraints: None,
                 authority_faults: std::collections::BTreeMap::new(),
                 authority_sources: std::collections::BTreeMap::new(),
                 missing_public_sources: vec![],

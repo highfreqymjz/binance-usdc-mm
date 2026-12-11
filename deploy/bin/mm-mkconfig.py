@@ -355,11 +355,8 @@ def percent_price(f):
 def initialize_public_learning(config, rules, origin):
     """Generate a fresh learning policy from the instance and official rules."""
     tick = rules["units"]["tick"]
-    lot = rules["units"]["lot"]
     first_tick = max(1, (rules["min_price"] + tick - 1) // tick)
     last_tick = (rules["max_price"] or I64) // tick
-    maximum_lots = rules["max_quantity"] // lot
-    core = config["core"]
     # The oldest market a released model may decide on: three of the venue's
     # one-second reference/Mark publication periods, the bound the daemon
     # enforces with execution (daemon.rs MAXIMUM_EXECUTION_MARKET_AGE_NS).
@@ -368,31 +365,17 @@ def initialize_public_learning(config, rules, origin):
     config["public_learning"] = {
         "time_origin_ns": origin,
         "support": {
-            "minimum_spread_ticks": 1,
-            "maximum_spread_ticks": last_tick,
             "minimum_mark_ticks": first_tick,
             "maximum_mark_ticks": last_tick,
             "maximum_market_age_ns": maximum_age,
-            "maximum_order_lots": maximum_lots,
-            "maximum_inventory_lots": maximum_lots,
         },
-        "maximum_market_age_ns": maximum_age,
     }
 
 
-def check_learning_contract(lifecycle, public):
-    """The Trader learns the public market law and the control in process."""
-    if public is None and lifecycle is not None:
-        raise Refused("model lifecycle requires a public learning policy: control learning consumes the market law")
-
-
-def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):
-    for name, value in (("transport-drain-ms", transport_drain_ms),
-                        ("server-uncertainty-ms", server_uncertainty_ms)):
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= U64:
-            raise Refused("%s must be a positive u64 integer" % name)
-    return {"bootstrap": {"exclusive_scopes": sorted(limits),
-                          "transport_drain_ms": transport_drain_ms},
+def public_request_policy(limits, server_uncertainty_ms):
+    if type(server_uncertainty_ms) is not int or not 0 < server_uncertainty_ms <= U64:
+        raise Refused("server-uncertainty-ms must be a positive u64 integer")
+    return {"bootstrap": {"exclusive_scopes": sorted(limits)},
             "server_uncertainty_ms": server_uncertainty_ms}
 
 
@@ -426,11 +409,11 @@ def publish_config(directory, config, binary, venue, symbol):
 
 def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity):
     required = {"deployment", "account", "account_policy", "account_product_access_confirmed", "money_decimals",
-                "quantity_decimals", "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
+                "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
     if not isinstance(policy, dict) or set(policy) != required:
         raise Refused("Live policy requires " + ", ".join(sorted(required)))
     # The ws-fapi command connection's key type, declared by the approver in
-    # the policy (mm-mkpolicy.py --command-key). Selection (final design R4
+    # the policy. Selection (final design R4
     # closing line 12): an already authorized Ed25519 key of this account is
     # preferred (ed25519: one session.logon per connection; every command
     # still carries timestamp and recvWindow); hmac only when the account has
@@ -454,11 +437,8 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
         raise Refused("Live policy requires reviewed operating and disposal deadlines")
     units = rules["units"]
     money = policy["money_decimals"]
-    if (type(money) is not int
-            or not units["price_decimals"] + units["quantity_decimals"] <= money <= 18
-            or type(policy["quantity_decimals"]) is not int
-            or policy["quantity_decimals"] != units["quantity_decimals"]):
-        raise Refused("Live mandate and maintenance must use reviewed money and quantity atom scales")
+    if type(money) is not int or not units["price_decimals"] + units["quantity_decimals"] <= money <= 18:
+        raise Refused("Live money atom scale must represent notional at the venue price and quantity precision")
     inception = policy["account_inception_ms"]
     if type(inception) is not int or not 0 < inception < time.time_ns() // 1_000_000:
         raise Refused("Live account inception must be an explicit earlier exchange time in milliseconds")
@@ -528,7 +508,7 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                                    "countdown_ms": 30_000, "delivery_budget_ms": 1_000}},
         "execution": {"owner": "live-" + os.path.basename(directory), "clock_epoch": policy["deployment"],
                       "lease_ms": 6_000, "maximum_admission_ms": 350,
-                      "recovery": {"inception_ms": inception, "retained_since_ms": inception,
+                      "recovery": {"inception_ms": inception,
                                    "maximum_pages": 32, "refresh_ms": 2_000, "health_ttl_ms": 5_000,
                                    "maximum_cycle_ms": 950, "light": {"full_refresh_ms": 120_000,
                                        "full_spacing_ms": 60_000, "full_valid_ms": 900_000,
@@ -561,26 +541,9 @@ def prepare_live(args, directory):
     limits.update(read_ws_limits(args.bin, args.venue, args.symbol, directory))
     rebuild_request_limits(config["core"]["requests"], limits)
     config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"],
-                                                      config["timeout_ms"], args.server_uncertainty_ms))
+                                                      args.server_uncertainty_ms))
     origin = time.time_ns()
-    if args.learning_import_config is not None:
-        # The predecessor's evidence is in its model clock: an import needs
-        # the same origin, or every public-law block is another policy's.
-        with open(args.learning_import_config) as source:
-            predecessor = json.load(source)
-        public = predecessor.get("public_learning") or {}
-        if not isinstance(public.get("time_origin_ns"), int):
-            raise Refused("the predecessor configuration has no public learning clock origin")
-        identity = (predecessor.get("binding") or {}).get("contract", {}).get("identity", {})
-        if identity.get("instrument") != args.symbol:
-            raise Refused("the predecessor learned another instrument; nothing would be imported")
-        origin = public["time_origin_ns"]
-        config["learning_import"] = {
-            "source_config": os.path.realpath(args.learning_import_config),
-            "source_checkpoint": os.path.realpath(args.learning_import_checkpoint),
-        }
     initialize_public_learning(config, rules, origin)
-    check_learning_contract(config["model_lifecycle"], config["public_learning"])
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)
@@ -603,12 +566,8 @@ def main(argv=None):
                     help="operator-declared server clock uncertainty bound, verified at runtime")
     ap.add_argument("--exclusive-request-scopes", action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
-    ap.add_argument("--learning-import-config", help="predecessor's config.json, offered once to the new ledger")
-    ap.add_argument("--learning-import-checkpoint", help="predecessor's trader-learning-v*.json.gz")
     a = ap.parse_args(argv)
     try:
-        if (a.learning_import_config is None) != (a.learning_import_checkpoint is None):
-            raise Refused("a learning import needs both the predecessor's config and its checkpoint")
         if not a.exclusive_request_scopes or a.server_uncertainty_ms <= 0:
             raise Refused("Live first install needs exclusive request scopes and positive clock uncertainty")
         out = os.path.abspath(a.out)
