@@ -196,6 +196,15 @@ pub struct FundingRateRange {
 /// the protocol parser accepts (`protocol::market::Exact`), so every venue
 /// price is exact at this scale.
 pub const MARK_EXACT_SCALE: u8 = 18;
+/// Binance USDⓈ-M `<symbol>@markPrice@1s`: the exchange publishes one
+/// Official Mark per second (protocol, not a tuning value).
+pub const MARK_PUBLICATION_NS: u64 = 1_000_000_000;
+/// The Mark stream's continuity bound: the publication due one period after
+/// a Mark's event time must be received within the next period, or the
+/// stream is at least a full publication behind. A Mark is current until
+/// its event time plus this bound; receipts this far apart leave at least
+/// one publication unreceived.
+pub const MARK_CONTINUITY_NS: u64 = 2 * MARK_PUBLICATION_NS;
 
 /// The venue's precision below one instrument price atom:
 /// `numerator / 10^scale` atoms, in [−½, ½) atom.

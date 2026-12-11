@@ -478,13 +478,6 @@ const MAXIMUM_BATCH_RECORDS: usize = 4096;
 const REFERENCE_PERIOD_MS: u64 = 1_000;
 /// Feed TTL in reference periods, so one late or lost push is not an outage.
 const REFERENCE_PERIODS_PER_TTL: u64 = 3;
-/// With execution, the oldest index/reference and executable depth a released
-/// model may decide on (`ModelRelease::maximum_market_age_ns`). Three
-/// reference periods: one late ticker push is tolerated, a stalled market is
-/// not. The feed TTL (`core.safety_policy.health_ttl_ms`) only proves the
-/// connection alive and may be far longer.
-pub const MAXIMUM_EXECUTION_MARKET_AGE_NS: u64 =
-    REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL * 1_000_000;
 /// With execution, the longest account health lifetime
 /// (`execution.recovery.health_ttl_ms`).
 pub const MAXIMUM_EXECUTION_HEALTH_TTL_MS: u64 = 5_000;
@@ -523,10 +516,7 @@ pub fn deadman_request_load(core: &mm_core::engine::Config) -> Result<()> {
     }
     Ok(())
 }
-pub fn validate_execution_freshness(
-    execution: &crate::driver::Config,
-    maximum_market_age_ns: Option<u64>,
-) -> Result<()> {
+pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result<()> {
     let health_ttl_ms = execution.recovery.health_ttl_ms;
     if health_ttl_ms > MAXIMUM_EXECUTION_HEALTH_TTL_MS {
         return Err(format!(
@@ -535,17 +525,9 @@ pub fn validate_execution_freshness(
              stays valid"
         ));
     }
-    match maximum_market_age_ns {
-        None if !execution.emergency_only => {
-            Err("execution that may quote requires public_learning.support.maximum_market_age_ns".into())
-        }
-        Some(age) if age == 0 || age > MAXIMUM_EXECUTION_MARKET_AGE_NS => Err(format!(
-            "public_learning.support.maximum_market_age_ns ({age}) must be positive and at most \
-             {MAXIMUM_EXECUTION_MARKET_AGE_NS} with execution; health_ttl_ms is feed \
-             liveness, not market freshness"
-        )),
-        _ => Ok(()),
-    }
+    // Market facts carry their own per-source validity in Core (the Mark's
+    // publication continuity, depth transport health): no shared age.
+    Ok(())
 }
 /// Timing of a service that can hold orders, checked before it starts: each
 /// rule names the values that contradict each other.
@@ -945,6 +927,7 @@ impl ConfigFile {
         }
         if let Some(public) = &self.public_learning {
             public.validate()?;
+            public.spec(&self.core.contract.limits)?;
         }
         if let Some(policy) = &self.model_lifecycle {
             policy.validate()?;
@@ -963,10 +946,7 @@ impl ConfigFile {
         if !execution.emergency_only && self.model_lifecycle.is_none() {
             return Err("execution that may quote requires the economic model lifecycle".into());
         }
-        validate_execution_freshness(
-            execution,
-            self.public_learning.as_ref().map(|public| public.support.maximum_market_age_ns),
-        )?;
+        validate_execution_freshness(execution)?;
         execution.recovery.validate()?;
         validate_execution_timing(self, execution)?;
         if mm_core::joint::controller::fingerprint(&self.core.contract)?

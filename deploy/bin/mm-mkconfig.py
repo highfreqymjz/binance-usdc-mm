@@ -354,22 +354,11 @@ def percent_price(f):
 
 def initialize_public_learning(config, rules, origin):
     """Generate a fresh learning policy from the instance and official rules."""
-    tick = rules["units"]["tick"]
-    first_tick = max(1, (rules["min_price"] + tick - 1) // tick)
-    last_tick = (rules["max_price"] or I64) // tick
-    # The oldest market a released model may decide on: three of the venue's
-    # one-second reference/Mark publication periods, the bound the daemon
-    # enforces with execution (daemon.rs MAXIMUM_EXECUTION_MARKET_AGE_NS).
-    maximum_age = 3 * 1_000 * 1_000_000
+    # The Mark support is derived in Rust from the exchange's price rules
+    # (MarketSupport::of_limits) and each market source carries its own
+    # validity in Core: nothing about either is configured.
     config["model_lifecycle"] = {}
-    config["public_learning"] = {
-        "time_origin_ns": origin,
-        "support": {
-            "minimum_mark_ticks": first_tick,
-            "maximum_mark_ticks": last_tick,
-            "maximum_market_age_ns": maximum_age,
-        },
-    }
+    config["public_learning"] = {"time_origin_ns": origin}
 
 
 def public_request_policy(limits, server_uncertainty_ms):

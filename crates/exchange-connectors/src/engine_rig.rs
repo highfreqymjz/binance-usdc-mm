@@ -732,19 +732,18 @@ mod tests {
         Ok(())
     }
 
-    /// The decision's market applicability ends one nanosecond after the
-    /// last instant Core still takes the cut's oldest market fact as fresh
-    /// (now − received ≤ age): Core reads the market at `until − 1` and
-    /// refuses it as stale at `until`.
+    /// The decision's market applicability is the earliest per-source
+    /// validity it read (the Mark's publication continuity, depth transport
+    /// health): Core reads the market at `until − 1` and refuses it at
+    /// `until`.
     #[test]
-    fn market_applicability_ends_one_nanosecond_after_cores_freshness() -> RigResult {
+    fn market_applicability_ends_at_the_earliest_source_validity() -> RigResult {
         let (mut rig, now) = flat_release_rig("freshness")?;
-        let age = 1_000_000_000;
-        let model = install_test_model_with(&mut rig, now, |model| model.support.maximum_market_age_ns = age)?;
+        install_test_model(&mut rig, now)?;
         let state = rig.engine.state();
-        let mark = state.current_mark_until_ns(&model, now).ok_or("no current Mark deadline")?;
+        let mark = state.current_mark_until_ns(now).ok_or("no current Mark deadline")?;
         let depth = state.current_depth_until_ns(now).ok_or("no depth health")?;
-        let until = state.market_applicable_until_ns(&model, now);
+        let until = state.market_applicable_until_ns(now);
         assert_eq!(until, depth.min(mark));
         assert!(state.control_inputs(until - 1).is_ok());
         let stale = state.control_inputs(until).err().ok_or("a stale market was read")?;

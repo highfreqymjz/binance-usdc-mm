@@ -601,13 +601,11 @@ impl Session {
                 None => worker.insert(DecisionWorker::start(self.waker.clone(), self.service_clock)?),
             };
             // A result that finished while no review was due can wait here
-            // past the market freshness of its cut; it can no longer bind,
-            // so drop it and value the current cut instead.
-            let maximum_age_ns = engine.state().model.as_ref()
-                .map_or(u64::MAX, |model| model.support.maximum_market_age_ns);
+            // past its cut's review (the per-source validity of the facts it
+            // read); it can no longer bind, so drop it and value the current
+            // cut instead.
             match worker.poll()? {
-                Some(finished) if now_ns.saturating_sub(finished.cut_ns) > maximum_age_ns
-                    || finished.evaluated.as_ref().is_ok_and(|record| now_ns >= record.value().review_ns) =>
+                Some(finished) if finished.evaluated.as_ref().is_ok_and(|record| now_ns >= record.value().review_ns) =>
                 {
                     self.decision_notes.borrow_mut().push(DecisionNote {
                         sequence,
@@ -2059,9 +2057,8 @@ impl DecisionWorker {
                     // expires. Queueing already spent counts against it.
                     let now_ns = clock.and_then(DecisionClock::now_ns).unwrap_or(cut_ns).max(cut_ns);
                     let budget = state.model.as_ref().map_or(0, |model| {
-                        state.market_applicable_until_ns(model, cut_ns)
+                        state.market_applicable_until_ns(cut_ns)
                             .min(model.expires_ns)
-                            .min(cut_ns.saturating_add(model.support.maximum_market_age_ns))
                             .saturating_sub(now_ns) / 2
                     });
                     mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));

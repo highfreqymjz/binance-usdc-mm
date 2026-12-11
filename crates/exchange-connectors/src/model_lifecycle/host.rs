@@ -176,7 +176,8 @@ fn identity(config: &ConfigFile) -> Result<String> {
 
 impl Learning {
     fn new(config: Arc<ConfigFile>) -> Result<Self> {
-        let spec = config.public_learning.as_ref().ok_or("learning requires the public policy")?.spec()?;
+        let spec = config.public_learning.as_ref().ok_or("learning requires the public policy")?
+            .spec(&config.core.contract.limits)?;
         Ok(Self {
             config,
             spec,
@@ -849,10 +850,10 @@ impl Reference {
         }
         let now_ns = state.clock_ns;
         release.and_then(|release| Some((release, release.snapshot.as_deref()?)))
-            .filter(|(release, snapshot)| {
+            .filter(|(_, snapshot)| {
                 state.control.as_deref().is_none_or(|control| control != *snapshot)
                     && state.check_control_publication_order(snapshot, now_ns).is_ok()
-                    && state.check_control_applicability(&release.model, snapshot, now_ns).is_ok()
+                    && state.check_control_applicability(snapshot, now_ns).is_ok()
             })
             .map_or(installed, |(_, snapshot)| Self::of(snapshot, state))
     }

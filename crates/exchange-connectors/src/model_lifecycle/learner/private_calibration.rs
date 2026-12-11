@@ -40,9 +40,9 @@ fn covered(state: &State) -> bool {
 }
 
 fn decision_floor_ns(state: &State) -> u64 {
-    state.model.as_ref().map_or(state.clock_ns, |model| {
-        state.clock_ns.saturating_sub(model.support.maximum_market_age_ns)
-    })
+    // No decision reviewed past its cut's Mark continuity bound
+    // (`State::market_applicable_until_ns`) can still bind.
+    state.model.as_ref().map_or(state.clock_ns, |_| state.clock_ns.saturating_sub(mm_core::facts::MARK_CONTINUITY_NS))
 }
 
 // ---------------------------------------------------------------- information

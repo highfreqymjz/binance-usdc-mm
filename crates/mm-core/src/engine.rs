@@ -2951,7 +2951,7 @@ impl State {
                 return Err(format!("Unknown: inventory {}..={} lacks {components}", lattice.start(), lattice.end()));
             };
             solver.validate()?;
-            let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(model, now_ns)?;
+            let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(now_ns)?;
             // Structural ends only: the next official settlement window and
             // the clock proof that maps it. Forecast age is rechecked at use.
             let valid_until_ns = valid_until_ns
@@ -3950,7 +3950,7 @@ impl State {
         if self.current_depth_until_ns(now_ns).is_none() {
             return Err("OutOfDomain: canonical depth outside transport freshness or coverage".into());
         }
-        if self.current_mark_until_ns(model, now_ns).is_none() {
+        if self.current_mark_until_ns(now_ns).is_none() {
             return Err("OutOfDomain: canonical Mark outside source or receive freshness".into());
         }
         // Both bounds of the own part of the book (§4.3): the market is in
@@ -4081,7 +4081,7 @@ impl State {
         if self.current_depth_until_ns(now_ns).is_none() {
             return Err("canonical depth outside current coverage or transport freshness".into());
         }
-        if self.current_mark_until_ns(model, now_ns).is_none() {
+        if self.current_mark_until_ns(now_ns).is_none() {
             return Err("canonical Mark outside source or receive freshness".into());
         }
         let mark = self.current_official_mark().ok_or("canonical Mark outside source or receive freshness")?;
@@ -4150,7 +4150,7 @@ impl State {
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
         let (_, funding_clock, (earliest_funding_ns, latest_funding_ns)) =
-            self.current_inventory_funding(model, now_ns)?;
+            self.current_inventory_funding(now_ns)?;
         let funding_review_limit_ns = earliest_funding_ns.min(funding_clock.valid_until_ns.unwrap_or(now_ns));
         let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
         let next_command_id = self.next_command_id()?;
@@ -4437,7 +4437,7 @@ impl State {
             // facts it read lapse or a calendar node (`deadline`); a new
             // relevant event supersedes it earlier. Certificate, send limit,
             // labels and compute budget all use this.
-            let review_ns = self.market_applicable_until_ns(model, now_ns).min(deadline);
+            let review_ns = self.market_applicable_until_ns(now_ns).min(deadline);
             // The legal domain's candidate-independent parts, once per
             // decision (`check_live_plan`).
             let risk = self.risk_cut(now_ns);
@@ -4518,9 +4518,12 @@ impl State {
         })
     }
 
-    /// Stop using a Mark when either its receipt or the earliest plausible
-    /// exchange event time falls outside the model's current age bound.
-    pub fn current_mark_until_ns(&self, model: &Model, now_ns: u64) -> Option<u64> {
+    /// The current Official Mark's validity (closeout contract §3.3: per
+    /// source, no shared market age): the gap-free stream's latest Mark,
+    /// current until its earliest plausible exchange event time plus the
+    /// stream's continuity bound (`facts::MARK_CONTINUITY_NS`, from the
+    /// official publication period), and within the exchange clock proof.
+    pub fn current_mark_until_ns(&self, now_ns: u64) -> Option<u64> {
         let mark = self.current_official_mark()?;
         let source = self.public_sources.get(crate::input::PublicStream::Mark.source())?;
         let clock = self.current_exchange_clock(now_ns)?;
@@ -4528,17 +4531,16 @@ impl State {
         if earliest_event > mark.receive_ns || mark.receive_ns > now_ns {
             return None;
         }
-        let end = earliest_event.min(mark.receive_ns)
-            .saturating_add(model.support.maximum_market_age_ns).saturating_add(1)
+        let end = earliest_event.saturating_add(crate::facts::MARK_CONTINUITY_NS)
             .min(clock.valid_until_ns?);
         (now_ns < end).then_some(end)
     }
 
     /// Earliest expiry of depth transport and the native Mark used at this cut.
     /// Funding shares the Mark update and has separate calendar/clock bounds.
-    pub fn market_applicable_until_ns(&self, model: &Model, now_ns: u64) -> u64 {
+    pub fn market_applicable_until_ns(&self, now_ns: u64) -> u64 {
         let depth = self.current_depth_until_ns(now_ns).unwrap_or(now_ns);
-        let mark = self.current_mark_until_ns(model, now_ns).unwrap_or(now_ns);
+        let mark = self.current_mark_until_ns(now_ns).unwrap_or(now_ns);
         depth.min(mark)
     }
 
@@ -4604,8 +4606,8 @@ impl State {
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
-        let model = self.model.as_deref().ok_or("Funding validation lacks an installed model")?;
-        self.check_control_applicability(model, control, now_ns)?;
+        self.model.as_deref().ok_or("Funding validation lacks an installed model")?;
+        self.check_control_applicability(control, now_ns)?;
         Ok(control)
     }
 
@@ -4628,8 +4630,8 @@ impl State {
     ///
     /// Outside the domain the control is Unknown: no new risk, protection
     /// unchanged, and the solve host schedules a new solve.
-    pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
-        self.check_inventory_funding_current(model, control, now_ns)?;
+    pub fn check_control_applicability(&self, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        self.check_inventory_funding_current(control, now_ns)?;
         let (lattice, gross) = self.funded_continuation_domain(now_ns)?;
         let continuation = control.active_continuation();
         if gross > continuation.maximum_gross_lots {
@@ -4678,7 +4680,7 @@ impl State {
     }
 
     fn check_inventory_funding_current(
-        &self, model: &Model, control: &ControlSnapshot, now_ns: u64,
+        &self, control: &ControlSnapshot, now_ns: u64,
     ) -> Result<()> {
         let continuation = control.active_continuation();
         if matches!(&continuation.approximation,
@@ -4690,10 +4692,10 @@ impl State {
                 Err("exact settled flat policy must have no Funding nodes".into())
             };
         }
-        self.check_funding_domain(model, continuation, now_ns).map(|_| ())
+        self.check_funding_domain(continuation, now_ns).map(|_| ())
     }
 
-    pub fn current_inventory_funding(&self, model: &Model, now_ns: u64)
+    pub fn current_inventory_funding(&self, now_ns: u64)
         -> Result<(&crate::facts::FundingForecast, &crate::input::AuthorityObservation, (u64, u64))>
     {
         let forecast = self.funding_forecast.as_ref()
@@ -4707,7 +4709,7 @@ impl State {
         }
         let clock = self.current_exchange_clock(now_ns)
             .ok_or("Unknown: Funding requires a current official clock proof")?;
-        if self.current_mark_until_ns(model, now_ns).is_none() {
+        if self.current_mark_until_ns(now_ns).is_none() {
             return Err("Unknown: Funding forecast outside source or receive freshness".into());
         }
         let bounds = clock.exchange_clock_bounds_ns(forecast.next_funding_ms)
@@ -4740,7 +4742,7 @@ impl State {
     /// refresh deadlines are input freshness, rechecked at every use.
     pub fn valuation_end(&self, model: &Model, now: u64) -> Result<u64> {
         self.reconciled(now)?;
-        self.current_inventory_funding(model, now)?;
+        self.current_inventory_funding(now)?;
         let model_end = model.economic_valid_until(now).ok_or("Unknown: no current economic model horizon")?;
         let end = model_end.min(self.config.mandate.expires_ns.ok_or("missing operating mandate end")?);
         if end <= now { return Err("Unknown: no positive local evaluation horizon".into()); }
@@ -4766,7 +4768,7 @@ impl State {
         }
         let history = self.funding_history.as_ref().filter(|history| history.complete)
             .ok_or("complete Funding settlement history")?;
-        let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(model, now_ns)
+        let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(now_ns)
             .map_err(|reason| reason.strip_prefix("Unknown: ").unwrap_or(&reason).to_owned())?;
         // The release's disposal solves through the authorized cutoff T_g:
         // the calendar is valued through it.
@@ -4939,7 +4941,7 @@ impl State {
             return Ok(());
         }
         let (forecast, _, (earliest_ns, latest_ns)) =
-            self.check_funding_domain(model, continuation, now_ns)?;
+            self.check_funding_domain(continuation, now_ns)?;
         let next = boundary.funding.iter()
             .filter(|cash| cash.settlement_ns > now_ns).min_by_key(|cash| cash.settlement_ns);
         if earliest_ns > continuation.operating_end_ns {
@@ -4976,7 +4978,6 @@ impl State {
 
     fn check_funding_domain(
         &self,
-        model: &Model,
         continuation: &crate::control::snapshot::LocalContinuation,
         now_ns: u64,
     ) -> Result<(
@@ -4989,7 +4990,7 @@ impl State {
         if !history.complete {
             return Err("Unknown: Funding history evidence is incomplete".into());
         }
-        let (forecast, clock, window) = self.current_inventory_funding(model, now_ns)?;
+        let (forecast, clock, window) = self.current_inventory_funding(now_ns)?;
         let scope = continuation.funding_evidence.as_ref()
             .ok_or("Unknown: inventory continuation lacks horizon Funding evidence")?;
         if !crate::control::model::is_sha256(&scope.schedule_sha256) {
@@ -5080,11 +5081,10 @@ impl State {
         // Every account, risk and legality check below uses the current state.
         let evaluated_ns = record.decision.now_ns;
         let deferred = evaluated_ns < now_ns;
-        if deferred && (record.sequence > self.sequence
-            || now_ns - evaluated_ns > model.support.maximum_market_age_ns)
-        {
-            return Err(format!("deferred decision is stale or ahead of the state: age {} ms of {} ms, sequence {} of {}",
-                now_ns.saturating_sub(evaluated_ns) / 1_000_000, model.support.maximum_market_age_ns / 1_000_000,
+        // Its cut's market applicability is its review (`review_ns`, the
+        // per-source validity of the facts it read), checked below.
+        if deferred && record.sequence > self.sequence {
+            return Err(format!("deferred decision is ahead of the state: sequence {} of {}",
                 record.sequence, self.sequence));
         }
         let economic_observation = record.economic_observation.as_ref()
@@ -5433,8 +5433,8 @@ impl State {
     /// receipt of the Mark stream on its current run, which has no
     /// identified gap. No fixed age: the venue publishes it on its own
     /// period, a silent connection is the transport and account health's
-    /// to judge (`safety_policy`), and a decision's market freshness is the
-    /// model support's (`maximum_market_age_ns`). A Mark taken from account
+    /// to judge (`safety_policy`), and its validity at a decision is
+    /// `current_mark_until_ns`. A Mark taken from account
     /// evidence before any stream receipt is not current.
     pub fn current_official_mark(&self) -> Option<&crate::facts::OfficialMark> {
         let mark = self.official_mark.as_ref()?;
@@ -5973,12 +5973,12 @@ impl State {
         let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
         self.check_model_contract(model)?;
         // A decision evaluated off the event thread is checked at its
-        // evaluation time, no later than the intent and within the model's
-        // market freshness of it (`apply_decision`).
+        // evaluation time, no later than the intent, and the intent is
+        // created before the certificate's review ends (`apply_decision`).
         if !certificate.risk_increasing
             || certificate.model_sha256 != model.sha256()?
             || certificate.checked_ns > intent.created_ns
-            || intent.created_ns - certificate.checked_ns > model.support.maximum_market_age_ns
+            || intent.created_ns >= certificate.expires_ns
             || certificate.expires_ns < intent.expires_ns
         {
             return Err(

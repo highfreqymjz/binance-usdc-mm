@@ -1968,8 +1968,7 @@ impl Learning {
     /// the level reopens at this receipt. A receipt without memory, touch
     /// or an installed response for the installed law ends every interval.
     fn observe_response_interval(
-        &mut self, batch: &LearningReceipt<'_>, current: &Observation, policy: &PublicLearning,
-        forgetting_rate: Option<f64>,
+        &mut self, batch: &LearningReceipt<'_>, current: &Observation, forgetting_rate: Option<f64>,
     ) {
         let state = batch.applied_state;
         if let (Some(rate), Some(last)) = (forgetting_rate.filter(|rate| rate.is_finite() && *rate > 0.0), self.response_discounted_ns)
@@ -2012,7 +2011,7 @@ impl Learning {
             return;
         };
         let continues = self.response_last_ns.is_some_and(|last| end.receive_ns.checked_sub(last)
-            .is_some_and(|ns| ns > 0 && ns <= policy.support.maximum_market_age_ns))
+            .is_some_and(|ns| ns > 0 && ns < mm_core::facts::MARK_CONTINUITY_NS))
             && self.response_open.first().is_some_and(|open| open.start.epoch == end.epoch
                 && open.start.connection == end.connection
                 && open.start.market_parameters_sha256 == end.market_parameters_sha256);
@@ -2097,7 +2096,7 @@ impl Learning {
     }
 
     pub(super) fn consume(&mut self, batch: &LearningReceipt<'_>,
-        coordinates: Result<(String, [f64; COORDINATES])>, policy: &PublicLearning,
+        coordinates: Result<(String, [f64; COORDINATES])>,
         forgetting_rate: Option<f64>) -> Result<()>
     {
         if self.through.as_ref().is_some_and(|cut| batch.record_sequence <= cut.sequence) { return Ok(()) }
@@ -2110,7 +2109,7 @@ impl Learning {
         // The bounded sufficient state commits as one observation. Numerical
         // failure leaves the last complete increment available for recovery.
         let mut next = self.clone();
-        next.consume_increment(batch, coordinates, policy, forgetting_rate)?;
+        next.consume_increment(batch, coordinates, forgetting_rate)?;
         next.last_observation_sequence = Some(batch.record_sequence);
         next.validate()?;
         *self = next;
@@ -2118,7 +2117,7 @@ impl Learning {
     }
 
     fn consume_increment(&mut self, batch: &LearningReceipt<'_>,
-        coordinates: Result<(String, [f64; COORDINATES])>, policy: &PublicLearning,
+        coordinates: Result<(String, [f64; COORDINATES])>,
         forgetting_rate: Option<f64>) -> Result<()>
     {
         let Some(mark) = batch.frame.facts.iter().find_map(|fact| match fact {
@@ -2149,7 +2148,7 @@ impl Learning {
                 epoch: observation.epoch, connection: observation.connection, market_basis_sha256, coordinates })
         })();
         if let Ok(current) = &qualified {
-            self.observe_response_interval(batch, current, policy, forgetting_rate);
+            self.observe_response_interval(batch, current, forgetting_rate);
         }
         let current = match qualified {
             Ok(current) => current,
@@ -2173,7 +2172,7 @@ impl Learning {
         if let Some(previous) = &self.previous {
             // WAL order distinguishes receipts with equal receive timestamps.
             let duration = current.receive_ns.checked_sub(previous.receive_ns)
-                .filter(|&ns| ns <= policy.support.maximum_market_age_ns);
+                .filter(|&ns| ns < mm_core::facts::MARK_CONTINUITY_NS);
             if previous.epoch == current.epoch && previous.connection == current.connection
                 && let Some(duration) = duration
             {

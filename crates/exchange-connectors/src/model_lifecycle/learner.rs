@@ -4782,7 +4782,7 @@ impl FundingForecastCalibration {
         ) else { return predictions };
         let Some(lead_band) = forecast.lead_ms().filter(|&lead| lead > 0).map(u64::ilog2) else { return predictions };
         let clock = state.model.as_deref()
-            .and_then(|model| state.current_inventory_funding(model, state.clock_ns).ok())
+            .and_then(|_| state.current_inventory_funding(state.clock_ns).ok())
             .map(|(_, clock, _)| clock);
         for step in 0u64.. {
             let Some(point) = self.point(state, through, step, lead_band) else { break };
@@ -4884,7 +4884,7 @@ impl FundingForecastCalibration {
         if let Some(forecast) = &after.funding_forecast
             && before.funding_forecast.as_ref() != Some(forecast)
             && let Some(band) = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2)
-            && after.model.as_deref().is_some_and(|m| after.current_inventory_funding(m, after.clock_ns).is_ok())
+            && after.model.is_some() && after.current_inventory_funding(after.clock_ns).is_ok()
             && after.funding_history.as_ref().and_then(|h| h.latest_regular)
                 .is_none_or(|last| last.settlement_ms < forecast.next_funding_ms)
         {
@@ -5245,7 +5245,9 @@ impl LearnerState {
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
             recent.clear();
         }
-        let age = after.model.as_ref().map_or(0, |model| model.support.maximum_market_age_ns);
+        // A decision's review ends within the Mark's continuity bound of its
+        // cut (`State::market_applicable_until_ns`): older cuts bind none.
+        let age = mm_core::facts::MARK_CONTINUITY_NS;
         if recent.back().is_none_or(|last| !Arc::ptr_eq(last, before)) {
             recent.push_back(Arc::clone(before));
         }
@@ -5665,7 +5667,7 @@ impl ControlSolver {
         let command_reconciliation = self.command_reconciliation.clone();
         let result = (|| -> Result<()> {
         let policy = config.model_lifecycle.as_ref().ok_or("missing model lifecycle policy")?;
-        let public = config.public_learning.as_ref().ok_or("control learning requires the public policy")?;
+        config.public_learning.as_ref().ok_or("control learning requires the public policy")?;
         let learner_identity = identity(policy, &config.binding)?;
         let contract_sha256 = fingerprint(&config.binding.contract)?;
         let authorization_sha256 = fingerprint(&config.core.mandate)?;
@@ -5696,7 +5698,7 @@ impl ControlSolver {
             && installed.contract_sha256 == contract_sha256
             && Some(installed.expires_ns) == expires_ns
             && state.clock_ns < installed.expires_ns
-            && installed.support == public.support
+            && mm_core::control::model::MarketSupport::of_limits(&config.core.contract.limits).is_ok_and(|support| installed.support == support)
             && last_publication.as_ref().is_none_or(|release| installed.covers_model_evidence(&release.model))
         {
             let encoded = Arc::clone(installed).encoded()?;
@@ -5955,7 +5957,7 @@ impl ControlSolver {
                     if unchanged {
                         execution_evaluated_cut = Some((*seq, *hash));
                     } else {
-                        let mut rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, public.support.clone(), expires_ns, through);
+                        let mut rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, mm_core::control::model::MarketSupport::of_limits(&config.core.contract.limits)?, expires_ns, through);
                         rebuilt.queue_filter_budget = queue_filter_budget;
                         match rebuilt.validate() {
                             Ok(()) => {
@@ -6052,7 +6054,7 @@ impl ControlSolver {
                         && reference.authorization_sha256 == authorization_sha256
                         && !reference.renewal_due(now_ns)
                         && reference.covers(now_ns)
-                        && state.check_control_applicability(m, reference, now_ns).is_ok()
+                        && state.check_control_applicability(reference, now_ns).is_ok()
                 });
             // The release in force, offered for reuse (§6.2): its table, the
             // solve this Learner kept for it, and the model it was solved for.
@@ -6608,7 +6610,6 @@ mod own_book_censoring_tests {
             time_origin_ns: 0,
             support: mm_core::control::model::MarketSupport {
                 minimum_mark_ticks: 1, maximum_mark_ticks: 10,
-                maximum_market_age_ns: 1_000_000_000,
             },
         };
         let mut window = crate::learning_window::Assembler::new(spec, 1)?;

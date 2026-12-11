@@ -51,9 +51,6 @@ const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 pub struct PublicLearning {
     /// Fixed origin of the model clock (ns).
     pub time_origin_ns: u64,
-    /// Market support of an accepted record (spread, mark and reference
-    /// ranges).
-    pub support: MarketSupport,
     /// Measured execution timescale, when available. Public-only fits use the
     /// observed receipt clock resolution as the decay floor.
     #[serde(default)]
@@ -69,13 +66,15 @@ impl PublicLearning {
                     .into(),
             );
         }
-        self.spec().map(|_| ())
+        Ok(())
     }
 
-    pub(super) fn spec(&self) -> Result<crate::learning_window::Spec> {
+    /// The window spec, its Mark support derived from the exchange's price
+    /// rules (`MarketSupport::of_limits`).
+    pub(crate) fn spec(&self, limits: &mm_core::rules::LimitRules) -> Result<crate::learning_window::Spec> {
         let spec = Spec {
             time_origin_ns: self.time_origin_ns,
-            support: self.support.clone(),
+            support: MarketSupport::of_limits(limits)?,
         };
         spec.validate()?;
         Ok(spec)
@@ -268,10 +267,6 @@ mod evidence_tests {
         use crate::learning_window::{PublicEvent, PublicRun, PublicTradeMark};
         let policy = super::PublicLearning {
             time_origin_ns: 0,
-            support: mm_core::control::model::MarketSupport {
-                minimum_mark_ticks: 1, maximum_mark_ticks: 10,
-                maximum_market_age_ns: 1_000_000_000,
-            },
             execution_latency_seconds: None,
         };
         // Exponential gaps at two events a second (a fixed LCG stream).
@@ -838,7 +833,6 @@ impl PublicState {
     /// accept into the window and the scores.
     fn consume(
         &mut self,
-        policy: &PublicLearning,
         spec: &crate::learning_window::Spec,
         batch: &LearningReceipt<'_>,
         core_trade_clock_rejected: bool,
@@ -991,10 +985,10 @@ impl PublicState {
             } else {
                 Err("Official-Mark public conditioning coverage is closed".into())
             };
-            self.official_mark.consume(batch, mark_coordinates, policy, forgetting_rate)?;
+            self.official_mark.consume(batch, mark_coordinates, forgetting_rate)?;
         } else if coverage_open {
             self.official_mark.expire_preceding_receipt(
-                batch.record_sequence, receive_ns, policy.support.maximum_market_age_ns,
+                batch.record_sequence, receive_ns, mm_core::facts::MARK_CONTINUITY_NS,
             );
         }
         self.last_receive_ns = receive_ns;
@@ -1069,7 +1063,6 @@ impl PublicState {
             && let Some(batch) = LearningReceipt::from_history(before, frame, *applied_ns, after, sequence)?
         {
             self.consume(
-                policy,
                 spec,
                 &batch,
                 !frame.batch_trade_time_qualified(before.last_public_trade.as_ref()),

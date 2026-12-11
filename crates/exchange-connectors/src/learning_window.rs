@@ -291,16 +291,13 @@ impl Assembler {
         let mark = state.current_official_mark();
         let inputs = state.reference_price.is_some()
             && mark.is_some()
+            && state.current_mark_until_ns(batch.apply_ns).is_some()
             && state.current_depth_until_ns(batch.apply_ns).is_some();
         if !inputs {
             self.end("market_inputs_unavailable");
             return Ok(None);
         }
         let mark = mark.expect("checked");
-        let now_ns = batch.apply_ns;
-        if now_ns.checked_sub(mark.receive_ns).is_none_or(|age| age > self.spec.support.maximum_market_age_ns) {
-            return Err("canonical Mark outside the window freshness".into());
-        }
         let units = state.config.contract.units();
         let own = state.own_displayed_bounds()?;
         let touch = mm_core::control::market::Touch::of_book(
