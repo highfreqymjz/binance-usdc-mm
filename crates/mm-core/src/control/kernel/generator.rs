@@ -45,6 +45,8 @@ use std::collections::BTreeMap;
 pub(crate) struct WealthKey([u64; 2]);
 
 impl WealthKey {
+    pub(crate) const UNIT: Self = Self([1.0_f64.to_bits(); 2]);
+
     pub(crate) fn new(wealth: Interval) -> Result<Self> {
         wealth.validate()?;
         if wealth.lower <= 0.0 {
@@ -469,6 +471,10 @@ pub(crate) trait ReactivePolicy {
 
     fn wealth_is_final(&self, _state: &State) -> bool {
         false
+    }
+
+    fn continuation_state(&self, state: ModelState) -> ModelState {
+        state
     }
 }
 
@@ -1947,7 +1953,7 @@ fn point_row(
             if flux == 0.0 {
                 continue;
             }
-            let successor = apply_mark(state, mark, policy, economics, counting)?;
+            let mut successor = apply_mark(state, mark, policy, economics, counting)?;
             let scored = if let Some(wealth) = state.wealth {
                 crate::control::reward::log_wealth_transition(wealth.interval(), successor.reward.profit)?.1
             } else {
@@ -1955,6 +1961,9 @@ fn point_row(
             };
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
+            if counting.is_none() {
+                successor.state = policy.continuation_state(successor.state);
+            }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
             let target = if let Some(counting) = stopped {
                 stopped_index(successor.state.counts().0, &counting)?

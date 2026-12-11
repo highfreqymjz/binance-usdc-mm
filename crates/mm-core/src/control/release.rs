@@ -119,6 +119,10 @@ impl ReactivePolicy for DisposalPolicy<'_> {
         super::terminal::wealth_is_final(state)
     }
 
+    fn continuation_state(&self, state: ModelState) -> ModelState {
+        super::terminal::disposal_continuation(state)
+    }
+
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         let mut changes = Vec::new();
         // No ordinary intent survives T.
@@ -252,7 +256,7 @@ impl Switch {
                     if state.wealth.is_none() {
                         scored = scored.add(constraints.score(&value)?.scale(share)?)?;
                     }
-                    switched.push((next, share));
+                    switched.push((policy.continuation_state(next), share));
                 }
             }
             points.push(switched);

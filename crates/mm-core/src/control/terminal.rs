@@ -3,7 +3,12 @@
 //! the value release. The terminal value G itself is solved on the one joint
 //! generator by the release (`release.rs`); no separate terminal path
 //! evaluator exists.
-use super::{interval::Interval, kernel::joint_fill::{CommandKind, State}};
+use super::{
+    interval::Interval,
+    kernel::{generator::{ModelState, WealthKey}, joint_fill::{CommandKind, State}},
+};
+
+use crate::{contracts::Contract, joint::control::Action};
 
 /// The venue position is flat and no unresolved command can create
 /// inventory. Receipts and reports remain operational obligations, but
@@ -18,7 +23,40 @@ pub(super) fn wealth_is_final(state: &State) -> bool {
             pending.is_none_or(|command| command.kind == CommandKind::Cancel || receipt.is_some())
         })
 }
-use crate::{contracts::Contract, joint::control::Action};
+/// One zero-continuation row per calendar phase. At entry the event
+/// reward has already used the path's actual wealth. The unit coordinate
+/// here represents every positive wealth with an identical zero continuation.
+pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
+    if state.wealth.is_none() || !wealth_is_final(&state.core) {
+        return state;
+    }
+    let core = State {
+        market: 0,
+        economic_bbo_atoms: None,
+        touch_lots: [None; 2],
+        own_level: [None; 2],
+        official_mark_exact_atoms: None,
+        time: 0,
+        orders: [None; 2],
+        pending: [None; 2],
+        deferred: [None; 2],
+        awaiting_receipt: [None; 2],
+        sent_ns: [None; 2],
+        unreported: [None; 2],
+        ahead_bound: [None; 2],
+        seen_remaining: [None; 2],
+        reduce: None,
+        fills: [0; 2],
+        inventory: 0,
+    };
+    ModelState {
+        core,
+        phase: [0; 2],
+        wealth: Some(WealthKey::UNIT),
+        funding_cursor: state.funding_cursor,
+    }
+}
+
 use serde::Serialize;
 
 /// Covered canonical depth at a protective decision, on the reducing side.
