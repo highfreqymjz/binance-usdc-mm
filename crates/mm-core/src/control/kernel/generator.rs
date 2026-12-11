@@ -903,6 +903,7 @@ pub(crate) struct JointRows {
     pub boundary_value: Vec<Option<Interval>>,
     /// Marks whose destination could not be admitted to the CSR.
     pub frontier: Option<(usize, Vec<FrontierMark>)>,
+    final_exit_certificate: Option<(usize, Interval)>,
     /// The counted pair (bid, ask) of each absorbing stopped row, appended
     /// after the state rows (a counting extension with an absorbing stop).
     pub stopped: Vec<[u64; 2]>,
@@ -1497,6 +1498,7 @@ pub(crate) fn build_rows(
         status: Vec::new(),
         boundary_value: Vec::with_capacity(boundary_rows),
         frontier: None,
+        final_exit_certificate: None,
         stopped: stopped.clone(),
         tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
             let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
@@ -1593,12 +1595,15 @@ impl JointRows {
     /// this continuation by its enclosure and keeps the frontier marks.
     pub(crate) fn certify_final_exit_frontier(
         &mut self, closeout: Interval, duration: Interval, policy: &dyn ReactivePolicy,
+        representatives: &Representatives,
     ) -> Result<()> {
         let Some((row, marks)) = &self.frontier else { return Ok(()) };
         let row = *row;
         if self.price_increment.is_some() || self.tilt_response.is_some()
-            || self.row_start[row] != self.row_start[row + 1]
             || marks.iter().any(|mark| !policy.wealth_is_final(&mark.target.core))
+            || self.column[self.row_start[row]..self.row_start[row + 1]].iter().any(|&target| {
+                representatives.nodes.get(target).is_none_or(|node| !policy.wealth_is_final(&node.state.core))
+            })
         {
             return Ok(());
         }
@@ -1606,10 +1611,25 @@ impl JointRows {
             rate.add(mark.log_reward.scale(mark.rate)?)
         })?;
         let elapsed = Interval::new(0.0, duration.upper)?;
-        self.boundary_value[row] = Some(closeout.hull(Interval::point(0.0)).add(elapsed.mul(reward_rate)?)?);
+        let value = closeout.hull(Interval::point(0.0)).add(elapsed.mul(reward_rate)?)?;
+        self.final_exit_certificate = Some((row, value));
+        Ok(())
+    }
+
+    /// Apply the absorbing boundary on the solver's copy of the CSR.
+    pub(crate) fn project_final_exit_frontier(&mut self) {
+        let Some((row, value)) = self.final_exit_certificate.take() else { return };
+        let start = self.row_start[row];
+        let end = self.row_start[row + 1];
+        self.column.drain(start..end);
+        self.rate.drain(start..end);
+        for offset in &mut self.row_start[row + 1..] {
+            *offset -= end - start;
+        }
+        self.diagonal[row] = 0.0;
+        self.boundary_value[row] = Some(value);
         self.reward[row] = Interval::point(0.0);
         self.components[row] = ValueVector::zero();
-        Ok(())
     }
 
     /// Heap retained by the sparse value generator, including row metadata
@@ -1662,6 +1682,7 @@ impl JointRows {
             status: vec![RowStatus::Built; n],
             boundary_value: vec![None; n],
             frontier: None,
+            final_exit_certificate: None,
             stopped: Vec::new(),
             tilt_response: None,
         };

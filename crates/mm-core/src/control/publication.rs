@@ -139,6 +139,7 @@ impl Terminal {
 /// The rows with every reward at its midpoint: the model the values solve.
 fn midpoint(rows: &JointRows) -> JointRows {
     let mut mid = rows.clone();
+    mid.project_final_exit_frontier();
     for reward in &mut mid.reward {
         if reward.lower.is_finite() && reward.upper.is_finite() {
             *reward = Interval::point(reward.midpoint());
@@ -1083,7 +1084,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     {
         let duration = Interval::from_integer(i128::from(inputs.cutoff_ns - inputs.operating_end_ns))
             .div_positive(Interval::point(1e9))?;
-        rows.certify_final_exit_frontier(closeout, duration, &DisposalPolicy { contract: inputs.contract })?;
+        rows.certify_final_exit_frontier(closeout, duration, &DisposalPolicy { contract: inputs.contract }, &representatives)?;
     }
     let reward = reward_half(&rows, &terminal.available).term(0.0);
     let (at_cutoff, reward) = (terminal, reward);
