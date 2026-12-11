@@ -649,12 +649,11 @@ impl Representatives {
     /// keeps the rows not expanded as unbuilt responsibilities, their
     /// values Unknown; nothing falls back to another representation).
     pub(crate) fn admit(&mut self, state: &ModelState, work: &mut dyn SolverWork) -> Result<usize> {
-        self.register(state, work, false)
+        self.register(state, Some((work, false)))
     }
 
-    /// An already-budgeted row retains its known successors even if its
-    /// expansion deadline passes while applying the marks.
-    fn register(&mut self, state: &ModelState, work: &mut dyn SolverWork, finishing: bool) -> Result<usize> {
+    /// `None` consumes a destination slot already reserved by the caller.
+    fn register(&mut self, state: &ModelState, admission: Option<(&mut dyn SolverWork, bool)>) -> Result<usize> {
         let (physical, value) = self.coordinates(state);
         let coordinates = self.by_physical.get(&physical);
         if let Some(&index) = coordinates.and_then(|coordinates| coordinates.get(&value)) {
@@ -665,10 +664,12 @@ impl Representatives {
         if coordinates.is_none() {
             bytes += std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>();
         }
-        if finishing {
-            work.reserve_memory(bytes)?;
-        } else {
-            work.reserve(bytes)?;
+        if let Some((work, finishing)) = admission {
+            if finishing {
+                work.reserve_memory(bytes)?;
+            } else {
+                work.reserve(bytes)?;
+            }
         }
         let index = self.nodes.len();
         if index >= STOPPED {
@@ -678,6 +679,12 @@ impl Representatives {
         self.nodes.push(Node { class: ClassKey::of(&state), state, exposure: 0.0 });
         self.by_physical.entry(physical).or_default().insert(value, index);
         Ok(index)
+    }
+
+    fn reserve_final_destination(work: &mut dyn SolverWork) -> Result<()> {
+        work.reserve_memory(std::mem::size_of::<Node>() + std::mem::size_of::<(ValueCoordinate, usize)>()
+            + std::mem::size_of::<Option<Interval>>()
+            + std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>())
     }
 
     /// Add one conditional exposure point with weight ω > 0 to its row
@@ -1194,6 +1201,7 @@ fn node_row(
     predicted_at: &mut Option<PhysicalState>,
     physical_marks: &mut Vec<Option<(Successor, bool)>>,
     scratch: &mut crate::control::forecast::TiltScratch,
+    final_slot: &mut bool,
 ) -> Result<NodeRow> {
     let mut row = NodeRow::empty();
     if counting.is_none() && state.wealth.is_some() && policy.wealth_is_final(&state.core) {
@@ -1331,13 +1339,18 @@ fn node_row(
             let refused = work.refusals();
             let target = match stopped {
                 Some(counting) => stopped_index(successor.state.counts().0, &counting)?,
+                None if *final_slot && actual_target.wealth.is_some() && policy.wealth_is_final(&actual_target.core)
+                    && policy.wealth_is_final(&successor.state.core) && representatives.index(&successor.state).is_none() => {
+                    *final_slot = false;
+                    representatives.register(&successor.state, None)?
+                }
                 None if row.truncated && representatives.index(&successor.state).is_none() => {
                     row.frontier.push(FrontierMark {
                         target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
                     });
                     continue;
                 }
-                None => match representatives.register(&successor.state, work, true) {
+                None => match representatives.register(&successor.state, Some((work, true))) {
                     Ok(target) => target,
                     Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
                         work.recovered();
@@ -1420,12 +1433,21 @@ pub(crate) fn build_rows(
     let mut predicted_at = None;
     let mut physical_marks = Vec::new();
     let mut scratch = crate::control::forecast::TiltScratch::default();
+    let mut final_slot = false;
+    if counting.is_none() && representatives.nodes.iter().any(|node| node.state.wealth.is_some()) {
+        let refused = work.refusals();
+        match Representatives::reserve_final_destination(work) {
+            Ok(()) => final_slot = true,
+            Err(_) if work.refused_since(refused) => work.recovered(),
+            Err(error) => return Err(error),
+        }
+    }
     let mut next = 0;
     while next < representatives.nodes.len() {
         let index = order.get(next).copied().unwrap_or(next);
         let refused = work.refusals();
         let state = representatives.nodes[index].state;
-        let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch) {
+        let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
             Ok(row) if row.ruin => Err(RowStatus::Ruin),
             Ok(row) => Ok(row),
             Err(_) if work.refused_since(refused) => {
