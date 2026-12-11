@@ -721,6 +721,61 @@ impl Representatives {
         Ok(index)
     }
 
+    /// Partition release exposure within each physical state and calendar
+    /// phase. A cell carries the entire wealth hull, so closing capital,
+    /// log reward and terminal liabilities must all certify that hull.
+    pub(crate) fn add_wealth_exposure(
+        &mut self, points: &[(ModelState, f64)], log_width: f64, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        let refused = work.refusals();
+        let mut order = Vec::new();
+        let admitted = reserve_solver_items::<usize>(work, points.len())
+            .and_then(|()| order.try_reserve_exact(points.len()).map_err(|_| {
+                crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure order")
+            }));
+        match admitted {
+            Ok(()) => {}
+            Err(_) if work.refused_since(refused) => {
+                work.recovered();
+                return points.iter().try_for_each(|&(state, weight)| self.add_exposure(state, weight, work).map(|_| ()));
+            }
+            Err(error) => return Err(error),
+        }
+        order.extend(0..points.len());
+        order.sort_unstable_by_key(|&index| self.coordinates(&points[index].0));
+        let mut pending: Option<(ModelState, f64)> = None;
+        for index in order {
+            let (state, weight) = points[index];
+            if !(weight.is_finite() && weight > 0.0) {
+                return Err("generator exposure weight must be positive and finite".into());
+            }
+            if let Some((cell, total)) = pending.as_mut() {
+                let (cell_physical, cell_coordinate) = self.coordinates(cell);
+                let (physical, coordinate) = self.coordinates(&state);
+                if physical == cell_physical && coordinate.funding_cursor == cell_coordinate.funding_cursor
+                    && let (Some(a), Some(b)) = (cell.wealth, state.wealth)
+                {
+                    let hull = a.interval().hull(b.interval());
+                    let change = Interval::point(hull.upper).sub(Interval::point(hull.lower))?;
+                    let relative_width = change.div_positive(Interval::point(hull.lower))
+                        .and_then(Interval::ln_1p);
+                    if hull == a.interval() || relative_width.is_ok_and(|width| width.upper <= log_width) {
+                        cell.wealth = Some(WealthKey::new(hull)?);
+                        *total += weight;
+                        continue;
+                    }
+                }
+            }
+            if let Some((cell, total)) = pending.replace((state, weight)) {
+                self.add_exposure(cell, total, work)?;
+            }
+        }
+        if let Some((cell, total)) = pending {
+            self.add_exposure(cell, total, work)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
     }

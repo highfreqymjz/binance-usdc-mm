@@ -1972,11 +1972,13 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let tick = inputs.economics.tick_atoms;
     // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
     let (disposal_budget, tail_budget, interpolation_budget) = (inputs.budget / 4.0, inputs.budget / 4.0, inputs.budget / 2.0);
-    // The canonical generator: each canonical state reached from the
-    // decision exposure is its own row, solved directly.
     let mut representatives = Representatives::default();
-    for (state, weight) in inputs.exposure {
-        representatives.add_exposure(*state, *weight, work)?;
+    if inputs.law.wealth_independent() {
+        representatives.add_wealth_exposure(inputs.exposure, interpolation_budget, work)?;
+    } else {
+        for (state, weight) in inputs.exposure {
+            representatives.add_exposure(*state, *weight, work)?;
+        }
     }
     let mut reference = inputs.reference.clone();
     reference.tick_atoms = tick;
