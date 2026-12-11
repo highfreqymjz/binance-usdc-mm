@@ -759,8 +759,11 @@ impl ReleasedReader<'_> {
             covered = domain.upper;
             if covered >= wealth.upper {
                 let right_wealth = domain.midpoint();
+                if left_wealth > wealth.lower || right_wealth < wealth.upper {
+                    return Ok(None);
+                }
                 let right = if right_wealth > left_wealth {
-                    ((wealth.midpoint() - left_wealth) / (right_wealth - left_wealth)).clamp(0.0, 1.0)
+                    (wealth.midpoint() - left_wealth) / (right_wealth - left_wealth)
                 } else { 0.0 };
                 let left = 1.0 - right;
                 let mut span = 0.0_f64;
