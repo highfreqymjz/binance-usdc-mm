@@ -710,12 +710,12 @@ impl Representatives {
         let (physical, coordinate) = self.coordinates(state);
         let Some(wanted) = coordinate.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
         let Some(domains) = self.by_physical.get(&physical) else { return Ok(None) };
-        work.charge(domains.len())?;
         let first = ValueCoordinate { wealth: None, ..coordinate };
         let mut best: Option<(f64, ValueCoordinate, usize, Interval)> = None;
         for (&candidate, &row) in domains.range(first..)
             .take_while(|(candidate, _)| candidate.funding_cursor == coordinate.funding_cursor)
         {
+            work.charge(1)?;
             if expanded.get(row).copied().unwrap_or(false) { continue; }
             let Some(current) = candidate.wealth.map(|wealth| wealth.interval()) else { continue };
             let hull = current.hull(wanted);
