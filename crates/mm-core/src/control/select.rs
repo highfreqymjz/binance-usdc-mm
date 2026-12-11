@@ -1597,6 +1597,7 @@ mod tests {
             command_phases: laws.clone(),
             rows,
             rows_by_state: (0..n).collect(),
+            wealth_envelope: Vec::new(),
             exposure_ended: None,
             pieces: vec![ReleasedPiece {
                 start_ns: 0, end_ns: END_NS, available: vec![true; n],

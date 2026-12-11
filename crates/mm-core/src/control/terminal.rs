@@ -65,15 +65,16 @@ pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
 /// At the valuation cutoff, price the remaining position against an
 /// executable touch or sweep covering the full quantity. This marks the
 /// residual liability at that instant. Actual execution follows its clock.
+/// Returns the closeout's wealth change and its log-wealth utility.
 pub(super) fn covered_closeout(
     state: &ModelState, contract: &Contract, economics: &super::kernel::generator::RowEconomics<'_>,
     cutoff_ns: u64, sweep: Option<&super::model::DisposalDepthLaw>,
     work: &mut dyn super::inventory::SolverWork,
-) -> crate::Result<Option<Interval>> {
+) -> crate::Result<Option<(Interval, Interval)>> {
     let Some(wealth) = state.wealth else { return Ok(None) };
     let core = &state.core;
     if wealth_is_final(core) {
-        return Ok(Some(Interval::point(0.0)));
+        return Ok(Some((Interval::point(0.0), Interval::point(0.0))));
     }
     if core.inventory == 0 || has_opening_obligation(core)
         || !contract.fee_schedule.as_ref().is_some_and(|fees| fees.usable_at(cutoff_ns / 1_000_000))
@@ -143,7 +144,7 @@ pub(super) fn covered_closeout(
     };
     let (change, _) = economics.pricing.taker_reduction(Some(x), side, lots, cost_ticks)?;
     match super::reward::log_wealth_transition(wealth.interval(), change) {
-        Ok((_, utility)) => Ok(Some(utility)),
+        Ok((_, utility)) => Ok(Some((change, utility))),
         Err(reason) if reason.starts_with("Unknown") => Ok(None),
         Err(reason) => Err(reason),
     }
