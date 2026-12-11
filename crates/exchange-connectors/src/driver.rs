@@ -30,14 +30,6 @@ pub struct Config {
     pub clock_epoch: String,
     pub lease_ms: u64,
     pub maximum_admission_ms: u64,
-    pub server_uncertainty_ms: u64,
-    /// Interval between re-measurements of the venue clock offset
-    /// (Binance; `clock_check`). Must be positive.
-    #[serde(default = "default_clock_check_interval_ms")]
-    pub clock_check_interval_ms: u64,
-}
-fn default_clock_check_interval_ms() -> u64 {
-    crate::clock_check::DEFAULT_CLOCK_CHECK_INTERVAL_MS
 }
 #[derive(Clone)]
 pub struct Clock {
@@ -264,14 +256,18 @@ impl Driver {
         {
             return Err("invalid driver lease/write bounds".into());
         }
-        // A service response may arrive up to the client timeout after its
-        // send and must be persisted before its reservation retires at the
-        // admission bound; the event thread stays unresponsive at most for the
-        // difference, so a live decision on it may spend no more. That is also
-        // well within the lease renewal third.
+        // The admission bound is split by responsibility
+        // (`daemon::network_timeout_ms`): network, durable record and
+        // hand-off, and the decision. A live decision on the event thread may
+        // spend only the decision share, within the lease renewal third; a
+        // split leaving it nothing is refused, never run with a zero budget.
+        let decision_ms = config.maximum_admission_ms.checked_sub(timeout_ms)
+            .and_then(|rest| rest.checked_sub(crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
+            .filter(|decision| *decision > 0)
+            .ok_or("execution.maximum_admission_ms leaves no decision share after the \
+                    network timeout and the durable/hand-off share")?;
         mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|budget| budget.set(
-            config.maximum_admission_ms.saturating_sub(timeout_ms)
-                .min(config.lease_ms / 3).saturating_mul(1_000_000),
+            decision_ms.min(config.lease_ms / 3).saturating_mul(1_000_000),
         ));
         let Link {
             client,
@@ -288,8 +284,6 @@ impl Driver {
         // Startup has no network side channel. The first server clock read
         // uses the same durable admission/raw/proof path as periodic checks.
         let mut check = crate::clock_check::ClockCheck::new(
-            config.clock_check_interval_ms,
-            config.server_uncertainty_ms,
             timeout_ms,
             config.maximum_admission_ms,
             Instant::now(),
@@ -659,6 +653,7 @@ impl Driver {
             return Err("initial server clock authority unavailable".into());
         }
         let io = RecoveryTransport {
+            uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
             client: &self.client,
             credentials: &self.credentials,
             authority: &self.authority,
@@ -751,8 +746,8 @@ impl Driver {
                 .as_millis(),
         )
         .map_err(|_| "UTC overflow")?;
-        // The venue's clock is within `server_uncertainty_ms` of ours.
-        let uncertainty = self.config.server_uncertainty_ms;
+        // The venue's clock is within its calibrated uncertainty of ours.
+        let uncertainty = crate::clock_check::uncertainty_ms(engine.state());
         if matches!(status, 418 | 429) {
             engine.apply(mm_core::engine::Event::RequestThrottled {
                 upper_server_ms: now.saturating_add(uncertainty),
@@ -792,10 +787,7 @@ impl Driver {
                     engine,
                     now,
                     wall_ms,
-                    |engine| {
-                        self.admit_stream(engine, mm_core::service::Kind::PublicRead)
-                            .map(|ticket| ticket.id)
-                    },
+                    |engine| self.admit_stream(engine, mm_core::service::Kind::PublicRead),
                     move || {
                         let request_started_ns = request_clock.now_ns()?;
                         let (response, sent_ms, received_ms) =
@@ -1133,9 +1125,7 @@ impl Driver {
         }
         Ok(false)
     }
-    /// Which cycle to start now, if any. Without light refreshes: a full
-    /// cycle when `due` and the backoff allows, as before. With them: a light
-    /// refresh when `due` and `auto_recovery::refresh_refusal` allows one;
+    /// A due light refresh runs if `auto_recovery::refresh_refusal` allows it;
     /// otherwise a full cycle, once the backoff and `full_spacing_ms` allow.
     /// A full cycle that is needed but not yet allowed waits: meanwhile
     /// health is not renewed and runs out, the safe direction.
@@ -1146,9 +1136,7 @@ impl Driver {
         now: u64,
         due: bool,
     ) -> Result<Option<Cycle>> {
-        let Some(light) = &self.config.recovery.light else {
-            return Ok((due && self.backoff.ready(now)).then_some(Cycle::Full));
-        };
+        let light = &self.config.recovery.light;
         let spacing = light
             .full_spacing_ms
             .checked_mul(1_000_000)
@@ -1166,11 +1154,11 @@ impl Driver {
             )
             .is_ok()
         {
-            // The scheduled full cycle, once it may start; until then (and
-            // while a failed one waits for its retry) light refreshes keep
-            // renewing health within `full_valid_ms`.
+            // Rules may become invalid between scheduled full cycles.
+            // The same evidence check chooses the read when the cycle starts.
             if full_ready
-                && crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now)
+                && (crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now)
+                    || self.rules_due(engine, now)?)
             {
                 return Ok(Some(Cycle::Full));
             }
@@ -1189,9 +1177,7 @@ impl Driver {
         }
         Ok(full_ready.then_some(Cycle::Full))
     }
-    /// Whether the next full cycle reads the commission rate: always without
-    /// light refreshes; with them, when no full cycle of this run proved it
-    /// within `commission_refresh_ms`.
+    /// Whether the next full cycle needs fresh commission evidence.
     fn commission_due(&self, now: u64) -> Result<bool> {
         self.proof_due(self.last_commission_ns, now)
     }
@@ -1199,9 +1185,11 @@ impl Driver {
     /// current canonical observation remains valid through the next scheduled
     /// full cycle and its bounded reads.
     fn rules_due(&self, engine: &Engine, now: u64) -> Result<bool> {
-        let Some(light) = &self.config.recovery.light else {
+        let endpoint = "/fapi/v1/exchangeInfo";
+        if engine.state().authority_faults.contains_key(endpoint) {
             return Ok(true);
-        };
+        }
+        let light = &self.config.recovery.light;
         let through = light
             .full_refresh_ms
             .checked_add(self.config.recovery.maximum_cycle_ms)
@@ -1211,7 +1199,7 @@ impl Driver {
         Ok(engine
             .state()
             .authority_sources
-            .get("/fapi/v1/exchangeInfo")
+            .get(endpoint)
             .is_none_or(|facts| {
                 facts.rate_limits.is_empty()
                     || facts.receive_ns > now
@@ -1219,9 +1207,7 @@ impl Driver {
             }))
     }
     fn proof_due(&self, last: Option<u64>, now: u64) -> Result<bool> {
-        let Some(light) = &self.config.recovery.light else {
-            return Ok(true);
-        };
+        let light = &self.config.recovery.light;
         let period = light
             .commission_refresh_ms
             .checked_mul(1_000_000)
@@ -1282,10 +1268,10 @@ impl Driver {
     /// A configuration that cannot fit it locks risk while the existing
     /// safety scheduler continues to cancel, reconcile and reduce.
     fn protect_requests(&self, engine: &mut Engine) -> Result<bool> {
-        let footprint = crate::binance_request_load::protection_footprint(
-            &engine.state().config,
-            &engine.state().requests,
-        );
+        let state = engine.state();
+        let footprint = state.protection_order_scope().and_then(|count| {
+            crate::binance_request_load::protection_footprint(&state.config, &state.requests, count)
+        });
         let update = footprint.and_then(|costs| {
             if costs.iter().any(|(key, cost)| {
                 engine
@@ -1550,14 +1536,16 @@ impl Driver {
             return Ok(crate::session::Step::Progress);
         }
         let accounting_policy = mm_core::input::AccountingTimePolicy {
-            uncertainty_ms: self.config.server_uncertainty_ms,
+            uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
             admission_ms: self.config.maximum_admission_ms,
             timeout_ms: u64::try_from(self.client.timeout().as_millis())
                 .map_err(|_| "write timeout overflow")?,
         };
         let time = accounting_policy.range(timestamp)?;
         if self.bootstrap_proof.is_none() {
-            let proof = crate::bootstrap::prepare(engine, &self.config.bootstrap, time)?;
+            let proof = crate::bootstrap::prepare(
+                engine, &self.config.bootstrap, time, accounting_policy.timeout_ms,
+            )?;
             crate::bootstrap::commit(engine, &proof)?;
             self.bootstrap_proof = Some(proof);
         }
@@ -1699,6 +1687,17 @@ impl Driver {
         if self.verify_identities(engine, session, now, time, timestamp)? {
             return Ok(crate::session::Step::Progress);
         }
+        if let Some(required_after) = engine.state().reduce_reconciliation_required_after()
+            && (self.refresh.is_some() || self.recovery.as_ref().is_some_and(|cycle| {
+                cycle.started_ns() <= required_after
+            }))
+        {
+            self.note_abandoned_in_flight(engine, "reduction refusal requires a later full reconciliation");
+            self.reads.abandon(engine)?;
+            self.recovery = None;
+            self.refresh = None;
+            self.full_required = true;
+        }
         let private_ready = engine
             .state()
             .source_sequences
@@ -1749,6 +1748,7 @@ impl Driver {
             }
             if self.recovery.is_some() || self.refresh.is_some() {
                 let mut io = RecoveryTransport {
+                    uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
                     client: &self.client,
                     credentials: &self.credentials,
                     authority: &self.authority,
@@ -1860,8 +1860,8 @@ impl Driver {
                         self.last_recovery_ns = now;
                         self.backoff.recovered();
                         self.full_required = false;
-                        if recovery.reads_commission() {
-                            self.last_commission_ns = Some(now);
+                        if let Some(proved_since) = recovery.commission_proof_started_ns() {
+                            self.last_commission_ns = Some(proved_since);
                         }
                         crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
@@ -2191,6 +2191,9 @@ pub(crate) fn renewal_lost(engine: &Engine, before: Option<u64>, after: Option<u
 }
 
 struct RecoveryTransport<'a> {
+    /// The calibrated venue clock uncertainty when this transport was made
+    /// (`clock_check::uncertainty_ms`).
+    uncertainty_ms: u64,
     exclusive_since_ms: u64,
     proof_hash: String,
     client: &'a Client,
@@ -2216,18 +2219,12 @@ impl RecoveryTransport<'_> {
         )
         .map_err(|_| "UTC overflow")?;
         Ok(DispatchOptions {
-            accounting_time: TimeRange {
-                lower_ms: timestamp
-                    .checked_sub(self.config.server_uncertainty_ms)
-                    .ok_or("time underflow")?,
-                upper_ms: timestamp
-                    .checked_add(self.config.server_uncertainty_ms)
-                    .and_then(|n| n.checked_add(self.config.maximum_admission_ms))
-                    .and_then(|n| {
-                        n.checked_add(u64::try_from(self.client.timeout().as_millis()).ok()?)
-                    })
-                    .ok_or("time overflow")?,
-            },
+            accounting_time: mm_core::input::AccountingTimePolicy {
+                uncertainty_ms: self.uncertainty_ms,
+                admission_ms: self.config.maximum_admission_ms,
+                timeout_ms: u64::try_from(self.client.timeout().as_millis())
+                    .map_err(|_| "recovery timeout overflow")?,
+            }.range(timestamp)?,
             maximum_admission_ns: self
                 .config
                 .maximum_admission_ms

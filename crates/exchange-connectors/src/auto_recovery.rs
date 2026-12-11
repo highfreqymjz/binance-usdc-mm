@@ -44,8 +44,7 @@ pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u6
     if since >= end_ms {
         return Err("recovery boundary does not follow reconciled watermark".into());
     }
-    let floor =
-        crate::binance_history::binance_retention_floor(end_ms).max(policy.retained_since_ms);
+    let floor = crate::binance_history::binance_retention_floor(end_ms);
     if since < floor {
         return Err(format!(
             "history retention gap: recovery needs history since {since} ms but the venue \
@@ -60,18 +59,16 @@ pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u6
 pub struct Policy {
     /// First event included in the configured initial cash/position boundary.
     pub inception_ms: u64,
-    pub retained_since_ms: u64,
-    pub maximum_pages: usize,
-    /// Without `light`: the period of full recovery cycles. With it: the
-    /// period of light refreshes (`Refresh`), which renew account health.
+    /// Period of light refreshes that renew account health: derived
+    /// (`daemon::derive_recovery_cadence`), the longest that still renews
+    /// health before it expires; never configured.
+    #[serde(skip)]
     pub refresh_ms: u64,
     pub health_ttl_ms: u64,
     pub maximum_cycle_ms: u64,
     /// Split recovery: light refreshes every `refresh_ms`, full
-    /// reconciliations on their own, longer cadence. Absent: every cycle is
-    /// a full one, as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub light: Option<LightPolicy>,
+    /// reconciliations on their own, longer cadence.
+    pub light: LightPolicy,
 }
 /// Cadence of full reconciliations when light refreshes renew health
 /// between them. A light refresh reads only the current state (account,
@@ -85,19 +82,28 @@ pub struct Policy {
 #[serde(deny_unknown_fields)]
 pub struct LightPolicy {
     /// A full reconciliation is due this long after the last clean one
-    /// completed. Light refreshes keep renewing health while the due one
-    /// is attempted (and retried after a transport or time-bound failure),
-    /// up to `full_valid_ms`.
+    /// completed: derived, `full_valid_ms − health_ttl_ms`, the latest that
+    /// lets the last light refresh before it grant its whole health.
+    /// Account events, light-refresh differences and failed cycles start
+    /// one earlier (event-driven); light refreshes keep renewing health
+    /// while it is attempted, up to `full_valid_ms`.
+    #[serde(skip)]
     pub full_refresh_ms: u64,
     /// Full cycles start at most once per this period, whatever triggers
-    /// them (schedule, account event, a light refresh's difference, a
-    /// failed cycle): the request budget is sized on it.
+    /// them: derived, the shortest period whose load with the light
+    /// refreshes, commission reads and deadman renewals leaves every
+    /// request dimension its standing reserve
+    /// (`daemon::derive_recovery_cadence`).
+    #[serde(skip)]
     pub full_spacing_ms: u64,
     /// The longest age of the last clean full reconciliation at which
     /// health is still granted; a light refresh's health never outlasts it.
     pub full_valid_ms: u64,
-    /// Binance with a bound fee schedule: a full reconciliation reads the
-    /// account's commission rate only when the last read is this old.
+    /// Binance with a bound fee schedule: the account's commission rate is
+    /// re-read when the last read is this old: derived, the full
+    /// reconciliation's own evidence validity (`full_valid_ms`), the
+    /// periodic fee check the closeout contract keeps.
+    #[serde(skip)]
     pub commission_refresh_ms: u64,
 }
 /// The longest `LightPolicy::full_valid_ms`: account history, fees and
@@ -112,18 +118,13 @@ pub const MAXIMUM_FULL_VALID_MS: u64 = 15 * 60_000;
 pub const MAXIMUM_COMMISSION_REFRESH_MS: u64 = 24 * 3_600_000;
 impl Policy {
     pub fn validate(&self) -> Result<()> {
-        if self.inception_ms < self.retained_since_ms
-            || self.maximum_pages == 0
-            || self.refresh_ms == 0
+        if self.refresh_ms == 0
             || self.health_ttl_ms <= self.refresh_ms
             || self.maximum_cycle_ms == 0
         {
             return Err("invalid recovery coverage/freshness policy".into());
         }
-        if let Some(light) = &self.light {
-            light.validate(self)?;
-        }
-        Ok(())
+        self.light.validate(self)
     }
 }
 impl LightPolicy {
@@ -437,7 +438,7 @@ impl Recovery {
             watermarks_before: None,
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
-            read_commission: true,
+            read_commission: reads_commission(&binding),
             read_rules: true,
             proof: vec![],
             before: vec![],
@@ -468,9 +469,14 @@ impl Recovery {
         self.read_commission = false;
         self
     }
-    /// Whether this cycle reads the commission rate.
-    pub fn reads_commission(&self) -> bool {
-        self.read_commission
+    pub(crate) fn started_ns(&self) -> u64 {
+        self.started_ns
+    }
+
+    /// Conservative start of the commission proof for a recovered cycle.
+    /// Later account reads do not extend validity of an earlier fee read.
+    pub(crate) fn commission_proof_started_ns(&self) -> Option<u64> {
+        self.read_commission.then_some(self.started_ns)
     }
     /// One step of the cycle: the reads of the current wave are sent or
     /// collected.
@@ -713,11 +719,8 @@ impl Recovery {
                         reported_income_ms: Some(self.policy.inception_ms),
                     });
                 }
-                let bound = engine.state().config.maximum_frame_facts;
-                if bound == 0 {
-                    return Err("zero recovery fact bound".into());
-                }
-                for chunk in fills.chunks(bound) {
+                let page_rows = crate::binance_history::HISTORY_PAGE_ROWS;
+                for chunk in fills.chunks(page_rows) {
                     session.apply_history(engine, chunk, &trade_history_hash, vec![], now)?;
                 }
                 let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
@@ -729,7 +732,7 @@ impl Recovery {
                     for group in extra.chunk_by(|left, right| {
                         left.is_funding_cash() == right.is_funding_cash()
                     }) {
-                        for chunk in group.chunks(bound) {
+                        for chunk in group.chunks(page_rows) {
                             session.apply_history(engine, &[], &cash_history_hash, chunk.to_vec(), now)?;
                         }
                     }
@@ -869,11 +872,10 @@ impl Recovery {
             Stage::Proof => {
                 if self.plan.is_none() {
                     let since = history_since(&self.policy, engine.state(), self.end_ms)?;
+                    let windows = crate::binance_history::binance_windows(since, self.end_ms)?;
                     let mut plan = VecDeque::new();
                     for kind in [Kind::Orders, Kind::Fills, Kind::Cash] {
-                        for (a, b) in crate::binance_history::binance_windows(since, self.end_ms)? {
-                            plan.push_back((kind, a, b));
-                        }
+                        plan.extend(windows.iter().map(|&(since, before)| (kind, since, before)));
                     }
                     self.plan = Some(plan);
                     self.history_start_ms = Some(since);
@@ -881,7 +883,6 @@ impl Recovery {
                         binding.contract.identity.instrument.clone(),
                         since,
                         self.end_ms,
-                        self.policy.maximum_pages,
                     )?);
                 }
                 let mut queries = vec![];
@@ -987,17 +988,14 @@ impl Recovery {
                         let reserve = crate::binance_request_load::standing_reserve(
                             &engine.state().config,
                             &engine.state().requests,
+                            engine.state().protection_order_scope()?,
                         )?;
                         let pools = crate::binance_request_load::pools_from_limits(limits, &reserve)?;
                         let renewal = Some(engine.state().safety.policy.renewal_interval_ms());
                         crate::binance_request_load::check_scheduler(binding, &self.policy, renewal, &pools)?;
                         // Start validity before any request in this cycle. A slow
                         // parallel response cannot extend an older rules reply.
-                        let ttl_ms = self
-                            .policy
-                            .light
-                            .as_ref()
-                            .map_or(self.policy.health_ttl_ms, |light| light.full_valid_ms);
+                        let ttl_ms = self.policy.light.full_valid_ms;
                         let valid_until = self
                             .started_ns
                             .checked_add(
@@ -1143,14 +1141,8 @@ impl Recovery {
                     }
                 }
                 // One pager per kind at a time; each kind's shards in order.
-                let plan: Vec<_> = self
-                    .plan
-                    .as_ref()
-                    .ok_or("history plan absent")?
-                    .iter()
-                    .copied()
-                    .collect();
-                for (slot, (kind, since, before)) in plan.into_iter().enumerate() {
+                let plan = self.plan.as_ref().ok_or("history plan absent")?;
+                for (slot, &(kind, since, before)) in plan.iter().enumerate() {
                     if self.pager_slots.contains(&slot)
                         || self.history_hashes.contains_key(&slot)
                         || self
@@ -1166,24 +1158,16 @@ impl Recovery {
                         kind,
                         since,
                         before,
-                        self.policy.maximum_pages,
                     )?);
                     self.pager_slots.push(slot);
                 }
                 let mut index = 0;
                 while index < self.pagers.len() {
                     let slot = self.pager_slots[index];
+                    // Read to the end: every page is admitted through the
+                    // request budget and the cycle is bounded by
+                    // `maximum_cycle_ms`, never by a configured page count.
                     let pager = &mut self.pagers[index];
-                    if !pager.complete && pager.pages >= pager.maximum_pages {
-                        // Read to the page budget, not to the end: the kernel
-                        // is told this kind is not complete and does not
-                        // reconcile.
-                        self.incomplete.insert(kind_name(pager.kind));
-                        self.history_hashes.insert(slot, vec![]);
-                        self.pagers.remove(index);
-                        self.pager_slots.remove(index);
-                        continue;
-                    }
                     if refused.is_some() {
                         index += 1;
                         continue;
@@ -1197,7 +1181,7 @@ impl Recovery {
                             }
                             if pager.complete {
                                 self.history_hashes
-                                    .insert(slot, pager.evidence_hashes.clone());
+                                    .insert(slot, std::mem::take(&mut pager.evidence_hashes));
                                 self.pagers.remove(index);
                                 self.pager_slots.remove(index);
                                 continue;
@@ -1214,7 +1198,7 @@ impl Recovery {
                     index += 1;
                 }
                 if let Some(pager) = self.funding_pager.as_mut()
-                    && !pager.complete && pager.pages < pager.maximum_pages
+                    && !pager.complete
                     && refused.is_none()
                 {
                     match io.funding_page(engine, binding, pager) {
@@ -1232,7 +1216,7 @@ impl Recovery {
                 let shards = self.plan.as_ref().map_or(0, VecDeque::len);
                 if !self.open_orders_read || self.history_hashes.len() < shards
                     || self.funding_pager.as_ref().is_some_and(|pager| {
-                        !pager.complete && pager.pages < pager.maximum_pages
+                        !pager.complete
                     })
                 {
                     return Ok(());
@@ -1434,7 +1418,7 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
 /// Whether the scheduled full reconciliation is due: the last clean one
 /// completed `full_refresh_ms` ago or more (or there is none).
 pub fn full_refresh_due(state: &mm_core::engine::State, policy: &Policy, now_ns: u64) -> bool {
-    let Some(light) = policy.light.as_ref() else { return true };
+    let light = &policy.light;
     state
         .recovery
         .as_ref()
@@ -1450,12 +1434,12 @@ pub fn refresh_refusal(
     policy: &Policy,
     now_ns: u64,
 ) -> std::result::Result<(), String> {
-    let light = policy
-        .light
-        .as_ref()
-        .ok_or("light refreshes are not configured")?;
+    let light = &policy.light;
     if state.handback_sequence.is_some() {
         return Err("watchdog handback requires full reconciliation".into());
+    }
+    if state.reduce_reconciliation_required_after().is_some() {
+        return Err("disputed reduction requires full reconciliation".into());
     }
     for halt in std::iter::once("reconciliation_required").chain(session.reconcile_clears()) {
         if state.halted.contains(halt) {
@@ -1499,10 +1483,7 @@ pub fn light_health_until(
     policy: &Policy,
     full_completed_ns: u64,
 ) -> Result<u64> {
-    let light = policy
-        .light
-        .as_ref()
-        .ok_or("light refreshes are not configured")?;
+    let light = &policy.light;
     let ttl = observed_ns
         .checked_add(
             policy
@@ -1581,9 +1562,6 @@ impl Refresh {
     pub fn new(binding: &Binding, policy: Policy, started_ns: u64) -> Result<Self> {
         policy.validate()?;
         binding.validate()?;
-        if policy.light.is_none() {
-            return Err("light refreshes are not configured".into());
-        }
         Ok(Self {
             policy,
             stage: RefreshStage::Reads,

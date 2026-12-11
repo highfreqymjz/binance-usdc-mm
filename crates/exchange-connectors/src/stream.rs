@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    collections::{BTreeSet},
+    collections::VecDeque,
     sync::{
         Arc,
         Mutex,
@@ -116,16 +116,68 @@ pub enum Body {
     /// The private subscription is established.
     PrivateReady,
     /// A pong: the connection is alive.
-    Heartbeat { private: bool },
+    Heartbeat { private: bool, depth: bool },
     /// The connection ended, for `reason`.
     Ended { private: bool, reason: String },
+}
+impl Record {
+    /// The memory this record holds while queued: its own size, the boxed
+    /// frame and every heap allocation of the decoded frame (vector and
+    /// string capacities; facts by their serialized size, which bounds the
+    /// strings they own). Ingress admits records by these bytes, not by a
+    /// uniform slot cost (`daemon::IngressBytes`).
+    pub fn retained_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        fn string(value: &String) -> usize { value.capacity() }
+        fn optional(value: &Option<String>) -> usize { value.as_ref().map_or(0, string) }
+        let body = match &self.body {
+            Body::Public(frame) => {
+                let event = match &frame.event {
+                    Ok(event) => match &event.content {
+                        protocol::market::Content::Snapshot { bids, asks }
+                        | protocol::market::Content::Depth { bids, asks, .. } =>
+                            (bids.capacity() + asks.capacity()) * size_of::<mm_core::facts::Level>(),
+                        protocol::market::Content::Trade(_) => 0,
+                        protocol::market::Content::Facts(facts) => facts.capacity() * size_of::<mm_core::input::Fact>()
+                            + facts.iter().map(|fact| serde_json::to_vec(fact).map_or(usize::MAX / 4, |bytes| bytes.len()))
+                                .fold(0usize, usize::saturating_add),
+                    },
+                    Err(protocol::market::Reject::Book(reason) | protocol::market::Reject::Frame(reason)) => string(reason),
+                };
+                size_of::<PublicFrame>() + string(&frame.evidence_sha256) + event
+            }
+            Body::Private(evidence) => size_of::<Result<PrivateEvidence>>() + match evidence.as_ref() {
+                Ok(evidence) => {
+                    let fills = evidence.fills.capacity() * size_of::<private::Fill>()
+                        + evidence.fills.iter().map(|fill| string(&fill.external_id) + optional(&fill.client_id)
+                            + string(&fill.exchange_order_id) + string(&fill.symbol) + optional(&fill.fee_currency)
+                            + string(&fill.evidence_hash)).sum::<usize>();
+                    let orders = evidence.orders.capacity() * size_of::<private::Order>()
+                        + evidence.orders.iter().map(|order| optional(&order.client_id) + string(&order.exchange_order_id)
+                            + string(&order.symbol) + string(&order.evidence_hash)).sum::<usize>();
+                    let account = evidence.account.as_ref().map_or(0, |account| optional(&account.reason)
+                        + account.balances.as_ref().map_or(0, |balances| balances.capacity() * size_of::<private::Balance>()
+                            + balances.iter().map(|b| optional(&b.asset) + optional(&b.wallet) + optional(&b.change)).sum::<usize>())
+                        + account.positions.as_ref().map_or(0, |positions| positions.capacity() * size_of::<private::Position>()
+                            + positions.iter().map(|p| optional(&p.symbol) + optional(&p.position_side) + optional(&p.margin_type)
+                                + optional(&p.amount) + optional(&p.entry_price)).sum::<usize>()));
+                    fills + orders + account + string(&evidence.event) + string(&evidence.evidence_hash)
+                        + optional(&evidence.update.execution) + optional(&evidence.update.status)
+                }
+                Err(reason) => string(reason),
+            },
+            Body::PrivateReady | Body::Heartbeat { .. } => 0,
+            Body::Ended { reason, .. } => string(reason),
+        };
+        u64::try_from(size_of::<Self>().saturating_add(body)).unwrap_or(u64::MAX)
+    }
 }
 impl Body {
     pub fn private(&self) -> bool {
         match self {
             Self::Public(_) => false,
             Self::Private(_) | Self::PrivateReady => true,
-            Self::Heartbeat { private } | Self::Ended { private, .. } => *private,
+            Self::Heartbeat { private, .. } | Self::Ended { private, .. } => *private,
         }
     }
     /// The record's name in the run log.
@@ -134,8 +186,8 @@ impl Body {
             Self::Public(_) => "public",
             Self::Private(_) => "private",
             Self::PrivateReady => "private_ready",
-            Self::Heartbeat { private: false } => "public_heartbeat",
-            Self::Heartbeat { private: true } => "private_heartbeat",
+            Self::Heartbeat { private: false, .. } => "public_heartbeat",
+            Self::Heartbeat { private: true, .. } => "private_heartbeat",
             Self::Ended { private: false, .. } => "disconnect",
             Self::Ended { private: true, .. } => "private_disconnect",
         }
@@ -150,7 +202,6 @@ pub struct Options {
     pub timeout_ms: u64,
     pub maximum_bytes: usize,
     pub duration: Option<Duration>,
-    pub reconnects: u32,
     pub private: bool,
     pub origin: Instant,
     pub base_ns: u64,
@@ -330,13 +381,42 @@ impl Drop for Keepalive {
 
 /// Disconnect reason of a planned rotation.
 pub const BINANCE_CONNECTION_LIFETIME_REASON: &str = "planned Binance connection rotation";
+/// Binance USDⓈ-M WebSocket Market Streams, Connect: at most ten
+/// client messages per second on one connection. These feed URLs carry
+/// subscriptions in the path, leaving client ping/pong as normal writes.
+const BINANCE_STREAM_MESSAGES_PER_SECOND: usize = 10;
+
+#[derive(Default)]
+struct StreamMessageWindow {
+    admitted: VecDeque<Instant>,
+}
+
+impl StreamMessageWindow {
+    fn admit(&mut self, now: Instant, answering_ping: bool) -> Result<()> {
+        while self.admitted.front().is_some_and(|sent| {
+            now.saturating_duration_since(*sent) >= Duration::from_secs(1)
+        }) {
+            self.admitted.pop_front();
+        }
+        // Leave room for a server ping before sending an optional probe.
+        let limit = BINANCE_STREAM_MESSAGES_PER_SECOND - usize::from(!answering_ping);
+        if self.admitted.len() >= limit {
+            return Err("Binance stream connection message window full".into());
+        }
+        self.admitted.push_back(now);
+        Ok(())
+    }
+}
+
 /// One WebSocket of a worker session and its liveness clocks.
 struct Link {
     feed: network::Feed,
     batch_receive_time: bool,
+    depth: bool,
     last_message: Instant,
     last_ping: Instant,
     pending_since: Option<Instant>,
+    messages: StreamMessageWindow,
 }
 fn now_ms() -> Result<u64> {
     u64::try_from(
@@ -383,11 +463,11 @@ fn public_depth(client: &Client, symbol: &str) -> Result<crate::rest::Response> 
 /// credentials. Neither is built or read here.
 ///
 /// Connections are numbered from 0 and the number only grows: it names the
-/// connection in every record and in `Restart` requests. `reconnects` is a
-/// separate budget: the number of consecutive unstable connections tolerated
-/// before the worker gives up with an error. A connection ends unstable unless
-/// it was ready for at least `Tuning::reconnect_reset_after`, which clears the
-/// count. A planned rotation of a ready connection, and a resubscription
+/// connection in every record and in `Restart` requests. Reconnection is
+/// bounded by the venue's connection limit through the request budget, not by
+/// a configured count; the consecutive unstable connections lengthen the
+/// failure back-off. A connection ends unstable unless it was ready for at
+/// least `Tuning::reconnect_reset_after`, which clears the count. A planned rotation of a ready connection, and a resubscription
 /// after an ingress overload (`Options::overload`), neither add to the count
 /// nor clear it; a rotation also reconnects at once, without failure
 /// back-off.
@@ -476,6 +556,7 @@ pub fn run_with_clock(
     if let Some(ping_now) = &options.ping_now {
         ping_now.bind(&poll)?;
     }
+    let mut gate_events = mio::Events::with_capacity(1);
     let mut unstable = 0u32;
     let mut attempt = 0u32;
     loop {
@@ -487,7 +568,7 @@ pub fn run_with_clock(
                 return Ok(());
             }
             let _ = poll.poll(
-                &mut mio::Events::with_capacity(1),
+                &mut gate_events,
                 Some(Duration::from_millis(50)),
             );
         }
@@ -558,9 +639,11 @@ pub fn run_with_clock(
                 links.push(Link {
                     feed,
                     batch_receive_time: !private && path.contains("@aggTrade"),
+                    depth: path.starts_with("/public/"),
                     last_message: time.now(),
                     last_ping: time.now(),
                     pending_since: None,
+                    messages: StreamMessageWindow::default(),
                 });
             }
             // The venue's lifetime runs from the connect, not the snapshot.
@@ -596,7 +679,6 @@ pub fn run_with_clock(
                 ready_at = Some(time.now());
                 emit(attempt, Body::PrivateReady, clock(false)?)?;
             }
-            let mut _subscriptions: BTreeSet<String> = BTreeSet::new();
             // The listen key is kept alive off this read loop (its keepalive
             // is a blocking REST request): stopped when the session ends.
             let keepalive = match &listen_key {
@@ -612,6 +694,8 @@ pub fn run_with_clock(
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
             let mut backlog = true;
+            let registered = links.len() + usize::from(options.ping_now.is_some());
+            let mut events = mio::Events::with_capacity(registered.max(1));
             while elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
                 let now = time.now();
                 let mut wake = connected + lifetime;
@@ -627,7 +711,6 @@ pub fn run_with_clock(
                         .unwrap_or(Duration::from_millis(50))
                         .max(Duration::from_millis(10))
                 };
-                let mut events = mio::Events::with_capacity(4);
                 let _ = poll.poll(&mut events, Some(read_timeout));
                 if options.restart.requested(attempt) {
                     return Err("protocol recovery requested; fresh subscription required".into());
@@ -706,6 +789,7 @@ pub fn run_with_clock(
                             tungstenite::Message::Ping(_) => {
                                 // tungstenite queued the pong while reading;
                                 // write it now (Binance: within 10 minutes).
+                                link.messages.admit(time.now(), true)?;
                                 let ticket = crate::broker::permit(
                                     &options.broker,
                                     mm_core::service::Kind::WsMessage,
@@ -719,7 +803,7 @@ pub fn run_with_clock(
                                 }
                             }
                             tungstenite::Message::Pong(_) => {
-                                emit(attempt, Body::Heartbeat { private }, receive_ns)?;
+                                emit(attempt, Body::Heartbeat { private, depth: link.depth }, receive_ns)?;
                             }
                             _ => {}
                         }
@@ -743,7 +827,10 @@ pub fn run_with_clock(
                         // sent: skip it and try again next interval. The
                         // silence timeout still ends a dead connection. On
                         // Tokyo Live one slow WAL fsync dropped both streams.
-                        match crate::broker::permit(&options.broker, mm_core::service::Kind::WsMessage) {
+                        let ticket = link.messages.admit(time.now(), false).and_then(|()| {
+                            crate::broker::permit(&options.broker, mm_core::service::Kind::WsMessage)
+                        });
+                        match ticket {
                             Ok(ticket) => {
                                 let result = link.feed.send(tungstenite::Message::Ping(Vec::new().into()));
                                 crate::broker::finish(ticket, result.is_ok(), None, None);
@@ -813,13 +900,10 @@ pub fn run_with_clock(
                 } else if !planned && !overloaded {
                     unstable = unstable.saturating_add(1);
                 }
-                if unstable > options.reconnects {
-                    return Err(format!(
-                        "{reason}; {unstable} consecutive unstable connections exceed the \
-                         reconnect budget of {}",
-                        options.reconnects
-                    ));
-                }
+                // No reconnect count: every attempt is admitted through the
+                // venue's own connection limit (`Kind::WsConnect`, Binance's
+                // 300 attempts per 5 minutes), and the failure back-off
+                // grows with the consecutive unstable connections.
                 attempt = attempt
                     .checked_add(1)
                     .ok_or("stream connection number overflow")?;

@@ -82,12 +82,13 @@ pub(crate) fn ws_receipt(
 /// whole answer (status, result and rateLimits; no key material is sent or
 /// returned). Err when no answer with rate limits arrives within `timeout`.
 pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> crate::Result<serde_json::Value> {
-    use crate::network::command::{Incoming, Transport};
+    use crate::network::command::{CommandPongWindow, Incoming, Transport};
     let deadline = std::time::Instant::now().checked_add(timeout).ok_or("ws-fapi read deadline overflow")?;
     let mut feed = crate::network::command::connect(timeout, max_message).map_err(|error| format!("ws-fapi connect: {error:?}"))?;
     let request = serde_json::json!({ "id": "limits", "method": "session.status" }).to_string();
     Transport::send_text(&mut feed, &request).map_err(|error| format!("ws-fapi write: {error:?}"))?;
     Transport::flush(&mut feed)?;
+    let mut pongs = CommandPongWindow::default();
     let answer = loop {
         if std::time::Instant::now() >= deadline {
             Transport::close(&mut feed);
@@ -101,7 +102,13 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
                 }
             }
             // The socket answers pings itself (tungstenite queues the pong).
-            Some(Incoming::Ping(_)) => Transport::flush(&mut feed)?,
+            Some(Incoming::Ping(_)) => {
+                if let Err(reason) = pongs.admit() {
+                    Transport::abort(&mut feed);
+                    return Err(reason);
+                }
+                Transport::flush(&mut feed)?;
+            }
             Some(Incoming::Closed) => return Err("ws-fapi connection closed before the answer".into()),
             // Nothing waiting: a one-off deployment read, not a hot path.
             None => {

@@ -4,15 +4,60 @@
 
 本节是现行状态的唯一摘要，历史段落只记录当时事实，不构成当前实现合同。生产经济目标为完整自融资净财富的期望对数增长。当前已合并实现仍把正财富区间端点和 Funding 游标放在 `ModelState`，因此相同物理状态可能因财富位型不同而重复建行。规范生成器不含聚合叶或资源后备；`Unbuilt`/`Missing` 的续值为 `Unknown`，依赖该值的动作不可估。生产发布入口要求已核账财富。`wealth=None` 的线性分数仅供非经济统计/预测消费者使用，不得进入普通报价发布或经济排序。
 
-2026-12-11 收敛方向更新：生产价值状态应从离散 `WealthKey` 改为物理状态与连续财富坐标分离，并在真实资本/合法性、费用、Funding、终端及参考策略边界切分自适应财富插值域。资源截断应保留已知未展开转移的质量并传播有证边界值；未知规律和无有限经济界仍为 Unknown。当前实现尚未满足这两项要求，以下数值仅反映当前离散财富键实现，不代表新架构完成。非正净财富路径尚未作为扩展值纳入统一传播。
+2026-12-11 计算收尾（分支 `claude/r4-compute-closeout`，未编译、未测试，遵照维护者要求）：财富与物理状态分离为连续价值坐标。财富无关的事件律下，每个物理状态×日历游标在 2 的幂网格上放置点节点（间距为不超过 δ·w₀ 的最大 2 的幂，δ 由插值预算给出）；财富读数取包住区间的左右节点、在中点线性插值，权重非负且和为一（`WealthRead`）。证书：可用域内 W_T=w+C，|V''|≤max|1/w²−1/A²|、|V'|≤max|1/A−1/w|，A 取终端财富包络（`wealth_envelope`，覆盖全部策略段、Funding 跳、切换与平仓项，财富终结延续以实际进入财富计）；各行读数误差 Σ rate·err 扩宽奖励外包，由既有传播承载，无新求解器；不能认证的读数使该行 Missing。Funding 跳、T 处切换、决策读数共用同一读数与证书，发布表携带包络。财富单元合并、包围单元读数及其残差已删除。有限状态投影：内存拒绝不再在首个截断行停止构建，每个截断行保留自己的未展开标记（`Frontier`，含规律是否完整），只有工作预算终止构建；处置段中规律完整且出口均结束经济敞口的截断行均成为带证书的吸收边界，其余仍为 Unknown。扩展优先级按决策暴露在期内到达该行的概率上界（种子按暴露份额，行把 reach·(1−e^{−DH})·rate/D 传给后继），同一物理状态的节点一并展开。非正财富路径仍不给有限值，无有限经济界的边界保持 Unknown。
 
-已知未完成项包括财富维度分离与连续插值、有证有限状态边界传播、破产扩展值、WealthKey 状态扩张及生成元重复构建测量、真实生成元非零项、峰值内存、构建/传播时耗和实际经济机会覆盖的目标环境测量，Linux release build，以及 inline WS 竞争路径的端到端验收。当前任务遵照维护者要求不运行测试、不编译。未取得的运行数据不得以估算代替。
+2026-12-11 后修订（PR #882 评审）：撤销「资源截断行按退出估值并执行退出」。计算资源不足只保留不确定性：`Unbuilt` 行保持 Unknown，Core 不再因此停止报价或减仓（删除 `Decision::exit_boundary`、`RELEASE_EXIT_HALT`、`ReleasedPiece::exits`、`exit_basis_sha256`；SNAPSHOT 119）。处置估值保留可从任意起点求解的 `disposal_from`。
+
+已知未完成项包括有挂单的截断状态的有限边界（对数效用下无偿付下界时不存在）、破产扩展值、财富依赖事件律下的插值（当前回退为精确财富行）、解析小模型验证、真实生成元非零项、峰值内存、构建/传播时耗和实际经济机会覆盖的目标环境测量，Linux release build，以及 inline WS 竞争路径的端到端验收。当前任务遵照维护者要求不运行测试、不编译。未取得的运行数据不得以估算代替。
 
 本轮继续删除了仅对无财富状态有效的货币终端求解、旧刷新误差及候选刷新枚举、风险/资源加权打分，终端统一调用 `covered_closeout`，Funding 统一推进财富与日历游标。旧设计专属测试随被删接口移除，相关保留夹具改为财富状态，均未运行。`ReleaseSolve` 只保留真实日志消费者需要的深档分支规模。发送时刻在签名编码完成、最终窗口复验之后由传输交接记录，先持久化 Sent 再处理同轮回执。区间精确加法保持中性现金循环的财富键，WealthKey 反序列化验证正有限财富。
 
 本轮静态检查为变更 Rust 文件语法解析、旧符号与调用点核对和 `git diff --check`。这轮源码未取得编译、测试或目标环境运行结果。
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以上述「当前收敛状态」为准。以下历史段落保留当时事实，不再作为执行合同。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
+
+## 配置合同收敛（工作树，基于 `6f260e9c`）
+本工作树的版本为 STATE 216、MODEL 62、SNAPSHOT 119（发布表新增财富包络与逐段退出行；STATE 215 删除请求账本的 `maximum_reservations`/`maximum_windows`，MODEL 62 删除 `maximum_market_age_ns`，SNAPSHOT 118 删除 `ValueVector.running_risk`）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
+
+
+| 已删除 | 生产消费者与来源 |
+| --- | --- |
+| Live 授权中的 `quantity_decimals` | `mm-mkconfig.py` 从 Binance `LOT_SIZE.stepSize` 推导数量精度，写入合约规则。 |
+| `maximum_book_levels` | 每侧保留容量取自已验证快照的实际非零档数。增量仅更新连续覆盖区间，超出快照档数时丢弃最深档并同步缩窄覆盖，保护清扫只使用已知深度。 |
+| `maximum_orders` | Core 用有效 exchangeInfo 中的 `MAX_NUM_ORDERS` 约束新增订单和报价风险。缺少有效证明时停止新增订单，存量责任继续参与撤单、减仓和核账。请求保护按活动、未决和待结算订单的不同标识去重，再计入每侧一个潜在报价。 |
+| `maximum_commands` | 报价更新按 Binance 订单上限为旧单撤销和新单提交预留命令记录，再扣除实际未决命令。保护计划按活动订单生成撤单，另可处理持仓减仓，独立于普通报价命令余额。 |
+| `maximum_frame_facts` | 删除 Core 对规范事实帧的统一条数限制。恢复按 Binance 历史接口每页最多 1,000 行分批，资金费分组保持独立；WAL 按记录字节保护持久化边界。 |
+| `maximum_sources` | Core 按规范化协议来源校验 Frame，序列、水位及去重记录随首次出现的来源建立。未知私有事件使用共享来源。深度和其他公共传输独立记录心跳，恢复时从两种来源中的最高 epoch 延续。 |
+| 模型与部署配置中的 `maximum_order_lots` | Core 的普通报价候选域和发单前检查使用合约规则的 `max_quantity / lot`。候选还受资金余量与模型估值覆盖约束。模型 schema 为 61。 |
+| 模型与部署配置中的 `maximum_inventory_lots` | Core 以已核账权益、可用保证金、当前保证金分档、退出成本及可能成交的未决责任推导库存域。发布和前台共用此域，并检查发布表的库存和 gross 覆盖。 |
+| `minimum_spread_ticks` | 正价差是盘口结构条件。Core 与公开学习继续拒绝零或负价差。 |
+| `maximum_spread_ticks` | Core 与公开学习直接读取交易所价格域的最大价格并转换为 tick，沿用原生产生成器的上限公式。 |
+| `maximum_market_age_ns`（模型支持与 `public_learning.support`）、`MAXIMUM_EXECUTION_MARKET_AGE_NS`、`REFERENCE_PERIOD(S_PER_TTL)` | 按数据源有效性：Official Mark 至其最早可能交易所事件时间加连续性界 `MARK_CONTINUITY_NS`（`markPrice@1s` 两个发布周期），并受时钟证明约束；深度沿用传输健康。决策适用期为其读取的最早来源有效期（`review_ns`），延迟决策、风险意图、决策 worker、学习切面保留与 Official-Mark 接收连续性改读它。Mark 价格支持域由交易所 `min_price`/`max_price` 推导（`MarketSupport::of_limits`）。 |
+| `price_move_bps` 压力情景、`CapitalAuthorization`、`OperatingConstraints` | 偿付与处置由已核账财富、保证金分档与退出成本直接给出；`mandate.operating` 只表示 5x 逐仓单向的运营授权。 |
+| `maximum_reservations`、`maximum_windows` | 一次请求跨越的窗口数由 Binance `recvWindow` 上限 60000 ms 与该维度窗口推导；在途预约由准入时对每个可能窗口的官方容量检查约束。 |
+| `DEFAULT_QUEUE_CAPACITY`、`MAXIMUM_BATCH_RECORDS` | 入口队列按字节准入：每条记录按其实际保留字节（解码结构与堆分配，`Record::retained_bytes`）入队计费、出队退还；公共与私有流各占可用内存（Linux 实测未预留余量加回队列自身占用，否则物理内存）的一半，互不挤占；超额即识别缺口（公共重订阅、私有停止）；broker 队列由请求容量推导；每轮批处理仅受排空时间约束。 |
+| `server_uncertainty_ms`、5 分钟时钟检查、3 次失败、2 s 重试 | 每次 `/fapi/v1/time` 往返夹出偏移区间，`clock_check::calibrate` 给出不确定度（区间幅度 + 1 ms 分辨率 + 寿命内的内核最大调频 500 ppm 漂移）与证据寿命；寿命满前重测，失败在一个准入周期后重试，证据过期未替换或区间整体落在 `recvWindow` 外时锁存停机。 |
+| `maximum_pages`、`refresh_ms`、`full_refresh_ms`、`full_spacing_ms`、`commission_refresh_ms` | 加载时推导（`derive_recovery_cadence`）：轻刷新取健康期内最长可续期周期；完整核账在 `full_valid_ms − health_ttl_ms` 到期，事件提前触发；最短间隔为通过全部请求预算检查的最短周期（二分）；佣金按完整核账证据有效期重读。历史分页读到完成，每页经预算准入，周期受 `maximum_cycle_ms` 约束。 |
+| `timeout_ms`、`ping_interval_ms`、`silence_timeout_ms`、`reconnects` | 加载时推导（`derive_network_timing`）：超时 = 准入上界；轻刷新与 ping 共享健康余量 S，取使官方预算占用最小的分割 `p = S√b/(√a+√b)`，并低于核账周期、行情健康与 Binance 一分钟 ping 上限，且须装入消息窗口；静默 = ping + 超时；重连不计次，每次连接经官方连接额度准入。 |
+| `ValueVector.running_risk` | 价值是终端财富效用，不另设运行风险分量或系数；BBO 跳变仍须两侧经济 BBO 可识别。 |
+| `public_learning.execution_latency_seconds` | 公开拟合的衰减下限取实测接收时钟分辨率。 |
+| `learning_import` 和两个导入 CLI 参数 | 新实例从自己的账本形成学习状态。同实例保留现有检查点与 WAL 恢复入口。 |
+| `mm-mkpolicy.py --from-config` | 账户负责人提供新实例的显式 Live 授权，配置生成器及 Rust 继续校验。 |
+| 固定退避倍增次数 | 请求账本按实际节流次数倍增，使用现有冷却上限进行饱和截断。启动恢复与正常记账共用窗口计算。 |
+
+已将 WAL 批提交默认值统一到 Core。配置生成器从目标目录磁盘派生 WAL 预算，Rust 拒绝缺少该值的配置并按运行时可用空间复核。已删除 `execution.recovery.retained_since_ms`，核账起点仍受账户起始边界与账本水位约束，并校验 Binance 历史保留窗口。
+
+轻量刷新和完整核账按现行生产调度共同使用，配置缺少 `execution.recovery.light` 会被拒绝。
+
+Binance USDⓈ-M 官方文档分别规定行情连接每秒最多 10 条入站消息，命令 WebSocket API 的 ping/pong 每秒最多 5 条。命令握手消耗 5 IP 权重，订单计数按 UID 与 REST 共享，IP 权重池按官方重叠规则计账。生成配置的 `ws-connect-local`（300 次/5 分钟）与 `ws-message-local`（10 条/秒，覆盖全部连接，是按连接规则的保守聚合）取官方值。Broker 的消息窗口由同一进程的流 worker 共享。行情流现按连接滚动计数 ping/pong，并为响应服务端 ping 保留一个额度。命令连接和部署只读探测分别按官方 5 条/秒检查自动 pong，超限关闭底层 TCP，交易命令的未决责任沿用既有 Unknown 处理。两个本地窗口仍生效。 [行情流协议](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Connect) · [命令 WebSocket API 限流](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits)
+
+深度簿有效期来自本路连接、快照和增量连续性。普通报价与模型恢复核对原生 Mark 的事件时间、接收时间及官方时钟证明，Mark 有效期按其发布连续性界。Funding 预测绑定同一 Mark 更新，额外受其结算窗口限制。
+
+减仓拒绝目前按回执区分账户限制、可能的执行未知和需要核账的确定拒绝。Binance `-2022`、`-2024`、`-4118` 的确定减仓拒绝在同一持久回执事务内使持仓确认失效。继续减仓须有在拒绝之后启动并成功完成的完整核账。同一持仓下，同一减仓动作在拒绝之后启动的完整核账成功后再次被明确拒绝时锁存撤单保护。持仓改变时按新事实重新计算。重试受完整核账的准入与退避、交易所请求额度和未决命令约束。
+
+审计修正（PR #882 评审）：准入上限按 网络 + 决策（5 ms SLO）+ 落盘/交接（100 ms）拆分，网络超时 = 余量，前台决策预算即决策份额，无正预算不启动搜索；入口队列按记录实际保留字节准入，公共/私有各占一半可用内存；资源截断行不再按退出估值或执行退出（保持 Unknown）；财富插值仅在同一相容单元内认证（同一物理状态与 Funding 游标、同为续行或同为退出边界、两端终端财富严格为正），否则切分为 Unknown；经济价格代理下的非正财富只判 Unknown，不再标记为已证破产（删除 `RowStatus::Ruin`）。已证破产按类型化价值处理（`economic_value`：Bounded/Extended/Ruin/Unknown）：结算层证书来自处置终端的整笔平仓净财富非正，经正速率转移（其余分支均有上界时）向前驱、切换与各段传播；候选读到破产行即被排除，Keep 为破产时选取有证有限下界最大的计划（`BaselineCertifiedRuin`），无则 Unknown。
+
+误差预算按实际产生的误差来源分配（`ErrorBudget`，只收紧主导来源）。仍保留的配置：`health_ttl_ms`（行情与账户）、`maximum_cycle_ms`、`maximum_admission_ms`、`lease_ms`、`full_valid_ms`、`countdown_ms`、`delivery_budget_ms`、`model_lifecycle.recovery.cancel_ttl_ns`、`MAXIMUM_DRAIN`（50 ms）与流失败退避（250 ms 倍增至 10 s）；它们是授权/安全时限或尚未推导的调度常数，见 PR #882 的缺口说明。`cargo check --workspace --all-targets --locked` 无警告；`cargo test` 的失败项与基线对照见 PR #882；尚无 Linux release 构建或现场测量。
 
 ## 规范收敛（2026-12-10，分支 `claude/r4-canonical-convergence`，基于 main `d856aa10`，合并 `codex/r4-dynamic-equity` `f873132b`）
 本节取代下面「最终收尾」中关于聚合后备、残差细化与数量断点的条目。验证只有编译：按维护者指示未运行任何测试。
@@ -34,7 +79,6 @@
 - `1382a24a` 拆分 `statistical_confidence`：模型选择（公共 Hawkes 试用对 Poisson 约化、Official-Mark 条件价格响应对零预测）用前瞻得分的符号；再估/重发布（Hawkes Wald 距离、触价律、公共服务层、Official-Mark 偏离、队列过滤资源参考）用 `statistics::departure_identified`（DerSimonian–Laird 矩估计：标准化偏离平方和超过自由度）；未观测前史当时用确定性平稳期望作界（`StationarySubcriticalHawkesExpectation`，语义错误，已由 `0f44f415` 改为条件均值初始化）。`chi_squared_quantile`、`comparison_bound`、`PublicLearning.statistical_confidence` 删除，mkconfig 拒绝旧字段。注：提交说明写的 model schema 56 有误，实际为 55。验证：macOS 构建通过；mm-core `statistics/service/response` 过滤测试 9 过 1 败（`moments::the_tilt_response_is_the_derivative_of_the_tilted_chain`，未调查是否为既有失败）。
 - `b5a85646` 发布求解终止：剖析（release 构建，`engine_rig` 正双侧机会测试）发现 `build_rows` 让一个叶在「已建行」与 Missing 之间无限交替直到发布期限；Missing 在一次构建内吸收，`band_rows` 在冻结不再增加点时停止；穿越盘口的触价位移标记按不可能事件条件化。验证：release `engine_rig::` 7 过 8 败——6 个仍为 `publication deadline`（剩余耗时来源未定位），1 个 `health cannot bypass complete account reconciliation`，1 个其他；**正双侧机会 → Desired/Attempt 尚未在真实决策链上证明**。
 - `a35a57fd` 线程放置：按目标机允许 CPU、`/sys` 物理核/SMT 拓扑与 `/proc/interrupts` 决定是否给事件线程独占物理核（≥2 个完整物理核才绑，选中断最少者，兄弟线程空置，其余线程在其余 CPU），源码不指定 CPU 号；状态 `learning.background.placement`。已核实后台阻塞等待（`wait_for_slot`、`wait_for_replay`）只在学习/观察线程上。未编译、未测试。
-- `6c42f5ce` 一次性兼容学习证据导入（`learning_import`、`evidence_import`）：同标的前提；按块语义（公共律/执行/授权相关）、策略与执行协议身份、块内是否引用前任账本记录（非零序号/链哈希）、本构建类型能否解码、时间先后判断；导入记录随统计保存防止重复计数；mkconfig 沿用前任时钟原点。未编译、未测试。
 - `bd431ad2` FIFO 资源拒绝率 = 拒绝 ÷ 过滤评估（`queue_filter_evaluations`、`queue_filter_refusal_rate`）。未在目标机测量，因此未实现任何状态合并或近似（收尾 §9 要求先有实测瓶颈）。未编译、未测试。
 - `98268775`：`STATE_VERSION` 198→199（合约、健康与 Mark 门的持久格式已变）；R3 节号注释改指现行规范；本状态页初版。
 - `6dd2c6b2` select 精确数量断点对逐 lot 穷举的三个对照测试（内部最优、最大尺寸边界、截断搜索保留已估正计划）。未运行。

@@ -165,10 +165,10 @@ impl FeedHealth {
 }
 
 /// Book, trade and reference feeds from committed public facts, with the
-/// public connection proven alive at `transport_ns`.
+/// depth connection proven alive at `depth_transport_ns`.
 pub fn public(
     state: &crate::engine::State,
-    transport_ns: u64,
+    depth_transport_ns: u64,
     ttl_ns: u64,
     now_ns: u64,
 ) -> crate::Result<(FeedHealth, FeedHealth, FeedHealth)> {
@@ -184,7 +184,7 @@ pub fn public(
         // A valid book stays current while the connection that carries it is
         // proven alive: a quiet market is not a stale book.
         received(
-            Some(state.book.receive_ns.max(transport_ns)),
+            Some(state.book.receive_ns.max(depth_transport_ns)),
             None,
             ttl_ns,
             now_ns,
@@ -241,15 +241,17 @@ pub fn model(state: &crate::engine::State, ttl_ns: u64, now_ns: u64) -> crate::R
     )
 }
 
-/// The kernel's refresh after a frame from the public connection received at
-/// `transport_ns`: public feeds, account and model are derived from committed
+/// The kernel's refresh after a frame from a public connection:
+/// only the depth route renews book transport evidence. Public feeds,
+/// account and model are derived from committed
 /// facts exactly as the session derives them; the private feed, which rests
 /// on session transport state, keeps its evidence and is re-judged at
 /// `now_ns`. None leaves health as it is (none yet, or a derivation error);
 /// the session logs `HealthSystem` whenever its own derivation differs.
 pub fn after_public_frame(
     state: &crate::engine::State,
-    transport_ns: u64,
+    source: &str,
+    receive_ns: u64,
     now_ns: u64,
 ) -> Option<SystemHealth> {
     let previous = state.system_health.as_ref()?;
@@ -258,7 +260,15 @@ pub fn after_public_frame(
         .safety_policy
         .health_ttl_ms
         .checked_mul(1_000_000)?;
-    let (book, trade, reference) = public(state, transport_ns, ttl, now_ns).ok()?;
+    use crate::input::PublicStream;
+    let depth_transport_ns = if source == PublicStream::DepthDelta.source()
+        || source == PublicStream::BookTicker.source()
+    {
+        receive_ns
+    } else {
+        previous.book.last_receive_ns.unwrap_or(0)
+    };
+    let (book, trade, reference) = public(state, depth_transport_ns, ttl, now_ns).ok()?;
     Some(SystemHealth {
         book,
         trade,

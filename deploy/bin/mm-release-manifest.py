@@ -16,7 +16,7 @@ REQUIRED = {
     *("bin/" + name for name in (
         "mm-real-run",
         "mm-real-stop", "mm-watchdog-run", "mm-watchdog-stop",
-        "mm-mkconfig.py", "mm-mkpolicy.py", "mm-report.py", "mm-preflight.sh",
+        "mm-mkconfig.py", "mm-report.py", "mm-preflight.sh",
         "mm-release-manifest.py", "mm-release-install.sh",
     )),
     *("systemd/" + name for name in (

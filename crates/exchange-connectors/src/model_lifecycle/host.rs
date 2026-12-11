@@ -176,7 +176,8 @@ fn identity(config: &ConfigFile) -> Result<String> {
 
 impl Learning {
     fn new(config: Arc<ConfigFile>) -> Result<Self> {
-        let spec = config.public_learning.as_ref().ok_or("learning requires the public policy")?.spec()?;
+        let spec = config.public_learning.as_ref().ok_or("learning requires the public policy")?
+            .spec(&config.core.contract.limits)?;
         Ok(Self {
             config,
             spec,
@@ -459,45 +460,6 @@ impl Formed {
     }
 }
 
-/// The bound on a predecessor's configuration file read for an import.
-const IMPORT_CONFIG_BYTES: usize = 1 << 24;
-
-/// The predecessor's compatible evidence (`evidence_import`): statistics
-/// selected block by block, with nothing bound to a cut of this ledger.
-fn import_offered(config: &ConfigFile) -> Result<Option<(LearnerState, PublicState)>> {
-    let Some(offer) = &config.learning_import else { return Ok(None) };
-    let source = crate::daemon::load(&offer.source_config, IMPORT_CONFIG_BYTES)?;
-    let source_identity = identity(&source)?;
-    if source_identity == identity(config)? {
-        return Err("the offered checkpoint is this instance's own: it is continued, never imported".into());
-    }
-    let (schema, binding, progress, sha256) =
-        super::evidence_checkpoint::read_foreign(&offer.source_checkpoint)?;
-    if binding != source_identity {
-        return Err("the offered checkpoint is not the offered predecessor configuration's".into());
-    }
-    let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
-    let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
-    let source_policy = source.model_lifecycle.as_ref().ok_or("the predecessor had no model lifecycle")?;
-    let source_public = source.public_learning.as_ref().ok_or("the predecessor had no public learning")?;
-    use mm_core::joint::controller::fingerprint;
-    let facts = super::evidence_import::Compatibility {
-        same_instrument: fingerprint(&source.binding.contract.identity)? == fingerprint(&config.binding.contract.identity)?,
-        same_public_policy: public_learner::identity(source_public, &config.binding)?
-            == public_learner::identity(public, &config.binding)?,
-        same_lifecycle_policy: super::learner::identity(source_policy, &config.binding)?
-            == super::learner::identity(policy, &config.binding)?,
-        same_execution_protocol: fingerprint(&source.execution)? == fingerprint(&config.execution)?,
-    };
-    let selected = super::evidence_import::select::<LearnerState, PublicState>(
-        &facts, source_identity, schema, sha256, progress,
-    )?;
-    let (mut control, mut public_state) = (selected.control, selected.public);
-    control.adopt_import(selected.record);
-    public_state.adopt_import()?;
-    Ok(Some((control, public_state)))
-}
-
 fn read_saved(config: &ConfigFile) -> Result<Option<Saved>> {
     super::evidence_checkpoint::read_state::<Saved>(
         &crate::daemon::state_dir(config), CHECKPOINT, &identity(config)?, CHECKPOINT_PREFIX,
@@ -710,47 +672,16 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
             }
         }
     }
-    let mut lost = refusals.join("; ");
+    let lost = refusals.join("; ");
     let mut learning = Learning::new(Arc::clone(config))?;
-    // A new ledger's first formation, observed from its first record, with
-    // no own checkpoint ever: the predecessor's evidence is offered once.
-    let first_formation = !reclaimed && refusals.len() == 1 && refusals[0] == "no learning checkpoint";
-    let mut pending_import = None;
-    if first_formation && config.learning_import.is_some() {
-        match import_offered(config) {
-            Ok(selected) => pending_import = selected,
-            Err(reason) => lost = format!("{lost}; learning import refused: {reason}"),
-        }
-    }
-    let mut import_note = None;
     let mut position = None;
     let rebuilt = Engine::inspect_history_through_bookmarks(
         &config.core_wal, config.maximum_record_bytes, head.0, Some(head.1), &mut position, Some(&DECODED_EVENTS),
         |_| true,
         |sequence, hash, _, before, event, after| {
-            if let Some((control, public)) = pending_import.take() {
-                // Time: no observation may be in both ledgers.
-                if before.clock_ns > public.last_receive_ns() {
-                    learning.control = control;
-                    learning.public = public;
-                    learning.control.close_import(before)?;
-                    import_note = learning.control.imported().map(|record| format!(
-                        "imported from {} at its record {}: {:?}; dropped {:?}",
-                        record.source_identity, record.source_sequence, record.imported, record.dropped,
-                    ));
-                } else {
-                    import_note = Some(format!(
-                        "learning import refused: the predecessor's last receipt {} is not before this ledger's first record {}",
-                        public.last_receive_ns(), before.clock_ns,
-                    ));
-                }
-            }
             learning.observe_record(sequence, hash, before, event, after)
         },
     );
-    if let Some(note) = import_note {
-        lost = format!("{lost}; {note}");
-    }
     match rebuilt {
         Ok(state) => {
             learning.recovery.wal_sequence = Some(head.0);
@@ -852,7 +783,7 @@ impl Dependencies {
             touch_due,
             queue_filter_budget_due: (state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
                 && pending.is_none_or(|publication| publication.model.queue_filter_budget.is_none())
-                && super::resource_pressure::memory_for_queue_filter().is_some()
+                && super::resource_pressure::unreserved_memory_headroom().is_some()
                 && super::resource_pressure::queue_filter_share_ns(crate::runlog::apply_besides_queue_filter_p99_ns()).is_some())
                 .then(|| (super::resource_pressure::queue_filter_probes() == 0)
                     .then(|| state.last_public_trade.as_ref().map(|trade| trade.receive_ns)).flatten()),
@@ -919,10 +850,10 @@ impl Reference {
         }
         let now_ns = state.clock_ns;
         release.and_then(|release| Some((release, release.snapshot.as_deref()?)))
-            .filter(|(release, snapshot)| {
+            .filter(|(_, snapshot)| {
                 state.control.as_deref().is_none_or(|control| control != *snapshot)
                     && state.check_control_publication_order(snapshot, now_ns).is_ok()
-                    && state.check_control_applicability(&release.model, snapshot, now_ns).is_ok()
+                    && state.check_control_applicability(snapshot, now_ns).is_ok()
             })
             .map_or(installed, |(_, snapshot)| Self::of(snapshot, state))
     }

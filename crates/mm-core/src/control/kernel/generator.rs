@@ -32,8 +32,6 @@ use crate::Result;
 use crate::control::inventory::{SolverWork, reserve_solver_items};
 use crate::control::interval::Interval;
 use crate::control::reward::{CAPITAL_SECONDS, EconomicPrice, REQUESTS, ValueVector};
-#[cfg(test)]
-use crate::control::reward::OperatingConstraints;
 use crate::joint::control::OrderKey;
 use std::collections::BTreeMap;
 
@@ -511,10 +509,6 @@ pub(crate) trait ReactivePolicy {
         false
     }
 
-    fn reuse_wealth_domains(&self) -> bool {
-        false
-    }
-
     fn continuation_state(&self, state: ModelState) -> ModelState {
         state
     }
@@ -616,26 +610,241 @@ pub(crate) struct Node {
     pub exposure: f64,
 }
 
-/// The canonical representation: value coordinates are indexed within
-/// each physical state. Physical states are identified exactly after
-/// generation renaming (`canonical_generations`) with the anchors the
-/// generator compares from outside the state (a counting extension's
-/// target generations, `identity_anchors`), so renamed states with the
-/// same transitions, rewards, observations and counts are one row and a
+/// The canonical representation. Rows are indexed within each physical
+/// state and calendar phase by their wealth coordinate. Physical states
+/// are identified exactly after generation renaming
+/// (`canonical_generations`) with the anchors the generator compares from
+/// outside the state (a counting extension's target generations,
+/// `identity_anchors`), so renamed states with the same transitions,
+/// rewards, observations and counts share one physical identity and a
 /// counted target keeps its identity.
+///
+/// With wealth interpolation (`interpolate_wealth`) a physical state's
+/// value V(t, z, w) is a continuous function of wealth represented by
+/// point nodes on a lattice of that state's own spacing h (a power of two,
+/// so every node k·h is exact): a wealth read between nodes is the linear
+/// interpolant with nonnegative weights summing to one (`WealthRead`),
+/// certified by the terminal wealth envelope (`wealth_read_error`). The
+/// physical event law and successors are computed once per physical
+/// state and shared by its nodes; a node's row differs only in its log
+/// reward and the wealth coordinate it reads its successors at.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Representatives {
     pub nodes: Vec<Node>,
     by_physical: BTreeMap<PhysicalState, BTreeMap<ValueCoordinate, usize>>,
     anchors: Vec<OrderKey>,
-    pub(crate) reuse_funding_domains: bool,
-    wealth_cell_log_width: Option<f64>,
+    /// Relative lattice spacing δ of interpolated wealth nodes. None: every
+    /// wealth enclosure is its own exact row.
+    wealth_spacing: Option<f64>,
+    /// Node spacing of each interpolated physical state and calendar phase,
+    /// fixed at its first node: the largest power of two ≤ δ·w₀.
+    lattice: BTreeMap<(PhysicalState, usize), f64>,
+    /// Seconds of the horizon the rows serve, for the expansion priority
+    /// (`build_rows`). None: the embedded chain's reach, undamped.
+    pub(crate) expansion_horizon: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ValueCoordinate {
     funding_cursor: usize,
     wealth: Option<WealthKey>,
+}
+
+/// A value read at a wealth enclosure `wealth` of a physical state and
+/// calendar phase: V(w) for w in the enclosure is read as the linear
+/// interpolant between the nodes `left` ≤ wealth.lower and `right` ≥
+/// wealth.upper at the enclosure's midpoint, with weight `weight` on
+/// `right` (nonnegative, the weights sum to one). An exact read has
+/// `left == right` and weight 0. Its error is `wealth_read_error`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WealthRead {
+    pub left: usize,
+    pub right: usize,
+    pub weight: f64,
+    pub wealth: Interval,
+    /// The read is the row's own state (no interpolation, no enclosure
+    /// error): exact rows and wealth-final continuations.
+    pub exact: bool,
+}
+
+impl WealthRead {
+    fn exact(row: usize, wealth: Interval) -> Self {
+        Self { left: row, right: row, weight: 0.0, wealth, exact: true }
+    }
+
+    /// The rows read with their nonnegative weights.
+    pub(crate) fn targets(&self) -> impl Iterator<Item = (usize, f64)> {
+        let left = (self.left, if self.left == self.right { 1.0 } else { 1.0 - self.weight });
+        let right = (self.left != self.right && self.weight > 0.0).then_some((self.right, self.weight));
+        std::iter::once(left).filter(|(_, weight)| *weight > 0.0).chain(right)
+    }
+}
+
+/// The interpolation and enclosure error of reading the exact value
+/// V(w) = E[ln W_T] − ln w of a physical state, at any w in the enclosure
+/// [at − half, at + half] ⊂ [wl, wr], by the linear interpolant at `at`
+/// between its nodes wl ≤ wr.
+///
+/// Certificate. Inside the domain where the values are available the
+/// dynamics do not depend on wealth: the event law reads the physical
+/// state alone, rewards telescope to ln(W_T / w), every reaction's
+/// capital is certified on the path's own wealth and certification is
+/// monotone in wealth, and the chain from the node wl that always takes
+/// the lower interpolation node stays at or below the exact wealth of any
+/// path started at w ≥ wl (so its availability certifies the exact path's
+/// capital and solvency). On such a path W_T = w + C with C independent of
+/// w, so
+///   V''(w) = E[1/w² − 1/A²],   V'(w) = E[1/A − 1/w],   A = W_T,
+/// with A in the terminal wealth envelope [low, high] of the paths started
+/// in [wl, wr]: low ≤ the envelope of wl (chains below), high ≥ that of wr.
+/// f(w, A) = 1/w² − 1/A² decreases in w and increases in A, so
+/// sup|V''| ≤ max(|f(wl, high)|, |f(wr, low)|), and likewise
+/// sup|V'| ≤ max(|1/high − 1/wl|, |1/low − 1/wr|). The linear interpolant
+/// at `at` is within (at − wl)(wr − at)/2 · sup|V''| of V(at), and V moves
+/// by at most half · sup|V'| over the enclosure. Outward-rounded.
+///
+/// Premises this rests on, each held by the code it names; a change that
+/// breaks one must make the read Unknown, not keep this bound:
+/// - Wealth never selects an action. `ReactivePolicy::react` reads an
+///   `Observable`, which has no wealth axis; the reference and disposal
+///   policies react identically at every wealth of a bracket.
+/// - Wealth-dependent legality is availability only. The margin and fee
+///   check (`value_successor`) refuses a reaction whose required capital
+///   exceeds the successor's equity by making the row Unknown, never by
+///   substituting another reaction; the check is monotone (if it passes
+///   at a wealth it passes at every larger one), so the left chain's
+///   availability certifies every exact path above it.
+/// - Cash changes are physical. Event cash, fees, Funding amounts
+///   (`funding_jump_for_representatives`) and the closeout change
+///   (`terminal::covered_closeout`) read the physical path, not wealth.
+/// - The envelope covers real paths: `wealth_envelope` takes the min and
+///   max over both targets of every read, so it brackets w + C for every
+///   w in [wl, wr], not only the node chains.
+/// - Nonpositive wealth is never interpolated: a ruin row is not
+///   available, and `low > 0` is required here.
+pub(crate) fn wealth_read_error(wl: f64, wr: f64, at: f64, half: f64, low: f64, high: f64) -> Result<f64> {
+    if !(wl.is_finite() && wr.is_finite() && at.is_finite() && half.is_finite() && half >= 0.0)
+        || !(wl > 0.0 && wl <= at - half && at + half <= wr)
+    {
+        return Err("invalid wealth read".into());
+    }
+    if !(low.is_finite() && high.is_finite() && low > 0.0 && low <= high) {
+        return Err("Unknown: the terminal wealth envelope is not strictly positive".into());
+    }
+    let inverse_square = |value: f64| Interval::point(1.0).div_positive(Interval::point(value).mul(Interval::point(value))?);
+    let inverse = |value: f64| Interval::point(1.0).div_positive(Interval::point(value));
+    let curvature = inverse_square(wl)?.sub(inverse_square(high)?)?
+        .hull(inverse_square(wr)?.sub(inverse_square(low)?)?);
+    let slope = inverse(high)?.sub(inverse(wl)?)?.hull(inverse(low)?.sub(inverse(wr)?)?);
+    let magnitude = |value: Interval| value.lower.abs().max(value.upper.abs());
+    let mut error = Interval::point(0.0);
+    if wl < wr {
+        let product = Interval::point(at).sub(Interval::point(wl))?.mul(Interval::point(wr).sub(Interval::point(at))?)?;
+        error = product.scale(0.5)?.mul(Interval::point(magnitude(curvature)))?;
+    }
+    if half > 0.0 {
+        error = error.add(Interval::point(half).mul(Interval::point(magnitude(slope)))?)?;
+    }
+    error.validate()?;
+    Ok(error.upper.max(0.0))
+}
+
+/// The terminal wealth envelope of every row (`wealth_read_error`):
+/// [min, max] over the rows m reachable from n (n included) of m's own
+/// terminal wealth range `terms[m]` — the wealth of the paths that end at
+/// m: its terminal at the horizon's end, the wealth-final continuations it
+/// enters (`RowRead::entry`), a certified boundary's range. `successors(n)`
+/// lists n's successor rows over every policy band and calendar jump of
+/// the horizon (a superset of the paths of any one segment); edges into
+/// wealth-final rows are left out, their wealth ending at the entry. A row
+/// reaching no term has none. Each row is assigned once per bound by
+/// sweeping the terms in order and assigning, backward over unassigned
+/// predecessors, the first term each row reaches: O(n log n + edges).
+pub(crate) fn wealth_envelope(
+    terms: &[Option<Interval>], successors: &dyn Fn(usize, &mut dyn FnMut(usize)), work: &mut dyn SolverWork,
+) -> Result<Vec<Option<Interval>>> {
+    let n = terms.len();
+    let mut start = vec![0usize; n + 1];
+    let mut edges = 0usize;
+    for i in 0..n {
+        successors(i, &mut |j| {
+            if j < n {
+                start[j + 1] += 1;
+                edges += 1;
+            }
+        });
+    }
+    work.reserve(edges.saturating_add(4 * n).saturating_mul(std::mem::size_of::<usize>()))?;
+    work.charge(n.saturating_add(edges.saturating_mul(2)))?;
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut next = start[..n].to_vec();
+    let mut predecessors = vec![0usize; edges];
+    for i in 0..n {
+        successors(i, &mut |j| {
+            if j < n {
+                predecessors[next[j]] = i;
+                next[j] += 1;
+            }
+        });
+    }
+    let mut order: Vec<usize> = (0..n).filter(|&i| terms[i].is_some()).collect();
+    work.charge(order.len().saturating_mul(usize::BITS as usize))?;
+    let assign = |order: &[usize], bound: &dyn Fn(Interval) -> f64| -> Vec<Option<f64>> {
+        let mut out = vec![None; n];
+        let mut stack = Vec::new();
+        for &m in order {
+            if out[m].is_some() {
+                continue;
+            }
+            let value = bound(terms[m].expect("ordered terms are present"));
+            out[m] = Some(value);
+            stack.push(m);
+            while let Some(j) = stack.pop() {
+                for &i in &predecessors[start[j]..start[j + 1]] {
+                    if out[i].is_none() {
+                        out[i] = Some(value);
+                        stack.push(i);
+                    }
+                }
+            }
+        }
+        out
+    };
+    order.sort_by(|&a, &b| terms[a].expect("present").lower.total_cmp(&terms[b].expect("present").lower));
+    let low = assign(&order, &|term| term.lower);
+    order.sort_by(|&a, &b| terms[b].expect("present").upper.total_cmp(&terms[a].expect("present").upper));
+    let high = assign(&order, &|term| term.upper);
+    Ok(low.into_iter().zip(high).map(|(low, high)| match (low, high) {
+        (Some(lower), Some(upper)) if lower <= upper => Some(Interval { lower, upper }),
+        _ => None,
+    }).collect())
+}
+
+/// The error of `read` (`wealth_read_error`) on rows whose node wealth is
+/// `wealth_of(row)` (a point) and whose terminal wealth envelope is
+/// `envelope`. None: not certified (a node or envelope missing, or the
+/// envelope not strictly positive).
+pub(crate) fn read_error(
+    read: &WealthRead, wealth_of: &dyn Fn(usize) -> Option<Interval>, envelope: &dyn Fn(usize) -> Option<Interval>,
+) -> Result<Option<f64>> {
+    if read.exact {
+        return Ok(Some(0.0));
+    }
+    let (Some(left), Some(right)) = (wealth_of(read.left), wealth_of(read.right)) else { return Ok(None) };
+    let (Some(low), Some(high)) = (envelope(read.left), envelope(read.right)) else { return Ok(None) };
+    if left.lower != left.upper || right.lower != right.upper {
+        return Ok(None);
+    }
+    let at = read.wealth.midpoint();
+    let half = Interval::point(read.wealth.upper).sub(Interval::point(at))?.upper
+        .max(Interval::point(at).sub(Interval::point(read.wealth.lower))?.upper);
+    match wealth_read_error(left.lower, right.lower, at, half, low.lower, high.upper) {
+        Ok(error) => Ok(Some(error)),
+        Err(reason) if reason.starts_with("Unknown") => Ok(None),
+        Err(reason) => Err(reason),
+    }
 }
 
 impl Representatives {
@@ -645,125 +854,145 @@ impl Representatives {
         Self { anchors: identity_anchors(Some(counting)), ..Self::default() }
     }
 
+    /// Represent wealth by interpolation nodes of relative spacing
+    /// `spacing` (`Representatives` doc). Only for a wealth-independent
+    /// physical law and a policy whose reactions do not read wealth.
+    pub(crate) fn interpolate_wealth(&mut self, spacing: f64) -> Result<()> {
+        if !(spacing.is_finite() && spacing > 0.0 && spacing < 1.0) {
+            return Err("invalid wealth interpolation spacing".into());
+        }
+        if !self.nodes.is_empty() {
+            return Err("wealth interpolation must be chosen before any row".into());
+        }
+        self.wealth_spacing = Some(spacing);
+        Ok(())
+    }
+
+    pub(crate) fn interpolates_wealth(&self) -> bool {
+        self.wealth_spacing.is_some()
+    }
+
     fn coordinates(&self, state: &ModelState) -> (PhysicalState, ValueCoordinate) {
         let physical = state.physical_state(&self.anchors);
         let value = ValueCoordinate { funding_cursor: state.funding_cursor, wealth: state.wealth };
         (physical, value)
     }
 
-    /// The row of `state`, if it is one.
+    /// The row of `state` exactly, if it is one.
     pub(crate) fn index(&self, state: &ModelState) -> Option<usize> {
         let (physical, value) = self.coordinates(state);
         self.by_physical.get(&physical)?.get(&value).copied()
     }
 
-    pub(crate) fn enclosing_index(&self, state: &ModelState) -> Option<usize> {
+    /// The lattice spacing a physical state and phase would use for a
+    /// first node near `wealth`: the largest power of two ≤ δ·wealth.
+    fn spacing_for(&self, physical: PhysicalState, funding_cursor: usize, wealth: f64) -> Option<f64> {
+        let relative = self.wealth_spacing?;
+        if let Some(&spacing) = self.lattice.get(&(physical, funding_cursor)) {
+            return Some(spacing);
+        }
+        let target = relative * wealth;
+        if !(target.is_finite() && target > 0.0) {
+            return None;
+        }
+        Some(2.0_f64.powi(target.log2().floor() as i32))
+    }
+
+    /// The lattice nodes bracketing `wealth`, or None when the read is a
+    /// node of its own (an exact point on the lattice, or a wealth below
+    /// one spacing, which keeps its own exact row).
+    fn bracket(spacing: f64, wealth: Interval) -> Option<(f64, f64)> {
+        let low = (wealth.lower / spacing).floor();
+        let high = (wealth.upper / spacing).ceil();
+        if !(low.is_finite() && high.is_finite()) || low < 1.0 || high >= 2.0_f64.powi(52) {
+            return None;
+        }
+        let (left, right) = (low * spacing, high * spacing);
+        if left == right {
+            return None;
+        }
+        Some((left, right))
+    }
+
+    fn node_state(state: &ModelState, wealth: f64) -> Result<ModelState> {
+        Ok(ModelState { wealth: Some(WealthKey::new(Interval::point(wealth))?), ..*state })
+    }
+
+    /// The read of `state`'s value with every row it needs present, if
+    /// they are. `exact`: the state is read as its own row (a wealth-final
+    /// continuation, whose value does not depend on wealth).
+    pub(crate) fn lookup(&self, state: &ModelState, exact: bool) -> Option<WealthRead> {
+        let wealth = state.wealth.map(WealthKey::interval);
+        let exact_read = |row| WealthRead::exact(row, wealth.unwrap_or(Interval::point(0.0)));
+        let (Some(wealth), false) = (wealth, exact) else { return self.index(state).map(exact_read) };
         let (physical, value) = self.coordinates(state);
-        let wealth = value.wealth?.interval();
-        let first = ValueCoordinate { wealth: None, ..value };
-        self.by_physical.get(&physical)?.range(first..)
-            .take_while(|(coordinate, _)| coordinate.funding_cursor == value.funding_cursor)
-            .filter_map(|(coordinate, &row)| Some((coordinate.wealth?.interval(), row)))
-            .filter(|(domain, _)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
-            .min_by(|(a, _), (b, _)| a.width().total_cmp(&b.width()))
-            .map(|(_, row)| row)
+        let Some(spacing) = self.spacing_for(physical, value.funding_cursor, wealth.midpoint()) else {
+            return self.index(state).map(exact_read);
+        };
+        if wealth.lower == wealth.upper && (wealth.lower / spacing).fract() == 0.0 && wealth.lower >= spacing {
+            return self.index(state).map(exact_read);
+        }
+        let Some((left, right)) = Self::bracket(spacing, wealth) else { return self.index(state).map(exact_read) };
+        let left_row = self.index(&Self::node_state(state, left).ok()?)?;
+        let right_row = self.index(&Self::node_state(state, right).ok()?)?;
+        let weight = (wealth.midpoint() - left) / (right - left);
+        if !(weight.is_finite() && (0.0..=1.0).contains(&weight)) {
+            return None;
+        }
+        Some(WealthRead { left: left_row, right: right_row, weight, wealth, exact: false })
     }
 
-    pub(crate) fn wealth_value_residual(
-        &self, state: &ModelState, values: &[f64], available: &[bool], reference: f64,
-    ) -> Result<Option<f64>> {
-        if values.len() != available.len() {
-            return Err("wealth value and availability vectors have different lengths".into());
+    /// `lookup`, registering the rows it needs: admitted against the
+    /// resources first (both nodes of a bracket together), so a refusal
+    /// leaves the representation unchanged.
+    pub(crate) fn admit_read(
+        &mut self, state: &ModelState, exact: bool, admission: Option<(&mut dyn SolverWork, bool)>,
+    ) -> Result<WealthRead> {
+        if let Some(read) = self.lookup(state, exact) {
+            return Ok(read);
         }
-        let Some(query) = state.wealth.map(|wealth| wealth.interval()) else { return Ok(Some(0.0)) };
-        let (physical, coordinate) = self.coordinates(state);
-        let Some(domains) = self.by_physical.get(&physical) else { return Ok(None) };
-        let first = ValueCoordinate { wealth: None, ..coordinate };
-        let mut residual = 0.0_f64;
-        let mut covered = query.lower;
-        for (&value_coordinate, &row) in domains.range(first..)
-            .take_while(|(value_coordinate, _)| value_coordinate.funding_cursor == coordinate.funding_cursor)
-        {
-            let Some(domain) = value_coordinate.wealth.map(|wealth| wealth.interval()) else { continue };
-            if domain.lower > query.upper { break; }
-            if domain.upper < query.lower { continue; }
-            // A distant cell must not certify a gap in the queried wealth
-            // domain. `covered` is the end of the contiguous union starting
-            // at query.lower, not the largest endpoint seen so far.
-            if domain.lower > covered {
-                return Ok(None);
+        let wealth = state.wealth.map(WealthKey::interval);
+        let (physical, value) = self.coordinates(state);
+        let spacing = wealth.filter(|_| !exact)
+            .and_then(|wealth| self.spacing_for(physical, value.funding_cursor, wealth.midpoint()).map(|spacing| (spacing, wealth)));
+        let bracket = spacing.and_then(|(spacing, wealth)| {
+            let on_node = wealth.lower == wealth.upper && (wealth.lower / spacing).fract() == 0.0 && wealth.lower >= spacing;
+            (!on_node).then(|| Self::bracket(spacing, wealth)).flatten().map(|bracket| (spacing, bracket))
+        });
+        let Some((spacing, (left, right))) = bracket else {
+            let row = self.register(state, admission)?;
+            if let Some((spacing, _)) = spacing {
+                self.lattice.entry((physical, value.funding_cursor)).or_insert(spacing);
             }
-            let Some(&row_available) = available.get(row) else {
-                return Err("wealth availability row is outside the value vector".into());
-            };
-            if !row_available {
-                continue;
-            }
-            let Some(value) = values.get(row) else { return Err("wealth value row is outside the value vector".into()) };
-            let delta = Interval::point(*value).sub(Interval::point(reference))?;
-            residual = residual.max(delta.lower.abs().max(delta.upper.abs()));
-            covered = covered.max(domain.upper.min(query.upper));
+            return Ok(WealthRead::exact(row, wealth.unwrap_or(Interval::point(0.0))));
+        };
+        let left_state = Self::node_state(state, left)?;
+        let right_state = Self::node_state(state, right)?;
+        let missing = [&left_state, &right_state].into_iter().filter(|node| self.index(node).is_none()).count();
+        if let Some((work, finishing)) = admission {
+            let bytes = missing * self.row_bytes(physical, missing);
+            if finishing { work.reserve_memory(bytes)? } else { work.reserve(bytes)? }
         }
-        if covered < query.upper {
-            return Ok(None);
+        self.lattice.entry((physical, value.funding_cursor)).or_insert(spacing);
+        let left_row = self.register(&left_state, None)?;
+        let right_row = self.register(&right_state, None)?;
+        let weight = (wealth.map_or(left, Interval::midpoint) - left) / (right - left);
+        if !(weight.is_finite() && (0.0..=1.0).contains(&weight)) {
+            return Err("invalid wealth interpolation weight".into());
         }
-        Ok(Some(residual))
+        Ok(WealthRead { left: left_row, right: right_row, weight, wealth: wealth.ok_or("missing wealth")?, exact: false })
     }
 
-    pub(crate) fn funding_index(&self, state: &ModelState) -> Option<usize> {
-        self.index(state).or_else(|| {
-            if self.reuse_funding_domains { self.enclosing_index(state) } else { None }
-        })
-    }
-
-    fn coalesce_pending_wealth(
-        &mut self, state: &ModelState, expanded: &[bool], work: &mut dyn SolverWork,
-    ) -> Result<Option<usize>> {
-        let Some(width_limit) = self.wealth_cell_log_width else { return Ok(None) };
-        if let Some(index) = self.index(state).or_else(|| self.enclosing_index(state)) {
-            return Ok(Some(index));
+    /// Bytes a new row of `physical` takes (an upper bound when `missing`
+    /// rows of it are admitted together).
+    fn row_bytes(&self, physical: PhysicalState, missing: usize) -> usize {
+        let mut bytes = std::mem::size_of::<Node>() + std::mem::size_of::<(ValueCoordinate, usize)>()
+            + std::mem::size_of::<Option<Interval>>();
+        if missing > 0 && !self.by_physical.contains_key(&physical) {
+            bytes += std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>()
+                + std::mem::size_of::<((PhysicalState, usize), f64)>();
         }
-        let (physical, coordinate) = self.coordinates(state);
-        let Some(wanted) = coordinate.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
-        let Some(domains) = self.by_physical.get(&physical) else { return Ok(None) };
-        let first = ValueCoordinate { wealth: None, ..coordinate };
-        let mut best: Option<(f64, ValueCoordinate, usize, Interval)> = None;
-        for (&candidate, &row) in domains.range(first..)
-            .take_while(|(candidate, _)| candidate.funding_cursor == coordinate.funding_cursor)
-        {
-            work.charge(1)?;
-            if expanded.get(row).copied().unwrap_or(false) { continue; }
-            let Some(current) = candidate.wealth.map(|wealth| wealth.interval()) else { continue };
-            let hull = current.hull(wanted);
-            let log_width = Interval::point(hull.upper).ln_positive()?
-                .sub(Interval::point(hull.lower).ln_positive()?)?.upper;
-            if log_width > width_limit { continue; }
-            if best.as_ref().is_none_or(|(smallest, ..)| log_width < *smallest) {
-                best = Some((log_width, candidate, row, hull));
-            }
-        }
-        let Some((_, old_coordinate, row, hull)) = best else { return Ok(None) };
-        let widened = ValueCoordinate { wealth: Some(WealthKey::new(hull)?), ..old_coordinate };
-        if widened == old_coordinate { return Ok(Some(row)); }
-        if self.by_physical.get(&physical).is_some_and(|domains| domains.contains_key(&widened)) {
-            return Err("pending wealth cell collided with an existing domain".into());
-        }
-        work.reserve_memory(std::mem::size_of::<(ValueCoordinate, usize)>())?;
-        let coordinates = self.by_physical.get_mut(&physical).ok_or("missing physical wealth domains")?;
-        if coordinates.remove(&old_coordinate) != Some(row) {
-            return Err("pending wealth cell index changed during coalescing".into());
-        }
-        coordinates.insert(widened, row);
-        self.nodes[row].state.wealth = widened.wealth;
-        Ok(Some(row))
-    }
-
-    /// The row of `state`, a new one when it is none yet, admitted against
-    /// the resources first: past them the refusal is the error (the build
-    /// keeps the rows not expanded as unbuilt responsibilities, their
-    /// values Unknown; nothing falls back to another representation).
-    pub(crate) fn admit(&mut self, state: &ModelState, work: &mut dyn SolverWork) -> Result<usize> {
-        self.register(state, Some((work, false)))
+        bytes
     }
 
     /// `None` consumes a destination slot already reserved by the caller.
@@ -773,11 +1002,7 @@ impl Representatives {
         if let Some(&index) = coordinates.and_then(|coordinates| coordinates.get(&value)) {
             return Ok(index);
         }
-        let mut bytes = std::mem::size_of::<Node>() + std::mem::size_of::<(ValueCoordinate, usize)>()
-            + std::mem::size_of::<Option<Interval>>();
-        if coordinates.is_none() {
-            bytes += std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>();
-        }
+        let bytes = self.row_bytes(physical, 1);
         if let Some((work, finishing)) = admission {
             if finishing {
                 work.reserve_memory(bytes)?;
@@ -801,9 +1026,16 @@ impl Representatives {
             + std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>())
     }
 
-    /// Add one conditional exposure point with weight ω > 0 to its row
-    /// (opened if needed). The same state twice adds its weights.
+    /// Add one conditional exposure point with weight ω > 0 to the rows it
+    /// is read on (opened if needed), split by the read's interpolation
+    /// weights. The same state twice adds its weights.
     pub(crate) fn add_exposure(&mut self, state: ModelState, weight: f64, work: &mut dyn SolverWork) -> Result<usize> {
+        self.add_exposure_at(state, weight, false, work)
+    }
+
+    /// `add_exposure`; `exact` reads the state as its own row (a
+    /// wealth-final continuation).
+    pub(crate) fn add_exposure_at(&mut self, state: ModelState, weight: f64, exact: bool, work: &mut dyn SolverWork) -> Result<usize> {
         if !(weight.is_finite() && weight > 0.0) {
             return Err("generator exposure weight must be positive and finite".into());
         }
@@ -813,101 +1045,50 @@ impl Representatives {
         if state != normalized {
             return Err("generator exposure point carries coordinates that are not state axes".into());
         }
-        let index = self.admit(&state, work)?;
-        self.nodes[index].exposure += weight;
-        if !self.nodes[index].exposure.is_finite() {
-            return Err("generator exposure weight overflow".into());
-        }
-        Ok(index)
-    }
-
-    /// Partition release exposure within each physical state and calendar
-    /// phase. A cell carries the entire wealth hull, so closing capital,
-    /// log reward and terminal liabilities must all certify that hull.
-    pub(crate) fn add_wealth_exposure(
-        &mut self, points: &[(ModelState, f64)], log_width: f64, work: &mut dyn SolverWork,
-    ) -> Result<()> {
-        if !(log_width.is_finite() && log_width > 0.0) {
-            return Err("invalid wealth-cell log width".into());
-        }
-        self.wealth_cell_log_width = Some(log_width);
-        let refused = work.refusals();
-        let mut order = Vec::new();
-        let admitted = reserve_solver_items::<usize>(work, points.len())
-            .and_then(|()| order.try_reserve_exact(points.len()).map_err(|_| {
-                crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure order")
-            }));
-        match admitted {
-            Ok(()) => {}
-            Err(_) if work.refused_since(refused) => {
-                work.recovered();
-                return points.iter().try_for_each(|&(state, weight)| self.add_exposure(state, weight, work).map(|_| ()));
-            }
-            Err(error) => return Err(error),
-        }
-        order.extend(0..points.len());
-        order.sort_unstable_by_key(|&index| self.coordinates(&points[index].0));
-        let mut cells = Vec::new();
-        reserve_solver_items::<(ModelState, f64)>(work, points.len())?;
-        cells.try_reserve_exact(points.len()).map_err(|_| {
-            crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure cells")
-        })?;
-        let mut pending: Option<(ModelState, f64)> = None;
-        for index in order {
-            let (state, weight) = points[index];
-            if !(weight.is_finite() && weight > 0.0) {
-                return Err("generator exposure weight must be positive and finite".into());
-            }
-            if let Some((cell, total)) = pending.as_mut() {
-                let (cell_physical, cell_coordinate) = self.coordinates(cell);
-                let (physical, coordinate) = self.coordinates(&state);
-                if physical == cell_physical && coordinate.funding_cursor == cell_coordinate.funding_cursor
-                    && let (Some(a), Some(b)) = (cell.wealth, state.wealth)
-                {
-                    let hull = a.interval().hull(b.interval());
-                    let log_span = Interval::point(hull.upper).ln_positive()?.sub(Interval::point(hull.lower).ln_positive()?)?;
-                    if hull == a.interval() || log_span.upper <= log_width {
-                        cell.wealth = Some(WealthKey::new(hull)?);
-                        *total += weight;
-                        if !total.is_finite() { return Err("generator exposure weight overflow".into()); }
-                        continue;
-                    }
-                }
-            }
-            if let Some((cell, total)) = pending.replace((state, weight)) {
-                cells.push((cell, total));
+        let read = self.admit_read(&state, exact, Some((work, false)))?;
+        for (row, share) in read.targets() {
+            self.nodes[row].exposure += weight * share;
+            if !self.nodes[row].exposure.is_finite() {
+                return Err("generator exposure weight overflow".into());
             }
         }
-        if let Some((cell, total)) = pending {
-            cells.push((cell, total));
-        }
-        let mut admitted = Vec::<usize>::new();
-        reserve_solver_items::<usize>(work, cells.len())?;
-        admitted.try_reserve_exact(cells.len()).map_err(|_| {
-            crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure rows")
-        })?;
-        for (state, weight) in cells {
-            admitted.push(self.admit(&state, work)?);
-            let index = *admitted.last().expect("exposure row registered");
-            self.nodes[index].exposure += weight;
-            if !self.nodes[index].exposure.is_finite() { return Err("generator exposure weight overflow".into()); }
-        }
-        Ok(())
+        Ok(read.left)
     }
 
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
     }
 
+    /// Every row of `row`'s physical state (all wealth nodes and calendar
+    /// phases), ascending.
+    fn physical_rows(&self, row: usize) -> Vec<usize> {
+        let Some(node) = self.nodes.get(row) else { return Vec::new() };
+        let physical = node.state.physical_state(&self.anchors);
+        let mut rows: Vec<usize> = self.by_physical.get(&physical).map_or_else(Vec::new, |coordinates| coordinates.values().copied().collect());
+        rows.sort_unstable();
+        rows
+    }
+
     /// Heap bytes of the representation (memory accounting of a resident
-    /// release, A2/A4): Vec buffers exactly, the B-tree by its bound
+    /// release, A2/A4): Vec buffers exactly, the B-trees by their bound
     /// (`inventory::btree_heap`).
     pub(crate) fn heap_bytes(&self) -> u64 {
         use crate::control::inventory::{btree_heap, vec_heap};
         self.by_physical.values().fold(
-            vec_heap(&self.nodes).saturating_add(btree_heap(&self.by_physical)).saturating_add(vec_heap(&self.anchors)),
+            vec_heap(&self.nodes).saturating_add(btree_heap(&self.by_physical)).saturating_add(vec_heap(&self.anchors))
+                .saturating_add(btree_heap(&self.lattice)),
             |bytes, coordinates| bytes.saturating_add(btree_heap(coordinates)),
         )
+    }
+
+    /// Physical states and calendar phases represented, and wealth nodes
+    /// among the rows (the measurement of a release, §7).
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let groups = self.by_physical.values()
+            .map(|coordinates| coordinates.keys().map(|value| value.funding_cursor).collect::<std::collections::BTreeSet<_>>().len())
+            .sum();
+        let wealth_nodes = self.nodes.iter().filter(|node| node.state.wealth.is_some()).count();
+        (groups, wealth_nodes)
     }
 }
 
@@ -1059,9 +1240,6 @@ fn fee_schedule_until(contract: &crate::contracts::Contract, at_ns: u64) -> Resu
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowStatus {
     Built,
-    /// A positive-rate event proves nonpositive successor wealth. The
-    /// finite-valued solver must exclude this row and its predecessors.
-    Ruin,
 
     /// The event law or a successor could not be read; the row is absent
     /// and every value depending on it is unavailable.
@@ -1087,15 +1265,27 @@ pub(crate) struct JointRows {
     /// L¹: rate-weighted X increments in ticks, CSR off-diagonal plus the
     /// diagonal of real self-loops. Built with a counting extension.
     pub price_increment: Option<Coupling>,
+    /// Each row's marks with their cash changes (`CashMarks`).
+    pub cash: CashMarks,
     pub status: Vec<RowStatus>,
     /// A certified enclosure for an unexpanded row's value throughout the
     /// release horizon. Such rows are absorbing leaves in value projection.
     /// No enclosure means the row remains Unknown.
     pub boundary_value: Vec<Option<Interval>>,
-    /// Marks whose destination could not be admitted to the CSR.
-    pub frontier: Option<(usize, Vec<FrontierMark>)>,
-    pub frontier_complete: bool,
-    final_exit_certificate: Option<(usize, Interval)>,
+    /// Per truncated row, the marks whose destination could not be
+    /// admitted to the CSR (finite-state projection boundary).
+    pub frontier: Vec<Frontier>,
+    /// Interpolated wealth reads (a representation with wealth
+    /// interpolation, `Representatives::interpolate_wealth`).
+    pub wealth_reads: Option<WealthReads>,
+    /// The terminal wealth range of each certified boundary row's paths
+    /// (`boundary_value`): what `wealth_envelope` reads past the boundary.
+    pub boundary_wealth: Vec<Option<Interval>>,
+    /// Wealth-final rows: their value is zero at every wealth and their
+    /// paths' wealth ends where they are entered (`RowRead::entry`).
+    pub wealth_final: Vec<bool>,
+    /// Certified truncated rows: (row, value enclosure, terminal wealth).
+    final_exit_certificate: Vec<(usize, Interval, Interval)>,
     /// The counted pair (bid, ask) of each absorbing stopped row, appended
     /// after the state rows (a counting extension with an absorbing stop).
     pub stopped: Vec<[u64; 2]>,
@@ -1103,6 +1293,42 @@ pub(crate) struct JointRows {
     /// private fill price tilt θ_s at the law's θ⁰ (`Counting::tilt_response`),
     /// on the same projection and integration weights as L and L¹.
     pub tilt_response: Option<[TiltCoupling; 2]>,
+}
+
+/// One wealth read of a row's mark at rate `rate`: an interpolated read
+/// (its error is `wealth_read_error`), or a wealth-final continuation read
+/// exactly, which keeps the actual post-event wealth `entry` (its value
+/// does not depend on wealth; the path's wealth ends there).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowRead {
+    pub read: WealthRead,
+    pub rate: f64,
+    pub entry: Option<Interval>,
+}
+
+/// The rows' wealth reads, CSR by row.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WealthReads {
+    pub row_start: Vec<usize>,
+    pub reads: Vec<RowRead>,
+    /// The reads' interpolation error has been added to the rewards
+    /// (`JointRows::certify_wealth_reads`).
+    pub certified: bool,
+    /// The largest per-row reward widening those reads added (a rate),
+    /// for the release's error allocation (`publication::refine`).
+    pub max_error: f64,
+}
+
+/// One truncated row's boundary: every mark of the row whose destination
+/// was not admitted, with its rate, actual target, cash and log reward.
+/// `complete`: every mark of the row was enumerated (the CSR entries and
+/// these marks are the row's whole law); otherwise part of its law is
+/// unknown and no certificate applies.
+#[derive(Clone, Debug)]
+pub(crate) struct Frontier {
+    pub row: usize,
+    pub marks: Vec<FrontierMark>,
+    pub complete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1121,6 +1347,16 @@ pub(crate) struct FrontierMark {
 pub(crate) struct TiltCoupling {
     pub rate: Coupling,
     pub increment: Coupling,
+}
+
+/// The marks of each built row with their cash changes, CSR by row (rows
+/// past the built ones have none): target row, rate, cash enclosure.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CashMarks {
+    pub row_start: Vec<usize>,
+    pub target: Vec<usize>,
+    pub rate: Vec<f64>,
+    pub cash: Vec<Interval>,
 }
 
 /// A coupling block K of a signed block system [[L, 0], [K, L]]: CSR
@@ -1192,10 +1428,12 @@ fn physical_successor(
             Change::EconomicBbo(bbo) => {
                 let before = price(next)?;
                 next.economic_bbo_atoms = bbo;
-                let (_, risk) = crate::control::reward::economic_quote_change(
+                // Identified on the inventory before the jump: an exposed
+                // inventory needs both economic BBOs (else Unknown). Its
+                // revaluation is carried by the wealth at the Mark.
+                crate::control::reward::economic_quote_change(
                     economics.pricing.contract, economics.pricing.quantity_atoms(next.inventory)?, before, price(next)?,
                 )?;
-                reward.running_risk = reward.running_risk.add(risk)?;
             }
             Change::OfficialMark { exact_atoms } => {
                 crate::control::reward::AccountingMark::from_exact_atoms(exact_atoms)?;
@@ -1356,9 +1594,18 @@ fn response_error(error: impl std::fmt::Display) -> String {
 struct NodeRow {
     ruin: bool,
     truncated: bool,
+    /// The work budget (not memory) stopped this row: nothing more can be
+    /// expanded in this build.
+    work_stopped: bool,
     frontier_complete: bool,
     frontier: Vec<FrontierMark>,
+    /// The row's interpolated wealth reads and wealth-final entries.
+    reads: Vec<RowRead>,
     entries: BTreeMap<usize, (f64, f64)>,
+    /// Every projected mark with its cash change (USDC), self-loops
+    /// included: (target, rate·share, cash enclosure). The cumulative cash
+    /// moments (`value::moments`) need d and d² per mark, not per target.
+    cash: Vec<(usize, f64, Interval)>,
     self_increment: f64,
     /// The tilt response of the entries, per side: (∂rate, ∂rate·ΔX) by
     /// target, and ∂ of the self-loop increment (a counting extension with
@@ -1391,14 +1638,45 @@ impl NodeRow {
         Self {
             ruin: false,
             truncated: false,
+            work_stopped: false,
             frontier_complete: true,
             frontier: Vec::new(),
+            reads: Vec::new(),
             entries: BTreeMap::new(),
+            cash: Vec::new(),
             self_increment: 0.0,
             tilt: None,
             components: ValueVector::zero(),
             reward: Interval::point(0.0),
         }
+    }
+}
+
+/// A pending row in the expansion queue, by its reach bound (ties: the
+/// lower row first, so equal priorities keep registration order).
+#[derive(Clone, Copy, Debug)]
+struct Priority {
+    reach: f64,
+    row: usize,
+}
+
+impl PartialEq for Priority {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Priority {}
+
+impl PartialOrd for Priority {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Priority {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.reach.total_cmp(&other.reach).then_with(|| other.row.cmp(&self.row))
     }
 }
 
@@ -1421,7 +1699,6 @@ fn node_row(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-    expanded: &[bool],
     work: &mut dyn SolverWork,
     events: &mut Vec<PredictedEvent>,
     predicted_at: &mut Option<PhysicalState>,
@@ -1456,7 +1733,8 @@ fn node_row(
         }
     }
     let respond = counting.is_some_and(|counting| counting.tilt_response);
-    let reuse_domains = shared && counting.is_none() && policy.reuse_wealth_domains();
+    // Interpolated wealth needs a law that reads the physical state alone.
+    let interpolate = shared && counting.is_none() && state.wealth.is_some() && representatives.interpolates_wealth();
     if respond {
         // The statistic is counted in the tick the law tilted with.
         if let Some(tilt) = law.fill_tilt()
@@ -1531,6 +1809,7 @@ fn node_row(
             if let Err(error) = work.charge(1) {
                 if !work.refused_since(refused) { return Err(error); }
                 row.truncated = true;
+                row.work_stopped = true;
                 row.frontier_complete = false;
                 break 'event_pass;
             }
@@ -1584,17 +1863,33 @@ fn node_row(
                 continue;
             }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
-            let existing = representatives.index(&successor.state).or_else(|| {
-                reuse_domains.then(|| representatives.enclosing_index(&successor.state)).flatten()
-            });
+            // A wealth-final continuation's value does not depend on wealth:
+            // it is read as its own row, at its normalized coordinate.
+            let final_entry = actual_target.wealth.is_some() && policy.wealth_is_final(&actual_target.core)
+                && policy.wealth_is_final(&successor.state.core);
+            let exact = !interpolate || final_entry;
+            let read_bytes = if interpolate { std::mem::size_of::<RowRead>() } else { 0 };
             let refused = work.refusals();
-            let target = match (stopped, existing) {
-                (Some(counting), _) => stopped_index(successor.state.counts().0, &counting)?,
-                (None, Some(index)) => index,
-                (None, None) if *final_slot && actual_target.wealth.is_some() && policy.wealth_is_final(&actual_target.core)
-                    && policy.wealth_is_final(&successor.state.core) => {
+            if read_bytes > 0 && let Err(error) = work.reserve_memory(read_bytes) {
+                if !work.refused_since(refused) { return Err(error); }
+                work.recovered();
+                row.truncated = true;
+                let retained = retain_frontier(&mut row, FrontierMark {
+                    target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
+                }, work)?;
+                if !retained {
+                    row.frontier_complete = false;
+                    break 'event_pass;
+                }
+                continue;
+            }
+            let refused = work.refusals();
+            let read = match (stopped, representatives.lookup(&successor.state, exact)) {
+                (Some(counting), _) => WealthRead::exact(stopped_index(successor.state.counts().0, &counting)?, Interval::point(0.0)),
+                (None, Some(read)) => read,
+                (None, None) if *final_slot && final_entry => {
                     *final_slot = false;
-                    representatives.register(&successor.state, None)?
+                    representatives.admit_read(&successor.state, true, None)?
                 }
                 (None, None) if row.truncated => {
                     let retained = retain_frontier(&mut row, FrontierMark {
@@ -1606,52 +1901,55 @@ fn node_row(
                     }
                     continue;
                 }
-                (None, None) => {
-                    let pending = if reuse_domains && !expanded.is_empty() {
-                        representatives.coalesce_pending_wealth(&successor.state, expanded, work)
-                    } else {
-                        Ok(None)
-                    };
-                    match pending.and_then(|pending| match pending {
-                        Some(target) => Ok(target),
-                        None => representatives.register(&successor.state, Some((work, true))),
-                    }) {
-                        Ok(target) => target,
-                        Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
-                            work.recovered();
-                            row.truncated = true;
-                            let retained = retain_frontier(&mut row, FrontierMark {
-                                target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
-                            }, work)?;
-                            if !retained {
-                                row.frontier_complete = false;
-                                break 'event_pass;
-                            }
-                            continue;
+                (None, None) => match representatives.admit_read(&successor.state, exact, Some((work, true))) {
+                    Ok(read) => read,
+                    Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
+                        work.recovered();
+                        row.truncated = true;
+                        let retained = retain_frontier(&mut row, FrontierMark {
+                            target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
+                        }, work)?;
+                        if !retained {
+                            row.frontier_complete = false;
+                            break 'event_pass;
                         }
-                        Err(error) => return Err(error),
+                        continue;
                     }
-                }
+                    Err(error) => return Err(error),
+                },
             };
+            if interpolate && (!read.exact || final_entry) {
+                row.reads.push(RowRead {
+                    read, rate: flux, entry: final_entry.then(|| actual_target.wealth.map(WealthKey::interval)).flatten(),
+                });
+            }
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
-            if target == index {
-                row.self_increment += flux * successor.x_increment;
-            } else {
-                let entry = row.entries.entry(target).or_insert((0.0, 0.0));
-                entry.0 += flux;
-                entry.1 += flux * successor.x_increment;
-            }
-            if let Some(tilt) = row.tilt.as_deref_mut() {
-                let slope = scratch.slopes[position];
-                for side in 0..2 {
-                    let response = event.rate * slope[side];
-                    if target == index {
-                        tilt.self_increment[side] += response * successor.x_increment;
-                    } else {
-                        let entry = &mut tilt.entries.entry(target).or_default()[side];
-                        entry.0 += response;
-                        entry.1 += response * successor.x_increment;
+            for (target, share) in read.targets() {
+                let rate = flux * share;
+                if rate > 0.0 {
+                    work.reserve_memory(std::mem::size_of::<(usize, f64, Interval)>())?;
+                    row.cash.try_reserve(1).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: cash marks"))?;
+                    row.cash.push((target, rate, successor.reward.profit));
+                }
+                if target == index {
+                    row.self_increment += rate * successor.x_increment;
+                } else {
+                    let entry = row.entries.entry(target).or_insert((0.0, 0.0));
+                    entry.0 += rate;
+                    entry.1 += rate * successor.x_increment;
+                }
+                if let Some(tilt) = row.tilt.as_deref_mut() {
+                    let slope = scratch.slopes[position];
+                    for side in 0..2 {
+                        let response = event.rate * slope[side] * share;
+                        if target == index {
+                            tilt.self_increment[side] += response * successor.x_increment;
+                        } else {
+                            let entry = &mut tilt.entries.entry(target).or_default()[side];
+                            entry.0 += response;
+                            entry.1 += response * successor.x_increment;
+                        }
                     }
                 }
             }
@@ -1688,30 +1986,11 @@ pub(crate) fn build_rows(
     let seeds = representatives.nodes.len();
     reserve_solver_items::<usize>(work, seeds)?;
     reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, seeds)?;
-    let mut order: Vec<_> = (0..seeds).collect();
-    // Work on the largest declared exposure first. Preserve stable row
-    // indices for incoming edges, Funding successors and publication.
-    if counting.is_none() {
-        order.sort_unstable_by(|&a, &b| {
-            representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
-                .then_with(|| a.cmp(&b))
-        });
-    }
+    // Row indices stay stable (incoming edges, Funding successors and
+    // publication); only the expansion order follows the priority.
+    let order: Vec<usize> = (0..seeds).collect();
     let mut built = Vec::with_capacity(seeds);
     built.resize_with(seeds, || Err(RowStatus::Unbuilt));
-    let coalesce_wealth = counting.is_none() && law.wealth_independent()
-        && policy.reuse_wealth_domains() && representatives.wealth_cell_log_width.is_some();
-    let mut expanded = Vec::new();
-    if coalesce_wealth {
-        reserve_solver_items::<bool>(work, seeds)?;
-        expanded.try_reserve_exact(seeds).map_err(|_| {
-            crate::control::inventory::allocation_refused(work, "solver resource exhausted: expanded row marks")
-        })?;
-        // Rows already present may back CSR generators from earlier policy
-        // builds on this shared representation. Only rows appended during
-        // this invocation are eligible for cell widening.
-        expanded.resize(seeds, true);
-    }
     let mut events = Vec::new();
     let mut predicted_at = None;
     let mut physical_marks = Vec::new();
@@ -1725,83 +2004,100 @@ pub(crate) fn build_rows(
             Err(error) => return Err(error),
         }
     }
-    let group_successors = counting.is_none() && law.wealth_independent()
-        && representatives.nodes.iter().any(|node| node.state.wealth.is_some());
-    let mut batch_start = 0;
-    let mut batch_end = seeds;
-    let mut grow_order = true;
-    let mut next = 0;
-    while next < representatives.nodes.len() {
-        if group_successors && next == batch_end {
-            // Expansion order is local to this batch; incoming edges keep
-            // their registration indices. Reuse the smaller workspace if
-            // the pending layer cannot fit in a single batch.
-            batch_start = next;
-            order.clear();
-            let pending = representatives.nodes.len() - next;
-            if grow_order && pending > order.capacity() {
-                let refused = work.refusals();
-                let growth = reserve_solver_items::<usize>(work, pending - order.capacity())
-                    .and_then(|()| order.try_reserve_exact(pending).map_err(|_| {
-                        crate::control::inventory::allocation_refused(work, "solver resource exhausted: physical expansion order")
-                    }));
-                match growth {
-                    Ok(()) => {}
-                    Err(_) if work.refused_since(refused) => {
-                        work.recovered();
-                        grow_order = false;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            batch_end = representatives.nodes.len().min(next.saturating_add(order.capacity()));
-            order.extend(batch_start..batch_end);
-            order.sort_unstable_by(|&a, &b| {
-                PhysicalState::of(&representatives.nodes[a].state)
-                    .cmp(&PhysicalState::of(&representatives.nodes[b].state))
-                    .then_with(|| a.cmp(&b))
-            });
-            built.resize_with(batch_end, || Err(RowStatus::Unbuilt));
+    // Expansion priority (finite-state projection, §3 of the closeout
+    // contract): an upper bound on the probability that the decision
+    // exposure reaches the row within the horizon. Seeds carry their
+    // exposure share; a row r with reach r_w and departure D passes
+    // r_w·(1 − e^{−D·H})·rate_t/D to each successor t (the probability that
+    // its first event falls in the horizon and goes to t, a bound since
+    // the time already spent is ignored). The rows the decision depends
+    // on most are expanded first; the pending nodes of one physical state
+    // are expanded together, sharing its prediction and successors.
+    reserve_solver_items::<f64>(work, seeds)?;
+    reserve_solver_items::<bool>(work, seeds)?;
+    reserve_solver_items::<Priority>(work, seeds)?;
+    let total_exposure: f64 = representatives.nodes.iter().map(|node| node.exposure).sum();
+    let mut reach: Vec<f64> = representatives.nodes.iter().map(|node| node.exposure / total_exposure).collect();
+    let mut expanded = vec![false; seeds];
+    let mut queue: std::collections::BinaryHeap<Priority> = order.iter()
+        .map(|&row| Priority { reach: reach[row], row }).collect();
+    let horizon = representatives.expansion_horizon;
+    'expansion: while let Some(Priority { row: popped, .. }) = queue.pop() {
+        if expanded.get(popped).copied().unwrap_or(false) {
+            continue;
         }
-        let index = order.get(next - batch_start).copied().unwrap_or(next);
-        if coalesce_wealth && expanded.len() < representatives.len() {
-            let additional = representatives.len() - expanded.len();
+        let group = representatives.physical_rows(popped);
+        for index in std::iter::once(popped).chain(group.into_iter().filter(|&row| row != popped)) {
+            if expanded.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if expanded.len() <= index {
+                expanded.resize(index + 1, false);
+            }
+            expanded[index] = true;
             let refused = work.refusals();
-            let growth = reserve_solver_items::<bool>(work, additional)
-                .and_then(|()| expanded.try_reserve_exact(additional).map_err(|_| {
-                    crate::control::inventory::allocation_refused(work, "solver resource exhausted: expanded row marks")
-                }));
-            match growth {
-                Ok(()) => expanded.resize(representatives.len(), false),
+            let state = representatives.nodes[index].state;
+            let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
+                // A positive-rate event whose economic-price (BBO proxy)
+                // wealth is nonpositive does not certify account ruin: the
+                // settled account (Official Mark, isolated margin, the
+                // disposal it would take) is not that proxy. The row is
+                // Unknown, never a certified −∞ and never a finite value.
+                Ok(row) if row.ruin => Err(RowStatus::Missing(
+                    "Unknown: economic-price wealth reaches zero on a positive-rate event; \
+                     the price proxy does not certify account ruin".into())),
+                Ok(row) => Ok(row),
                 Err(_) if work.refused_since(refused) => {
                     work.recovered();
-                    break;
+                    break 'expansion;
                 }
+                Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
                 Err(error) => return Err(error),
+            };
+            if let Ok(built_row) = &row {
+                let departure: f64 = built_row.entries.values().map(|(rate, _)| rate).sum::<f64>()
+                    + built_row.frontier.iter().map(|mark| mark.rate).sum::<f64>();
+                if departure > 0.0 && departure.is_finite() {
+                    let leaving = horizon.map_or(1.0, |seconds| -(-departure * seconds).exp_m1());
+                    let passed = reach.get(index).copied().unwrap_or(0.0) * leaving / departure;
+                    let grown = representatives.len().saturating_sub(reach.len());
+                    let refused = work.refusals();
+                    let room = work.reserve_memory(grown.saturating_mul(
+                        std::mem::size_of::<f64>() + std::mem::size_of::<bool>(),
+                    ));
+                    match room {
+                        Ok(()) => reach.resize(representatives.len(), 0.0),
+                        Err(_) if work.refused_since(refused) => work.recovered(),
+                        Err(error) => return Err(error),
+                    }
+                    for (&target, &(rate, _)) in &built_row.entries {
+                        if target < reach.len() && !expanded.get(target).copied().unwrap_or(false) {
+                            reach[target] += passed * rate;
+                            // A target the queue cannot hold is left
+                            // unexpanded (Unbuilt), never mis-ordered.
+                            let refused = work.refusals();
+                            match work.reserve_memory(std::mem::size_of::<Priority>()) {
+                                Ok(()) => queue.push(Priority { reach: reach[target], row: target }),
+                                Err(_) if work.refused_since(refused) => work.recovered(),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                }
             }
-        }
-        if coalesce_wealth { expanded[index] = true; }
-        let refused = work.refusals();
-        let state = representatives.nodes[index].state;
-        let row = match node_row(representatives, index, &state, law, policy, economics, counting, &expanded, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
-            Ok(row) if row.ruin => Err(RowStatus::Ruin),
-            Ok(row) => Ok(row),
-            Err(_) if work.refused_since(refused) => {
-                work.recovered();
-                break;
+            // A memory refusal leaves this row truncated, with its unadmitted
+            // marks kept on its frontier (`Frontier`), and the build goes on:
+            // the rows already registered are expanded as far as memory lets
+            // them, each truncated row carrying its own frontier. Only the
+            // work budget ends the build.
+            let work_stopped = row.as_ref().is_ok_and(|row| row.work_stopped);
+            if built.len() <= index {
+                built.resize_with(index + 1, || Err(RowStatus::Unbuilt));
             }
-            Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
-            Err(error) => return Err(error),
-        };
-        let truncated = row.as_ref().is_ok_and(|row| row.truncated);
-        if index < built.len() {
             built[index] = row;
-        } else {
-            built.push(row);
-        }
-        next += 1;
-        if truncated {
-            break;
+            if work_stopped {
+                break 'expansion;
+            }
         }
     }
     let nodes = representatives.nodes.len();
@@ -1830,11 +2126,14 @@ pub(crate) fn build_rows(
         reward: Vec::new(),
         components: Vec::new(),
         price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
+        cash: CashMarks::default(),
         status: Vec::new(),
         boundary_value: Vec::with_capacity(boundary_rows),
-        frontier: None,
-        frontier_complete: false,
-        final_exit_certificate: None,
+        frontier: Vec::new(),
+        wealth_reads: representatives.interpolates_wealth().then(|| WealthReads { row_start: vec![0], ..WealthReads::default() }),
+        boundary_wealth: Vec::with_capacity(boundary_rows),
+        wealth_final: Vec::with_capacity(boundary_rows),
+        final_exit_certificate: Vec::new(),
         stopped: stopped.clone(),
         tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
             let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
@@ -1848,12 +2147,19 @@ pub(crate) fn build_rows(
             Ok(row) => (row, RowStatus::Built),
             Err(status) => (NodeRow::empty(), status),
         };
-        if !row.frontier.is_empty() {
-            rows.frontier = Some((rows.status.len(), row.frontier));
-            rows.frontier_complete = row.frontier_complete;
-        } else if row.truncated {
-            rows.frontier_complete = false;
+        if let Some(reads) = &mut rows.wealth_reads {
+            reads.reads.extend_from_slice(&row.reads);
+            reads.row_start.push(reads.reads.len());
         }
+        if !row.frontier.is_empty() {
+            rows.frontier.push(Frontier { row: rows.status.len(), marks: row.frontier, complete: row.frontier_complete });
+        }
+        for &(target, rate, cash) in &row.cash {
+            rows.cash.target.push(place(target));
+            rows.cash.rate.push(rate);
+            rows.cash.cash.push(cash);
+        }
+        rows.cash.row_start.push(rows.cash.target.len());
         let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
         entries.sort_unstable_by_key(|(target, _)| *target);
         let mut departure = 0.0;
@@ -1911,14 +2217,16 @@ pub(crate) fn build_rows(
         rows.components.push(row.components);
         rows.status.push(status);
         rows.boundary_value.push(None);
+        rows.boundary_wealth.push(None);
+        rows.wealth_final.push(false);
     }
     if counting.is_none() {
         for (index, node) in representatives.nodes.iter().enumerate() {
-            if matches!(rows.status[index], RowStatus::Unbuilt)
-                && node.state.wealth.is_some()
-                && policy.wealth_is_final(&node.state.core)
-            {
-                rows.boundary_value[index] = Some(Interval::point(0.0));
+            if node.state.wealth.is_some() && policy.wealth_is_final(&node.state.core) {
+                rows.wealth_final[index] = true;
+                if matches!(rows.status[index], RowStatus::Unbuilt) {
+                    rows.boundary_value[index] = Some(Interval::point(0.0));
+                }
             }
         }
     }
@@ -1927,23 +2235,150 @@ pub(crate) fn build_rows(
 }
 
 impl JointRows {
+    /// Add each row's interpolated wealth reads' error to its reward
+    /// enclosure (once): the exact values solve the node equations with
+    /// the reward perturbed by Σ_reads rate·(V(w) − interpolant), so the
+    /// same propagation carries it (`publication::reward_half`). A built
+    /// row with a read that cannot be certified is Missing: its value and
+    /// every value depending on it are Unknown.
+    pub(crate) fn certify_wealth_reads(&mut self, nodes: &[Node], envelope: &[Option<Interval>]) -> Result<()> {
+        let Some(reads) = &self.wealth_reads else { return Ok(()) };
+        if reads.certified {
+            return Ok(());
+        }
+        if envelope.len() != nodes.len() || reads.row_start.len() != self.len() + 1 {
+            return Err("wealth envelope does not cover the rows".into());
+        }
+        let wealth_of = |row: usize| nodes.get(row).and_then(|node| node.state.wealth.map(WealthKey::interval));
+        let envelope_of = |row: usize| envelope.get(row).copied().flatten();
+        let exits: std::collections::BTreeSet<usize> = self.final_exit_certificate.iter().map(|(row, ..)| *row).collect();
+        // The premises of the interpolation bound (`wealth_read_error`):
+        // V(w) = E[log(w + C) − log w] with one cash-flow law C over the
+        // whole cell. Both nodes must be the same physical state and Funding
+        // cursor (same transition law), under the same policy (both built
+        // continuations, or both certified exit boundaries: an exit node and
+        // a continuing node face different futures), with a terminal wealth
+        // envelope strictly positive at both. Otherwise the cell is split:
+        // the read is uncertified and its row Unknown.
+        let compatible = |read: &WealthRead| -> bool {
+            if read.exact {
+                return true;
+            }
+            let (Some(left), Some(right)) = (nodes.get(read.left), nodes.get(read.right)) else { return false };
+            let (mut a, mut b) = (left.state, right.state);
+            a.wealth = None;
+            b.wealth = None;
+            a == b
+                && (exits.contains(&read.left) == exits.contains(&read.right))
+                && (exits.contains(&read.left)
+                    || (self.status.get(read.left) == Some(&RowStatus::Built)
+                        && self.status.get(read.right) == Some(&RowStatus::Built)))
+                && envelope_of(read.left).is_some_and(|w| w.lower > 0.0)
+                && envelope_of(read.right).is_some_and(|w| w.lower > 0.0)
+        };
+        let mut widen = Vec::with_capacity(self.len());
+        for row in 0..self.len() {
+            let mut error = Interval::point(0.0);
+            let mut certified = true;
+            for read in &reads.reads[reads.row_start[row]..reads.row_start[row + 1]] {
+                if !compatible(&read.read) {
+                    certified = false;
+                    continue;
+                }
+                match read_error(&read.read, &wealth_of, &envelope_of)? {
+                    Some(value) => error = error.add(Interval::point(value).scale(read.rate)?)?,
+                    None => certified = false,
+                }
+            }
+            widen.push(certified.then_some(error.upper));
+        }
+        let max_widen = widen.iter().flatten().copied().fold(0.0_f64, f64::max);
+        for (row, widen) in widen.into_iter().enumerate() {
+            match widen {
+                Some(width) if width > 0.0 => {
+                    self.reward[row] = self.reward[row].add(Interval::new(-width, width)?)?;
+                }
+                Some(_) => {}
+                None if self.status[row] == RowStatus::Built => {
+                    self.status[row] = RowStatus::Missing("Unknown: a wealth read lacks a certified terminal wealth envelope".into());
+                }
+                None => {}
+            }
+        }
+        let max_error = max_widen;
+        if let Some(reads) = &mut self.wealth_reads {
+            reads.certified = true;
+            reads.max_error = max_error;
+        }
+        Ok(())
+    }
+
+    /// The largest reward widening of the rows' wealth reads (0 without
+    /// interpolation or before certification).
+    pub(crate) fn wealth_read_error_max(&self) -> f64 {
+        self.wealth_reads.as_ref().map_or(0.0, |reads| reads.max_error)
+    }
+
+    /// The rows' own terminal wealth terms past which `wealth_envelope`
+    /// does not look: the wealth-final continuations each row enters, and
+    /// the range of each certified boundary.
+    pub(crate) fn wealth_terms(&self, terms: &mut [Option<Interval>]) {
+        let hull = |slot: &mut Option<Interval>, value: Interval| {
+            *slot = Some(slot.map_or(value, |current| current.hull(value)));
+        };
+        if let Some(reads) = &self.wealth_reads {
+            for row in 0..self.len().min(terms.len()) {
+                for read in &reads.reads[reads.row_start[row]..reads.row_start[row + 1]] {
+                    if let Some(entry) = read.entry {
+                        hull(&mut terms[row], entry);
+                    }
+                }
+            }
+        }
+        for (row, wealth) in self.boundary_wealth.iter().enumerate() {
+            if let (Some(wealth), Some(slot)) = (wealth, terms.get_mut(row)) {
+                hull(slot, *wealth);
+            }
+        }
+        for &(row, _, wealth) in &self.final_exit_certificate {
+            if let Some(slot) = terms.get_mut(row) {
+                hull(slot, wealth);
+            }
+        }
+    }
+
+    /// The successor rows `wealth_envelope` follows: the CSR targets that
+    /// are not wealth-final.
+    pub(crate) fn wealth_successors(&self, row: usize, visit: &mut dyn FnMut(usize)) {
+        if row >= self.len() {
+            return;
+        }
+        for &target in &self.column[self.row_start[row]..self.row_start[row + 1]] {
+            if !self.wealth_final.get(target).copied().unwrap_or(false) {
+                visit(target);
+            }
+        }
+    }
+
     /// Certify the continuation on a funding-free disposal strip where the
     /// only exits of the truncated row end economic exposure. Until exit,
     /// the row earns its reward rate. At cutoff its remaining liability is
     /// the separately certified closeout. The absorbing projection replaces
     /// this continuation by its enclosure and keeps the frontier marks.
     pub(crate) fn certify_final_exit_frontier(
-        &mut self, closeout: Interval, duration: Interval, policy: &dyn ReactivePolicy,
+        &mut self, row: usize, closeout: Interval, closeout_change: Interval, duration: Interval, policy: &dyn ReactivePolicy,
         representatives: &Representatives,
     ) -> Result<()> {
         closeout.validate()?;
+        closeout_change.validate()?;
         duration.validate()?;
         if duration.lower < 0.0 || !duration.upper.is_finite() {
             return Ok(());
         }
-        let Some((row, marks)) = &self.frontier else { return Ok(()) };
-        let row = *row;
-        if self.price_increment.is_some() || self.tilt_response.is_some() || !self.frontier_complete
+        let Some(frontier) = self.frontier.iter().find(|frontier| frontier.row == row) else { return Ok(()) };
+        let marks = &frontier.marks;
+        if self.price_increment.is_some() || self.tilt_response.is_some() || !frontier.complete
+            || self.final_exit_certificate.iter().any(|(certified, ..)| *certified == row)
             || marks.iter().any(|mark| !policy.wealth_is_final(&mark.target.core))
             || self.column[self.row_start[row]..self.row_start[row + 1]].iter().any(|&target| {
                 representatives.nodes.get(target).is_none_or(|node| !policy.wealth_is_final(&node.state.core))
@@ -1973,24 +2408,48 @@ impl JointRows {
             elapsed
         };
         let value = survival.mul(closeout)?.add(holding.mul(reward_rate)?)?;
-        self.final_exit_certificate = Some((row, value));
+        // The paths' terminal wealth: the closeout at cutoff, or the
+        // actual wealth of the final state an exit enters.
+        let Some(wealth) = representatives.nodes.get(row).and_then(|node| node.state.wealth) else { return Ok(()) };
+        let wealth = marks.iter().filter_map(|mark| mark.target.wealth)
+            .fold(wealth.interval().add(closeout_change)?, |range, target| range.hull(target.interval()));
+        self.final_exit_certificate.push((row, value, wealth));
         Ok(())
     }
 
-    /// Apply the absorbing boundary on the solver's copy of the CSR.
+    /// Apply every certified absorbing boundary on the solver's copy of
+    /// the CSR (one compaction pass over the rows).
     pub(crate) fn project_final_exit_frontier(&mut self) {
-        let Some((row, value)) = self.final_exit_certificate.take() else { return };
-        let start = self.row_start[row];
-        let end = self.row_start[row + 1];
-        self.column.drain(start..end);
-        self.rate.drain(start..end);
-        for offset in &mut self.row_start[row + 1..] {
-            *offset -= end - start;
+        let certificates = std::mem::take(&mut self.final_exit_certificate);
+        if certificates.is_empty() {
+            return;
         }
-        self.diagonal[row] = 0.0;
-        self.boundary_value[row] = Some(value);
-        self.reward[row] = Interval::point(0.0);
-        self.components[row] = ValueVector::zero();
+        let mut absorbing = vec![false; self.len()];
+        for &(row, value, wealth) in &certificates {
+            absorbing[row] = true;
+            self.diagonal[row] = 0.0;
+            self.boundary_value[row] = Some(value);
+            self.boundary_wealth[row] = Some(wealth);
+            self.reward[row] = Interval::point(0.0);
+            self.components[row] = ValueVector::zero();
+        }
+        let mut write = 0;
+        let mut row_start = Vec::with_capacity(self.row_start.len());
+        row_start.push(0);
+        for row in 0..self.len() {
+            let (start, end) = (self.row_start[row], self.row_start[row + 1]);
+            if !absorbing[row] {
+                for read in start..end {
+                    self.column[write] = self.column[read];
+                    self.rate[write] = self.rate[read];
+                    write += 1;
+                }
+            }
+            row_start.push(write);
+        }
+        self.column.truncate(write);
+        self.rate.truncate(write);
+        self.row_start = row_start;
     }
 
     /// Heap retained by the sparse value generator, including row metadata
@@ -2002,9 +2461,14 @@ impl JointRows {
             .saturating_add(vec_heap(&self.diagonal)).saturating_add(vec_heap(&self.reward))
             .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
             .saturating_add(vec_heap(&self.boundary_value))
+            .saturating_add(vec_heap(&self.boundary_wealth)).saturating_add(vec_heap(&self.wealth_final))
             .saturating_add(vec_heap(&self.stopped));
-        if let Some((_, marks)) = &self.frontier {
-            bytes = bytes.saturating_add(vec_heap(marks));
+        if let Some(reads) = &self.wealth_reads {
+            bytes = bytes.saturating_add(vec_heap(&reads.row_start)).saturating_add(vec_heap(&reads.reads));
+        }
+        bytes = bytes.saturating_add(vec_heap(&self.frontier)).saturating_add(vec_heap(&self.final_exit_certificate));
+        for frontier in &self.frontier {
+            bytes = bytes.saturating_add(vec_heap(&frontier.marks));
         }
         if let Some(coupling) = &self.price_increment {
             bytes = bytes.saturating_add(vec_heap(&coupling.row_start)).saturating_add(vec_heap(&coupling.column))
@@ -2040,11 +2504,14 @@ impl JointRows {
             row_start, column, rate, diagonal, reward,
             components: vec![ValueVector::zero(); n],
             price_increment: None,
+            cash: CashMarks { row_start: vec![0; n + 1], ..CashMarks::default() },
             status: vec![RowStatus::Built; n],
             boundary_value: vec![None; n],
-            frontier: None,
-            frontier_complete: false,
-            final_exit_certificate: None,
+            frontier: Vec::new(),
+            wealth_reads: None,
+            boundary_wealth: vec![None; n],
+            wealth_final: vec![false; n],
+            final_exit_certificate: Vec::new(),
             stopped: Vec::new(),
             tilt_response: None,
         };
@@ -2060,7 +2527,10 @@ impl JointRows {
     /// distinct sorted columns, no stored diagonal, rows summing to zero.
     pub(crate) fn validate(&self) -> Result<()> {
         let n = self.len();
-        if let Some((row, marks)) = &self.frontier {
+        if self.frontier.windows(2).any(|pair| pair[0].row >= pair[1].row) {
+            return Err("generator frontier rows are not distinct and ordered".into());
+        }
+        for Frontier { row, marks, .. } in &self.frontier {
             if self.status.get(*row) != Some(&RowStatus::Unbuilt) || marks.is_empty() {
                 return Err("invalid generator frontier row".into());
             }
@@ -2133,13 +2603,6 @@ impl JointRows {
 pub(crate) mod tests {
     use super::*;
     use joint_fill::tests::test_contract;
-
-    pub(crate) fn constraints() -> OperatingConstraints {
-        OperatingConstraints {
-            running_risk: 0.5,
-            resources: vec![0.25, 0.0],
-        }
-    }
 
     pub(crate) fn base() -> ModelState {
         let mark = crate::facts::OfficialMark::from_venue(100, 0, 0, 1).unwrap();
@@ -2230,7 +2693,7 @@ pub(crate) mod tests {
         [Change::Serve { side, price_ticks, lots }, Change::Report { side }]
     }
 
-    pub(crate) fn economics(contract: &crate::contracts::Contract, _constraints: &OperatingConstraints) -> RowEconomics<'static> {
+    pub(crate) fn economics(contract: &crate::contracts::Contract) -> RowEconomics<'static> {
         // Leaked for the test's lifetime only.
         let contract: &'static crate::contracts::Contract = Box::leak(Box::new(contract.clone()));
         RowEconomics {
@@ -2253,7 +2716,7 @@ pub(crate) mod tests {
     #[test]
     fn one_public_event_acts_on_both_sides_with_its_joint_law() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders = [Some(order(1, 100, 1)), Some(order(2, 101, 1))];
         let truncated = |sign: f64| -> f64 {
@@ -2310,7 +2773,7 @@ pub(crate) mod tests {
     #[test]
     fn the_reference_policy_reacts_only_to_observed_events() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders[0] = Some(order(1, 100, 1));
         for observed in [true, false] {
@@ -2355,7 +2818,7 @@ pub(crate) mod tests {
     #[test]
     fn a_mixed_queue_belief_is_not_read_at_its_mean() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
             Some(working) => {
                 let fill = poisson_at_least(5.0, working.ahead + 1);
@@ -2440,7 +2903,7 @@ pub(crate) mod tests {
     #[test]
     fn a_partial_fill_keeps_the_rest_working_and_prices_the_filled_lots() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.orders[0] = Some(order(1, 100, 2));
         let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
@@ -2467,7 +2930,7 @@ pub(crate) mod tests {
     #[test]
     fn a_joint_fill_and_price_move_value_the_fill_at_the_closing_bbo() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut start = base();
         start.core.inventory = 1;
         start.core.economic_bbo_atoms = Some([100, 102]);
@@ -2491,7 +2954,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unnormalized_mark_law_is_refused() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let law = Law(Box::new(|_: &ModelState| Ok(vec![PredictedEvent {
             rate: 1.0, marks: vec![mark(0.9, vec![Change::EconomicBbo(Some([101, 102]))], true)],
         }])));
@@ -2575,7 +3038,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unreported_effect_triggers_no_early_reaction() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let mut effected = base();
         let key = OrderKey { id: 3, generation: 1 };
         effected.core.pending[0] = Some(joint_fill::PendingCommand {

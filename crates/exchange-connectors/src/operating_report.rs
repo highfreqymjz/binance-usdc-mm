@@ -526,7 +526,6 @@ mod tests {
         journal::TailPolicy,
         operating_ledger::{BookingBatch, CashBooking},
         request_budget::{Limit, ManagedRequests, RequestBudget},
-        risk::CapitalAuthorization,
     };
     use serde_json::json;
 
@@ -535,7 +534,7 @@ mod tests {
     fn test_config() -> std::result::Result<Config, Box<dyn std::error::Error>> {
         let requests = ManagedRequests {
             budget: RequestBudget::new(
-                1, [("requests".into(), Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
+                1, [("requests".into(), Limit { window_ms: 1_000, capacity: 10 })].into(),
             )?,
             command_costs: Default::default(),
         };
@@ -564,12 +563,10 @@ mod tests {
                 "maintenance": []
             },
             "mandate": {
-                "capital_authorization": CapitalAuthorization::DedicatedAccountEquity,
                 "provenance": "report test",
                 "expires_ns": null, "quote_sides": null, "exit_policy": null
             },
-            "maximum_orders": 1, "maximum_book_levels": 1, "maximum_frame_facts": 1,
-            "maximum_sources": 1, "maximum_commands": 1, "requests": requests,
+            "requests": requests,
             "safety_policy": {
                 "provenance": "report test", "health_ttl_ms": 100, "countdown_ms": 1_000,
                 "delivery_budget_ms": 10

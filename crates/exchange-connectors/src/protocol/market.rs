@@ -452,6 +452,9 @@ impl Scope {
     pub fn snapshot(&self, raw: &[u8]) -> Result<PublicFrame> {
         let event = match serde_json::from_slice::<DepthSnapshot<'_>>(raw) {
             Ok(snapshot) => (|| {
+                if snapshot.bids.len() > REST_DEPTH_LEVELS || snapshot.asks.len() > REST_DEPTH_LEVELS {
+                    return Err(Reject::Book("snapshot exceeds requested depth".into()));
+                }
                 Ok(Event {
                     source: Source {
                         stream: PublicStream::DepthSnapshot,
@@ -632,3 +635,5 @@ impl Scope {
         })
     }
 }
+
+pub(crate) const REST_DEPTH_LEVELS: usize = 1_000;

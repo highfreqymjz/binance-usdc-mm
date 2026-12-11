@@ -48,6 +48,8 @@ struct Ingress {
     /// The stream workers' clock: `base_ns` plus the time since `origin`.
     origin: Instant,
     base_ns: u64,
+    /// Credited as records leave the queues.
+    bytes: Arc<IngressBytes>,
 }
 
 impl Ingress {
@@ -57,8 +59,10 @@ impl Ingress {
         inflight: [Arc<std::sync::atomic::AtomicU64>; 2],
         origin: Instant,
         base_ns: u64,
+        bytes: Arc<IngressBytes>,
     ) -> Self {
         Self {
+            bytes,
             queues: [public, private],
             heads: [None, None],
             closed: [false, false],
@@ -73,6 +77,9 @@ impl Ingress {
         if self.heads[side].is_none() && !self.closed[side] {
             match self.queues[side].try_recv() {
                 Ok(handed) => {
+                    if let Ok(record) = &handed {
+                        self.bytes.release(side, record.retained_bytes());
+                    }
                     let order = match &handed {
                         Ok(record) => record.receive_ns,
                         Err(_) => self.base_ns.saturating_add(
@@ -258,13 +265,9 @@ pub struct ConfigFile {
     /// `model_lifecycle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_learning: Option<crate::model_lifecycle::public_learner::PublicLearning>,
-    /// A predecessor's learning evidence, offered once to a new ledger's
-    /// first formation (`model_lifecycle::evidence_import`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub learning_import: Option<crate::model_lifecycle::evidence_import::LearningImport>,
     /// The key type the ordinary command connection (ws-fapi) signs with.
     pub command_key: crate::auth::CommandKey,
-    #[serde(default = "default_wal_bytes")]
+    /// Disk-derived WAL budget generated for this instance.
     pub maximum_core_wal_bytes: u64,
     /// `strict` (default) refuses a WAL with an incomplete final record;
     /// `repair_torn` quarantines and drops that one record on resume.
@@ -295,18 +298,18 @@ pub struct ConfigFile {
     pub core_wal: PathBuf,
     pub stop_file: PathBuf,
     pub maximum_record_bytes: usize,
+    /// One request's completion bound (HTTP timeout): derived, the
+    /// execution's admission bound (`derive_network_timing`).
+    #[serde(skip)]
     pub timeout_ms: u64,
-    /// Consecutive unstable connections a stream worker tolerates before it
-    /// gives up and the service stops. Planned rotations and overload
-    /// resubscriptions do not count (`stream::run_with_clock`).
-    pub reconnects: u32,
     /// Interval between client WebSocket pings; on a quiet market the pong is
-    /// the only evidence that the connection is alive, so the feed health TTL
-    /// (`core.safety_policy.health_ttl_ms`) must exceed it.
-    #[serde(default = "default_ping_interval_ms")]
+    /// the only evidence that the connection is alive. Derived
+    /// (`derive_network_timing`), never configured.
+    #[serde(skip)]
     pub ping_interval_ms: u64,
-    /// A connection without any inbound frame for this long is dead.
-    #[serde(default = "default_silence_timeout_ms")]
+    /// A connection without any inbound frame for this long is dead:
+    /// derived, one ping interval and one request completion bound.
+    #[serde(skip)]
     pub silence_timeout_ms: u64,
 }
 /// The service clock is monotonic and, on macOS and Linux, stops while the
@@ -473,41 +476,67 @@ pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
-fn default_wal_bytes() -> u64 {
-    1 << 30
+/// Byte admission of the two ingress queues (review on #882: no uniform slot
+/// cost, no fixed frame count). Each record is charged its actual retained
+/// bytes (`stream::Record::retained_bytes`) when queued and credited when the
+/// service takes it. The public and private streams hold separate shares,
+/// so a public burst never takes the private stream's memory: each may hold
+/// half of the memory the queues may use, read at every admission — the
+/// live measured unreserved headroom on Linux
+/// (`resource_pressure::unreserved_memory_headroom`, solver reservations
+/// deducted; the queues' own bytes are already outside it and are added
+/// back) or else the physical memory. A record over its share is refused (an
+/// identified gap: public resubscribes, private stops), never blocks a
+/// stream. Backlog bytes are the measure of arrival rate against service
+/// capacity: a consumer keeping up holds few.
+pub struct IngressBytes {
+    used: [std::sync::atomic::AtomicU64; 2],
+    physical: u64,
 }
-/// Capacity of each ingress queue (public, private). About 16x the largest
-/// burst in the recorded Binance throughput profile. Memory per queue:
-/// 65 536 preallocated slots of `INGRESS_SLOT_BYTES` (about 10 MiB), plus
-/// each queued record's raw frame, about 26 MiB when full.
-pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
-/// Upper bound of one preallocated ingress queue slot.
-pub const INGRESS_SLOT_BYTES: usize = 152;
-/// Ingress records the service applies per loop turn before it serves the
-/// model, the driver and the control socket again.
-const MAXIMUM_BATCH_RECORDS: usize = 4096;
-fn default_ping_interval_ms() -> u64 {
-    ConfigFile::default_stream_tuning()
-        .ping_interval
-        .as_millis() as u64
+impl IngressBytes {
+    pub fn new() -> Result<Self> {
+        Ok(Self { used: Default::default(), physical: physical_memory_bytes()? })
+    }
+    fn share(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        match crate::model_lifecycle::resource_pressure::unreserved_memory_headroom() {
+            Some(headroom) => headroom
+                .saturating_add(self.used[0].load(Relaxed))
+                .saturating_add(self.used[1].load(Relaxed)) / 2,
+            None => self.physical / 2,
+        }
+    }
+    /// Charges `bytes` to `side` (0 public, 1 private) if they fit its share.
+    pub fn admit(&self, side: usize, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let share = self.share();
+        self.used[side].try_update(AcqRel, std::sync::atomic::Ordering::Acquire, |used| {
+            used.checked_add(bytes).filter(|total| *total <= share)
+        }).is_ok()
+    }
+    pub fn release(&self, side: usize, bytes: u64) {
+        let _ = self.used[side].try_update(std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire, |used| Some(used.saturating_sub(bytes)));
+    }
 }
-fn default_silence_timeout_ms() -> u64 {
-    ConfigFile::default_stream_tuning()
-        .silence_timeout
-        .as_millis() as u64
+fn physical_memory_bytes() -> Result<u64> {
+    // SAFETY: sysconf reads process-independent configuration values.
+    let (pages, page) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    let (pages, page) = (u64::try_from(pages).map_err(|_| "physical memory unavailable")?,
+        u64::try_from(page).map_err(|_| "page size unavailable")?);
+    pages.checked_mul(page).filter(|bytes| *bytes > 0).ok_or_else(|| "physical memory unavailable".into())
 }
-/// Longest normal interval between reference/mark pushes: ticker
-/// and Binance `markPrice@1s` both publish about once a second.
-const REFERENCE_PERIOD_MS: u64 = 1_000;
-/// Feed TTL in reference periods, so one late or lost push is not an outage.
-const REFERENCE_PERIODS_PER_TTL: u64 = 3;
-/// With execution, the oldest index/reference and executable depth a released
-/// model may decide on (`ModelRelease::maximum_market_age_ns`). Three
-/// reference periods: one late ticker push is tolerated, a stalled market is
-/// not. The feed TTL (`core.safety_policy.health_ttl_ms`) only proves the
-/// connection alive and may be far longer.
-pub const MAXIMUM_EXECUTION_MARKET_AGE_NS: u64 =
-    REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL * 1_000_000;
+/// Capacity of the broker's request queue: every permit sends at most an
+/// authorization and a completion, and each live permit holds at least one
+/// unit of some request dimension in one of the two windows a short request
+/// can touch, so the venue's own capacities bound the queued messages.
+fn broker_queue_capacity(requests: &mm_core::request_budget::ManagedRequests) -> Result<usize> {
+    let units = requests.budget.limits.values()
+        .try_fold(0u64, |total, limit| total.checked_add(limit.capacity))
+        .and_then(|units| units.checked_mul(2 * 2))
+        .ok_or("request capacity overflow")?;
+    usize::try_from(units).map_err(|_| "request capacity overflow".into())
+}
 /// With execution, the longest account health lifetime
 /// (`execution.recovery.health_ttl_ms`).
 pub const MAXIMUM_EXECUTION_HEALTH_TTL_MS: u64 = 5_000;
@@ -546,10 +575,7 @@ pub fn deadman_request_load(core: &mm_core::engine::Config) -> Result<()> {
     }
     Ok(())
 }
-pub fn validate_execution_freshness(
-    execution: &crate::driver::Config,
-    maximum_market_age_ns: Option<u64>,
-) -> Result<()> {
+pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result<()> {
     let health_ttl_ms = execution.recovery.health_ttl_ms;
     if health_ttl_ms > MAXIMUM_EXECUTION_HEALTH_TTL_MS {
         return Err(format!(
@@ -558,17 +584,9 @@ pub fn validate_execution_freshness(
              stays valid"
         ));
     }
-    match maximum_market_age_ns {
-        None if !execution.emergency_only => {
-            Err("execution that may quote requires model_lifecycle.mandate.maximum_market_age_ns".into())
-        }
-        Some(age) if age == 0 || age > MAXIMUM_EXECUTION_MARKET_AGE_NS => Err(format!(
-            "model_lifecycle.mandate.maximum_market_age_ns ({age}) must be positive and at most \
-             {MAXIMUM_EXECUTION_MARKET_AGE_NS} with execution; health_ttl_ms is feed \
-             liveness, not market freshness"
-        )),
-        _ => Ok(()),
-    }
+    // Market facts carry their own per-source validity in Core (the Mark's
+    // publication continuity, depth transport health): no shared age.
+    Ok(())
 }
 /// Timing of a service that can hold orders, checked before it starts: each
 /// rule names the values that contradict each other.
@@ -590,11 +608,7 @@ pub fn validate_execution_freshness(
 ///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
-/// - Without `recovery.light`, recovery cycles start at most once per
-///   `refresh_ms`, each sending the reads of one full reconciliation cycle
-///   (`auto_recovery`: its proof wave, account, positions, orders, fills
-///   and cash). With it, a light
-///   refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
+/// - A light refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
 ///   most once per `refresh_ms`, a full cycle (without the commission read)
 ///   at most once per `full_spacing_ms` and the commission read at most
 ///   once per `commission_refresh_ms`. With the deadman renewals they must
@@ -607,6 +621,152 @@ pub fn validate_execution_freshness(
 ///   Binance USD-M request-weight pool the same reserve (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
+/// The admission bound split by responsibility (review P0 on #882):
+/// `admission = network + decision + durable/handoff`. The decision share is
+/// the decision SLO (`resource_pressure::DECISION_SLO_NS`, final design §7),
+/// the durable record and worker hand-off share is
+/// `rest::DELIVERY_SCHEDULING_MARGIN_MS`, and the network timeout is what
+/// remains. An admission bound leaving no positive network share is refused;
+/// the event thread's decision budget is exactly the decision share
+/// (`driver::Driver::with_claim`).
+pub fn network_timeout_ms(admission_ms: u64) -> Result<u64> {
+    let decision = crate::model_lifecycle::resource_pressure::DECISION_SLO_NS.div_ceil(1_000_000);
+    admission_ms.checked_sub(decision)
+        .and_then(|rest| rest.checked_sub(crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
+        .filter(|network| *network > 0)
+        .ok_or_else(|| format!(
+            "execution.maximum_admission_ms ({admission_ms}) leaves no network time after the \
+             decision share ({decision} ms) and the durable/hand-off share \
+             ({} ms)", crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
+}
+/// The one network timing contract (closeout contract §3.3), derived from
+/// the configured admission, health and cycle bounds, the venue's routes and
+/// the request budget's official limits; nothing about it is configured.
+///
+/// - A request's network share of its admission bound (`network_timeout_ms`).
+/// - The light refresh period `r` and the ping interval `p` share one slack:
+///   a deadman renewal admitted late in a refresh period completes within
+///   health only if `r + p ≤ S = health_ttl_ms − 2 × maximum_cycle_ms −
+///   2 × maximum_admission_ms − 1` (`validate_execution_timing`). Of the
+///   splits, the one spending the least of the official budgets is taken:
+///   a refresh every `r` uses `a / r` of the weight pool most loaded by it
+///   (`a` = its cost × window / allowance), the pings on all `links` use
+///   `b / p` of the WebSocket message window, and `a / r + b / p` with
+///   `r + p = S` is least at `p = S √b / (√a + √b)`. The ping stays below
+///   the recovery cycle (a recovery commit waits for a heartbeat), below
+///   the feed health and within Binance's one-minute ping limit; its
+///   message load must fit the message window.
+/// - A connection is silent after one ping interval and one request
+///   completion bound without a frame (`silence_timeout_ms = p + timeout`).
+pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
+    let admission = config.execution.maximum_admission_ms;
+    config.timeout_ms = network_timeout_ms(admission)?;
+    let recovery = &config.execution.recovery;
+    let slack = recovery.health_ttl_ms
+        .checked_sub(recovery.maximum_cycle_ms.checked_mul(2).ok_or("cycle overflow")?)
+        .and_then(|rest| rest.checked_sub(admission.checked_mul(2)?))
+        .and_then(|rest| rest.checked_sub(1))
+        .filter(|rest| *rest >= 2)
+        .ok_or_else(|| format!(
+            "execution.recovery.health_ttl_ms ({}) leaves no light refresh or ping after \
+             2 × maximum_cycle_ms ({}) + 2 × maximum_admission_ms ({admission})",
+            recovery.health_ttl_ms, recovery.maximum_cycle_ms))?;
+    let core = &config.core;
+    let binding = &config.binding;
+    let links = u64::try_from(binding.venue
+        .public_websocket_routes(&binding.contract.identity.instrument)?.len())
+        .map_err(|_| "route count overflow")?
+        .checked_add(1).ok_or("route count overflow")?;
+    let reserve = crate::binance_request_load::standing_reserve(core, &core.requests, 2)?;
+    let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits, &reserve)?;
+    let light = crate::binance_request_load::cost(crate::binance_request_load::Work::Light,
+        *pools.first().ok_or("no request-weight pool to size the light refresh on")?);
+    let a = pools.iter().map(|pool| {
+        let allowed = crate::binance_request_load::background_allowance(pool.capacity, pool.reserved);
+        light as f64 * pool.window_ms as f64 / allowed.max(1) as f64
+    }).fold(0.0_f64, f64::max);
+    let dimension = "ws-message-local";
+    let messages = core.requests.budget.limits.get(dimension)
+        .ok_or("the WebSocket message window (ws-message-local) is not in the request budget")?;
+    let each = core.requests.command_costs.get(mm_core::service::Kind::WsMessage.cost_key())
+        .and_then(|costs| costs.get(dimension)).copied()
+        .ok_or("missing WebSocket message cost")?;
+    let per_ping = links.checked_mul(each).ok_or("ping cost overflow")?;
+    let b = per_ping as f64 * messages.window_ms as f64 / messages.capacity.max(1) as f64;
+    let share = if a + b > 0.0 { b.sqrt() / (a.sqrt() + b.sqrt()) } else { 0.5 };
+    let ping = ((slack as f64 * share).floor() as u64).clamp(1, slack - 1)
+        .min(recovery.maximum_cycle_ms.saturating_sub(1))
+        .min(core.safety_policy.health_ttl_ms.saturating_sub(1))
+        .min(BINANCE_MAXIMUM_PING_INTERVAL_MS);
+    if ping == 0 {
+        return Err("execution.recovery.maximum_cycle_ms and the feed health leave no ping interval".into());
+    }
+    let pings = (messages.window_ms / ping).saturating_add(1).saturating_mul(per_ping);
+    if pings > messages.capacity {
+        return Err(format!(
+            "pings every {ping} ms on {links} links take {pings} of {dimension}'s {} per {} ms",
+            messages.capacity, messages.window_ms));
+    }
+    config.ping_interval_ms = ping;
+    config.silence_timeout_ms = ping.checked_add(config.timeout_ms).ok_or("silence overflow")?;
+    Ok(())
+}
+/// The recovery cadence, derived from the configured health and cycle
+/// bounds, the network timing and the request budget (closeout contract
+/// §3.6: reconciliation is event-driven, its periodic floor follows its
+/// evidence validity, never a configured period):
+///
+/// - light refreshes: `refresh_ms`, the longest period for which a deadman
+///   renewal admitted late in it still completes within health
+///   (`health_ttl_ms − 2 × maximum_cycle_ms − ping − 2 × admission − 1`,
+///   the timing rule of `validate_execution_timing`);
+/// - full cycles due `full_valid_ms − health_ttl_ms` after the last clean
+///   one (the last light refresh before it grants its whole health);
+/// - the commission rate re-read at the full evidence validity;
+/// - full cycles spaced by the shortest period whose load passes every
+///   request-budget check: the load falls as the spacing grows, so the
+///   shortest passing spacing is found by bisection.
+pub fn derive_recovery_cadence(config: &mut ConfigFile) -> Result<()> {
+    let ping = config.ping_interval_ms;
+    let admission = config.execution.maximum_admission_ms;
+    let recovery = &mut config.execution.recovery;
+    let slack = recovery.maximum_cycle_ms.checked_mul(2)
+        .and_then(|cycles| cycles.checked_add(ping))
+        .and_then(|used| used.checked_add(admission.checked_mul(2)?))
+        .and_then(|used| used.checked_add(1))
+        .ok_or("recovery timing overflow")?;
+    recovery.refresh_ms = recovery.health_ttl_ms.checked_sub(slack).filter(|refresh| *refresh > 0)
+        .ok_or_else(|| format!(
+            "execution.recovery.health_ttl_ms ({}) leaves no light refresh period after \
+             2 × maximum_cycle_ms ({}) + ping ({ping}) + 2 × maximum_admission_ms ({admission})",
+            recovery.health_ttl_ms, recovery.maximum_cycle_ms))?;
+    let light = &mut recovery.light;
+    light.full_refresh_ms = light.full_valid_ms.checked_sub(recovery.health_ttl_ms)
+        .filter(|due| *due > 0)
+        .ok_or("execution.recovery.light.full_valid_ms must exceed recovery.health_ttl_ms")?;
+    light.commission_refresh_ms = light.full_valid_ms;
+    let lower = recovery.refresh_ms.max(recovery.maximum_cycle_ms).saturating_add(1);
+    let upper = light.full_refresh_ms;
+    let fits = |config: &ConfigFile, spacing: u64| -> Result<()> {
+        let mut trial = config.clone();
+        trial.execution.recovery.light.full_spacing_ms = spacing;
+        trial.execution.recovery.validate()?;
+        validate_execution_timing(&trial, &trial.execution)
+    };
+    if lower > upper {
+        return Err(format!(
+            "execution.recovery: full cycles cannot be spaced above the light refresh and \
+             cycle bounds ({lower} ms) and below their due time ({upper} ms)"));
+    }
+    fits(config, upper)?;
+    let (mut low, mut high) = (lower, upper);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if fits(config, middle).is_ok() { high = middle } else { low = middle + 1 }
+    }
+    config.execution.recovery.light.full_spacing_ms = high;
+    Ok(())
+}
 pub fn validate_execution_timing(
     config: &ConfigFile,
     execution: &crate::driver::Config,
@@ -686,7 +846,9 @@ pub fn validate_execution_timing(
         }
     }
     let interval = Some(core.safety_policy.renewal_interval_ms());
-    let reserve = crate::binance_request_load::standing_reserve(core, &core.requests)?;
+    // Startup checks the minimum scope of one prospective order per side.
+    // Recovery and the driver recalculate it from the recovered obligations.
+    let reserve = crate::binance_request_load::standing_reserve(core, &core.requests, 2)?;
     let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits, &reserve)?;
     crate::binance_request_load::check_scheduler(&config.binding, recovery, interval, &pools)?;
     crate::binance_request_load::check_ws_light(recovery, &core.requests.budget.limits, &reserve)?;
@@ -696,37 +858,26 @@ pub fn validate_execution_timing(
     let full = crate::auto_recovery::FULL_QUERIES_WITHOUT_COMMISSION;
     let commission = u64::from(crate::auto_recovery::reads_commission(binding));
     use crate::binance_request_load::{Work, work_cost_with_floor};
-    let cycles: Vec<(&str, u64, u64, Vec<Work>)> = match &recovery.light {
-        None => vec![(
-            "recovery cycles",
-            full + commission,
+    let light = &recovery.light;
+    let cycles: Vec<(&str, u64, u64, Vec<Work>)> = vec![
+        (
+            "light refreshes",
+            crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH,
             recovery.refresh_ms,
+            vec![Work::Light],
+        ),
+        ("full cycles", full, light.full_spacing_ms, vec![Work::Full]),
+        (
+            "commission reads",
+            commission,
+            light.commission_refresh_ms,
             if commission > 0 {
-                vec![Work::Full, Work::Commission]
+                vec![Work::Commission]
             } else {
-                vec![Work::Full]
+                Vec::new()
             },
-        )],
-        Some(light) => vec![
-            (
-                "light refreshes",
-                crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH,
-                recovery.refresh_ms,
-                vec![Work::Light],
-            ),
-            ("full cycles", full, light.full_spacing_ms, vec![Work::Full]),
-            (
-                "commission reads",
-                commission,
-                light.commission_refresh_ms,
-                if commission > 0 {
-                    vec![Work::Commission]
-                } else {
-                    Vec::new()
-                },
-            ),
-        ],
-    };
+        ),
+    ];
     let query_costs = core
         .requests
         .command_costs
@@ -803,36 +954,6 @@ fn private_report_delay_ns(state: &mm_core::engine::State, event_ms: u64, receiv
 }
 /// Binance closes a connection that sends no ping for a minute.
 const BINANCE_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
-/// Pure public observations are fsynced in batches bounded by a record count
-/// and an age. Every order, cancel or service request is still preceded by a
-/// durable record whose fsync covers every earlier Core
-/// record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct GroupCommitConfig {
-    /// false: every record is fsynced on its own, as before.
-    pub enabled: bool,
-    pub maximum_records: usize,
-    pub maximum_age_ms: u64,
-}
-impl Default for GroupCommitConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            maximum_records: 1024,
-            maximum_age_ms: 5,
-        }
-    }
-}
-impl GroupCommitConfig {
-    fn bounds(&self) -> Option<GroupCommit> {
-        self.enabled.then(|| GroupCommit {
-            maximum_records: self.maximum_records,
-            maximum_age: Duration::from_millis(self.maximum_age_ms),
-            ..GroupCommit::default()
-        })
-    }
-}
 #[derive(Serialize)]
 pub struct Report {
     pub environment: crate::Environment,
@@ -928,11 +1049,13 @@ impl ConfigFile {
                  ({ping}): on a quiet market the pong is the only proof the book is live"
             ));
         }
-        let reference = REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL;
-        if ttl < reference {
+        // The feed health must outlast the Mark stream's continuity bound,
+        // or a stream on time would read as dead between publications.
+        let continuity = mm_core::facts::MARK_CONTINUITY_NS / 1_000_000;
+        if ttl < continuity {
             return Err(format!(
-                "core.safety_policy.health_ttl_ms ({ttl}) is below {REFERENCE_PERIODS_PER_TTL} \
-                 reference/ticker periods ({reference} ms)"
+                "core.safety_policy.health_ttl_ms ({ttl}) is below the Mark stream's \
+                 continuity bound ({continuity} ms)"
             ));
         }
         Ok(())
@@ -970,9 +1093,6 @@ impl ConfigFile {
                 .as_millis(),
         )?;
         self.core.requests.budget.validate_throttle()?;
-        if self.execution.clock_check_interval_ms == 0 {
-            return Err("execution.clock_check_interval_ms must be positive".into());
-        }
         let (soft, _) = self.core_wal_reserves();
         // The wal_budget halt latches one maximum record before the watermark;
         // without that room the service would start halted.
@@ -1014,6 +1134,7 @@ impl ConfigFile {
         }
         if let Some(public) = &self.public_learning {
             public.validate()?;
+            public.spec(&self.core.contract.limits)?;
         }
         if let Some(policy) = &self.model_lifecycle {
             policy.validate()?;
@@ -1032,10 +1153,7 @@ impl ConfigFile {
         if !execution.emergency_only && self.model_lifecycle.is_none() {
             return Err("execution that may quote requires the economic model lifecycle".into());
         }
-        validate_execution_freshness(
-            execution,
-            self.public_learning.as_ref().map(|public| public.maximum_market_age_ns),
-        )?;
+        validate_execution_freshness(execution)?;
         execution.recovery.validate()?;
         validate_execution_timing(self, execution)?;
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
@@ -1279,8 +1397,7 @@ pub(crate) fn run_stoppable(
             .clone()
             .ok_or("the service runs only a configuration loaded by its approved SHA-256")?,
     })?;
-    let group = GroupCommitConfig::default().bounds();
-    engine.set_group_commit(group)?;
+    engine.set_group_commit(Some(GroupCommit::default()))?;
     // Learning observes every record from here on; the statistics are first
     // formed through the head just committed.
     // An emergency takeover never waits on a statistics rebuild.
@@ -1437,7 +1554,7 @@ pub(crate) fn run_stoppable(
     crate::driver::refuse_while_cooling_down(
         engine.state().requests.budget.blocked_until_ms,
         wall() / 1_000_000,
-        execution.server_uncertainty_ms,
+        crate::clock_check::uncertainty_ms(engine.state()),
     )?;
     // A stop file or signal received during startup is taken at every
     // remaining startup step, not only
@@ -1478,7 +1595,7 @@ pub(crate) fn run_stoppable(
     // a stop before connecting streams or beginning that bootstrap.
     startup_interrupted |= startup_stop();
     let gate = Arc::new(AtomicBool::new(false));
-    let (budget_tx, budget_rx) = mpsc::sync_channel(MAXIMUM_BATCH_RECORDS);
+    let (budget_tx, budget_rx) = mpsc::sync_channel(broker_queue_capacity(&engine.state().requests)?);
     let broker = crate::broker::Broker::new(
         budget_tx,
         Duration::from_millis(config.timeout_ms),
@@ -1487,15 +1604,16 @@ pub(crate) fn run_stoppable(
     let stop = Arc::new(AtomicBool::new(false));
     // One bounded queue per stream, so a full public queue never refuses a
     // private record; the two are taken in receive order (`Ingress`).
-    let (tx_public, rx_public) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
-    let (tx_private, rx_private) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
+    let ingress_bytes = Arc::new(IngressBytes::new()?);
+    let (tx_public, rx_public) = mpsc::channel();
+    let (tx_private, rx_private) = mpsc::channel();
     // Receive stamps read by the public and private stream workers and not
     // yet handed to this thread (see `stream::Options::inflight`).
     let inflight = [
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     ];
-    let mut ingress = Ingress::new(rx_public, rx_private, inflight.clone(), origin, base_ns);
+    let mut ingress = Ingress::new(rx_public, rx_private, inflight.clone(), origin, base_ns, ingress_bytes.clone());
     // What ends this thread's idle park (#409 K0): a queued stream record,
     // a finished decision, a durable order attempt, a venue response.
     let service_waker = crate::wake::Waker::current();
@@ -1554,6 +1672,7 @@ pub(crate) fn run_stoppable(
             continue;
         }
         let tx = if private { tx_private.clone() } else { tx_public.clone() };
+        let bytes = ingress_bytes.clone();
         let waker = service_waker.clone();
         let options = stream::Options {
             binding: stream_binding.clone(),
@@ -1562,7 +1681,6 @@ pub(crate) fn run_stoppable(
             timeout_ms: config.timeout_ms,
             maximum_bytes: config.maximum_record_bytes,
             duration,
-            reconnects: config.reconnects,
             private,
             origin,
             base_ns,
@@ -1593,7 +1711,17 @@ pub(crate) fn run_stoppable(
                 // (`stream::Body`); the service never reads its bytes.
                 let connection = r.connection;
                 let disconnect = matches!(r.body, stream::Body::Ended { .. });
-                match tx.try_send(Ok(r)) {
+                let side = usize::from(private);
+                let cost = r.retained_bytes();
+                let sent = if bytes.admit(side, cost) {
+                    tx.send(Ok(r)).map_err(|_| {
+                        bytes.release(side, cost);
+                        mpsc::TrySendError::Disconnected(())
+                    })
+                } else {
+                    Err(mpsc::TrySendError::Full(()))
+                };
+                match sent {
                     Ok(()) => {
                         waker.unpark();
                         Ok(())
@@ -1852,7 +1980,9 @@ pub(crate) fn run_stoppable(
                 }
                 engine.commit_pending()?;
             }
-            for _ in 0..MAXIMUM_BATCH_RECORDS {
+            // Bounded by the drain time like ingress, not by a record count.
+            let serving = Instant::now();
+            while serving.elapsed() < MAXIMUM_DRAIN {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
@@ -1938,7 +2068,7 @@ pub(crate) fn run_stoppable(
                 last_status = Some(Instant::now());
             }
             // Drain a bounded batch of ingress records per turn. The batch is
-            // bounded by MAXIMUM_BATCH_RECORDS so a continuously full queue cannot starve
+            // bounded by MAXIMUM_DRAIN so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
@@ -1952,7 +2082,7 @@ pub(crate) fn run_stoppable(
             // slow records, and a long drain would read as a stalled process.
             let draining = Instant::now();
             let mut drain_cut = false;
-            while drained < MAXIMUM_BATCH_RECORDS {
+            loop {
                 // Not while one is still being written: the next begins when
                 // that one has finished, and ingress is not held for it.
                 if checkpoint_job.is_none() && engine.checkpoint_due() {
@@ -1982,9 +2112,17 @@ pub(crate) fn run_stoppable(
                         }
                     }
                 }
-                if drained > 0 && draining.elapsed() >= MAXIMUM_DRAIN {
-                    drain_cut = true;
-                    break;
+                if drained > 0 {
+                    let elapsed = draining.elapsed();
+                    // Use this turn's mean cost only to yield early.
+                    // It is not a guarantee about the next record.
+                    let observed_per_record = elapsed / drained as u32;
+                    if elapsed >= MAXIMUM_DRAIN
+                        || observed_per_record >= MAXIMUM_DRAIN.saturating_sub(elapsed)
+                    {
+                        drain_cut = true;
+                        break;
+                    }
                 }
                 // Overloads first: they decide what the next record is worth.
                 if overload_private.latest().is_some() {
@@ -2112,7 +2250,7 @@ pub(crate) fn run_stoppable(
                         let private_frame = matches!(record.body, stream::Body::Private(_));
                         let public_alive = matches!(
                             record.body,
-                            stream::Body::Public(_) | stream::Body::Heartbeat { private: false }
+                            stream::Body::Public(_) | stream::Body::Heartbeat { private: false, .. }
                         );
                         let filter_units_before = engine.state().queue_filter_units_total();
                         let applying = Instant::now();
@@ -2120,10 +2258,10 @@ pub(crate) fn run_stoppable(
                         // and is handed to the Core as it is.
                         let applied = match record.body {
                             stream::Body::PrivateReady => session
-                                .transport_at(&mut engine, true, record.receive_ns, now)
+                                .transport_at(&mut engine, true, false, record.receive_ns, now)
                                 .map(|_| ()),
-                            stream::Body::Heartbeat { private } => session
-                                .transport_at(&mut engine, private, record.receive_ns, now)
+                            stream::Body::Heartbeat { private, depth } => session
+                                .transport_at(&mut engine, private, depth, record.receive_ns, now)
                                 .map(|_| ()),
                             stream::Body::Ended { private, .. } => {
                                 session.disconnect(&mut engine, private)
@@ -2259,12 +2397,12 @@ pub(crate) fn run_stoppable(
                 last_counts = now_counts;
             }
             // Background work yields while a record is still queued at the
-            // end of this turn. A drain that ended on its own bound (count,
+            // end of this turn. A drain that ended on its own bound (drain
             // time or a checkpoint cut) did not see the queues empty: their
             // heads, if any, are taken off now, the earlier received is
             // applied first by the next turn, and its age is the backlog's. Reported
             // on every turn, before anything below can end the turn early.
-            if !(drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut) {
+            if checkpoint_cut || drain_cut {
                 let _ = ingress.queued();
             }
             crate::model_lifecycle::background::event_turn(ingress.held_receive_ns().map(|queued| {
@@ -2453,11 +2591,10 @@ pub(crate) fn run_stoppable(
                         .detail(&reason),
                 );
             }
-            let no_backlog =
-                drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut;
-            // The drain ended at its record or time bound, not at an empty
+            let no_backlog = !checkpoint_cut && !drain_cut;
+            // The drain ended at its time bound, not at an empty
             // queue (a checkpoint ending it early says nothing of the queue).
-            let ingress_backlog = drained >= MAXIMUM_BATCH_RECORDS || drain_cut;
+            let ingress_backlog = drain_cut;
             let emit_lifecycle_notes = |notes: Vec<crate::model_lifecycle::Note>, engine: &Engine| {
                         for note in notes {
                             let mut event = Log::new(Category::Model, Reason::ModelLifecycle)
@@ -3236,7 +3373,9 @@ pub fn load_approved(
 }
 
 fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
-    let config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let mut config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    derive_network_timing(&mut config)?;
+    derive_recovery_cadence(&mut config)?;
     if let Some(policy) = &config.model_lifecycle {
         policy.validate()?;
     }

@@ -739,7 +739,7 @@ pub(crate) fn joint_fills(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::generator::tests::{Law, Wait, base, constraints, economics, execution, mark};
+    use super::super::generator::tests::{Law, Wait, base, economics, execution, mark};
     use super::super::generator::{CountTarget, Coupling, PredictedEvent, Representatives, StopRule, build_rows};
     use super::super::joint_fill::{self, Change, tests::test_contract};
     use crate::joint::control::OrderKey;
@@ -748,7 +748,7 @@ mod tests {
     /// T_1(s) = 1 − e^{−λs} exactly, C_1(s) = jump·T_1(s).
     fn fill_chain(lambda: f64, jump: i64, seconds: f64) -> (f64, f64, CountMoments) {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let key = OrderKey { id: 1, generation: 1 };
         let mut start = base();
         start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn the_tilt_response_is_the_derivative_of_the_tilted_chain() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let key = OrderKey { id: 1, generation: 1 };
         let mut start = base();
         start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
@@ -902,7 +902,7 @@ mod tests {
     fn a_stopping_set_freezes_the_count_at_the_first_print_or_shift() {
         let (lambda, mu, seconds) = (1.5, 0.5, 0.9);
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let key = OrderKey { id: 1, generation: 1 };
         let mut start = base();
         start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
@@ -963,7 +963,7 @@ mod tests {
     fn a_frozen_count_keeps_the_chain_moving_to_the_horizon() {
         let (lambda, mu, seconds) = (1.2, 0.5, 1.4);
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let key = OrderKey { id: 1, generation: 1 };
         let mut start = base();
         start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 2 });
@@ -1005,7 +1005,7 @@ mod tests {
         let (lambda, seconds) = (1.2, 0.7);
         let (p, q, r) = (0.5, 0.3, 0.2);
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let (bid, ask) = (OrderKey { id: 1, generation: 1 }, OrderKey { id: 2, generation: 1 });
         let mut start = base();
         start.core.orders = [
@@ -1048,7 +1048,7 @@ mod tests {
     fn canonical_rows_keep_the_queue_progress() {
         let (nu, lambda, seconds) = (1.0, 1.0, 60.0);
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let key = OrderKey { id: 1, generation: 1 };
         let mut start = base();
         start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 2, remaining: 1 });

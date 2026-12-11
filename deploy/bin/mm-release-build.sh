@@ -100,7 +100,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bin" "$stage/systemd"
 install -m 0755 "$target/$triple/release/exchange-connectors" "$stage/bin/exchange-connectors"
 build_elapsed=$((SECONDS - build_started))
-for f in mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-mkpolicy.py mm-report.py mm-preflight.sh mm-release-manifest.py mm-release-install.sh; do
+for f in mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-report.py mm-preflight.sh mm-release-manifest.py mm-release-install.sh; do
   install -m 0755 "$repo/deploy/bin/$f" "$stage/bin/$f"
 done
 for u in "$repo"/deploy/systemd/*.service; do

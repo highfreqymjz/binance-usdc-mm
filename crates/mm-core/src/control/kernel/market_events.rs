@@ -1702,7 +1702,7 @@ pub(crate) mod tests {
         normalize(&mut marks).unwrap();
     }
 
-    use super::super::generator::tests::{Wait, base, constraints, economics};
+    use super::super::generator::tests::{Wait, base, economics};
     use super::super::joint_fill::{self as joint_fill, PendingCommand, RequestedOrder, tests::test_contract};
 
     /// A held long position of `inventory` lots, BBO 100/101 (tick 1 atom),
@@ -1874,7 +1874,7 @@ pub(crate) mod tests {
     #[test]
     fn an_executed_reduction_pays_one_taker_fee_and_waits_for_its_report() {
         let contract = test_contract();
-        let economics = economics(&contract, &constraints());
+        let economics = economics(&contract);
         let (state, command) = selling(3, 5, 3, 100);
         let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         let later = marks.iter().find(|mark| !mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();

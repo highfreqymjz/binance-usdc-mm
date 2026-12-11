@@ -3,7 +3,6 @@
 
 usage: mm-mkconfig.py --venue binance --symbol SYMBOL [--bin PATH]
                       --out DIR --live-policy PATH
-                      --server-uncertainty-ms N
                       --exclusive-request-scopes
 
 The runtime fetches public exchangeInfo using the instance network guard.
@@ -354,46 +353,17 @@ def percent_price(f):
 
 def initialize_public_learning(config, rules, origin):
     """Generate a fresh learning policy from the instance and official rules."""
-    tick = rules["units"]["tick"]
-    lot = rules["units"]["lot"]
-    first_tick = max(1, (rules["min_price"] + tick - 1) // tick)
-    last_tick = (rules["max_price"] or I64) // tick
-    maximum_lots = rules["max_quantity"] // lot
-    core = config["core"]
-    # The oldest market a released model may decide on: three of the venue's
-    # one-second reference/Mark publication periods, the bound the daemon
-    # enforces with execution (daemon.rs MAXIMUM_EXECUTION_MARKET_AGE_NS).
-    maximum_age = 3 * 1_000 * 1_000_000
+    # The Mark support is derived in Rust from the exchange's price rules
+    # (MarketSupport::of_limits) and each market source carries its own
+    # validity in Core: nothing about either is configured.
     config["model_lifecycle"] = {}
-    config["public_learning"] = {
-        "time_origin_ns": origin,
-        "support": {
-            "minimum_spread_ticks": 1,
-            "maximum_spread_ticks": last_tick,
-            "minimum_mark_ticks": first_tick,
-            "maximum_mark_ticks": last_tick,
-            "maximum_market_age_ns": maximum_age,
-            "maximum_order_lots": maximum_lots,
-            "maximum_inventory_lots": maximum_lots,
-        },
-        "maximum_market_age_ns": maximum_age,
-    }
+    config["public_learning"] = {"time_origin_ns": origin}
 
 
-def check_learning_contract(lifecycle, public):
-    """The Trader learns the public market law and the control in process."""
-    if public is None and lifecycle is not None:
-        raise Refused("model lifecycle requires a public learning policy: control learning consumes the market law")
-
-
-def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):
-    for name, value in (("transport-drain-ms", transport_drain_ms),
-                        ("server-uncertainty-ms", server_uncertainty_ms)):
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= U64:
-            raise Refused("%s must be a positive u64 integer" % name)
-    return {"bootstrap": {"exclusive_scopes": sorted(limits),
-                          "transport_drain_ms": transport_drain_ms},
-            "server_uncertainty_ms": server_uncertainty_ms}
+def public_request_policy(limits):
+    # The venue clock uncertainty is calibrated at runtime from each
+    # measured round trip (clock_check::calibrate), never configured.
+    return {"bootstrap": {"exclusive_scopes": sorted(limits)}}
 
 
 def publish_config(directory, config, binary, venue, symbol):
@@ -426,11 +396,11 @@ def publish_config(directory, config, binary, venue, symbol):
 
 def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity):
     required = {"deployment", "account", "account_policy", "account_product_access_confirmed", "money_decimals",
-                "quantity_decimals", "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
+                "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
     if not isinstance(policy, dict) or set(policy) != required:
         raise Refused("Live policy requires " + ", ".join(sorted(required)))
     # The ws-fapi command connection's key type, declared by the approver in
-    # the policy (mm-mkpolicy.py --command-key). Selection (final design R4
+    # the policy. Selection (final design R4
     # closing line 12): an already authorized Ed25519 key of this account is
     # preferred (ed25519: one session.logon per connection; every command
     # still carries timestamp and recvWindow); hmac only when the account has
@@ -445,20 +415,20 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     if policy["account_product_access_confirmed"] is not True:
         raise Refused("account product eligibility must be confirmed")
     mandate = policy["mandate"]
-    if (args.symbol != "SOLUSDC" or mandate.get("capital_authorization") != "dedicated_account_equity"
-            or not isinstance(mandate.get("operating"), dict)):
-        raise Refused("Live expects SOLUSDC and a dedicated account equity mandate")
+    if args.symbol != "SOLUSDC" or mandate.get("operating") != {}:
+        raise Refused("Live expects SOLUSDC and an operating authorization ({}; the dedicated account's "
+                      "equity is the only capital mode and no stress scenario is configured)")
+    for retired in ("capital_authorization",):
+        if retired in mandate:
+            raise Refused(f"mandate.{retired} is retired: the dedicated account's equity is the only capital mode")
     end = mandate.get("expires_ns")
     cutoff = mandate.get("disposal_cutoff_ns")
     if type(end) is not int or type(cutoff) is not int or not time.time_ns() < end <= cutoff <= U64:
         raise Refused("Live policy requires reviewed operating and disposal deadlines")
     units = rules["units"]
     money = policy["money_decimals"]
-    if (type(money) is not int
-            or not units["price_decimals"] + units["quantity_decimals"] <= money <= 18
-            or type(policy["quantity_decimals"]) is not int
-            or policy["quantity_decimals"] != units["quantity_decimals"]):
-        raise Refused("Live mandate and maintenance must use reviewed money and quantity atom scales")
+    if type(money) is not int or not units["price_decimals"] + units["quantity_decimals"] <= money <= 18:
+        raise Refused("Live money atom scale must represent notional at the venue price and quantity precision")
     inception = policy["account_inception_ms"]
     if type(inception) is not int or not 0 < inception < time.time_ns() // 1_000_000:
         raise Refused("Live account inception must be an explicit earlier exchange time in milliseconds")
@@ -498,41 +468,39 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     )
     if band is not None:
         contract["price_band"] = band
-    # Local defaults for one instrument. The runtime checks request
-    # loads against the observed venue windows and refuses incompatible timing.
-    timeout = 300
+    # The WebSocket limits Binance USDⓈ-M publishes (WebSocket Market
+    # Streams / Account limits): 300 connection attempts per 5 minutes per IP
+    # and 10 incoming messages per second per connection. One shared
+    # message window across every link is the per-connection rule's sound
+    # cover. REST weights and order counts come from exchangeInfo.
     configured_requests = {
         "budget": {
-            "version": 1, "limits": {"ws-connect-local": {"window_ms": 60_000, "capacity": 30},
-                                     "ws-message-local": {"window_ms": 1_000, "capacity": 32}},
+            "version": 1, "limits": {"ws-connect-local": {"window_ms": 300_000, "capacity": 300},
+                                     "ws-message-local": {"window_ms": 1_000, "capacity": 10}},
             "token_buckets": {}, "token_states": {}, "last_serial": 0, "protected": {},
             "usage": {}, "reservations": {}, "latest_server_lower_ms": 0, "blocked_until_ms": 0,
             "throttle": {}, "throttle_streak": 0,
-            # Every venue request and WebSocket message holds a reservation
-            # until all its accounting windows end: one-minute REST/connect
-            # windows and ~12 pings/s on three links exceed 128 at start-up.
-            "maximum_reservations": 4096, "maximum_windows": 8,
         },
         "command_costs": {"ws_connect": {"ws-connect-local": 1}, "ws_message": {"ws-message-local": 1}},
     }
     return {
-        "timeout_ms": timeout, "ping_interval_ms": 390, "silence_timeout_ms": 1_500,
+        # Request timeout, ping, silence and reconnection are derived at load
+        # (daemon::derive_network_timing); none is configured.
         "command_key": policy["command_key"],
-        "reconnects": 8, "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
+        "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
         "binding": {"venue": args.venue, "environment": "live", "deployment": policy["deployment"],
                     "contract": contract},
-        "core": {"contract": contract, "mandate": mandate, "maximum_orders": 8,
-                 "maximum_commands": 32, "maximum_book_levels": 4_096,
-                 "maximum_frame_facts": 8_192, "maximum_sources": 64, "requests": configured_requests,
+        "core": {"contract": contract, "mandate": mandate,
+                 "requests": configured_requests,
                  "safety_policy": {"provenance": "live-first-install", "health_ttl_ms": 5_000,
                                    "countdown_ms": 30_000, "delivery_budget_ms": 1_000}},
         "execution": {"owner": "live-" + os.path.basename(directory), "clock_epoch": policy["deployment"],
                       "lease_ms": 6_000, "maximum_admission_ms": 350,
-                      "recovery": {"inception_ms": inception, "retained_since_ms": inception,
-                                   "maximum_pages": 32, "refresh_ms": 2_000, "health_ttl_ms": 5_000,
-                                   "maximum_cycle_ms": 950, "light": {"full_refresh_ms": 120_000,
-                                       "full_spacing_ms": 60_000, "full_valid_ms": 900_000,
-                                       "commission_refresh_ms": 300_000}}},
+                      "recovery": {"inception_ms": inception,
+                                   # Refresh, full-cycle due and spacing and the commission
+                                   # re-read are derived at load (daemon::derive_recovery_cadence).
+                                   "health_ttl_ms": 5_000,
+                                   "maximum_cycle_ms": 950, "light": {"full_valid_ms": 900_000}}},
     }
 
 
@@ -560,27 +528,9 @@ def prepare_live(args, directory):
     config = live_initial_config(policy, args, rules, multiplier, band, market, directory, market_identity(body, args.symbol))
     limits.update(read_ws_limits(args.bin, args.venue, args.symbol, directory))
     rebuild_request_limits(config["core"]["requests"], limits)
-    config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"],
-                                                      config["timeout_ms"], args.server_uncertainty_ms))
+    config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"]))
     origin = time.time_ns()
-    if args.learning_import_config is not None:
-        # The predecessor's evidence is in its model clock: an import needs
-        # the same origin, or every public-law block is another policy's.
-        with open(args.learning_import_config) as source:
-            predecessor = json.load(source)
-        public = predecessor.get("public_learning") or {}
-        if not isinstance(public.get("time_origin_ns"), int):
-            raise Refused("the predecessor configuration has no public learning clock origin")
-        identity = (predecessor.get("binding") or {}).get("contract", {}).get("identity", {})
-        if identity.get("instrument") != args.symbol:
-            raise Refused("the predecessor learned another instrument; nothing would be imported")
-        origin = public["time_origin_ns"]
-        config["learning_import"] = {
-            "source_config": os.path.realpath(args.learning_import_config),
-            "source_checkpoint": os.path.realpath(args.learning_import_checkpoint),
-        }
     initialize_public_learning(config, rules, origin)
-    check_learning_contract(config["model_lifecycle"], config["public_learning"])
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)
@@ -599,18 +549,12 @@ def main(argv=None):
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
     ap.add_argument("--live-policy", required=True, help="reviewed Live account and funding authority for a fresh instance")
-    ap.add_argument("--server-uncertainty-ms", required=True, type=int,
-                    help="operator-declared server clock uncertainty bound, verified at runtime")
     ap.add_argument("--exclusive-request-scopes", action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
-    ap.add_argument("--learning-import-config", help="predecessor's config.json, offered once to the new ledger")
-    ap.add_argument("--learning-import-checkpoint", help="predecessor's trader-learning-v*.json.gz")
     a = ap.parse_args(argv)
     try:
-        if (a.learning_import_config is None) != (a.learning_import_checkpoint is None):
-            raise Refused("a learning import needs both the predecessor's config and its checkpoint")
-        if not a.exclusive_request_scopes or a.server_uncertainty_ms <= 0:
-            raise Refused("Live first install needs exclusive request scopes and positive clock uncertainty")
+        if not a.exclusive_request_scopes:
+            raise Refused("Live first install needs exclusive request scopes")
         out = os.path.abspath(a.out)
         os.makedirs(out, mode=0o750, exist_ok=True)
         print(json.dumps(prepare_live(a, out), indent=1))

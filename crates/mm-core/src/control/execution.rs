@@ -2001,7 +2001,7 @@ mod tests {
     #[test]
     fn the_probe_expands_without_an_own_order() {
         let units = crate::rules::Units { price_decimals: 2, quantity_decimals: 0, tick: 1, lot: 1 };
-        let mut book = Book::new(units, 100).unwrap();
+        let mut book = Book::new(units).unwrap();
         book.bids.insert(100, 10);
         book.asks.insert(102, 10);
         let prints = [(5, 2, 0), (6, 1, 0)];

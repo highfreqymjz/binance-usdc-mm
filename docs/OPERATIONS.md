@@ -39,7 +39,7 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 ### Binance REST 逐端点审计（查阅日期 2026-12-09）
 
-范围：`crates/exchange-connectors` 中全部 Binance USDⓈ-M REST 调用（`rest.rs` 的 `Query`、`service.rs` 保护写、`execution.rs` 保护撤单/处置单、`stream.rs` 深度快照与 listenKey、`clock_check.rs`、`binance_history.rs`）。权重为官方文档值（REST 见 `binance_request_load.rs` 顶部所列 REST 页面；WS 见下列页面），均未经实盘核验；运行时以每个应答的 `X-MBX-USED-WEIGHT-*` / `rateLimits` 记账。频率按 `mm-mkconfig.py` 生成的配置：`recovery.refresh_ms=2000`（轻刷新），`light.full_spacing_ms=60000`（完整核账最短间隔），`commission_refresh_ms=300000`，`clock_check_interval_ms` 默认 300000，listenKey 续期 30 分钟，deadman 续期按 `safety_policy.renewal_interval_ms`。
+范围：`crates/exchange-connectors` 中全部 Binance USDⓈ-M REST 调用（`rest.rs` 的 `Query`、`service.rs` 保护写、`execution.rs` 保护撤单/处置单、`stream.rs` 深度快照与 listenKey、`clock_check.rs`、`binance_history.rs`）。权重为官方文档值（REST 见 `binance_request_load.rs` 顶部所列 REST 页面；WS 见下列页面），均未经实盘核验；运行时以每个应答的 `X-MBX-USED-WEIGHT-*` / `rateLimits` 记账。频率在加载时推导（`daemon::derive_recovery_cadence`），不再配置：轻刷新周期 = `health_ttl_ms − 2×maximum_cycle_ms − ping − 2×maximum_admission_ms − 1`（生成配置下约 2009 ms）；完整核账在上次干净核账后 `full_valid_ms − health_ttl_ms` 到期，账户事件/差异/失败提前触发；完整核账最短间隔为使全部请求维度保留常备余量的最短周期（二分求得）；佣金费率按 `full_valid_ms` 证据有效期重读；时钟按每次往返校准的证据有效期重测（`clock_check::calibrate`）；listenKey 续期 30 分钟，deadman 续期按 `safety_policy.renewal_interval_ms`。
 
 规则（最终设计 R4 收尾第 12 行）：实时事实优先订阅流；有语义等价 WS API 方法的频繁查询优先 WS API；REST 只保留无等价 WS 的规则、历史账务、核账、初始化/恢复必要资源和独立保护；不为消灭 REST 牺牲证据、权限或可靠性。WS API 与 REST 的 IP 权重是两个池（REST 单/批下单、改单、撤单同时计入 WS 池），ORDERS 按 UID 共用。
 
@@ -72,7 +72,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 
 `order.modify` 的 `modifyId`：官方 Modify-Order 页（WS 与参数表）列出可选参数 `modifyId`（INT64，“User-defined modification identifier, returned as-is”，不校验唯一性），故普通改单继续发送 `modifyId`=命令 id。
 
-Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`（权重 2），之后命令不再带 `apiKey`/`signature`，仍带 `timestamp`/`recvWindow`；选择规则写在 `mm-mkpolicy.py --command-key` 与 `mm-mkconfig.py`：已有获授权的 Ed25519 密钥则优先，没有才用 `hmac`，工具不新建、不变更、不读取密钥。
+Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`（权重 2），之后命令不再带 `apiKey`/`signature`，仍带 `timestamp`/`recvWindow`；选择规则写在 `mm-mkconfig.py`：已有获授权的 Ed25519 密钥则优先，没有才用 `hmac`，工具不新建、不变更、不读取密钥。
 
 文档 URL（2026-12-09 查阅）：
 - 通用信息、限额池、`session.logon`：https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-api-general-info
@@ -178,7 +178,6 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 冷启动按最终数学规范 §3–6：从有依据的公开条件律、真实命令时钟和队列信念建立联合生成元；后台发布同一反应式价值表，前台以合法计划的提交后状态评分。无固定私有样本门，无旧 H/仿射求解器、假基准或默认估值；实际模型缺口仅影响相关动作，权威责任和独立保护继续。
 
-**一次性学习证据导入（`learning_import`，`model_lifecycle::evidence_import`）。** 新实例（新 WAL）首次形成统计时，可提供前任实例的 `config.json` 与学习检查点（`mm-mkconfig --learning-import-config … --learning-import-checkpoint …`；此时新实例沿用前任的模型时钟原点）。仅当新账本从第一条记录起完整可观察、且从未有本实例检查点时导入一次；导入记录（来源身份、来源切面、检查点 SHA-256、已导入块、丢弃块及原因）随统计保存，之后由本实例检查点延续，不再导入。逐块判断：同一标的为前提；公共律块（市场统计、处置深度、触价深度、资金费校准、公共 Hawkes 律、Official-Mark 律、公共服务层）要求公共学习策略相同；执行块（自有执行、经营窗口、库存退出、回报时钟、零时观测）另要求生命周期策略与执行协议相同；授权相关块（经营约束、前任窗口的终端处置观测、最后拒绝）与流准入状态从不导入；块内任一非零记录序号/链哈希指向前任账本的记录，不能在新账本延续，丢弃并由新账本重新学习；不能按本构建类型解码的块丢弃；前任最后接收时间必须早于新账本第一条记录。导入块中未结束的标签与暴露按重启处理（中断/删失，不计零）。结果写入 `history_lost`/形成说明。
 
 运行中观察失败不再清空统计：后台线程重读学习检查点，在该检查点是本写者保留的 Core 检查点切面或近期链切面时，从它接到当前账本头，失败记录所在的区间记入 `unobserved`；无法认证时才空起步并写 `history_lost`。
 
@@ -330,7 +329,7 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   ```
 
   不带 `--switch`：发布并排装到 `/opt/mm/releases/SHA`，旧服务不受影响。通过：输出 `installed releases/SHA`；`abi.json` 的 glibc 上限 ≤ 目标机 `getconf GNU_LIBC_VERSION`（2.39 是 2026-11 审计值，部署前再读一次）。
-- [ ] 发布只含清单白名单文件（`exchange-connectors`、启动/停止脚本、`mm-mkconfig.py`、`mm-mkpolicy.py`、`mm-report.py`、`mm-preflight.sh`、清单与安装器、两个 systemd 单元、`abi.json`、`build-provenance.json`）。通过：安装器的清单核验通过。
+- [ ] 发布只含清单白名单文件（`exchange-connectors`、启动/停止脚本、`mm-mkconfig.py`、`mm-report.py`、`mm-preflight.sh`、清单与安装器、两个 systemd 单元、`abi.json`、`build-provenance.json`）。通过：安装器的清单核验通过。
 
 ### 2. 旧实例关账（SYSTEM_INVARIANTS §5 交接顺序 1–3）
 
@@ -377,20 +376,9 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   sudo install -m 0600 -o mm -g mm /etc/mm/OLD.env /etc/mm/NEW.env
   ```
 
-- [ ] 生成策略：复用已批准的账户、压力价格情景和退出政策，并核对账户起始时间。确认该账户专用于 SOLUSDC 和动态经营权益。经营开始时刻、T 与 T_g 使用批准的绝对纳秒。
+- [ ] 审核新实例策略文件 `/etc/mm/NEW.policy.json`。由账户负责人按部署手册填写新部署身份、账户起始时间、经营授权及退出政策。确认账户专用于 SOLUSDC 和动态经营权益，经营开始时刻、T 与 T_g 使用批准的绝对纳秒，满足 now ≤ 开始 < T ≤ T_g。策略文件应由部署管理员控制写入权限，服务账户仅需读取。
 
-  ```sh
-  sudo python3 -I /opt/mm/current/bin/mm-mkpolicy.py --from-config /var/lib/mm/OLD/config.json \
-    --deployment NEW --operating-start-not-before-ns "$START_NS" \
-    --expires-ns "$T_NS" --disposal-cutoff-ns "$TG_NS" \
-    --account-product-access-confirmed --dedicated-account-equity-confirmed \
-    --command-key "$COMMAND_KEY" --out /etc/mm/NEW.policy.json
-  sudo chgrp mm /etc/mm/NEW.policy.json
-  ```
-
-  `COMMAND_KEY` 由维护者声明：该账户已有获授权的 Ed25519 密钥时取 `ed25519`（优先），否则取 `hmac`（工具会打印复核提示）。工具不新建、不变更、不读取密钥。迁移器只继承已批准的压力情景及适用的账户、退出授权。
-
-  策略不含凭据；工具拒绝相同部署身份、缺少经营授权或不满足 now ≤ 开始 < T ≤ T_g 的输入，不推导任何时间、金额或比率。
+  账户已有获授权的 Ed25519 密钥时，`command_key` 取 `ed25519`，否则取 `hmac`。凭据由实例的 EnvironmentFile 提供。
 
   **旧责任验收。** 旧实例的历史已消耗亏损、终端账务及授权在旧版中保留。新授权明确接受专用经营权益可能全部损失，且在旧订单、仓位和未决命令核清后生效。
 
@@ -400,10 +388,10 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   sudo systemd-run --quiet --wait --pipe -p User=mm -p EnvironmentFile=/etc/mm/NEW.env \
     python3 -I /opt/mm/current/bin/mm-mkconfig.py --venue binance --symbol SOLUSDC \
     --out /var/lib/mm/NEW --live-policy /etc/mm/NEW.policy.json \
-    --server-uncertainty-ms "$CLOCK_BOUND_MS" --exclusive-request-scopes
+    --exclusive-request-scopes
   ```
 
-  `CLOCK_BOUND_MS` 取步骤 3 chrony 实测偏差上界。生成器核对账户的持仓模式、保证金模式、杠杆和自动追加保证金状态，与已审策略不符即拒绝；完成前已调用 `validate-execution`。通过：输出 `config.json` 路径。
+  时钟不确定度不再配置：运行时以每次 `/fapi/v1/time` 往返的发送/接收时刻夹出偏移区间，按区间幅度、毫秒分辨率与内核最大调频 500 ppm 自动校准，并在证据有效期满前重测（`clock_check::calibrate`）。生成器核对账户的持仓模式、保证金模式、杠杆和自动追加保证金状态，与已审策略不符即拒绝；完成前已调用 `validate-execution`。通过：输出 `config.json` 路径。
 - [ ] 空 WAL：`/var/lib/mm/NEW` 下没有 `core.wal`、`core.wal.ckpt*`、`trader-learning-v*.json.gz`、`emergency/`。`mm-real-run` 在 `core.wal` 不存在时不带 `--resume` 启动，Core 从交易所账户事实（`execution.recovery.inception_ms` 起）建账；Trader 的学习状态按「学习统计的持久化」第 3 种结果从新 WAL 首条记录起完整记录，`history_lost` 应为空。
 
 ### 5. 启动授权（deploy/README.md「Execution 启动授权文件」）

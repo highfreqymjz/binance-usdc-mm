@@ -4,12 +4,12 @@ use super::interval::Interval;
 use super::inventory::InventoryBoundary;
 use super::mark_risk::OfficialMarkRiskEvidence;
 use super::model::{Model, Watermark, is_sha256};
-use super::reward::OperatingConstraints;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 116;
+/// 117: released wealth envelope and per-piece exit rows.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 119;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -70,9 +70,6 @@ pub struct HorizonFundingEvidence {
 pub struct ContinuationInputs {
     pub official_mark: Result<OfficialMarkRiskEvidence>,
     pub funding: Result<HorizonFundingEvidence>,
-    /// The constraint prices the release's rewards are scored with: those
-    /// the snapshot publishing it carries.
-    pub constraints: Result<OperatingConstraints>,
     pub solver: ContinuationSolverSettings,
 }
 
@@ -452,7 +449,6 @@ pub struct ControlSnapshot {
     /// Shared immutable payloads keep publication and event clones bounded by
     /// metadata size. Serde writes their contents into the publication.
     pub continuation: std::sync::Arc<LocalContinuation>,
-    pub constraints: OperatingConstraints,
 }
 
 impl PartialEq for ControlSnapshot {
@@ -502,10 +498,8 @@ impl ControlSnapshot {
         if self.continuation.official_mark_risk.as_ref().is_some_and(|risk| !self.evidence_through.covers(&risk.through)) {
             return Err("Unknown: Official Mark risk evidence follows the committed snapshot cut".into());
         }
-        if let Some(table) = &self.continuation.released
-            && (table.constraints != self.constraints || self.published_at_ns != self.continuation.valid_from_ns)
-        {
-            return Err("Unknown: the value release was solved under other constraint prices or at another cut".into());
+        if self.continuation.released.is_some() && self.published_at_ns != self.continuation.valid_from_ns {
+            return Err("Unknown: the value release was solved at another cut".into());
         }
         if self.continuation.funding_evidence.as_ref().is_some_and(|funding| {
             !self.evidence_through.covers(&funding.through) || funding.authorization_sha256 != self.authorization_sha256
@@ -519,8 +513,7 @@ impl ControlSnapshot {
         {
             return Err("control snapshot exceeds its local continuation evidence".into());
         }
-        self.evidence_through.validate()?;
-        self.constraints.validate()
+        self.evidence_through.validate()
     }
 
     pub(crate) fn require_current_schema(&self) -> Result<()> {

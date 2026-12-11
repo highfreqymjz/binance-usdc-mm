@@ -14,7 +14,6 @@ pub(crate) const SYMBOL: &str = "TESTUSDC";
 /// Dedicated-account authorization for the in-process fixtures.
 pub(crate) fn mandate() -> mm_core::risk::RiskMandate {
     mm_core::risk::RiskMandate {
-        capital_authorization: mm_core::risk::CapitalAuthorization::DedicatedAccountEquity,
         operating: None,
         operating_start_not_before_ns: None,
         provenance: "engine rig".into(),
@@ -31,7 +30,7 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
     mandate.validate()?;
     let requests = mm_core::request_budget::ManagedRequests {
         budget: mm_core::request_budget::RequestBudget::new(
-            1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
+            1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(),
         )?,
         // Every command kind the Core can attempt costs one request of the
         // rig's single window (`maximum_command_attempts` needs a cost for
@@ -66,8 +65,7 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
             }
         },
         "mandate": mandate,
-        "maximum_orders": 2, "maximum_book_levels": 20, "maximum_frame_facts": 8,
-        "maximum_sources": 32, "maximum_commands": 4, "requests": requests,
+        "requests": requests,
         "safety_policy": { "provenance": "engine rig", "health_ttl_ms": 1_000, "countdown_ms": 10_000, "delivery_budget_ms": 10 }
     }))?)
 }
@@ -173,7 +171,7 @@ impl Rig {
         let offset = crate::rest::binance_clock_offset(sent_ms, received_ms, body.as_bytes())?;
         let observation = crate::clock_check::clock_observation(
             &self.engine.state().config.contract, body.as_bytes(), receive_ns, request_started_ns,
-            received_ms * 1_000_000, request_started_ns.checked_add(validity_ns), offset, uncertainty_ms,
+            received_ms * 1_000_000, request_started_ns.checked_add(validity_ns), offset, Some(uncertainty_ms),
             // Admission (1 s) bounds the venue's acceptance window and
             // covers the write timeout (50 ms): `AccountingTimePolicy::range`.
             std::time::Duration::from_millis(1_000), std::time::Duration::from_millis(50),
@@ -377,9 +375,7 @@ pub(crate) fn quoting_rig_with(
     let mut mandate = mandate();
     mandate.expires_ns = Some(600_000_000_000);
     mandate.disposal_cutoff_ns = Some(900_000_000_000);
-    mandate.operating = Some(mm_core::risk::OperatingAuthorization {
-        operating_stress: None,
-    });
+    mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
     edit(&mut mandate);
     let mut rig = Rig::with_mandate(name, mandate)?;
     let now = rig.standard_market()?;
@@ -415,11 +411,10 @@ pub(crate) fn quoting_rig_with(
         contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through.clone(), units.tick, units.lot,
     )?);
     rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, None)?;
-    let constraints = rig.engine.state().config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
-    let (continuation, _, _, through) = solve_quoting_release(&rig, &model, constraints.clone(), None)?;
+    let (continuation, _, _, through) = solve_quoting_release(&rig, &model, None)?;
     let continuation = std::sync::Arc::new(continuation);
     let state = rig.engine.state();
-    let snapshot = state.control_snapshot(&model, continuation, constraints, through)?;
+    let snapshot = state.control_snapshot(&model, continuation, through)?;
     let clock = state.clock_ns;
     rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, clock)?;
     Ok((rig, model, clock))
@@ -428,13 +423,12 @@ pub(crate) fn quoting_rig_with(
 /// The quoting rig's Value release solved at the rig's committed cut
 /// (`State::local_continuation_from_facts`): its Official Mark evidence
 /// with the quoting price response over T − cut and one receipt pair, the
-/// Funding horizon, the constraint prices `constraints` and the release in
+/// Funding horizon and the release in
 /// force offered for reuse (`incumbent`). Returns the continuation, the
 /// solve its table came from, how the incumbent was refreshed and the cut.
 #[allow(clippy::type_complexity)]
 pub(crate) fn solve_quoting_release(
     rig: &Rig, model: &mm_core::control::model::Model,
-    constraints: mm_core::control::reward::OperatingConstraints,
     incumbent: Option<mm_core::engine::IncumbentRelease<'_>>,
 ) -> RigResult<(
     mm_core::control::snapshot::LocalContinuation, Option<mm_core::engine::ReleaseSolve>,
@@ -476,7 +470,6 @@ pub(crate) fn solve_quoting_release(
     let inputs = mm_core::control::snapshot::ContinuationInputs {
         official_mark: Ok(mark_evidence),
         funding,
-        constraints: Ok(constraints),
         solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
     };
     let (continuation, solve, refresh) = state.local_continuation_from_facts(
@@ -525,7 +518,7 @@ impl Rig {
     pub(crate) fn funding_history(
         &mut self, since_ms: u64, before_ms: u64, rows: &[(u64, &str, &str)], receive_ns: u64,
     ) -> RigResult<u64> {
-        let mut pager = crate::binance_history::FundingPager::new(SYMBOL.into(), since_ms, before_ms, 1)?;
+        let mut pager = crate::binance_history::FundingPager::new(SYMBOL.into(), since_ms, before_ms)?;
         let body = serde_json::to_vec(&rows.iter().map(|&(time, rate, mark)| json!({
             "symbol": SYMBOL, "fundingTime": time, "fundingRate": rate, "markPrice": mark, "rateType": "Regular",
         })).collect::<Vec<_>>())?;
@@ -622,9 +615,7 @@ mod tests {
 
     fn flat_release_rig_with(name: &str, adjust: impl FnOnce(&mut Config)) -> RigResult<(Rig, u64)> {
         let mut mandate = mandate();
-        mandate.operating = Some(mm_core::risk::OperatingAuthorization {
-            operating_stress: None,
-        });
+        mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
         let mut config = config_with(mandate)?;
         adjust(&mut config);
         let mut rig = Rig::with_config(name, config)?;
@@ -666,17 +657,15 @@ mod tests {
         let (sequence, chain_sha256) = rig.engine.committed_watermark();
         let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
         let state = rig.engine.state();
-        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
         let inputs = mm_core::control::snapshot::ContinuationInputs {
             official_mark: Err("flat: not read".into()),
             funding: Err("flat: not read".into()),
-            constraints: Ok(constraints.clone()),
             solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
         };
         let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
             model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()), None,
         )?.0);
-        let snapshot = state.control_snapshot(model, std::sync::Arc::clone(&continuation), constraints, through)?;
+        let snapshot = state.control_snapshot(model, std::sync::Arc::clone(&continuation), through)?;
         Ok((continuation, snapshot))
     }
 
@@ -712,9 +701,8 @@ mod tests {
         other.operating_end_ns -= 1;
         let (sequence, chain_sha256) = rig.engine.committed_watermark();
         let state = rig.engine.state();
-        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
         let refused = state.control_snapshot(
-            &model, std::sync::Arc::new(other), constraints, mm_core::control::model::Watermark { sequence, chain_sha256 },
+            &model, std::sync::Arc::new(other), mm_core::control::model::Watermark { sequence, chain_sha256 },
         );
         let reason = refused.err().ok_or("a release with another operating end was published")?;
         assert_eq!(reason.to_string(), "Unknown: the continuation values another authorized end than its model");
@@ -744,21 +732,19 @@ mod tests {
         Ok(())
     }
 
-    /// The decision's market applicability ends one nanosecond after the
-    /// last instant Core still takes the cut's oldest market fact as fresh
-    /// (now − received ≤ age): Core reads the market at `until − 1` and
-    /// refuses it as stale at `until`.
+    /// The decision's market applicability is the earliest per-source
+    /// validity it read (the Mark's publication continuity, depth transport
+    /// health): Core reads the market at `until − 1` and refuses it at
+    /// `until`.
     #[test]
-    fn market_applicability_ends_one_nanosecond_after_cores_freshness() -> RigResult {
+    fn market_applicability_ends_at_the_earliest_source_validity() -> RigResult {
         let (mut rig, now) = flat_release_rig("freshness")?;
-        let age = 1_000_000_000;
-        let model = install_test_model_with(&mut rig, now, |model| model.support.maximum_market_age_ns = age)?;
+        install_test_model(&mut rig, now)?;
         let state = rig.engine.state();
-        let mut oldest = state.book.receive_ns;
-        oldest = oldest.min(state.official_mark.as_ref().ok_or("no Mark")?.receive_ns);
-        oldest = oldest.min(state.funding_forecast.as_ref().ok_or("no Funding forecast")?.receive_ns);
-        let until = state.market_applicable_until_ns(&model);
-        assert_eq!(until, oldest + age + 1);
+        let mark = state.current_mark_until_ns(now).ok_or("no current Mark deadline")?;
+        let depth = state.current_depth_until_ns(now).ok_or("no depth health")?;
+        let until = state.market_applicable_until_ns(now);
+        assert_eq!(until, depth.min(mark));
         assert!(state.control_inputs(until - 1).is_ok());
         let stale = state.control_inputs(until).err().ok_or("a stale market was read")?;
         assert!(stale.to_string().contains("freshness"), "{stale}");
@@ -1010,14 +996,12 @@ mod tests {
     fn a_release_is_reused_only_while_the_refresh_bounds_its_change() -> RigResult {
         use mm_core::engine::RefreshOutcome;
         let (mut rig, model, now) = quoting_rig("refresh")?;
-        let operating = rig.engine.state().config.mandate.operating.clone().ok_or("no operating authorization")?;
-        let constraints = operating.constraints()?;
-        let (first, solve, _, _) = solve_quoting_release(&rig, &model, constraints.clone(), None)?;
+        let (first, solve, _, _) = solve_quoting_release(&rig, &model, None)?;
         let solve = solve.ok_or("the quoting release is the flat policy")?;
         let table = first.released.clone().ok_or("no released table")?;
         rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let incumbent = || mm_core::engine::IncumbentRelease { model: &model, solve: &solve, table: &table };
-        let (again, _, refresh, _) = solve_quoting_release(&rig, &model, constraints, Some(incumbent()))?;
+        let (again, _, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
         assert_eq!(refresh, Some(RefreshOutcome::Unbounded));
         assert_eq!(refresh == Some(RefreshOutcome::Reused), again.released.as_ref() == Some(&table), "{refresh:?}");
         Ok(())

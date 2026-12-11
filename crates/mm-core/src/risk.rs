@@ -1,7 +1,4 @@
-use crate::{
-    Result,
-    control::reward::OperatingConstraints,
-};
+use crate::Result;
 use serde::{Deserialize, Serialize};
 
 
@@ -15,9 +12,8 @@ fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskMandate {
-    pub capital_authorization: CapitalAuthorization,
-    /// The approved weights of the net reward (`OperatingAuthorization`).
-    /// Absent: no ordinary operating risk is eligible.
+    /// Ordinary operating permission, including any authorized stress scenario.
+    /// Absence disables new ordinary operating risk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating: Option<OperatingAuthorization>,
     /// Approves starting the operating period at the first complete flat
@@ -41,40 +37,18 @@ pub struct RiskMandate {
     pub exit_policy: Option<String>,
 }
 
-/// Permission to operate under the dynamic funds domain, with an optional
-/// approved stress scenario. Production valuation uses net wealth growth.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperatingAuthorization {
-    /// Approved deterministic price scenario for the funds and exit coverage checks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operating_stress: Option<OperatingStress>,
-}
-
+/// Permission to operate under the dynamic funds domain. Its presence is
+/// the permission; solvency, margin, exit and pending duties come from the
+/// reconciled account, the exchange's rules and the model, never from a
+/// configured price scenario. Production valuation uses net wealth growth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OperatingStress {
-    pub price_move_bps: u32,
-}
+pub struct OperatingAuthorization {}
 
 impl OperatingAuthorization {
     pub fn validate(&self) -> Result<()> {
-        if self.operating_stress.is_some_and(|stress| !(1..10_000).contains(&stress.price_move_bps)) {
-            return Err("invalid operating stress move".into());
-        }
         Ok(())
     }
-
-    pub fn constraints(&self) -> Result<OperatingConstraints> {
-        self.validate()?;
-        Ok(OperatingConstraints::default())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CapitalAuthorization {
-    DedicatedAccountEquity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,8 +79,8 @@ impl RiskMandate {
         }
         Ok(())
     }
-    /// The mandate states everything new risk needs (§4.3): T, T_g, quoted
-    /// sides, gross and holding limits and the exit policy g.
+    /// Required authorization for new risk (§4.3): T, T_g, quoted sides
+    /// and the approved exit policy. Core derives the funded exposure domain.
     pub fn complete(&self) -> Result<()> {
         self.validate()?;
         if self.expires_ns.is_none()
@@ -128,21 +102,19 @@ impl RiskMandate {
     }
 
     /// Additional ordinary quote lots inside the currently reachable hard
-    /// exposure domain. Model support, the signed net cap and a fixed gross
-    /// authorization all constrain this result. Account margin and
-    /// price-specific venue filters are applied by the caller at the actual
-    /// candidate price. Economic capital-time remains a scored path resource.
+    /// exposure domain of the reconciled funded lattice. The caller checks
+    /// margin and venue filters again at the actual candidate price.
     pub(crate) fn quote_capacity_lots(
         &self,
         side: i8,
         reachable_atoms: (i64, i64),
         lot_atoms: i64,
-        supported_inventory_lots: i64,
+        funded_inventory_lots: &std::ops::RangeInclusive<i64>,
     ) -> Result<Option<i64>> {
         if !matches!(side, -1 | 1)
             || reachable_atoms.0 > reachable_atoms.1
             || lot_atoms <= 0
-            || supported_inventory_lots < 0
+            || funded_inventory_lots.is_empty()
             || reachable_atoms.0 % lot_atoms != 0
             || reachable_atoms.1 % lot_atoms != 0
         {
@@ -154,12 +126,11 @@ impl RiskMandate {
         }
 
         let lot = i128::from(lot_atoms);
-        let support_atoms = i128::from(supported_inventory_lots) * lot;
         let (low, high) = (i128::from(reachable_atoms.0), i128::from(reachable_atoms.1));
         let support_room = if side > 0 {
-            support_atoms - high
+            i128::from(*funded_inventory_lots.end()) * lot - high
         } else {
-            support_atoms + low
+            low - i128::from(*funded_inventory_lots.start()) * lot
         };
         let capacity = (support_room.max(0) / lot)
             .min(i128::from(i64::MAX));
@@ -217,9 +188,10 @@ mod tests {
 
     #[test]
     fn the_operating_authorization_rejects_retired_economic_weights() {
+        assert!(serde_json::from_str::<OperatingAuthorization>(r#"{}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<OperatingAuthorization>(
             r#"{"operating_stress":{"price_move_bps":500}}"#,
-        ).unwrap().validate().is_ok());
+        ).is_err());
         assert!(serde_json::from_str::<OperatingAuthorization>(
             r#"{"request_price":1.0}"#,
         ).is_err());
@@ -227,8 +199,7 @@ mod tests {
 
     fn mandate() -> RiskMandate {
         RiskMandate {
-            capital_authorization: CapitalAuthorization::DedicatedAccountEquity,
-            operating: Some(OperatingAuthorization { operating_stress: None }),
+            operating: Some(OperatingAuthorization {}),
             operating_start_not_before_ns: None,
             provenance: "test".into(),
             expires_ns: Some(10),
@@ -241,7 +212,7 @@ mod tests {
     #[test]
     fn quote_capacity_obeys_the_model_support_in_each_direction() {
         let account = mandate();
-        assert_eq!(account.quote_capacity_lots(1, (0, 6), 1, 10).unwrap(), Some(4));
-        assert_eq!(account.quote_capacity_lots(-1, (0, 6), 1, 10).unwrap(), Some(10));
+        assert_eq!(account.quote_capacity_lots(1, (0, 6), 1, &(-10..=10)).unwrap(), Some(4));
+        assert_eq!(account.quote_capacity_lots(-1, (0, 6), 1, &(-10..=10)).unwrap(), Some(10));
     }
 }

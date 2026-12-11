@@ -72,9 +72,9 @@ pub fn background_allowance(capacity: u64, reserved: u64) -> u64 {
 pub fn standing_reserve(
     config: &mm_core::engine::Config,
     requests: &ManagedRequests,
+    orders: u64,
 ) -> Result<mm_core::request_budget::Costs> {
-    let mut reserve = protection_footprint(config, requests)?;
-    let orders = u64::try_from(config.maximum_orders).map_err(|_| "reserve order count overflow")?;
+    let mut reserve = protection_footprint(config, requests, orders)?;
     for (kind, times) in [
         ("ws_cancel", orders),
         ("ws_order_status", orders),
@@ -362,7 +362,7 @@ pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
 }
 
 /// One bounded protective continuation, reserved before any new risk. It
-/// covers all configured possible orders (including a pending candidate),
+/// covers live and unresolved orders (including prospective quotes),
 /// both venue sweep types, one full account/history page per kind, per-order
 /// queries/cancels, the declared three renewal attempts, stream maintenance,
 /// and one reduce when the contract permits it. Further pages, repeated
@@ -371,20 +371,20 @@ pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
 pub fn protection_footprint(
     config: &mm_core::engine::Config,
     requests: &ManagedRequests,
+    count: u64,
 ) -> Result<mm_core::request_budget::Costs> {
-    protection_footprint_for_scope(config, requests,
+    protection_footprint_for_scope(config, requests, count,
         config.contract.capabilities.reduce_only_limit || config.contract.capabilities.reduce_only_market)
 }
 
 pub(crate) fn protection_footprint_for_scope(
     config: &mm_core::engine::Config,
     requests: &ManagedRequests,
+    count: u64,
     includes_reduce: bool,
 ) -> Result<mm_core::request_budget::Costs> {
     use mm_core::{request_budget::Costs, service::Kind};
     validate_capability_costs(requests)?;
-    let count =
-        u64::try_from(config.maximum_orders).map_err(|_| "protection order count overflow")?;
     let mut total = Costs::new();
     let mut add = |costs: Costs, times: u64| -> Result<()> {
         for (dimension, cost) in costs {
@@ -571,7 +571,8 @@ pub fn request_weight(wire: &crate::execution::WireRequest) -> Result<u64> {
         "/fapi/v1/commissionRate" => COMMISSION,
         "/fapi/v1/order" => ORDER,
         "/fapi/v1/time" => TIME,
-        "/fapi/v1/depth" if wire.parameters.get("limit").is_some_and(|v| v == "1000") => DEPTH_1000,
+        "/fapi/v1/depth" if wire.parameters.get("limit").and_then(|v| v.parse::<usize>().ok())
+            == Some(crate::protocol::market::REST_DEPTH_LEVELS) => DEPTH_1000,
         _ => return Err(format!("no verified query cost contract for {}", wire.path)),
     };
     if matches!(
@@ -666,33 +667,23 @@ fn scheduler_loads(
         .map(|&pool| {
             let window = pool.window_ms;
             let mut parts = Vec::new();
-            match &policy.light {
-                None => {
-                    let cycles = per_window(window, policy.refresh_ms);
-                    parts.push((Work::Full, cycles, cost(Work::Full, pool)));
-                    if commission {
-                        parts.push((Work::Commission, cycles, cost(Work::Commission, pool)));
-                    }
-                }
-                Some(light) => {
-                    parts.push((
-                        Work::Light,
-                        per_window(window, policy.refresh_ms),
-                        cost(Work::Light, pool),
-                    ));
-                    parts.push((
-                        Work::Full,
-                        per_window(window, light.full_spacing_ms),
-                        cost(Work::Full, pool),
-                    ));
-                    if commission {
-                        parts.push((
-                            Work::Commission,
-                            per_window(window, light.commission_refresh_ms),
-                            cost(Work::Commission, pool),
-                        ));
-                    }
-                }
+            let light = &policy.light;
+            parts.push((
+                Work::Light,
+                per_window(window, policy.refresh_ms),
+                cost(Work::Light, pool),
+            ));
+            parts.push((
+                Work::Full,
+                per_window(window, light.full_spacing_ms),
+                cost(Work::Full, pool),
+            ));
+            if commission {
+                parts.push((
+                    Work::Commission,
+                    per_window(window, light.commission_refresh_ms),
+                    cost(Work::Commission, pool),
+                ));
             }
             if let Some(interval) = renewal_interval_ms {
                 parts.push((Work::Deadman, per_window(window, interval), cost(Work::Deadman, pool)));
@@ -738,7 +729,7 @@ pub(crate) fn check_scheduler(
         if load.total > load.allowed() {
             return Err(format!(
                 "execution.recovery against Binance's documented request costs: {}; \
-                 lengthen recovery.refresh_ms or configure recovery.light with a longer \
+                 lengthen recovery.refresh_ms or use a longer \
                  full_spacing_ms",
                 load.describe()
             ));
@@ -815,9 +806,6 @@ pub fn check_ws_light(
     limits: &BTreeMap<String, Limit>,
     reserve: &mm_core::request_budget::Costs,
 ) -> Result<()> {
-    if policy.light.is_none() {
-        return Ok(());
-    }
     let each = WS_ACCOUNT_STATUS.ip_weight.saturating_add(WS_ACCOUNT_POSITION.ip_weight);
     for (dimension, limit) in limits {
         if !dimension.starts_with(WS_WEIGHT_PREFIX) {

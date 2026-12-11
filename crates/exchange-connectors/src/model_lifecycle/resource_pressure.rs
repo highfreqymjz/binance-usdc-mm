@@ -306,10 +306,9 @@ pub(crate) fn apply_besides_queue_filter_ns(apply_ns: u64, units: u64) -> Option
     Some(apply_ns.saturating_sub(filter_ns.min(u64::MAX as f64) as u64))
 }
 
-/// Memory the queue filter's live successor entries may take now: the
-/// measured headroom (cgroup or RSS) less the solver reservations active,
-/// while the observation is current and no memory pressure is measured.
-pub(crate) fn memory_for_queue_filter() -> Option<u64> {
+/// Measured host/cgroup headroom less active solver reservations.
+/// Unavailable when the sample has expired or reports memory pressure.
+pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let host = host();
@@ -386,7 +385,7 @@ pub(crate) fn queue_filter_budget(
         budget.validate().ok().map(|()| budget)
     };
     let mut samples = queue_filter_samples();
-    if let Some(memory) = memory_for_queue_filter() {
+    if let Some(memory) = unreserved_memory_headroom() {
         samples.since.1.push((memory / bytes) as f64);
     }
     // Refusals per order: each order's rise since the last evaluation.
@@ -666,9 +665,7 @@ pub(super) fn host() -> Host {
 /// Two K8 indexes share at most one sixty-fourth of measured headroom.
 pub(super) fn calibration_index_budget() -> u32 {
     const BYTES_PER_STEP: u64 = 64 * 1024;
-    let host = host();
-    let headroom = host.memory_headroom_bytes.filter(|_| !host.stale && !host.memory_pressured);
-    let per_index = headroom.unwrap_or(0) / 128;
+    let per_index = unreserved_memory_headroom().unwrap_or(0) / 128;
     let rounded = (per_index / BYTES_PER_STEP) * BYTES_PER_STEP;
     rounded.min(u64::from(mm_core::engine::State::MAX_CALIBRATION_INDEX_BYTES)) as u32
 }

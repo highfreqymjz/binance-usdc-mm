@@ -3,13 +3,18 @@
 //!
 //! The driver first measures through durable request admission before it
 //! opens the stream/signed-request gate. A host clock can drift or step later.
-//! Every `execution.clock_check_interval_ms` the driver measures again: the
-//! request is admitted through the request budget like any other service
-//! read, and none is sent while a rate-limit cooldown may still hold. When
-//! the offset leaves `server_uncertainty_ms`, or a signed request would fall
-//! outside `recvWindow`, or `MAXIMUM_CLOCK_CHECK_FAILURES` measurements in a
-//! row fail, the kernel latches `SERVER_CLOCK_HALT` (`Event::Trip`): no new
-//! risk, resting orders withdrawn by the emergency plan, a halt alert.
+//!
+//! Calibration, not configuration (closeout contract §3.5): one round trip
+//! brackets the server time between the local send and receive, giving the
+//! offset interval `[lower, upper]`; the proof's uncertainty is that
+//! interval's largest magnitude, one millisecond of resolution, and the most
+//! the local clock can slew over the proof's life (`CLOCK_SLEW_PPM`). The
+//! proof lives while that slew stays within the round trip it was measured
+//! with and leaves signed requests inside `recvWindow`; the next measurement
+//! is due before it expires. When a signed request would fall outside
+//! `recvWindow`, or the proof expires without a successful measurement, the
+//! kernel latches `SERVER_CLOCK_HALT` (`Event::Trip`): no new risk, resting
+//! orders withdrawn by the emergency plan, a halt alert.
 //!
 //! Recovery: the halt is never cleared in the run that latched it, whatever
 //! later measurements say. After a restart the driver measures again before
@@ -25,16 +30,43 @@ use std::{
 
 /// Core halt latched when the venue clock offset is out of bounds or unverified.
 pub(crate) const SERVER_CLOCK_HALT: &str = "server_clock_offset";
-/// Default `execution.clock_check_interval_ms`.
-pub(crate) const DEFAULT_CLOCK_CHECK_INTERVAL_MS: u64 = 300_000;
-/// Measurements failing in a row (transport, HTTP or admission) after which
-/// the offset counts as unverified.
-pub(crate) const MAXIMUM_CLOCK_CHECK_FAILURES: u32 = 3;
-/// Delay before measuring again after a failed measurement. The proof still
-/// held stays valid for one interval; waiting a whole interval per failure
-/// left a restarted Trader without streams for five minutes after one slow
-/// first TLS round trip on Tokyo Live.
-pub(crate) const CLOCK_CHECK_RETRY_MS: u64 = 2_000;
+/// The fastest the local clock can move against true time: the Linux
+/// kernel bounds the frequency correction a disciplined clock is slewed at
+/// to `MAXFREQ`, 500 ppm (`include/linux/timex.h`). A clock moving faster
+/// (a step) is caught by the next measurement before the proof expires.
+pub(crate) const CLOCK_SLEW_PPM: u64 = 500;
+
+/// The calibration of one measured offset interval (ms, server − local):
+/// the accounting uncertainty and the proof's life from its request start
+/// (ms). The life is how long the slew takes to reach the round trip's own
+/// width (re-measuring is the cheaper evidence after that) and to reach the
+/// nearer `recvWindow` edge; never shorter than one millisecond.
+pub(crate) fn calibrate(offset: (i64, i64)) -> Result<(u64, u64)> {
+    let (lower, upper) = offset;
+    if lower > upper {
+        return Err("inverted server clock offset interval".into());
+    }
+    let width = u64::try_from(upper - lower).map_err(|_| "clock width overflow")?.saturating_add(1);
+    let ahead = lower.saturating_add(crate::rest::BINANCE_AHEAD_MS).saturating_sub(1);
+    let behind = i64::try_from(crate::rest::BINANCE_RECV_WINDOW_MS).map_err(|_| "overflow")?
+        .saturating_sub(upper).saturating_sub(1);
+    let edge = u64::try_from(ahead.min(behind)).map_err(|_| "clock offset outside recvWindow")?;
+    let slew_ms = width.min(edge).max(1);
+    let life_ms = slew_ms.saturating_mul(1_000_000) / CLOCK_SLEW_PPM;
+    let magnitude = lower.unsigned_abs().max(upper.unsigned_abs());
+    let uncertainty_ms = magnitude.saturating_add(1).saturating_add(slew_ms);
+    Ok((uncertainty_ms, life_ms.max(1)))
+}
+
+/// The current calibrated uncertainty of the venue clock (ms): the live
+/// proof's, or else the widest offset any request the venue accepts implies
+/// (`recvWindow`), the bound before a calibration exists.
+pub(crate) fn uncertainty_ms(state: &mm_core::engine::State) -> u64 {
+    state.authority_sources.get("/fapi/v1/time")
+        .filter(|proof| proof.valid_until_ns.is_some_and(|until| state.clock_ns < until))
+        .and_then(|proof| proof.accounting_time_policy)
+        .map_or(crate::rest::BINANCE_RECV_WINDOW_MS, |policy| policy.uncertainty_ms)
+}
 
 /// One server-time response and the local wall times around it.
 pub(crate) struct Measured {
@@ -66,47 +98,32 @@ struct Inflight {
 }
 
 pub(crate) struct ClockCheck {
-    interval: Duration,
-    uncertainty_ms: u64,
     next_due: Instant,
-    failures: u32,
     inflight: Option<Inflight>,
     timeout: Duration,
     admission: Duration,
-    validity_ns: u64,
+    /// When the last accepted proof expires (`calibrate`); the halt latches
+    /// if no measurement has replaced it by then.
+    proof_expires: Option<Instant>,
     minimum_request_ns: u64,
     tripped: bool,
 }
 impl ClockCheck {
-    /// Schedule a measurement an interval after `now`; a new driver calls
-    /// `request_now` to acquire its initial clock proof immediately.
-    pub(crate) fn new(
-        interval_ms: u64,
-        uncertainty_ms: u64,
-        timeout_ms: u64,
-        admission_ms: u64,
-        now: Instant,
-    ) -> Result<Self> {
-        if interval_ms == 0 || timeout_ms == 0 || admission_ms < timeout_ms {
+    /// No measurement is due until `request_now`: a new driver calls it to
+    /// acquire its initial clock proof immediately; each accepted proof
+    /// schedules the next before it expires.
+    pub(crate) fn new(timeout_ms: u64, admission_ms: u64, now: Instant) -> Result<Self> {
+        if timeout_ms == 0 || admission_ms < timeout_ms {
             return Err(
-                "clock interval/timeout must be positive and admission must cover timeout".into(),
+                "clock timeout must be positive and admission must cover timeout".into(),
             );
         }
-        let interval = Duration::from_millis(interval_ms);
-        let validity_ns = interval_ms
-            .checked_add(admission_ms)
-            .and_then(|v| v.checked_add(timeout_ms))
-            .and_then(|v| v.checked_mul(1_000_000))
-            .ok_or("clock proof validity overflow")?;
         Ok(Self {
-            interval,
-            uncertainty_ms,
-            next_due: now.checked_add(interval).ok_or("clock interval overflow")?,
-            failures: 0,
+            next_due: now,
             inflight: None,
             timeout: Duration::from_millis(timeout_ms),
             admission: Duration::from_millis(admission_ms),
-            validity_ns,
+            proof_expires: None,
             minimum_request_ns: 0,
             tripped: false,
         })
@@ -118,31 +135,47 @@ impl ClockCheck {
     pub(crate) fn request_now(&mut self, now: Instant) {
         self.next_due = now;
     }
-    /// Starts a measurement when one is due: none in flight, the interval
-    /// passed, and no recorded rate-limit cooldown may still hold at
-    /// `wall_ms` (venue time within `uncertainty_ms` of it). `admit` books
-    /// the request in the request budget and returns its service id;
+    fn schedule_before_expiry(&mut self, sampled: Instant, now_ns: u64, valid_until_ns: u64) -> Result<()> {
+        let remaining = Duration::from_nanos(valid_until_ns.saturating_sub(now_ns));
+        let dispatch = remaining.saturating_sub(self.admission).saturating_sub(self.timeout);
+        let latest_start = sampled.checked_add(dispatch).ok_or("clock refresh deadline overflow")?;
+        self.next_due = latest_start;
+        self.proof_expires = Some(sampled.checked_add(remaining).ok_or("clock expiry overflow")?);
+        Ok(())
+    }
+    /// Starts a measurement when one is due: none in flight, the proof's
+    /// refresh time reached, and no recorded rate-limit cooldown may still
+    /// hold at `wall_ms` (venue time within the calibrated uncertainty of
+    /// it). A proof that expired unreplaced latches the halt. `admit` books
+    /// the request in the request budget and returns its expiring ticket;
     /// `send` runs on its own thread.
     pub(crate) fn start(
         &mut self,
         engine: &mut Engine,
         now: Instant,
         wall_ms: u64,
-        admit: impl FnOnce(&mut Engine) -> Result<u64>,
+        admit: impl FnOnce(&mut Engine) -> Result<crate::broker::Ticket>,
         send: impl FnOnce() -> Result<Measured> + Send + 'static,
     ) -> Result<Option<Outcome>> {
+        if !self.tripped && self.proof_expires.is_some_and(|expires| now >= expires) {
+            return self.trip(engine,
+                "server clock evidence expired without a successful measurement".into()).map(Some);
+        }
         if self.inflight.is_some() || now < self.next_due {
             return Ok(None);
         }
         let blocked = engine.state().requests.budget.blocked_until_ms;
-        if blocked > 0 && blocked.saturating_add(self.uncertainty_ms) >= wall_ms {
+        if blocked > 0 && blocked.saturating_add(uncertainty_ms(engine.state())) >= wall_ms {
             return Ok(None);
         }
+        // Until this request completes or fails; then the proof schedules
+        // the next, or a failure retries one admission later.
         self.next_due = now
-            .checked_add(self.interval)
-            .ok_or("clock interval overflow")?;
-        let id = match admit(engine) {
-            Ok(id) => id,
+            .checked_add(self.admission)
+            .and_then(|due| due.checked_add(self.timeout))
+            .ok_or("clock deadline overflow")?;
+        let ticket = match admit(engine) {
+            Ok(ticket) => ticket,
             Err(reason) => {
                 return self
                     .fail(engine, format!("clock check not admitted: {reason}"))
@@ -154,7 +187,9 @@ impl ClockCheck {
         engine.commit_pending()?;
         let permit_deadline = now
             .checked_add(self.admission)
-            .ok_or("clock permit overflow")?;
+            .ok_or("clock permit overflow")?
+            .min(ticket.expires);
+        let id = ticket.id;
         let deadline = permit_deadline
             .checked_add(self.timeout)
             .ok_or("clock completion overflow")?;
@@ -269,7 +304,6 @@ impl ClockCheck {
             "sent_ms": measured.sent_ms,
             "received_ms": measured.received_ms,
             "anchor_wall_ns": measured.anchor_wall_ns,
-            "validity_ns": self.validity_ns,
         }))
         .map_err(|e| e.to_string())?;
         engine.apply(Event::ServiceResponse { id, raw: raw.into() })?;
@@ -281,8 +315,14 @@ impl ClockCheck {
         }
         // Sample after dequeuing and durability: sampling before try_recv can
         // race a new arrival and falsely label its genuine receipt as future.
+        let sampled = Instant::now();
         let now_ns = now()?;
-        let valid_until = measured.request_started_ns.checked_add(self.validity_ns);
+        let offset = crate::rest::binance_clock_offset(measured.sent_ms, measured.received_ms, &response.body);
+        let calibration = offset.as_ref().ok()
+            .filter(|offset| crate::rest::check_binance_clock(**offset).is_ok())
+            .map(|offset| calibrate(*offset)).transpose()?;
+        let valid_until = calibration.and_then(|(_, life_ms)| life_ms.checked_mul(1_000_000))
+            .and_then(|life| measured.request_started_ns.checked_add(life));
         let usable = response.status == 200
             && response.complete
             && measured.request_started_ns >= self.minimum_request_ns
@@ -292,14 +332,22 @@ impl ClockCheck {
                 .received_ms
                 .checked_mul(1_000_000)
                 .is_some_and(|wall| measured.anchor_wall_ns >= wall)
-            && valid_until.is_some_and(|until| until > now_ns)
+            && valid_until.is_none_or(|until| until > now_ns)
             && Instant::now() < pending.deadline;
-        // Preserve raw bytes before deriving the measured server interval.
-        if let (Some(lower_ms), Some(upper_ms)) = (
-            measured.sent_ms.checked_sub(self.uncertainty_ms),
-            measured.received_ms.checked_add(self.uncertainty_ms),
-        ) && lower_ms <= upper_ms
-        {
+        // The server stamped its counters between send and receipt: with the
+        // measured offset, exactly [sent + lower, received + upper]; without
+        // one, within the uncertainty in force.
+        let (lower_ms, upper_ms) = match &offset {
+            Ok((lower, upper)) => (
+                measured.sent_ms.checked_add_signed(*lower),
+                measured.received_ms.checked_add_signed(*upper),
+            ),
+            Err(_) => {
+                let uncertainty = uncertainty_ms(engine.state());
+                (measured.sent_ms.checked_sub(uncertainty), measured.received_ms.checked_add(uncertainty))
+            }
+        };
+        if let (Some(lower_ms), Some(upper_ms)) = (lower_ms, upper_ms) && lower_ms <= upper_ms {
             crate::execution::record_usage(
                 engine,
                 response,
@@ -321,11 +369,7 @@ impl ClockCheck {
                 )
                 .map(Some);
         }
-        let offset = match crate::rest::binance_clock_offset(
-            measured.sent_ms,
-            measured.received_ms,
-            &response.body,
-        ) {
+        let offset = match offset {
             Ok(offset) => offset,
             Err(reason) => return self.fail(engine, reason).map(Some),
         };
@@ -342,34 +386,27 @@ impl ClockCheck {
                 "clock response superseded by a newer receipt".into(),
             )));
         }
-        // A round trip wider than the bound cannot show the offset inside
-        // it, nor outside: the measurement failed, it is not evidence of a
-        // clock out of bounds. Only an interval wholly outside the bound is.
-        if crate::rest::check_binance_clock(offset, self.uncertainty_ms).is_err()
-            && !crate::rest::binance_clock_outside(offset, self.uncertainty_ms)?
-        {
-            return self
-                .fail(
-                    engine,
-                    format!(
-                        "server clock offset {}..{} ms inconclusive: round trip wider than \
-                         server_uncertainty_ms {}",
-                        offset.0, offset.1, self.uncertainty_ms
-                    ),
-                )
-                .map(Some);
-        }
+        // A round trip straddling a `recvWindow` edge cannot show the offset
+        // inside, nor outside: the measurement failed, it is not evidence of
+        // a clock out of bounds. Only an interval wholly outside is.
+        let Some((uncertainty, _)) = calibration else {
+            if crate::rest::binance_clock_outside(offset)? {
+                return self.trip(engine, format!(
+                    "server clock offset {}..{} ms puts signed requests outside recvWindow",
+                    offset.0, offset.1)).map(Some);
+            }
+            return self.fail(engine, format!(
+                "server clock offset {}..{} ms inconclusive: round trip straddles a recvWindow edge",
+                offset.0, offset.1)).map(Some);
+        };
         let observation = clock_observation(
             &engine.state().config.contract, &response.body, measured.receive_ns,
             measured.request_started_ns, measured.anchor_wall_ns, valid_until, offset,
-            self.uncertainty_ms, self.admission, self.timeout,
+            Some(uncertainty), self.admission, self.timeout,
         )?;
         engine.apply(Event::AuthorityObservation(observation))?;
-        self.failures = 0;
-        match crate::rest::check_binance_clock(offset, self.uncertainty_ms) {
-            Ok(()) => Ok(Some(Outcome::Within(offset))),
-            Err(reason) => self.trip(engine, reason).map(Some),
-        }
+        self.schedule_before_expiry(sampled, now_ns, valid_until.ok_or("clock validity overflow")?)?;
+        Ok(Some(Outcome::Within(offset)))
     }
     fn fail(&mut self, engine: &mut Engine, reason: String) -> Result<Outcome> {
         engine.apply(Event::AuthorityUnavailable {
@@ -377,21 +414,9 @@ impl ClockCheck {
             reason: reason.clone(),
             now_ns: engine.state().clock_ns,
         })?;
-        self.failures = self.failures.saturating_add(1);
-        self.next_due = self.next_due.min(
-            Instant::now()
-                .checked_add(Duration::from_millis(CLOCK_CHECK_RETRY_MS))
-                .ok_or("clock retry overflow")?,
-        );
-        if self.failures >= MAXIMUM_CLOCK_CHECK_FAILURES {
-            return self.trip(
-                engine,
-                format!(
-                    "server clock offset unverified after {} failed measurements: {reason}",
-                    self.failures
-                ),
-            );
-        }
+        // Retry once a request could again be admitted; the live proof, if
+        // any, still holds until it expires (`start` latches the halt then).
+        self.next_due = Instant::now().checked_add(self.admission).ok_or("clock retry overflow")?;
         Ok(Outcome::Failed(reason))
     }
     fn trip(&mut self, engine: &mut Engine, reason: String) -> Result<Outcome> {
@@ -407,8 +432,8 @@ impl ClockCheck {
 
 /// The venue clock proof of one measured `/fapi/v1/time` round trip: the
 /// server time inside [sent, received] gives the offset interval; the
-/// accounting-time policy is granted only when that interval lies within
-/// `uncertainty_ms` (`rest::check_binance_clock`). `wall_time_ns` is the
+/// accounting-time policy carries its calibrated uncertainty (`calibrate`),
+/// granted only for an interval inside `recvWindow`. `wall_time_ns` is the
 /// wall clock anchored at the receipt.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn clock_observation(
@@ -419,7 +444,7 @@ pub(crate) fn clock_observation(
     anchor_wall_ns: u64,
     valid_until_ns: Option<u64>,
     offset: (i64, i64),
-    uncertainty_ms: u64,
+    uncertainty_ms: Option<u64>,
     admission: Duration,
     timeout: Duration,
 ) -> Result<mm_core::input::AuthorityObservation> {
@@ -432,15 +457,17 @@ pub(crate) fn clock_observation(
         wall_time_ns: Some(anchor_wall_ns),
         valid_until_ns,
         clock_offset_ms: Some(offset),
-        accounting_time_policy: crate::rest::check_binance_clock(offset, uncertainty_ms)
-            .is_ok()
-            .then_some(mm_core::input::AccountingTimePolicy {
+        accounting_time_policy: match uncertainty_ms.filter(|_| crate::rest::check_binance_clock(offset).is_ok()) {
+            Some(uncertainty_ms) => Some(mm_core::input::AccountingTimePolicy {
                 uncertainty_ms,
                 admission_ms: u64::try_from(admission.as_millis())
                     .map_err(|_| "clock admission overflow")?,
                 timeout_ms: u64::try_from(timeout.as_millis())
                     .map_err(|_| "clock timeout overflow")?,
             }),
+            None => None,
+        },
         rate_limits: Default::default(),
+        max_open_orders: None,
     })
 }

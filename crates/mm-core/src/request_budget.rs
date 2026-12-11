@@ -128,8 +128,6 @@ impl Default for ThrottlePolicy {
         }
     }
 }
-/// Doublings stop here; the ceiling is reached long before.
-const MAXIMUM_THROTTLE_DOUBLINGS: u32 = 32;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBudget {
     pub token_buckets: BTreeMap<String, TokenBucket>,
@@ -150,9 +148,17 @@ pub struct RequestBudget {
     pub throttle_streak: u32,
     #[serde(skip_deserializing)]
     pub ready: bool,
-    pub maximum_reservations: usize,
-    pub maximum_windows: usize,
 }
+/// The widest server-time range a request can be accounted over: Binance
+/// refuses a signed request whose `recvWindow` exceeds 60000 ms (General
+/// Info, timing security), so no evidence range the venue would accept a
+/// request within is wider. With it, the windows one request spans in a
+/// dimension are at most `MAXIMUM_ACCOUNTING_RANGE_MS / window_ms + 2`:
+/// derived from the official rule and the dimension's own window, never a
+/// configured count. The live reservations are bounded by the venue's own
+/// capacities: admission charges every possible window, each of which must
+/// hold a server-counter baseline and stay within its `capacity`.
+pub const MAXIMUM_ACCOUNTING_RANGE_MS: u64 = 60_000;
 fn validate_limits(version: u64, limits: &BTreeMap<String, Limit>) -> Result<()> {
     if version == 0
         || limits.is_empty()
@@ -168,13 +174,8 @@ impl RequestBudget {
     pub fn new(
         version: u64,
         limits: BTreeMap<String, Limit>,
-        maximum_reservations: usize,
-        maximum_windows: usize,
     ) -> Result<Self> {
         validate_limits(version, &limits)?;
-        if maximum_reservations == 0 || maximum_windows == 0 {
-            return Err("zero request accounting capacity".into());
-        }
         Ok(Self {
             token_buckets: BTreeMap::new(),
             token_states: BTreeMap::new(),
@@ -190,8 +191,6 @@ impl RequestBudget {
             throttle: ThrottlePolicy::default(),
             throttle_streak: 0,
             ready: false,
-            maximum_reservations,
-            maximum_windows,
         })
     }
     /// Validate the full persisted accounting graph at a recovery boundary.
@@ -230,12 +229,6 @@ impl RequestBudget {
         {
             return Err("orphan token state".into());
         }
-        if self.maximum_reservations == 0
-            || self.maximum_windows == 0
-            || self.reservations.len() > self.maximum_reservations
-        {
-            return Err("invalid request accounting capacity".into());
-        }
         if !self.protected.is_empty() {
             self.validate_costs(&self.protected)?;
         }
@@ -259,8 +252,8 @@ impl RequestBudget {
             }
             self.validate_costs(&r.costs)?;
             for (dimension, cost) in &r.costs {
-                let starts = self.windows(dimension, r.interval)?;
-                if r.windows.get(dimension) != Some(&starts) {
+                let starts = self.window_starts(dimension, r.interval)?;
+                if r.windows.get(dimension).is_none_or(|saved| !starts.clone().eq(saved.iter().copied())) {
                     return Err("restored request windows differ from accounting domain".into());
                 }
                 for start in starts {
@@ -348,7 +341,12 @@ impl RequestBudget {
         }
         Ok(Some((latest_end, request.serial, id.to_owned())))
     }
-    fn windows(&self, dimension: &str, time: TimeRange) -> Result<Vec<u64>> {
+    /// Window starts intersecting the inclusive server-time evidence range.
+    pub fn window_starts(
+        &self,
+        dimension: &str,
+        time: TimeRange,
+    ) -> Result<impl Iterator<Item = u64> + Clone + use<>> {
         time.validate()?;
         validate_limits(self.version, &self.limits)?;
         let limit = self
@@ -361,15 +359,15 @@ impl RequestBudget {
             .checked_sub(first)
             .and_then(|n| n.checked_add(1))
             .ok_or("window range overflow")?;
-        if count > self.maximum_windows as u64 {
-            return Err("time uncertainty exceeds accounting window capacity".into());
+        if time.upper_ms - time.lower_ms > MAXIMUM_ACCOUNTING_RANGE_MS
+            || count > MAXIMUM_ACCOUNTING_RANGE_MS / limit.window_ms + 2
+        {
+            return Err("time uncertainty wider than any range the venue accepts a request within".into());
         }
-        (first..=last)
-            .map(|n| {
-                n.checked_mul(limit.window_ms)
-                    .ok_or("window start overflow".into())
-            })
-            .collect()
+        let width = limit.window_ms;
+        // last was obtained by dividing upper_ms by width, so even
+        // the largest emitted start is representable and <= upper_ms.
+        Ok((first..=last).map(move |index| index * width))
     }
     /// Advance the budget clock; returns `time` with its lower bound raised
     /// to the proven one, the range a request admitted now is sent within.
@@ -468,7 +466,7 @@ impl RequestBudget {
                 }
             }
             for dimension in next.limits.keys() {
-                for start in next.windows(dimension, time)? {
+                for start in next.window_starts(dimension, time)? {
                     let count = *received
                         .get(&(dimension.clone(), start))
                         .ok_or("incomplete current-window evidence")?;
@@ -506,7 +504,7 @@ impl RequestBudget {
             }
             let dimensions: Vec<_> = next.limits.keys().cloned().collect();
             for dimension in dimensions {
-                for start in next.windows(&dimension, time)? {
+                for start in next.window_starts(&dimension, time)? {
                     if start < exclusive_since_ms {
                         return Err("exclusive window predates quiet boundary".into());
                     }
@@ -549,7 +547,7 @@ impl RequestBudget {
                 }) {
                 return Ok(true);
             }
-            for start in self.windows(dimension, admitted)? {
+            for start in self.window_starts(dimension, admitted)? {
                 if start < exclusive_since_ms {
                     return Err("exclusive window predates quiet boundary".into());
                 }
@@ -604,7 +602,7 @@ impl RequestBudget {
                     return Err("shared venue token capacity exceeded".into());
                 }
             }
-            for start in self.windows(dimension, time)? {
+            for start in self.window_starts(dimension, time)? {
                 let usage = self
                     .usage
                     .get(dimension)
@@ -656,7 +654,6 @@ impl RequestBudget {
             if id.is_empty()
                 || id.len() > 128
                 || next.reservations.contains_key(id)
-                || next.reservations.len() >= next.maximum_reservations
             {
                 return Err("request identity/capacity violation".into());
             }
@@ -698,7 +695,7 @@ impl RequestBudget {
             let mut windows = BTreeMap::new();
             // All dimensions are validated before the transaction commits.
             for (dimension, cost) in &costs {
-                let starts = next.windows(dimension, time)?;
+                let starts: Vec<_> = next.window_starts(dimension, time)?.collect();
                 for start in &starts {
                     let bucket = next
                         .usage
@@ -941,7 +938,7 @@ impl RequestBudget {
                     .get(dimension)
                     .ok_or("unknown counter dimension")?
                     .window_ms;
-                for start in next.windows(dimension, time)? {
+                for start in next.window_starts(dimension, time)? {
                     if start
                         .checked_add(width)
                         .is_some_and(|end| end <= next.latest_server_lower_ms)
@@ -976,7 +973,7 @@ impl RequestBudget {
                     continue;
                 };
                 if reservation.reflected.contains(dimension)
-                    || next.windows(dimension, time)?.as_slice() != [*start]
+                    || !next.window_starts(dimension, time)?.eq([*start])
                 {
                     continue;
                 }
@@ -1032,10 +1029,8 @@ impl RequestBudget {
             None if ban => self.throttle.maximum_ms,
             None => {
                 let first = self.longest_window_ms() + self.throttle.margin_ms;
-                let doublings = self.throttle_streak.min(MAXIMUM_THROTTLE_DOUBLINGS);
-                first
-                    .saturating_mul(1u64 << doublings)
-                    .min(self.throttle.maximum_ms)
+                let factor = 2_u64.saturating_pow(self.throttle_streak);
+                first.saturating_mul(factor).min(self.throttle.maximum_ms)
             }
         };
         Ok(upper_server_ms.saturating_add(wait))
@@ -1136,10 +1131,8 @@ impl ManagedRequests {
         version: u64,
         limits: BTreeMap<String, Limit>,
         command_costs: BTreeMap<String, Costs>,
-        maximum_reservations: usize,
-        maximum_windows: usize,
     ) -> Result<Self> {
-        let budget = RequestBudget::new(version, limits, maximum_reservations, maximum_windows)?;
+        let budget = RequestBudget::new(version, limits)?;
         for kind in ["place", "cancel", "ws_cancel", "amend", "reduce"] {
             let costs = command_costs
                 .get(kind)
@@ -1256,7 +1249,7 @@ mod command_pool_tests {
             ("ws_cancel".to_string(), one(&[WS_WEIGHT])),
             ("cancel".to_string(), one(&[REST_WEIGHT, WS_WEIGHT])),
         ]);
-        let mut requests = ManagedRequests::new(1, limits, costs, 16, 16).unwrap();
+        let mut requests = ManagedRequests::new(1, limits, costs).unwrap();
         let time = TimeRange { lower_ms: 60_000, upper_ms: 60_001 };
         let snapshots: Vec<CounterSnapshot> = [REST_WEIGHT, ORDERS, WS_WEIGHT].into_iter()
             .map(|dimension| CounterSnapshot { dimension: dimension.to_string(), window_start_ms: 60_000, used: 0 })

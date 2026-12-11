@@ -25,7 +25,6 @@ pub struct FundingPager {
     pub symbol: String,
     pub since_ms: u64,
     pub before_ms: u64,
-    pub maximum_pages: usize,
     pub pages: usize,
     pub complete: bool,
     pub evidence_hashes: Vec<String>,
@@ -45,17 +44,15 @@ impl FundingPager {
         symbol: String,
         since_ms: u64,
         before_ms: u64,
-        maximum_pages: usize,
     ) -> Result<Self> {
         crate::validate_symbol(&symbol)?;
-        if since_ms > before_ms || maximum_pages == 0 {
+        if since_ms > before_ms {
             return Err("invalid funding history interval".into());
         }
         Ok(Self {
             symbol,
             since_ms,
             before_ms,
-            maximum_pages,
             pages: 0,
             complete: false,
             evidence_hashes: vec![],
@@ -81,14 +78,14 @@ impl FundingPager {
     }
 
     pub fn request(&self) -> Result<WireRequest> {
-        if self.complete || self.pages >= self.maximum_pages {
-            return Err("funding history complete or page budget exhausted".into());
+        if self.complete {
+            return Err("funding history complete".into());
         }
         let mut parameters = BTreeMap::new();
         parameters.insert("symbol".into(), self.symbol.clone());
         parameters.insert("startTime".into(), self.next_start_ms.to_string());
         parameters.insert("endTime".into(), self.before_ms.to_string());
-        parameters.insert("limit".into(), "1000".into());
+        parameters.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
         Ok(WireRequest {
             method: "GET".into(),
             path: "/fapi/v1/fundingRate".into(),
@@ -107,7 +104,7 @@ impl FundingPager {
         let value: Value =
             serde_json::from_slice(&response.body).map_err(|_| "invalid funding history JSON")?;
         let rows = value.as_array().ok_or("missing funding history records")?;
-        if rows.len() > 1000 {
+        if rows.len() > HISTORY_PAGE_ROWS {
             return Err("funding history page exceeds requested count".into());
         }
 
@@ -187,7 +184,7 @@ impl FundingPager {
 
         next.pages += 1;
         next.evidence_hashes.push(response.body_sha256());
-        if rows.len() < 1000 || last_time.is_some_and(|time| time >= self.before_ms) {
+        if rows.len() < HISTORY_PAGE_ROWS || last_time.is_some_and(|time| time >= self.before_ms) {
             next.complete = true;
         } else {
             let last_time = last_time.ok_or("full funding page has no rows")?;
@@ -238,7 +235,6 @@ pub struct Pager {
     pub kind: Kind,
     pub since_ms: u64,
     pub before_ms: u64,
-    pub maximum_pages: usize,
     pub pages: usize,
     pub complete: bool,
     pub evidence_hashes: Vec<String>,
@@ -254,10 +250,9 @@ impl Pager {
         kind: Kind,
         since_ms: u64,
         before_ms: u64,
-        maximum_pages: usize,
     ) -> Result<Self> {
         binding.validate()?;
-        if since_ms >= before_ms || maximum_pages == 0 {
+        if since_ms >= before_ms {
             return Err("invalid bounded history interval".into());
         }
         // Binance userTrades supports at most seven days per time-range query.
@@ -269,7 +264,6 @@ impl Pager {
             kind,
             since_ms,
             before_ms,
-            maximum_pages,
             pages: 0,
             complete: false,
             evidence_hashes: vec![],
@@ -279,8 +273,8 @@ impl Pager {
         })
     }
     pub fn request(&self) -> Result<WireRequest> {
-        if self.complete || self.pages >= self.maximum_pages {
-            return Err("history complete or page budget exhausted".into());
+        if self.complete {
+            return Err("history complete".into());
         }
         let mut p = BTreeMap::new();
         let path = match self.kind {
@@ -289,7 +283,7 @@ impl Pager {
                     "symbol".into(),
                     self.binding.contract.identity.instrument.clone(),
                 );
-                p.insert("limit".into(), "1000".into());
+                p.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
                 if let Some(id) = self.next_id {
                     p.insert("fromId".into(), id.to_string());
                 } else {
@@ -303,7 +297,7 @@ impl Pager {
                     "symbol".into(),
                     self.binding.contract.identity.instrument.clone(),
                 );
-                p.insert("limit".into(), "1000".into());
+                p.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
                 if let Some(id) = self.next_id {
                     p.insert("orderId".into(), id.to_string());
                 } else {
@@ -324,7 +318,7 @@ impl Pager {
                 let (start, end) = *self.cash_ranges.last().ok_or("history complete")?;
                 p.insert("startTime".into(), start.to_string());
                 p.insert("endTime".into(), end.to_string());
-                p.insert("limit".into(), "1000".into());
+                p.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
                 "/fapi/v1/income"
             }
         };
@@ -343,7 +337,7 @@ impl Pager {
             serde_json::from_slice(&response.body).map_err(|_| "invalid history JSON")?;
         let mut next = self.clone();
         let rows = v.as_array().ok_or("missing history records")?;
-        if rows.len() > 1000 {
+        if rows.len() > HISTORY_PAGE_ROWS {
             return Err("history page exceeds requested count".into());
         }
         let mut out = Vec::new();
@@ -413,7 +407,7 @@ impl Pager {
                 // documents no row order), so read both halves of it again;
                 // rows already seen are deduplicated by `seen`.
                 let (start, end) = next.cash_ranges.pop().ok_or("history complete")?;
-                if rows.len() >= 1000 {
+                if rows.len() >= HISTORY_PAGE_ROWS {
                     if start == end {
                         return Err(
                             "1000 or more income rows in one millisecond; cannot page".into()
@@ -426,7 +420,7 @@ impl Pager {
                 next.complete = next.cash_ranges.is_empty();
             }
             Kind::Fills | Kind::Orders => {
-                next.complete = rows.len() < 1000 || reached_end;
+                next.complete = rows.len() < HISTORY_PAGE_ROWS || reached_end;
                 if !next.complete {
                     next.next_id = Some(
                         max_id
@@ -468,7 +462,7 @@ mod funding_tests {
 
     #[test]
     fn funding_pager_uses_bounded_inclusive_query_and_completes_short_page() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200).unwrap();
         let request = pager.request().unwrap();
         assert_eq!(request.path, "/fapi/v1/fundingRate");
         assert_eq!(request.parameters["startTime"], "100");
@@ -487,7 +481,7 @@ mod funding_tests {
 
     #[test]
     fn funding_pager_overlaps_the_boundary_and_deduplicates_by_rate_identity() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 1200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 1200).unwrap();
         let first_page = serde_json::Value::Array(
             (100..1100)
                 .map(|funding_time| {
@@ -518,7 +512,7 @@ mod funding_tests {
 
     #[test]
     fn funding_pager_rejects_conflicting_identity_without_advancing() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200).unwrap();
         pager
             .accept(&response(
                 r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"Regular"}]"#,
@@ -533,7 +527,7 @@ mod funding_tests {
 
     #[test]
     fn funding_pager_rejects_unknown_rate_type_without_advancing() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200).unwrap();
         let unknown_type = response(
             r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"NORMAL"}]"#,
         );
@@ -544,7 +538,7 @@ mod funding_tests {
 
     #[test]
     fn funding_rate_type_is_part_of_the_identity_at_the_same_settlement_time() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200).unwrap();
         let rows = pager
             .accept(&response(
                 r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"Regular"},{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"-0.0002","markPrice":"50000.0","rateType":"Special"}]"#,
@@ -554,3 +548,6 @@ mod funding_tests {
         assert!(pager.complete);
     }
 }
+
+/// Maximum rows requested and accepted per Binance history response.
+pub(crate) const HISTORY_PAGE_ROWS: usize = 1_000;

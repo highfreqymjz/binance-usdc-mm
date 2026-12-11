@@ -215,7 +215,6 @@ pub struct Status {
     pub control_sha256: Option<String>,
     pub control_valid_until_ns: Option<u64>,
     pub control_continuation_evidence_sha256: Option<String>,
-    pub control_constraints: Option<crate::control::reward::OperatingConstraints>,
     pub authority_faults: std::collections::BTreeMap<String, String>,
     pub authority_sources: std::collections::BTreeMap<String, crate::input::AuthorityObservation>,
     pub missing_public_sources: Vec<String>,
@@ -318,7 +317,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         control_continuation_evidence_sha256: state.control.as_ref()
             .filter(|control| control.covers(now_ns))
             .map(|control| control.active_continuation().evidence_sha256.clone()),
-        control_constraints: state.control.as_ref().map(|control| control.constraints.clone()),
         authority_faults: state.authority_faults.clone(),
         authority_sources: state.authority_sources.clone(),
         missing_public_sources: [

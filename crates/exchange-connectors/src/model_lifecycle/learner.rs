@@ -22,7 +22,7 @@ use mm_core::{
             MarketMemoryInitialization, PrehistoryCut, PrehistoryInitialization,
             Model, Watermark,
         },
-        reward::{EconomicPrice, OperatingConstraints, booked_money},
+        reward::{EconomicPrice, booked_money},
         snapshot::ControlSnapshot,
     },
     joint::controller::fingerprint,
@@ -4782,7 +4782,7 @@ impl FundingForecastCalibration {
         ) else { return predictions };
         let Some(lead_band) = forecast.lead_ms().filter(|&lead| lead > 0).map(u64::ilog2) else { return predictions };
         let clock = state.model.as_deref()
-            .and_then(|model| state.current_inventory_funding(model, state.clock_ns).ok())
+            .and_then(|_| state.current_inventory_funding(state.clock_ns).ok())
             .map(|(_, clock, _)| clock);
         for step in 0u64.. {
             let Some(point) = self.point(state, through, step, lead_band) else { break };
@@ -4884,7 +4884,7 @@ impl FundingForecastCalibration {
         if let Some(forecast) = &after.funding_forecast
             && before.funding_forecast.as_ref() != Some(forecast)
             && let Some(band) = forecast.lead_ms().filter(|lead| *lead > 0).and_then(u64::checked_ilog2)
-            && after.model.as_deref().is_some_and(|m| after.current_inventory_funding(m, after.clock_ns).is_ok())
+            && after.model.is_some() && after.current_inventory_funding(after.clock_ns).is_ok()
             && after.funding_history.as_ref().and_then(|h| h.latest_regular)
                 .is_none_or(|last| last.settlement_ms < forecast.next_funding_ms)
         {
@@ -5007,59 +5007,11 @@ pub(super) struct LearnerState {
     terminal_disposal: Option<TerminalDisposalObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_zero_time_observation: Option<ZeroTimeObservation>,
-    constraints: Option<OperatingConstraints>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_refusal: Option<String>,
-    /// The predecessor's evidence these statistics began from, once
-    /// (`evidence_import`); saved so a later formation never imports again
-    /// what its own checkpoint already holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    imported: Option<super::evidence_import::ImportRecord>,
 }
 
 impl LearnerState {
-    /// Statistics selected from a predecessor: nothing in them is bound to
-    /// a cut of this ledger yet; what is open in them is closed on the first
-    /// record observed (`close_import`).
-    pub(super) fn adopt_import(&mut self, record: super::evidence_import::ImportRecord) {
-        self.position = None;
-        self.previous = None;
-        self.constraints = None;
-        self.terminal_disposal = None;
-        self.last_refusal = None;
-        self.imported = Some(record);
-    }
-
-    /// Close what imported statistics hold open, as a restart closes it
-    /// (`resume_after_gap`, without a cut of this ledger to bind): immature
-    /// labels interrupted, open queue generations and the open inventory
-    /// episode censored, sent commands interrupted, the open operating
-    /// window dropped. `state` is the state before this ledger's first
-    /// observed record.
-    pub(super) fn close_import(&mut self, state: &Arc<State>) -> Result<()> {
-        self.memory_continuity_interrupted = true;
-        let interruption = Event::Restart;
-        let records = mm_core::learning::execution_increments(state, &interruption, state)?;
-        for record in &records {
-            self.execution.consume(record);
-        }
-        self.execution.queue_removal.interrupt_unobserved_span();
-        self.execution.entry.invalidate_decision_fill_history();
-        self.execution.labels.resume_after_gap(state, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
-        self.execution.interrupt(state);
-        for track in self.execution.tracks.values_mut() {
-            track.resting_ns = None;
-        }
-        self.statistics.observe(state, state, &interruption);
-        self.inventory_exits.observe(state, state, &interruption);
-        self.windows.interrupt();
-        Ok(())
-    }
-
-    pub(super) fn imported(&self) -> Option<&super::evidence_import::ImportRecord> {
-        self.imported.as_ref()
-    }
-
     /// The fill forecast counts of the decision labels (by cause and exact
     /// queue leaves), for the run log's per-window deltas (A4).
     pub(super) fn forecast_counts(&self) -> ForecastCounts {
@@ -5293,7 +5245,9 @@ impl LearnerState {
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
             recent.clear();
         }
-        let age = after.model.as_ref().map_or(0, |model| model.support.maximum_market_age_ns);
+        // A decision's review ends within the Mark's continuity bound of its
+        // cut (`State::market_applicable_until_ns`): older cuts bind none.
+        let age = mm_core::facts::MARK_CONTINUITY_NS;
         if recent.back().is_none_or(|last| !Arc::ptr_eq(last, before)) {
             recent.push_back(Arc::clone(before));
         }
@@ -5317,14 +5271,7 @@ impl LearnerState {
         }
         self.previous = Some((sequence, hash));
         self.statistics.observe(before, after, event);
-        if let Some(authorization) = authorization {
-            self.constraints = match authorization.constraints() {
-                Ok(constraints) => Some(constraints),
-                Err(reason) => {
-                    self.last_refusal = Some(reason);
-                    None
-                }
-            };
+        if authorization.is_some() {
             if let Err(reason) = self.windows.observe(before, after, event, money_scale) {
                 self.windows.interrupt();
                 self.last_refusal = Some(reason);
@@ -5496,7 +5443,6 @@ struct Status<'a> {
     /// Inventory mark-to-market against the risk proxy, and the fills'
     /// markouts, over the completed windows (`ExposureComparison`).
     exposure_comparison: &'a ExposureComparison,
-    constraints: Option<&'a OperatingConstraints>,
     funding_history: Option<&'a mm_core::facts::FundingHistory>,
     funding_forecast_pairs: u64,
     funding_forecasts_evicted_before_label: u64,
@@ -5550,7 +5496,7 @@ fn queue_filter_budget_at(
     // and by one event's share of the 5 ms SLO (the SLO itself before that
     // share is measured). The Core reads `stop` each time the entries formed
     // double, so the clock's own cost stays out of the cost per entry.
-    let states = resource_pressure::memory_for_queue_filter().and_then(|memory| {
+    let states = resource_pressure::unreserved_memory_headroom().and_then(|memory| {
         u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok()
             .filter(|bytes| *bytes > 0).map(|bytes| memory / bytes)
     });
@@ -5721,7 +5667,7 @@ impl ControlSolver {
         let command_reconciliation = self.command_reconciliation.clone();
         let result = (|| -> Result<()> {
         let policy = config.model_lifecycle.as_ref().ok_or("missing model lifecycle policy")?;
-        let public = config.public_learning.as_ref().ok_or("control learning requires the public policy")?;
+        config.public_learning.as_ref().ok_or("control learning requires the public policy")?;
         let learner_identity = identity(policy, &config.binding)?;
         let contract_sha256 = fingerprint(&config.binding.contract)?;
         let authorization_sha256 = fingerprint(&config.core.mandate)?;
@@ -5752,7 +5698,7 @@ impl ControlSolver {
             && installed.contract_sha256 == contract_sha256
             && Some(installed.expires_ns) == expires_ns
             && state.clock_ns < installed.expires_ns
-            && installed.support == public.support
+            && mm_core::control::model::MarketSupport::of_limits(&config.core.contract.limits).is_ok_and(|support| installed.support == support)
             && last_publication.as_ref().is_none_or(|release| installed.covers_model_evidence(&release.model))
         {
             let encoded = Arc::clone(installed).encoded()?;
@@ -6011,7 +5957,7 @@ impl ControlSolver {
                     if unchanged {
                         execution_evaluated_cut = Some((*seq, *hash));
                     } else {
-                        let mut rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, public.support.clone(), expires_ns, through);
+                        let mut rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, mm_core::control::model::MarketSupport::of_limits(&config.core.contract.limits)?, expires_ns, through);
                         rebuilt.queue_filter_budget = queue_filter_budget;
                         match rebuilt.validate() {
                             Ok(()) => {
@@ -6088,7 +6034,7 @@ impl ControlSolver {
             // This solve runs on a copy: the host applies the requirement to
             // the observing statistics (`take_exit_depth_required`).
             if let Some((_, _, state)) = solve_cut.as_ref()
-                && let Ok((lattice, _)) = state.funded_continuation_domain(state.clock_ns, m.support.maximum_inventory_lots)
+                && let Ok((lattice, _)) = state.funded_continuation_domain(state.clock_ns)
                 && let Ok(lots) = usize::try_from(lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()))
             {
                 self.exit_depth_required = Some(lots);
@@ -6106,10 +6052,9 @@ impl ControlSolver {
                     let now_ns = state.clock_ns;
                     reference.active_model_sha256() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
-                        && current.constraints.as_ref() == Some(&reference.constraints)
                         && !reference.renewal_due(now_ns)
                         && reference.covers(now_ns)
-                        && state.check_control_applicability(m, reference, now_ns).is_ok()
+                        && state.check_control_applicability(reference, now_ns).is_ok()
                 });
             // The release in force, offered for reuse (§6.2): its table, the
             // solve this Learner kept for it, and the model it was solved for.
@@ -6131,8 +6076,6 @@ impl ControlSolver {
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
                     official_mark,
                     funding,
-                    constraints: current.constraints.clone()
-                        .ok_or_else(|| "operating constraint prices have no committed evidence".to_string()),
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                 };
                 let (continuation, solve, refresh) = state.local_continuation_from_facts(
@@ -6188,14 +6131,13 @@ impl ControlSolver {
                     sequence: *seq,
                     chain_sha256: mm_core::journal::hex(hash),
                 };
-                if let Some(constraints) = current.constraints.clone() {
+                {
                     let evidence_until_ns = m.expires_ns
                         .min(continuation.valid_until_ns)
                         .min(continuation.operating_end_ns);
                     let incumbent_usable = last_snapshot.is_some_and(|previous| {
                         previous.active_model_sha256() == sha.as_str()
                             && previous.authorization_sha256 == authorization_sha256
-                            && previous.constraints == constraints
                             && previous.active_continuation().matches_solve_inputs(continuation)
                             && previous.covers(now_ns)
                             && previous.active_valid_until_ns() <= evidence_until_ns
@@ -6215,7 +6157,7 @@ impl ControlSolver {
                     let (next, refusal) = mm_core::control::snapshot::next_publication(
                         snapshot.take(), incumbent_usable, renewal_due,
                         || if m.evidence_covered_by(&evidence_through) {
-                            state.control_snapshot(m, Arc::clone(continuation), constraints.clone(), evidence_through.clone())
+                            state.control_snapshot(m, Arc::clone(continuation), evidence_through.clone())
                         } else {
                             Err("Unknown: the local operating evidence cut does not cover the model evidence".into())
                         },
@@ -6235,9 +6177,12 @@ impl ControlSolver {
                         mm_core::control::snapshot::RefusalUpdate::Set(reason) => current.last_refusal = Some(reason),
                     }
                     if let Some(candidate) = snapshot.as_ref() {
-                        let coverage = state.inventory_lattice(
-                            now_ns, m.support.maximum_inventory_lots, continuation.maximum_gross_lots,
-                        ).and_then(|lattice| candidate.continuation.inventory_boundary.require_lattice_coverage(&lattice));
+                        let coverage = state.funded_continuation_domain(now_ns).and_then(|(lattice, gross)| {
+                            if gross > candidate.continuation.maximum_gross_lots {
+                                return Err("funded gross domain exceeds the priced continuation".into());
+                            }
+                            candidate.continuation.inventory_boundary.require_lattice_coverage(&lattice)
+                        });
                         if let Err(reason) = coverage {
                             snapshot = None;
                             current.last_refusal = Some(format!("inventory lattice: {reason}"));
@@ -6246,9 +6191,6 @@ impl ControlSolver {
                     if !m.evidence_covered_by(&evidence_through) {
                         current.last_refusal = Some("Unknown: the local operating evidence cut does not cover the model evidence".into());
                     }
-                } else {
-                    snapshot = None;
-                    current.last_refusal = Some("Unknown: operating constraint prices have no committed evidence".into());
                 }
             } else if !serving {
                 snapshot = None;
@@ -6334,7 +6276,6 @@ impl ControlSolver {
                 windows_completed: current.windows.completed_count,
                 latest_completed_window: current.windows.latest_completed.as_ref(),
                 exposure_comparison: &current.windows.comparison,
-                constraints: current.constraints.as_ref(),
                 funding_history: current.position.as_ref().and_then(|(_, _, state)| state.funding_history.as_ref()),
                 funding_forecast_pairs: current.funding_forecast_calibration.matched,
                 funding_forecasts_evicted_before_label: current.funding_forecast_calibration.skipped_unlabelled,
@@ -6668,10 +6609,8 @@ mod own_book_censoring_tests {
         let spec = crate::learning_window::Spec {
             time_origin_ns: 0,
             support: mm_core::control::model::MarketSupport {
-                minimum_spread_ticks: 1, maximum_spread_ticks: 10, minimum_mark_ticks: 1, maximum_mark_ticks: 10,
-                maximum_market_age_ns: 1_000_000_000, maximum_order_lots: 10, maximum_inventory_lots: 10,
+                minimum_mark_ticks: 1, maximum_mark_ticks: 10,
             },
-            maximum_market_age_ns: 1_000_000_000,
         };
         let mut window = crate::learning_window::Assembler::new(spec, 1)?;
         let frame = mm_core::input::Frame {
