@@ -6,7 +6,7 @@
 
 2026-12-11 计算收尾（分支 `claude/r4-compute-closeout`，未编译、未测试，遵照维护者要求）：财富与物理状态分离为连续价值坐标。财富无关的事件律下，每个物理状态×日历游标在 2 的幂网格上放置点节点（间距为不超过 δ·w₀ 的最大 2 的幂，δ 由插值预算给出）；财富读数取包住区间的左右节点、在中点线性插值，权重非负且和为一（`WealthRead`）。证书：可用域内 W_T=w+C，|V''|≤max|1/w²−1/A²|、|V'|≤max|1/A−1/w|，A 取终端财富包络（`wealth_envelope`，覆盖全部策略段、Funding 跳、切换与平仓项，财富终结延续以实际进入财富计）；各行读数误差 Σ rate·err 扩宽奖励外包，由既有传播承载，无新求解器；不能认证的读数使该行 Missing。Funding 跳、T 处切换、决策读数共用同一读数与证书，发布表携带包络。财富单元合并、包围单元读数及其残差已删除。有限状态投影：内存拒绝不再在首个截断行停止构建，每个截断行保留自己的未展开标记（`Frontier`，含规律是否完整），只有工作预算终止构建；处置段中规律完整且出口均结束经济敞口的截断行均成为带证书的吸收边界，其余仍为 Unknown。扩展优先级按决策暴露在期内到达该行的概率上界（种子按暴露份额，行把 reach·(1−e^{−DH})·rate/D 传给后继），同一物理状态的节点一并展开。非正财富路径仍不给有限值，无有限经济界的边界保持 Unknown。
 
-2026-12-11 维护者决定：普通经营阶段被资源截断（`Unbuilt`）的行按有覆盖的 reduce-only 退出估值，Trader 在该发布有效期间到达这类行时实际执行退出。估值取 `terminal::covered_closeout` 在策略段起止两端的包络（要求整笔仓位由一笔 reduce-only 请求覆盖、无挂单/未决命令/未报告成交，费用表全段可用），作为吸收边界进入同一传播；不覆盖的状态仍为 Unknown。发布表每段记录退出行（`ReleasedPiece::exits`）；实时决策的 Keep 读数落在退出行上时停止搜索、不选经济方案并标记 `Decision::exit_boundary`；Core 应用该决策时锁存 `release_exit_boundary`（reduce 级、不视为外部故障、不取消仓位确认），由既有保护路径先撤单再按 Core 唯一 reduce 规则减仓，仓位归零且无挂单和未决命令后自动解除，之后的发布可重新报价。有挂单的截断状态在撤单延迟内存在无界价格风险，无有限下界，仍为 Unknown。
+2026-12-11 后修订（PR #882 评审）：撤销「资源截断行按退出估值并执行退出」。计算资源不足只保留不确定性：`Unbuilt` 行保持 Unknown，Core 不再因此停止报价或减仓（删除 `Decision::exit_boundary`、`RELEASE_EXIT_HALT`、`ReleasedPiece::exits`、`exit_basis_sha256`；SNAPSHOT 119）。处置估值保留可从任意起点求解的 `disposal_from`。
 
 已知未完成项包括有挂单的截断状态的有限边界（对数效用下无偿付下界时不存在）、破产扩展值、财富依赖事件律下的插值（当前回退为精确财富行）、解析小模型验证、真实生成元非零项、峰值内存、构建/传播时耗和实际经济机会覆盖的目标环境测量，Linux release build，以及 inline WS 竞争路径的端到端验收。当前任务遵照维护者要求不运行测试、不编译。未取得的运行数据不得以估算代替。
 
@@ -17,7 +17,7 @@
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以上述「当前收敛状态」为准。以下历史段落保留当时事实，不再作为执行合同。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
 ## 配置合同收敛（工作树，基于 `6f260e9c`）
-本工作树的版本为 STATE 216、MODEL 62、SNAPSHOT 118（发布表新增财富包络与逐段退出行；STATE 215 删除请求账本的 `maximum_reservations`/`maximum_windows`，MODEL 62 删除 `maximum_market_age_ns`，SNAPSHOT 118 删除 `ValueVector.running_risk`）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
+本工作树的版本为 STATE 216、MODEL 62、SNAPSHOT 119（发布表新增财富包络与逐段退出行；STATE 215 删除请求账本的 `maximum_reservations`/`maximum_windows`，MODEL 62 删除 `maximum_market_age_ns`，SNAPSHOT 118 删除 `ValueVector.running_risk`）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
 
 
 | 已删除 | 生产消费者与来源 |
@@ -55,7 +55,7 @@ Binance USDⓈ-M 官方文档分别规定行情连接每秒最多 10 条入站�
 
 减仓拒绝目前按回执区分账户限制、可能的执行未知和需要核账的确定拒绝。Binance `-2022`、`-2024`、`-4118` 的确定减仓拒绝在同一持久回执事务内使持仓确认失效。继续减仓须有在拒绝之后启动并成功完成的完整核账。同一持仓下，同一减仓动作在拒绝之后启动的完整核账成功后再次被明确拒绝时锁存撤单保护。持仓改变时按新事实重新计算。重试受完整核账的准入与退避、交易所请求额度和未决命令约束。
 
-审计修正（PR #882 评审）：准入上限按 网络 + 决策（5 ms SLO）+ 落盘/交接（100 ms）拆分，网络超时 = 余量，前台决策预算即决策份额，无正预算不启动搜索；入口队列按记录实际保留字节准入，公共/私有各占一半可用内存；截断行的退出边界改由处置策略自身求解（`disposal_from`：命令相位、联合生成元、Funding、终端平仓）从各段端点估值，不再用当前盘口平仓；触发退出的发布在平仓后不得再开风险（`exit_basis_sha256`，STATE 216），须新发布；财富插值仅在同一相容单元内认证（同一物理状态与 Funding 游标、同为续行或同为退出边界、两端终端财富严格为正），否则切分为 Unknown；经济价格代理下的非正财富只判 Unknown，不再标记为已证破产（删除 `RowStatus::Ruin`）。已证最终破产的 −∞ 支配排序（将正概率到达已证破产的候选排除而非整体 Unknown）尚需结算层证书，未实现。
+审计修正（PR #882 评审）：准入上限按 网络 + 决策（5 ms SLO）+ 落盘/交接（100 ms）拆分，网络超时 = 余量，前台决策预算即决策份额，无正预算不启动搜索；入口队列按记录实际保留字节准入，公共/私有各占一半可用内存；资源截断行不再按退出估值或执行退出（保持 Unknown）；财富插值仅在同一相容单元内认证（同一物理状态与 Funding 游标、同为续行或同为退出边界、两端终端财富严格为正），否则切分为 Unknown；经济价格代理下的非正财富只判 Unknown，不再标记为已证破产（删除 `RowStatus::Ruin`）。已证最终破产的 −∞ 支配排序（将正概率到达已证破产的候选排除而非整体 Unknown）尚需结算层证书，未实现。
 
 误差预算按实际产生的误差来源分配（`ErrorBudget`，只收紧主导来源）。仍保留的配置：`health_ttl_ms`（行情与账户）、`maximum_cycle_ms`、`maximum_admission_ms`、`lease_ms`、`full_valid_ms`、`countdown_ms`、`delivery_budget_ms`、`model_lifecycle.recovery.cancel_ttl_ns`、`MAXIMUM_DRAIN`（50 ms）与流失败退避（250 ms 倍增至 10 s）；它们是授权/安全时限或尚未推导的调度常数，见 PR #882 的缺口说明。`cargo check --workspace --all-targets --locked` 无警告；`cargo test` 的失败项与基线对照见 PR #882；尚无 Linux release 构建或现场测量。
 

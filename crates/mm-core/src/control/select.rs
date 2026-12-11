@@ -270,9 +270,6 @@ pub enum OmissionCode {
     UnvaluedModel,
     /// The decision's resources ended the enumeration.
     SearchBudgetEnded,
-    /// The cut's state is an exit row of the release in force: the search
-    /// stopped and the Trader performs the covered reduce-only exit.
-    ExitBoundary,
     /// The plan is not executable at the cut (quota, mandate, quote gate,
     /// reachable inventory) or not valued at every inventory of the support.
     CandidateRejected,
@@ -740,11 +737,6 @@ pub struct Decision {
     /// where no live scan ran.
     #[serde(deserialize_with = "Option::deserialize")]
     pub live_status: Option<LiveStatus>,
-    /// The baseline's read reached an exit row of the release in force
-    /// (`ReleasedPiece::exits`): no economic plan is chosen and Core
-    /// latches the covered reduce-only exit (`engine::RELEASE_EXIT_HALT`).
-    #[serde(default)]
-    pub exit_boundary: bool,
 }
 
 /// A live winner's action-difference interval under the shared declared
@@ -1084,7 +1076,6 @@ pub(crate) fn optimize_live_quotes(
         outcome_support: None,
         advantage: None,
         live_status: None,
-        exit_boundary: false,
     };
     let execute = (|| -> Result<()> {
         // Quantity the ledger has not booked yet and protective
@@ -1167,16 +1158,6 @@ pub(crate) fn optimize_live_quotes(
             Ok(cut)
         }).collect::<Result<Vec<_>>>()?;
         let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, true, &mut work)?;
-        if selection.exit_boundary {
-            // The release valued this state by the covered reduce-only
-            // exit; the Trader performs it, it chooses no other plan.
-            decision.exit_boundary = true;
-            decision.omissions.push(Omission::text(
-                OmissionSubject::Search, OmissionCode::ExitBoundary,
-                "the cut's state is an exit row of the release in force: covered reduce-only exit".to_string(),
-            ));
-            return Ok(());
-        }
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage, selection.search_ended.is_some(),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1622,7 +1603,6 @@ mod tests {
                 reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
                 solve_work: 0,
                 mixing: crate::control::value::Mixing::EXACT,
-                exits: Vec::new(),
             }],
         };
         table.validate().unwrap();

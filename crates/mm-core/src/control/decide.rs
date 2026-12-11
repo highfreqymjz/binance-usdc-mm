@@ -220,10 +220,6 @@ pub(crate) struct Selection {
     /// visited: the plans valued before it keep their B.
     pub search_ended: Option<String>,
     pub coverage: Coverage,
-    /// The baseline's read put positive weight on an exit row of the piece
-    /// in force (`ReleasedReader::exit_row`): the search stopped there and
-    /// no plan is chosen; the Trader performs the covered exit.
-    pub exit_boundary: bool,
 }
 
 /// Heap bytes a retained candidate owns beyond its own size.
@@ -543,7 +539,6 @@ fn visit_staged(
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool, work: &mut dyn SolverWork,
     region_dominated: &std::cell::Cell<bool>,
-    stop: &std::cell::Cell<bool>,
     pending_dominated: &std::cell::Cell<[bool; 2]>,
     visit: &mut dyn FnMut(StagedPlan, &[StageCut], &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
@@ -599,7 +594,7 @@ fn visit_staged(
         law.phases.waits_for_answer(kind)
     };
     let result = domain.for_each_from_until(
-        &prior, work, &|| region_dominated.get() || stop.get(), &fixed_leg_dominated,
+        &prior, work, &|| region_dominated.get(), &fixed_leg_dominated,
         &|count| bounded_plans.set(bounded_plans.get().saturating_add(u64::try_from(count).unwrap_or(u64::MAX))),
         &mut |plan, work| {
         coverage.visited = coverage.visited.saturating_add(1);
@@ -742,7 +737,7 @@ pub(crate) fn release_exposure(
 ) -> Result<(Exposure, Option<PartitionPlans>)> {
     let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
     let mut plans = Vec::new();
-    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &false.into(), &[false; 2].into(), &mut |plan, _, work| {
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
         let StagedPlan::Staged(candidate, staged) = plan else {
             return Ok(false);
         };
@@ -1029,9 +1024,8 @@ pub(crate) fn decide_over_support(
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
     let region_dominated = std::cell::Cell::new(false);
-    let exit = std::cell::Cell::new(false);
     let pending_dominated = std::cell::Cell::new([false; 2]);
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &region_dominated, &exit, &pending_dominated, &mut |plan, stage_cuts, work| {
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
@@ -1044,17 +1038,7 @@ pub(crate) fn decide_over_support(
                 let values = staged.iter()
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Result<Vec<_>>>();
-                let baseline = candidate.plan.commands.is_empty();
                 let valued = selector.push(candidate, values, work)?;
-                // The release's exit commitment (`ReleasedPiece::exits`):
-                // a live decision whose baseline read reaches an exit row
-                // values nothing else.
-                if send_now && baseline && selector.baseline.iter()
-                    .any(|value| value.weights.iter().any(|&(row, weight)| weight > 0.0 && reader.exit_row(row)))
-                {
-                    exit.set(true);
-                    return Ok(valued);
-                }
                 if send_now && valued {
                     region_dominated.set(selector.entire_region_dominated(stage_cuts, &reader));
                     pending_dominated.set([0, 1].map(|side| selector.pending_region_dominated(side, stage_cuts, &reader)));
@@ -1063,12 +1047,7 @@ pub(crate) fn decide_over_support(
             }
         }
     })?;
-    let mut selection = selector.finish(ended, coverage);
-    if exit.get() {
-        selection.exit_boundary = true;
-        selection.choice = None;
-    }
-    Ok(selection)
+    Ok(selector.finish(ended, coverage))
 }
 
 /// How far two valuations of the same cut on two condition partitions move

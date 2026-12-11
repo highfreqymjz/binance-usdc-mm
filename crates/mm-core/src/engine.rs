@@ -657,7 +657,6 @@ impl ExitTier {
     pub fn of(reason: &str) -> Self {
         match reason {
             MARGIN_COVERAGE_HALT
-            | RELEASE_EXIT_HALT
             | "session_expired"
             | "watchdog_takeover" => Self::Reduce,
             _ => Self::CancelOnly,
@@ -1129,14 +1128,6 @@ where
 pub const CONDITIONAL_ORDERS_HALT: &str = "conditional_orders_open";
 /// A watchdog's takeover of a failed primary (`watchdog`).
 pub const WATCHDOG_TAKEOVER_HALT: &str = "watchdog_takeover";
-/// The Trader reached an exit row of the release in force
-/// (`Decision::exit_boundary`, maintainer decision 2026-12-11): the
-/// release valued the state by the covered reduce-only exit, so Core
-/// cancels its orders and reduces by its one rule (`exit_reduce`), as for
-/// any reduce-tier halt. No external fault is implied: the position stays
-/// confirmed. The halt lifts by itself once the position is flat with no
-/// order and no command pending; later releases may quote again.
-pub const RELEASE_EXIT_HALT: &str = "release_exit_boundary";
 /// Halts that start a venue sweep (§13.2, §15.3): a stop, and a watchdog's
 /// takeover.
 fn sweeps(halted: &BTreeSet<String>) -> bool {
@@ -1597,12 +1588,6 @@ pub struct State {
     pub reduce_halts: BTreeSet<String>,
     /// Position, receipt time and action of the most recent disputed reduction.
     last_reduce_refusal: Option<(i64, u64, Action)>,
-    /// The control basis whose release decided an exit boundary
-    /// (`RELEASE_EXIT_HALT`). The halt clears once flat, but that basis may
-    /// not reopen risk: only a new publication can, so a release that ran
-    /// out of resources at a state cannot cycle open → forced exit → open.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_basis_sha256: Option<String>,
     /// The condition chain of the model being valued, built once per frozen
     /// market law and exposure and read by every release and decision
     /// (`ConditionCache`). Derived, not state: never journaled.
@@ -2202,7 +2187,6 @@ impl State {
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
             last_reduce_refusal: None,
-            exit_basis_sha256: None,
             condition_cache: Arc::default(),
         })
     }
@@ -5152,19 +5136,6 @@ impl State {
         {
             return Err("decision did not advance physical time".into());
         }
-        if record.decision.exit_boundary {
-            // The release's exit commitment: no economic plan rides with it.
-            if !record.plan.commands.is_empty() || record.certificate.is_some()
-                || !matches!(record.decision.choice, Choice::Baseline)
-            {
-                return Err("an exit decision carries an economic plan".into());
-            }
-        }
-        if record.certificate.as_ref().is_some_and(|certificate| certificate.risk_increasing)
-            && self.exit_basis_sha256.as_deref() == Some(record.decision.basis_sha256.as_str())
-        {
-            return Err("Unknown: the release that decided an exit may not reopen risk; a new publication is required".into());
-        }
         match &record.certificate {
             Some(certificate) => {
                 let Choice::Candidate(index) = record.decision.choice else {
@@ -5259,12 +5230,6 @@ impl State {
                     None
                 };
             }
-        }
-        if record.decision.exit_boundary {
-            self.exit_basis_sha256 = Some(record.decision.basis_sha256.clone());
-            self.halted.insert(RELEASE_EXIT_HALT.into());
-            self.health = None;
-            self.safety.health = None;
         }
         self.last_decision = Some(Arc::clone(record));
         Ok(())
@@ -8997,10 +8962,7 @@ impl State {
                 self.safety.emergency_reason = Some(reason.clone());
                 // An external fault may have hidden fills: cancel at once,
                 // but reduce only after the position is reconciled again.
-                // The release exit is no fault (`RELEASE_EXIT_HALT`).
-                if reason != RELEASE_EXIT_HALT {
-                    self.position_confirmed = false;
-                }
+                self.position_confirmed = false;
             }
             Event::ClockDiscontinuity { .. } => {
                 self.funding_forecast = None;
@@ -9114,14 +9076,6 @@ impl State {
                 self.position_confirmed = false;
                 self.halted.insert("reconciliation_required".into());
             }
-        }
-        // The release exit is done once flat with no order and no command
-        // pending (`RELEASE_EXIT_HALT`).
-        if self.halted.contains(RELEASE_EXIT_HALT) && self.position_confirmed && self.ledger.position == 0
-            && self.active_orders().next().is_none() && self.pending_commands().next().is_none()
-        {
-            self.halted.remove(RELEASE_EXIT_HALT);
-            self.reduce_halts.remove(RELEASE_EXIT_HALT);
         }
         self.sequence = self
             .sequence

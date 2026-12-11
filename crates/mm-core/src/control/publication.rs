@@ -267,8 +267,6 @@ pub(crate) struct PublishedPiece {
     pub reward: EnclosureTerm,
     /// Sparse work its value solve took (the cap of its forward dual).
     pub solve_work: usize,
-    /// The band's exit rows (`JointRows::certify_exit_boundary`).
-    pub exits: Vec<usize>,
 }
 
 /// The span budget of one build, by the error source it bounds: the
@@ -427,7 +425,6 @@ impl PublishedValue {
                 reduction: piece.values.reduction.clone(),
                 solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
                 mixing: piece.values.mixing,
-                exits: piece.exits.clone(),
             }).collect(),
         };
         table.validate()?;
@@ -511,11 +508,6 @@ pub(crate) struct ReleasedPiece {
     pub solve_work: u64,
     /// How its uniformization mixed: steps m against Λs (§5.1, #408).
     pub mixing: super::value::Mixing,
-    /// Exit rows of the piece, ascending: rows the resources left
-    /// unexpanded and that are valued by the covered reduce-only exit; the
-    /// Trader performs that exit on reaching one while this release is in
-    /// force (maintainer decision 2026-12-11).
-    pub exits: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -565,13 +557,6 @@ pub struct ReductionSummary {
     pub incomplete_pieces: usize,
 }
 
-impl ReleasedReader<'_> {
-    /// Whether `row` is an exit row of the piece in force: the Trader
-    /// performs the covered reduce-only exit on reaching it.
-    pub(crate) fn exit_row(&self, row: usize) -> bool {
-        self.piece.exits.binary_search(&row).is_ok()
-    }
-}
 
 impl ReleasedTable {
     /// How the release's reference proposals were weighed (§5.3): for the
@@ -700,8 +685,6 @@ impl ReleasedTable {
                 || !(piece.enclosure.is_finite() && piece.enclosure >= 0.0)
                 || piece.nodes.iter().any(|node| node.values.len() != n || node.values.iter().any(|v| !v.is_finite())
                     || !(node.span_error.is_finite() && node.span_error >= 0.0))
-                || piece.exits.windows(2).any(|pair| pair[0] >= pair[1])
-                || piece.exits.iter().any(|&row| row >= n || !piece.available[row])
             {
                 return Err("invalid released value piece".into());
             }
@@ -738,8 +721,7 @@ impl ReleasedTable {
             });
         }
         for piece in &self.pieces {
-            bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes))
-                .saturating_add(vec_heap(&piece.exits));
+            bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes));
             for node in &piece.nodes {
                 bytes = bytes.saturating_add(vec_heap(&node.values));
             }
@@ -1221,7 +1203,7 @@ fn propagate(
                 let error = interpolation_span_error(rows, &finite, spacing, &values.available)?;
                 debug_assert!(error <= interpolation * (1.0 + 1e-9) || spacing == seconds);
                 let solve_work = remaining.saturating_sub(work.remaining());
-                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, reward, solve_work, exits: Vec::new() });
+                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, reward, solve_work });
             }
             terminal = next;
         }
@@ -1560,88 +1542,6 @@ fn band_rows(
 /// execution, at the band's start and its end (its fee schedule usable
 /// throughout); the hull of both is the boundary. A state the exit does
 /// not cover stays Unknown, with its predecessors.
-/// Value the ordinary rows left Unbuilt in a band [start, end) by the exit
-/// policy they would switch to (review on #882): the disposal policy's own
-/// valuation from each band end (`disposal_from`: the protective command
-/// phases, the joint price/fill generator with its latency, rejection and
-/// partial-fill transitions, Funding and fees, solved to the covered
-/// closeout), never a spot closeout of the current book. The boundary is
-/// the hull over the band's two ends, each read with its certified wealth
-/// interpolation error and the solve's enclosure; a row whose read is not
-/// certified, not available or whose disposal solve is Unknown stays
-/// Unbuilt (Unknown), with its predecessors.
-fn certify_exit_rows(
-    inputs: &ReleaseInputs<'_>, representatives: &Representatives, rows: &mut JointRows, start_ns: u64, end_ns: u64,
-    budget: f64, wealth_budget: f64, work: &mut dyn SolverWork,
-) -> Result<()> {
-    let cut: Vec<(usize, ModelState)> = (0..rows.len())
-        .filter(|&row| rows.status[row] == RowStatus::Unbuilt)
-        .filter_map(|row| representatives.nodes[row].state.wealth.map(|_| (row, representatives.nodes[row].state)))
-        .collect();
-    if cut.is_empty() {
-        return Ok(());
-    }
-    let mut exits: Vec<Option<(Interval, Interval)>> = vec![None; cut.len()];
-    let mut certified = vec![true; cut.len()];
-    for at_ns in [start_ns, end_ns.saturating_sub(1).max(start_ns)] {
-        let refusals = work.refusals();
-        let solved = disposal_from(inputs, at_ns, &mut |disposal, work| {
-            cut.iter().try_for_each(|(_, state)| disposal.add_exposure_at(*state, 1.0, false, work).map(|_| ()))
-        }, budget, wealth_budget, work);
-        let exit = match solved {
-            Ok(exit) => exit,
-            Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refusals) => return Ok(()),
-            Err(reason) => return Err(reason),
-        };
-        let values = &exit.at_operating_end;
-        let wealth_of = node_wealth(&exit.representatives);
-        let envelope_of = |row: usize| exit.envelope.get(row).copied().flatten();
-        let solve_error = values.enclosure + values.span_error;
-        for (index, (_, state)) in cut.iter().enumerate() {
-            if !certified[index] {
-                continue;
-            }
-            work.charge(1)?;
-            let Some(read) = exit.representatives.lookup(state, false) else {
-                certified[index] = false;
-                continue;
-            };
-            let read_error = if exit.representatives.interpolates_wealth() {
-                super::kernel::generator::read_error(&read, &wealth_of, &envelope_of)?
-            } else {
-                Some(0.0)
-            };
-            let mut value = 0.0;
-            let mut wealth: Option<Interval> = None;
-            let mut available = read_error.is_some();
-            for (target, weight) in read.targets() {
-                available &= values.available.get(target).copied().unwrap_or(false);
-                value += weight * values.values.get(target).copied().unwrap_or(0.0);
-                let terminal = envelope_of(target);
-                available &= terminal.is_some_and(|w| w.lower > 0.0);
-                if let Some(terminal) = terminal {
-                    wealth = Some(wealth.map_or(terminal, |range| range.hull(terminal)));
-                }
-            }
-            let (Some(error), Some(wealth), true) = (read_error, wealth, available) else {
-                certified[index] = false;
-                continue;
-            };
-            let half = error + solve_error;
-            let bound = Interval::new(value - half, value + half)?;
-            exits[index] = Some(match exits[index] {
-                Some((utility, terminal)) => (utility.hull(bound), terminal.hull(wealth)),
-                None => (bound, wealth),
-            });
-        }
-    }
-    for (index, (row, _)) in cut.iter().enumerate() {
-        if let (true, Some((utility, terminal))) = (certified[index], exits[index]) {
-            rows.certify_exit_boundary(*row, utility, terminal)?;
-        }
-    }
-    Ok(())
-}
 
 /// The ordinary rows' terminal wealth envelope over the row sets `rows`
 /// (every band, and a proposal compared on the same rows), the ordinary
@@ -1659,12 +1559,9 @@ fn ordinary_envelope(
 
 fn ordinary_values(
     inputs: &ReleaseInputs<'_>, representatives: Representatives, mut bands: Vec<Band>, disposal: &Disposal,
-    tail_budget: f64, interpolation_budget: f64, exit_budget: (f64, f64), work: &mut dyn SolverWork,
+    tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
     let Switched { mut terminal, terms: switch_terms } = switch_terminal(inputs, &representatives, disposal, work)?;
-    for band in &mut bands {
-        certify_exit_rows(inputs, &representatives, &mut band.rows, band.start_ns, band.end_ns, exit_budget.0, exit_budget.1, work)?;
-    }
     let envelope = {
         let rows: Vec<&JointRows> = bands.iter().map(|band| &band.rows).collect();
         ordinary_envelope(inputs, &representatives, &rows, &switch_terms, work)?
@@ -1683,11 +1580,7 @@ fn ordinary_values(
             &band.rows, &representatives, terminal, band.start_ns, band.end_ns, inputs.funding, inputs.contract,
             certified, share, Some(interpolation_budget), work,
         )?;
-        let exits = band.rows.exit_rows();
-        pieces.extend(band_pieces.into_iter().map(|mut piece| {
-            piece.exits = exits.clone();
-            piece
-        }));
+        pieces.extend(band_pieces);
         terminal = next;
     }
     Ok(Evaluated { representatives, bands, pieces, switch_terms, envelope, weights: std::cell::OnceCell::new() })
@@ -2435,7 +2328,7 @@ fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn So
             Some(disposal) => disposal.clone(),
             None => disposal(inputs, &representatives, disposal_budget, wealth_budget, work)?,
         };
-        let evaluated = ordinary_values(inputs, representatives, bands, &disposal, tail_budget, interpolation_budget, (disposal_budget, wealth_budget), work)?;
+        let evaluated = ordinary_values(inputs, representatives, bands, &disposal, tail_budget, interpolation_budget, work)?;
         Ok((disposal, evaluated))
     };
     let (mut disposal, mut evaluated) = evaluate_bands(representatives, &ranges, None, work)?;
@@ -2533,10 +2426,6 @@ fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn So
         let refused = work.refusals();
         let step = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
             let mut proposed_rows = build_rows(&mut proposed_representatives, inputs.law, &proposal, inputs.economics, None, work)?;
-            {
-                let (start, end, _) = &ranges[band];
-                certify_exit_rows(inputs, &proposed_representatives, &mut proposed_rows, *start, *end, disposal_budget, wealth_budget, work)?;
-            }
             if proposed_representatives.interpolates_wealth() && proposed_representatives.len() == evaluated.representatives.len() {
                 // Compared on the same rows: certified on the envelope over
                 // every band and the proposal.
@@ -2641,7 +2530,7 @@ mod tests {
         Evaluated {
             representatives,
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
-            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0, exits: Vec::new() }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0 }],
             weights: std::cell::OnceCell::new(),
             switch_terms: vec![None; terminal.len()],
             envelope: vec![None; terminal.len()],
