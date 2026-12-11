@@ -1579,9 +1579,7 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
         (out, error)
     };
     let masked = |vector: &[f64]| -> Vec<f64> {
-        (0..n).filter(|&i| available[i]).map(|i| {
-            rows.boundary_value[i].map_or(vector[i], Interval::midpoint)
-        }).collect()
+        (0..n).filter(|&i| available[i]).map(|i| vector[i]).collect()
     };
     let terminal: Vec<f64> = (0..n).map(|i| if available[i] {
         rows.boundary_value[i].map_or(terminal[i], Interval::midpoint)

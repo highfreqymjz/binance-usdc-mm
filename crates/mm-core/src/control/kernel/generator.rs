@@ -1400,9 +1400,12 @@ fn node_row(
         for (position, mark) in event.marks.iter().enumerate() {
             let slot = mark_index;
             mark_index += 1;
+            if event.rate == 0.0 || mark.probability == 0.0 {
+                continue;
+            }
             let flux = event.rate * mark.probability;
             if flux == 0.0 {
-                continue;
+                return Err("Unknown: positive joint mark intensity underflows".into());
             }
             let refused = work.refusals();
             let bytes = entry_bytes + tilt_bytes + stopped_bytes
