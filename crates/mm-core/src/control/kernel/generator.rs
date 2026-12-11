@@ -841,6 +841,10 @@ fn fee_schedule_until(contract: &crate::contracts::Contract, at_ns: u64) -> Resu
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowStatus {
     Built,
+    /// A positive-rate event proves nonpositive successor wealth. The
+    /// finite-valued solver must exclude this row and its predecessors.
+    Ruin,
+
     /// The event law or a successor could not be read; the row is absent
     /// and every value depending on it is unavailable.
     Missing(String),
@@ -1108,6 +1112,7 @@ fn response_error(error: impl std::fmt::Display) -> String {
 /// the self-loop increment, the tilt response, its reward and components.
 #[derive(Clone, Debug)]
 struct NodeRow {
+    ruin: bool,
     entries: BTreeMap<usize, (f64, f64)>,
     self_increment: f64,
     /// The tilt response of the entries, per side: (∂rate, ∂rate·ΔX) by
@@ -1121,6 +1126,7 @@ struct NodeRow {
 impl NodeRow {
     fn empty() -> Self {
         Self {
+            ruin: false,
             entries: BTreeMap::new(),
             self_increment: 0.0,
             tilt: None,
@@ -1243,15 +1249,23 @@ fn node_row(
             if flux == 0.0 {
                 continue;
             }
-            let mut successor = if reuse_marks {
+            let physical = if reuse_marks {
                 let cached = &mut physical_marks[slot];
                 if cached.is_none() {
                     *cached = Some(physical_successor(state, mark, policy, economics, counting)?);
                 }
-                value_successor(state, (*cached.as_ref().expect("physical successor initialized")).clone(), economics)?
+                (*cached.as_ref().expect("physical successor initialized")).clone()
             } else {
-                apply_mark(state, mark, policy, economics, counting)?
+                physical_successor(state, mark, policy, economics, counting)?
             };
+            if let Some(wealth) = state.wealth
+                && wealth.interval().add(physical.0.reward.profit)?.upper <= 0.0
+            {
+                let mut ruined = NodeRow::empty();
+                ruined.ruin = true;
+                return Ok(ruined);
+            }
+            let mut successor = value_successor(state, physical, economics)?;
             let scored = if let Some(wealth) = state.wealth {
                 crate::control::reward::log_wealth_transition(wealth.interval(), successor.reward.profit)?.1
             } else {
@@ -1342,6 +1356,7 @@ pub(crate) fn build_rows(
         let refused = work.refusals();
         let state = representatives.nodes[index].state;
         let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch) {
+            Ok(row) if row.ruin => Err(RowStatus::Ruin),
             Ok(row) => Ok(row),
             Err(_) if work.refused_since(refused) => {
                 work.recovered();
