@@ -1723,7 +1723,7 @@ fn improvement_split(
         return Ok(None);
     }
     let range = &current.bands[band];
-    let current_rows = &range.rows;
+    let current_rows = midpoint(&range.rows);
     let mut nodes: Vec<(u64, bool)> = Vec::new();
     for piece in current.pieces.iter().filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns) {
         let available = &piece.values.available;
@@ -1742,7 +1742,7 @@ fn improvement_split(
             let proven = closed_both && {
                 work.charge(proposed_rows.column.len() + current_rows.column.len() + n)?;
                 improvement_residual(
-                    current_rows, proposed_rows, &node.values,
+                    &current_rows, &proposed_rows, &node.values,
                     node.span_error + piece.interpolation_error + piece.enclosure, available,
                 )?
             };

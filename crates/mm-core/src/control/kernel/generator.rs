@@ -655,8 +655,9 @@ impl Representatives {
         self.by_physical.get(&physical)?.range(first..)
             .take_while(|(coordinate, _)| coordinate.funding_cursor == value.funding_cursor)
             .filter_map(|(coordinate, &row)| Some((coordinate.wealth?.interval(), row)))
-            .take_while(|(domain, _)| domain.lower <= wealth.lower)
-            .filter(|(domain, _)| domain.upper >= wealth.upper)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter(|(domain, _)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
             .min_by(|(a, _), (b, _)| a.width().total_cmp(&b.width()))
             .map(|(_, row)| row)
     }
@@ -718,6 +719,9 @@ impl Representatives {
         }
         let index = self.admit(&state, work)?;
         self.nodes[index].exposure += weight;
+        if !self.nodes[index].exposure.is_finite() {
+            return Err("generator exposure weight overflow".into());
+        }
         Ok(index)
     }
 
@@ -746,6 +750,11 @@ impl Representatives {
         }
         order.extend(0..points.len());
         order.sort_unstable_by_key(|&index| self.coordinates(&points[index].0));
+        let mut cells = Vec::new();
+        reserve_solver_items::<(ModelState, f64)>(work, points.len())?;
+        cells.try_reserve_exact(points.len()).map_err(|_| {
+            crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure cells")
+        })?;
         let mut pending: Option<(ModelState, f64)> = None;
         for index in order {
             let (state, weight) = points[index];
@@ -763,19 +772,28 @@ impl Representatives {
                     if hull == a.interval() || log_span.upper <= log_width {
                         cell.wealth = Some(WealthKey::new(hull)?);
                         *total += weight;
-                        if !total.is_finite() {
-                            return Err("generator exposure weight overflow".into());
-                        }
+                        if !total.is_finite() { return Err("generator exposure weight overflow".into()); }
                         continue;
                     }
                 }
             }
             if let Some((cell, total)) = pending.replace((state, weight)) {
-                self.add_exposure(cell, total, work)?;
+                cells.push((cell, total));
             }
         }
         if let Some((cell, total)) = pending {
-            self.add_exposure(cell, total, work)?;
+            cells.push((cell, total));
+        }
+        let mut admitted = Vec::<usize>::new();
+        reserve_solver_items::<usize>(work, cells.len())?;
+        admitted.try_reserve_exact(cells.len()).map_err(|_| {
+            crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure rows")
+        })?;
+        for (state, weight) in cells {
+            admitted.push(self.admit(&state, work)?);
+            let index = *admitted.last().expect("exposure row registered");
+            self.nodes[index].exposure += weight;
+            if !self.nodes[index].exposure.is_finite() { return Err("generator exposure weight overflow".into()); }
         }
         Ok(())
     }
