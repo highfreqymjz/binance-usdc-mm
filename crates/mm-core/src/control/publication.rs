@@ -863,12 +863,13 @@ fn points(representatives: &Representatives) -> Vec<Vec<(ModelState, f64)>> {
 /// Bound movement of a fixed Funding jump within one homogeneous strip.
 fn funding_clock_bound(
     rows: &JointRows, terminal: &Terminal, reward: &[Interval],
-    successors: &mut [Vec<(usize, f64)>], window_ns: u64,
+    successors: &mut [Vec<(usize, f64)>], window_ns: u64, reverse: &ReverseDependencies,
+    work: &mut dyn SolverWork,
 ) -> Result<f64> {
-    let post = closed(rows, &terminal.available);
-    let pre = closed(rows, &successors.iter().map(|targets| {
+    let post = reverse.closed(rows, &terminal.available, work)?;
+    let pre = reverse.closed(rows, &successors.iter().map(|targets| {
         !targets.is_empty() && targets.iter().all(|&(j, _)| post[j])
-    }).collect::<Vec<_>>());
+    }).collect::<Vec<_>>(), work)?;
     for (targets, covered) in successors.iter_mut().zip(&pre) {
         if !covered {
             targets.clear();
@@ -922,6 +923,10 @@ fn propagate(
     let interval_rows = rows;
     let mid = midpoint(rows);
     let rows = &mid;
+    let needs_reverse = interpolation_budget.is_some() || (wealth_rows && boundaries.iter().any(|(_, event)| {
+        event.window_ns != 0 && (event.rate.lower != 0.0 || event.rate.upper != 0.0)
+    }));
+    let reverse = needs_reverse.then(|| ReverseDependencies::new(rows, work)).transpose()?;
     // Every piece of this call solves the same rows (`value::ReductionMemo`).
     let mut memo = super::value::ReductionMemo::default();
     let mut pieces = Vec::new();
@@ -951,7 +956,8 @@ fn propagate(
                 if earliest < start_ns || boundaries.get(index + 1).is_some_and(|(_, prior)| prior.at_ns >= earliest) {
                     return Err("Unknown: Funding clock window crosses another policy or calendar boundary".into());
                 }
-                let bound = funding_clock_bound(interval_rows, &terminal, &reward, &mut successors, settlement.window_ns)?;
+                let graph = reverse.as_ref().ok_or("missing Funding dependency graph")?;
+                let bound = funding_clock_bound(interval_rows, &terminal, &reward, &mut successors, settlement.window_ns, graph, work)?;
                 if !successors.iter().any(|targets| !targets.is_empty()) {
                     return Err("Unknown: Funding clock window has no closed wealth domain".into());
                 }
@@ -995,7 +1001,9 @@ fn propagate(
                     let finite: Vec<f64> = terminal.values.iter().zip(&terminal.available)
                         .map(|(value, available)| if *available { *value } else { 0.0 }).collect();
                     // The bound is h² times its value at h = 1.
-                    let unit = interpolation_span_error(rows, &finite, 1.0, &closed(rows, &terminal.available))?;
+                    let graph = reverse.as_ref().ok_or("missing interpolation dependency graph")?;
+                    let available = graph.closed(rows, &terminal.available, work)?;
+                    let unit = interpolation_span_error(rows, &finite, 1.0, &available)?;
                     let spacing = if unit > 0.0 { (interpolation / unit).sqrt().min(seconds) } else { seconds };
                     let count = (seconds / spacing).ceil();
                     if !(count.is_finite() && count >= 1.0) {
@@ -1034,20 +1042,58 @@ fn propagate(
     Ok((terminal, pieces))
 }
 
-/// The available rows closed under the rows' successors.
-fn closed(rows: &JointRows, available: &[bool]) -> Vec<bool> {
-    let mut out: Vec<bool> = (0..rows.len()).map(|i| available[i] && rows.status[i] == RowStatus::Built).collect();
-    loop {
-        let mut changed = false;
-        for i in 0..rows.len() {
-            if out[i] && rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !out[j]) {
-                out[i] = false;
-                changed = true;
+/// The transpose of the sparse dependency graph. A missing successor
+/// invalidates its predecessors once each, even along long inventory chains.
+struct ReverseDependencies {
+    start: Vec<usize>,
+    predecessors: Vec<usize>,
+}
+
+impl ReverseDependencies {
+    fn new(rows: &JointRows, work: &mut dyn SolverWork) -> Result<Self> {
+        let n = rows.len();
+        let edges = rows.column.len();
+        let cells = n.saturating_mul(2).saturating_add(1).saturating_add(edges);
+        work.reserve(cells.saturating_mul(std::mem::size_of::<usize>()))?;
+        work.charge(n.saturating_add(edges.saturating_mul(2)))?;
+
+        let mut start = vec![0; n + 1];
+        for &j in &rows.column {
+            start[j + 1] += 1;
+        }
+        for i in 0..n {
+            let offset = start[i];
+            start[i + 1] += offset;
+        }
+        let mut next = start[..n].to_vec();
+        let mut predecessors = vec![0; edges];
+        for i in 0..n {
+            for &j in &rows.column[rows.row_start[i]..rows.row_start[i + 1]] {
+                predecessors[next[j]] = i;
+                next[j] += 1;
             }
         }
-        if !changed {
-            return out;
+        Ok(Self { start, predecessors })
+    }
+
+    fn closed(&self, rows: &JointRows, available: &[bool], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
+        let n = rows.len();
+        work.reserve(n.saturating_mul(std::mem::size_of::<usize>() + std::mem::size_of::<bool>()))?;
+        work.charge(n)?;
+        let mut out: Vec<bool> = (0..n).map(|i| available[i] && rows.status[i] == RowStatus::Built).collect();
+        let mut missing = Vec::with_capacity(n);
+        missing.extend((0..n).filter(|&i| !out[i]));
+        while let Some(j) = missing.pop() {
+            let parents = &self.predecessors[self.start[j]..self.start[j + 1]];
+            work.charge(parents.len())?;
+            for &i in parents {
+                if out[i] {
+                    out[i] = false;
+                    missing.push(i);
+                }
+            }
         }
+        Ok(out)
     }
 }
 
