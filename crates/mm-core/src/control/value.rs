@@ -1058,6 +1058,7 @@ fn evaluate_columns(
     let mut boundary_intensity = 0.0_f64;
     let mut radii = Vec::new();
     let mut exit_intensities = Vec::new();
+    let mut reaches_boundary = Vec::new();
     if sub.index.iter().any(|&row| {
         rows.boundary_value[row].is_some_and(|boundary| boundary.lower < boundary.upper)
     }) {
@@ -1077,6 +1078,33 @@ fn evaluate_columns(
                     .max(Interval::point(boundary.upper).sub(midpoint)?.upper);
                 radii[row] = radius;
                 boundary_radius = boundary_radius.max(radius);
+            }
+        }
+        // A state outside the reverse closure of all uncertain boundaries
+        // has exactly zero first-exit error, even if propagation stops early.
+        let d = sub.index.len();
+        reserve_solver_items::<usize>(work, d.saturating_mul(5).saturating_add(sub.column.len().saturating_mul(4)))?;
+        work.charge(d.saturating_add(sub.column.len()))?;
+        reaches_boundary.resize(d, false);
+        let mut predecessors = vec![Vec::new(); sub.index.len()];
+        let mut pending = Vec::new();
+        for (i, &row) in sub.index.iter().enumerate() {
+            if radii[row] > 0.0 {
+                reaches_boundary[i] = true;
+                pending.push(i);
+            }
+            for edge in sub.row_start[i]..sub.row_start[i + 1] {
+                if sub.rate[edge] > 0.0 {
+                    predecessors[sub.column[edge]].push(i);
+                }
+            }
+        }
+        while let Some(target) = pending.pop() {
+            for &source in &predecessors[target] {
+                if !reaches_boundary[source] {
+                    reaches_boundary[source] = true;
+                    pending.push(source);
+                }
             }
         }
         let bound_work = sub.index.len().saturating_mul(
@@ -1117,8 +1145,11 @@ fn evaluate_columns(
         // The homogeneous recurrence transports a boundary radius only
         // after hitting its absorbing row. Recover absolute radii from
         // centered differences using one absorbing row as the reference.
+        // A small reference radius reduces cancellation when recovering
+        // small first-exit probabilities from the centered result.
         let reference = sub.index.iter().copied()
-            .find(|&row| rows.boundary_value[row].is_some())
+            .filter(|&row| rows.boundary_value[row].is_some())
+            .min_by(|&a, &b| radii[a].total_cmp(&radii[b]))
             .ok_or("missing absorbing boundary reference")?;
         let refused = work.refusals();
         let transported = match reserve_solver_items::<f64>(work, checked.items) {
@@ -1145,7 +1176,10 @@ fn evaluate_columns(
                 let seconds = Interval::point(node.seconds);
                 let mut largest = 0.0_f64;
                 let mut second = 0.0_f64;
-                for (&row, &(direct, departure)) in sub.index.iter().zip(&exit_intensities) {
+                for ((&row, &(direct, departure)), &reachable) in sub.index.iter().zip(&exit_intensities).zip(&reaches_boundary) {
+                    if !reachable {
+                        continue;
+                    }
                     let mut radius = if rows.boundary_value[row].is_some() {
                         radii[row]
                     } else {
