@@ -1063,7 +1063,7 @@ fn evaluate_columns(
         rows.boundary_value[row].is_some_and(|boundary| boundary.lower < boundary.upper)
     }) {
         reserve_solver_items::<f64>(work, n)?;
-        reserve_solver_items::<(f64, f64)>(work, sub.index.len())?;
+        reserve_solver_items::<(f64, f64, f64)>(work, sub.index.len())?;
         radii.try_reserve_exact(n).map_err(|_| super::inventory::allocation_refused(
             work, "solver resource exhausted: boundary radii",
         ))?;
@@ -1109,7 +1109,7 @@ fn evaluate_columns(
         }
         let bound_work = sub.index.len().saturating_mul(
             1usize.saturating_add(segment.nodes.len().saturating_mul(checked.columns)),
-        ).saturating_add(sub.column.len());
+        ).saturating_add(sub.column.len().saturating_mul(2));
         work.charge(bound_work)?;
         for &row in &sub.index {
             let mut intensity = Interval::point(0.0);
@@ -1123,9 +1123,21 @@ fn evaluate_columns(
                 }
             }
             boundary_intensity = boundary_intensity.max(intensity.upper);
-            exit_intensities.push((intensity.upper, departure.upper));
+            exit_intensities.push((intensity.upper, departure.upper, 0.0));
+        }
+        for i in 0..d {
+            let mut next_intensity = Interval::point(0.0);
+            for edge in sub.row_start[i]..sub.row_start[i + 1] {
+                let target = sub.column[edge];
+                next_intensity = next_intensity.add(
+                    Interval::point(exit_intensities[target].0).scale(sub.rate[edge])?,
+                )?;
+            }
+            exit_intensities[i].2 = next_intensity.upper;
         }
     }
+    let max_departure = exit_intensities.iter().map(|&(_, departure, _)| departure)
+        .fold(0.0_f64, f64::max);
     let columns = (0..checked.columns).map(|column| {
         let reward: Vec<f64> = sub.index.iter().map(|&i| {
             rewards.map_or_else(|| rows.reward[i].midpoint(), |rewards| rewards[i][column])
@@ -1176,7 +1188,7 @@ fn evaluate_columns(
                 let seconds = Interval::point(node.seconds);
                 let mut largest = 0.0_f64;
                 let mut second = 0.0_f64;
-                for ((&row, &(direct, departure)), &reachable) in sub.index.iter().zip(&exit_intensities).zip(&reaches_boundary) {
+                for ((&row, &(direct, departure, next_intensity)), &reachable) in sub.index.iter().zip(&exit_intensities).zip(&reaches_boundary) {
                     if !reachable {
                         continue;
                     }
@@ -1186,8 +1198,22 @@ fn evaluate_columns(
                         let time_after_jump = seconds.scale(departure)?.scale(0.5)?.upper.min(1.0);
                         let intensity = Interval::point(boundary_intensity)
                             .scale(time_after_jump)?.add(Interval::point(direct))?;
-                        seconds.mul(intensity)?.upper.min(boundary_radius)
-                            .min(seconds.scale(boundary_intensity)?.upper)
+                        let mut bound = seconds.mul(intensity)?.upper.min(boundary_radius)
+                            .min(seconds.scale(boundary_intensity)?.upper);
+                        // At most one jump contributes through the actual
+                        // successor intensities. Two or more jumps by u
+                        // have probability at most departure·max_departure·u²/2.
+                        let local = (|| -> Result<f64> {
+                            let later = seconds.scale(departure)?.scale(max_departure)?
+                                .scale(boundary_intensity)?.div_positive(Interval::point(6.0))?;
+                            let rhs = later.add(Interval::point(next_intensity).scale(0.5)?)?;
+                            let average = seconds.mul(rhs)?.add(Interval::point(direct))?;
+                            Ok(seconds.mul(average)?.upper)
+                        })();
+                        if let Ok(local) = local {
+                            bound = bound.min(local);
+                        }
+                        bound
                     };
                     if let Some(value) = transported {
                         let upper = Interval::point(value.values[row])
