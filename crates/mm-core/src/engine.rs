@@ -3158,7 +3158,7 @@ impl State {
             }
             // The measured b_state (§7): bytes the solve admitted per
             // published state.
-            let states = released.leaves.len();
+            let states = released.rows.len();
             if states == 0 {
                 return Err("Unknown: the release publishes no state".into());
             }
@@ -3302,13 +3302,11 @@ impl State {
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
             let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
-            let comparisons = decide::comparisons(&cut, &decision_law, &|_, _| Ok(()), work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-                exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
+                exposure: &exposure.points, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                 funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
                 domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
-                comparisons: &comparisons.points,
             };
             let published = if finest {
                 publication::refine(inputs, cut.money_per_lot_tick, work)?
@@ -3361,20 +3359,19 @@ impl State {
                 // Coverage: every state a legal plan of this cut reaches
                 // under the law the live decision reads the table with has
                 // an available row; a state outside them needs a new solve
-                // (which adds it as an exposure point).
+                // (which adds it as an exposure point). An enumeration the
+                // resources ended covers nothing it did not visit.
                 let exposure = decide::exposure(&cut, &old_law, &|_, _| Ok(()), work)?;
-                if !incumbent.table.covers(now_ns, &exposure)? {
+                if exposure.ended.is_some() || !incumbent.table.covers(now_ns, &exposure.points)? {
                     return Ok(RefreshOutcome::CoverageMiss);
                 }
-                // The refresh bounds the value change on the frozen
-                // representatives of the solve; it reads no exposure or
-                // comparison point.
+                // The refresh bounds the value change on the rows of the
+                // solve; it reads no exposure point.
                 let inputs = publication::ReleaseInputs {
                     law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-                    exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
+                    exposure: &exposure.points, exposure_ended: None, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                     funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
                     domain, depth_law: law.queue, reference: incumbent.table.reference_policy(),
-                    comparisons: &[],
                 };
                 let Some(evidence) = incumbent.solve.published.refresh_evidence(&inputs, now_ns, work)? else {
                     return Ok(RefreshOutcome::Unbounded);

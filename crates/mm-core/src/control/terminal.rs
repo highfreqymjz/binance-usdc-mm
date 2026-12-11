@@ -399,7 +399,7 @@ mod tests {
         unmarked.core.official_mark_exact_atoms = None;
         let rate = Interval::point(1e-4);
         let (cash, successors) = funding_jump(
-            &[vec![(flat, 1.0)], vec![(held, 1.0)], vec![(unmarked, 1.0)]], &contract, rate, &unweighted(),
+            &[flat, held, unmarked], &contract, rate, &unweighted(),
         ).unwrap();
         assert_eq!(cash[0], Interval::point(0.0));
         assert!((cash[1].lower + 0.0002).abs() < 1e-12 && (cash[1].upper + 0.0002).abs() < 1e-12, "{:?}", cash[1]);
@@ -415,7 +415,7 @@ mod tests {
         // A short position receives the same settlement.
         let mut short = base();
         short.core.inventory = -2;
-        let (cash, _) = funding_jump(&[vec![(short, 1.0)]], &contract, rate, &unweighted()).unwrap();
+        let (cash, _) = funding_jump(&[short], &contract, rate, &unweighted()).unwrap();
         assert!((cash[0].lower - 0.0002).abs() < 1e-12);
     }
 

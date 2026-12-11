@@ -22,7 +22,7 @@
 //!
 //! S_a is the weighted joint support `StageCut` builds from the cut's
 //! FIFO and command-phase beliefs, shared by every plan; the reader merges
-//! equal value leaves into one projection weight, so Q integrates the
+//! equal value rows into one projection weight, so Q integrates the
 //! Trader's conditional belief before B is maximized over plans.
 //!
 //! Quantities: every legal lots of every side is valued (the direct
@@ -515,8 +515,8 @@ pub(crate) fn previous_plan(
 ///
 /// `send_now`: the plans are commands sent at this cut (the live
 /// decision), so the cut's request windows bound them and must be
-/// readable (else the decision is Unknown). The release's exposure,
-/// comparison points and its own-cut decision describe states later cuts
+/// readable (else the decision is Unknown). The release's exposure and
+/// its own-cut decision describe states later cuts
 /// read, whose windows are not this cut's: R4 §4.1 makes the quota a
 /// resource state, a coordinate the state does not carry yet, so they are
 /// neither bounded by this instant's quota nor need its windows readable.
@@ -667,70 +667,28 @@ fn visit_staged(
     }
 }
 
-/// The comparison points of a residual refinement at the cut
-/// (`kernel::refine::propose`): per legal plan, its post-decision law S_a
-/// against the baseline's S_a0 (Keep/Wait), both from the same `StageCut`.
+/// The decision exposure a release serves (`exposure`): the
+/// post-submission states of the legal plans visited, and whether the
+/// enumeration covered the whole domain.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Comparisons {
-    /// One per staged plan after the baseline, in the enumeration's order.
-    pub points: Vec<super::kernel::refine::Comparison>,
-    /// Plans not staged, with the reason: Unknown dependencies, and plans
-    /// the mandate or `legal` refuse (not the cut's momentary request
-    /// quota: the points describe states later cuts read).
-    pub omitted: Vec<(Candidate, String)>,
+pub(crate) struct Exposure {
+    /// The visited plans' staged states, each plan's law with weight one.
+    pub points: Vec<(ModelState, f64)>,
     /// The resource that ended the enumeration before every plan was
-    /// visited: the points before it stand.
-    pub search_ended: Option<String>,
-    pub coverage: Coverage,
-}
-
-/// Every legal plan at the cut paired with the baseline (`Comparisons`),
-/// by the same enumeration and staging as the decision (`visit_staged`).
-/// The baseline's Unknown is an error; a plan's Unknown omits only it; the
-/// resources end the enumeration with the points so far. Each point's two
-/// laws are admitted against `work` before they are retained.
-pub(crate) fn comparisons(
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
-) -> Result<Comparisons> {
-    let mut out = Comparisons::default();
-    let mut baseline: Option<Vec<(ModelState, f64)>> = None;
-    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
-        match plan.omitted() {
-            Ok((candidate, reason)) => {
-                let extra = candidate_heap_bytes(&candidate) + reason.capacity();
-                reserve_selection_entry(&mut out.omitted, extra, work)?;
-                out.omitted.push((candidate, reason));
-                Ok(false)
-            }
-            Err((candidate, staged)) => {
-                let [staged] = <[Staged; 1]>::try_from(staged).map_err(|_| "a comparison stages one cut")?;
-                match &baseline {
-                    None if candidate.plan.commands.is_empty() => {
-                        baseline = Some(staged.states);
-                        Ok(true)
-                    }
-                    None => Err("the first candidate is not the baseline".into()),
-                    Some(base) => {
-                        let item = std::mem::size_of::<(ModelState, f64)>();
-                        reserve_selection_entry(&mut out.points, (staged.states.len() + base.len()) * item, work)?;
-                        out.points.push(super::kernel::refine::Comparison { action: staged.states, baseline: base.clone() });
-                        Ok(true)
-                    }
-                }
-            }
-        }
-    })?;
-    out.search_ended = ended;
-    out.coverage = coverage;
-    Ok(out)
+    /// visited. The plans not visited seed no row: a live decision reading
+    /// one of their states finds it outside the released rows and omits
+    /// the plan as Unknown (never valued by a guess).
+    pub ended: Option<String>,
 }
 
 /// The decision exposure a release serves: the post-submission states of
 /// every legal plan at the cut, each plan's law with weight one. An
-/// enumeration ended by the resources is the release's error.
+/// enumeration the resources end keeps the states of the plans it visited
+/// and says so (`Exposure::ended`); one that visits no plan with a staged
+/// law is the release's error.
 pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
-) -> Result<Vec<(ModelState, f64)>> {
+) -> Result<Exposure> {
     let mut points: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
     let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
         if let StagedPlan::Staged(_, staged) = plan {
@@ -749,10 +707,10 @@ pub(crate) fn exposure(
         }
         Ok(false)
     })?;
-    if let Some(reason) = ended {
-        return Err(reason);
+    if points.is_empty() {
+        return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    Ok(points.into_iter().collect())
+    Ok(Exposure { points: points.into_iter().collect(), ended })
 }
 
 /// The least advantage interval over the inventories of an unbooked

@@ -39,7 +39,7 @@
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
-    ClassKey, JointRows, ModelState, Observable, Projection, ReactivePolicy, Representatives, RowStatus,
+    ClassKey, JointRows, ModelState, Observable, ReactivePolicy, Representatives, RowStatus,
 };
 use super::kernel::joint_fill::{Change, CommandKind, PendingCommand, RequestedOrder};
 use super::reward::{OperatingConstraints, REQUESTS, ValueVector};
@@ -202,14 +202,14 @@ pub(crate) fn settled(class: &ClassKey) -> bool {
     })
 }
 
-/// The switch at T: every ordinary row's integration points take the
-/// disposal reaction (its requests scored once, here), and land on the
-/// disposal leaf that holds them. `add_points` first registers the switched
-/// points as the disposal rows' exposure; `successors` reads their leaves
-/// once the disposal rows are built.
+/// The switch at T: every ordinary row's canonical state takes the
+/// disposal reaction (its requests scored once, here) and lands on the
+/// disposal row of the state it reaches. `add_points` first registers the
+/// switched states as the disposal rows' exposure; `successors` reads their
+/// rows once the disposal rows are built.
 pub(crate) struct Switch {
-    /// Per ordinary row: (disposal state, share ω_z/W).
-    points: Vec<Vec<(ModelState, f64)>>,
+    /// Per ordinary row: the disposal state its reaction reaches.
+    points: Vec<ModelState>,
     /// Per ordinary row: the scored reward of the reaction's requests.
     pub reward: Vec<Interval>,
 }
@@ -219,66 +219,44 @@ impl Switch {
         ordinary: &Representatives, policy: &dyn ReactivePolicy, constraints: &OperatingConstraints,
         work: &mut dyn SolverWork,
     ) -> Result<Self> {
-        let mut points = Vec::with_capacity(ordinary.leaves.len());
-        let mut reward = Vec::with_capacity(ordinary.leaves.len());
-        for leaf in &ordinary.leaves {
-            let leaf_points = leaf.points();
-            let total: f64 = leaf_points.iter().map(|(_, weight)| weight).sum();
-            work.charge(leaf_points.len().max(1))?;
-            reserve_solver_items::<(ModelState, f64)>(work, leaf_points.len())?;
-            let mut switched = Vec::with_capacity(leaf_points.len());
-            let mut scored = Interval::point(0.0);
-            if total > 0.0 && total.is_finite() {
-                for (state, weight) in leaf_points {
-                    let share = weight / total;
-                    let mut next = state;
-                    let mut requests = 0u32;
-                    for change in policy.react(&Observable::of(&state))? {
-                        if matches!(change, Change::Send { .. }) {
-                            requests += 1;
-                        }
-                        next.core.apply_change([0; 2], change)?;
-                    }
-                    let next = ModelState::normalized(next.core, next.phase, None);
-                    let mut value = ValueVector::zero();
-                    value.resources[REQUESTS] = Interval::point(f64::from(requests));
-                    scored = scored.add(constraints.score(&value)?.scale(share)?)?;
-                    switched.push((next, share));
+        reserve_solver_items::<(ModelState, Interval)>(work, ordinary.len())?;
+        let mut points = Vec::with_capacity(ordinary.len());
+        let mut reward = Vec::with_capacity(ordinary.len());
+        for node in &ordinary.nodes {
+            work.charge(1)?;
+            let state = node.state;
+            let mut next = state;
+            let mut requests = 0u32;
+            for change in policy.react(&Observable::of(&state))? {
+                if matches!(change, Change::Send { .. }) {
+                    requests += 1;
                 }
+                next.core.apply_change([0; 2], change)?;
             }
-            points.push(switched);
-            reward.push(scored);
+            let mut value = ValueVector::zero();
+            value.resources[REQUESTS] = Interval::point(f64::from(requests));
+            points.push(ModelState::normalized(next.core, next.phase, None));
+            reward.push(constraints.score(&value)?);
         }
         Ok(Self { points, reward })
     }
 
-    /// Register the switched points as conditional exposure of the
-    /// disposal rows (weights ω_z/W of their ordinary row; any positive
-    /// common scale gives the same rows).
-    pub(crate) fn add_points(&self, disposal: &mut Representatives, tick_atoms: i64) -> Result<()> {
-        for points in &self.points {
-            for &(state, share) in points {
-                if share > 0.0 {
-                    disposal.add_exposure(state, share, tick_atoms)?;
-                }
-            }
+    /// Register the switched states as conditional exposure of the
+    /// disposal rows (weight one each; any positive weight gives the same
+    /// rows).
+    pub(crate) fn add_points(&self, disposal: &mut Representatives, work: &mut dyn SolverWork) -> Result<()> {
+        for &state in &self.points {
+            disposal.add_exposure(state, 1.0, work)?;
         }
         Ok(())
     }
 
-    /// Per ordinary row: its normalized successor law over disposal rows.
-    /// A row with no exposure has none (it is unavailable at the jump).
-    pub(crate) fn successors(&self, disposal: &Representatives, tick_atoms: i64) -> Result<Vec<Vec<(usize, f64)>>> {
-        self.points.iter().map(|points| {
-            let mut law: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
-            for (state, share) in points {
-                match disposal.project(state, tick_atoms)? {
-                    Projection::Leaf(leaf) => *law.entry(leaf).or_insert(0.0) += share,
-                    Projection::NewClass => return Err("switched point has no disposal row".into()),
-                }
-            }
-            let total: f64 = law.values().sum();
-            Ok(law.into_iter().map(|(leaf, mass)| (leaf, mass / total)).collect())
+    /// Per ordinary row: its successor law over disposal rows (the one row
+    /// of the state its reaction reaches).
+    pub(crate) fn successors(&self, disposal: &Representatives) -> Result<Vec<Vec<(usize, f64)>>> {
+        self.points.iter().map(|state| match disposal.index(state) {
+            Some(row) => Ok(vec![(row, 1.0)]),
+            None => Err("switched point has no disposal row".into()),
         }).collect()
     }
 
@@ -504,46 +482,37 @@ pub(crate) fn settle_until_flat(
 }
 
 /// A Regular Funding settlement as a calendar jump of one segment: each
-/// row's scored cash −u·q·M·f averaged over its integration points; the
-/// state is unchanged (each row succeeds to itself). A model state's Mark
-/// may be the forward law's half-atom ceiling of the true one
+/// row's scored cash −u·q·M·f at its canonical state; the state is
+/// unchanged (each row succeeds to itself). A model state's Mark may be the
+/// forward law's half-atom ceiling of the true one
 /// (`mark_risk::quantized_basis`): the cash encloses M over the half atom
-/// below it, the reward enclosure carrying that error. `rows_points` are the
-/// rows' integration points; a row without a Mark for an exposed point is
-/// unavailable (an infinite reward).
+/// below it, the reward enclosure carrying that error. A row holding
+/// inventory without a Mark is unavailable (an infinite reward).
 pub(crate) fn funding_jump(
-    rows_points: &[Vec<(ModelState, f64)>], contract: &crate::contracts::Contract, rate: Interval,
+    states: &[ModelState], contract: &crate::contracts::Contract, rate: Interval,
     constraints: &OperatingConstraints,
 ) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let mut reward = Vec::with_capacity(rows_points.len());
-    for points in rows_points {
-        let total: f64 = points.iter().map(|(_, weight)| weight).sum();
-        let mut scored = Interval::point(0.0);
-        let mut missing = !(total > 0.0 && total.is_finite());
-        for (state, weight) in points {
-            if missing {
-                break;
-            }
-            if state.core.inventory == 0 {
-                continue;
-            }
-            let Some(mark) = state.core.official_mark_exact_atoms else {
-                missing = true;
-                break;
-            };
-            let atoms = i64::try_from(i128::from(state.core.inventory) * i128::from(contract.units().lot))
-                .map_err(|_| "Funding position overflow")?;
-            let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
-            let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
-            let cash = super::reward::AccountingMark::from_exact_atoms(mark)?.funding_cash(contract, atoms, rate)?
-                .hull(super::reward::AccountingMark::from_exact_atoms(below)?.funding_cash(contract, atoms, rate)?);
-            let mut value = ValueVector::zero();
-            value.profit = cash;
-            scored = scored.add(constraints.score(&value)?.scale(weight / total)?)?;
+    let mut reward = Vec::with_capacity(states.len());
+    for state in states {
+        if state.core.inventory == 0 {
+            reward.push(Interval::point(0.0));
+            continue;
         }
-        reward.push(if missing { Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY } } else { scored });
+        let Some(mark) = state.core.official_mark_exact_atoms else {
+            reward.push(Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY });
+            continue;
+        };
+        let atoms = i64::try_from(i128::from(state.core.inventory) * i128::from(contract.units().lot))
+            .map_err(|_| "Funding position overflow")?;
+        let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
+        let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
+        let cash = super::reward::AccountingMark::from_exact_atoms(mark)?.funding_cash(contract, atoms, rate)?
+            .hull(super::reward::AccountingMark::from_exact_atoms(below)?.funding_cash(contract, atoms, rate)?);
+        let mut value = ValueVector::zero();
+        value.profit = cash;
+        reward.push(constraints.score(&value)?);
     }
-    let successors = (0..rows_points.len()).map(|row| vec![(row, 1.0)]).collect();
+    let successors = (0..states.len()).map(|row| vec![(row, 1.0)]).collect();
     Ok((reward, successors))
 }
 
