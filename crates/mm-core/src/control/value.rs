@@ -571,8 +571,8 @@ pub(super) fn available(rows: &JointRows, terminal_available: Option<&[bool]>) -
     }
     let mut blocked = vec![false; n];
     let mut stack: Vec<usize> = (0..n)
-        .filter(|&i| (rows.status[i] != RowStatus::Built && rows.boundary_value[i].is_none())
-            || terminal_available.is_some_and(|mask| !mask[i]))
+        .filter(|&i| rows.boundary_value[i].is_none()
+            && (rows.status[i] != RowStatus::Built || terminal_available.is_some_and(|mask| !mask[i])))
         .collect();
     for &i in &stack {
         blocked[i] = true;
@@ -1014,7 +1014,8 @@ fn check_segment(segment: &Segment<'_>, rewards: Option<&[Vec<f64>]>) -> Result<
     if segment.terminal.len() != n
         || segment.terminal_available.is_some_and(|mask| mask.len() != n)
         || segment.terminal.iter().enumerate().any(|(i, value)| {
-            !value.is_finite() && segment.terminal_available.is_none_or(|mask| mask[i])
+            rows.boundary_value[i].is_none() && !value.is_finite()
+                && segment.terminal_available.is_none_or(|mask| mask[i])
         })
         || !(segment.terminal_span_error.is_finite() && segment.terminal_span_error >= 0.0)
         || !(segment.budget.is_finite() && segment.budget > 0.0)
@@ -1454,7 +1455,7 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
     let n = rows.len();
     if terminal.len() != n || available.len() != n || !(spacing.is_finite() && spacing >= 0.0)
         || (0..n).any(|i| available[i]
-            && ((rows.status[i] != RowStatus::Built && rows.boundary_value[i].is_none()) || !terminal[i].is_finite()
+            && ((rows.status[i] != RowStatus::Built && rows.boundary_value[i].is_none()) || (rows.boundary_value[i].is_none() && !terminal[i].is_finite())
             || rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j])))
     {
         return Err("invalid interpolation error input".into());

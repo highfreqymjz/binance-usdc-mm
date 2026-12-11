@@ -888,7 +888,9 @@ fn propagate(
                         .map(|(value, available)| if *available { *value } else { 0.0 }).collect();
                     // The bound is h² times its value at h = 1.
                     let graph = reverse.as_ref().ok_or("missing interpolation dependency graph")?;
-                    let available = graph.closed(rows, &terminal.available, work)?;
+                    let terminal_or_boundary = terminal.available.iter().zip(&rows.boundary_value)
+                        .map(|(&available, boundary)| available || boundary.is_some()).collect::<Vec<_>>();
+                    let available = graph.closed(rows, &terminal_or_boundary, work)?;
                     let unit = interpolation_span_error(rows, &finite, 1.0, &available)?;
                     let spacing = if unit > 0.0 { (interpolation / unit).sqrt().min(seconds) } else { seconds };
                     let count = (seconds / spacing).ceil();
