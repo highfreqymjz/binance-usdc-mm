@@ -341,13 +341,14 @@ pub(crate) fn execution_cash(
     position_value(contract, quantity_atoms, -execution.0, 2)?.sub(fee)
 }
 
-/// Enclosures for economic profit (money), running risk (money²), and the resources
-/// of [`RESOURCE_DIMENSIONS`] in their own units.
+/// Enclosures for economic profit (money) and the resources of
+/// [`RESOURCE_DIMENSIONS`] in their own units. Risk is not a separate
+/// component: the value is a utility of terminal wealth, so the variation of
+/// wealth is already priced there (no running-risk penalty or coefficient).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValueVector {
     pub profit: Interval,
-    pub running_risk: Interval,
     pub resources: ResourceVector,
 }
 impl ValueVector {
@@ -355,13 +356,11 @@ impl ValueVector {
         let zero = Interval::point(0.0);
         Self {
             profit: zero,
-            running_risk: zero,
             resources: [zero; RESOURCE_COUNT],
         }
     }
     pub fn validate(&self) -> Result<()> {
         self.profit.validate()?;
-        self.running_risk.validate()?;
         for resource in &self.resources {
             resource.validate()?;
         }
@@ -371,7 +370,6 @@ impl ValueVector {
     fn combine(&self, other: &Self, op: fn(Interval, Interval) -> Result<Interval>) -> Result<Self> {
         Ok(Self {
             profit: op(self.profit, other.profit)?,
-            running_risk: op(self.running_risk, other.running_risk)?,
             resources: [
                 op(self.resources[REQUESTS], other.resources[REQUESTS])?,
                 op(self.resources[CAPITAL_SECONDS], other.resources[CAPITAL_SECONDS])?,
@@ -388,7 +386,6 @@ impl ValueVector {
     pub fn scale(&self, factor: Interval) -> Result<Self> {
         Ok(Self {
             profit: self.profit.mul(factor)?,
-            running_risk: self.running_risk.mul(factor)?,
             resources: [
                 self.resources[REQUESTS].mul(factor)?,
                 self.resources[CAPITAL_SECONDS].mul(factor)?,
@@ -401,7 +398,6 @@ impl ValueVector {
         other.validate()?;
         Ok(Self {
             profit: self.profit.hull(other.profit),
-            running_risk: self.running_risk.hull(other.running_risk),
             resources: [
                 self.resources[REQUESTS].hull(other.resources[REQUESTS]),
                 self.resources[CAPITAL_SECONDS].hull(other.resources[CAPITAL_SECONDS]),

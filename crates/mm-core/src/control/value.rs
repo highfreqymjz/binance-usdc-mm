@@ -2358,11 +2358,11 @@ pub(super) mod tests {
         }
     }
 
-    /// §5.0 BBO risk inside the fast block: the fast state pays a running
-    /// risk −2/s while it lasts (≈ 10⁻⁴ s per visit); the reduction keeps it
-    /// in ŷ (b_red = b_S + L_SF ŷ) and agrees with the unreduced solve.
+    /// A reward rate inside the fast block: the fast state pays −2/s while
+    /// it lasts (≈ 10⁻⁴ s per visit); the reduction keeps it in ŷ
+    /// (b_red = b_S + L_SF ŷ) and agrees with the unreduced solve.
     #[test]
-    fn running_risk_inside_the_fast_block_is_kept() {
+    fn a_reward_rate_inside_the_fast_block_is_kept() {
         let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, -2.0, 0.0]);
         let terminal = [0.0, 0.0, 0.0];
         let seg = segment(&rows, &terminal, &[0.0, 5.0], 1e-2);

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
 /// 117: released wealth envelope and per-piece exit rows.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 117;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 118;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.

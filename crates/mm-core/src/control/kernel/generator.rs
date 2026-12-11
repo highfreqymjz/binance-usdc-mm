@@ -1419,10 +1419,12 @@ fn physical_successor(
             Change::EconomicBbo(bbo) => {
                 let before = price(next)?;
                 next.economic_bbo_atoms = bbo;
-                let (_, risk) = crate::control::reward::economic_quote_change(
+                // Identified on the inventory before the jump: an exposed
+                // inventory needs both economic BBOs (else Unknown). Its
+                // revaluation is carried by the wealth at the Mark.
+                crate::control::reward::economic_quote_change(
                     economics.pricing.contract, economics.pricing.quantity_atoms(next.inventory)?, before, price(next)?,
                 )?;
-                reward.running_risk = reward.running_risk.add(risk)?;
             }
             Change::OfficialMark { exact_atoms } => {
                 crate::control::reward::AccountingMark::from_exact_atoms(exact_atoms)?;

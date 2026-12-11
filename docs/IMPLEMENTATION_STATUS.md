@@ -17,7 +17,7 @@
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以上述「当前收敛状态」为准。以下历史段落保留当时事实，不再作为执行合同。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
 ## 配置合同收敛（工作树，基于 `6f260e9c`）
-本工作树的版本为 STATE 214、MODEL 61、SNAPSHOT 117（发布表新增财富包络与逐段退出行）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
+本工作树的版本为 STATE 215、MODEL 62、SNAPSHOT 118（发布表新增财富包络与逐段退出行；STATE 215 删除请求账本的 `maximum_reservations`/`maximum_windows`，MODEL 62 删除 `maximum_market_age_ns`，SNAPSHOT 118 删除 `ValueVector.running_risk`）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
 
 
 | 已删除 | 生产消费者与来源 |
