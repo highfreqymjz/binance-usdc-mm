@@ -841,7 +841,7 @@ mod protocol_counterexamples {
             // A light refresh's v2/account.status or v2/account.position.
             ("ws_account_read".to_string(), costs(&[(WS, 5)])),
         ]);
-        let requests = ManagedRequests::new(1, limits.clone(), configured.clone(), 64, 8)?;
+        let requests = ManagedRequests::new(1, limits.clone(), configured.clone())?;
         crate::binance_request_load::validate_capability_costs(&requests)?;
         for (command, kind) in [(&economic, "ws_cancel"), (&protective, "cancel"), (&reduce, "reduce")] {
             let intent = state.commands.get(&command.id).ok_or("command not durable")?;
@@ -861,7 +861,7 @@ mod protocol_counterexamples {
                 } else {
                     target.insert(dimension.clone(), cost - 1);
                 }
-                let refused = ManagedRequests::new(1, limits.clone(), lowered, 64, 8)
+                let refused = ManagedRequests::new(1, limits.clone(), lowered)
                     .and_then(|requests| crate::binance_request_load::validate_capability_costs(&requests));
                 assert!(refused.is_err(), "{kind}/{dimension} lowered to {} was accepted", cost - 1);
             }

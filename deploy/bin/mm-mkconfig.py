@@ -470,20 +470,19 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     )
     if band is not None:
         contract["price_band"] = band
-    # Local defaults for one instrument. The runtime checks request
-    # loads against the observed venue windows and refuses incompatible timing.
+    # The WebSocket limits Binance USDⓈ-M publishes (WebSocket Market
+    # Streams / Account limits): 300 connection attempts per 5 minutes per IP
+    # and 10 incoming messages per second per connection. One shared
+    # message window across every link is the per-connection rule's sound
+    # cover. REST weights and order counts come from exchangeInfo.
     timeout = 300
     configured_requests = {
         "budget": {
-            "version": 1, "limits": {"ws-connect-local": {"window_ms": 60_000, "capacity": 30},
-                                     "ws-message-local": {"window_ms": 1_000, "capacity": 32}},
+            "version": 1, "limits": {"ws-connect-local": {"window_ms": 300_000, "capacity": 300},
+                                     "ws-message-local": {"window_ms": 1_000, "capacity": 10}},
             "token_buckets": {}, "token_states": {}, "last_serial": 0, "protected": {},
             "usage": {}, "reservations": {}, "latest_server_lower_ms": 0, "blocked_until_ms": 0,
             "throttle": {}, "throttle_streak": 0,
-            # Every venue request and WebSocket message holds a reservation
-            # until all its accounting windows end: one-minute REST/connect
-            # windows and ~12 pings/s on three links exceed 128 at start-up.
-            "maximum_reservations": 4096, "maximum_windows": 8,
         },
         "command_costs": {"ws_connect": {"ws-connect-local": 1}, "ws_message": {"ws-message-local": 1}},
     }

@@ -7416,8 +7416,6 @@ impl State {
                     *version,
                     limits.clone(),
                     command_costs.clone(),
-                    self.requests.budget.maximum_reservations,
-                    self.requests.budget.maximum_windows,
                 )?;
                 self.requests.budget.reconfigure(*version, limits.clone())?;
                 self.requests.command_costs = fresh.command_costs;

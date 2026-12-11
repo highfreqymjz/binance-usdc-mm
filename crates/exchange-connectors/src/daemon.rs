@@ -467,12 +467,42 @@ pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
-/// Capacity of each ingress queue (public, private). About 16x the largest
-/// burst in the recorded Binance throughput profile.
-pub const DEFAULT_QUEUE_CAPACITY: usize = 65_536;
-/// Ingress records the service applies per loop turn before it serves the
-/// model, the driver and the control socket again.
-const MAXIMUM_BATCH_RECORDS: usize = 4096;
+/// Capacity of each ingress queue (public, private), derived from the host:
+/// the memory the queues may hold, the measured unreserved headroom on Linux
+/// (`resource_pressure::unreserved_memory_headroom`, solver reservations
+/// already deducted) or else the physical memory, is shared by the two
+/// queues, and every record in one is counted at twice its largest size
+/// (`maximum_record_bytes`: the received bytes and their decoded copy). A
+/// full queue refuses a record (an identified gap), never blocks a stream.
+pub fn ingress_queue_capacity(maximum_record_bytes: usize) -> Result<usize> {
+    let memory = crate::model_lifecycle::resource_pressure::unreserved_memory_headroom()
+        .map_or_else(physical_memory_bytes, Ok)?;
+    let per_record = u64::try_from(maximum_record_bytes).map_err(|_| "record size overflow")?
+        .checked_mul(2 * 2).filter(|bytes| *bytes > 0).ok_or("invalid maximum_record_bytes")?;
+    let capacity = usize::try_from(memory / per_record).unwrap_or(usize::MAX);
+    if capacity == 0 {
+        return Err(format!("{memory} bytes of memory hold no ingress record of {maximum_record_bytes} bytes"));
+    }
+    Ok(capacity)
+}
+fn physical_memory_bytes() -> Result<u64> {
+    // SAFETY: sysconf reads process-independent configuration values.
+    let (pages, page) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    let (pages, page) = (u64::try_from(pages).map_err(|_| "physical memory unavailable")?,
+        u64::try_from(page).map_err(|_| "page size unavailable")?);
+    pages.checked_mul(page).filter(|bytes| *bytes > 0).ok_or_else(|| "physical memory unavailable".into())
+}
+/// Capacity of the broker's request queue: every permit sends at most an
+/// authorization and a completion, and each live permit holds at least one
+/// unit of some request dimension in one of the two windows a short request
+/// can touch, so the venue's own capacities bound the queued messages.
+fn broker_queue_capacity(requests: &mm_core::request_budget::ManagedRequests) -> Result<usize> {
+    let units = requests.budget.limits.values()
+        .try_fold(0u64, |total, limit| total.checked_add(limit.capacity))
+        .and_then(|units| units.checked_mul(2 * 2))
+        .ok_or("request capacity overflow")?;
+    usize::try_from(units).map_err(|_| "request capacity overflow".into())
+}
 /// Longest normal interval between reference/mark pushes: ticker
 /// and Binance `markPrice@1s` both publish about once a second.
 const REFERENCE_PERIOD_MS: u64 = 1_000;
@@ -1388,7 +1418,7 @@ pub(crate) fn run_stoppable(
     // a stop before connecting streams or beginning that bootstrap.
     startup_interrupted |= startup_stop();
     let gate = Arc::new(AtomicBool::new(false));
-    let (budget_tx, budget_rx) = mpsc::sync_channel(MAXIMUM_BATCH_RECORDS);
+    let (budget_tx, budget_rx) = mpsc::sync_channel(broker_queue_capacity(&engine.state().requests)?);
     let broker = crate::broker::Broker::new(
         budget_tx,
         Duration::from_millis(config.timeout_ms),
@@ -1397,8 +1427,9 @@ pub(crate) fn run_stoppable(
     let stop = Arc::new(AtomicBool::new(false));
     // One bounded queue per stream, so a full public queue never refuses a
     // private record; the two are taken in receive order (`Ingress`).
-    let (tx_public, rx_public) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
-    let (tx_private, rx_private) = mpsc::sync_channel(DEFAULT_QUEUE_CAPACITY);
+    let queue_capacity = ingress_queue_capacity(config.maximum_record_bytes)?;
+    let (tx_public, rx_public) = mpsc::sync_channel(queue_capacity);
+    let (tx_private, rx_private) = mpsc::sync_channel(queue_capacity);
     // Receive stamps read by the public and private stream workers and not
     // yet handed to this thread (see `stream::Options::inflight`).
     let inflight = [
@@ -1762,7 +1793,9 @@ pub(crate) fn run_stoppable(
                 }
                 engine.commit_pending()?;
             }
-            for _ in 0..MAXIMUM_BATCH_RECORDS {
+            // Bounded by the drain time like ingress, not by a record count.
+            let serving = Instant::now();
+            while serving.elapsed() < MAXIMUM_DRAIN {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
@@ -1848,7 +1881,7 @@ pub(crate) fn run_stoppable(
                 last_status = Some(Instant::now());
             }
             // Drain a bounded batch of ingress records per turn. The batch is
-            // bounded by MAXIMUM_BATCH_RECORDS so a continuously full queue cannot starve
+            // bounded by MAXIMUM_DRAIN so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
@@ -1862,7 +1895,7 @@ pub(crate) fn run_stoppable(
             // slow records, and a long drain would read as a stalled process.
             let draining = Instant::now();
             let mut drain_cut = false;
-            while drained < MAXIMUM_BATCH_RECORDS {
+            loop {
                 // Not while one is still being written: the next begins when
                 // that one has finished, and ingress is not held for it.
                 if checkpoint_job.is_none() && engine.checkpoint_due() {
@@ -2177,12 +2210,12 @@ pub(crate) fn run_stoppable(
                 last_counts = now_counts;
             }
             // Background work yields while a record is still queued at the
-            // end of this turn. A drain that ended on its own bound (count,
+            // end of this turn. A drain that ended on its own bound (drain
             // time or a checkpoint cut) did not see the queues empty: their
             // heads, if any, are taken off now, the earlier received is
             // applied first by the next turn, and its age is the backlog's. Reported
             // on every turn, before anything below can end the turn early.
-            if !(drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut) {
+            if checkpoint_cut || drain_cut {
                 let _ = ingress.queued();
             }
             crate::model_lifecycle::background::event_turn(ingress.held_receive_ns().map(|queued| {
@@ -2371,11 +2404,10 @@ pub(crate) fn run_stoppable(
                         .detail(&reason),
                 );
             }
-            let no_backlog =
-                drained < MAXIMUM_BATCH_RECORDS && !checkpoint_cut && !drain_cut;
-            // The drain ended at its record or time bound, not at an empty
+            let no_backlog = !checkpoint_cut && !drain_cut;
+            // The drain ended at its time bound, not at an empty
             // queue (a checkpoint ending it early says nothing of the queue).
-            let ingress_backlog = drained >= MAXIMUM_BATCH_RECORDS || drain_cut;
+            let ingress_backlog = drain_cut;
             let emit_lifecycle_notes = |notes: Vec<crate::model_lifecycle::Note>, engine: &Engine| {
                         for note in notes {
                             let mut event = Log::new(Category::Model, Reason::ModelLifecycle)

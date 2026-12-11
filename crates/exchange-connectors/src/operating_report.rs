@@ -534,7 +534,7 @@ mod tests {
     fn test_config() -> std::result::Result<Config, Box<dyn std::error::Error>> {
         let requests = ManagedRequests {
             budget: RequestBudget::new(
-                1, [("requests".into(), Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
+                1, [("requests".into(), Limit { window_ms: 1_000, capacity: 10 })].into(),
             )?,
             command_costs: Default::default(),
         };

@@ -949,7 +949,7 @@ impl OperatingMetrics {
     /// over it, then reads the state that holds from now. `review_due`: a
     /// due review is waiting for its record (`Session::decision_due_since`).
     /// `ingress`, at the end of a turn: whether the turn's drain of the
-    /// ingress queue ended at its record or time bound instead of at an
+    /// ingress queue ended at its time bound instead of at an
     /// empty queue, and the public records shed so far.
     pub fn observe(
         &mut self,

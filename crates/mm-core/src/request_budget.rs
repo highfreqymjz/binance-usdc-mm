@@ -148,9 +148,17 @@ pub struct RequestBudget {
     pub throttle_streak: u32,
     #[serde(skip_deserializing)]
     pub ready: bool,
-    pub maximum_reservations: usize,
-    pub maximum_windows: usize,
 }
+/// The widest server-time range a request can be accounted over: Binance
+/// refuses a signed request whose `recvWindow` exceeds 60000 ms (General
+/// Info, timing security), so no evidence range the venue would accept a
+/// request within is wider. With it, the windows one request spans in a
+/// dimension are at most `MAXIMUM_ACCOUNTING_RANGE_MS / window_ms + 2`:
+/// derived from the official rule and the dimension's own window, never a
+/// configured count. The live reservations are bounded by the venue's own
+/// capacities: admission charges every possible window, each of which must
+/// hold a server-counter baseline and stay within its `capacity`.
+pub const MAXIMUM_ACCOUNTING_RANGE_MS: u64 = 60_000;
 fn validate_limits(version: u64, limits: &BTreeMap<String, Limit>) -> Result<()> {
     if version == 0
         || limits.is_empty()
@@ -166,13 +174,8 @@ impl RequestBudget {
     pub fn new(
         version: u64,
         limits: BTreeMap<String, Limit>,
-        maximum_reservations: usize,
-        maximum_windows: usize,
     ) -> Result<Self> {
         validate_limits(version, &limits)?;
-        if maximum_reservations == 0 || maximum_windows == 0 {
-            return Err("zero request accounting capacity".into());
-        }
         Ok(Self {
             token_buckets: BTreeMap::new(),
             token_states: BTreeMap::new(),
@@ -188,8 +191,6 @@ impl RequestBudget {
             throttle: ThrottlePolicy::default(),
             throttle_streak: 0,
             ready: false,
-            maximum_reservations,
-            maximum_windows,
         })
     }
     /// Validate the full persisted accounting graph at a recovery boundary.
@@ -227,12 +228,6 @@ impl RequestBudget {
             .any(|key| !self.token_buckets.contains_key(key))
         {
             return Err("orphan token state".into());
-        }
-        if self.maximum_reservations == 0
-            || self.maximum_windows == 0
-            || self.reservations.len() > self.maximum_reservations
-        {
-            return Err("invalid request accounting capacity".into());
         }
         if !self.protected.is_empty() {
             self.validate_costs(&self.protected)?;
@@ -364,8 +359,10 @@ impl RequestBudget {
             .checked_sub(first)
             .and_then(|n| n.checked_add(1))
             .ok_or("window range overflow")?;
-        if count > self.maximum_windows as u64 {
-            return Err("time uncertainty exceeds accounting window capacity".into());
+        if time.upper_ms - time.lower_ms > MAXIMUM_ACCOUNTING_RANGE_MS
+            || count > MAXIMUM_ACCOUNTING_RANGE_MS / limit.window_ms + 2
+        {
+            return Err("time uncertainty wider than any range the venue accepts a request within".into());
         }
         let width = limit.window_ms;
         // last was obtained by dividing upper_ms by width, so even
@@ -657,7 +654,6 @@ impl RequestBudget {
             if id.is_empty()
                 || id.len() > 128
                 || next.reservations.contains_key(id)
-                || next.reservations.len() >= next.maximum_reservations
             {
                 return Err("request identity/capacity violation".into());
             }
@@ -1135,10 +1131,8 @@ impl ManagedRequests {
         version: u64,
         limits: BTreeMap<String, Limit>,
         command_costs: BTreeMap<String, Costs>,
-        maximum_reservations: usize,
-        maximum_windows: usize,
     ) -> Result<Self> {
-        let budget = RequestBudget::new(version, limits, maximum_reservations, maximum_windows)?;
+        let budget = RequestBudget::new(version, limits)?;
         for kind in ["place", "cancel", "ws_cancel", "amend", "reduce"] {
             let costs = command_costs
                 .get(kind)
@@ -1255,7 +1249,7 @@ mod command_pool_tests {
             ("ws_cancel".to_string(), one(&[WS_WEIGHT])),
             ("cancel".to_string(), one(&[REST_WEIGHT, WS_WEIGHT])),
         ]);
-        let mut requests = ManagedRequests::new(1, limits, costs, 16, 16).unwrap();
+        let mut requests = ManagedRequests::new(1, limits, costs).unwrap();
         let time = TimeRange { lower_ms: 60_000, upper_ms: 60_001 };
         let snapshots: Vec<CounterSnapshot> = [REST_WEIGHT, ORDERS, WS_WEIGHT].into_iter()
             .map(|dimension| CounterSnapshot { dimension: dimension.to_string(), window_start_ms: 60_000, used: 0 })

@@ -30,7 +30,7 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
     mandate.validate()?;
     let requests = mm_core::request_budget::ManagedRequests {
         budget: mm_core::request_budget::RequestBudget::new(
-            1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(), 1, 1,
+            1, [("requests".into(), mm_core::request_budget::Limit { window_ms: 1_000, capacity: 10 })].into(),
         )?,
         // Every command kind the Core can attempt costs one request of the
         // rig's single window (`maximum_command_attempts` needs a cost for
