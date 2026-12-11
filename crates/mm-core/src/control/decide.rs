@@ -539,6 +539,7 @@ fn visit_staged(
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool, work: &mut dyn SolverWork,
     region_dominated: &std::cell::Cell<bool>,
+    pending_dominated: &std::cell::Cell<[bool; 2]>,
     visit: &mut dyn FnMut(StagedPlan, &[StageCut], &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
@@ -582,7 +583,19 @@ fn visit_staged(
     let mut ended = None;
     let search_refused = work.refusals();
     let prior: [&[RelativeCommand]; 2] = [previous.as_deref().unwrap_or(&[]), known];
-    let result = domain.for_each_from_until(&prior, work, &|| region_dominated.get(), &mut |plan, work| {
+    let skipped_pair_region = std::cell::Cell::new(false);
+    let fixed_leg_dominated = |command: RelativeCommand| {
+        if !pending_dominated.get()[command.side()] { return false; }
+        let kind = match command {
+            RelativeCommand::Cancel { .. } => CommandKind::Cancel,
+            RelativeCommand::Post { .. } => CommandKind::Post,
+            RelativeCommand::Amend { .. } => CommandKind::Amend { previous_generation: 0 },
+        };
+        let dominated = law.phases.waits_for_answer(kind);
+        if dominated { skipped_pair_region.set(true); }
+        dominated
+    };
+    let result = domain.for_each_from_until(&prior, work, &|| region_dominated.get(), &fixed_leg_dominated, &mut |plan, work| {
         coverage.visited = coverage.visited.saturating_add(1);
         if let Some(level) = tally.level(&domain, plan) {
             level.reached += 1;
@@ -670,7 +683,7 @@ fn visit_staged(
         Ok(())
     });
     tally.coverage(&domain, &mut coverage);
-    if region_dominated.get() {
+    if result.is_ok() && (region_dominated.get() || skipped_pair_region.get()) {
         coverage.bounded = coverage.plans.saturating_sub(coverage.visited);
     }
     match result {
@@ -720,7 +733,7 @@ pub(crate) fn release_exposure(
 ) -> Result<(Exposure, Option<PartitionPlans>)> {
     let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
     let mut plans = Vec::new();
-    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &mut |plan, _, work| {
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
         let StagedPlan::Staged(candidate, staged) = plan else {
             return Ok(false);
         };
@@ -874,6 +887,15 @@ impl Selector {
         })
     }
 
+    fn pending_region_dominated(&self, side: usize, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
+        self.baseline.iter().zip(cuts).any(|(baseline, cut)| {
+            let Some(support) = cut.zero_reward_support() else { return false };
+            let Some(continuation) = reader.pending_score_upper(side, support.saturating_mul(2)) else { return false };
+            Interval::point(continuation).sub(Interval::point(baseline.q))
+                .is_ok_and(|bound| bound.upper <= self.incumbent)
+        })
+    }
+
     fn omit(&mut self, candidate: Candidate, reason: String, work: &mut dyn SolverWork) -> Result<()> {
         let extra = candidate_heap_bytes(&candidate) + reason.capacity();
         reserve_selection_entry(&mut self.selection.omitted, extra, work)?;
@@ -985,7 +1007,8 @@ pub(crate) fn decide_over_support(
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
     let region_dominated = std::cell::Cell::new(false);
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &region_dominated, &mut |plan, stage_cuts, work| {
+    let pending_dominated = std::cell::Cell::new([false; 2]);
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
@@ -999,8 +1022,9 @@ pub(crate) fn decide_over_support(
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Result<Vec<_>>>();
                 let valued = selector.push(candidate, values, work)?;
-                if send_now && valued && selector.entire_region_dominated(stage_cuts, &reader) {
-                    region_dominated.set(true);
+                if send_now && valued {
+                    region_dominated.set(selector.entire_region_dominated(stage_cuts, &reader));
+                    pending_dominated.set([0, 1].map(|side| selector.pending_region_dominated(side, stage_cuts, &reader)));
                 }
                 Ok(valued)
             }

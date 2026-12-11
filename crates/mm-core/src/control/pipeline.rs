@@ -465,6 +465,10 @@ pub(crate) struct CommandPhases<'a> {
 }
 
 impl CommandPhases<'_> {
+    pub(crate) fn waits_for_answer(&self, kind: joint_fill::CommandKind) -> bool {
+        self.of(kind).is_ok_and(|law| law.immediate.iter().all(|mass| *mass == 0.0))
+    }
+
     fn of(&self, kind: joint_fill::CommandKind) -> Result<&PhaseLaw> {
         let index = match kind {
             // A reduction answers on the new-order clock (`market_events`).

@@ -630,9 +630,20 @@ impl ReleasedTable {
         let upper = piece.nodes.partition_point(|node| node.seconds < remaining);
         let right = piece.nodes.get(upper).ok_or("release node grid does not reach this time")?;
         let left = &piece.nodes[upper.saturating_sub(1)];
-        let extrema = |node: &ReleasedNode| {
-            let (low, high) = node.values.iter().zip(&piece.available).filter(|(_, available)| **available)
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (value, _)| (low.min(*value), high.max(*value)));
+        let mut pending_maximum = [None::<f64>; 2];
+        let mut extrema = |node: &ReleasedNode| {
+            let mut low = f64::INFINITY;
+            let mut high = f64::NEG_INFINITY;
+            for (row, state) in self.rows.iter().enumerate().filter(|(row, _)| piece.available[*row]) {
+                let value = node.values[row];
+                low = low.min(value);
+                high = high.max(value);
+                for (side, maximum) in pending_maximum.iter_mut().enumerate() {
+                    if state.core.pending[side].is_some() {
+                        *maximum = Some(maximum.map_or(value, |old| old.max(value)));
+                    }
+                }
+            }
             if low <= high { (high - low, high, low.abs().max(high.abs())) } else { (0.0, 0.0, 0.0) }
         };
         let (left_span, left_max, left_abs) = extrema(left);
@@ -640,6 +651,7 @@ impl ReleasedTable {
         Ok(ReleasedReader {
             table: self, piece, left, right, remaining,
             span: left_span.max(right_span), maximum: left_max.max(right_max), magnitude: left_abs.max(right_abs),
+            pending_maximum,
         })
     }
 }
@@ -653,6 +665,7 @@ pub(crate) struct ReleasedReader<'a> {
     span: f64,
     maximum: f64,
     magnitude: f64,
+    pending_maximum: [Option<f64>; 2],
 }
 
 struct WealthProjection {
@@ -665,12 +678,20 @@ impl ReleasedReader<'_> {
     /// Both wealth and time projections are convex. Allow for the two
     /// probability normalizations, accumulation and time interpolation.
     pub(crate) fn score_upper(&self, support: usize) -> Result<f64> {
+        self.score_upper_from(self.maximum, support)
+    }
+
+    pub(crate) fn pending_score_upper(&self, side: usize, support: usize) -> Option<f64> {
+        self.score_upper_from(self.pending_maximum[side]?, support).ok()
+    }
+
+    fn score_upper_from(&self, maximum: f64, support: usize) -> Result<f64> {
         let operations = 16.0 * (support as f64 + 1.0) * EPS;
         if operations >= 0.5 {
             return Ok(f64::INFINITY);
         }
         let rounding = Interval::point(self.magnitude).scale(operations * 2.0)?;
-        Ok(Interval::point(self.maximum).add(rounding)?.upper)
+        Ok(Interval::point(maximum).add(rounding)?.upper)
     }
 
     #[cfg(test)]

@@ -580,12 +580,13 @@ impl CandidateDomain {
         &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
-        self.for_each_from_until(prior, work, &|| false, visit)
+        self.for_each_from_until(prior, work, &|| false, &|_| false, visit)
     }
 
     pub(crate) fn for_each_from_until(
         &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
         dominated: &dyn Fn() -> bool,
+        fixed_leg_dominated: &dyn Fn(RelativeCommand) -> bool,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
         work.charge(1)?;
@@ -638,7 +639,7 @@ impl CandidateDomain {
                 if next_ask < bid_led && next_ask == other {
                     let (bid, bid_price) = bid.expect("bid-led shell has a bid");
                     let (ask, ask_price) = option(1, other);
-                    if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) {
+                    if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) || fixed_leg_dominated(bid) {
                         work.charge(1)?;
                         next_ask = orders[1].run_end(other).min(bid_led);
                     } else {
@@ -650,7 +651,7 @@ impl CandidateDomain {
                 if next_bid < ask_led && next_bid == other {
                     let (ask, ask_price) = ask.expect("ask-led shell has an ask");
                     let (bid, bid_price) = option(0, other);
-                    if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) {
+                    if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) || fixed_leg_dominated(ask) {
                         work.charge(1)?;
                         next_bid = orders[0].run_end(other).min(ask_led);
                     } else {
