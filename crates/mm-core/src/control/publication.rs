@@ -1618,7 +1618,7 @@ fn certify_exit_rows(
                 available &= values.available.get(target).copied().unwrap_or(false);
                 value += weight * values.values.get(target).copied().unwrap_or(0.0);
                 let terminal = envelope_of(target);
-                available &= terminal.is_some();
+                available &= terminal.is_some_and(|w| w.lower > 0.0);
                 if let Some(terminal) = terminal {
                     wealth = Some(wealth.map_or(terminal, |range| range.hull(terminal)));
                 }

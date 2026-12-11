@@ -2218,11 +2218,40 @@ impl JointRows {
         }
         let wealth_of = |row: usize| nodes.get(row).and_then(|node| node.state.wealth.map(WealthKey::interval));
         let envelope_of = |row: usize| envelope.get(row).copied().flatten();
+        let exits: std::collections::BTreeSet<usize> = self.final_exit_certificate.iter().map(|(row, ..)| *row).collect();
+        // The premises of the interpolation bound (`wealth_read_error`):
+        // V(w) = E[log(w + C) − log w] with one cash-flow law C over the
+        // whole cell. Both nodes must be the same physical state and Funding
+        // cursor (same transition law), under the same policy (both built
+        // continuations, or both certified exit boundaries: an exit node and
+        // a continuing node face different futures), with a terminal wealth
+        // envelope strictly positive at both. Otherwise the cell is split:
+        // the read is uncertified and its row Unknown.
+        let compatible = |read: &WealthRead| -> bool {
+            if read.exact {
+                return true;
+            }
+            let (Some(left), Some(right)) = (nodes.get(read.left), nodes.get(read.right)) else { return false };
+            let (mut a, mut b) = (left.state, right.state);
+            a.wealth = None;
+            b.wealth = None;
+            a == b
+                && (exits.contains(&read.left) == exits.contains(&read.right))
+                && (exits.contains(&read.left)
+                    || (self.status.get(read.left) == Some(&RowStatus::Built)
+                        && self.status.get(read.right) == Some(&RowStatus::Built)))
+                && envelope_of(read.left).is_some_and(|w| w.lower > 0.0)
+                && envelope_of(read.right).is_some_and(|w| w.lower > 0.0)
+        };
         let mut widen = Vec::with_capacity(self.len());
         for row in 0..self.len() {
             let mut error = Interval::point(0.0);
             let mut certified = true;
             for read in &reads.reads[reads.row_start[row]..reads.row_start[row + 1]] {
+                if !compatible(&read.read) {
+                    certified = false;
+                    continue;
+                }
                 match read_error(&read.read, &wealth_of, &envelope_of)? {
                     Some(value) => error = error.add(Interval::point(value).scale(read.rate)?)?,
                     None => certified = false,
