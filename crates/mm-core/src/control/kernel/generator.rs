@@ -677,6 +677,12 @@ impl Representatives {
             let Some(domain) = value_coordinate.wealth.map(|wealth| wealth.interval()) else { continue };
             if domain.lower > query.upper { break; }
             if domain.upper < query.lower { continue; }
+            // A distant cell must not certify a gap in the queried wealth
+            // domain. `covered` is the end of the contiguous union starting
+            // at query.lower, not the largest endpoint seen so far.
+            if domain.lower > covered {
+                return Ok(None);
+            }
             let Some(value) = values.get(row) else { return Err("wealth value row is outside the value vector".into()) };
             let delta = Interval::point(*value).sub(Interval::point(reference))?;
             residual = residual.max(delta.lower.abs().max(delta.upper.abs()));
