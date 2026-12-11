@@ -909,7 +909,8 @@ pub(crate) struct JointRows {
 pub(crate) struct FrontierMark {
     pub target: ModelState,
     pub rate: f64,
-    pub reward: Interval,
+    pub cash_change: Interval,
+    pub log_reward: Interval,
 }
 
 /// ∂L/∂θ_s (`rate`: off-diagonal on L's pattern, diagonal minus their sum,
@@ -1320,6 +1321,9 @@ fn node_row(
                 successor.reward.validate()?;
                 successor.reward.profit
             };
+            // Disposal may normalize its continuation to a unit wealth
+            // coordinate. Keep the actual post-event wealth on the frontier.
+            let actual_target = successor.state;
             if counting.is_none() {
                 successor.state = policy.continuation_state(successor.state);
             }
@@ -1328,7 +1332,9 @@ fn node_row(
             let target = match stopped {
                 Some(counting) => stopped_index(successor.state.counts().0, &counting)?,
                 None if row.truncated && representatives.index(&successor.state).is_none() => {
-                    row.frontier.push(FrontierMark { target: successor.state, rate: flux, reward: scored });
+                    row.frontier.push(FrontierMark {
+                        target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
+                    });
                     continue;
                 }
                 None => match representatives.register(&successor.state, work, true) {
@@ -1336,7 +1342,9 @@ fn node_row(
                     Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
                         work.recovered();
                         row.truncated = true;
-                        row.frontier.push(FrontierMark { target: successor.state, rate: flux, reward: scored });
+                        row.frontier.push(FrontierMark {
+                            target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
+                        });
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -1629,7 +1637,8 @@ impl JointRows {
                 if mark.target.wealth.is_none() || !(mark.rate.is_finite() && mark.rate > 0.0) {
                     return Err("invalid generator frontier mark".into());
                 }
-                mark.reward.validate()?;
+                mark.cash_change.validate()?;
+                mark.log_reward.validate()?;
             }
         }
         if self.row_start.len() != n + 1 || self.reward.len() != n || self.status.len() != n
