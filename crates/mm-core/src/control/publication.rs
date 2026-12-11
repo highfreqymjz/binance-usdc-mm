@@ -2681,6 +2681,30 @@ mod tests {
         assert!(moments.heap_bytes() > 0);
     }
 
+    /// Ruin and positivity use the whole-path support widened by the
+    /// Funding settlement-clock prefix, so a settlement inside the window
+    /// can neither hide a ruined path nor certify a finite value whose
+    /// prefix reaches zero wealth; the classification is the same at every
+    /// remaining time of the piece (the support bounds all of them).
+    #[test]
+    fn funding_clock_prefix_enters_the_ruin_and_positivity_classification() {
+        let mut moments = one_row_moments(Interval::new(-5.0, 6.0).unwrap(), 0.0);
+        // Without a prefix, wealth 8 is finite at every remaining time.
+        for remaining in [0.0, 0.25, 0.5, 1.0] {
+            assert!(matches!(moments.read(0, Interval::point(8.0), remaining).unwrap(), MomentRead::Value(_)));
+        }
+        moments.timing_path_cash = Interval::point(3.0);
+        for remaining in [0.0, 0.25, 0.5, 1.0] {
+            // 8 + (−5 − 3) reaches zero: Unknown, not finite.
+            assert!(matches!(moments.read(0, Interval::point(8.0), remaining).unwrap(), MomentRead::Unknown(_)));
+            // −10 + (6 + 3) < 0 on every path: certified ruin.
+            assert!(matches!(moments.read(0, Interval::point(-10.0), remaining).unwrap(), MomentRead::Ruin));
+            // −8 + 9 > 0 on some path: not ruin.
+            assert!(!matches!(moments.read(0, Interval::point(-8.0), remaining).unwrap(), MomentRead::Ruin));
+        }
+        assert_eq!(moments.span(Interval::point(8.0)).unwrap(), f64::INFINITY);
+    }
+
 
     use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
