@@ -1566,11 +1566,17 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
     let n = evaluated.representatives.leaves.len();
     let wealth_rows = inputs.exposure.iter().any(|(state, _)| state.wealth.is_some());
     let mut out = vec![None; evaluated.bands.len()];
-    if wealth_rows { return Ok(out); }
+    // A time window bounds values but does not identify the forward
+    // occupation of the pre- and post-settlement wealth coordinates.
+    if wealth_rows && inputs.funding.iter().any(|funding| funding.at_ns <= inputs.operating_end_ns && funding.window_ns != 0) {
+        return Ok(out);
+    }
     let mut law = vec![0.0; n];
     for (state, weight) in inputs.exposure {
-        if let Projection::Leaf(row) = evaluated.representatives.project(state, tick)? {
-            law[row] += weight;
+        match evaluated.representatives.project(state, tick)? {
+            Projection::Leaf(row) => law[row] += weight,
+            Projection::NewClass if wealth_rows && *weight > 0.0 => return Ok(out),
+            Projection::NewClass => {}
         }
     }
     let total: f64 = law.iter().sum();
@@ -1591,9 +1597,9 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
         // L1 error of this band's occupancy (seconds × probability).
         let mut error = 0.0_f64;
         let mut at = range.start_ns;
-        let mut stops: Vec<(u64, Option<FundingSettlement>)> = inputs.funding.iter()
-            .filter(|settlement| settlement.at_ns > range.start_ns && settlement.at_ns <= range.end_ns)
-            .map(|settlement| (settlement.at_ns, Some(*settlement))).collect();
+        let mut stops: Vec<_> = inputs.funding.iter().copied().enumerate()
+            .filter(|(_, settlement)| settlement.at_ns > range.start_ns && settlement.at_ns <= range.end_ns)
+            .map(|(ordinal, settlement)| (settlement.at_ns, Some((ordinal, settlement)))).collect();
         stops.push((range.end_ns, None));
         for (until, settlement) in stops {
             if until > at {
@@ -1613,9 +1619,9 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
                 law = forward.law;
                 at = until;
             }
-            if let Some(settlement) = settlement {
+            if let Some((ordinal, settlement)) = settlement {
                 let transition_rate = if wealth_rows { settlement.rate } else { Interval::point(settlement.point_rate) };
-                let (_, successors) = funding_jump(&rows_points, inputs.contract, transition_rate, 0, inputs.economics.constraints)?;
+                let (_, successors) = funding_jump(&rows_points, inputs.contract, transition_rate, ordinal, inputs.economics.constraints)?;
                 let mut moved = vec![0.0; n];
                 for (row, mass) in law.iter().enumerate() {
                     match successors.get(row).filter(|list| !list.is_empty()) {
