@@ -1114,8 +1114,31 @@ fn evaluate_columns(
     };
     let mut solved = propagate_compact(&sub, &strip, &terminal, columns, checked.items, work)?;
     if boundary_radius > 0.0 {
+        // The homogeneous recurrence transports a boundary radius only
+        // after hitting its absorbing row. Recover absolute radii from
+        // centered differences using one absorbing row as the reference.
+        let reference = sub.index.iter().copied()
+            .find(|&row| rows.boundary_value[row].is_some())
+            .ok_or("missing absorbing boundary reference")?;
+        let refused = work.refusals();
+        let transported = match reserve_solver_items::<f64>(work, checked.items) {
+            Ok(()) => {
+                let initial: Vec<_> = sub.index.iter().map(|&row| radii[row]).collect();
+                let radius_strip = Strip { terminal_span_error: 0.0, ..strip };
+                propagate_compact(
+                    &sub, &radius_strip, &initial, vec![(vec![0.0; sub.index.len()], 0.0)],
+                    checked.items, work,
+                )?.pop()
+            }
+            Err(_) if work.refused_since(refused) => {
+                work.recovered();
+                None
+            }
+            Err(error) => return Err(error),
+        };
         for column in &mut solved {
-            for node in &mut column.nodes {
+            for (index, node) in column.nodes.iter_mut().enumerate() {
+                let transported = transported.as_ref().map(|values| &values.nodes[index]);
                 // Before the first jump the exit intensity is that of the
                 // starting row. The chance of any jump by time u is at
                 // most departure*u. After a jump use the global intensity.
@@ -1123,7 +1146,7 @@ fn evaluate_columns(
                 let mut largest = 0.0_f64;
                 let mut second = 0.0_f64;
                 for (&row, &(direct, departure)) in sub.index.iter().zip(&exit_intensities) {
-                    let radius = if rows.boundary_value[row].is_some() {
+                    let mut radius = if rows.boundary_value[row].is_some() {
                         radii[row]
                     } else {
                         let time_after_jump = seconds.scale(departure)?.scale(0.5)?.upper.min(1.0);
@@ -1132,6 +1155,13 @@ fn evaluate_columns(
                         seconds.mul(intensity)?.upper.min(boundary_radius)
                             .min(seconds.scale(boundary_intensity)?.upper)
                     };
+                    if let Some(value) = transported {
+                        let upper = Interval::point(value.values[row])
+                            .sub(Interval::point(value.values[reference]))?
+                            .add(Interval::point(radii[reference]))?
+                            .add(Interval::point(value.span_error))?.upper;
+                        radius = radius.min(upper.max(0.0));
+                    }
                     second = second.max(largest.min(radius));
                     largest = largest.max(radius);
                 }
