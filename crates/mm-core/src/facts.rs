@@ -529,7 +529,7 @@ impl FromIterator<(i64, i64)> for Levels {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Book {
     pub units: Units,
-    pub maximum_levels: usize,
+    snapshot_side_levels: [usize; 2],
     pub epoch: u64,
     pub sequence: u64,
     pub receive_ns: u64,
@@ -624,14 +624,11 @@ impl Book {
             && limits(self) == limits(other)
     }
 
-    pub fn new(units: Units, maximum_levels: usize) -> Result<Self> {
+    pub fn new(units: Units) -> Result<Self> {
         units.validate()?;
-        if maximum_levels == 0 {
-            return Err("missing book resource limit".into());
-        }
         Ok(Self {
             units,
-            maximum_levels,
+            snapshot_side_levels: [0; 2],
             epoch: 0,
             sequence: 0,
             receive_ns: 0,
@@ -661,15 +658,6 @@ impl Book {
         Ok(())
     }
     fn validate_state(&self) -> Result<()> {
-        if self
-            .bids
-            .len()
-            .checked_add(self.asks.len())
-            .ok_or("book size overflow")?
-            > self.maximum_levels
-        {
-            return Err("canonical book capacity exceeded".into());
-        }
         let bid = self.bids.last_key_value().ok_or("empty bid coverage")?.0;
         let ask = self.asks.first_key_value().ok_or("empty ask coverage")?.0;
         if bid >= ask {
@@ -695,7 +683,7 @@ impl Book {
         {
             return Err("stale canonical snapshot".into());
         }
-        let mut next = Self::new(self.units, self.maximum_levels)?;
+        let mut next = Self::new(self.units)?;
         next.epoch = snapshot.epoch;
         next.sequence = snapshot.sequence;
         next.receive_ns = snapshot.receive_ns;
@@ -705,6 +693,7 @@ impl Book {
         let mut asks = Levels::new();
         next.apply_levels(&mut bids, &snapshot.bids)?;
         next.apply_levels(&mut asks, &snapshot.asks)?;
+        next.snapshot_side_levels = [bids.len(), asks.len()];
         next.bids = bids;
         next.asks = asks;
         next.validate_state()?;
@@ -725,11 +714,24 @@ impl Book {
         // level kept to undo a refused delta: a delta touches a few levels of
         // a book of thousands, which copying per record made the dominant
         // cost of a live stream. Outcome identical to applying it to a copy.
-        let mut undo = Vec::with_capacity(delta.bids.len() + delta.asks.len());
-        let update = (|| {
-            Self::apply_levels_logged(&self.units, &mut self.bids, &delta.bids, &mut undo, 1)?;
-            Self::apply_levels_logged(&self.units, &mut self.asks, &delta.asks, &mut undo, -1)?;
-            self.validate_state()
+        let coverage = self.coverage.as_ref().ok_or("missing continuous book coverage")?;
+        let (bid_floor, ask_ceiling) = (coverage.bid_floor, coverage.ask_ceiling);
+        let mut undo = Vec::new();
+        let update = (|| -> crate::Result<()> {
+            Self::apply_levels_logged(&self.units, &mut self.bids, &delta.bids, &mut undo, 1, bid_floor)?;
+            Self::apply_levels_logged(&self.units, &mut self.asks, &delta.asks, &mut undo, -1, ask_ceiling)?;
+            self.validate_state()?;
+            // Keep the best covered prefix at the depth established by the
+            // snapshot. Its deepest retained level becomes the new boundary.
+            while self.bids.len() > self.snapshot_side_levels[0] {
+                let price = *self.bids.first_key_value().ok_or("empty bid coverage")?.0;
+                undo.push((1, price, self.bids.remove(&price)));
+            }
+            while self.asks.len() > self.snapshot_side_levels[1] {
+                let price = *self.asks.last_key_value().ok_or("empty ask coverage")?.0;
+                undo.push((-1, price, self.asks.remove(&price)));
+            }
+            Ok(())
         })();
         if let Err(error) = update {
             self.undo(undo);
@@ -778,6 +780,7 @@ impl Book {
         levels: &[Level],
         undo: &mut Vec<(i8, i64, Option<i64>)>,
         side: i8,
+        boundary: i64,
     ) -> Result<()> {
         let mut seen = BTreeSet::new();
         for l in levels {
@@ -788,6 +791,9 @@ impl Book {
                 || !seen.insert(l.price)
             {
                 return Err("invalid/duplicate canonical depth level".into());
+            }
+            if (side > 0 && l.price < boundary) || (side < 0 && l.price > boundary) {
+                continue;
             }
             let previous = if l.quantity == 0 {
                 book.remove(&l.price)

@@ -571,7 +571,8 @@ pub fn request_weight(wire: &crate::execution::WireRequest) -> Result<u64> {
         "/fapi/v1/commissionRate" => COMMISSION,
         "/fapi/v1/order" => ORDER,
         "/fapi/v1/time" => TIME,
-        "/fapi/v1/depth" if wire.parameters.get("limit").is_some_and(|v| v == "1000") => DEPTH_1000,
+        "/fapi/v1/depth" if wire.parameters.get("limit").and_then(|v| v.parse::<usize>().ok())
+            == Some(crate::protocol::market::REST_DEPTH_LEVELS) => DEPTH_1000,
         _ => return Err(format!("no verified query cost contract for {}", wire.path)),
     };
     if matches!(

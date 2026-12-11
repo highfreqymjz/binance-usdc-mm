@@ -1485,7 +1485,7 @@ mod tests {
     /// (price, lots, including own) inside a covered book.
     fn venue(bid: i64, ask: i64, levels: &[(i64, i64)]) -> Venue {
         let contract = crate::control::kernel::joint_fill::tests::test_contract();
-        let mut book = crate::facts::Book::new(contract.limits.units.clone(), 64).unwrap();
+        let mut book = crate::facts::Book::new(contract.limits.units.clone()).unwrap();
         book.invalid = None;
         book.coverage = Some(crate::facts::Coverage { bid_floor: bid - 10, ask_ceiling: ask + 10 });
         for &(price, lots) in levels {

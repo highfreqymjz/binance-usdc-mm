@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 213;
+pub const STATE_VERSION: u32 = 214;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -73,7 +73,6 @@ fn check_operator_note(note: &str, what: &str) -> Result<()> {
 pub struct Config {
     pub contract: Contract,
     pub mandate: RiskMandate,
-    pub maximum_book_levels: usize,
     /// Concurrent unresolved intents, not lifetime turnover.
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
@@ -2108,7 +2107,7 @@ impl State {
         let ledger = Ledger::with_contract(&config.contract, 0)?;
         let requests = config.requests.clone();
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
-        let book = crate::facts::Book::new(*config.contract.units(), config.maximum_book_levels)?;
+        let book = crate::facts::Book::new(*config.contract.units())?;
         let feedback_cancel_ttl_ns = config
             .safety_policy
             .health_ttl_ms

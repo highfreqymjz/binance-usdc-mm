@@ -568,7 +568,6 @@ mod tests {
                 "provenance": "report test",
                 "expires_ns": null, "quote_sides": null, "exit_policy": null
             },
-            "maximum_book_levels": 1,
             "requests": requests,
             "safety_policy": {
                 "provenance": "report test", "health_ttl_ms": 100, "countdown_ms": 1_000,

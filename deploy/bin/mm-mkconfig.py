@@ -502,7 +502,6 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
         "binding": {"venue": args.venue, "environment": "live", "deployment": policy["deployment"],
                     "contract": contract},
         "core": {"contract": contract, "mandate": mandate,
-                 "maximum_book_levels": 4_096,
                  "requests": configured_requests,
                  "safety_policy": {"provenance": "live-first-install", "health_ttl_ms": 5_000,
                                    "countdown_ms": 30_000, "delivery_budget_ms": 1_000}},

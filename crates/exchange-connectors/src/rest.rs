@@ -505,7 +505,7 @@ impl Client {
             Query::Instruments => ("GET", "/fapi/v1/exchangeInfo", false),
             Query::Book => {
                 params.insert("symbol".into(), symbol.into());
-                params.insert("limit".into(), "1000".into());
+                params.insert("limit".into(), crate::protocol::market::REST_DEPTH_LEVELS.to_string());
                 ("GET", "/fapi/v1/depth", false)
             }
             Query::Account => ("GET", "/fapi/v3/account", true),

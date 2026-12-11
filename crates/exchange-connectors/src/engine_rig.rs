@@ -66,7 +66,6 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
             }
         },
         "mandate": mandate,
-        "maximum_book_levels": 20,
         "requests": requests,
         "safety_policy": { "provenance": "engine rig", "health_ttl_ms": 1_000, "countdown_ms": 10_000, "delivery_budget_ms": 10 }
     }))?)
