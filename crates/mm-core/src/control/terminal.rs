@@ -62,33 +62,6 @@ pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
     }
 }
 
-pub(super) enum CloseoutValue {
-    Finite(Interval),
-    Ruin,
-    Unknown,
-}
-
-/// At the valuation cutoff, price the remaining position against an
-/// executable touch or sweep covering the full quantity. This marks the
-/// residual liability at that instant. Actual execution follows its clock.
-pub(super) fn covered_closeout(
-    state: &ModelState, contract: &Contract, economics: &super::kernel::generator::RowEconomics<'_>,
-    cutoff_ns: u64, sweep: Option<&super::model::DisposalDepthLaw>,
-    work: &mut dyn super::inventory::SolverWork,
-) -> crate::Result<CloseoutValue> {
-    let Some(wealth) = state.wealth else { return Ok(CloseoutValue::Unknown) };
-    let Some(change) = covered_closeout_cash(state, contract, economics, cutoff_ns, sweep, work)?
-        else { return Ok(CloseoutValue::Unknown) };
-    if wealth.interval().add(change)?.upper <= 0.0 {
-        return Ok(CloseoutValue::Ruin);
-    }
-    match super::reward::log_wealth_transition(wealth.interval(), change) {
-        Ok((_, utility)) => Ok(CloseoutValue::Finite(utility)),
-        Err(reason) if reason.starts_with("Unknown") => Ok(CloseoutValue::Unknown),
-        Err(reason) => Err(reason),
-    }
-}
-
 /// Net economic change from valuing the covered residual disposal at cutoff.
 /// Both wealth-coordinate and physical-state valuations use this pricing.
 pub(super) fn covered_closeout_cash(

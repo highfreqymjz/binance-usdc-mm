@@ -47,12 +47,7 @@ use super::kernel::generator::{
 use super::kernel::joint_fill::Change;
 use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, for_each_candidate, materialize};
 use super::release::{DisposalPolicy, Switch, funding_jump_for_representatives};
-#[cfg(test)]
-use super::release::funding_jump;
-use super::value::{
-    CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, improvement_residual,
-    interpolation_span_error,
-};
+use super::value::{CenteredValues, NodeValue, improvement_residual};
 use crate::Result;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -108,36 +103,6 @@ pub(crate) struct ReleaseInputs<'a> {
     pub reference: ReferencePolicy,
 }
 
-/// Values of one row set at one time under the midpoint rewards, the span
-/// bound on their numerical error, and the span bound on the difference
-/// to any reward inside the model's enclosures (fee rounding, Funding
-/// rate support): the model's own width, kept apart from ε_num.
-#[derive(Clone, Debug)]
-struct Terminal {
-    values: Vec<f64>,
-    available: Vec<bool>,
-    span_error: f64,
-    enclosure: f64,
-}
-
-impl Terminal {
-    fn centered(&self) -> CenteredValues {
-        CenteredValues {
-            available: self.available.clone(),
-            nodes: vec![NodeValue {
-                seconds: 0.0, values: self.values.clone(), span_error: self.span_error,
-            }],
-            reduction: super::value::ReductionOutcome::Refused(super::value::ReductionRefusal::NotApplicable),
-            mixing: super::value::Mixing::EXACT,
-        }
-    }
-
-    fn of_node(values: &CenteredValues, node: usize, enclosure: f64) -> Self {
-        let node = &values.nodes[node];
-        Self { values: node.values.clone(), available: values.available.clone(), span_error: node.span_error, enclosure }
-    }
-}
-
 /// The rows with every reward at its midpoint: the model the values solve.
 fn midpoint(rows: &JointRows) -> JointRows {
     let mut mid = rows.clone();
@@ -150,20 +115,6 @@ fn midpoint(rows: &JointRows) -> JointRows {
     mid
 }
 
-/// A jump's midpoint rewards and twice their largest half-width.
-fn midpoint_jump(reward: &[Interval]) -> (Vec<Interval>, f64) {
-    let mut width = 0.0_f64;
-    let mid = reward.iter().map(|reward| {
-        if reward.lower.is_finite() && reward.upper.is_finite() {
-            width = width.max(reward.width());
-            Interval::point(reward.midpoint())
-        } else {
-            *reward
-        }
-    }).collect();
-    (mid, width)
-}
-
 /// One ordinary piece between calendar boundaries: [start, end), its
 /// values at remaining seconds 0, h, 2h, …, (end − start) inside the
 /// piece, and the interpolation error between neighbouring nodes.
@@ -171,6 +122,9 @@ fn midpoint_jump(reward: &[Interval]) -> (Vec<Interval>, f64) {
 pub(crate) struct PublishedPiece {
     pub start_ns: u64,
     pub end_ns: u64,
+    /// The physical cumulative cash moments the values came from, read at
+    /// any wealth (`ReleasedMoments`).
+    pub moments: Option<ReleasedMoments>,
     pub values: CenteredValues,
     pub interpolation_error: f64,
     /// Span bound of the reward enclosures' effect anywhere in the piece.
@@ -280,6 +234,7 @@ impl PublishedValue {
                 start_ns: piece.start_ns,
                 end_ns: piece.end_ns,
                 available: piece.values.available.clone(),
+                moments: piece.moments.clone(),
                 ruin_at_end: ruin_rows(piece.values.nodes.iter().find(|node| node.seconds == 0.0)),
                 ruin_before_end: ruin_rows(piece.values.nodes.iter().find(|node| node.seconds > 0.0)),
                 nodes: piece.values.nodes.iter().map(|node| ReleasedNode {
@@ -358,6 +313,10 @@ pub(crate) struct ReleasedPiece {
     pub start_ns: u64,
     pub end_ns: u64,
     pub available: Vec<bool>,
+    /// The piece's physical cash moments: every decision read evaluates
+    /// log utility at its own wealth from them (`ReleasedReader`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moments: Option<ReleasedMoments>,
     /// Sorted row identities with certified negative-infinite utility.
     pub ruin_at_end: Vec<usize>,
     pub ruin_before_end: Vec<usize>,
@@ -375,6 +334,154 @@ pub(crate) struct ReleasedPiece {
     pub solve_work: u64,
     /// How its uniformization mixed: steps m against Λs (§5.1, #408).
     pub mixing: super::value::Mixing,
+}
+
+/// Physical cumulative cash moments of one published piece (§ reward
+/// moments): the state space carries no wealth coordinate; a read at
+/// wealth w converts them to log utility with the certified remainder
+/// (`RewardMoments::log_growth`), the whole-path cash support and the
+/// funded-reaction floor, and interpolates in time with the slope bound
+/// at that wealth.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleasedMoments {
+    /// The moment row of each released row (None: not certified).
+    pub rows: Vec<Option<usize>>,
+    /// Whole-path cumulative cash support per moment row.
+    pub support: Vec<Interval>,
+    /// The hull of `support` (the span bound of any read).
+    pub support_hull: Interval,
+    /// Least start wealth funding every reaction on every path.
+    pub required_wealth: Vec<f64>,
+    /// Funding settlement-clock coupling: path prefix and mean cash.
+    pub timing_path_cash: Interval,
+    pub timing_mean_cash: Interval,
+    /// Largest total event rate and continuous cash flow magnitude.
+    pub departure: f64,
+    pub flow: f64,
+    /// Ascending remaining seconds, as `ReleasedPiece::nodes`.
+    pub nodes: Vec<MomentNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MomentNode {
+    pub seconds: f64,
+    /// The exact remaining time the moments were computed at.
+    pub at: Interval,
+    pub moments: Vec<super::value::reward_moments::RewardMoments>,
+    pub poisson: super::value::reward_moments::PoissonMomentError,
+}
+
+/// One state's moment read: a certified log interval, certified ruin
+/// (every path ends at nonpositive wealth), or Unknown.
+enum MomentRead {
+    Value(Interval),
+    Ruin,
+    Unknown(String),
+}
+
+impl ReleasedMoments {
+    fn validate(&self, rows: usize) -> Result<()> {
+        let n = self.support.len();
+        if self.rows.len() != rows || self.required_wealth.len() != n
+            || self.rows.iter().flatten().any(|&row| row >= n)
+            || self.nodes.is_empty()
+            || self.nodes.iter().any(|node| node.moments.len() != n || !node.seconds.is_finite())
+            || self.nodes.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds)
+            || !(self.departure.is_finite() && self.departure >= 0.0 && self.flow.is_finite() && self.flow >= 0.0)
+            || self.required_wealth.iter().any(|floor| !floor.is_finite())
+        {
+            return Err("invalid released moments".into());
+        }
+        self.support_hull.validate()?;
+        self.timing_path_cash.validate()?;
+        self.timing_mean_cash.validate()
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        self.nodes.iter().fold(
+            vec_heap(&self.rows).saturating_add(vec_heap(&self.support))
+                .saturating_add(vec_heap(&self.required_wealth)).saturating_add(vec_heap(&self.nodes)),
+            |bytes, node| bytes.saturating_add(vec_heap(&node.moments)),
+        )
+    }
+
+    /// The whole-path cash interval of `row` with the settlement-clock
+    /// prefix, its terminal wealth floor at `wealth`, and the classification.
+    fn path(&self, row: usize, wealth: Interval) -> Result<std::result::Result<(Interval, f64), MomentRead>> {
+        let prefix = self.timing_path_cash.upper;
+        let path = self.support[row].add(Interval::new(-prefix, prefix)?)?;
+        let terminal = wealth.add(path)?;
+        if terminal.upper <= 0.0 {
+            return Ok(Err(MomentRead::Ruin));
+        }
+        if terminal.lower <= 0.0 {
+            return Ok(Err(MomentRead::Unknown("Unknown: the whole-path cash support reaches zero wealth".into())));
+        }
+        if wealth.sub(self.timing_path_cash)?.lower < self.required_wealth[row] {
+            return Ok(Err(MomentRead::Unknown("Unknown: reactions are not funded on every path at this wealth".into())));
+        }
+        Ok(Ok((path, terminal.lower)))
+    }
+
+    /// The log value of moment row `row` at node `node` and wealth.
+    fn at_node(&self, node: &MomentNode, row: usize, wealth: Interval, floor: f64) -> Result<std::result::Result<Interval, String>> {
+        let normalized = self.support[row].div_positive(wealth)?;
+        let (log, _) = match node.moments[row].log_growth(wealth, normalized) {
+            Ok(value) => value,
+            Err(reason) if reason.starts_with("Unknown") => return Ok(Err(reason)),
+            Err(reason) => return Err(reason),
+        };
+        let timing = self.timing_mean_cash.div_positive(Interval::point(floor))?.upper;
+        Ok(Ok(log.add(Interval::new(-timing, timing)?)?))
+    }
+
+    /// A state's value at `remaining` seconds: each bracketing node's
+    /// interval widened by the slope bound at this wealth times the time
+    /// distance (and the node's own time rounding), intersected.
+    fn read(&self, row: usize, wealth: Interval, remaining: f64) -> Result<MomentRead> {
+        let (path, floor) = match self.path(row, wealth)? {
+            Ok(path) => path,
+            Err(read) => return Ok(read),
+        };
+        let log = path.div_positive(wealth)?.ln_1p()?;
+        let width = Interval::point(log.upper).sub(Interval::point(log.lower))?;
+        let slope = width.scale(self.departure)?
+            .add(Interval::point(self.flow).div_positive(Interval::point(floor))?)?.upper;
+        let upper = self.nodes.partition_point(|node| node.seconds < remaining);
+        let candidates = [upper.checked_sub(1), Some(upper)];
+        let mut value: Option<Interval> = None;
+        for index in candidates.into_iter().flatten() {
+            let Some(node) = self.nodes.get(index) else { continue };
+            let at = match self.at_node(node, row, wealth, floor)? {
+                Ok(at) => at,
+                Err(reason) => return Ok(MomentRead::Unknown(reason)),
+            };
+            let distance = Interval::point(remaining).sub(node.at)?;
+            let reach = Interval::point(distance.upper.abs().max(distance.lower.abs())).scale(slope)?.upper;
+            let widened = at.add(Interval::new(-reach, reach)?)?;
+            value = Some(match value {
+                None => widened,
+                Some(held) => Interval::new(held.lower.max(widened.lower), held.upper.min(widened.upper))
+                    .map_err(|_| "Unknown: moment nodes give disjoint value bounds".to_string())?,
+            });
+        }
+        Ok(value.map_or_else(|| MomentRead::Unknown("Unknown: no moment node at this time".into()), MomentRead::Value))
+    }
+
+    /// Span bound of every read at `wealth`: twice the largest |log| on
+    /// the hull of the whole-path supports (∞ if it reaches zero wealth).
+    fn span(&self, wealth: Interval) -> Result<f64> {
+        let prefix = self.timing_path_cash.upper;
+        let path = self.support_hull.add(Interval::new(-prefix, prefix)?)?;
+        if wealth.add(path)?.lower <= 0.0 {
+            return Ok(f64::INFINITY);
+        }
+        let log = path.div_positive(wealth)?.ln_1p()?;
+        let timing = self.timing_mean_cash.div_positive(Interval::point(wealth.add(path)?.lower))?.upper;
+        Interval::point(log.lower.abs().max(log.upper.abs())).add(Interval::point(timing))?.scale(2.0).map(|span| span.upper)
+    }
 }
 
 fn ruin_rows(node: Option<&NodeValue>) -> Vec<usize> {
@@ -548,6 +655,7 @@ impl ReleasedTable {
             };
             if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
                 || !valid_ruin(&piece.ruin_at_end) || !valid_ruin(&piece.ruin_before_end)
+                || piece.moments.as_ref().is_some_and(|moments| moments.validate(n).is_err())
                 || piece.reward.moment_errors.is_some_and(|errors| !errors.valid())
                 || piece.nodes.first().map(|node| node.seconds) != Some(0.0)
                 || piece.nodes.windows(2).any(|pair| !(pair[0].seconds < pair[1].seconds))
@@ -592,6 +700,9 @@ impl ReleasedTable {
         }
         for piece in &self.pieces {
             bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes));
+            if let Some(moments) = &piece.moments {
+                bytes = bytes.saturating_add(moments.heap_bytes());
+            }
             bytes = bytes.saturating_add(vec_heap(&piece.ruin_at_end))
                 .saturating_add(vec_heap(&piece.ruin_before_end));
             for node in &piece.nodes {
@@ -687,11 +798,6 @@ pub(crate) struct ReleasedReader<'a> {
     pending_maximum: [Option<f64>; 2],
 }
 
-struct WealthProjection {
-    rows: [(usize, f64); 2],
-    residual: f64,
-}
-
 impl ReleasedReader<'_> {
     /// Upper bound for the continuation component of a staged score.
     /// Both wealth and time projections are convex. Allow for the two
@@ -705,6 +811,11 @@ impl ReleasedReader<'_> {
     }
 
     fn score_upper_from(&self, maximum: f64, support: usize) -> Result<f64> {
+        if self.piece.moments.is_some() {
+            // Reads evaluate the moments at each state's own wealth: the
+            // reference-wealth row values bound none of them.
+            return Ok(f64::INFINITY);
+        }
         let operations = 16.0 * (support as f64 + 1.0) * EPS;
         if operations >= 0.5 {
             return Ok(f64::INFINITY);
@@ -737,83 +848,66 @@ impl ReleasedReader<'_> {
         self.read_wealth(states, true)
     }
 
-    fn ruin_rows_at_read(&self) -> &[usize] {
-        if self.remaining == 0.0 { &self.piece.ruin_at_end } else { &self.piece.ruin_before_end }
+    /// A read on physical cash moments: each positive-mass state is read
+    /// at its own wealth (`ReleasedMoments::read`) and classified before
+    /// the read decides (ruined, finite, Unknown, as `read_wealth`). The
+    /// interval is independent per read: its half-width is returned as the
+    /// read's enclosure (charged to the plan's own rounding), with no span
+    /// error shared across plans; `span` bounds every row at the least
+    /// wealth read, for the staged law's unresolved mass.
+    fn read_moments(&self, moments: &ReleasedMoments, states: &[(ModelState, f64)], total: f64) -> Result<(ValueRead, f64)> {
+        let mut law: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut value = Interval::point(0.0);
+        let mut ruined = false;
+        let mut unknown: Option<String> = None;
+        let mut least: Option<Interval> = None;
+        for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
+            let Some(wealth) = state.wealth.map(|wealth| wealth.interval()) else {
+                unknown.get_or_insert_with(|| "Unknown: a decision state has no reconciled wealth".into());
+                continue;
+            };
+            least = Some(least.map_or(wealth, |held| if wealth.lower < held.lower { wealth } else { held }));
+            let mut physical = *state;
+            physical.wealth = None;
+            let Some(row) = self.table.project(&physical) else {
+                unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
+                continue;
+            };
+            let Some(moment_row) = moments.rows[row].filter(|_| self.piece.available[row]) else {
+                unknown.get_or_insert_with(|| format!("Unknown: value of row {row} is unavailable"));
+                continue;
+            };
+            match moments.read(moment_row, wealth, self.remaining)? {
+                MomentRead::Value(read) => {
+                    let share = mass / total;
+                    value = value.add(read.mul(Interval::point(share))?)?;
+                    *law.entry(row).or_insert(0.0) += share;
+                }
+                MomentRead::Ruin => ruined = true,
+                MomentRead::Unknown(reason) => { unknown.get_or_insert(reason); }
+            }
+        }
+        match (ruined, unknown) {
+            (true, Some(reason)) => {
+                return Err(format!("Unknown: a branch reaches certified ruin while another is not bounded above ({reason})"));
+            }
+            (false, Some(reason)) => return Err(reason),
+            (true, None) => {
+                return Err(format!("{}every path of a branch ends at nonpositive wealth", super::economic_value::RUIN));
+            }
+            (false, None) => {}
+        }
+        let normalized: f64 = law.values().sum();
+        let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
+        let midpoint = value.midpoint();
+        let offset = value.sub(Interval::point(midpoint))?;
+        let half = offset.upper.max(-offset.lower);
+        let span = moments.span(least.ok_or("value read needs a state")?)?;
+        Ok((ValueRead { value: midpoint, weights, span_error: 0.0, span }, half))
     }
 
-    fn project_wealth(&self, state: &ModelState) -> Result<Option<WealthProjection>> {
-        let key = state.canonical();
-        let Some(wealth) = key.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
-        let physical = |row: usize| (self.table.rows[row].core, self.table.rows[row].phase);
-        let wanted = (key.core, key.phase);
-        let index = &self.table.rows_by_state;
-        let start = index.partition_point(|&row| physical(row) < wanted);
-        let domains = index[start..].iter().copied().take_while(|&row| physical(row) == wanted)
-            .filter(|&row| self.table.rows[row].funding_cursor == key.funding_cursor)
-            .filter_map(|row| Some((row, self.table.rows[row].wealth?.interval())));
-        let ruin = self.ruin_rows_at_read();
-        if !ruin.is_empty() && domains.clone().any(|(row, domain)| {
-            ruin.binary_search(&row).is_ok()
-                && domain.lower <= wealth.upper && wealth.lower <= domain.upper
-        }) {
-            return Err("Unknown: wealth interval intersects a certified ruin domain".into());
-        }
-        let domains = domains.filter(|(row, _)| self.piece.available[*row]);
-        if let Some((row, _)) = domains.clone()
-            .filter(|(_, domain)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
-            .min_by(|a, b| a.1.width().total_cmp(&b.1.width()))
-        {
-            return Ok(Some(WealthProjection { rows: [(row, 1.0), (row, 0.0)], residual: 0.0 }));
-        }
-
-        // The serialized state index orders each physical state's wealth
-        // intervals by their lower endpoint. An uninterrupted cover can
-        // certify a query that spans several cells without extrapolation.
-        let mut covered = wealth.lower;
-        let mut anchor = None;
-        let nodes = [self.left, self.right];
-        let mut extrema = [(f64::INFINITY, f64::NEG_INFINITY); 2];
-        for (row, domain) in domains {
-            if domain.lower > covered {
-                break;
-            }
-            if domain.upper <= covered {
-                continue;
-            }
-            let (first, left_wealth) = *anchor.get_or_insert((row, domain.midpoint()));
-            for (node, (low, high)) in nodes.iter().zip(&mut extrema) {
-                *low = low.min(node.values[row]);
-                *high = high.max(node.values[row]);
-            }
-            covered = domain.upper;
-            if covered >= wealth.upper {
-                let right_wealth = domain.midpoint();
-                if left_wealth > wealth.lower || right_wealth < wealth.upper {
-                    return Ok(None);
-                }
-                let right = if right_wealth > left_wealth {
-                    (wealth.midpoint() - left_wealth) / (right_wealth - left_wealth)
-                } else { 0.0 };
-                if !(right.is_finite() && (0.0..=1.0).contains(&right)) {
-                    return Ok(None);
-                }
-                let left = 1.0 - right;
-                let mut span = 0.0_f64;
-                for (node, (low, high)) in nodes.iter().zip(extrema) {
-                    let value = Interval::point(node.values[first]).scale(left)?
-                        .add(Interval::point(node.values[row]).scale(right)?)?;
-                    let difference = Interval::new(low, high)?.sub(value)?;
-                    span = span.max(difference.upper.max(-difference.lower));
-                }
-                let error = Interval::point(self.left.span_error.max(self.right.span_error))
-                    .add(Interval::point(self.piece.interpolation_error))?;
-                return Ok(Some(WealthProjection {
-                    rows: [(first, left), (row, right)],
-                    residual: Interval::point(span).add(error)?.upper,
-                }));
-            }
-        }
-        Ok(None)
+    fn ruin_rows_at_read(&self) -> &[usize] {
+        if self.remaining == 0.0 { &self.piece.ruin_at_end } else { &self.piece.ruin_before_end }
     }
 
     fn read_wealth(&self, states: &[(ModelState, f64)], allow_enclosure: bool) -> Result<(ValueRead, f64)> {
@@ -821,8 +915,10 @@ impl ReleasedReader<'_> {
         if !(total.is_finite() && total > 0.0) || states.iter().any(|(_, mass)| !mass.is_finite() || *mass < 0.0) {
             return Err("value read needs a nonnegative normalized state law".into());
         }
+        if let Some(moments) = &self.piece.moments {
+            return self.read_moments(moments, states, total);
+        }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
-        let mut wealth_span = 0.0_f64;
         // Every positive-mass state is classified before the read decides:
         // finite (its rows available), certified ruin, or Unknown. The
         // expectation is −∞ only when some state is ruined and every other
@@ -838,22 +934,6 @@ impl ReleasedReader<'_> {
             }
             let row = match exact {
                 Some(row) if self.piece.available[row] => row,
-                _ if allow_enclosure => {
-                    match self.project_wealth(state) {
-                        Ok(Some(projection)) => {
-                            wealth_span = wealth_span.max(projection.residual);
-                            for (row, weight) in projection.rows.into_iter().filter(|(_, weight)| *weight > 0.0) {
-                                *law.entry(row).or_insert(0.0) += (mass / total) * weight;
-                            }
-                        }
-                        Ok(None) => {
-                            unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released wealth domain".into());
-                        }
-                        Err(reason) if reason.starts_with("Unknown") => { unknown.get_or_insert(reason); }
-                        Err(reason) => return Err(reason),
-                    }
-                    continue;
-                }
                 Some(row) => row,
                 None => {
                     unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
@@ -892,50 +972,10 @@ impl ReleasedReader<'_> {
             (value, error)
         };
         let enclosure = if allow_enclosure {
-            Interval::point(self.piece.enclosure).add(Interval::point(wealth_span))?.upper
+            self.piece.enclosure
         } else { 0.0 };
         let span = Interval::point(self.span).add(Interval::point(enclosure).scale(2.0)?)?.upper;
         Ok((ValueRead { value, weights, span_error, span }, enclosure))
-    }
-}
-
-/// The largest half-width of the available built rows' reward intervals,
-/// and the row that has it (first on ties), in the one pass that finds it.
-fn reward_half(rows: &JointRows, available: &[bool]) -> RewardHalf {
-    let mut largest = RewardHalf::default();
-    for i in (0..rows.len()).filter(|&i| available[i] && rows.status[i] == RowStatus::Built) {
-        let half = rows.reward[i].width() / 2.0;
-        if half.is_finite() && half > largest.half {
-            largest = RewardHalf { half, row: Some(i), lower: rows.reward[i].lower, upper: rows.reward[i].upper };
-        }
-    }
-    largest
-}
-
-/// `reward_half`: the half-width and the row (with its reward interval)
-/// that bounds a reward enclosure.
-#[derive(Clone, Copy, Debug, Default)]
-struct RewardHalf {
-    half: f64,
-    row: Option<usize>,
-    lower: f64,
-    upper: f64,
-}
-
-impl RewardHalf {
-    /// The released record of this term: `contribution` = 2 · `multiplier`
-    /// · half, `multiplier` the piece's seconds or the disposal's
-    /// transience factor over its departure rate.
-    fn term(self, multiplier: f64) -> EnclosureTerm {
-        EnclosureTerm {
-            moment_errors: None,
-            row: self.row.map(|row| row as u64),
-            reward_lower: self.row.map(|_| self.lower),
-            reward_upper: self.row.map(|_| self.upper),
-            half_width: self.half,
-            multiplier,
-            contribution: 2.0 * multiplier * self.half,
-        }
     }
 }
 
@@ -993,334 +1033,10 @@ pub struct EnclosureSource {
     pub enclosure: Option<f64>,
 }
 
-/// The canonical state of every row.
-#[cfg(test)]
-fn states(representatives: &Representatives) -> Vec<ModelState> {
-    representatives.nodes.iter().map(|node| node.state).collect()
-}
-
-/// Bound movement of a fixed Funding jump within one homogeneous strip.
-fn funding_clock_bound(
-    rows: &JointRows, terminal: &Terminal, reward: &[Interval],
-    successors: &mut [Vec<(usize, f64)>], window_ns: u64, reverse: &ReverseDependencies,
-    work: &mut dyn SolverWork,
-) -> Result<f64> {
-    let post = reverse.closed(rows, &terminal.available, work)?;
-    let pre = reverse.closed(rows, &successors.iter().map(|targets| {
-        !targets.is_empty() && targets.iter().all(|&(j, _)| post[j])
-    }).collect::<Vec<_>>(), work)?;
-    for (targets, covered) in successors.iter_mut().zip(&pre) {
-        if !covered {
-            targets.clear();
-        }
-    }
-    let range = |mask: &[bool], values: &[Interval]| -> Result<f64> {
-        let mut supported = values.iter().zip(mask).filter_map(|(&v, &covered)| covered.then_some(v));
-        let Some(first) = supported.next() else { return Ok(0.0) };
-        let hull = supported.fold(first, Interval::hull);
-        Ok(Interval::point(hull.upper).sub(Interval::point(hull.lower))?.upper)
-    };
-    let derivative = |mask: &[bool], span: Interval| -> Result<Interval> {
-        let mut departure = 0.0_f64;
-        let mut cash = 0.0_f64;
-        for (i, &covered) in mask.iter().enumerate() {
-            if covered {
-                departure = departure.max(-rows.diagonal[i]);
-                cash = cash.max(rows.reward[i].lower.abs().max(rows.reward[i].upper.abs()));
-            }
-        }
-        Interval::point(departure).mul(span)?.add(Interval::point(cash))
-    };
-    let values: Vec<_> = terminal.values.iter().copied().map(Interval::point).collect();
-    let span = Interval::point(range(&post, &values)?)
-        .add(Interval::point(terminal.span_error))?.add(Interval::point(terminal.enclosure))?;
-    let pre_span = span.add(Interval::point(range(&pre, reward)?))?;
-    // For P_s generated by L, ||P_s v - v||∞ ≤ s ||Lv||∞.
-    // Apply it on either side of the jump and contract the shared prefix.
-    // Twice the absolute bound controls the span of the resulting error.
-    let seconds = Interval::from_integer(i128::from(window_ns)).div_positive(Interval::point(1e9))?;
-    Ok(derivative(&post, span)?.add(derivative(&pre, pre_span)?)?
-        .mul(seconds)?.scale(2.0)?.upper)
-}
-
-/// Propagate a terminal at `end_ns` back to `start_ns` over the Funding
-/// settlements in (start, end]. With `grid` (a span budget for the
-/// interpolation and one for the tails), every piece is published on a
-/// node grid; otherwise only the value at `start_ns` is kept.
-#[allow(clippy::too_many_arguments)]
-fn propagate(
-    rows: &JointRows, representatives: &Representatives, mut terminal: Terminal, start_ns: u64, end_ns: u64,
-    funding: &[FundingSettlement], contract: &crate::contracts::Contract,
-    tail_budget: f64, interpolation_budget: Option<f64>, work: &mut dyn SolverWork,
-) -> Result<(Terminal, Vec<PublishedPiece>)> {
-    let mut boundaries: Vec<_> = funding.iter().copied().enumerate()
-        .filter(|(_, settlement)| settlement.at_ns > start_ns && settlement.at_ns <= end_ns).collect();
-    boundaries.sort_by_key(|(ordinal, settlement)| std::cmp::Reverse((settlement.at_ns, *ordinal)));
-    let total_seconds = (end_ns - start_ns) as f64 / 1e9;
-    let interval_rows = rows;
-    let mid = midpoint(rows);
-    let rows = &mid;
-    let needs_reverse = interpolation_budget.is_some() || boundaries.iter().any(|(_, event)| {
-        event.window_ns != 0 && (event.rate.lower != 0.0 || event.rate.upper != 0.0)
-    });
-    let reverse = needs_reverse.then(|| ReverseDependencies::new(rows, work)).transpose()?;
-    // Every piece of this call solves the same rows (`value::ReductionMemo`).
-    let mut memo = super::value::ReductionMemo::default();
-    let mut pieces = Vec::new();
-    let mut piece_end = end_ns;
-    let mut index = 0;
-    loop {
-        // Settlements at the piece's end apply before (in backward time) it.
-        while index < boundaries.len() && boundaries[index].1.at_ns == piece_end {
-            let (ordinal, settlement) = boundaries[index];
-            if !settlement.rate.contains(settlement.point_rate) {
-                return Err("Funding mean rate outside its support".into());
-            }
-            // Wealth rows carry the full rate support into the successor.
-            // An exactly zero rate commutes with every economic event: the
-            // boundary changes only the calendar cursor.
-            let zero_rate = settlement.rate.lower == 0.0 && settlement.rate.upper == 0.0;
-            let moving_wealth = settlement.window_ns != 0 && !zero_rate
-                && representatives.nodes.iter().any(|node| {
-                    let state = node.state;
-                    state.wealth.is_some() && state.funding_cursor == ordinal && state.core.inventory != 0
-                });
-            let transition_rate = settlement.rate;
-            let (support, mut successors) = funding_jump_for_representatives(representatives, contract, transition_rate, ordinal)?;
-            let reward = support.clone();
-            let wealth_timing = if moving_wealth {
-                let earliest = settlement.at_ns.checked_sub(settlement.window_ns)
-                    .ok_or("invalid Funding clock window")?;
-                if earliest < start_ns || boundaries.get(index + 1).is_some_and(|(_, prior)| prior.at_ns >= earliest) {
-                    return Err("Unknown: Funding clock window crosses another policy or calendar boundary".into());
-                }
-                let graph = reverse.as_ref().ok_or("missing Funding dependency graph")?;
-                let bound = funding_clock_bound(interval_rows, &terminal, &reward, &mut successors, settlement.window_ns, graph, work)?;
-                if !successors.iter().any(|targets| !targets.is_empty()) {
-                    return Err("Unknown: Funding clock window has no closed wealth domain".into());
-                }
-                bound
-            } else {
-                0.0
-            };
-            let reward: Vec<_> = reward.into_iter().zip(&successors).map(|(reward, targets)| {
-                if targets.is_empty() { Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY } } else { reward }
-            }).collect();
-            let (reward, rounding) = midpoint_jump(&reward);
-            let width = reward.iter().zip(&support).filter(|(point, _)| point.lower.is_finite())
-                .map(|(point, support)| 2.0 * (support.upper - point.lower).max(point.lower - support.lower))
-                .fold(rounding, f64::max);
-            let width = width + wealth_timing;
-            let after = terminal.centered();
-            let jumped = calendar_jump(&after, 0, &CalendarJump { reward: &reward, successors: &successors })?;
-            terminal = Terminal {
-                values: jumped.values, available: jumped.available, span_error: jumped.span_error,
-                enclosure: terminal.enclosure + width,
-            };
-            index += 1;
-        }
-        let piece_start = boundaries.get(index).map_or(start_ns, |(_, settlement)| settlement.at_ns.max(start_ns));
-        let seconds = (piece_end - piece_start) as f64 / 1e9;
-        if seconds > 0.0 {
-            let reward = reward_half(interval_rows, &terminal.available).term(seconds);
-            let enclosure = terminal.enclosure + reward.contribution;
-            let share = tail_budget * seconds / total_seconds;
-            let budget = terminal.span_error + share;
-            let nodes: Vec<f64> = match interpolation_budget {
-                None => vec![seconds],
-                Some(interpolation) => {
-                    let finite: Vec<f64> = terminal.values.iter().zip(&terminal.available)
-                        .map(|(value, available)| if *available { *value } else { 0.0 }).collect();
-                    // The bound is h² times its value at h = 1.
-                    let graph = reverse.as_ref().ok_or("missing interpolation dependency graph")?;
-                    let terminal_or_boundary = terminal.available.iter().zip(&rows.boundary_value)
-                        .map(|(&available, boundary)| available || boundary.is_some()).collect::<Vec<_>>();
-                    let available = graph.closed(rows, &terminal_or_boundary, work)?;
-                    let unit = interpolation_span_error(rows, &finite, 1.0, &available)?;
-                    let spacing = if unit > 0.0 { (interpolation / unit).sqrt().min(seconds) } else { seconds };
-                    let count = (seconds / spacing).ceil();
-                    if !(count.is_finite() && count >= 1.0) {
-                        return Err("release node grid is not finite".into());
-                    }
-                    let count = count as usize;
-                    work.charge(count.saturating_mul(rows.len().max(1)))?;
-                    let mut nodes: Vec<f64> = (0..count).map(|k| seconds * k as f64 / count as f64).collect();
-                    nodes.push(seconds);
-                    nodes
-                }
-            };
-            let remaining = work.remaining();
-            let mut values = super::value::evaluate_with(&Segment {
-                rows, terminal: &terminal.values, terminal_span_error: terminal.span_error,
-                terminal_available: Some(&terminal.available), nodes: &nodes, budget,
-            }, &mut memo, work)?;
-            if terminal.values.contains(&f64::NEG_INFINITY) || rows.status.contains(&RowStatus::Ruin) {
-                let owned;
-                let graph = if let Some(graph) = &reverse { graph } else {
-                    owned = ReverseDependencies::new(rows, work)?;
-                    &owned
-                };
-                let ruin = graph.reaches_ruin(rows, &terminal.values, &values.available, work)?;
-                for node in &mut values.nodes {
-                    for (i, value) in node.values.iter_mut().enumerate() {
-                        if if node.seconds > 0.0 { ruin[i] } else { terminal.values[i] == f64::NEG_INFINITY } {
-                            *value = f64::NEG_INFINITY;
-                        }
-                    }
-                }
-            }
-            let last = values.nodes.len() - 1;
-            let next = Terminal::of_node(&values, last, enclosure);
-            if let Some(interpolation) = interpolation_budget {
-                let finite: Vec<f64> = terminal.values.iter().zip(&values.available)
-                    .map(|(value, available)| if *available { *value } else { 0.0 }).collect();
-                let spacing = values.nodes.windows(2).map(|pair| pair[1].seconds - pair[0].seconds).fold(0.0, f64::max);
-                let error = interpolation_span_error(rows, &finite, spacing, &values.available)?;
-                debug_assert!(error <= interpolation * (1.0 + 1e-9) || spacing == seconds);
-                let solve_work = remaining.saturating_sub(work.remaining());
-                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, reward, solve_work });
-            }
-            terminal = next;
-        }
-        if piece_start == start_ns {
-            break;
-        }
-        piece_end = piece_start;
-    }
-    Ok((terminal, pieces))
-}
-
-/// The transpose of the sparse dependency graph. A missing successor
-/// invalidates its predecessors once each, even along long inventory chains.
-struct ReverseDependencies {
-    start: Vec<usize>,
-    predecessors: Vec<usize>,
-}
-
-impl ReverseDependencies {
-    fn new(rows: &JointRows, work: &mut dyn SolverWork) -> Result<Self> {
-        let n = rows.len();
-        let edges = rows.column.len();
-        let cells = n.saturating_mul(2).saturating_add(1).saturating_add(edges);
-        work.reserve_memory(cells.saturating_mul(std::mem::size_of::<usize>()))?;
-
-        let mut start = vec![0; n + 1];
-        for &j in &rows.column {
-            start[j + 1] += 1;
-        }
-        for i in 0..n {
-            let offset = start[i];
-            start[i + 1] += offset;
-        }
-        let mut next = start[..n].to_vec();
-        let mut predecessors = vec![0; edges];
-        for i in 0..n {
-            for &j in &rows.column[rows.row_start[i]..rows.row_start[i + 1]] {
-                predecessors[next[j]] = i;
-                next[j] += 1;
-            }
-        }
-        Ok(Self { start, predecessors })
-    }
-
-    /// Rows whose value over any positive remaining time is −∞: the seeds
-    /// (certified-ruin rows, terminal −∞) and every built row with a
-    /// positive-rate transition to a ruined row whose other positive-rate
-    /// successors all have a finite value (`available`) or are ruined. A
-    /// row with a successor of unknown upper bound stays Unknown (−∞ + ∞ is
-    /// undefined). In a continuous-time chain a positive-rate path has
-    /// positive probability over any positive horizon, so the set holds at
-    /// every node of the piece with s > 0; the piece's end (s = 0) keeps
-    /// its own terminal, and calendar jumps are classified separately
-    /// (`value::calendar_jump`). Worklist over the reverse adjacency: each
-    /// source counts its successors that are neither available nor
-    /// ruined, counted once on first touch and decremented as they ruin,
-    /// so every edge is visited O(1) times: O(N + E), charged to `work`.
-    fn reaches_ruin(
-        &self, rows: &JointRows, terminal: &[f64], available: &[bool], work: &mut dyn SolverWork,
-    ) -> Result<Vec<bool>> {
-        let n = rows.len();
-        if terminal.len() != n || available.len() != n {
-            return Err("ruin closure needs one entry per row".into());
-        }
-        reserve_solver_items::<(usize, bool, Option<usize>, bool)>(work, n)?;
-        let mut ruin: Vec<_> = rows.status.iter().zip(terminal).map(|(status, &value)| {
-            *status == RowStatus::Ruin || value == f64::NEG_INFINITY
-        }).collect();
-        // `order[j]`: when j was marked ruined (seeds 0); `touched[i]`: the
-        // count of marks when i's blocked successors were counted. A popped
-        // target decrements i only if it was ruined after that count, so
-        // each blocked successor is removed exactly once.
-        reserve_solver_items::<(u64, u64)>(work, n)?;
-        let mut order = vec![0_u64; n];
-        let mut touched = vec![0_u64; n];
-        let mut marked = 0_u64;
-        let mut unresolved: Vec<Option<usize>> = vec![None; n];
-        let mut stack: Vec<_> = (0..n).filter(|&row| ruin[row]).collect();
-        while let Some(target) = stack.pop() {
-            for &source in &self.predecessors[self.start[target]..self.start[target + 1]] {
-                work.charge(1)?;
-                if ruin[source] || rows.status[source] != RowStatus::Built {
-                    continue;
-                }
-                let (start, end) = (rows.row_start[source], rows.row_start[source + 1]);
-                let Ok(at) = rows.column[start..end].binary_search(&target) else { continue };
-                if rows.rate[start + at] <= 0.0 {
-                    continue;
-                }
-                let blocked = match unresolved[source] {
-                    Some(count) if order[target] > touched[source] && !available[target] => count
-                        .checked_sub(1).ok_or("ruin closure counted a successor twice")?,
-                    Some(count) => count,
-                    None => {
-                        work.charge(end - start)?;
-                        touched[source] = marked;
-                        (start..end).filter(|&entry| rows.rate[entry] > 0.0)
-                            .filter(|&entry| { let j = rows.column[entry]; !ruin[j] && !available[j] })
-                            .count()
-                    }
-                };
-                unresolved[source] = Some(blocked);
-                if blocked == 0 {
-                    marked += 1;
-                    order[source] = marked;
-                    ruin[source] = true;
-                    stack.push(source);
-                }
-            }
-        }
-        Ok(ruin)
-    }
-
-    fn closed(&self, rows: &JointRows, available: &[bool], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
-        let n = rows.len();
-        if available.len() != n {
-            return Err("dependency availability vector does not match generator rows".into());
-        }
-        work.reserve_memory(n.saturating_mul(std::mem::size_of::<usize>() + std::mem::size_of::<bool>()))?;
-        let mut out: Vec<bool> = (0..n).map(|i| {
-            available[i] && (rows.status[i] == RowStatus::Built || rows.boundary_value[i].is_some())
-        }).collect();
-        let mut missing = Vec::with_capacity(n);
-        missing.extend((0..n).filter(|&i| !out[i]));
-        while let Some(j) = missing.pop() {
-            let parents = &self.predecessors[self.start[j]..self.start[j + 1]];
-            for &i in parents {
-                if out[i] {
-                    out[i] = false;
-                    missing.push(i);
-                }
-            }
-        }
-        Ok(out)
-    }
-}
-
 /// The disposal after T: its rows, representation and value at T.
 #[derive(Clone)]
 struct Disposal {
     representatives: Representatives,
-    at_operating_end: Terminal,
     /// The physical continuation before conversion to log utility.
     physical: Option<DisposalMomentCut>,
     /// The disposal rows' reward term of its enclosure.
@@ -1442,24 +1158,26 @@ fn moment_disposal(
     });
 
     let mut funded = Representatives::default();
-    switch.add_points(&mut funded, None, work)?;
+    switch.add_points(&mut funded, work)?;
     if funded.nodes.is_empty() {
         return Ok(None);
     }
+    // The seeds are physical; their values are stated at the reference
+    // wealth (`reference_wealth`), the moments carried on for any wealth.
+    let reference = reference_wealth(inputs)?;
     let mut physical = Representatives::default();
-    let mut minimum_wealth = f64::INFINITY;
+    let minimum_wealth = reference.lower;
     for node in &funded.nodes {
         let mut state = node.state;
-        let wealth = state.wealth.take().ok_or("missing disposal seed wealth")?.interval();
-        minimum_wealth = minimum_wealth.min(wealth.lower);
+        state.wealth = None;
         physical.add_exposure(state, 1.0, work)?;
     }
     reserve_solver_items::<(usize, Interval, f64, bool)>(work, funded.len())?;
     let starts: Vec<_> = funded.nodes.iter().map(|node| {
         let mut state = node.state;
-        let wealth = state.wealth.take().ok_or("missing disposal seed wealth")?.interval();
+        state.wealth = None;
         let row = physical.index(&state).ok_or("missing physical disposal seed")?;
-        Ok((row, wealth))
+        Ok((row, reference))
     }).collect::<Result<_>>()?;
     let policy = DisposalPolicy { contract: inputs.contract };
     let segment_count = boundaries().count().checked_add(1).ok_or("disposal segment count overflow")?;
@@ -1595,11 +1313,9 @@ fn moment_disposal(
     if enclosure > budget {
         return Ok(None);
     }
-    let available = vec![true; values.len()];
     Ok(Some(Disposal {
         representatives: funded,
         physical: Some(physical),
-        at_operating_end: Terminal { values, available, span_error: 0.0, enclosure },
         reward: EnclosureTerm {
             moment_errors: Some(errors),
             row: None, reward_lower: Some(largest.lower), reward_upper: Some(largest.upper),
@@ -1611,113 +1327,10 @@ fn moment_disposal(
 /// Steps 2–4: the disposal rows from the switched states of `ordinary`,
 /// G at T_g, then back to T.
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
+    // The disposal's value is its physical reward moments or Unknown.
     let switch = operating_cutoff_switch(inputs, ordinary, work)?;
-    let refusals = work.refusals();
-    match moment_disposal(inputs, &switch, budget, work) {
-        Ok(Some(disposal)) => return Ok(disposal),
-        Ok(None) => {}
-        Err(_) if work.refused_since(refusals) => work.recovered(),
-        Err(reason) if reason.starts_with("Unknown") => {}
-        Err(reason) => return Err(reason),
-    }
-    let mut representatives = Representatives::default();
-    representatives.reuse_funding_domains = inputs.law.wealth_independent();
-    switch.add_points(&mut representatives, inputs.law.wealth_independent().then_some(budget), work)?;
-    let mut rows = loop {
-        let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
-        admit_funding_successors(&mut representatives, inputs.contract, inputs.funding, inputs.operating_end_ns, inputs.cutoff_ns, work)?;
-        if rows.len() == representatives.len() {
-            break rows;
-        }
-    };
-    let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.cutoff_ns);
-    let mut terminal = Terminal {
-        values: vec![0.0; rows.len()],
-        available: vec![false; rows.len()],
-        span_error: 0.0,
-        enclosure: 0.0,
-    };
-    let mut frontier_terminal = None;
-    for (row, node) in representatives.nodes.iter().enumerate() {
-        let state = node.state;
-        if state.funding_cursor != funding_cursor {
-            continue;
-        }
-        work.charge(1)?;
-        let refusals = work.refusals();
-        let value = match super::terminal::covered_closeout(
-            &state, inputs.contract, inputs.disposal_economics, inputs.cutoff_ns, inputs.law.disposal_depth(), work,
-        ) {
-            Ok(super::terminal::CloseoutValue::Finite(value)) => value,
-            Ok(super::terminal::CloseoutValue::Ruin) => {
-                terminal.values[row] = f64::NEG_INFINITY;
-                continue;
-            }
-            Ok(super::terminal::CloseoutValue::Unknown) => continue,
-            Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refusals) => continue,
-            Err(reason) => return Err(reason),
-        };
-        terminal.values[row] = value.midpoint();
-        terminal.available[row] = true;
-        if rows.frontier.as_ref().is_some_and(|(source, _)| *source == row) {
-            frontier_terminal = Some(value);
-        }
-        let distance = value.sub(Interval::point(terminal.values[row]))?;
-        terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
-    }
-    if let Some(closeout) = frontier_terminal
-        && !inputs.funding.iter().any(|event| event.at_ns > inputs.operating_end_ns && event.at_ns <= inputs.cutoff_ns)
-    {
-        let duration = Interval::from_integer(i128::from(inputs.cutoff_ns - inputs.operating_end_ns))
-            .div_positive(Interval::point(1e9))?;
-        rows.certify_final_exit_frontier(closeout, duration, &DisposalPolicy { contract: inputs.contract }, &representatives)?;
-    }
-    let reward = reward_half(&rows, &terminal.available).term(0.0);
-    let (at_cutoff, reward) = (terminal, reward);
-    let (at_operating_end, _) = propagate(
-        &rows, &representatives, at_cutoff, inputs.operating_end_ns, inputs.cutoff_ns, inputs.funding,
-        inputs.contract, budget / 2.0, None, work,
-    )?;
-    Ok(Disposal { representatives, at_operating_end, physical: None, reward })
-}
-
-/// The switch jump at T from `ordinary` into the disposal values: its
-/// reward and successor law per ordinary row, and the terminal it gives.
-fn switch_terminal(
-    inputs: &ReleaseInputs<'_>, ordinary: &Representatives, disposal: &Disposal, work: &mut dyn SolverWork,
-) -> Result<(Terminal, Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let switch = operating_cutoff_switch(inputs, ordinary, work)?;
-    let successors = switch.successors(&disposal.representatives)?;
-    // At T the policy switch carries no cash of its own. Read the same
-    // disposal moments at the originating row's actual wealth, including
-    // when its destination canonicalizes a finished disposal to unit wealth.
-    if let Some(physical) = &disposal.physical {
-        reserve_solver_items::<(f64, bool)>(work, ordinary.len())?;
-        let mut terminal = Terminal {
-            values: vec![0.0; ordinary.len()],
-            available: vec![false; ordinary.len()],
-            span_error: 0.0,
-            enclosure: 0.0,
-        };
-        for (row, targets) in successors.iter().enumerate() {
-            let &[(destination, 1.0)] = targets.as_slice() else { continue };
-            let Some(wealth) = ordinary.nodes[row].state.wealth else { continue };
-            work.charge(1)?;
-            let Some((value, _)) = physical.value(physical.destination[destination], wealth.interval())?
-                else { continue };
-            let midpoint = value.midpoint();
-            let error = value.sub(Interval::point(midpoint))?;
-            let width = Interval::point(error.upper.max(-error.lower)).scale(2.0)?.upper;
-            terminal.values[row] = midpoint;
-            terminal.available[row] = true;
-            terminal.enclosure = terminal.enclosure.max(width);
-        }
-        return Ok((terminal, switch.reward, successors));
-    }
-    let after = disposal.at_operating_end.centered();
-    let jumped = calendar_jump(&after, 0, &switch.jump(&successors))?;
-    let enclosure = disposal.at_operating_end.enclosure;
-    Ok((Terminal { values: jumped.values, available: jumped.available, span_error: jumped.span_error, enclosure }, switch.reward, successors))
+    moment_disposal(inputs, &switch, budget, work)?
+        .ok_or_else(|| "Unknown: the disposal's reward moments are not certified".into())
 }
 
 /// One policy band of the ordinary horizon: [start, end) under one
@@ -1766,8 +1379,24 @@ struct OrdinaryMomentCut {
     physical: DisposalMomentCut,
 }
 
+/// The reconciled wealth the release's own row values are stated at: the
+/// hull of the exposure's wealth. The rows carry no wealth coordinate;
+/// decisions read the published moments at their own wealth, and these
+/// values serve the release's reference proposals and diagnostics.
+fn reference_wealth(inputs: &ReleaseInputs<'_>) -> Result<Interval> {
+    inputs.exposure.iter()
+        .map(|(state, _)| state.wealth.map(|wealth| wealth.interval())
+            .ok_or_else(|| "Unknown: the release exposure has no reconciled wealth".to_string()))
+        .try_fold(None::<Interval>, |hull, wealth| {
+            let wealth = wealth?;
+            Ok::<_, String>(Some(hull.map_or(wealth, |hull| hull.hull(wealth))))
+        })?
+        .ok_or_else(|| "invalid release inputs".into())
+}
+
 /// Carry cash moments through consecutive ordinary policies. Convert to
-/// log only for the published time grid and its current wealth coordinates.
+/// log only for the published time grid at the reference wealth; the
+/// moments themselves are published for reads at any wealth.
 fn ordinary_moment_piece(
     inputs: &ReleaseInputs<'_>, funded: &Representatives, reference: &ReferencePolicy,
     start_ns: u64, end_ns: u64, disposal: &Disposal, later: Option<&OrdinaryMomentCut>, tail_budget: f64,
@@ -1802,13 +1431,13 @@ fn ordinary_moment_piece(
     let mut physical = Representatives::default();
     let mut starts = Vec::new();
     reserve_solver_items::<Option<(usize, Interval)>>(work, funded.len())?;
-    let mut minimum = f64::INFINITY;
+    let reference_wealth = reference_wealth(inputs)?;
+    let minimum = reference_wealth.lower;
     for node in &funded.nodes {
         let mut state = node.state;
-        let entry = if let Some(wealth) = state.wealth.take().filter(|_| state.funding_cursor == cursor) {
-            let wealth = wealth.interval();
-            minimum = minimum.min(wealth.lower);
-            Some((physical.add_exposure(state, 1.0, work)?, wealth))
+        state.wealth = None;
+        let entry = if state.funding_cursor == cursor {
+            Some((physical.add_exposure(state, 1.0, work)?, reference_wealth))
         } else {
             None
         };
@@ -1936,7 +1565,13 @@ fn ordinary_moment_piece(
         Ok(duration.mul(fraction)?.max(Interval::point(0.0)))
     }).collect::<Result<Vec<_>>>()?;
     let grid = uniformize_grid(&rows, &terminal_moments, &times, tolerance, inherited, work)?;
+    reserve_solver_items::<MomentNode>(work, node_count)?;
+    reserve_solver_items::<RewardMoments>(work, node_count.checked_mul(physical.len())
+        .ok_or("Unknown: ordinary reward grid too large")?)?;
+    let mut moment_nodes = Vec::with_capacity(node_count);
     for (index, (at, (moments, poisson))) in times.into_iter().zip(grid).enumerate() {
+        let elapsed_seconds = if index == count { seconds } else { seconds * index as f64 / count as f64 };
+        moment_nodes.push(MomentNode { seconds: elapsed_seconds, at, moments: moments.clone(), poisson });
         let mut values = vec![0.0; funded.len()];
         for (value, entry) in values.iter_mut().zip(&starts) {
             let Some((row, wealth)) = *entry else { continue };
@@ -1975,6 +1610,12 @@ fn ordinary_moment_piece(
     if interpolation_error > interpolation_budget {
         return Ok(None);
     }
+    let support_hull = support.iter().copied().reduce(Interval::hull).ok_or("missing ordinary cash support")?;
+    let released = ReleasedMoments {
+        rows: starts.iter().map(|entry| entry.map(|(row, _)| row)).collect(),
+        support: support.clone(), support_hull, required_wealth: capital.clone(),
+        timing_path_cash, timing_mean_cash, departure, flow, nodes: moment_nodes,
+    };
     reserve_solver_items::<(ModelState, usize)>(work, physical.len())?;
     let start = OrdinaryMomentCut {
         rows: physical.nodes.iter().enumerate().map(|(row, node)| (node.state.canonical(), row)).collect(),
@@ -1989,7 +1630,7 @@ fn ordinary_moment_piece(
         },
     };
     Ok(Some((PublishedPiece {
-        start_ns: start_ns, end_ns: end_ns,
+        start_ns: start_ns, end_ns: end_ns, moments: Some(released),
         values: CenteredValues {
             available: starts.iter().map(Option::is_some).collect(),
             nodes, reduction: super::value::ReductionOutcome::Refused(super::value::ReductionRefusal::NotApplicable),
@@ -2040,33 +1681,18 @@ fn ordinary_values(
     inputs: &ReleaseInputs<'_>, representatives: Representatives, bands: Vec<Band>, disposal: &Disposal,
     tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
-    let (mut terminal, _, _) = switch_terminal(inputs, &representatives, disposal, work)?;
     let total = (inputs.operating_end_ns - inputs.now_ns) as f64;
     let mut pieces = Vec::new();
     let mut later = None;
     for band in bands.iter().rev() {
         let share = tail_budget * (band.end_ns - band.start_ns) as f64 / total;
-        let refused = work.refusals();
-        match ordinary_moment_band(inputs, &representatives, band, disposal, later.as_ref(), share, interpolation_budget, work) {
-            Ok(Some((moment_pieces, start))) => {
-                let piece = moment_pieces.last().ok_or("missing ordinary reward piece")?;
-                terminal = Terminal::of_node(&piece.values, piece.values.nodes.len() - 1, piece.enclosure);
-                later = Some(start);
-                pieces.extend(moment_pieces);
-                continue;
-            }
-            Ok(None) => {}
-            Err(_) if work.refused_since(refused) => work.recovered(),
-            Err(reason) if reason.starts_with("Unknown") => {}
-            Err(reason) => return Err(reason),
-        }
-        later = None;
-        let (next, band_pieces) = propagate(
-            &band.rows, &representatives, terminal, band.start_ns, band.end_ns, inputs.funding, inputs.contract,
-            share, Some(interpolation_budget), work,
-        )?;
-        pieces.extend(band_pieces);
-        terminal = next;
+        // The band's value is its physical reward moments or Unknown: no
+        // wealth-coordinate continuation stands in for an uncertified band.
+        let (moment_pieces, start) = ordinary_moment_band(
+            inputs, &representatives, band, disposal, later.as_ref(), share, interpolation_budget, work,
+        )?.ok_or("Unknown: an ordinary band's reward moments are not certified")?;
+        later = Some(start);
+        pieces.extend(moment_pieces);
     }
     Ok(Evaluated { representatives, bands, pieces, weights: std::cell::OnceCell::new() })
 }
@@ -2450,25 +2076,19 @@ fn score_reaction(
         Err(error) if error.starts_with("Unknown") => return Ok(Reaction::Unavailable),
         Err(error) => return Err(error),
     };
-    let Some(row) = evaluated.representatives.index(&successor)
-        .or_else(|| evaluated.representatives.enclosing_index(&successor)) else {
+    // Rows are physical: a reaction's successor is its own row or none.
+    let Some(row) = evaluated.representatives.index(&successor) else {
         return Ok(Reaction::Outside(successor));
     };
     if !values.available[row] {
         return Ok(Reaction::Unavailable);
     }
-    let wealth_residual = match evaluated.representatives.wealth_value_residual(
-        &successor, &values.nodes[node].values, &values.available, values.nodes[node].values[row],
-    )? {
-        Some(residual) => residual,
-        None => return Ok(Reaction::Outside(successor)),
-    };
     // The decision's own Q(a) = j + wᵀV (`decide::score`) on the reaction's
     // one successor: its reward is the staged immediate reward.
     let staged = super::pipeline::Staged { states: vec![(successor, 1.0)], immediate: reward, error: 0.0 };
     let read = ValueRead {
         value: values.nodes[node].values[row], weights: vec![(row, 1.0)],
-        span_error: Interval::point(span_error).add(Interval::point(wealth_residual))?.upper,
+        span_error,
         span,
     };
     match super::decide::score(&staged, read) {
@@ -2801,14 +2421,19 @@ fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn So
     let tick = inputs.economics.tick_atoms;
     // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
     let ErrorBudget { disposal: disposal_budget, tail: tail_budget, interpolation: interpolation_budget } = budget;
+    // Cumulative reward moments (maintainer 12-11): the rows are physical
+    // states; wealth enters only when a read converts the published cash
+    // moments to log utility at its own wealth. A law whose events depend
+    // on wealth has no wealth-free moment generator: Unknown.
+    if !inputs.law.wealth_independent() {
+        return Err("Unknown: the event law depends on wealth; physical reward moments do not apply".into());
+    }
+    reference_wealth(inputs)?;
     let mut representatives = Representatives::default();
-    representatives.reuse_funding_domains = inputs.law.wealth_independent();
-    if inputs.law.wealth_independent() {
-        representatives.add_wealth_exposure(inputs.exposure, interpolation_budget, work)?;
-    } else {
-        for (state, weight) in inputs.exposure {
-            representatives.add_exposure(*state, *weight, work)?;
-        }
+    for (state, weight) in inputs.exposure {
+        let mut physical = *state;
+        physical.wealth = None;
+        representatives.add_exposure(physical, *weight, work)?;
     }
     let mut reference = inputs.reference.clone();
     reference.tick_atoms = tick;
@@ -3035,6 +2660,7 @@ mod tests {
         }
         let terminal = vec![0.0; rows.len()];
         let nodes: Vec<f64> = (0..=10).map(f64::from).collect();
+        use super::super::value::{Segment, interpolation_span_error};
         let values = evaluate(&Segment {
             rows: &rows, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None, nodes: &nodes, budget: 1e-9,
         }, &mut usize::MAX.clone()).unwrap();
@@ -3043,7 +2669,7 @@ mod tests {
         Evaluated {
             representatives,
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
-            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0 }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, moments: None, values, interpolation_error, enclosure: 0.0, reward: EnclosureTerm { moment_errors: None, row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 }, solve_work: 0 }],
             weights: std::cell::OnceCell::new(),
         }
     }
@@ -3150,49 +2776,4 @@ mod tests {
 
 
 
-    /// A Regular Funding settlement exactly at T belongs to the ordinary
-    /// piece ending at T (half-open (start, end]) and only to it: the
-    /// disposal range (T, T_g] leaves it out, so the chained propagation
-    /// charges it once. Row 0 holds one long lot (cash −q·M·f), row 1 none.
-    #[test]
-    fn a_settlement_at_t_is_charged_once_in_the_ordinary_piece() {
-        let contract = crate::control::kernel::joint_fill::tests::test_contract();
-        let rows = chain(4, &[(0, 1, 0.5), (1, 0, 0.5)], &[0.0; 4]);
-        let mut representatives = Representatives::default();
-        let rate = Interval::point(1e-4);
-        for inventory in [1, 0] {
-            let mut state = crate::control::kernel::generator::tests::base();
-            state.core.inventory = inventory;
-            state.wealth = Some(crate::control::kernel::generator::WealthKey::UNIT);
-            representatives.add_exposure(state, 1.0, &mut usize::MAX.clone()).unwrap();
-        }
-        for row in 0..2 {
-            let state = representatives.nodes[row].state;
-            let cash = super::super::release::funding_cash(&state, &contract, rate).unwrap();
-            let funded = super::super::release::funded_calendar_successor(state, 0, cash).unwrap();
-            representatives.add_exposure(funded, 1.0, &mut usize::MAX.clone()).unwrap();
-        }
-        let operating_end_ns = 2_000_000_000;
-        let cutoff_ns = 3_000_000_000;
-        let settlement = FundingSettlement { at_ns: operating_end_ns, window_ns: 0, rate: Interval::point(1e-4), point_rate: 1e-4 };
-        let terminal = || Terminal { values: vec![0.0; 4], available: vec![true; 4], span_error: 0.0, enclosure: 0.0 };
-        let run = |start: u64, end: u64, from: Terminal, funding: &[FundingSettlement]| {
-            propagate(&rows, &representatives, from, start, end, funding, &contract, 1e-9, None, &mut usize::MAX.clone())
-                .unwrap().0
-        };
-        let gap = |terminal: &Terminal| terminal.values[0] - terminal.values[1];
-        // The disposal range (T, T_g] does not apply it.
-        let disposal_with = run(operating_end_ns, cutoff_ns, terminal(), &[settlement]);
-        let disposal_without = run(operating_end_ns, cutoff_ns, terminal(), &[]);
-        assert_eq!(disposal_with.values, disposal_without.values);
-        // The ordinary piece ending at T applies it, once.
-        let ordinary_with = run(0, operating_end_ns, disposal_with.clone(), &[settlement]);
-        let ordinary_without = run(0, operating_end_ns, disposal_without, &[]);
-        let (cash, _) = funding_jump(&states(&representatives), &contract, settlement.rate, 0).unwrap();
-        let charged = gap(&ordinary_with) - gap(&ordinary_without);
-        // e^{sL} shrinks a row gap by e^{−s·(0.5+0.5)} over the 2 s piece.
-        let expected = cash[0].midpoint() * (-2.0_f64).exp();
-        assert!(cash[0].midpoint() != 0.0);
-        assert!((charged - expected).abs() <= 1e-9 + 1e-9 * expected.abs(), "{charged} vs {expected}");
-    }
 }

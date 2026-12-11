@@ -509,10 +509,6 @@ pub(crate) trait ReactivePolicy {
         false
     }
 
-    fn reuse_wealth_domains(&self) -> bool {
-        false
-    }
-
     fn continuation_state(&self, state: ModelState) -> ModelState {
         state
     }
@@ -626,8 +622,6 @@ pub(crate) struct Representatives {
     pub nodes: Vec<Node>,
     by_physical: BTreeMap<PhysicalState, BTreeMap<ValueCoordinate, usize>>,
     anchors: Vec<OrderKey>,
-    pub(crate) reuse_funding_domains: bool,
-    wealth_cell_log_width: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -665,105 +659,8 @@ impl Representatives {
         self.by_physical.get(&physical)?.get(&value).copied()
     }
 
-    pub(crate) fn enclosing_index(&self, state: &ModelState) -> Option<usize> {
-        let (physical, value) = self.coordinates(state);
-        let wealth = value.wealth?.interval();
-        let first = ValueCoordinate { wealth: None, ..value };
-        self.by_physical.get(&physical)?.range(first..)
-            .take_while(|(coordinate, _)| coordinate.funding_cursor == value.funding_cursor)
-            .filter_map(|(coordinate, &row)| Some((coordinate.wealth?.interval(), row)))
-            .filter(|(domain, _)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
-            .min_by(|(a, _), (b, _)| a.width().total_cmp(&b.width()))
-            .map(|(_, row)| row)
-    }
-
-    pub(crate) fn wealth_value_residual(
-        &self, state: &ModelState, values: &[f64], available: &[bool], reference: f64,
-    ) -> Result<Option<f64>> {
-        if values.len() != available.len() {
-            return Err("wealth value and availability vectors have different lengths".into());
-        }
-        let Some(query) = state.wealth.map(|wealth| wealth.interval()) else { return Ok(Some(0.0)) };
-        let (physical, coordinate) = self.coordinates(state);
-        let Some(domains) = self.by_physical.get(&physical) else { return Ok(None) };
-        let first = ValueCoordinate { wealth: None, ..coordinate };
-        let mut residual = 0.0_f64;
-        let mut covered = query.lower;
-        for (&value_coordinate, &row) in domains.range(first..)
-            .take_while(|(value_coordinate, _)| value_coordinate.funding_cursor == coordinate.funding_cursor)
-        {
-            let Some(domain) = value_coordinate.wealth.map(|wealth| wealth.interval()) else { continue };
-            if domain.lower > query.upper { break; }
-            if domain.upper < query.lower { continue; }
-            // A distant cell must not certify a gap in the queried wealth
-            // domain. `covered` is the end of the contiguous union starting
-            // at query.lower, not the largest endpoint seen so far.
-            if domain.lower > covered {
-                return Ok(None);
-            }
-            let Some(&row_available) = available.get(row) else {
-                return Err("wealth availability row is outside the value vector".into());
-            };
-            if !row_available {
-                continue;
-            }
-            let Some(value) = values.get(row) else { return Err("wealth value row is outside the value vector".into()) };
-            let delta = Interval::point(*value).sub(Interval::point(reference))?;
-            residual = residual.max(delta.lower.abs().max(delta.upper.abs()));
-            covered = covered.max(domain.upper.min(query.upper));
-        }
-        if covered < query.upper {
-            return Ok(None);
-        }
-        Ok(Some(residual))
-    }
-
     pub(crate) fn funding_index(&self, state: &ModelState) -> Option<usize> {
-        self.index(state).or_else(|| {
-            if self.reuse_funding_domains { self.enclosing_index(state) } else { None }
-        })
-    }
-
-    fn coalesce_pending_wealth(
-        &mut self, state: &ModelState, expanded: &[bool], work: &mut dyn SolverWork,
-    ) -> Result<Option<usize>> {
-        let Some(width_limit) = self.wealth_cell_log_width else { return Ok(None) };
-        if let Some(index) = self.index(state).or_else(|| self.enclosing_index(state)) {
-            return Ok(Some(index));
-        }
-        let (physical, coordinate) = self.coordinates(state);
-        let Some(wanted) = coordinate.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
-        let Some(domains) = self.by_physical.get(&physical) else { return Ok(None) };
-        let first = ValueCoordinate { wealth: None, ..coordinate };
-        let mut best: Option<(f64, ValueCoordinate, usize, Interval)> = None;
-        for (&candidate, &row) in domains.range(first..)
-            .take_while(|(candidate, _)| candidate.funding_cursor == coordinate.funding_cursor)
-        {
-            work.charge(1)?;
-            if expanded.get(row).copied().unwrap_or(false) { continue; }
-            let Some(current) = candidate.wealth.map(|wealth| wealth.interval()) else { continue };
-            let hull = current.hull(wanted);
-            let log_width = Interval::point(hull.upper).ln_positive()?
-                .sub(Interval::point(hull.lower).ln_positive()?)?.upper;
-            if log_width > width_limit { continue; }
-            if best.as_ref().is_none_or(|(smallest, ..)| log_width < *smallest) {
-                best = Some((log_width, candidate, row, hull));
-            }
-        }
-        let Some((_, old_coordinate, row, hull)) = best else { return Ok(None) };
-        let widened = ValueCoordinate { wealth: Some(WealthKey::new(hull)?), ..old_coordinate };
-        if widened == old_coordinate { return Ok(Some(row)); }
-        if self.by_physical.get(&physical).is_some_and(|domains| domains.contains_key(&widened)) {
-            return Err("pending wealth cell collided with an existing domain".into());
-        }
-        work.reserve_memory(std::mem::size_of::<(ValueCoordinate, usize)>())?;
-        let coordinates = self.by_physical.get_mut(&physical).ok_or("missing physical wealth domains")?;
-        if coordinates.remove(&old_coordinate) != Some(row) {
-            return Err("pending wealth cell index changed during coalescing".into());
-        }
-        coordinates.insert(widened, row);
-        self.nodes[row].state.wealth = widened.wealth;
-        Ok(Some(row))
+        self.index(state)
     }
 
     /// The row of `state`, a new one when it is none yet, admitted against
@@ -827,80 +724,6 @@ impl Representatives {
             return Err("generator exposure weight overflow".into());
         }
         Ok(index)
-    }
-
-    /// Partition release exposure within each physical state and calendar
-    /// phase. A cell carries the entire wealth hull, so closing capital,
-    /// log reward and terminal liabilities must all certify that hull.
-    pub(crate) fn add_wealth_exposure(
-        &mut self, points: &[(ModelState, f64)], log_width: f64, work: &mut dyn SolverWork,
-    ) -> Result<()> {
-        if !(log_width.is_finite() && log_width > 0.0) {
-            return Err("invalid wealth-cell log width".into());
-        }
-        self.wealth_cell_log_width = Some(log_width);
-        let refused = work.refusals();
-        let mut order = Vec::new();
-        let admitted = reserve_solver_items::<usize>(work, points.len())
-            .and_then(|()| order.try_reserve_exact(points.len()).map_err(|_| {
-                crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure order")
-            }));
-        match admitted {
-            Ok(()) => {}
-            Err(_) if work.refused_since(refused) => {
-                work.recovered();
-                return points.iter().try_for_each(|&(state, weight)| self.add_exposure(state, weight, work).map(|_| ()));
-            }
-            Err(error) => return Err(error),
-        }
-        order.extend(0..points.len());
-        order.sort_unstable_by_key(|&index| self.coordinates(&points[index].0));
-        let mut cells = Vec::new();
-        reserve_solver_items::<(ModelState, f64)>(work, points.len())?;
-        cells.try_reserve_exact(points.len()).map_err(|_| {
-            crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure cells")
-        })?;
-        let mut pending: Option<(ModelState, f64)> = None;
-        for index in order {
-            let (state, weight) = points[index];
-            if !(weight.is_finite() && weight > 0.0) {
-                return Err("generator exposure weight must be positive and finite".into());
-            }
-            if let Some((cell, total)) = pending.as_mut() {
-                let (cell_physical, cell_coordinate) = self.coordinates(cell);
-                let (physical, coordinate) = self.coordinates(&state);
-                if physical == cell_physical && coordinate.funding_cursor == cell_coordinate.funding_cursor
-                    && let (Some(a), Some(b)) = (cell.wealth, state.wealth)
-                {
-                    let hull = a.interval().hull(b.interval());
-                    let log_span = Interval::point(hull.upper).ln_positive()?.sub(Interval::point(hull.lower).ln_positive()?)?;
-                    if hull == a.interval() || log_span.upper <= log_width {
-                        cell.wealth = Some(WealthKey::new(hull)?);
-                        *total += weight;
-                        if !total.is_finite() { return Err("generator exposure weight overflow".into()); }
-                        continue;
-                    }
-                }
-            }
-            if let Some((cell, total)) = pending.replace((state, weight)) {
-                cells.push((cell, total));
-            }
-        }
-        if let Some((cell, total)) = pending {
-            cells.push((cell, total));
-        }
-        let mut admitted = Vec::<usize>::new();
-        reserve_solver_items::<usize>(work, cells.len())?;
-        admitted.try_reserve_exact(cells.len()).map_err(|_| {
-            crate::control::inventory::allocation_refused(work, "solver resource exhausted: wealth exposure rows")
-        })?;
-        for (state, weight) in cells {
-            admitted.push(self.admit(&state, work)?);
-            let index = *admitted.last().expect("exposure row registered");
-            self.nodes[index].exposure += weight;
-            if !self.nodes[index].exposure.is_finite() { return Err("generator exposure weight overflow".into()); }
-        }
-        Ok(())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1067,9 +890,6 @@ fn fee_schedule_until(contract: &crate::contracts::Contract, at_ns: u64) -> Resu
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowStatus {
     Built,
-    /// A positive-rate event proves nonpositive successor wealth. The
-    /// finite-valued solver must exclude this row and its predecessors.
-    Ruin,
 
     /// The event law or a successor could not be read; the row is absent
     /// and every value depending on it is unavailable.
@@ -1436,7 +1256,6 @@ fn node_row(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-    expanded: &[bool],
     work: &mut dyn SolverWork,
     events: &mut Vec<PredictedEvent>,
     predicted_at: &mut Option<PhysicalState>,
@@ -1473,7 +1292,6 @@ fn node_row(
         }
     }
     let respond = counting.is_some_and(|counting| counting.tilt_response);
-    let reuse_domains = shared && counting.is_none() && policy.reuse_wealth_domains();
     if respond {
         // The statistic is counted in the tick the law tilted with.
         if let Some(tilt) = law.fill_tilt()
@@ -1611,9 +1429,7 @@ fn node_row(
                 continue;
             }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
-            let existing = representatives.index(&successor.state).or_else(|| {
-                reuse_domains.then(|| representatives.enclosing_index(&successor.state)).flatten()
-            });
+            let existing = representatives.index(&successor.state);
             let refused = work.refusals();
             let target = match (stopped, existing) {
                 (Some(counting), _) => stopped_index(successor.state.counts().0, &counting)?,
@@ -1636,15 +1452,7 @@ fn node_row(
                     continue;
                 }
                 (None, None) => {
-                    let pending = if reuse_domains && !expanded.is_empty() {
-                        representatives.coalesce_pending_wealth(&successor.state, expanded, work)
-                    } else {
-                        Ok(None)
-                    };
-                    match pending.and_then(|pending| match pending {
-                        Some(target) => Ok(target),
-                        None => representatives.register(&successor.state, Some((work, true))),
-                    }) {
+                    match representatives.register(&successor.state, Some((work, true))) {
                         Ok(target) => target,
                         Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
                             work.recovered();
@@ -1700,7 +1508,7 @@ fn node_row(
         && counting.is_none() && !retain_rewards
     {
         let refused = work.refusals();
-        match restore_frontier(&mut row, index, representatives, policy, reuse_domains, work) {
+        match restore_frontier(&mut row, index, representatives, policy, work) {
             Ok(()) => {}
             Err(_) if work.refused_since(refused) => work.recovered(),
             Err(error) => return Err(error),
@@ -1714,14 +1522,9 @@ fn node_row(
 /// incomplete set stays on the frontier, with no renormalization.
 fn restore_frontier(
     row: &mut NodeRow, source: usize, representatives: &Representatives,
-    policy: &dyn ReactivePolicy, reuse_domains: bool, work: &mut dyn SolverWork,
+    policy: &dyn ReactivePolicy, work: &mut dyn SolverWork,
 ) -> Result<()> {
-    let destination = |mark: &FrontierMark| {
-        let target = policy.continuation_state(mark.target);
-        representatives.index(&target).or_else(|| {
-            reuse_domains.then(|| representatives.enclosing_index(&target)).flatten()
-        })
-    };
+    let destination = |mark: &FrontierMark| representatives.index(&policy.continuation_state(mark.target));
     work.charge(row.frontier.len())?;
     let mut additions = 0usize;
     let mut reward = row.reward;
@@ -1820,19 +1623,6 @@ fn build_rows_inner(
     }
     let mut built = Vec::with_capacity(seeds);
     built.resize_with(seeds, || Err(RowStatus::Unbuilt));
-    let coalesce_wealth = counting.is_none() && law.wealth_independent()
-        && policy.reuse_wealth_domains() && representatives.wealth_cell_log_width.is_some();
-    let mut expanded = Vec::new();
-    if coalesce_wealth {
-        reserve_solver_items::<bool>(work, seeds)?;
-        expanded.try_reserve_exact(seeds).map_err(|_| {
-            crate::control::inventory::allocation_refused(work, "solver resource exhausted: expanded row marks")
-        })?;
-        // Rows already present may back CSR generators from earlier policy
-        // builds on this shared representation. Only rows appended during
-        // this invocation are eligible for cell widening.
-        expanded.resize(seeds, true);
-    }
     let mut events = Vec::new();
     let mut predicted_at = None;
     let mut physical_marks = Vec::new();
@@ -1887,26 +1677,9 @@ fn build_rows_inner(
             built.resize_with(batch_end, || Err(RowStatus::Unbuilt));
         }
         let index = order.get(next - batch_start).copied().unwrap_or(next);
-        if coalesce_wealth && expanded.len() < representatives.len() {
-            let additional = representatives.len() - expanded.len();
-            let refused = work.refusals();
-            let growth = reserve_solver_items::<bool>(work, additional)
-                .and_then(|()| expanded.try_reserve_exact(additional).map_err(|_| {
-                    crate::control::inventory::allocation_refused(work, "solver resource exhausted: expanded row marks")
-                }));
-            match growth {
-                Ok(()) => expanded.resize(representatives.len(), false),
-                Err(_) if work.refused_since(refused) => {
-                    work.recovered();
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if coalesce_wealth { expanded[index] = true; }
         let refused = work.refusals();
         let state = representatives.nodes[index].state;
-        let row = match node_row(representatives, index, &state, law, policy, economics, counting, &expanded, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot, retain_rewards) {
+        let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot, retain_rewards) {
             // The economic-price proxy of one intermediate mark is not the
             // venue's settlement: a nonpositive proxy wealth does not
             // certify account ruin (ruin is certified only by the covered
@@ -2077,56 +1850,6 @@ impl JointRows {
             return Err("Unknown: incomplete physical reward projection".into());
         }
         self.reward_rows.as_deref().ok_or_else(|| "generator has no marked monetary rows".into())
-    }
-
-    /// Certify the continuation on a funding-free disposal strip where the
-    /// only exits of the truncated row end economic exposure. Until exit,
-    /// the row earns its reward rate. At cutoff its remaining liability is
-    /// the separately certified closeout. The absorbing projection replaces
-    /// this continuation by its enclosure and keeps the frontier marks.
-    pub(crate) fn certify_final_exit_frontier(
-        &mut self, closeout: Interval, duration: Interval, policy: &dyn ReactivePolicy,
-        representatives: &Representatives,
-    ) -> Result<()> {
-        closeout.validate()?;
-        duration.validate()?;
-        if duration.lower < 0.0 || !duration.upper.is_finite() {
-            return Ok(());
-        }
-        let Some((row, marks)) = &self.frontier else { return Ok(()) };
-        let row = *row;
-        if self.price_increment.is_some() || self.tilt_response.is_some() || !self.frontier_complete
-            || marks.iter().any(|mark| !policy.wealth_is_final(&mark.target.core))
-            || self.column[self.row_start[row]..self.row_start[row + 1]].iter().any(|&target| {
-                representatives.nodes.get(target).is_none_or(|node| !policy.wealth_is_final(&node.state.core))
-            })
-        {
-            return Ok(());
-        }
-        let reward_rate = marks.iter().try_fold(self.reward[row], |rate, mark| {
-            rate.add(mark.log_reward.scale(mark.rate)?)
-        })?;
-        reward_rate.validate()?;
-        let edges = self.row_start[row]..self.row_start[row + 1];
-        // Non-CSR marks all leave the source here: the source has a
-        // closeout liability, while each omitted destination is final.
-        let exit = self.rate[edges].iter().copied().chain(marks.iter().map(|mark| mark.rate))
-            .try_fold(Interval::point(0.0), |sum, rate| sum.add(Interval::point(rate)))?;
-        let elapsed = Interval::new(0.0, duration.upper)?;
-        let log_survival = Interval::point(0.0).sub(elapsed.mul(exit)?)?;
-        let survival = log_survival.exp()?.clamp(0.0, 1.0)?;
-        // Integrate survival while the liability remains open. The
-        // expected time in the source is at most both t and 1 / λ.
-        let holding = if exit.lower > 0.0 {
-            let reciprocal = Interval::point(1.0).div_positive(Interval::point(exit.lower))
-                .map_or(duration.upper, |bound| bound.upper);
-            Interval::new(0.0, duration.upper.min(reciprocal))?
-        } else {
-            elapsed
-        };
-        let value = survival.mul(closeout)?.add(holding.mul(reward_rate)?)?;
-        self.final_exit_certificate = Some((row, value));
-        Ok(())
     }
 
     /// Apply the absorbing boundary on the solver's copy of the CSR.

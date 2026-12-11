@@ -5,7 +5,7 @@
 
 use crate::{Result, control::interval::Interval};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RewardMoments {
     pub mean: Interval,
     pub second: Interval,
@@ -283,7 +283,7 @@ fn poisson_weight(tails: &super::PoissonTails, step: u64) -> Result<Interval> {
 
 /// Absolute error attributable to truncating Poisson terms. Model input
 /// intervals and outward arithmetic remain present in the full moments.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PoissonMomentError {
     mean: f64,
     second: f64,

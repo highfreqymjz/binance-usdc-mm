@@ -80,4 +80,9 @@ pub mod reward;
 pub mod select;
 pub mod snapshot;
 pub mod terminal;
+// The centered log-value solver and its fast–slow (Schur) reduction no
+// longer carry production values: releases publish physical cumulative
+// cash moments (`value::reward_moments`) read at each decision's wealth.
+// Kept for their owner (AGENTS: deletion by the file's owner) and tests.
+#[allow(dead_code, reason = "centered log-value solver superseded by physical reward moments")]
 pub mod value;

@@ -1612,7 +1612,7 @@ mod tests {
             rows_by_state: (0..n).collect(),
             exposure_ended: None,
             pieces: vec![ReleasedPiece {
-                start_ns: 0, end_ns: END_NS, available: vec![true; n],
+                start_ns: 0, end_ns: END_NS, available: vec![true; n], moments: None,
                 ruin_at_end: Vec::new(),
                 ruin_before_end: Vec::new(),
                 nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0,

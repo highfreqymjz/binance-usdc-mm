@@ -25,7 +25,6 @@ use super::kernel::generator::{
     ModelState, Observable, ReactivePolicy, Representatives,
 };
 use super::kernel::joint_fill::{Change, CommandKind, PendingCommand, RequestedOrder};
-use super::value::CalendarJump;
 use crate::Result;
 use crate::joint::control::OrderKey;
 
@@ -92,10 +91,6 @@ impl DisposalPolicy<'_> {
 impl ReactivePolicy for DisposalPolicy<'_> {
     fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
         super::terminal::wealth_is_final(state)
-    }
-
-    fn reuse_wealth_domains(&self) -> bool {
-        true
     }
 
     fn continuation_state(&self, state: ModelState) -> ModelState {
@@ -192,8 +187,6 @@ pub(crate) struct Switch {
     /// Per ordinary row: the disposal state its reaction reaches, if it
     /// enters the strip.
     points: Vec<Option<ModelState>>,
-    /// Per ordinary row: the switch's immediate log-wealth increment.
-    pub reward: Vec<Interval>,
 }
 
 impl Switch {
@@ -201,20 +194,15 @@ impl Switch {
         ordinary: &Representatives, policy: &dyn ReactivePolicy,
         funding_cursor: usize, work: &mut dyn SolverWork,
     ) -> Result<Self> {
-        reserve_solver_items::<(Option<ModelState>, Interval)>(work, ordinary.len())?;
+        reserve_solver_items::<Option<ModelState>>(work, ordinary.len())?;
         let mut points = Vec::with_capacity(ordinary.len());
-        let mut reward = Vec::with_capacity(ordinary.len());
         for node in &ordinary.nodes {
             work.charge(1)?;
+            // Physical rows (no wealth coordinate) switch as they are: the
+            // disposal's cash moments carry wealth-free continuations.
             let state = node.state;
-            if state.wealth.is_none() {
-                points.push(None);
-                reward.push(Interval::point(0.0));
-                continue;
-            }
             if state.funding_cursor != funding_cursor {
                 points.push(None);
-                reward.push(Interval::point(0.0));
                 continue;
             }
             let mut next = state;
@@ -222,24 +210,15 @@ impl Switch {
                 next.core.apply_change([0; 2], change)?;
             }
             points.push(Some(policy.continuation_state(next.without_transient())));
-            reward.push(Interval::point(0.0));
         }
-        Ok(Self { points, reward })
+        Ok(Self { points })
     }
 
     /// Register the switched states as conditional exposure of the
     /// disposal rows. With a wealth-independent law, group switched
     /// points on the same physical state and calendar phase within the
     /// supplied logarithmic width.
-    pub(crate) fn add_points(
-        &self, disposal: &mut Representatives, log_width: Option<f64>, work: &mut dyn SolverWork,
-    ) -> Result<()> {
-        if let Some(log_width) = log_width {
-            let count = self.points.iter().flatten().count();
-            reserve_solver_items::<(ModelState, f64)>(work, count)?;
-            let points: Vec<_> = self.points.iter().flatten().map(|&state| (state, 1.0)).collect();
-            return disposal.add_wealth_exposure(&points, log_width, work);
-        }
+    pub(crate) fn add_points(&self, disposal: &mut Representatives, work: &mut dyn SolverWork) -> Result<()> {
         for state in self.points.iter().flatten() {
             disposal.add_exposure(*state, 1.0, work)?;
         }
@@ -252,16 +231,13 @@ impl Switch {
     pub(crate) fn successors(&self, disposal: &Representatives) -> Result<Vec<Vec<(usize, f64)>>> {
         self.points.iter().map(|state| match state {
             None => Ok(Vec::new()),
-            Some(state) => match disposal.index(state).or_else(|| disposal.enclosing_index(state)) {
+            Some(state) => match disposal.index(state) {
                 Some(row) => Ok(vec![(row, 1.0)]),
                 None => Err("switched point has no disposal row".into()),
             },
         }).collect()
     }
 
-    pub(crate) fn jump<'a>(&'a self, successors: &'a [Vec<(usize, f64)>]) -> CalendarJump<'a> {
-        CalendarJump { reward: &self.reward, successors }
-    }
 }
 
 /// Regular Funding cash −u·q·M·f at a canonical state.
@@ -312,24 +288,6 @@ pub(crate) fn physical_funding_successor(
     }
     let cash = funding_cash(&state, contract, rate)?;
     Ok((calendar_successor(state, ordinal)?, cash))
-}
-
-/// The Funding jump over canonical rows: each row's state receives its
-/// Funding cash; a wealth state moves to the row of its funded successor
-/// (wealth advanced, cursor past `ordinal`). A row without wealth or holding inventory without a
-/// Mark, outside this boundary, or whose funded successor is no row is
-/// unavailable (an infinite reward, no successor).
-#[cfg(test)]
-pub(crate) fn funding_jump(
-    states: &[ModelState], contract: &crate::contracts::Contract, rate: Interval,
-    ordinal: usize,
-) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let exact: std::collections::BTreeMap<_, _> = states.iter().enumerate()
-        .filter(|(_, state)| state.wealth.is_some())
-        .map(|(row, state)| (state.canonical(), row)).collect();
-    funding_jump_rows(states.iter().copied(), contract, rate, ordinal, |successor| {
-        exact.get(&successor.canonical()).copied()
-    })
 }
 
 pub(crate) fn funding_jump_for_representatives(
