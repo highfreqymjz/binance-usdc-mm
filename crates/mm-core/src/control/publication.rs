@@ -964,7 +964,9 @@ impl ReverseDependencies {
     fn closed(&self, rows: &JointRows, available: &[bool], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
         let n = rows.len();
         work.reserve_memory(n.saturating_mul(std::mem::size_of::<usize>() + std::mem::size_of::<bool>()))?;
-        let mut out: Vec<bool> = (0..n).map(|i| available[i] && rows.status[i] == RowStatus::Built).collect();
+        let mut out: Vec<bool> = (0..n).map(|i| {
+            available[i] && (rows.status[i] == RowStatus::Built || rows.boundary_value[i].is_some())
+        }).collect();
         let mut missing = Vec::with_capacity(n);
         missing.extend((0..n).filter(|&i| !out[i]));
         while let Some(j) = missing.pop() {
