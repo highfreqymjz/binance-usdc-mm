@@ -838,26 +838,26 @@ impl ReleasedReader<'_> {
         let Some(wealth) = key.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
         let physical = |row: usize| (self.table.rows[row].core, self.table.rows[row].phase);
         let wanted = (key.core, key.phase);
+        // The rows of one physical state are contiguous in the index and
+        // ascend in wealth (`ModelState` order: core, phase, wealth,
+        // cursor; positive binary64 bits order as numbers): the bracket is
+        // found by binary search, then the nearest available node of the
+        // same calendar cursor on each side.
         let index = &self.table.rows_by_state;
         let start = index.partition_point(|&row| physical(row) < wanted);
-        let mut below: Option<(usize, f64)> = None;
-        let mut above: Option<(usize, f64)> = None;
-        for &row in index[start..].iter().take_while(|&&row| physical(row) == wanted) {
+        let end = start + index[start..].partition_point(|&row| physical(row) == wanted);
+        let group = &index[start..end];
+        let node_at = |row: usize| {
             let state = &self.table.rows[row];
-            if !self.piece.available[row] || state.funding_cursor != key.funding_cursor {
-                continue;
-            }
-            let Some(node) = state.wealth.map(|wealth| wealth.interval()) else { continue };
-            if node.lower != node.upper {
-                continue;
-            }
-            if node.lower <= wealth.lower && below.is_none_or(|(_, at)| node.lower > at) {
-                below = Some((row, node.lower));
-            }
-            if node.lower >= wealth.upper && above.is_none_or(|(_, at)| node.lower < at) {
-                above = Some((row, node.lower));
-            }
-        }
+            let node = state.wealth?.interval();
+            (self.piece.available[row] && state.funding_cursor == key.funding_cursor && node.lower == node.upper)
+                .then_some(node.lower)
+        };
+        let bits = |row: usize| self.table.rows[row].wealth.map(|wealth| wealth.interval().lower.to_bits());
+        let split = group.partition_point(|&row| bits(row).is_none_or(|at| at < wealth.upper.to_bits()));
+        let above = group[split..].iter().find_map(|&row| node_at(row).map(|at| (row, at)));
+        let floor = group.partition_point(|&row| bits(row).is_none_or(|at| at <= wealth.lower.to_bits()));
+        let below = group[..floor].iter().rev().find_map(|&row| node_at(row).map(|at| (row, at)));
         let (Some((left, wl)), Some((right, wr))) = (below, above) else { return Ok(None) };
         let weight = if wr > wl { (wealth.midpoint() - wl) / (wr - wl) } else { 0.0 };
         if !(weight.is_finite() && (0.0..=1.0).contains(&weight)) {
