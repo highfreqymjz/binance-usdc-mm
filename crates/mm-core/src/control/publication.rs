@@ -1189,7 +1189,7 @@ fn operating_cutoff_switch(
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let switch = operating_cutoff_switch(inputs, ordinary, work)?;
     let mut representatives = Representatives::default();
-    switch.add_points(&mut representatives, work)?;
+    switch.add_points(&mut representatives, inputs.law.wealth_independent().then_some(budget), work)?;
     let mut rows = loop {
         let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
         admit_funding_successors(&mut representatives, inputs.contract, inputs.funding, inputs.operating_end_ns, inputs.cutoff_ns, work)?;

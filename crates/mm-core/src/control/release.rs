@@ -228,22 +228,31 @@ impl Switch {
     }
 
     /// Register the switched states as conditional exposure of the
-    /// disposal rows (weight one each; any positive weight gives the same
-    /// rows).
-    pub(crate) fn add_points(&self, disposal: &mut Representatives, work: &mut dyn SolverWork) -> Result<()> {
+    /// disposal rows. With a wealth-independent law, group switched
+    /// points on the same physical state and calendar phase within the
+    /// supplied logarithmic width.
+    pub(crate) fn add_points(
+        &self, disposal: &mut Representatives, log_width: Option<f64>, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        if let Some(log_width) = log_width {
+            let count = self.points.iter().flatten().count();
+            reserve_solver_items::<(ModelState, f64)>(work, count)?;
+            let points: Vec<_> = self.points.iter().flatten().map(|&state| (state, 1.0)).collect();
+            return disposal.add_wealth_exposure(&points, log_width, work);
+        }
         for state in self.points.iter().flatten() {
             disposal.add_exposure(*state, 1.0, work)?;
         }
         Ok(())
     }
 
-    /// Per ordinary row: its successor law over disposal rows (the one row
-    /// of the state its reaction reaches; none for a row that does not
-    /// enter the strip).
+    /// Per ordinary row: its successor law over disposal rows. A wealth
+    /// cell must cover the whole switched interval. Rows outside the
+    /// disposal strip have no successor.
     pub(crate) fn successors(&self, disposal: &Representatives) -> Result<Vec<Vec<(usize, f64)>>> {
         self.points.iter().map(|state| match state {
             None => Ok(Vec::new()),
-            Some(state) => match disposal.index(state) {
+            Some(state) => match disposal.index(state).or_else(|| disposal.enclosing_index(state)) {
                 Some(row) => Ok(vec![(row, 1.0)]),
                 None => Err("switched point has no disposal row".into()),
             },
