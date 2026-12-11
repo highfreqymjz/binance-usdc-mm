@@ -162,10 +162,15 @@ pub struct WalCommit {
 }
 
 /// Measurements retained from a completed canonical value solve.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseMetrics {
+    /// Rows of the final published release (physical state × calendar
+    /// cursor × wealth node).
     pub canonical_states: usize,
-    pub wealth_intervals: usize,
+    /// Distinct physical states × calendar cursors among them.
+    pub physical_states: usize,
+    /// Rows that carry a wealth node (`Representatives::counts`).
+    pub wealth_nodes: usize,
     pub generator_nonzeros: usize,
     pub representation_bytes: u64,
     pub table_bytes: u64,
@@ -181,7 +186,8 @@ pub struct ReleaseSolve {
     pub(crate) level_law_atoms: usize,
     /// Canonical generator size of the final published release.
     pub(crate) canonical_states: usize,
-    pub(crate) wealth_intervals: usize,
+    pub(crate) physical_states: usize,
+    pub(crate) wealth_nodes: usize,
     pub(crate) generator_nonzeros: usize,
     pub(crate) representation_bytes: u64,
     pub(crate) table_bytes: u64,
@@ -192,7 +198,8 @@ impl ReleaseSolve {
     pub fn metrics(&self) -> ReleaseMetrics {
         ReleaseMetrics {
             canonical_states: self.canonical_states,
-            wealth_intervals: self.wealth_intervals,
+            physical_states: self.physical_states,
+            wealth_nodes: self.wealth_nodes,
             generator_nonzeros: self.generator_nonzeros,
             representation_bytes: self.representation_bytes,
             table_bytes: self.table_bytes,
@@ -3260,8 +3267,7 @@ impl State {
         let (table, _, _, published) = solve(&partition, true, work)?;
         let level_law_atoms = level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let canonical_states = published.representatives.nodes.len();
-        let wealth_intervals = published.representatives.nodes.iter()
-            .filter_map(|node| node.state.wealth).collect::<std::collections::BTreeSet<_>>().len();
+        let (physical_states, wealth_nodes) = published.representatives.counts();
         let generator_nonzeros = published.bands.iter().map(|band| band.rows.column.len())
             .fold(0usize, usize::saturating_add);
         let generator_bytes = published.bands.iter().map(|band| band.rows.heap_bytes())
@@ -3270,7 +3276,7 @@ impl State {
         let table_bytes = table.heap_bytes();
         let currently_covered_states = table.covered_rows_at(now_ns);
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
-            level_law_atoms, canonical_states, wealth_intervals, generator_nonzeros,
+            level_law_atoms, canonical_states, physical_states, wealth_nodes, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
         }, refresh))
     }
@@ -4089,6 +4095,7 @@ impl State {
         if self.current_mark_until_ns(model, now_ns).is_none() {
             return Err("canonical Mark outside source or receive freshness".into());
         }
+        let mark = self.current_official_mark().ok_or("canonical Mark outside source or receive freshness")?;
         let support = &model.support;
         let touch = self.external_touch()?;
         for touch in [&touch, &self.external_touch_certain(&[])?] {
