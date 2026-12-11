@@ -1341,6 +1341,30 @@ pub(crate) fn build_rows(
 }
 
 impl JointRows {
+    /// Heap retained by the sparse value generator, including row metadata
+    /// and optional price and tilt couplings.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        use crate::control::inventory::vec_heap;
+        let mut bytes = vec_heap(&self.row_start)
+            .saturating_add(vec_heap(&self.column)).saturating_add(vec_heap(&self.rate))
+            .saturating_add(vec_heap(&self.diagonal)).saturating_add(vec_heap(&self.reward))
+            .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
+            .saturating_add(vec_heap(&self.stopped));
+        if let Some(coupling) = &self.price_increment {
+            bytes = bytes.saturating_add(vec_heap(&coupling.row_start)).saturating_add(vec_heap(&coupling.column))
+                .saturating_add(vec_heap(&coupling.value)).saturating_add(vec_heap(&coupling.diagonal));
+        }
+        if let Some(response) = &self.tilt_response {
+            for side in response {
+                for coupling in [&side.rate, &side.increment] {
+                    bytes = bytes.saturating_add(vec_heap(&coupling.row_start)).saturating_add(vec_heap(&coupling.column))
+                        .saturating_add(vec_heap(&coupling.value)).saturating_add(vec_heap(&coupling.diagonal));
+                }
+            }
+        }
+        bytes
+    }
+
     /// Rows from CSR off-diagonal rates and scored rewards: the diagonal is
     /// minus each row's departure (rows sum to zero), every row is built,
     /// no components, price increment or stopped rows. The generator

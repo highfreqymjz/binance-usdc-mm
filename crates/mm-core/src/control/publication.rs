@@ -581,6 +581,11 @@ impl ReleasedTable {
         bytes
     }
 
+    pub(crate) fn covered_rows_at(&self, at_ns: u64) -> usize {
+        self.pieces.iter().find(|piece| piece.start_ns <= at_ns && at_ns < piece.end_ns)
+            .map_or(0, |piece| piece.available.iter().filter(|available| **available).count())
+    }
+
     /// Every available row of the release at `at_ns` with its class and
     /// value (the piece's node or the linear interpolant between its nodes,
     /// as decisions read it; centered USDC, comparable within one call)
@@ -935,8 +940,7 @@ impl ReverseDependencies {
         let n = rows.len();
         let edges = rows.column.len();
         let cells = n.saturating_mul(2).saturating_add(1).saturating_add(edges);
-        work.reserve(cells.saturating_mul(std::mem::size_of::<usize>()))?;
-        work.charge(n.saturating_add(edges.saturating_mul(2)))?;
+        work.reserve_memory(cells.saturating_mul(std::mem::size_of::<usize>()))?;
 
         let mut start = vec![0; n + 1];
         for &j in &rows.column {
@@ -966,7 +970,6 @@ impl ReverseDependencies {
         missing.extend((0..n).filter(|&i| !out[i]));
         while let Some(j) = missing.pop() {
             let parents = &self.predecessors[self.start[j]..self.start[j + 1]];
-            work.charge(parents.len())?;
             for &i in parents {
                 if out[i] {
                     out[i] = false;

@@ -883,14 +883,15 @@ impl AsyncDispatch {
             if !engine.state().safety_sendable(id, before) {
                 return Err(WRITE_NOT_COVERED.into());
             }
-            attempt_sequence = Some(engine.stage_cancel_attempt(id, before, options.accounting_time)?);
-            None
+            let sequence = engine.stage_cancel_attempt(id, before, options.accounting_time)?;
+            attempt_sequence = Some(sequence);
+            Some(sequence)
         } else {
             engine.take_command(id, before, options.accounting_time)?;
             None
         };
-        // Risk-increasing workers start paused and remain paused until
-        // the reactor receives durable acknowledgement and revalidates.
+        // Writes start paused until their Attempt record is durable and the
+        // reactor revalidates, including protective/economic cancels.
         let revalidated: Result<()> = (|| {
             let after = clock.now_ns()?;
             if after < before || after.saturating_sub(before) > options.maximum_admission_ns {

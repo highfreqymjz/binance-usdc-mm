@@ -189,18 +189,6 @@ pub struct ReleaseSolve {
 }
 
 impl ReleaseSolve {
-    /// `level_law_atoms`, for the run log.
-    pub fn level_law_atoms(&self) -> usize {
-        self.level_law_atoms
-    }
-
-    pub fn canonical_states(&self) -> usize { self.canonical_states }
-    pub fn wealth_intervals(&self) -> usize { self.wealth_intervals }
-    pub fn generator_nonzeros(&self) -> usize { self.generator_nonzeros }
-    pub fn representation_bytes(&self) -> u64 { self.representation_bytes }
-    pub fn table_bytes(&self) -> u64 { self.table_bytes }
-    pub fn currently_covered_states(&self) -> usize { self.currently_covered_states }
-
     pub fn metrics(&self) -> ReleaseMetrics {
         ReleaseMetrics {
             canonical_states: self.canonical_states,
@@ -3286,11 +3274,11 @@ impl State {
             .filter_map(|node| node.state.wealth).collect::<std::collections::BTreeSet<_>>().len();
         let generator_nonzeros = published.bands.iter().map(|band| band.rows.column.len())
             .fold(0usize, usize::saturating_add);
-        let representation_bytes = published.representatives.heap_bytes();
+        let generator_bytes = published.bands.iter().map(|band| band.rows.heap_bytes())
+            .fold(0u64, u64::saturating_add);
+        let representation_bytes = published.representatives.heap_bytes().saturating_add(generator_bytes);
         let table_bytes = table.heap_bytes();
-        let currently_covered_states = table.pieces.iter()
-            .find(|piece| piece.start_ns <= now_ns && now_ns < piece.end_ns)
-            .map_or(0, |piece| piece.available.iter().filter(|available| **available).count());
+        let currently_covered_states = table.covered_rows_at(now_ns);
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
             level_law_atoms, canonical_states, wealth_intervals, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
