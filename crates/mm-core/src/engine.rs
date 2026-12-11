@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 215;
+pub const STATE_VERSION: u32 = 216;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -1597,6 +1597,12 @@ pub struct State {
     pub reduce_halts: BTreeSet<String>,
     /// Position, receipt time and action of the most recent disputed reduction.
     last_reduce_refusal: Option<(i64, u64, Action)>,
+    /// The control basis whose release decided an exit boundary
+    /// (`RELEASE_EXIT_HALT`). The halt clears once flat, but that basis may
+    /// not reopen risk: only a new publication can, so a release that ran
+    /// out of resources at a state cannot cycle open → forced exit → open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_basis_sha256: Option<String>,
     /// The condition chain of the model being valued, built once per frozen
     /// market law and exposure and read by every release and decision
     /// (`ConditionCache`). Derived, not state: never journaled.
@@ -2196,6 +2202,7 @@ impl State {
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
             last_reduce_refusal: None,
+            exit_basis_sha256: None,
             condition_cache: Arc::default(),
         })
     }
@@ -5153,6 +5160,11 @@ impl State {
                 return Err("an exit decision carries an economic plan".into());
             }
         }
+        if record.certificate.as_ref().is_some_and(|certificate| certificate.risk_increasing)
+            && self.exit_basis_sha256.as_deref() == Some(record.decision.basis_sha256.as_str())
+        {
+            return Err("Unknown: the release that decided an exit may not reopen risk; a new publication is required".into());
+        }
         match &record.certificate {
             Some(certificate) => {
                 let Choice::Candidate(index) = record.decision.choice else {
@@ -5249,6 +5261,7 @@ impl State {
             }
         }
         if record.decision.exit_boundary {
+            self.exit_basis_sha256 = Some(record.decision.basis_sha256.clone());
             self.halted.insert(RELEASE_EXIT_HALT.into());
             self.health = None;
             self.safety.health = None;
