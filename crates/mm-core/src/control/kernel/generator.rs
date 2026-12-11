@@ -888,15 +888,16 @@ struct Successor {
     x_increment: f64,
 }
 
-/// Apply one mark from a representative: its changes in order, then the
-/// policy's reaction if the Trader observes the event.
-fn apply_mark(
+/// Apply the wealth-independent part of the mark and the frozen reaction.
+/// The reaction's capital requirement is certified against closing wealth
+/// before this successor can be used by a value row.
+fn physical_successor(
     from: &ModelState,
     mark: &JointMark,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-) -> Result<Successor> {
+) -> Result<(Successor, bool)> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
     let mut cash = Interval::point(0.0);
@@ -991,13 +992,24 @@ fn apply_mark(
     };
     let next = canonical_generations(next, &identity_anchors(counting));
     let mut state = ModelState::normalized_counts(next, phase, counts);
-    state.wealth = from.wealth;
     state.funding_cursor = from.funding_cursor;
-    state.advance_wealth(reward.profit)?;
-    if let Some(wealth) = state.wealth.filter(|_| opens_order) {
-        require_reaction_capital(&state.core, wealth, economics)?;
+    Ok((Successor { state, reward, x_increment }, opens_order))
+}
+
+fn apply_mark(
+    from: &ModelState,
+    mark: &JointMark,
+    policy: &dyn ReactivePolicy,
+    economics: &RowEconomics<'_>,
+    counting: Option<Counting>,
+) -> Result<Successor> {
+    let (mut successor, opens_order) = physical_successor(from, mark, policy, economics, counting)?;
+    successor.state.wealth = from.wealth;
+    successor.state.advance_wealth(successor.reward.profit)?;
+    if let Some(wealth) = successor.state.wealth.filter(|_| opens_order) {
+        require_reaction_capital(&successor.state.core, wealth, economics)?;
     }
-    Ok(Successor { state, reward, x_increment })
+    Ok(successor)
 }
 
 /// Certify the modeled margin and fee obligations against the closing
