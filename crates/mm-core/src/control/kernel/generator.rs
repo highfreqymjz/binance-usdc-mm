@@ -1318,23 +1318,42 @@ pub(crate) fn build_rows(
     if representatives.anchors != identity_anchors(counting) {
         return Err("generator rows are built with the anchors of their representation".into());
     }
-    let mut built: Vec<std::result::Result<NodeRow, RowStatus>> = Vec::new();
+    let seeds = representatives.nodes.len();
+    reserve_solver_items::<usize>(work, seeds)?;
+    reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, seeds)?;
+    let mut order: Vec<_> = (0..seeds).collect();
+    // Work on the largest declared exposure first. Preserve stable row
+    // indices for incoming edges, Funding successors and publication.
+    if counting.is_none() {
+        order.sort_unstable_by(|&a, &b| {
+        representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
+            .then_with(|| a.cmp(&b))
+        });
+    }
+    let mut built = Vec::with_capacity(seeds);
+    built.resize_with(seeds, || Err(RowStatus::Unbuilt));
     let mut events = Vec::new();
     let mut predicted_at = None;
     let mut physical_marks = Vec::new();
     let mut scratch = crate::control::forecast::TiltScratch::default();
     let mut next = 0;
     while next < representatives.nodes.len() {
+        let index = order.get(next).copied().unwrap_or(next);
         let refused = work.refusals();
-        let state = representatives.nodes[next].state;
-        match node_row(representatives, next, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch) {
-            Ok(row) => built.push(Ok(row)),
+        let state = representatives.nodes[index].state;
+        let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch) {
+            Ok(row) => Ok(row),
             Err(_) if work.refused_since(refused) => {
                 work.recovered();
                 break;
             }
-            Err(error) if unknown(&error) => built.push(Err(RowStatus::Missing(error))),
+            Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
             Err(error) => return Err(error),
+        };
+        if index < seeds {
+            built[index] = row;
+        } else {
+            built.push(row);
         }
         next += 1;
     }
