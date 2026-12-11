@@ -4,7 +4,7 @@
 //! changed in the real order of a mark's changes; and the economic pricing
 //! of those changes (X moves of the held position, Maker executions at the
 //! venue fee, the authorized protective reduction, capital time). The
-//! generator (`generator`) applies them per integration point; no event
+//! generator (`generator`) applies them per canonical state; no event
 //! tree or path is expanded here.
 use crate::Result;
 use crate::contracts::Contract;
@@ -13,12 +13,13 @@ use crate::control::{
     interval::Interval,
     reward::{
         CAPITAL_SECONDS, EconomicPrice, MakerFee, ValueVector, capital_money_seconds, economic_execution,
-        economic_margin_atoms, economic_opening_order_reserve_atoms, economic_quote_change,
+        economic_margin_atoms, economic_opening_order_reserve_atoms,
         execution_cash,
     },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Order {
     pub key: OrderKey,
     pub price_ticks: i64,
@@ -26,7 +27,8 @@ pub(crate) struct Order {
     pub remaining: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct State {
     /// Index of the full public conditioning state, including the book and
     /// Hawkes memory. Interning may share only identical conditional laws.
@@ -90,7 +92,8 @@ pub(crate) struct State {
 }
 
 /// A displayed level behind the best: its price and external whole lots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct OwnLevel {
     pub price_ticks: i64,
     pub lots: u64,
@@ -101,7 +104,8 @@ pub(crate) struct OwnLevel {
 /// netted from the requested size of an Amend in flight (`netted[0]`) or
 /// held (`netted[1]`) for the order — physical, but not yet known to the
 /// Trader, who still sees the size it requested.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Unreported {
     pub view: Order,
     pub lots: u64,
@@ -111,7 +115,8 @@ pub(crate) struct Unreported {
 /// A protective reduction in flight: its order side (0 buys, 1 sells), the
 /// command, the phase of its answer clock (the new-order law, latent), and
 /// the lots it executed whose report has not arrived (None: unanswered).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct InFlightReduce {
     pub side: usize,
     pub command: PendingCommand,
@@ -122,7 +127,8 @@ pub(crate) struct InFlightReduce {
 /// The command identity and the generation whose venue outcome is expected.
 /// For Amend, generation is the proposed replacement; the command kind
 /// also keeps the exact generation it targets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PendingCommand {
     pub id: u64,
     pub kind: CommandKind,
@@ -133,18 +139,20 @@ pub(crate) struct PendingCommand {
 
 /// A command the Core holds unsent (Waiting: prepared, not yet admitted
 /// by its gate): a responsibility to send, not a venue obligation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DeferredCommand {
     pub command: PendingCommand,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RequestedOrder {
     pub price_ticks: i64,
     pub lots: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CommandKind {
     Post,
     Cancel,
@@ -163,7 +171,8 @@ pub(crate) enum CommandOutcome {
     Installed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AwaitingReceipt {
     pub outcome: CommandOutcome,
     pub outcome_support_ns: [u64; 2],
@@ -714,22 +723,10 @@ impl EventPricing<'_> {
             .map_err(|_| "joint quantity atoms overflow".into())
     }
 
-    pub(crate) fn price_move(
-        &self, value: &mut ValueVector, inventory: i64,
-        from: Option<EconomicPrice>, to: Option<EconomicPrice>,
-    ) -> Result<()> {
-        let (profit, risk) = economic_quote_change(
-            self.contract, self.quantity_atoms(inventory)?, from, to,
-        )?;
-        value.profit = value.profit.add(profit)?;
-        value.running_risk = value.running_risk.add(risk)?;
-        Ok(())
-    }
-
     /// Economic reward and net cash of one protective reduce-only sweep
     /// (final design §5.2, the authorized disposal): `lots` filled on
     /// order `side` (0 buys from the asks, 1 sells into the bids) at the external
-    /// book's expected cost `cost_ticks` from the mid summed over the
+    /// book's conditional cost enclosure `cost_ticks` from the mid summed over the
     /// filled lots (`DisposalDepthLaw::sweep`), taken as the economic mid X
     /// (own orders are cancelled before the sweep). Average execution price
     /// X ∓ cost/lots ticks; the fee is the official taker fee at that

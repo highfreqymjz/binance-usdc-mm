@@ -530,7 +530,12 @@ impl<T: Transport> CommandChannel<T> {
 
     /// Send one write on the sending connection. Never blocks on the venue
     /// and never falls back to REST.
+    #[cfg(test)]
     pub(crate) fn send(&mut self, write: CommandWrite, now_ns: u64, wall_ms: u64) -> std::result::Result<Handoff, NotSent> {
+        self.send_with_clock(write, wall_ms, || Ok(now_ns))
+    }
+
+    fn send_with_clock(&mut self, write: CommandWrite, wall_ms: u64, clock: impl FnOnce() -> std::result::Result<u64, NotSent>) -> std::result::Result<Handoff, NotSent> {
         if self.revoked {
             return Err(NotSent::AuthRevoked);
         }
@@ -560,6 +565,10 @@ impl<T: Transport> CommandChannel<T> {
         let epoch = connection.epoch.expect("a sending connection has its epoch");
         let request_id = format!("{}-{epoch}-{}", self.run, connection.next_sequence);
         let text = frame(&request_id, write.method.name(), &params);
+        let now_ns = clock()?;
+        if now_ns >= write.deadline_ns {
+            return Err(NotSent::Invalid("command deadline expired before socket handoff".into()));
+        }
         let written = connection.transport.send_text(&text);
         if let Err(WriteError::NotTaken(error)) = written {
             // Nothing was taken: the write did not happen. A closed
@@ -862,10 +871,20 @@ impl CommandIo {
     /// `validate_capability_costs` checks), charged at the Attempt before
     /// `send`; this channel keeps no balance of its own.
     pub(crate) fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
-        let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
-        let now_ns = (self.clock)();
+        self.send_validated(write, &mut || Ok(()))
+    }
+
+    /// Revalidate the caller's authority window after locking and signing,
+    /// immediately before the transport takes the frame.
+    pub(crate) fn send_validated(
+        &self, write: CommandWrite, validate: &mut dyn FnMut() -> crate::Result<()>,
+    ) -> std::result::Result<Handoff, NotSent> {
         let mut shared = self.lock();
-        let handoff = shared.channel.send(write, now_ns, wall_ms)?;
+        let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
+        let handoff = shared.channel.send_with_clock(write, wall_ms, || {
+            validate().map_err(NotSent::Invalid)?;
+            Ok((self.clock)())
+        })?;
         shared.waiting.insert(handoff.request_id.clone(), None);
         drop(shared);
         // The IO thread recomputes its next deadline with this request.
@@ -894,6 +913,21 @@ impl CommandIo {
             };
             shared = arrived.wait_timeout(shared, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
+    }
+
+    /// The first event of the request `handoff` names if it has arrived,
+    /// without waiting (the service thread's poll of an ordinary write).
+    pub(crate) fn take(&self, handoff: &Handoff) -> Option<CommandEvent> {
+        let mut shared = self.lock();
+        let event = shared.waiting.get_mut(&handoff.request_id).and_then(Option::take)?;
+        shared.waiting.remove(&handoff.request_id);
+        Some(event)
+    }
+
+    /// Stop awaiting `handoff`: a later event of the request goes to the
+    /// session queue.
+    pub(crate) fn abandon(&self, handoff: &Handoff) {
+        self.lock().waiting.remove(&handoff.request_id);
     }
 
     /// The next session event (epoch started or ended, revocation, late

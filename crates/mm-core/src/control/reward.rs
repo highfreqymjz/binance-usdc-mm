@@ -1,12 +1,10 @@
-//! The one reward of a random step (final design §8, K4):
+//! Economic ledger quantities for one event step (final design §2, §8).
 //!
-//!   r = D − μR − ν·c,
-//!   D = u q (X_H − X_t) + u Σ_j s_j f_j (X_H − p_j) − Fee + Funding,
-//!   R = Σ_j (u q_(j−))² (ΔX_j)²,
-//!
-//! with c the venue requests and the capital money·seconds the step really
-//! occupies. `ValueVector` carries (D, R, c) of one step;
-//! `OperatingConstraints::score` is the only place they are weighted.
+//! `ValueVector` carries self-financing cash/profit, risk diagnostics and
+//! resource usage. Funded economic rows score the complete wealth transition
+//! with log utility. Risk and resource coordinates remain available for
+//! diagnostics and legal-domain accounting, never as additive economic
+//! penalties.
 //!
 //! Order of events. A step is accumulated in the order its events happen:
 //! each BBO price move charges risk on the inventory immediately before
@@ -190,6 +188,30 @@ pub(crate) fn wealth_change(
     opening_inventory: Interval, closing_inventory: Interval, net_trading_cash: Interval,
 ) -> Result<Interval> {
     closing_inventory.sub(opening_inventory)?.add(net_trading_cash)
+}
+
+/// Apply one capital-neutral change to net wealth, carrying both the
+/// successor and the utility enclosure in the same wealth units. Actual
+/// capital transfers belong to a separate accounting boundary.
+pub fn log_wealth_transition(wealth: Interval, change: Interval) -> Result<(Interval, Interval)> {
+    wealth.validate()?;
+    change.validate()?;
+    if wealth.lower <= 0.0 {
+        return Err("Unknown: nonpositive starting wealth in log utility".into());
+    }
+    let successor = wealth.add(change)?;
+    if successor.lower <= 0.0 {
+        return Err("Unknown: nonpositive successor wealth in log utility".into());
+    }
+    let growth = match change.div_positive(wealth) {
+        Ok(relative) if relative.lower > -0.5 => relative.ln_1p()?,
+        _ => {
+            // Near ruin use the successor directly: 1 + relative can
+            // round to zero even when the successor is strictly positive.
+            successor.ln_positive()?.sub(wealth.ln_positive()?)?
+        }
+    };
+    Ok((successor, growth))
 }
 
 /// Intersect two calculations of the same change in X-denominated wealth.
@@ -539,49 +561,57 @@ impl MakerFee {
     }
 }
 
-/// Risk and resource shadow prices used by the operating constraint contract.
-/// Net profit has unit weight. The request weight prices the authorized
-/// operating constraint, while actual venue windows determine eligibility.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Compatibility marker carried by value snapshots. Production has one
+/// economic objective and no configurable risk or resource multipliers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingConstraints {
-    /// Settlement currency per currency squared (inverse currency).
+    #[cfg(test)]
+    #[serde(skip)]
     pub running_risk: f64,
-    /// Settlement currency per request, then inverse seconds for capital time.
+    #[cfg(test)]
+    #[serde(skip)]
     pub resources: Vec<f64>,
 }
 impl OperatingConstraints {
     pub fn validate(&self) -> Result<()> {
-        if self.resources.len() != RESOURCE_DIMENSIONS.len()
-            || [self.running_risk]
-                .iter()
-                .chain(&self.resources)
-                .any(|&weight| !weight.is_finite() || weight < 0.0)
+        #[cfg(test)]
+        if (!self.resources.is_empty() && self.resources.len() != RESOURCE_DIMENSIONS.len())
+            || !self.running_risk.is_finite() || self.running_risk < 0.0
+            || self.resources.iter().any(|&weight| !weight.is_finite() || weight < 0.0)
         {
-            return Err("invalid operating constraints".into());
+            return Err("invalid diagnostic constraints".into());
         }
         Ok(())
     }
-    /// Apply the authorized risk and resource prices once to net profit.
-    pub fn score(&self, value: &ValueVector) -> Result<Interval> {
-        self.validate()?;
-        value.validate()?;
-        let mut score = value.profit.sub(value.running_risk.scale(self.running_risk)?)?;
-        for (component, &weight) in value.resources.into_iter().zip(&self.resources) {
-            score = score.sub(component.scale(weight)?)?;
-        }
-        Ok(score)
-    }
+
+
 }
 
 #[cfg(test)]
 mod tests {
     //! Counterexamples of #410: the X/M potential, partitioned fees, risk on
-    //! either inventory sign with a still Mark, and the one weighted reward.
+    //! either inventory sign with a still Mark, and the ledger decomposition.
     //! Test contract: tick = lot = 1 atom, money at 2 decimals, so a value of
     //! price atoms × quantity atoms is 1/100 USDC.
     use super::*;
     use crate::control::kernel::joint_fill::tests::test_contract;
+
+    #[test]
+    fn log_wealth_telescopes_across_joint_cash_moves() {
+        let mut wealth = Interval::point(100.0);
+        let mut growth = Interval::point(0.0);
+        for delta in [4.0, -5.0, 0.5] {
+            let (next, utility) = log_wealth_transition(wealth, Interval::point(delta)).unwrap();
+            growth = growth.add(utility).unwrap();
+            wealth = next;
+        }
+        assert!(wealth.contains(99.5));
+        assert!(growth.contains((-0.005_f64).ln_1p()));
+        assert!(log_wealth_transition(wealth, Interval::point(-100.0)).is_err());
+        let (_, tiny) = log_wealth_transition(Interval::point(1.0), Interval::point(1e-17)).unwrap();
+        assert!(tiny.lower > 0.0 && tiny.contains(1e-17_f64.ln_1p()));
+    }
 
     fn x(bid: i64, ask: i64) -> EconomicPrice {
         EconomicPrice::from_bbo_atoms(bid, ask).unwrap()
@@ -744,26 +774,6 @@ mod tests {
         // Jump on q = 4, sell 4 (flat), jump back: only the first jump is risk.
         let (_, after_fill) = economic_quote_change(&contract, 0, Some(b), Some(a)).unwrap();
         close(long_risk.add(after_fill).unwrap(), 0.0064);
-    }
-
-    /// r = D − μR − νᵀc is the one weighting, linear in the step so that
-    /// b = b_D − μ b_R − νᵀ b_c and the sum of two steps scores as the sum.
-    #[test]
-    fn the_net_reward_is_one_linear_weighting() {
-        let constraints = OperatingConstraints { running_risk: 0.5, resources: vec![0.001, 2e-6] };
-        let step = |profit: f64, risk: f64, requests: f64, capital: f64| ValueVector {
-            profit: Interval::point(profit),
-            running_risk: Interval::point(risk),
-            resources: [Interval::point(requests), Interval::point(capital)],
-        };
-        let a = step(0.27, 0.0064, 1.0, 1000.0);
-        let b = step(-0.05, 0.01, 2.0, 0.0);
-        close(constraints.score(&a).unwrap(), 0.27 - 0.0032 - 0.001 - 0.002);
-        let sum = constraints.score(&a.add(&b).unwrap()).unwrap();
-        close(sum, constraints.score(&a).unwrap().lower + constraints.score(&b).unwrap().lower);
-        let bad = OperatingConstraints { running_risk: -1.0, resources: vec![0.0, 0.0] };
-        assert!(bad.score(&a).is_err());
-        assert!(OperatingConstraints { running_risk: 0.0, resources: vec![0.0] }.validate().is_err());
     }
 
     /// One venue millisecond with BBO jumps and fills of unidentified

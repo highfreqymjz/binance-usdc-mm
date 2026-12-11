@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 200;
+pub const STATE_VERSION: u32 = 203;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -161,29 +161,44 @@ pub struct WalCommit {
     pub wal_bytes: u64,
 }
 
-/// What a release solve keeps for the evidence-driven refresh of §6.2:
-/// the solved value (`publication::PublishedValue`, rows and value bands,
-/// kept as solved, never recomputed) and the condition partition it was
-/// solved on. Held by the Learner beside the snapshot that publishes it;
-/// its memory is resident while it is held (`PublishedValue` rows).
+/// Measurements retained from a completed canonical value solve.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct ReleaseMetrics {
+    pub canonical_states: usize,
+    pub wealth_intervals: usize,
+    pub generator_nonzeros: usize,
+    pub representation_bytes: u64,
+    pub table_bytes: u64,
+    pub currently_covered_states: usize,
+    pub level_law_atoms: usize,
+}
+
 #[derive(Clone)]
 pub struct ReleaseSolve {
-    pub(crate) published: Arc<crate::control::publication::PublishedValue>,
-    pub(crate) partition: crate::control::condition::ConditionPartition,
-    /// The solver work the whole solve took (every refinement round and
-    /// the final solve, `SolverWork::remaining` before less after): what a
-    /// refresh of it may cost at most.
-    pub(crate) solve_work: usize,
     /// The most atoms a deep installation's level law took in the solve's
     /// passes (`market_events::untracked_level`; 1 for followed levels, 0
     /// without an installation): the branching scale of deep reactions.
     pub(crate) level_law_atoms: usize,
+    /// Canonical generator size of the final published release.
+    pub(crate) canonical_states: usize,
+    pub(crate) wealth_intervals: usize,
+    pub(crate) generator_nonzeros: usize,
+    pub(crate) representation_bytes: u64,
+    pub(crate) table_bytes: u64,
+    pub(crate) currently_covered_states: usize,
 }
 
 impl ReleaseSolve {
-    /// `level_law_atoms`, for the run log.
-    pub fn level_law_atoms(&self) -> usize {
-        self.level_law_atoms
+    pub fn metrics(&self) -> ReleaseMetrics {
+        ReleaseMetrics {
+            canonical_states: self.canonical_states,
+            wealth_intervals: self.wealth_intervals,
+            generator_nonzeros: self.generator_nonzeros,
+            representation_bytes: self.representation_bytes,
+            table_bytes: self.table_bytes,
+            currently_covered_states: self.currently_covered_states,
+            level_law_atoms: self.level_law_atoms,
+        }
     }
 }
 
@@ -201,58 +216,6 @@ pub enum RefreshOutcome {
     Unbounded,
     /// The refresh would cost more than the solve it refreshes: solved anew.
     Capped,
-}
-
-/// A refresh's share of a pass's solver work (`State::release_from_facts`):
-/// charged to the pass and capped at `left` units.
-struct CappedWork<'a> {
-    inner: &'a mut dyn crate::control::inventory::SolverWork,
-    left: usize,
-    /// Refusals this share gave itself (its cap, an allocation in it),
-    /// apart from the pass's.
-    refused: crate::control::inventory::Refusals,
-}
-
-impl crate::control::inventory::SolverWork for CappedWork<'_> {
-    fn remaining(&self) -> usize {
-        self.left.min(self.inner.remaining())
-    }
-    fn charge(&mut self, amount: usize) -> Result<()> {
-        let Some(left) = self.left.checked_sub(amount) else {
-            self.refuse(crate::control::inventory::ResourceRefusal::Work);
-            return Err("solver resource exhausted: the refresh would cost more than the solve it refreshes".into());
-        };
-        self.left = left;
-        self.inner.charge(amount)
-    }
-    fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
-        self.inner.reserve(additional_bytes)
-    }
-    fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
-        self.inner.reserve_memory(additional_bytes)
-    }
-    fn time_left(&self) -> Option<std::time::Duration> {
-        self.inner.time_left()
-    }
-    /// The share's own refusals and the pass's together; the last cause
-    /// is the share's own when the share refused last (its cap is checked
-    /// before the pass is charged).
-    fn refusals(&self) -> crate::control::inventory::Refusals {
-        let inner = self.inner.refusals();
-        crate::control::inventory::Refusals {
-            count: self.refused.count.saturating_add(inner.count),
-            handled: self.refused.handled.saturating_add(inner.handled),
-            last: self.refused.last.or(inner.last),
-        }
-    }
-    fn refuse(&mut self, refusal: crate::control::inventory::ResourceRefusal) {
-        self.refused.count = self.refused.count.saturating_add(1);
-        self.refused.last = Some(refusal);
-    }
-    fn recovered(&mut self) {
-        self.refused.handled = self.refused.count;
-        self.inner.recovered();
-    }
 }
 
 /// The release in force, offered to the next solve for reuse (§6.2): the
@@ -300,12 +263,8 @@ impl ControlAccountCut {
 }
 
 impl AccountMargin {
-    fn at_position(health: &AccountHealth, held_atoms: i64, mandate: &RiskMandate) -> Self {
-        let eligible = mandate
-            .capital_authorization
-            .eligible_equity(health.equity)
-            .saturating_sub(mandate.protected_product_atoms)
-            .max(0);
+    fn at_position(health: &AccountHealth, held_atoms: i64) -> Self {
+        let eligible = health.equity.max(0);
         Self {
             equity: eligible,
             free_margin: health.free_margin.min(eligible),
@@ -696,9 +655,7 @@ impl ExitTier {
     /// risk; an operator flattens with `TripReduce`.
     pub fn of(reason: &str) -> Self {
         match reason {
-            "mark_loss_limit"
-            | LIQUIDATION_LOSS_HALT
-            | "risk_budget_exceeded"
+            MARGIN_COVERAGE_HALT
             | "session_expired"
             | "watchdog_takeover" => Self::Reduce,
             _ => Self::CancelOnly,
@@ -1112,8 +1069,7 @@ pub enum EventOf<C, M, D, R, F> {
         #[serde(default, skip_serializing_if = "crate::ledger::is_zero")]
         residual: i128,
         /// A transfer, conversion or bonus: booked as cash, but no trading
-        /// gain or loss, so left out of the loss limit and protected floor
-        /// (`Ledger::trading_wealth`). Left out when false.
+        /// gain or loss, so excluded from trading P&L. Left out when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         capital: bool,
     },
@@ -1161,9 +1117,8 @@ pub const SHUTDOWN_HALT: &str = "shutdown_requested";
 /// The position's margin buffer crossed zero (own equity below its
 /// requirement): latched, cleared only by the operator after review.
 pub const MARGIN_CROSSING_HALT: &str = "margin_buffer_crossed";
-/// Latched first crossing of the mandate's maximum loss by the marked loss
-/// plus the exit reserve of the open position (A1–D2 review, D1).
-pub const LIQUIDATION_LOSS_HALT: &str = "liquidation_loss_limit";
+/// The last committed account cut cannot fund its margin and exit obligations.
+pub const MARGIN_COVERAGE_HALT: &str = "margin_coverage_insufficient";
 /// Real facts remain committed when a derived risk amount is unrepresentable.
 pub const RISK_NUMERIC_HALT: &str = "risk_numeric_unavailable";
 fn required_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
@@ -2157,7 +2112,7 @@ impl State {
         }
         // The strategy ledger records self-financing gains and losses only.
         // Account equity and operating capital come from reconciled exchange
-        // facts under the authorization's reference-equity contract.
+        // facts of the dedicated account.
         let ledger = Ledger::with_contract(&config.contract, 0)?;
         let requests = config.requests.clone();
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
@@ -2384,9 +2339,8 @@ impl State {
         }
     }
     /// The account health judged at the latest mark (`latest_mark`): the
-    /// mark-to-market loss since the health's mark is taken from its equity
-    /// and free margin, and so is any rise in the held position's margin;
-    /// a gain is never credited. A market frame thus never clears the
+    /// account equity follows the latest Mark; free margin and isolated
+    /// collateral only credit increases after private reconciliation. A market frame thus never clears the
     /// account health (FINAL_SYSTEM_DESIGN 15.6.1), and nothing that
     /// depends on the mark is judged at an older one.
     fn marked(&self, h: &AccountHealth) -> Result<AccountHealth> {
@@ -2395,13 +2349,10 @@ impl State {
         if mark == h.mark_price {
             return Ok(updated);
         }
-        let decimals = self.config.contract.money_decimals;
-        let loss = self
-            .ledger
-            .trading_wealth(mark, decimals)?
-            .checked_sub(self.ledger.trading_wealth(h.mark_price, decimals)?)
-            .ok_or("mark change overflow")?
-            .min(0);
+        let change = self.ledger.marked_position(mark)?
+            .checked_sub(self.ledger.marked_position(h.mark_price)?)
+            .ok_or("mark change overflow")?;
+        let loss = change.min(0);
         let held = self
             .ledger
             .position
@@ -2420,7 +2371,7 @@ impl State {
             .ok_or("margin change overflow")?
             .max(0);
         updated.mark_price = mark;
-        updated.equity = h.equity.checked_add(loss).ok_or("equity overflow")?;
+        updated.equity = h.equity.checked_add(change).ok_or("equity overflow")?;
         updated.free_margin = h
             .free_margin
             .checked_add(loss)
@@ -2469,50 +2420,49 @@ impl State {
             free_margin: marked.free_margin,
         })
     }
-    /// Wealth the loss limits compare with E_ref: E_ref plus the trading
-    /// wealth. The ledger books every account cash flow since inception
-    /// and `Ledger::trading_wealth` leaves the capital flows out, so a
-    /// funded account starts at trading wealth 0; transfers in or out
-    /// neither widen nor use up the mandate. Before the first account
-    /// reconciliation the ledger is empty and nothing is consumed.
-    fn loss_wealth(&self, trading_wealth: i128) -> Result<i128> {
-        // The anchor is the opening cut's trading wealth: its cash plus its
-        // position at the Official Mark, so a cut with a position neither
-        // consumes nor widens the loss budget.
-        let opening_wealth = if let Some(opening) = &self.operating_opening {
-            let (_, factor) = self.ledger.exact_trading_cash_ratio(self.config.contract.money_decimals)?;
-            let wealth = opening.trading_wealth_18()?;
-            // Round the opening wealth upward, preserving a conservative loss bound.
-            wealth.div_euclid(factor)
-                .checked_add(i128::from(wealth.rem_euclid(factor) != 0))
-                .ok_or("authorization opening wealth overflow")?
-        } else {
-            0
+    /// Peak marked trading loss since the operating opening. Transfers are
+    /// excluded by the trading ledger. This statistic never gates trading.
+    fn observe_trading_loss(&mut self, mark: i64) -> Result<()> {
+        let Some(opening) = &self.operating_opening else {
+            return Ok(());
         };
-        let trading_wealth = trading_wealth.checked_sub(opening_wealth).ok_or("authorization wealth delta overflow")?;
-        self.config
-            .mandate
-            .loss_reference_equity_product_atoms
-            .checked_add(trading_wealth)
-            .ok_or_else(|| "loss wealth overflow".into())
-    }
-    /// Loss already consumed at `mark`: it ratchets up and is never
-    /// replenished (`Safety::consumed_loss`).
-    fn consume_loss_at(&mut self, mark: i64) -> Result<()> {
-        let wealth = self.loss_wealth(
-            self.ledger
-                .trading_wealth(mark, self.config.contract.money_decimals)?,
-        )?;
-        let loss = self
-            .config
-            .mandate
-            .loss_reference_equity_product_atoms
-            .checked_sub(wealth)
-            .ok_or("loss overflow")?
-            .max(0);
+        let decimals = self.config.contract.money_decimals;
+        let factor = 10_i128.pow(u32::from(crate::RESIDUAL_DECIMALS - decimals));
+        let opening = opening.trading_wealth_18()?;
+        let opening = opening.div_euclid(factor)
+            .checked_add(i128::from(opening.rem_euclid(factor) != 0))
+            .ok_or("opening wealth overflow")?;
+        let wealth = self.ledger.trading_wealth(mark, decimals)?;
+        let loss = opening.checked_sub(wealth).ok_or("trading loss overflow")?;
         self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
         Ok(())
     }
+
+    /// Dedicated account equity in the BBO coordinate, from the current
+    /// committed private cut. Used to invalidate an incompatible publication.
+    pub fn reconciled_economic_wealth(&self) -> Result<crate::control::interval::Interval> {
+        let health = self.marked(self.reconciled(self.clock_ns)?)?;
+        self.economic_equity_at_account(&health, self.economic_bbo_at(self.clock_ns)?)
+    }
+
+    fn economic_equity_at_account(
+        &self, health: &AccountHealth, bbo: Option<&crate::facts::Ticker>,
+    ) -> Result<crate::control::interval::Interval> {
+        use crate::control::{interval::Interval, reward::{AccountingMark, EconomicPrice, inventory_basis}};
+        if !self.position_confirmed || self.clock_ns >= health.private_valid_until_ns {
+            return Err("Unknown: operating wealth needs current reconciled private evidence".into());
+        }
+        let contract = &self.config.contract;
+        let equity = Interval::from_integer(health.equity)
+            .div_positive(Interval::from_integer(10_i128.pow(u32::from(contract.money_decimals))))?;
+        let x = bbo.map(|ticker| EconomicPrice::from_bbo_atoms(ticker.bid, ticker.ask)).transpose()?;
+        let exact_mark = i128::from(health.mark_price)
+            .checked_mul(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)))
+            .ok_or("account Mark scale overflow")?;
+        let mark = AccountingMark::from_exact_atoms(exact_mark)?;
+        equity.add(inventory_basis(contract, self.ledger.position, x, Some(mark))?)
+    }
+
     /// Upper bound on our visible size at each price. An unresolved amend
     /// can be visible at either price until the exchange confirms its effect.
     pub fn own_displayed_bounds(&self) -> Result<&BTreeMap<(i64, i64), i128>> {
@@ -2656,23 +2606,12 @@ impl State {
     /// Prefix exposure and visible exit liquidity need no private balance.
     /// They do not establish margin, reconciliation or whole-path safety.
     fn check_prefix_exposure(&self, obligations: Obligations<'_>, active: usize) -> Result<((i64, i64), i64)> {
-        let mandate = &self.config.mandate;
         if active.max(obligations.len()) > self.config.maximum_orders {
             return Err("active order capacity exceeded".into());
         }
         let (low, high) = self.reachable_inventory_from(obligations)?;
-        self.config.mandate.exposure_with_validated_mandate(low, high)?;
         // Gross: |position| plus every remaining order on both sides.
         let gross = i128::from(high) - i128::from(low) + i128::from(self.ledger.position).abs();
-        match mandate.max_gross_quantity_atoms {
-            crate::risk::GrossQuantityLimit::Unauthorized => {
-                return Err("gross exposure is not authorized".into());
-            }
-            crate::risk::GrossQuantityLimit::Fixed(limit) if gross > i128::from(limit) => {
-                return Err("reachable gross quantity exceeds the mandate".into());
-            }
-            _ => {}
-        }
         let gross = i64::try_from(gross).map_err(|_| "funding quantity overflow")?;
         Ok(((low, high), gross))
     }
@@ -2795,11 +2734,8 @@ impl State {
             .zip(high.checked_sub(self.ledger.position))
             .map(|(sell, buy)| sell.max(buy) / lot)
             .ok_or("inventory extension overflow")?;
-        let fixed_gross = mandate.max_gross_quantity_atoms.fixed();
-        let gross_cap = fixed_gross
-            .map_or(i64::from(maximum_gross_lots), |atoms| (atoms / lot).min(i64::from(maximum_gross_lots)));
-        let net_cap = mandate.max_absolute_quantity_atoms
-            .map_or(maximum_inventory_lots, |atoms| (atoms / lot).min(maximum_inventory_lots));
+        let gross_cap = i64::from(maximum_gross_lots);
+        let net_cap = maximum_inventory_lots;
         if net_cap < 0 || gross_cap < 0 {
             return Err("invalid inventory lattice support".into());
         }
@@ -3158,7 +3094,7 @@ impl State {
             }
             // The measured b_state (§7): bytes the solve admitted per
             // published state.
-            let states = released.leaves.len();
+            let states = released.rows.len();
             if states == 0 {
                 return Err("Unknown: the release publishes no state".into());
             }
@@ -3210,22 +3146,15 @@ impl State {
 
     /// The one value release (#407 A2) at this cut: the frozen model's
     /// event law (`ProductionLaw::from_model`), the decision exposure of
-    /// every legal plan at the cut (`decide::exposure`), the ordinary
+    /// every legal plan at the cut (`decide::release_exposure`), the ordinary
     /// economics (official maker schedule) and the disposal's (official
     /// taker schedule for its reduce-only reductions), the Funding
-    /// calendar through T_g at its conditional mean rates, and the bound of
-    /// the first settlement after T_g at the venue's rate bounds. Solved at
+    /// calendar through T_g at its supported rates, and the net-wealth
+    /// terminal closeout certificate. Solved at
     /// the finest span budget the resources reach (`publication::refine`).
     ///
-    /// Evidence-driven refresh (§6.2): with the release in force
-    /// (`incumbent`), the new law's inputs are built on its partition and
-    /// its solve bounds how far the new frozen model moves the values
-    /// (`PublishedValue::refresh_evidence`) and every legal candidate's B,
-    /// published against new (`decide::refresh_candidates`); when both
-    /// bound it and no candidate's sign or ranking may change
-    /// (`RefreshEvidence::may_change` false), the published table and its
-    /// solve are reused, unrecomputed. Anything not bounded (None, an
-    /// error) solves anew.
+    /// Wealth-coordinate reuse requires a certified bound on the changed
+    /// successors. Until such a certificate is available, solve anew.
     #[allow(clippy::too_many_arguments)]
     fn release_from_facts(
         &self, model: &Model, mark: &crate::control::mark_risk::OfficialMarkRiskEvidence,
@@ -3241,6 +3170,13 @@ impl State {
             .ok_or("Unknown: the release lacks covered market memory")?;
         let account = self.control_account_cut(now_ns)?;
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        let wealth = cut.economic_wealth
+            .ok_or("Unknown: the release requires reconciled operating wealth")?;
+        let resolution = Interval::point(cut.money_per_lot_tick)
+            .div_positive(wealth.interval())?.ln_1p()?.lower;
+        if !(resolution.is_finite() && resolution > 0.0) {
+            return Err("Unknown: the wealth valuation resolution is not positive".into());
+        }
         let tick = cut.tick_atoms;
         // The venue's size rule: reference reactions in the release and
         // live decisions admit the same legal sizes.
@@ -3255,13 +3191,16 @@ impl State {
         // measured under it (final design §12), and the disposal's taker
         // schedule (`RowEconomics::ordinary` / `disposal`). The schedule's
         // usable-until instant bounds the release's validity (A0 wiring).
-        let (economics, ordinary_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, constraints, tick, now_ns)?;
-        let (disposal_economics, disposal_until_ns) = kernel::generator::RowEconomics::disposal(contract, model, constraints, tick, now_ns)?;
+        let (economics, ordinary_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, tick, now_ns)?;
+        let (disposal_economics, disposal_until_ns) = kernel::generator::RowEconomics::disposal(contract, model, tick, now_ns)?;
         let fee_schedule_until_ns = match (ordinary_until_ns, disposal_until_ns) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // Cursor zero is the committed cut. Its release calendar starts
+        // after that cut and contains only boundaries through T_g.
         let mut settlements: Vec<publication::FundingSettlement> = funding.settlements.iter().chain(&funding.disposal)
+            .filter(|settlement| settlement.latest_ns > now_ns && settlement.latest_ns <= funding.disposal_cutoff_ns)
             .map(|settlement| publication::FundingSettlement {
                 at_ns: settlement.latest_ns,
                 window_ns: settlement.latest_ns - settlement.earliest_ns,
@@ -3269,28 +3208,18 @@ impl State {
                 point_rate: settlement.point_rate,
             }).collect();
         settlements.sort_by_key(|settlement| settlement.at_ns);
-        // The first settlement after T_g: at most the cash of the largest
-        // position at the venue's largest rate over the priced Mark domain.
-        let bounds = self.funding_history.as_ref().and_then(|history| history.rate_bounds(contract))
-            .ok_or("Unknown: the venue's Funding rate bounds are unavailable")?;
-        let per_lot = self.inventory_funding_cash_per_long_lot(model, bounds)?;
-        let largest_lots = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs());
-        let largest_value = per_lot.mul(Interval::from_integer(i128::from(largest_lots)))?;
-        let after_cutoff = release::AfterCutoff {
-            seconds: funding.after_disposal_earliest_ns.saturating_sub(funding.disposal_cutoff_ns) as f64 / 1e9,
-            largest_value: largest_value.lower.abs().max(largest_value.upper.abs()),
-        };
         let parameters = &model.market.parameters;
         // One release of the model on a condition partition: the law, the
         // decision exposure and the reference on those leaves, the value
         // (one build at the action resolution, or refined to the finest
-        // span the resources reach), and the decision at the cut on it.
+        // span the resources reach). Only partition comparison needs a
+        // decision at this cut.
         // The most atoms a deep installation's level law took in any solve
         // of this pass (`ProductionLaw::level_law_atoms`), for the run log.
         let level_law_atoms = std::sync::atomic::AtomicUsize::new(0);
         let solve = |partition: &crate::control::condition::ConditionPartition, finest: bool,
                      work: &mut dyn crate::control::inventory::SolverWork|
-            -> Result<(publication::ReleasedTable, decide::Selection, crate::control::condition::ConditionLeaves, publication::PublishedValue)>
+            -> Result<(publication::ReleasedTable, Option<decide::Selection>, crate::control::condition::ConditionLeaves, publication::PublishedValue)>
         {
             let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
             let events = law.as_law();
@@ -3298,131 +3227,62 @@ impl State {
             let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
             // The cut's depth domain under this law's depth queue.
             let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
-            let decision_law = decide::DecisionLaw { phases: &phases, condition, domain, constraints };
+            let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
             // Coverage only: a plan the quote gate would refuse at the
             // decision adds rows, never a value a decision reads for itself.
-            let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
-            let comparisons = decide::comparisons(&cut, &decision_law, &|_, _| Ok(()), work)?;
+            let (exposure, plans) = decide::release_exposure(&cut, &decision_law, &|_, _| Ok(()), !finest, work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-                exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
-                funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
+                exposure: &exposure.points, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
+                funding: &settlements, budget: resolution,
                 domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
-                comparisons: &comparisons.points,
             };
             let published = if finest {
-                publication::refine(inputs, cut.money_per_lot_tick, work)?
+                publication::refine(inputs, resolution, work)?
             } else {
                 publication::build(&inputs, work)?
             };
             let table = published.table(tick, constraints, partition, law.phases.clone())?;
             // The release's own-cut decision sends nothing: not bounded by
             // the cut's momentary request quota (A3 #759).
-            let selection = decide::decide(&cut, &decision_law, &table, None, &|_, _| Ok(()), false, work)?;
+            let selection = plans.map(|plans| plans.score(&cut, &table, work)).transpose()?;
             level_law_atoms.fetch_max(law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             Ok((table, selection, law.chain.0.clone(), published))
         };
-        // The release in force, reused when the new law provably changes no
-        // decision and the table values every state this cut's plans reach
-        // (module doc above). Its rows stay resident through this pass.
-        let mut refresh = None;
-        if let Some(incumbent) = incumbent {
-            work.reserve_memory(usize::try_from(incumbent.solve.published.heap_bytes()).unwrap_or(usize::MAX))?;
-            // The refresh may cost at most what the whole solve it refreshes
-            // took (`ReleaseSolve::solve_work`), so a failed refresh leaves
-            // a new solve at least the rest of the pass's budget.
-            let mut refresh_work = CappedWork { inner: &mut *work, left: incumbent.solve.solve_work, refused: Default::default() };
-            let work: &mut dyn crate::control::inventory::SolverWork = &mut refresh_work;
-            let refused = work.refusals();
-            let outcome = (|| -> Result<RefreshOutcome> {
-                let partition = &incumbent.solve.partition;
-                let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
-                let events = law.as_law();
-                let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
-                let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
-                let new_law = decide::DecisionLaw {
-                    phases: &phases, condition,
-                    domain: reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain },
-                    constraints,
-                };
-                // The published law: the table's command phases on its own
-                // partition, the cut's condition under the model it was
-                // solved for.
-                let old_phases = pipeline::CommandPhases { laws: incumbent.table.command_phases.each_ref() };
-                let rates = crate::control::condition::intensities(&incumbent.model.market.parameters, &cut.memory_h, &cut.features)?;
-                let old_law = decide::DecisionLaw {
-                    phases: &old_phases,
-                    condition: incumbent.table.condition_partition.project(&rates)?,
-                    domain: reference::Domain {
-                        depth: reference::Domain::depth_at_cut(&cut, incumbent.model.execution.queue_removal.as_ref()), ..domain
-                    },
-                    constraints,
-                };
-                // Coverage: every state a legal plan of this cut reaches
-                // under the law the live decision reads the table with has
-                // an available row; a state outside them needs a new solve
-                // (which adds it as an exposure point).
-                let exposure = decide::exposure(&cut, &old_law, &|_, _| Ok(()), work)?;
-                if !incumbent.table.covers(now_ns, &exposure)? {
-                    return Ok(RefreshOutcome::CoverageMiss);
-                }
-                // The refresh bounds the value change on the frozen
-                // representatives of the solve; it reads no exposure or
-                // comparison point.
-                let inputs = publication::ReleaseInputs {
-                    law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-                    exposure: &exposure, now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
-                    funding: &settlements, after_cutoff: Some(after_cutoff), budget: cut.money_per_lot_tick,
-                    domain, depth_law: law.queue, reference: incumbent.table.reference_policy(),
-                    comparisons: &[],
-                };
-                let Some(evidence) = incumbent.solve.published.refresh_evidence(&inputs, now_ns, work)? else {
-                    return Ok(RefreshOutcome::Unbounded);
-                };
-                let Some(candidates) = decide::refresh_candidates(&cut, &old_law, &new_law, incumbent.table, &|_, _| Ok(()), work)? else {
-                    return Ok(RefreshOutcome::Unbounded);
-                };
-                Ok(if evidence.may_change(&candidates) { RefreshOutcome::MayChange } else { RefreshOutcome::Reused })
-            })();
-            // Anything but a bounded unchanged decision solves anew (never a
-            // stale table): out of its allowance, the refresh is Capped; any
-            // other refusal leaves the change Unbounded.
-            let outcome = match outcome {
-                Ok(outcome) => outcome,
-                Err(_) if work.refused_since(refused) => {
-                    work.recovered();
-                    RefreshOutcome::Capped
-                }
-                Err(_) => RefreshOutcome::Unbounded,
-            };
-            if outcome == RefreshOutcome::Reused {
-                // The reused table is copied into the new continuation.
-                work.reserve_memory(usize::try_from(incumbent.table.heap_bytes()).unwrap_or(usize::MAX))?;
-                return Ok((incumbent.table.clone(), fee_schedule_until_ns, incumbent.solve.clone(), Some(outcome)));
-            }
-            refresh = Some(outcome);
-        }
+        // A monetary refresh defect cannot certify changed wealth rows.
+        // Recompute directly without enumerating the cut for a refused reuse.
+        let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
         // §4 step 3, residual refinement (`decide::refine_condition_partition`),
         // each candidate's cost measured by wall time.
         let started = std::time::Instant::now();
-        let work_before = work.remaining();
         let (_, selection, leaves, _) = solve(&crate::control::condition::ConditionPartition::coarse(parameters.channels.len()), false, work)?;
         let partition = decide::refine_condition_partition(
-            parameters, (selection, leaves, started.elapsed()),
+            parameters, (selection.ok_or("condition comparison is missing its selection")?, leaves, started.elapsed()),
             &mut |candidate, work| {
                 let began = std::time::Instant::now();
-                let solved = solve(candidate, false, work).map(|(_, selection, leaves, _)| (selection, leaves));
+                let solved = solve(candidate, false, work).and_then(|(_, selection, leaves, _)| {
+                    Ok((selection.ok_or("condition comparison is missing its selection")?, leaves))
+                });
                 (solved, began.elapsed())
             },
             work,
         )?;
         let (table, _, _, published) = solve(&partition, true, work)?;
-        // The new solve is resident beside the one in force until the
-        // Learner replaces it.
-        work.reserve_memory(usize::try_from(published.heap_bytes()).unwrap_or(usize::MAX))?;
-        let solve_work = work_before.saturating_sub(work.remaining());
         let level_law_atoms = level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
-        Ok((table, fee_schedule_until_ns, ReleaseSolve { published: Arc::new(published), partition, solve_work, level_law_atoms }, refresh))
+        let canonical_states = published.representatives.nodes.len();
+        let wealth_intervals = published.representatives.nodes.iter()
+            .filter_map(|node| node.state.wealth).collect::<std::collections::BTreeSet<_>>().len();
+        let generator_nonzeros = published.bands.iter().map(|band| band.rows.column.len())
+            .fold(0usize, usize::saturating_add);
+        let generator_bytes = published.bands.iter().map(|band| band.rows.heap_bytes())
+            .fold(0u64, u64::saturating_add);
+        let representation_bytes = published.representatives.heap_bytes().saturating_add(generator_bytes);
+        let table_bytes = table.heap_bytes();
+        let currently_covered_states = table.covered_rows_at(now_ns);
+        Ok((table, fee_schedule_until_ns, ReleaseSolve {
+            level_law_atoms, canonical_states, wealth_intervals, generator_nonzeros,
+            representation_bytes, table_bytes, currently_covered_states,
+        }, refresh))
     }
 
     /// The release's starting reference (§5 "反应式参考策略"): the proved
@@ -3449,7 +3309,7 @@ impl State {
     ) -> Result<(AccountMargin, i64)> {
         let contract = &self.config.contract;
         let mut margin =
-            AccountMargin::at_position(health, self.ledger.position, &self.config.mandate);
+            AccountMargin::at_position(health, self.ledger.position);
         let mut worst_price = health.mark_price;
         for (id, display) in obligations.iter() {
             let reduce_only = self.orders.get(&id).is_some_and(|order| order.reduce_only);
@@ -3510,8 +3370,13 @@ impl State {
         let (reachable, gross) = self.check_prefix_exposure(obligations, active)?;
         let (funding, price) = self.funded_margin_and_price_from(&cut.health, now, obligations)?;
         let mut base = cut.base;
+        let mut sides = [false; 2];
         for (id, display) in obligations.iter() {
             base.add_obligation(self, now, id, display)?;
+            let slot = usize::from(display.side > 0);
+            if std::mem::replace(&mut sides[slot], true) {
+                return Err("more than one executable ordinary order on a side".into());
+            }
         }
         base.check(self, now, &cut.health, reachable, gross, funding, price)
     }
@@ -3524,7 +3389,7 @@ impl State {
     }
 
     /// The candidate-independent part of the funded-exposure gate at one
-    /// position: its margin, the trading wealth and loss, the stress band
+    /// position: its margin, operating equity, the stress band
     /// and the held position's stress loss. Obligations are added one by
     /// one; the result equals evaluating them all in one pass.
     fn funded_exposure_base(&self, _now: u64, health: &AccountHealth, position: i64) -> Result<FundedExposureBase> {
@@ -3538,21 +3403,9 @@ impl State {
         if own < needed {
             return Err("position equity below its margin requirement".into());
         }
-        // Trading wealth: transfers in or out neither widen nor use up the
-        // mandate (`Ledger::trading_wealth`).
-        let wealth = self.loss_wealth(
-            self.ledger
-                .trading_wealth(mark, contract.money_decimals)?,
-        )?;
-        let loss = mandate
-            .loss_reference_equity_product_atoms
-            .checked_sub(wealth)
-            .ok_or("wealth overflow")?
-            .max(0);
-        if wealth < mandate.protected_product_atoms
-            || loss > mandate.maximum_loss_product_atoms
-        {
-            return Err("wealth loss mandate exceeded".into());
+        let wealth = health.equity;
+        if wealth <= 0 {
+            return Err("no reconciled operating equity".into());
         }
         let stress = mandate.operating.as_ref().and_then(|a| a.operating_stress);
         if !self.position_confirmed || self.has_unsettled_terminal_reports()
@@ -3571,7 +3424,7 @@ impl State {
         let held_loss = if move_atoms == 0 { 0 } else { contract.notional(move_atoms, held)? };
         let endpoint_loss = if position >= 0 { [held_loss, 0] } else { [0, held_loss] };
         Ok(FundedExposureBase {
-            wealth, current_loss: loss, stress, lower_mark, upper_mark, position, held,
+            wealth, lower_mark, upper_mark, position, held,
             endpoint_loss, endpoint_price_loss: endpoint_loss,
         })
     }
@@ -4274,16 +4127,10 @@ impl State {
             .ok_or("no eligible official fee schedule")?;
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
-        let current_gross_atoms = crate::risk::GrossQuantityLimit::funding_quantity(
-            self.ledger.position,
-            low,
-            high,
-        )?;
         let legal = |side: i8| -> Result<Option<i64>> {
             let Some(room) = self.config.mandate.quote_capacity_lots(
                 side,
                 account.reachable,
-                current_gross_atoms,
                 units.lot,
                 support.maximum_inventory_lots,
             )? else {
@@ -4302,18 +4149,24 @@ impl State {
         let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
         let next_command_id = self.next_command_id()?;
         let next_order_id = self.next_order_id()?;
+        let economic_bbo = self.economic_bbo_at(now_ns)?;
+        let economic_wealth = account.funded_account.as_ref().map(|(health, _, _)| {
+            self.economic_equity_at_account(health, economic_bbo)
+                .and_then(crate::control::kernel::generator::WealthKey::new)
+        }).transpose()?;
         Ok(ControlInputs {
             now_ns,
+            economic_wealth,
             official_mark: mark,
             mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,
             touch,
-            economic_bbo: self.economic_bbo_at(now_ns)?,
+            economic_bbo,
             book: &self.book,
             contract,
             tick_atoms: units.tick,
             lot_atoms: units.lot,
-            memory_h: memory_h,
+            memory_h,
             features: market.features.clone(),
             orders: self.execution.orders.values().cloned().collect(),
             pending: self.pending_commands().filter_map(|(command_id, intent)| {
@@ -4922,7 +4775,7 @@ impl State {
                 first_excluded = Some(window.0);
             }
             // A window ending after T_g is the first the release does not
-            // apply; it bounds what it can add (`AfterCutoff`).
+            // apply; it bounds what it can add at the terminal closeout.
             if window.1 > cutoff_ns {
                 after_disposal = window.0;
                 break;
@@ -5193,7 +5046,7 @@ impl State {
             return Err("Unknown: an unpriced Funding settlement may start before the operating end".into());
         }
         // The release's disposal settlements (T, T_g], earliest first, then
-        // the first it bounds without applying (`AfterCutoff`).
+        // the first it bounds without applying at the terminal closeout.
         for priced in scope.disposal.iter().rev() {
             if priced.settlement_ms != settlement_ms
                 || settlement_window.0 < priced.earliest_ns || settlement_window.1 > priced.latest_ns
@@ -6011,7 +5864,7 @@ impl State {
     /// the risk mandate on reconciled, usable facts, with official fee eligibility
     /// and the price band at the current book and mark, not crossing the
     /// current canonical book (post-only), with the independent health and
-    /// deadman gate armed and loss budget left. Nothing is reserved again.
+    /// deadman gate armed and margin covered. Nothing is reserved again.
     /// A cancel must still target the same live order generation.
     pub fn attempt_still_admissible(&self, command_id: u64, now_ns: u64) -> Result<()> {
         let intent = self
@@ -7053,7 +6906,7 @@ impl State {
         Ok(())
     }
     /// The state derived from the committed facts after a whole record: the
-    /// latched margin first crossing and liquidation loss (final design
+    /// latched maintenance and exit coverage (final design
     /// §4.3, §6.5), the execution belief over the authoritative order and
     /// command facts (§6) and the market covariates (§5). Each follows its
     /// own inputs and is recomputed only when they changed.
@@ -7074,51 +6927,6 @@ impl State {
             match margin {
                 Ok((own, needed)) if own < needed => {
                     self.halted.insert(MARGIN_CROSSING_HALT.into());
-                }
-                Err(_) => {
-                    self.halted.insert(RISK_NUMERIC_HALT.into());
-                }
-                _ => {}
-            }
-        }
-        // A1–D2 review, D1: the release's path-loss resource charges fill
-        // costs only, so the total-wealth bound is the Core's. The loss that
-        // counts is the liquidation-inclusive one: marked trading loss plus
-        // the contract's exit reserve on the open position at the official
-        // mark. Its first crossing of the mandate's maximum loss is latched
-        // after every event (fills move the position, marks its value), so
-        // new risk stops while the exit still fits, not after the marked
-        // loss alone has used the whole budget.
-        if let Some(mark) = &self.official_mark {
-            let price = mark.price_atoms;
-            let contract = &self.config.contract;
-            let liquidation_loss = (|| -> Result<i128> {
-                let wealth =
-                    self.loss_wealth(self.ledger.trading_wealth(price, contract.money_decimals)?)?;
-                let loss = self
-                    .config
-                    .mandate
-                    .loss_reference_equity_product_atoms
-                    .checked_sub(wealth)
-                    .ok_or("loss overflow")?;
-                // The loss of exiting now: the marked loss plus the safety
-                // exit liability of the held position on the observed book.
-                // Not certifiable (Unknown) while the book is not valid or
-                // too shallow: the marked loss alone is compared then, and
-                // the interlock is unhealthy (`State::safety_health`), so
-                // no new risk is sent until the book certifies the exit.
-                let exit = match self.exit_liability(self.ledger.position, price, price, self.clock_ns) {
-                    Ok(exit) => exit.total()?,
-                    Err(reason) if reason.starts_with("Unknown") => 0,
-                    Err(reason) => return Err(reason),
-                };
-                loss.max(0)
-                    .checked_add(exit)
-                    .ok_or_else(|| "liquidation loss overflow".into())
-            })();
-            match liquidation_loss {
-                Ok(loss) if loss > self.config.mandate.maximum_loss_product_atoms => {
-                    self.halted.insert(LIQUIDATION_LOSS_HALT.into());
                 }
                 Err(_) => {
                     self.halted.insert(RISK_NUMERIC_HALT.into());
@@ -7935,37 +7743,21 @@ impl State {
                 }
                 self.clock(mark.receive_ns)?;
                 self.official_mark = Some(mark.clone());
+                self.observe_trading_loss(mark.price_atoms)?;
                 // Not account evidence: the account health stays and is
                 // judged at this mark (`marked`), and so is the safety
                 // interlock's view of it, as an account health at this mark
                 // would be. Without the account health it rests on, the
                 // interlock's view goes.
-                self.consume_loss_at(mark.price_atoms)?;
                 if self.safety.health.is_some() {
                     if let Some(h) = self.health.clone() {
                         self.safety.health = Some(self.safety_health(&h)?);
-                        if self.safety.check_budget(&self.config.mandate).is_err() {
-                            self.halted.insert("risk_budget_exceeded".into());
+                        if self.safety.check_margin().is_err() {
+                            self.halted.insert(MARGIN_COVERAGE_HALT.into());
                         }
                     } else {
                         self.safety.health = None;
                     }
-                }
-                let wealth = self.loss_wealth(
-                    self.ledger
-                        .trading_wealth(mark.price_atoms, self.config.contract.money_decimals)?,
-                )?;
-                let loss = self
-                    .config
-                    .mandate
-                    .loss_reference_equity_product_atoms
-                    .checked_sub(wealth)
-                    .ok_or("mark loss overflow")?
-                    .max(0);
-                if wealth < self.config.mandate.protected_product_atoms
-                    || loss > self.config.mandate.maximum_loss_product_atoms
-                {
-                    self.halted.insert("mark_loss_limit".into());
                 }
             }
             Event::PublicTrade(trade) => {
@@ -8433,16 +8225,16 @@ impl State {
                     return Err("invalid public/private transport health evidence".into());
                 }
                 self.safety.tick(h.observed_ns / 1_000_000)?;
-                self.consume_loss_at(h.mark_price)?;
+                self.observe_trading_loss(h.mark_price)?;
                 // No official mark can be newer than this health (the clock
                 // is monotonic), so this is the health at its own mark.
                 self.health = Some(h.clone());
                 self.safety.health = Some(self.safety_health(h)?);
-                // Account facts are evidence. An exhausted loss or margin
-                // budget latches a reduce-tier halt; rejecting the facts
+                // Account facts are evidence. A breached margin
+                // requirement latches a reduce-tier halt; rejecting the facts
                 // would stop the service with the position still open.
-                if self.safety.check_budget(&self.config.mandate).is_err() {
-                    self.halted.insert("risk_budget_exceeded".into());
+                if self.safety.check_margin().is_err() {
+                    self.halted.insert(MARGIN_COVERAGE_HALT.into());
                 }
                 if self.official_mark.is_none() {
                     self.official_mark = Some(crate::facts::OfficialMark {
@@ -12561,8 +12353,6 @@ struct RiskCut {
 #[derive(Clone, Copy)]
 struct FundedExposureBase {
     wealth: i128,
-    current_loss: i128,
-    stress: Option<crate::risk::OperatingStress>,
     lower_mark: i64,
     upper_mark: i64,
     /// The signed position the base holds; `held` is its size.
@@ -12608,10 +12398,8 @@ impl FundedExposureBase {
         mut funding: AccountMargin, price: i64,
     ) -> Result<()> {
         let contract = &state.config.contract;
-        let mandate = &state.config.mandate;
         let mark = health.mark_price;
-        let (wealth, current_loss, stress, upper_mark, held) =
-            (self.wealth, self.current_loss, self.stress, self.upper_mark, self.held);
+        let (wealth, upper_mark, held) = (self.wealth, self.upper_mark, self.held);
         let (endpoint_loss, endpoint_price_loss) = (self.endpoint_loss, self.endpoint_price_loss);
         let margin_price = upper_mark.max(price);
         let maximum_inventory = low.checked_abs().ok_or("stress inventory overflow")?
@@ -12667,15 +12455,13 @@ impl FundedExposureBase {
         let reducing = self.position != 0
             && low >= self.position.min(0)
             && high <= self.position.max(0);
-        if (stress.is_some_and(|scenario| loss > scenario.maximum_incremental_loss_product_atoms)
-            || stressed_wealth < mandate.protected_product_atoms
-            || equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required))
-            && !reducing
+        if stressed_wealth < 0
+            || (!reducing && equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required))
         {
             return Err("contingent loss exceeds authorized resources".into());
         }
         funding.check_obligations(contract, margin_price, gross, [exit, held_exit])?;
-        state.safety.check_budget_with_loss(mandate, current_loss, loss)
+        state.safety.check_margin()
     }
 }
 

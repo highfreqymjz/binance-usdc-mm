@@ -283,6 +283,10 @@ impl SolverWork for ResourceLimitedWork {
         self.reserve_memory(additional_bytes)
     }
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
+        // Finishing a partially built sparse generator and propagating its
+        // Unknown frontier is safety bookkeeping after the solve deadline.
+        // Memory admission remains mandatory; only the expired time check is
+        // intentionally absent from this method.
         if let Err(reason) = (self.check)(additional_bytes) {
             self.refuse(ResourceRefusal::Memory);
             return Err(format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"));

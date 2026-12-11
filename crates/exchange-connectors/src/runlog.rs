@@ -189,7 +189,6 @@ pub enum Reason {
     HaltWatchdogTakeover,
     HaltReconciliationRequired,
     HaltModelObservationUnsupported,
-    HaltMarkLossLimit,
     HaltOther,
     HaltCleared,
     EmergencyPlanPrepared,
@@ -206,7 +205,7 @@ pub enum Reason {
     // egress, WAL-budget, safe-exit and model-liveness changes.
     HaltComplianceHalt,
     HaltWalBudget,
-    HaltRiskBudgetExceeded,
+    HaltMarginCoverageInsufficient,
     GateBlockedModelUnavailable,
     /// A transition of the automatic model lifecycle (`model_lifecycle`).
     ModelLifecycle,
@@ -388,10 +387,8 @@ impl Reason {
             "watchdog_takeover" => Self::HaltWatchdogTakeover,
             "reconciliation_required" => Self::HaltReconciliationRequired,
             "model_observation_unsupported" => Self::HaltModelObservationUnsupported,
-            "mark_loss_limit" => Self::HaltMarkLossLimit,
-            h if h == mm_core::engine::LIQUIDATION_LOSS_HALT => Self::HaltMarkLossLimit,
             "compliance_halt" => Self::HaltComplianceHalt,
-            "risk_budget_exceeded" => Self::HaltRiskBudgetExceeded,
+            mm_core::engine::MARGIN_COVERAGE_HALT => Self::HaltMarginCoverageInsufficient,
             h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,
             h if h == crate::daemon::PUBLIC_OVERLOAD_HALT => Self::HaltPublicIngressOverload,
             h if h == mm_core::engine::REDUCE_REFUSED_HALT => Self::HaltReduceRefusedRepeatedly,

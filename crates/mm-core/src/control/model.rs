@@ -10,9 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 56;
-
-/// Minimum resting age certified by the timed Post outcome.
+pub const MODEL_SCHEMA_VERSION: u32 = 57;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,18 +467,20 @@ mod memory_tests {
             tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
             sides: [Some(DisposalDepthSide {
                 probability: vec![0.2, 0.3, 0.5],
-                // covered[m] = E[Σ_{j≤m} dist; D ≥ m]; partial[d] = E[Σ_{j≤d} dist; D = d].
-                covered: vec![0.0, 0.8 * 1.0, 0.5 * 3.0],
-                partial: vec![0.0, 0.3 * 1.0, 0.5 * 3.0],
+                cost_support: SweepCostSupport {
+                    covered: vec![None, Some(Interval::point(1.0)), Some(Interval::point(3.0))],
+                    partial: vec![None, Some(Interval::point(1.0)), None],
+                    maximum_request_lots: 2,
+                },
             }), None],
         };
         law.validate().unwrap();
         let outcomes = law.sweep(0, 2).unwrap();
         assert_eq!(outcomes.iter().map(|o| o.filled_lots).collect::<Vec<_>>(), vec![0, 1, 2]);
         assert_eq!(outcomes.iter().map(|o| o.probability).collect::<Vec<_>>(), vec![0.2, 0.3, 0.5]);
-        assert_eq!((outcomes[1].cost_ticks, outcomes[2].cost_ticks), (1.0, 3.0));
+        assert_eq!((outcomes[1].cost_ticks, outcomes[2].cost_ticks), (Interval::point(1.0), Interval::point(3.0)));
         let one = law.sweep(0, 1).unwrap();
-        assert_eq!((one[1].filled_lots, one[1].probability, one[1].cost_ticks), (1, 0.8, 1.0));
+        assert_eq!((one[1].filled_lots, one[1].probability, one[1].cost_ticks), (1, 0.8, Interval::point(1.0)));
         assert!(law.sweep(0, 3).unwrap_err().to_string().starts_with("Unknown"));
         assert!(law.sweep(1, 1).unwrap_err().to_string().starts_with("Unknown"));
     }
@@ -1040,12 +1040,9 @@ impl TouchDepthLaw {
 /// The public law of the external displayed depth a reduce-only sweep takes
 /// (final design §5.2, the authorized disposal's executions): per reducing
 /// side (0 sells into the bids, 1 buys from the asks), over d = 0..=K whole
-/// lots (the last cell D ≥ K), the time-weighted, forgetting-discounted
-/// P(D = d) and the sweep costs in ticks from the external mid,
-/// E[Σ_{j≤m} dist_j; D ≥ m] (`covered[m]`) and E[Σ_{j≤d} dist_j; D = d]
-/// (`partial[d]`). It is the law of the book at the disposal's time,
-/// independent of the cut's book (a declared hypothesis the Learner scores
-/// prospectively); a side without coverage is None.
+/// lots (the last cell D ≥ K), with time-weighted fill probabilities and
+/// measured conditional sweep-cost enclosures. A side without evidence is
+/// unavailable; cost bounds are conditional on the model's observed support.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisposalDepthLaw {
@@ -1060,18 +1057,29 @@ pub struct DisposalDepthLaw {
 #[serde(deny_unknown_fields)]
 pub struct DisposalDepthSide {
     pub probability: Vec<f64>,
-    pub covered: Vec<f64>,
-    pub partial: Vec<f64>,
+    /// Enclosures of the measured sweep cost given the fill outcomes.
+    pub cost_support: SweepCostSupport,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepCostSupport {
+    /// Costs for requested m when D >= m, by m.
+    pub covered: Vec<Option<Interval>>,
+    /// Costs for filled d when D = d, by d.
+    pub partial: Vec<Option<Interval>>,
+    /// Earlier observations censored at a smaller K leave support
+    /// unresolved for any request strictly above this threshold.
+    pub maximum_request_lots: usize,
 }
 
 /// The outcome law of one reduce-only sweep of `lots`: P(filled = f) and
-/// the expected sweep cost (ticks from the mid, summed over the filled
-/// lots) given f, for every f with mass.
+/// a cost enclosure (ticks from the mid, summed over filled lots) given f.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SweepOutcome {
     pub filled_lots: u64,
     pub probability: f64,
-    pub cost_ticks: f64,
+    pub cost_ticks: Interval,
 }
 
 impl DisposalDepthLaw {
@@ -1084,8 +1092,15 @@ impl DisposalDepthLaw {
         for side in self.sides.iter().flatten() {
             let cells = side.probability.len();
             let total: f64 = side.probability.iter().sum();
-            if cells == 0 || side.covered.len() != cells || side.partial.len() != cells
-                || side.probability.iter().chain(&side.covered).chain(&side.partial).any(|value| !(value.is_finite() && *value >= 0.0))
+            let support = &side.cost_support;
+            if support.covered.len() != cells || support.partial.len() != cells
+                || support.maximum_request_lots >= cells
+                || support.covered.iter().chain(&support.partial).flatten()
+                    .any(|cost| cost.validate().is_err() || cost.lower < 0.0)
+            {
+                return Err("invalid disposal cost support".into());
+            }
+            if cells == 0 || side.probability.iter().any(|value| !(value.is_finite() && *value >= 0.0))
                 || (total - 1.0).abs() > 1e-9
             {
                 return Err("invalid disposal depth side".into());
@@ -1099,21 +1114,30 @@ impl DisposalDepthLaw {
     pub fn sweep(&self, side: usize, lots: u64) -> Result<Vec<SweepOutcome>> {
         let law = self.sides.get(side).ok_or("invalid sweep side")?.as_ref()
             .ok_or("Unknown: no disposal depth law on the reducing side")?;
-        let tracked = law.probability.len() - 1;
         let lots_index = usize::try_from(lots).map_err(|_| "sweep size overflow")?;
-        if lots_index > tracked {
-            return Err("Unknown: the reduction exceeds the tracked disposal depth".into());
+        let support = &law.cost_support;
+        if lots_index > support.maximum_request_lots {
+            return Err("Unknown: sweep exceeds measured cost support".into());
         }
+        let cost = |cells: &[Option<Interval>], count: usize| -> Result<Interval> {
+            if count == 0 {
+                Ok(Interval::point(0.0))
+            } else {
+                cells.get(count).copied().flatten().ok_or_else(|| {
+                    "Unknown: sweep lacks a cost enclosure for its fill outcome".into()
+                })
+            }
+        };
         let mut outcomes = Vec::with_capacity(lots_index + 1);
         for d in 0..lots_index {
             let probability = law.probability[d];
             if probability > 0.0 {
-                outcomes.push(SweepOutcome { filled_lots: d as u64, probability, cost_ticks: law.partial[d] / probability });
+                outcomes.push(SweepOutcome { filled_lots: d as u64, probability, cost_ticks: cost(&support.partial, d)? });
             }
         }
         let full: f64 = law.probability[lots_index..].iter().sum();
         if full > 0.0 {
-            outcomes.push(SweepOutcome { filled_lots: lots, probability: full, cost_ticks: law.covered[lots_index] / full });
+            outcomes.push(SweepOutcome { filled_lots: lots, probability: full, cost_ticks: cost(&support.covered, lots_index)? });
         }
         Ok(outcomes)
     }

@@ -18,20 +18,16 @@
 //! | `stage(cut, legal_plan) → (post_decision_belief, immediate_model_reward)` | `pipeline::StageCut::stage` → `pipeline::Staged { states, immediate, error }` | A0 |
 //! | `project(post_decision_belief, release) → sparse weights + applicability` | `kernel::generator::Representatives::project` → `Projection`; read by `publication::ReleasedReader::read` | A1 / A2 |
 //! | `build_rows(exposure_weighted_leaves, policy, model) → sparse L, reward b` | `kernel::generator::build_rows` → `JointRows` (CSR) | A1 |
-//! | `evaluate(L, b, calendar, terminal) → centered V + span_error + time-strip` | `value::evaluate(&Segment)` → `CenteredValues`; terminal `release::settle_until_flat`, calendar `value::CalendarJump`; publication `publication::refine` → `ReleasedTable` | A2 / A5 |
-//! | `enumerate(legal_domain, coverage) → joint plans` | `reference::for_each_candidate`; exact quantity breakpoints `breakpoints` (lots intervals of equal B, proven on the released leaves) | A3 |
-//! | `score(plan, cut, release) → advantage + numerical error + coverage` | `decide::decide` → `Selection` of `Valued { advantage, error }` (B = A − ε_num); rewards scored by `reward::OperatingConstraints::score` | A3 / A5 |
+//! | `evaluate(L, b, calendar, terminal) → centered V + span_error + time-strip` | `value::evaluate(&Segment)` → `CenteredValues`; terminal `terminal::covered_closeout`, calendar `value::CalendarJump`; publication `publication::refine` → `ReleasedTable` | A2 / A5 |
+//! | `enumerate(legal_domain, coverage) → joint plans` | `reference::for_each_candidate`; every legal lots valued (canonical rows: no leaf-box quantity proof) | A3 |
+//! | `score(plan, cut, release) → advantage + numerical error + coverage` | `decide::decide` → `Selection` of `Valued { advantage, error }` (B = A − ε_num); funded rewards evaluated in log wealth units | A3 / A5 |
 //! | `freeze_prediction(exposure, release) → labels; mature(real_facts) → update` | `forecast::step_forecast` (through `engine::State::decision_fill_forecasts`); labels opened and matured by the Learner's `DecisionLabels::decision` (`exchange-connectors` `model_lifecycle/learner/private_calibration.rs`, fed each committed `DecisionRecord` with its decision cut) | A6 |
 //!
 //! # Units
 //!
-//! - Money: USDC as `f64` in the model (`reward::ValueVector`: profit,
-//!   running risk, resources), integer atoms in the ledger. A reward is
-//!   scored once by the release's `OperatingConstraints`: μ in USDC⁻¹ on
-//!   the running risk (USDC²), ν in USDC per request on the request count
-//!   and in USDC per USDC·s, i.e. s⁻¹, on capital-seconds, so that μR and
-//!   νᵀc are USDC (owner-authorized `risk_preference`, `request_price`,
-//!   `capital_seconds_price`).
+//! - Money: USDC in model cash changes and integer atoms in the ledger.
+//!   Funded rewards and value differences use dimensionless log wealth.
+//!   Inventory-risk and resource counts remain diagnostics.
 //! - Quantity: signed lots (`u` base asset per lot, `Contract::units`).
 //! - Price: order prices in ticks; BBO and Official Mark in native price
 //!   atoms. The economic price X is the BBO mid kept at half-atom
@@ -63,7 +59,6 @@
 //! every command the decision prepares. A decision reads one compatible
 //! Model+Value release (`engine::State::compatible_release`) of one
 //! immutable state, once.
-pub(crate) mod breakpoints;
 pub mod condition;
 pub(crate) mod decide;
 pub(crate) mod forecast;

@@ -9,7 +9,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 113;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 116;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -61,7 +61,7 @@ pub struct HorizonFundingEvidence {
     pub disposal: Vec<HorizonFundingSettlement>,
     /// Earliest possible start of the first settlement after `disposal`.
     /// Its window ends after T_g; the release bounds what it can add
-    /// (`release::AfterCutoff`).
+    /// through the terminal closeout certificate.
     pub after_disposal_earliest_ns: u64,
 }
 

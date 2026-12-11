@@ -291,17 +291,19 @@ pub(crate) struct ForecastFailure {
     pub message: String,
 }
 
-/// The exact leaves the counted orders' queue axes can take from the
-/// staged states: the largest over them of Π (ahead + 1)(remaining + 1)
-/// over the counted orders (each exact axis ranges over 0..=its start).
-pub(crate) fn exact_leaves(staged: &[(ModelState, f64)], orders: &[(usize, OrderKey, u64)]) -> u64 {
+/// The queue states the counted orders can pass through from the staged
+/// states: the largest over them of Π (ahead + 1)(remaining + 1) over the
+/// counted orders (lots ahead and lots remaining each range over 0..=their
+/// start). A lower bound on the canonical states the forecast's rows span,
+/// known before the solve: the size its outcomes are binned by.
+pub(crate) fn queue_states(staged: &[(ModelState, f64)], orders: &[(usize, OrderKey, u64)]) -> u64 {
     staged.iter().map(|(state, _)| {
         orders.iter().fold(1u128, |product, &(side, ..)| {
             let factor = state.core.orders.get(side).copied().flatten()
                 .map_or(1, |order| (u128::from(order.ahead) + 1) * (u128::from(order.remaining) + 1));
             product.saturating_mul(factor)
         })
-    }).max().map_or(0, |leaves| u64::try_from(leaves).unwrap_or(u64::MAX))
+    }).max().map_or(0, |states| u64::try_from(states).unwrap_or(u64::MAX))
 }
 
 /// The forecast of the working orders `orders` (side, generation, lots;
@@ -365,18 +367,11 @@ fn solve(
         _ => return Err("invalid fill forecast inputs".into()),
     };
     // The staged states are the exposure points: counts zero on the counted
-    // sides.
-    // Leaves exact on the counted orders' queue coordinates (lots ahead,
-    // lots remaining): a cancellation ahead moves the order to another
-    // leaf instead of folding back into its own as a self-loop, so the
-    // queue's progress towards a fill is kept; the other axes aggregate.
-    let mut axes: Vec<usize> = orders.iter()
-        .flat_map(|&(side, ..)| [super::kernel::generator::axis::AHEAD[side], super::kernel::generator::axis::REMAINING[side]])
-        .collect();
-    axes.sort_unstable();
-    let mut representatives = Representatives::default().with_exact_axes(&axes)?;
-    // Stay weights over the label's own horizon (§4.2), not the long run.
-    representatives.horizon_seconds = Some(seconds);
+    // sides. Every canonical state reached is its own row (the canonical
+    // generator the release solves, its identity anchored on the counted
+    // generations): the queue's progress towards a fill, the counts and the
+    // stopping state are exact coordinates, never aggregated.
+    let mut representatives = Representatives::counting(counting);
     let mut start: BTreeMap<usize, f64> = BTreeMap::new();
     for &(state, mass) in staged {
         if !(mass.is_finite() && mass > 0.0) {
@@ -384,8 +379,8 @@ fn solve(
         }
         let counts = counting.targets.map(|target| target.map(|_| 0));
         let point = ModelState::normalized_counts(state.core, state.phase, counts);
-        let leaf = representatives.add_exposure(point, mass, economics.tick_atoms)?;
-        *start.entry(leaf).or_insert(0.0) += mass;
+        let row = representatives.add_exposure(point, mass, work)?;
+        *start.entry(row).or_insert(0.0) += mass;
     }
     // The response is an addition to the moments: when its rows, its chain
     // or its resolution cannot be had, the moments are formed without it
@@ -566,8 +561,7 @@ mod tests {
     /// from the front (the first print freezes the count). The order fills
     /// only if both lots ahead leave by cancellation before any print:
     /// P(F > 0) = (ν/(ν + λ))², 1/4 at ν = λ (the horizon's remainder is
-    /// below e^{−2·60}). On leaves aggregated over the queue the
-    /// cancellation folds back into its own leaf and the forecast is 0.
+    /// below e^{−2·60}). Each queue position is its own canonical row.
     #[test]
     fn a_cancellation_ahead_moves_the_queue_towards_a_fill() {
         let (nu, lambda, seconds) = (1.0, 1.0, 60.0);

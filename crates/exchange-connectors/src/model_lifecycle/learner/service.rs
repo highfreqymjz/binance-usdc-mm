@@ -412,7 +412,7 @@ impl ServiceCalibration {
     /// The identified, current private rows only: an unidentified cohort,
     /// or one frozen by its budget (its fit no longer follows its
     /// observations), leaves its condition to the parent law.
-    pub fn law(&self, forgetting: &Forgetting) -> ConditionalServiceLaw {
+    pub(super) fn law(&self, forgetting: &Forgetting) -> ConditionalServiceLaw {
         ConditionalServiceLaw {
             rows: self.cohorts.iter().filter(|cohort| Self::published(cohort, forgetting).identified && !cohort.frozen)
                 .map(|cohort| ServiceRow {
@@ -425,7 +425,7 @@ impl ServiceCalibration {
         }
     }
 
-    pub fn status(&self, forgetting: &Forgetting) -> ServiceStatus {
+    pub(super) fn status(&self, forgetting: &Forgetting) -> ServiceStatus {
         ServiceStatus {
             cohorts: self.cohorts.len(),
             identified: self.cohorts.iter().filter(|cohort| Self::published(cohort, forgetting).identified).count(),
@@ -453,7 +453,7 @@ impl ServiceCalibration {
             .ok().map_or(0.0, |index| self.cohorts[index].retained(candidate).value)
     }
 
-    pub fn observations_for(&self, condition: ServiceCondition) -> u64 {
+    pub(super) fn observations_for(&self, condition: ServiceCondition) -> u64 {
         self.cohorts.binary_search_by_key(&condition, |cohort| cohort.condition)
             .ok().map_or(0, |index| self.cohorts[index].observed)
     }
@@ -462,7 +462,7 @@ impl ServiceCalibration {
     /// lots behind the Trader's belief `ahead` at the ending print, at
     /// `now_ns`.
     #[allow(clippy::too_many_arguments)]
-    pub fn observe(
+    pub(super) fn observe(
         &mut self, condition: ServiceCondition, filled: u64, ahead: &QueueBelief, now_ns: u64,
         forgetting: &mut Forgetting, work_limit: usize, byte_limit: usize,
     ) {

@@ -491,8 +491,7 @@ impl Ledger {
             .ok_or("exact cash overflow")?;
         Ok((exact, factor))
     }
-    /// Marked wealth on `risk_cash`: what loss limits, consumed loss and
-    /// the marked-wealth readout use.
+    /// Marked wealth on risk cash for the account readout.
     pub fn risk_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
         self.marked_position(price)?
             .checked_add(self.risk_cash(money_decimals)?)
@@ -500,9 +499,7 @@ impl Ledger {
     }
     /// Marked wealth net of capital flows: `risk_wealth` less the exact
     /// net capital booked (`cash_flow` with `capital`), rounded down to a
-    /// money atom. This is the wealth the risk mandate's loss limit and
-    /// protected floor are measured on: a deposit does not widen them and a
-    /// withdrawal is not a loss. Never above the exact value.
+    /// money atom. External capital flows are excluded from trading P&L.
     pub fn trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
         let marked = self.marked_position(price)?;
         self.trading_cash(money_decimals)?

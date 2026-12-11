@@ -251,6 +251,83 @@ pub const BINANCE_CONNECTION_LIFETIME: Duration = Duration::from_secs(23 * 3600 
 /// A listen key is valid for 60 minutes after creation or its last keepalive
 /// (user-data-streams/Connect); keep it alive at half that.
 pub const LISTEN_KEY_RENEWAL: Duration = Duration::from_secs(30 * 60);
+/// The listen key's keepalive for one private session, on a thread of its
+/// own: every `interval` it renews the key (a blocking REST request, kept
+/// off the read loop), through the same broker permits. The first failure
+/// is kept for the read loop (`failed`), which ends the connection; the
+/// thread stops when the session drops it.
+struct Keepalive {
+    shared: std::sync::Arc<(std::sync::Mutex<KeepaliveState>, std::sync::Condvar)>,
+}
+
+#[derive(Default)]
+struct KeepaliveState {
+    stop: bool,
+    failed: Option<String>,
+}
+
+impl Keepalive {
+    fn start(
+        client: Client, credentials: &Credentials, key: String, broker: std::sync::Arc<crate::broker::Broker>,
+        interval: Duration,
+    ) -> Result<Self> {
+        let credentials = Credentials::new(credentials.key.clone(), credentials.secret.clone())?;
+        let shared = std::sync::Arc::new((std::sync::Mutex::new(KeepaliveState::default()), std::sync::Condvar::new()));
+        let worker = std::sync::Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("listen-key".into())
+            .spawn(move || {
+                crate::model_lifecycle::placement::leave_event_core();
+                let (lock, stopped) = &*worker;
+                let mut due = Instant::now() + interval;
+                loop {
+                    {
+                        let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while !state.stop {
+                            let Some(left) = due.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else { break };
+                            state = stopped.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+                        }
+                        if state.stop {
+                            return;
+                        }
+                    }
+                    let renewed = (|| -> Result<()> {
+                        let ticket = crate::broker::permit(&broker, mm_core::service::Kind::ListenKey)?;
+                        let result = client.binance_listen_key(&credentials, Some(&key));
+                        let status = result
+                            .as_ref()
+                            .err()
+                            .and_then(|e| e.strip_prefix("listen-key HTTP "))
+                            .and_then(|e| e.split_whitespace().next())
+                            .and_then(|e| e.parse::<u16>().ok());
+                        crate::broker::finish(ticket, result.is_ok(), status, None);
+                        result.map(|_| ())
+                    })();
+                    if let Err(reason) = renewed {
+                        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed = Some(reason);
+                        return;
+                    }
+                    due = Instant::now() + interval;
+                }
+            })
+            .map_err(|_| "listen-key keepalive could not start")?;
+        Ok(Self { shared })
+    }
+
+    /// The keepalive's failure, once it failed.
+    fn failed(&self) -> Option<String> {
+        self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed.clone()
+    }
+}
+
+impl Drop for Keepalive {
+    fn drop(&mut self) {
+        let (lock, stopped) = &*self.shared;
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stop = true;
+        stopped.notify_all();
+    }
+}
+
 /// Disconnect reason of a planned rotation.
 pub const BINANCE_CONNECTION_LIFETIME_REASON: &str = "planned Binance connection rotation";
 /// One WebSocket of a worker session and its liveness clocks.
@@ -520,7 +597,18 @@ pub fn run_with_clock(
                 emit(attempt, Body::PrivateReady, clock(false)?)?;
             }
             let mut _subscriptions: BTreeSet<String> = BTreeSet::new();
-            let mut last_renew = time.now();
+            // The listen key is kept alive off this read loop (its keepalive
+            // is a blocking REST request): stopped when the session ends.
+            let keepalive = match &listen_key {
+                Some(key) => Some(Keepalive::start(
+                    client.clone(),
+                    credentials.as_ref().ok_or("missing credentials")?,
+                    key.clone(),
+                    std::sync::Arc::clone(&options.broker),
+                    tuning.listen_key_renewal,
+                )?),
+                None => None,
+            };
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
             let mut backlog = true;
@@ -531,9 +619,6 @@ pub fn run_with_clock(
                     wake = wake
                         .min(link.last_ping + tuning.ping_interval)
                         .min(link.last_message + tuning.silence_timeout);
-                }
-                if listen_key.is_some() {
-                    wake = wake.min(last_renew + tuning.listen_key_renewal);
                 }
                 let read_timeout = if backlog {
                     Duration::ZERO
@@ -553,27 +638,11 @@ pub fn run_with_clock(
                     rotated = true;
                     return Err(BINANCE_CONNECTION_LIFETIME_REASON.into());
                 }
-                if let Some(key) = &listen_key
-                    && time.now().saturating_duration_since(last_renew) > tuning.listen_key_renewal
-                {
-                    let ticket =
-                        crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
-                    let result = client.binance_listen_key(
-                        credentials.as_ref().ok_or("missing credentials")?,
-                        Some(key),
-                    );
-                    let status = result
-                        .as_ref()
-                        .err()
-                        .and_then(|e| e.strip_prefix("listen-key HTTP "))
-                        .and_then(|e| e.split_whitespace().next())
-                        .and_then(|e| e.parse::<u16>().ok());
-                    crate::broker::finish(ticket, result.is_ok(), status, None);
-                    // A failed keepalive (e.g. -1125, key unknown) ends the
-                    // connection: the next attempt creates a new key and the
-                    // private disconnect forces account reconciliation.
-                    result?;
-                    last_renew = time.now();
+                // A failed keepalive (e.g. -1125, key unknown) ends the
+                // connection: the next attempt creates a new key and the
+                // private disconnect forces account reconciliation.
+                if let Some(reason) = keepalive.as_ref().and_then(Keepalive::failed) {
+                    return Err(reason);
                 }
                 // Each socket is edge-triggered: read until WouldBlock, or the
                 // rest of a burst waits for an unrelated later event.

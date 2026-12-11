@@ -456,12 +456,12 @@ def forecast_summary(control):
             value = block.get(name)
             block[name + "_share"] = (value / orders if isinstance(value, int) and isinstance(orders, int)
                                       and orders > 0 else None)
-        leaves = []
-        for bucket, pair in sorted((forecast.get("by_leaves") or {}).items(), key=lambda item: int(item[0])):
+        queue_states = []
+        for bucket, pair in sorted((forecast.get("by_queue_states") or {}).items(), key=lambda item: int(item[0])):
             if isinstance(pair, list) and len(pair) == 2 and all(isinstance(v, int) for v in pair):
-                leaves.append({"log2_leaves": int(bucket), "orders": pair[0], "unknown": pair[1],
+                queue_states.append({"log2_queue_states": int(bucket), "orders": pair[0], "unknown": pair[1],
                                "unknown_share": pair[1] / pair[0] if pair[0] > 0 else None})
-        block["by_leaves"] = leaves
+        block["by_queue_states"] = queue_states
         out["forecast"] = block
     return out
 

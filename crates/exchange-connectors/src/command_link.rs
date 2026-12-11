@@ -16,23 +16,31 @@ use crate::rest::Response;
 use std::collections::BTreeMap;
 
 /// The command connection as the order writer sees it: a nonblocking send
-/// and a wait for one request's answer. Implemented over the transport's
+/// and a nonblocking take of one request's answer. Implemented over the transport's
 /// IO owner (A4), which reads the connection and routes each answer to the
 /// request it belongs to.
 pub(crate) trait CommandSender: Send + Sync {
-    /// Hand `write` to the sending connection now.
-    fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent>;
-    /// The answer to `handoff`, waiting until `until` at most; None when
-    /// none came by then.
-    fn wait(&self, handoff: &Handoff, until: std::time::Instant) -> Option<CommandEvent>;
+    /// Validate the dispatch window at the transport's handoff boundary.
+    fn send_validated(
+        &self, write: CommandWrite, validate: &mut dyn FnMut() -> crate::Result<()>,
+    ) -> std::result::Result<Handoff, NotSent>;
+    /// The answer to `handoff` if it has come, without waiting.
+    fn take(&self, handoff: &Handoff) -> Option<CommandEvent>;
+    /// Stop awaiting `handoff`: a later answer goes to the session queue.
+    fn abandon(&self, handoff: &Handoff);
 }
 
 impl CommandSender for crate::network::command::CommandIo {
-    fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
-        crate::network::command::CommandIo::send(self, write)
+    fn send_validated(
+        &self, write: CommandWrite, validate: &mut dyn FnMut() -> crate::Result<()>,
+    ) -> std::result::Result<Handoff, NotSent> {
+        crate::network::command::CommandIo::send_validated(self, write, validate)
     }
-    fn wait(&self, handoff: &Handoff, until: std::time::Instant) -> Option<CommandEvent> {
-        crate::network::command::CommandIo::wait(self, handoff, until)
+    fn take(&self, handoff: &Handoff) -> Option<CommandEvent> {
+        crate::network::command::CommandIo::take(self, handoff)
+    }
+    fn abandon(&self, handoff: &Handoff) {
+        crate::network::command::CommandIo::abandon(self, handoff)
     }
 }
 

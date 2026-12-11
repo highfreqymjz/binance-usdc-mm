@@ -1979,7 +1979,7 @@ pub(crate) struct ForecastCounts {
     pub(crate) response_unknown_memory: u64,
     pub(crate) response_unknown_law: u64,
     /// ⌈log₂ L⌉ → [orders, Unknown].
-    pub(crate) by_leaves: BTreeMap<u32, [u64; 2]>,
+    pub(crate) by_queue_states: BTreeMap<u32, [u64; 2]>,
 }
 
 impl ForecastCounts {
@@ -1990,8 +1990,8 @@ impl ForecastCounts {
             return;
         }
         self.orders = self.orders.saturating_add(orders);
-        let bin = u64::BITS - outcome.exact_leaves.saturating_sub(1).leading_zeros();
-        let entry = self.by_leaves.entry(bin).or_default();
+        let bin = u64::BITS - outcome.queue_states.saturating_sub(1).leading_zeros();
+        let entry = self.by_queue_states.entry(bin).or_default();
         entry[0] = entry[0].saturating_add(orders);
         if let Some(refusal) = outcome.corrected_refusal {
             let count = match refusal {
@@ -4045,7 +4045,7 @@ mod forecast_count_tests {
         };
         FillForecastOutcome {
             orders: vec![order; orders], joint: None, corrected_error: refusal.map(|_| "Unknown".to_string()),
-            base_error: None, corrected_refusal: refusal, base_refusal: None, response_refusal: None, exact_leaves: leaves,
+            base_error: None, corrected_refusal: refusal, base_refusal: None, response_refusal: None, queue_states: leaves,
         }
     }
 
@@ -4061,6 +4061,6 @@ mod forecast_count_tests {
         counts.record(&outcome(0, 9, Some(ForecastRefusal::Law)));
         assert_eq!(counts.orders, 6);
         assert_eq!((counts.unknown_work, counts.unknown_memory, counts.unknown_law), (2, 1, 1));
-        assert_eq!(counts.by_leaves, BTreeMap::from([(0, [2, 0]), (2, [2, 2]), (3, [2, 2])]));
+        assert_eq!(counts.by_queue_states, BTreeMap::from([(0, [2, 0]), (2, [2, 2]), (3, [2, 2])]));
     }
 }

@@ -1,6 +1,28 @@
 # R4 实施交接、顺序与验收（2026-12-09 UTC）
 
-唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以下面「最终收尾」为准（每条写明实际做过的验证）；数学验收、协议验收与目标机性能仍为 NotVerified。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
+## 当前收敛状态（2026-12-10，PR #880）
+
+本节是现行状态的唯一摘要，历史段落只记录当时事实，不构成当前实现合同。生产经济目标为完整自融资净财富的期望对数增长，规范状态含正财富区间与 Funding 游标。规范生成器不含聚合叶或资源后备；`Unbuilt`/`Missing` 的续值为 `Unknown`，依赖该值的动作不可估。生产发布入口要求已核账财富。`wealth=None` 的线性分数仅供非经济统计/预测消费者使用，不得进入普通报价发布或经济排序。
+
+已知未完成项包括 WealthKey 状态数、不同财富区间数、生成元非零项、峰值内存、构建/传播时耗和实际经济机会覆盖的目标环境测量，Linux release build，以及 inline WS 竞争路径的端到端验收。当前任务遵照维护者要求不运行测试、不编译。未取得的运行数据不得以估算代替。
+
+本轮继续删除了仅对无财富状态有效的货币终端求解、旧刷新误差及候选刷新枚举、风险/资源加权打分，终端统一调用 `covered_closeout`，Funding 统一推进财富与日历游标。旧设计专属测试随被删接口移除，相关保留夹具改为财富状态，均未运行。`ReleaseSolve` 只保留真实日志消费者需要的深档分支规模。发送时刻在签名编码完成、最终窗口复验之后由传输交接记录，先持久化 Sent 再处理同轮回执。区间精确加法保持中性现金循环的财富键，WealthKey 反序列化验证正有限财富。
+
+本轮静态检查为变更 Rust 文件语法解析、旧符号与调用点核对和 `git diff --check`。这轮源码未取得编译、测试或目标环境运行结果。
+
+唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以上述「当前收敛状态」为准。以下历史段落保留当时事实，不再作为执行合同。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
+
+## 规范收敛（2026-12-10，分支 `claude/r4-canonical-convergence`，基于 main `d856aa10`，合并 `codex/r4-dynamic-equity` `f873132b`）
+本节取代下面「最终收尾」中关于聚合后备、残差细化与数量断点的条目。验证只有编译：按维护者指示未运行任何测试。
+- `c27d8310` P0 数量证明冲突：规范行是 `Leaf::whole`（无界盒），`breakpoints::same_rows` 因此对整侧返回 `[minimum, maximum]`，一个数量的值被当作整侧的值。删除 `control/breakpoints.rs`、`decide_lot_by_lot`、`quantity_intervals`、`BreakpointCut`、`Coverage.proven/proof_work`、`LevelCount.proven`、`LiveScanCoverage.quantities_proven/breakpoint_proof_work`；`select_over_support` 并入 `decide_over_support`。现在每侧每个合法整数数量都直接估值。新增回归测试 `canonical_rows_value_every_lots_of_a_side`（未运行）。
+- `83b781ab` 规范生成器唯一表示：删除 `Leaf`、`Integration`、`ArrivalFlux`、`TiltSlope`、`stay_weights`/`stay_weight_slopes`、`entered_stay`、`exp_divided_difference`、`Projection`、`with_exact_axes`、`canonical_exhausted`、`add_class/split/merge/siblings_of`、`ParentArrivals`、`horizon_seconds`、`ModelState::digest/features`、`kernel/refine.rs`、`decide::comparisons`。新增 `Representatives { nodes: Vec<Node>, by_state, anchors }`，`admit` 资源拒绝即错误，`build_rows` 中断后余行 Unbuilt、读不到律为 Missing，不回退。`ReleasedTable` 改为 `rows: Vec<ModelState>` + `rows_by_state` 排序索引，`project` 二分精确查找（热路径不再计算 SHA）。暴露枚举未完成时记 `exposure_ended`，刷新视为覆盖缺失。私有成交预测（`forecast::solve`）用 `Representatives::counting` 在规范生成器上求解，`exact_leaves` 改名 `queue_states`（报告键 `by_queue_states`、`log2_queue_states`）。
+- `ed4c9ffc` 普通 WS 写不再每单开 `order-write` 线程：Trader 在零等待授权守卫下内联发送，非阻塞取回执（`CommandSender::take/abandon`）；保护/恢复 REST 写保留工作线程。listenKey 续期移出私有流读循环，每个私有会话一个 `listen-key` 保活线程，读循环只检查其失败。`model_lifecycle/host.rs` 观察队列的 `Arc<State>` 经核对保留：各 learner 的 `observe(before, after, event)` 读取前后两个状态。
+- `a237b1b6` 合并动态权益分支：财富坐标与 Funding 游标进入规范 `ModelState`（serde，拒绝未知字段）；对方分支的叶投影/类叶路径不再存在，财富状态就是自己的规范行。`Switch` 每行一个状态，未越过普通 Funding 边界的财富状态无后继；`funding_jump` 把每个规范行移到其已资金后继行；`admit_funding_successors` 在节点表上登记。`improvement_split` 不在 Funding 时钟窗内切分并计入片段包络（移植自对方工作树最后一处未提交修改）。
+- `36ed9caa` mkconfig 删除已退役 `statistical_confidence` 拒绝（Rust `PublicLearning` 本就拒绝未知字段，mkconfig 每次新建该策略）；两处 lint 残留。
+- `3b0cd5ac` 43 个 crate 根不可达的 `pub` 收窄为 `pub(crate)`/`pub(super)`。
+- 验证：`cargo check --workspace --all-targets --all-features --locked` 无警告；`cargo clippy --workspace --all-features --all-targets --locked -- -D dead_code -D unused` 无错误；`python3 -m py_compile` 通过 mkconfig/mkpolicy/report。未运行测试；WS 内联发送是安全路径改动，未在任何环境执行。
+- 版本：STATE 203、MODEL 57、SNAPSHOT 116。部署必须新实例、新 WAL。
+- 仍未完成：规范可达状态的实际规模、非零元、内存与目标机资源测量；资源不足时只有 Unknown（没有有证投影）；发布侧暴露与条件分区比较复用同次 staged 候选，最终发布不再计算并丢弃一次 selection；读路径（`order-identity`、`account-read-ws`）仍按请求开后台线程。
 
 ## 最终收尾（2026-12-10，分支 `claude/r4-final-closeout`，基于 main `62f0c58d`，已推送，PR #878 未合并）
 提交（按顺序）与实际验证，没有一项是生产验收：
@@ -19,14 +41,14 @@
 - `0f44f415` 价值发布：
   - 超时根因（CPU 采样 + 停止判据探针）：Schur 约化路径的 13 行系统（Λ≈1/s，视界 599 s）数值预算 1.85149361e8 低于不可消除的终端误差 1.85149378e8，节点永远不能停止，26 万步空转到期限。修复：约化在数值预算不超过「终端误差 + 2·s·half(1+κ)」时以 BoundOverBudget 拒绝；通用传播在任一未完成节点的单调误差已超预算时停止并交回有效部分界。
   - `PoissonTails` 改为 Fox–Glynn：众数起递推、截断与归一化误差认证、S/M1/M2（阶乘矩）正项反向累计、L 以下闭式、O(1) 查询；已完成节点退出传播循环；pmf 同表。
-  - 规范状态直接求解：`Representatives::canonical` 为发布与处置的默认表示，每个规范状态一行、只建一次、权重为一，无到达通量/停留权重/占用；资源拒绝再开新行后才落入类聚合叶（残差细化只在此时运行）；发布表按规范状态摘要精确查找。价格保留为精确坐标：手续费按价格逐档取整、保证金分档，严格仿射平移不成立。
+  - 规范状态直接求解：`Representatives::canonical` 为发布与处置表示，每个规范状态一行、只建一次、权重为一；资源拒绝后续行为为 `Unbuilt`/`Unknown`，没有聚合叶回退；发布表按规范状态精确查找。价格保留为精确坐标：手续费按价格逐档取整、保证金分档，严格仿射平移不成立。
   - Amend 被接受时旧代数已离开 → 场所拒绝（不安装）；参考 Amend 到 0 手被拒绝（同 Post）。
   - Hawkes 未观测前史：平稳条件均值 Λ=(I−B)⁻¹μ(x)、E[h]=Λ·E[g] 在首次观测协变量时初始化记忆（`MarketState::omitted_prehistory_from_ns`）；原「上界」证据改为前史截点 `PrehistoryCut`。
   - 验证：`cargo check --workspace --all-targets --locked` 无警告。在规范模式与 Amend 修复之前的 release `engine_rig::` 为 7 过 8 败、全部不再超时、15 个测试 0.72 s 跑完（7 个 `invalid replacement generation`——即上述 Amend 缺陷，1 个 `health cannot bypass complete account reconciliation`）。规范模式及 Amend 修复之后未运行测试；Fox–Glynn 对照测试最后一次在 x=599 失败（参照 pmf 自身误差超过旧容差，容差已改，未复跑）。
 - FIFO 饱和点核对：`saturated_tail` 的饱和量 = r + 该档全部外部量 ≥ A + r + B，价格响应按观测饱和成交的联合标记条件积分，不随 FIFO 饱和截断；未改。
 - 基线：origin/main `62f0c58d` 的测试本身约 61 个失败（exchange-connectors 36/111），原因含夹具标的不一致、请求计时策略、命令窗口成本缺失、发布期限等；按维护者「不需要修复测试」指示，此后未继续修测试。
 - 版本：STATE 200、MODEL 56、SNAPSHOT 113、control-learner-v70、trader-learning-v18。部署必须新实例、新 WAL。
-- 未完成：正双侧机会 → Desired/Attempt 的真实决策链证明（规范模式下未运行）；规范状态实际规模、生成元非零项、内存与目标机资源测量；有证 FSP 层未实现（资源不足时由聚合层承担）；旧聚合数据结构（stay_weights、到达通量、refine）仍作为资源后备保留未删；完整测试与生产 release build；东京只读验收（需维护者授权，不发普通单）。Relative γ/W* 与 maximum_loss、Hawkes 稳定性证书、联合报价、私有反馈按收尾要求保留未改。
+- 未完成：正双侧机会 → Desired/Attempt 的真实决策链证据；规范状态及不同财富区间数量、生成元非零项、内存与目标机资源测量；资源不足时由 `Unbuilt`/`Unknown` 传播，不做聚合回退；生产闭环及目标 Linux release build；东京只读验收（需维护者授权，不发普通单）。旧 Relative γ/W* 经济模型不属于当前合同。
 
 ## 历史交接（2026-12-09，main `9cea4122`）
 - R4 最终审计（r4-reviews/r4-final-audit.md）列出的缺口已全部以 PR 关闭并合并：跨市场参考流删除（#850）、搜索顺序与上一赢家（#852/#853）、参考策略深档（#857/#867/#868）、数量精确断点（#861）、无界成交量尾部 Bin(V,p(V))（#851）、相位断点 k=1..n（#854）、REST 审计与账户/持仓读走 WS（#856）、报告 markout/盯市对照/私有延迟（#859）、无来源常数（#858/#862/#863/#864/#866）、数据驱动标记分桶与 trade_lots（#872）、Jeffreys 尾部成功率（#873）、得分增益按遗忘衰减（#874）、深度不平衡档数 L 数据驱动并删除 imbalance_levels（#875/#876）、撤单删失按交易时间归属（#869）、Mark 基差量化到价格原子（#860，支撑只取决于原子范围，保证金逐位不变）。
@@ -45,7 +67,7 @@
 - R4 最终验收核对（/Users/beluga/Projects/mm-r3-work/r4-reviews/r4-final-audit.md）发现的缺口，正在补：跨市场参考流仍是生产特征（A6 公共，按 R4 §1/§3 核实后删除）；实时搜索顺序先单侧后双侧、未优先上一赢家（收尾第 16 行）；参考策略在模型状态上无深档支持；数量精确断点仅逐 lot 穷举；无界成交量尾部整行 Unknown；相位断点选择无调用者；REST 逐端点审计清单；报告缺 markout、盯市 vs 风险代理对照、按侧未分辨计时、#408 若干测量行；mkconfig 的 trade_lots/imbalance_levels/0.99 与 3/4 份额来源；official_mark 的 32/32/4096 等上限来源；注释中 R3 §16/§17 引用。
 - 已决定：#791 撤回——stress 上限已在 decide 合法域内（现为 check_live_plan → check_risk_at → FundedExposureBase::check，#803），改为只加反例测试，并把 Abandoned 命令的具体原因带入 omissions 文本（A0）。η 稀有成员问题选 (c) 证据驱动拆块，单独 PR（A6 私有）。 自有挂单两界（#816）：Core 维护上界（含未确认/在途）与下界（只含确定在簿）；合法域与发送边界的支持域门两界都要过；决策侧市场协变量与控制切面只扣已确认上簿的量、不因两界不一致降级——在途命令的效应由内核相位律表示；只有 Learner（learning_window、touch_depth、exit_value）对两界不一致的档位删失（A6 私有）。
 - 后续：#411 退役对照见 #411 评论；剩余无消费者代码（moments CountMoments/JointFills、generator from_csr/Horizon、forecast tilt_fill_marks 等）由 A0 逐项接线或删除；A6 公共核 input.rs 公共源去重窗口 256 的来源；#408 目标机测量按 OPERATIONS“#408 测量索引”。
-- （历史，exit_reserve 与 Mark 年龄门已由「最终收尾」`840fc8c2`/`5c5a35a8` 处理）当时待维护者决定：Relative γ 与 W* 是否受 maximum_loss 约束；`maximum_mark_age_ms` 3000 ms 默认值无来源；`contracts.rs` 的 `exit_reserve_numerator/denominator` 只来自所有者策略文件（mm-mkconfig.py:390、mm-mkpolicy.py:169），无交易所或推导来源，用于 required_margin、isolated maintenance_and_exit 与 FundedExposureBase::check——A0 判断其退出成本已由 `execution_fee_reserve(reduce_only)`、`operating_stress` 与处置深度律覆盖，建议删除，但它是授权/风险字段，未经维护者决定不改；部署前目标机实测按 OPERATIONS 清单。
+- 历史配置审查记录：固定 Mark 年龄门与所有者 `exit_reserve` 比率已由后续提交处理。当前偿付与处置约束见 `SYSTEM_INVARIANTS.md`，不将旧 Relative γ/W* 经济模型作为合同。
 
 ## 本轮源码更新（历史取证，已合并；后续变化见「当前交接」）
 - `select::optimize_live_quotes` 直接读取 `ReleasedTable.command_phases` 和发布条件分区，不再调用 `ProductionLaw::from_model`。发布后台产生并持久化相位律，快照 schema 97。按责任类排序的 `rows_by_class` 用二分定位同类叶；`ReleasedReader` 在每次搜索前确定时间节点和价值跨度，每个候选共用。
@@ -112,7 +134,41 @@
 4. 维护者核对实际经营资本、风险/停止与保护权限、T/T_g、旧实例和待部署 SHA，明确批准后按 OPERATIONS 新实例交接。不存在先证明 Alpha 才批准收集真实数据的循环。
 
 ## 第二阶段：授权内真实经营研究
-真实单/双侧在簿率（授权时间与可观测时间分母）、空档原因、库存损益与 BBO 风险代理对照、成交/撤单/补单、队列、markout、预测 T/C、费用/Funding、净财富、条件误差及新发布消费。按真实依赖与样本不确定性评估是否继续；不设固定 500/2000 笔门、固定利润或收益保证，不据缺少正样本断言市场无 edge。所有者事先批准资本、保护及停止标准；没有授权不能上线或增加风险。阶段一可 PASS 而阶段二 NotVerified；后者不能伪造，真实证据到齐才关闭 #408/总合同。现有风险、亏损锚、杠杆及已用额度保持不变。
+真实单/双侧在簿率（授权时间与可观测时间分母）、空档原因、库存损益与 BBO 风险代理对照、成交/撤单/补单、队列、markout、预测 T/C、费用/Funding、净财富、条件误差及新发布消费。按真实依赖与样本不确定性评估是否继续；不设固定 500/2000 笔门、固定利润或收益保证，不据缺少正样本断言市场无 edge。所有者事先批准资本、保护及停止标准；没有授权不能上线或增加风险。阶段一可 PASS 而阶段二 NotVerified；后者不能伪造，真实证据到齐才关闭 #408/总合同。旧实例的风险记录按原版本保留；新实例以专用动态权益和独立保护授权启动。
 
 ## 记录规则
 每个工作包记录：base→SHA/PR、负责文件、实际消费者、数学/协议/编译证据、已删除项、当前覆盖与阻塞、下一步。历史仅保留 Git；最终只有数学、权威不变量、当前实施与运行/部署手册，不另写旧算法或过渡方案。
+
+### SOLUSDC 动态权益与授权责任（历史状态，现行合同见本页顶部）
+
+历史实现记录曾包含相对风险权重讨论。现行生产经济目标仅为完整自融资净财富的期望对数增长，旧风险/请求/资本秒价格不属于经济评分。真实账务统计、压力情景、动态账户权益、授权及独立保护仍是生产责任。
+
+
+历史记录：当时对数财富生产接线尚未完成。该状态已由后续实现替代，当前接线范围见顶部摘要和源码。
+
+
+历史记录：处置深度 Model 57 保留各成交量成本区间。生产财富与 Funding 后继的当前状态见顶部摘要，终端与遗漏路径证书仍需按现行规范审计。
+
+
+规范财富坐标已从交易者核账切面接入，BBO 与交易所 Mark 在初始化时按同一切面换算。普通联合事件和已可解析的资金费后继用对数增量；候选比较保留该坐标，发布表只按规范状态（含财富键）精确读数。Funding 以日历序号扩展后继，缺少财富节点时只标记不可估。T_g 尚无剩余义务的完整净财富证书，持仓账务、Funding 时钟窗和资源拒绝仍需闭环验证。最新通过打包的快照是 c6fc4188，早于这些改动；正机会夹具在 GTX 修复后已进入求值，但实际截止仍返回 Unknown。
+
+
+Core State 203 移除了新授权中的风险偏好、请求价格和资本秒价格，配置迁移只承接批准的压力幅度。规范财富估值在外部资金流、成交和 Mark 变更后使用新的已核账 BBO 财富切面。Snapshot 116 的前台读值要求精确财富键。仍待完成的生产资格包括 T_g 未结责任的净财富区间、非零宽度 Funding 时钟窗的价值证书、有限资源下的可用值以及整条实盘准备链。
+
+财富截断的认证必须覆盖被截去的事件路径。若从当前财富 W 出发，遗漏路径的概率上界为 p，且这些路径的最终净财富经证明都落在正区间 [L,U]，则它们未计入的期望对数增量落在由 0、p·log(L/W)、p·log(U/W) 决定的区间内。仅有 Poisson 尾部概率不能提供该证书。若正下界无法成立，现有尾部概率不能排除无界损失。Funding 的时间误差也必须界定两种事件顺序造成的全部净财富差异，包括后续处置，单独界定当次 Funding 金额不足以作证。最小名义金额、离散手数与保证金档位会让两条相对敞口相同的路径具有不同的后续合法行动，因此当前实现保留绝对财富坐标。
+
+同一策略段且与其他资金费边界分离的时钟窗，现按跳转前后两个闭合财富域认证。固定日历跳转在窗内移动时，两侧半群的变化分别由窗口长度乘以 `最大离开率 × 续值跨度 + 最大奖励率` 控制。跳转前的续值跨度同时覆盖资金费效用区间，跳转后的跨度沿用已有终端误差。结果以跨度误差计入发布。资金费时间窗横跨策略或其他日历边界时仍缺少相应证书，未闭合的财富行保持不可估。
+
+处置阶段中，实际库存为零、没有在场订单且没有仍能开仓的请求时，后续财富增量精确为零。尚未收到的成交回报或已发生的指令结果不改变这一定值，因为联合事件在实际成交时已计入库存、价款和费用。这类状态在价值生成元内吸收，避免展开纯市场后继，实盘核账与 Watchdog 的义务照常保留。仍有库存或可执行订单的截止状态需要独立的净财富证书。
+
+每个资金费阶段只保留一个已结清处置续值行。进入该行前，联合事件按路径的实际权益计入对数增量。进入后库存为零且无可执行风险，资金费与处置的后续增量均为零，故市场、绝对权益和待回报记录可以从这一求解行的键移除。该归并不适用于普通交易阶段或仍有经济责任的处置状态。
+
+Snapshot 115 的生产序列化移除了旧的风险和资源权重。旧权重示例只在单元测试构建内存在，且不会写入快照。普通生产价值发布依赖核账财富及完整对数转移，统计预测仍可使用现金分量。Snapshot 114 依旧需要原版本解释，新实例建立新的发布快照。
+
+对截止时仍持仓且盘口覆盖完整的模型状态，现按当时可执行的保护性 IOC 触价估计剩余责任。只有不存在其他未决成交、整笔剩余仓位在保守取整后的外部触价深度内、保护性限价能够成交且官方费率在截止时有效，才计入该终值。终值以截止切面的价差和 taker 费用估计净财富，和截止前已成交的现金流分开。该估值不描述之后实际发单的价格、延迟或成功概率。深度不足、未决订单仍可成交或净财富区间越过零的状态依然不可估。
+
+若处置策略按交易所规则选择 reduce-only 市价退出，截止终值也可使用现有扫单深度律。仅当 tick 和 lot 基准一致、整笔数量处于实测成本支持内，且模型中没有正概率的部分成交分支时，才使用完整成交的成本区间计价。费用和对数增量沿用同一套净财富计算。该支持描述已建模的盘口，不能保证实盘扫单全成。
+
+后续参考策略的 Post/Amend 路径现用同一联合事件结束后的动态财富核对现有模型保证金与费用责任。按该路径的 Official Mark 换算权益，比较保守的权益下界与持仓和在途订单责任上界。无法覆盖的路径使相关参考动作不可估，策略不会借用未观测的路径状态改选动作。现有 Core 本地发单门继续承担完整的账户核账、压力、退出及请求额度检查。模型参考策略尚未覆盖这整套门。
+
+已经在途的全量保护性减仓，可以与纯回报义务共存并按截止切面估值。若仍有挂单或能够开仓的未决指令，则继续要求相应终值证书。新提交减仓仍须通过现有可观测处置条件。个别终值行缺少合格依据时，只传播这条行的不可用性；预算拒绝和其他求解错误仍由发布统一处理。

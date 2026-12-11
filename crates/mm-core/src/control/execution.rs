@@ -163,12 +163,12 @@ mod order_beliefs {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::collections::BTreeMap;
 
-    pub fn serialize<S>(orders: &BTreeMap<OrderKey, OrderBelief>, serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(orders: &BTreeMap<OrderKey, OrderBelief>, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
         serializer.collect_seq(orders.values())
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<BTreeMap<OrderKey, OrderBelief>>, D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Arc<BTreeMap<OrderKey, OrderBelief>>, D::Error>
     where D: Deserializer<'de> {
         let values = Vec::<OrderBelief>::deserialize(deserializer)?;
         let mut orders = BTreeMap::new();

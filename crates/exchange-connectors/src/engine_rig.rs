@@ -11,26 +11,16 @@ pub(crate) type RigResult<T = ()> = std::result::Result<T, Box<dyn std::error::E
 
 pub(crate) const SYMBOL: &str = "TESTUSDC";
 
-/// A complete, valid test authorization for the rig's contract
-/// (`RiskMandate::complete`): T and T_g set, both sides quoted, gross from
-/// account resources, an exit policy; account-equity capital with loss
-/// reference 100, nothing protected, maximum loss 10 (money atoms), and no
-/// operating authorization (`Rig::with_mandate` sets one). Test fixture
-/// constants, not production values.
+/// Dedicated-account authorization for the in-process fixtures.
 pub(crate) fn mandate() -> mm_core::risk::RiskMandate {
     mm_core::risk::RiskMandate {
-        loss_reference_equity_product_atoms: 100,
-        capital_authorization: mm_core::risk::CapitalAuthorization::AccountEquity,
-        protected_product_atoms: 0,
-        maximum_loss_product_atoms: 10,
+        capital_authorization: mm_core::risk::CapitalAuthorization::DedicatedAccountEquity,
         operating: None,
         operating_start_not_before_ns: None,
-        max_absolute_quantity_atoms: None,
         provenance: "engine rig".into(),
         expires_ns: Some(1_000_000_000_000_000_000),
         disposal_cutoff_ns: Some(1_000_000_000_000_000_000),
         quote_sides: Some(mm_core::risk::QuoteSides { bid: true, ask: true }),
-        max_gross_quantity_atoms: mm_core::risk::GrossQuantityLimit::AccountResources,
         exit_policy: Some("authorized reduce-only disposal".into()),
     }
 }
@@ -96,10 +86,7 @@ impl Rig {
         Self::with_mandate(name, mandate())
     }
 
-    /// A rig under `mandate` (capital basis, protected equity, maximum
-    /// loss, loss reference, operating authorization with its stress, …),
-    /// e.g. `Rig::with_mandate("cap", RiskMandate { capital_authorization:
-    /// DedicatedAmount(60), ..mandate() })`.
+    /// A rig under the supplied operating mandate.
     pub(crate) fn with_mandate(name: &str, mandate: mm_core::risk::RiskMandate) -> RigResult<Self> {
         Self::with_config(name, config_with(mandate)?)
     }
@@ -390,14 +377,8 @@ pub(crate) fn quoting_rig_with(
     let mut mandate = mandate();
     mandate.expires_ns = Some(600_000_000_000);
     mandate.disposal_cutoff_ns = Some(900_000_000_000);
-    // A small net inventory cap keeps the funded lattice (−3..=3 lots) and
-    // the release solve small (test fixture constant). Disposals of more
-    // than one lot reach the touch-limit fills across levels (#817): the
-    // two-sided, partial-fill and in-flight tests verify them end to end.
-    mandate.max_absolute_quantity_atoms = Some(3);
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {
-        risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
-        request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
+        operating_stress: None,
     });
     edit(&mut mandate);
     let mut rig = Rig::with_mandate(name, mandate)?;
@@ -434,7 +415,7 @@ pub(crate) fn quoting_rig_with(
         contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through.clone(), units.tick, units.lot,
     )?);
     rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, None)?;
-    let constraints = rig.engine.state().config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(Some(10_000.0))?;
+    let constraints = rig.engine.state().config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
     let (continuation, _, _, through) = solve_quoting_release(&rig, &model, constraints.clone(), None)?;
     let continuation = std::sync::Arc::new(continuation);
     let state = rig.engine.state();
@@ -642,8 +623,7 @@ mod tests {
     fn flat_release_rig_with(name: &str, adjust: impl FnOnce(&mut Config)) -> RigResult<(Rig, u64)> {
         let mut mandate = mandate();
         mandate.operating = Some(mm_core::risk::OperatingAuthorization {
-            risk_preference: mm_core::risk::RiskPreference::Absolute { mu: 0.0 },
-            request_price: 0.0, capital_seconds_price: 0.0, operating_stress: None,
+            operating_stress: None,
         });
         let mut config = config_with(mandate)?;
         adjust(&mut config);
@@ -686,7 +666,7 @@ mod tests {
         let (sequence, chain_sha256) = rig.engine.committed_watermark();
         let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
         let state = rig.engine.state();
-        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(None)?;
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
         let inputs = mm_core::control::snapshot::ContinuationInputs {
             official_mark: Err("flat: not read".into()),
             funding: Err("flat: not read".into()),
@@ -732,7 +712,7 @@ mod tests {
         other.operating_end_ns -= 1;
         let (sequence, chain_sha256) = rig.engine.committed_watermark();
         let state = rig.engine.state();
-        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints(None)?;
+        let constraints = state.config.mandate.operating.as_ref().ok_or("no operating authorization")?.constraints()?;
         let refused = state.control_snapshot(
             &model, std::sync::Arc::new(other), constraints, mm_core::control::model::Watermark { sequence, chain_sha256 },
         );
@@ -864,34 +844,6 @@ mod tests {
         let (state, cut) = rig.engine.shared_cut()?;
         let record = state.decide(later, cut, |_| Ok(()))?;
         assert!(record.plan.commands.is_empty(), "{:?}", record.plan.commands);
-        Ok(())
-    }
-
-    /// #406 no opportunity: an authorized request price above anything one
-    /// lot at half the 2-tick spread can earn (1 000 USDC per request)
-    /// leaves no plan with a positive certified B, so the decision sends
-    /// nothing (Keep, Wait with no order). Paired control: the same rig
-    /// with only the request price at 0 decides Posts with a certified
-    /// positive B, so the Keep comes from the request price and not from
-    /// an earlier Unknown in the chain (`quoting_rig`).
-    #[test]
-    fn no_positive_opportunity_keeps() -> RigResult {
-        let decide_at = |request_price: f64, name: &str| -> RigResult<mm_core::engine::DecisionRecord> {
-            let (rig, _, now) = quoting_rig_with(name, |mandate| {
-                if let Some(operating) = mandate.operating.as_mut() {
-                    operating.request_price = request_price;
-                }
-            })?;
-            let (state, cut) = rig.engine.shared_cut()?;
-            Ok(state.decide(now, cut, |_| Ok(()))?)
-        };
-        let control = decide_at(0.0, "edge")?;
-        assert!(control.plan.commands.iter().any(|command| matches!(command.action, mm_core::joint::control::Action::Post { .. })),
-            "{:?}", control.plan.commands);
-        assert!(control.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0), "{:?}", control.decision.advantage);
-        let record = decide_at(1_000.0, "no-edge")?;
-        assert!(record.plan.commands.is_empty(), "{:?}", record.plan.commands);
-        assert!(record.certificate.is_none());
         Ok(())
     }
 
@@ -1052,33 +1004,22 @@ mod tests {
     }
 
 
-    /// #485 §6.2 refresh, both ways. The quoting release is solved at the
-    /// rig's cut; the cut then moves 1 ms on (a fresh account fact).
-    /// - Same model and constraint prices: the refresh either bounds no
-    ///   change of the decision (Reused: the table in force is returned as
-    ///   it is) or finds it may change (MayChange: solved anew, its pieces
-    ///   starting at the new cut, a different table); never anything else.
-    /// - Another request price (the economics the table was scored with):
-    ///   `refresh_evidence` compares the constraint prices and gives no
-    ///   bound (Unbounded), so the release is solved anew.
+    /// An existing value with exact wealth coordinates must be rebuilt
+    /// until there is a proof that it covers the new economic cut.
     #[test]
     fn a_release_is_reused_only_while_the_refresh_bounds_its_change() -> RigResult {
         use mm_core::engine::RefreshOutcome;
         let (mut rig, model, now) = quoting_rig("refresh")?;
         let operating = rig.engine.state().config.mandate.operating.clone().ok_or("no operating authorization")?;
-        let constraints = operating.constraints(Some(10_000.0))?;
+        let constraints = operating.constraints()?;
         let (first, solve, _, _) = solve_quoting_release(&rig, &model, constraints.clone(), None)?;
         let solve = solve.ok_or("the quoting release is the flat policy")?;
         let table = first.released.clone().ok_or("no released table")?;
         rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let incumbent = || mm_core::engine::IncumbentRelease { model: &model, solve: &solve, table: &table };
         let (again, _, refresh, _) = solve_quoting_release(&rig, &model, constraints, Some(incumbent()))?;
-        assert!(matches!(refresh, Some(RefreshOutcome::Reused | RefreshOutcome::MayChange)), "{refresh:?}");
-        assert_eq!(refresh == Some(RefreshOutcome::Reused), again.released.as_ref() == Some(&table), "{refresh:?}");
-        let priced = mm_core::risk::OperatingAuthorization { request_price: 1.0, ..operating };
-        let (resolved, _, refresh, _) = solve_quoting_release(&rig, &model, priced.constraints(Some(10_000.0))?, Some(incumbent()))?;
         assert_eq!(refresh, Some(RefreshOutcome::Unbounded));
-        assert!(resolved.released.as_ref().is_some_and(|released| released != &table));
+        assert_eq!(refresh == Some(RefreshOutcome::Reused), again.released.as_ref() == Some(&table), "{refresh:?}");
         Ok(())
     }
 

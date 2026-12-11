@@ -46,12 +46,23 @@ pub struct CashBooking {
     pub reported_income_ms: Option<u64>,
 }
 
+/// Equity immediately around an isolated booked capital flow, at the
+/// same Mark. Both values are in 10^-18 settlement units.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapitalBoundary {
+    pub before_18: i128,
+    pub after_18: i128,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BookingBatch {
     pub receive_ns: u64,
     pub trades: Vec<TradeChange>,
     pub cash: Vec<CashBooking>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capital_boundary: Option<CapitalBoundary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,11 +226,16 @@ impl OperatingLedger {
         }
         let collect = || -> Result<BookingBatch> {
             let bookings = FrameBookings::new(before, event, after)?;
-            Ok(BookingBatch {
+            let mut batch = BookingBatch {
                 receive_ns: after.clock_ns,
                 trades: bookings.trades().collect::<Result<_>>()?,
                 cash: bookings.cash().collect::<Result<_>>()?,
-            })
+                capital_boundary: None,
+            };
+            if let Some(flow) = batch.capital_flow_18() {
+                batch.capital_boundary = capital_boundary(before, after, flow);
+            }
+            Ok(batch)
         };
         match collect() {
             Ok(batch) if !batch.trades.is_empty() || !batch.cash.is_empty() => {
@@ -309,6 +325,32 @@ impl OperatingLedger {
             .ok_or("period capital occupancy overflow")?;
         Ok(())
     }
+}
+
+impl BookingBatch {
+    fn capital_flow_18(&self) -> Option<i128> {
+        if self.cash.is_empty() || !self.trades.is_empty() || self.cash.iter().any(|cash| !cash.capital) {
+            return None;
+        }
+        self.cash.iter().try_fold(0_i128, |sum, cash| sum.checked_add(cash.amount_18))
+    }
+}
+
+fn capital_boundary(before: &State, after: &State, flow: i128) -> Option<CapitalBoundary> {
+    let opening = before.marked_trading_wealth(before.clock_ns)?;
+    let mark = |state: &State| state.official_mark.as_ref()
+        .map(|mark| (mark.receive_ns, mark.exact_atoms().ok()));
+    if before.ledger.position != after.ledger.position || after.ledger.missing_fees() != 0
+        || (opening.position != 0 && mark(before) != mark(after))
+    {
+        return None;
+    }
+    let decimals = before.config.contract.money_decimals;
+    let before_18 = before.ledger.exact_cash_ratio(decimals).ok()?.0
+        .checked_add(opening.marked_position_18)?;
+    let after_18 = after.ledger.exact_cash_ratio(decimals).ok()?.0
+        .checked_add(opening.marked_position_18)?;
+    (after_18.checked_sub(before_18)? == flow).then_some(CapitalBoundary { before_18, after_18 })
 }
 
 /// The caller supplies the before and after states of the same applied frame.
@@ -460,6 +502,7 @@ mod tests {
             3,
             BookingBatch {
                 receive_ns: 3,
+                capital_boundary: None,
                 trades: vec![TradeChange {
                     trade_id: 7,
                     order_id: Some(8),
