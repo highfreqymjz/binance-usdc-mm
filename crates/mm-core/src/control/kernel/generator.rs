@@ -1724,6 +1724,11 @@ impl JointRows {
         &mut self, closeout: Interval, duration: Interval, policy: &dyn ReactivePolicy,
         representatives: &Representatives,
     ) -> Result<()> {
+        closeout.validate()?;
+        duration.validate()?;
+        if duration.lower < 0.0 || !duration.upper.is_finite() {
+            return Ok(());
+        }
         let Some((row, marks)) = &self.frontier else { return Ok(()) };
         let row = *row;
         if self.price_increment.is_some() || self.tilt_response.is_some()
@@ -1737,6 +1742,7 @@ impl JointRows {
         let reward_rate = marks.iter().try_fold(self.reward[row], |rate, mark| {
             rate.add(mark.log_reward.scale(mark.rate)?)
         })?;
+        reward_rate.validate()?;
         let elapsed = Interval::new(0.0, duration.upper)?;
         let value = closeout.hull(Interval::point(0.0)).add(elapsed.mul(reward_rate)?)?;
         self.final_exit_certificate = Some((row, value));
