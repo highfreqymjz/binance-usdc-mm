@@ -291,16 +291,18 @@ pub struct ConfigFile {
     pub core_wal: PathBuf,
     pub stop_file: PathBuf,
     pub maximum_record_bytes: usize,
+    /// One request's completion bound (HTTP timeout): derived, the
+    /// execution's admission bound (`derive_network_timing`).
+    #[serde(skip)]
     pub timeout_ms: u64,
-    /// Consecutive unstable connections a stream worker tolerates before it
-    /// gives up and the service stops. Planned rotations and overload
-    /// resubscriptions do not count (`stream::run_with_clock`).
-    pub reconnects: u32,
     /// Interval between client WebSocket pings; on a quiet market the pong is
-    /// the only evidence that the connection is alive, so the feed health TTL
-    /// (`core.safety_policy.health_ttl_ms`) must exceed it.
+    /// the only evidence that the connection is alive. Derived
+    /// (`derive_network_timing`), never configured.
+    #[serde(skip)]
     pub ping_interval_ms: u64,
-    /// A connection without any inbound frame for this long is dead.
+    /// A connection without any inbound frame for this long is dead:
+    /// derived, one ping interval and one request completion bound.
+    #[serde(skip)]
     pub silence_timeout_ms: u64,
 }
 /// The service clock is monotonic and, on macOS and Linux, stops while the
@@ -503,11 +505,6 @@ fn broker_queue_capacity(requests: &mm_core::request_budget::ManagedRequests) ->
         .ok_or("request capacity overflow")?;
     usize::try_from(units).map_err(|_| "request capacity overflow".into())
 }
-/// Longest normal interval between reference/mark pushes: ticker
-/// and Binance `markPrice@1s` both publish about once a second.
-const REFERENCE_PERIOD_MS: u64 = 1_000;
-/// Feed TTL in reference periods, so one late or lost push is not an outage.
-const REFERENCE_PERIODS_PER_TTL: u64 = 3;
 /// With execution, the longest account health lifetime
 /// (`execution.recovery.health_ttl_ms`).
 pub const MAXIMUM_EXECUTION_HEALTH_TTL_MS: u64 = 5_000;
@@ -592,6 +589,79 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   Binance USD-M request-weight pool the same reserve (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
+/// The one network timing contract (closeout contract §3.3), derived from
+/// the configured admission, health and cycle bounds, the venue's routes and
+/// the request budget's official limits; nothing about it is configured.
+///
+/// - A request completes within its admission bound: `timeout_ms =
+///   maximum_admission_ms`.
+/// - The light refresh period `r` and the ping interval `p` share one slack:
+///   a deadman renewal admitted late in a refresh period completes within
+///   health only if `r + p ≤ S = health_ttl_ms − 2 × maximum_cycle_ms −
+///   2 × maximum_admission_ms − 1` (`validate_execution_timing`). Of the
+///   splits, the one spending the least of the official budgets is taken:
+///   a refresh every `r` uses `a / r` of the weight pool most loaded by it
+///   (`a` = its cost × window / allowance), the pings on all `links` use
+///   `b / p` of the WebSocket message window, and `a / r + b / p` with
+///   `r + p = S` is least at `p = S √b / (√a + √b)`. The ping stays below
+///   the recovery cycle (a recovery commit waits for a heartbeat), below
+///   the feed health and within Binance's one-minute ping limit; its
+///   message load must fit the message window.
+/// - A connection is silent after one ping interval and one request
+///   completion bound without a frame (`silence_timeout_ms = p + timeout`).
+pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
+    let admission = config.execution.maximum_admission_ms;
+    config.timeout_ms = admission;
+    let recovery = &config.execution.recovery;
+    let slack = recovery.health_ttl_ms
+        .checked_sub(recovery.maximum_cycle_ms.checked_mul(2).ok_or("cycle overflow")?)
+        .and_then(|rest| rest.checked_sub(admission.checked_mul(2)?))
+        .and_then(|rest| rest.checked_sub(1))
+        .filter(|rest| *rest >= 2)
+        .ok_or_else(|| format!(
+            "execution.recovery.health_ttl_ms ({}) leaves no light refresh or ping after \
+             2 × maximum_cycle_ms ({}) + 2 × maximum_admission_ms ({admission})",
+            recovery.health_ttl_ms, recovery.maximum_cycle_ms))?;
+    let core = &config.core;
+    let binding = &config.binding;
+    let links = u64::try_from(binding.venue
+        .public_websocket_routes(&binding.contract.identity.instrument)?.len())
+        .map_err(|_| "route count overflow")?
+        .checked_add(1).ok_or("route count overflow")?;
+    let reserve = crate::binance_request_load::standing_reserve(core, &core.requests, 2)?;
+    let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits, &reserve)?;
+    let light = crate::binance_request_load::cost(crate::binance_request_load::Work::Light,
+        *pools.first().ok_or("no request-weight pool to size the light refresh on")?);
+    let a = pools.iter().map(|pool| {
+        let allowed = crate::binance_request_load::background_allowance(pool.capacity, pool.reserved);
+        light as f64 * pool.window_ms as f64 / allowed.max(1) as f64
+    }).fold(0.0_f64, f64::max);
+    let dimension = "ws-message-local";
+    let messages = core.requests.budget.limits.get(dimension)
+        .ok_or("the WebSocket message window (ws-message-local) is not in the request budget")?;
+    let each = core.requests.command_costs.get(mm_core::service::Kind::WsMessage.cost_key())
+        .and_then(|costs| costs.get(dimension)).copied()
+        .ok_or("missing WebSocket message cost")?;
+    let per_ping = links.checked_mul(each).ok_or("ping cost overflow")?;
+    let b = per_ping as f64 * messages.window_ms as f64 / messages.capacity.max(1) as f64;
+    let share = if a + b > 0.0 { b.sqrt() / (a.sqrt() + b.sqrt()) } else { 0.5 };
+    let ping = ((slack as f64 * share).floor() as u64).clamp(1, slack - 1)
+        .min(recovery.maximum_cycle_ms.saturating_sub(1))
+        .min(core.safety_policy.health_ttl_ms.saturating_sub(1))
+        .min(BINANCE_MAXIMUM_PING_INTERVAL_MS);
+    if ping == 0 {
+        return Err("execution.recovery.maximum_cycle_ms and the feed health leave no ping interval".into());
+    }
+    let pings = (messages.window_ms / ping).saturating_add(1).saturating_mul(per_ping);
+    if pings > messages.capacity {
+        return Err(format!(
+            "pings every {ping} ms on {links} links take {pings} of {dimension}'s {} per {} ms",
+            messages.capacity, messages.window_ms));
+    }
+    config.ping_interval_ms = ping;
+    config.silence_timeout_ms = ping.checked_add(admission).ok_or("silence overflow")?;
+    Ok(())
+}
 /// The recovery cadence, derived from the configured health and cycle
 /// bounds, the network timing and the request budget (closeout contract
 /// §3.6: reconciliation is event-driven, its periodic floor follows its
@@ -930,11 +1000,13 @@ impl ConfigFile {
                  ({ping}): on a quiet market the pong is the only proof the book is live"
             ));
         }
-        let reference = REFERENCE_PERIOD_MS * REFERENCE_PERIODS_PER_TTL;
-        if ttl < reference {
+        // The feed health must outlast the Mark stream's continuity bound,
+        // or a stream on time would read as dead between publications.
+        let continuity = mm_core::facts::MARK_CONTINUITY_NS / 1_000_000;
+        if ttl < continuity {
             return Err(format!(
-                "core.safety_policy.health_ttl_ms ({ttl}) is below {REFERENCE_PERIODS_PER_TTL} \
-                 reference/ticker periods ({reference} ms)"
+                "core.safety_policy.health_ttl_ms ({ttl}) is below the Mark stream's \
+                 continuity bound ({continuity} ms)"
             ));
         }
         Ok(())
@@ -1559,7 +1631,6 @@ pub(crate) fn run_stoppable(
             timeout_ms: config.timeout_ms,
             maximum_bytes: config.maximum_record_bytes,
             duration,
-            reconnects: config.reconnects,
             private,
             origin,
             base_ns,
@@ -3243,6 +3314,7 @@ pub fn load_approved(
 
 fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
     let mut config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    derive_network_timing(&mut config)?;
     derive_recovery_cadence(&mut config)?;
     if let Some(policy) = &config.model_lifecycle {
         policy.validate()?;

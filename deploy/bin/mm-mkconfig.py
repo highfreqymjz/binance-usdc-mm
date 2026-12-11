@@ -473,7 +473,6 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     # and 10 incoming messages per second per connection. One shared
     # message window across every link is the per-connection rule's sound
     # cover. REST weights and order counts come from exchangeInfo.
-    timeout = 300
     configured_requests = {
         "budget": {
             "version": 1, "limits": {"ws-connect-local": {"window_ms": 300_000, "capacity": 300},
@@ -485,9 +484,10 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
         "command_costs": {"ws_connect": {"ws-connect-local": 1}, "ws_message": {"ws-message-local": 1}},
     }
     return {
-        "timeout_ms": timeout, "ping_interval_ms": 390, "silence_timeout_ms": 1_500,
+        # Request timeout, ping, silence and reconnection are derived at load
+        # (daemon::derive_network_timing); none is configured.
         "command_key": policy["command_key"],
-        "reconnects": 8, "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
+        "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
         "binding": {"venue": args.venue, "environment": "live", "deployment": policy["deployment"],
                     "contract": contract},
         "core": {"contract": contract, "mandate": mandate,

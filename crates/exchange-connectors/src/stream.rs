@@ -150,7 +150,6 @@ pub struct Options {
     pub timeout_ms: u64,
     pub maximum_bytes: usize,
     pub duration: Option<Duration>,
-    pub reconnects: u32,
     pub private: bool,
     pub origin: Instant,
     pub base_ns: u64,
@@ -412,11 +411,11 @@ fn public_depth(client: &Client, symbol: &str) -> Result<crate::rest::Response> 
 /// credentials. Neither is built or read here.
 ///
 /// Connections are numbered from 0 and the number only grows: it names the
-/// connection in every record and in `Restart` requests. `reconnects` is a
-/// separate budget: the number of consecutive unstable connections tolerated
-/// before the worker gives up with an error. A connection ends unstable unless
-/// it was ready for at least `Tuning::reconnect_reset_after`, which clears the
-/// count. A planned rotation of a ready connection, and a resubscription
+/// connection in every record and in `Restart` requests. Reconnection is
+/// bounded by the venue's connection limit through the request budget, not by
+/// a configured count; the consecutive unstable connections lengthen the
+/// failure back-off. A connection ends unstable unless it was ready for at
+/// least `Tuning::reconnect_reset_after`, which clears the count. A planned rotation of a ready connection, and a resubscription
 /// after an ingress overload (`Options::overload`), neither add to the count
 /// nor clear it; a rotation also reconnects at once, without failure
 /// back-off.
@@ -849,13 +848,10 @@ pub fn run_with_clock(
                 } else if !planned && !overloaded {
                     unstable = unstable.saturating_add(1);
                 }
-                if unstable > options.reconnects {
-                    return Err(format!(
-                        "{reason}; {unstable} consecutive unstable connections exceed the \
-                         reconnect budget of {}",
-                        options.reconnects
-                    ));
-                }
+                // No reconnect count: every attempt is admitted through the
+                // venue's own connection limit (`Kind::WsConnect`, Binance's
+                // 300 attempts per 5 minutes), and the failure back-off
+                // grows with the consecutive unstable connections.
                 attempt = attempt
                     .checked_add(1)
                     .ok_or("stream connection number overflow")?;
