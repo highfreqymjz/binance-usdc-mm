@@ -1249,6 +1249,10 @@ pub(crate) fn build_rows(
             target
         }
     };
+    let boundary_rows = nodes.checked_add(stopped.len()).ok_or("generator boundary row count overflow")?;
+    let boundary_bytes = boundary_rows.checked_mul(std::mem::size_of::<Option<Interval>>())
+        .ok_or("generator boundary allocation size overflow")?;
+    work.reserve_memory(boundary_bytes)?;
     let mut rows = JointRows {
         row_start: vec![0],
         column: Vec::new(),
@@ -1258,7 +1262,7 @@ pub(crate) fn build_rows(
         components: Vec::new(),
         price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
         status: Vec::new(),
-        boundary_value: Vec::new(),
+        boundary_value: Vec::with_capacity(boundary_rows),
         stopped: stopped.clone(),
         tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
             let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
