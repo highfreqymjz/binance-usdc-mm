@@ -45,6 +45,7 @@ struct Record {
     lease: Lease,
     hash: String,
 }
+#[derive(Clone)]
 pub struct Authority {
     path: PathBuf,
     maximum_bytes: usize,

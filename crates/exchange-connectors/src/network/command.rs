@@ -896,6 +896,21 @@ impl CommandIo {
         }
     }
 
+    /// The first event of the request `handoff` names if it has arrived,
+    /// without waiting (the service thread's poll of an ordinary write).
+    pub(crate) fn take(&self, handoff: &Handoff) -> Option<CommandEvent> {
+        let mut shared = self.lock();
+        let event = shared.waiting.get_mut(&handoff.request_id).and_then(Option::take)?;
+        shared.waiting.remove(&handoff.request_id);
+        Some(event)
+    }
+
+    /// Stop awaiting `handoff`: a later event of the request goes to the
+    /// session queue.
+    pub(crate) fn abandon(&self, handoff: &Handoff) {
+        self.lock().waiting.remove(&handoff.request_id);
+    }
+
     /// The next session event (epoch started or ended, revocation, late
     /// answers), oldest first.
     pub(crate) fn take_session_event(&self) -> Option<CommandEvent> {
