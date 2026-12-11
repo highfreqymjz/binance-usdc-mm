@@ -945,6 +945,11 @@ impl ConfigFile {
     }
 
     fn validate_execution_scope(&self) -> Result<()> {
+        if self.binding.contract.identity.instrument == "SOLUSDC"
+            && self.binding.contract.account_policy.leverage != 5
+        {
+            return Err("SOLUSDC live execution requires 5x leverage".into());
+        }
         if self.execution.emergency_only
             || self.control_socket.is_none()
             || self.runlog.is_none()

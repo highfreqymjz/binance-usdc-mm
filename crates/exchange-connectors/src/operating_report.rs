@@ -59,6 +59,10 @@ pub struct Report {
     pub opening_marked_position_18: i128,
     pub closing_marked_position_18: i128,
     pub trading_wealth_change_18: i128,
+    /// Observed log growth on a fully settled period, chain-linked across
+    /// independently valued capital flows. Absent if any segment is unresolved
+    /// or any required wealth is nonpositive.
+    pub settled_log_wealth_growth: Option<mm_core::control::interval::Interval>,
     /// Each cut's ledger against the venue account read at it, item by
     /// item (cash; position value and equity once the account health of
     /// that read is committed), with the residuals as they are.
@@ -161,6 +165,12 @@ pub struct CommandTotals {
     pub unresolved_commands: usize,
 }
 
+fn log_growth_between(opening: i128, closing: i128) -> Result<mm_core::control::interval::Interval> {
+    use mm_core::control::reward::{booked_money, log_wealth_transition};
+    let change = closing.checked_sub(opening).ok_or("log wealth change overflow")?;
+    log_wealth_transition(booked_money(opening)?, booked_money(change)?).map(|(_, growth)| growth)
+}
+
 /// Read the fixed operating period from a verified Core checkpoint.
 pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Report> {
     let checkpoint = mm_core::checkpoint::load(checkpoint)?;
@@ -216,6 +226,11 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let mut capital_receipts = 0usize;
     let mut external_capital_18 = 0i128;
     let mut unresolved = Vec::new();
+    let equity_at = |cut: &mm_core::engine::OperatingOpening| {
+        cut.venue.equity.as_ref()?;
+        cut.venue.ledger_cash_18.checked_add(cut.marked_position_18)
+    };
+    let mut growth = equity_at(opening).map(|equity| (equity, mm_core::control::interval::Interval::point(0.0)));
     // Liquidity metadata can arrive after the first booking.
     let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>)>::new();
     // Per trade, its booked execution cash and fees, for the command rows.
@@ -246,6 +261,15 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
             if booked_trade_metadata.insert(trade.trade_id, (trade.notional_atoms, trade.maker)).is_some() {
                 return Err("operating ledger contains a duplicate initial trade booking".into());
             }
+        }
+        if batch.cash.iter().any(|booking| booking.capital) {
+            growth = growth.zip(batch.capital_boundary).and_then(|((base, accumulated), boundary)| {
+                if boundary.after_18 <= 0 {
+                    return None;
+                }
+                let segment = log_growth_between(base, boundary.before_18).ok()?;
+                Some((boundary.after_18, accumulated.add(segment).ok()?))
+            });
         }
         for booking in &batch.cash {
             if booking.capital {
@@ -301,6 +325,13 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     } else {
         0.0
     };
+    let settled_log_wealth_growth = if closing.position == 0 {
+        growth.zip(equity_at(closing)).and_then(|((base, accumulated), final_equity)| {
+            accumulated.add(log_growth_between(base, final_equity).ok()?).ok()
+        })
+    } else {
+        None
+    };
     let (commands, command_totals) = command_rows(
         closing_state,
         opened_ns,
@@ -344,6 +375,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         opening_marked_position_18: opening.marked_position_18,
         closing_marked_position_18: closing.marked_position_18,
         trading_wealth_change_18: period.trading_wealth_change_18,
+        settled_log_wealth_growth,
         opening_venue: opening.venue.clone(),
         closing_venue: closing.venue.clone(),
         observed_marked_drawdown_18: projection.observed_drawdown.as_ref()
@@ -532,9 +564,7 @@ mod tests {
                 "maintenance": []
             },
             "mandate": {
-                "loss_reference_equity_product_atoms": 100,
-                "capital_authorization": CapitalAuthorization::AccountEquity,
-                "protected_product_atoms": 0, "maximum_loss_product_atoms": 10,
+                "capital_authorization": CapitalAuthorization::DedicatedAccountEquity,
                 "provenance": "report test",
                 "expires_ns": null, "quote_sides": null, "exit_policy": null
             },
@@ -550,7 +580,7 @@ mod tests {
     #[test]
     fn closed_checkpoint_reports_without_wal_and_rejects_incomplete_bookings() -> TestResult {
         let mut state = State::new(test_config()?)?;
-        state.sequence = 4;
+        state.sequence = 6;
         let binding = crate::execution::Binding {
             venue: crate::Venue::Binance,
             environment: crate::Environment::Live,
@@ -574,11 +604,12 @@ mod tests {
             }),
         };
         state.operating_opening = Some(cut(2, 1_000_000_000, 100, 2));
-        state.operating_ledger.closing = Some(cut(4, 2_000_000_000, 112, 4));
+        state.operating_ledger.closing = Some(cut(6, 2_000_000_000, 112, 6));
         // A flat close is also its own disposal settlement, as the Core records it.
         state.operating_ledger.disposal_settlement = state.operating_ledger.closing.clone();
         state.operating_ledger.bookings.insert(3, BookingBatch {
             receive_ns: 1_500_000_000,
+            capital_boundary: None,
             trades: Vec::new(),
             cash: vec![CashBooking {
                 identity: "test-cash".into(), amount_18: 12, capital: false, reported_income_ms: None,
@@ -590,9 +621,9 @@ mod tests {
         std::fs::create_dir(&directory)?;
         let result = (|| -> TestResult {
             let wal = directory.join("core.wal");
-            let file = checkpoint::path(&wal, 4);
+            let file = checkpoint::path(&wal, 6);
             let write = |state: &State| -> TestResult {
-                std::fs::write(&file, checkpoint::encode(state, 4, [4; 32], None)?)?;
+                std::fs::write(&file, checkpoint::encode(state, 6, [6; 32], None)?)?;
                 Ok(())
             };
             write(&state)?;
@@ -600,17 +631,45 @@ mod tests {
             let report = run(&file, &binding)?;
             assert_eq!(report.exact_trading_cash_change_18, 12);
             assert_eq!(report.recomputed_trading_cash_change_18, 12);
-            assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 4));
+            assert_eq!((report.opening_wal_sequence, report.closing_wal_sequence), (2, 6));
+            use mm_core::engine::VenueEquity;
+            use mm_core::operating_ledger::CapitalBoundary;
+            let receipt = |observed_ns, margin_balance_18| VenueEquity {
+                observed_ns, margin_balance_18, venue_mark_price: 101,
+                position_value_residual_18: 0, equity_residual_18: 0,
+            };
+            state.operating_opening.as_mut().unwrap().venue.equity = Some(receipt(1_000_000_000, 100));
+            let closing = state.operating_ledger.closing.as_mut().unwrap();
+            closing.venue.ledger_cash_18 = 212;
+            closing.venue.venue_cash_18 = 212;
+            closing.venue.equity = Some(receipt(2_000_000_000, 212));
+            for (sequence, identity, amount_18, capital, capital_boundary) in [
+                (3, "before-capital", 10, false, None),
+                (4, "deposit", 100, true, Some(CapitalBoundary { before_18: 110, after_18: 210 })),
+                (5, "after-capital", 2, false, None),
+            ] {
+                state.operating_ledger.bookings.insert(sequence, BookingBatch {
+                    receive_ns: 1_500_000_000,
+                    trades: Vec::new(),
+                    cash: vec![CashBooking { identity: identity.into(), amount_18, capital, reported_income_ms: None }],
+                    capital_boundary,
+                });
+            }
+            write(&state)?;
+            let report = run(&file, &binding)?;
+            assert_eq!(report.booked_external_capital_18, 100);
+            let growth = 0.1_f64.ln_1p() + (2.0_f64 / 210.0).ln_1p();
+            assert!(report.settled_log_wealth_growth.unwrap().contains(growth));
             let mut other = binding.clone();
             other.contract.identity.instrument = "OTHERUSDC".into();
             assert!(run(&file, &other).is_err());
 
             let mut later_state = state.clone();
-            later_state.sequence = 5;
+            later_state.sequence = 7;
             let later_file = checkpoint::path(&wal, later_state.sequence);
             std::fs::write(
                 &later_file,
-                checkpoint::encode(&later_state, later_state.sequence, [5; 32], None)?,
+                checkpoint::encode(&later_state, later_state.sequence, [7; 32], None)?,
             )?;
             std::fs::remove_file(&file)?;
             assert_eq!(
@@ -620,7 +679,7 @@ mod tests {
 
             let mut unsettled = state.clone();
             unsettled.operating_ledger.disposal_settlement = None;
-            assert!(checkpoint::encode(&unsettled, 4, [4; 32], None).err().unwrap().to_string()
+            assert!(checkpoint::encode(&unsettled, 6, [6; 32], None).err().unwrap().to_string()
                 .contains("checkpoint flat operating close lacks its disposal settlement"));
 
             let batch = state.operating_ledger.bookings.get_mut(&3).unwrap();

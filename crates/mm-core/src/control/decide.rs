@@ -76,12 +76,20 @@ pub(crate) struct PlanValue {
     pub rounding: f64,
 }
 
+fn immediate_value(constraints: &OperatingConstraints, staged: &Staged) -> Result<Interval> {
+    if staged.states.first().is_some_and(|(state, _)| state.wealth.is_some()) {
+        staged.immediate.profit.validate()?;
+        Ok(staged.immediate.profit)
+    } else {
+        constraints.score(&staged.immediate)
+    }
+}
+
 /// Q(a) of a staged plan read on the release (pure).
 pub(crate) fn score(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<PlanValue> {
     // Invalid weights are the decision's; a request reward that does not
     // score is this plan's arithmetic.
-    constraints.validate()?;
-    let immediate = constraints.score(&staged.immediate)
+    let immediate = immediate_value(constraints, staged)
         .map_err(|reason| format!("Unknown: numerically unresolved: the plan's request reward: {reason}"))?;
     let q = immediate.midpoint() + read.value;
     let truncation = staged.error * read.span;
@@ -392,7 +400,7 @@ impl StagedPlan {
 fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn SolverWork) -> Result<(Observable, CandidateDomain, [u64; 2])> {
     let (mut core, _) = core_cut_state(cut)?;
     core.market = law.condition;
-    let observed = Observable::of(&ModelState { core, phase: [0; 2] });
+    let observed = Observable::of(&ModelState::normalized(core, [0; 2], None));
     let working = [1i8, -1].map(|side| cut.orders.iter()
         .find(|order| order.side == side && order.resting && order.remaining_lots > 0));
     let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
@@ -620,7 +628,7 @@ fn visit_staged(
                     match stage_cut.stage(cut, (!keep).then_some(&candidate.plan), law.phases, work) {
                         Ok(mut staged) => {
                             for (state, _) in &mut staged.states {
-                                *state = ModelState::normalized(state.core, state.phase, None);
+                                *state = state.without_transient();
                             }
                             all.push(staged);
                         }
@@ -974,7 +982,7 @@ struct SplitValue {
 fn split_value(constraints: &OperatingConstraints, staged: &Staged, read: ValueRead) -> Result<SplitValue> {
     let read_value = read.value;
     let value = score(constraints, staged, read)?;
-    let j = constraints.score(&staged.immediate)?.midpoint();
+    let j = immediate_value(constraints, staged)?.midpoint();
     Ok(SplitValue { j, read: read_value, value, mass_error: staged.error })
 }
 
@@ -1076,7 +1084,7 @@ pub(crate) fn refresh_candidates(
         let renewed = new_cut.stage(cut, (!keep).then_some(&candidate.plan), new.phases, work)
             .map(|mut staged| {
                 for (state, _) in &mut staged.states {
-                    *state = ModelState::normalized(state.core, state.phase, None);
+                    *state = state.without_transient();
                 }
                 staged
             })

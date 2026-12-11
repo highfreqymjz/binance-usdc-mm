@@ -451,7 +451,7 @@ pub(crate) fn reduction_marks(
         // cost).
         law.sweep(1 - side, lots)?.into_iter().map(|outcome| {
             let mut changes = vec![Change::Reduction {
-                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: Interval::point(outcome.cost_ticks),
+                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
             }];
             take_touch(outcome.filled_lots, &mut changes);
             mark(outcome.probability, changes)
@@ -1056,7 +1056,15 @@ pub(crate) fn installation(
     } else if better {
         let crosses = if side == 0 { price >= best[1] } else { price <= best[0] };
         if crosses {
-            return Err("a passive installation crosses the book".into());
+            // The book moved before the GTX reached the venue. Binance
+            // rejects a crossing Post; a crossing Amend removes the old
+            // order (the same outcome used by the private reconciliation).
+            let effect = if matches!(command.kind, super::joint_fill::CommandKind::Amend { .. }) {
+                Effect::Cancel
+            } else {
+                Effect::Reject
+            };
+            return Ok(vec![(vec![Change::Resolve { side, command: command.id, effect }], 1.0)]);
         }
         let mut next = best;
         next[side] = price;
@@ -1384,7 +1392,7 @@ impl Levels<'_> {
             }
         }
         let before = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
-        let after = bbo_ticks(&ModelState { core: next, phase: state.phase }, self.tick_atoms, "a displayed level")?;
+        let after = bbo_ticks(&ModelState::normalized(next, state.phase, None), self.tick_atoms, "a displayed level")?;
         for side in 0..2 {
             // The own price behind the best and the best (§3): a best that
             // falls back to the own level takes that level; a best that
@@ -1527,6 +1535,10 @@ fn normalize(marks: &mut [JointMark]) -> Result<()> {
 }
 
 impl EventLaw for ProductionLaw<'_> {
+    fn disposal_depth(&self) -> Option<&crate::control::model::DisposalDepthLaw> {
+        self.disposal
+    }
+
     fn fill_tilt(&self) -> Option<crate::control::kernel::generator::FillTilt> {
         Some(crate::control::kernel::generator::FillTilt { theta: self.fill_tilt, tick_atoms: self.tick_atoms })
     }
@@ -1807,7 +1819,12 @@ pub(crate) mod tests {
         let law = crate::control::model::DisposalDepthLaw {
             tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
             sides: [Some(crate::control::model::DisposalDepthSide {
-                probability: vec![0.2, 0.3, 0.5], covered: vec![0.0, 0.8, 1.5], partial: vec![0.0, 0.3, 1.5],
+                probability: vec![0.2, 0.3, 0.5],
+                cost_support: crate::control::model::SweepCostSupport {
+                    covered: vec![None, Some(Interval::point(1.0)), Some(Interval::point(3.0))],
+                    partial: vec![None, Some(Interval::point(1.0)), None],
+                    maximum_request_lots: 2,
+                },
             }), None],
         };
         let (mut state, _) = selling(2, 9, 2, 0);
@@ -1944,7 +1961,12 @@ pub(crate) mod tests {
         crate::control::model::DisposalDepthLaw {
             tick_atoms: 1, lot_atoms: 1, forgetting_per_second: 0.0,
             sides: [Some(crate::control::model::DisposalDepthSide {
-                probability: vec![0.2, 0.3, 0.5], covered: vec![0.0, 0.8, 1.5], partial: vec![0.0, 0.3, 1.5],
+                probability: vec![0.2, 0.3, 0.5],
+                cost_support: crate::control::model::SweepCostSupport {
+                    covered: vec![None, Some(Interval::point(1.0)), Some(Interval::point(3.0))],
+                    partial: vec![None, Some(Interval::point(1.0)), None],
+                    maximum_request_lots: 2,
+                },
             }), None],
         }
     }
@@ -2022,6 +2044,28 @@ pub(crate) mod tests {
             DepthLevelEvidence { removed_lots: [200.0; 2], lot_seconds: [100.0; 2], added_lots: [400.0; 2], level_seconds: [100.0; 2] },
             DepthLevelEvidence::default(),
         ])
+    }
+
+    #[test]
+    fn crossing_gtx_resolves_without_installing_a_resting_generation() {
+        let mut state = base();
+        state.core.economic_bbo_atoms = Some([100, 104]);
+        let mut command = PendingCommand {
+            id: 7,
+            kind: CommandKind::Post,
+            key: crate::joint::control::OrderKey { id: 9, generation: 2 },
+            replacement: Some(RequestedOrder { price_ticks: 104, lots: 3 }),
+        };
+        let work = &mut usize::MAX.clone();
+        let post = installation(&state.core, 0, command, 1, None, work).unwrap();
+        assert_eq!(post, vec![(vec![Change::Resolve { side: 0, command: 7, effect: Effect::Reject }], 1.0)]);
+        state.core.orders[0] = Some(joint_fill::Order {
+            key: crate::joint::control::OrderKey { id: 9, generation: 1 },
+            price_ticks: 100, ahead: 1, remaining: 3,
+        });
+        command.kind = CommandKind::Amend { previous_generation: 1 };
+        let amend = installation(&state.core, 0, command, 1, None, work).unwrap();
+        assert_eq!(amend, vec![(vec![Change::Resolve { side: 0, command: 7, effect: Effect::Cancel }], 1.0)]);
     }
 
     /// A2 reference reactions at depth: an order a model reaction sent

@@ -13,7 +13,7 @@ use crate::control::{
     interval::Interval,
     reward::{
         CAPITAL_SECONDS, EconomicPrice, MakerFee, ValueVector, capital_money_seconds, economic_execution,
-        economic_margin_atoms, economic_opening_order_reserve_atoms, economic_quote_change,
+        economic_margin_atoms, economic_opening_order_reserve_atoms,
         execution_cash,
     },
 };
@@ -723,22 +723,10 @@ impl EventPricing<'_> {
             .map_err(|_| "joint quantity atoms overflow".into())
     }
 
-    pub(crate) fn price_move(
-        &self, value: &mut ValueVector, inventory: i64,
-        from: Option<EconomicPrice>, to: Option<EconomicPrice>,
-    ) -> Result<()> {
-        let (profit, risk) = economic_quote_change(
-            self.contract, self.quantity_atoms(inventory)?, from, to,
-        )?;
-        value.profit = value.profit.add(profit)?;
-        value.running_risk = value.running_risk.add(risk)?;
-        Ok(())
-    }
-
     /// Economic reward and net cash of one protective reduce-only sweep
     /// (final design §5.2, the authorized disposal): `lots` filled on
     /// order `side` (0 buys from the asks, 1 sells into the bids) at the external
-    /// book's expected cost `cost_ticks` from the mid summed over the
+    /// book's conditional cost enclosure `cost_ticks` from the mid summed over the
     /// filled lots (`DisposalDepthLaw::sweep`), taken as the economic mid X
     /// (own orders are cancelled before the sweep). Average execution price
     /// X ∓ cost/lots ticks; the fee is the official taker fee at that

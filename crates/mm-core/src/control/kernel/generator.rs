@@ -34,16 +34,41 @@ use crate::control::reward::{CAPITAL_SECONDS, EconomicPrice, OperatingConstraint
 use crate::joint::control::OrderKey;
 use std::collections::BTreeMap;
 
-/// The model state of a representative: the private and public
+/// Exact key of a strictly positive, outward-rounded wealth enclosure in
+/// settlement currency. Positive binary64 bit order is numeric order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WealthKey([u64; 2]);
+
+impl WealthKey {
+    pub(crate) const UNIT: Self = Self([1.0_f64.to_bits(); 2]);
+
+    pub(crate) fn new(wealth: Interval) -> Result<Self> {
+        wealth.validate()?;
+        if wealth.lower <= 0.0 {
+            return Err("Unknown: nonpositive economic wealth".into());
+        }
+        Ok(Self([wealth.lower.to_bits(), wealth.upper.to_bits()]))
+    }
+
+    pub(crate) fn interval(self) -> Interval {
+        let [lower, upper] = self.0.map(f64::from_bits);
+        Interval { lower, upper }
+    }
+}
+
+/// The model state of a canonical row: the private and public
 /// coordinates of `joint_fill::State` with absolute time, cumulative fills
-/// and accrued cash removed (they are not state axes), and the phase of
-/// each side's command clock (finite phase approximation of its answer
-/// law, supplied by the event law).
+/// and accrued cash removed (they are not state axes), the phase of each
+/// side's command clock (finite phase approximation of its answer law,
+/// supplied by the event law), the wealth enclosure and the Funding
+/// cursor. Forecasts that do not value wealth strip its axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModelState {
     pub core: State,
     pub phase: [u8; 2],
+    pub wealth: Option<WealthKey>,
+    pub funding_cursor: usize,
 }
 
 impl ModelState {
@@ -63,14 +88,27 @@ impl ModelState {
         core.time = 0;
         core.fills = counts.map(|count| count.unwrap_or(0));
         core.sent_ns = [None; 2];
-        Self { core, phase }
+        Self { core, phase, wealth: None, funding_cursor: 0 }
+    }
+
+    /// Remove transient clocks and forecast counts without losing wealth.
+    pub(crate) fn without_transient(self) -> Self {
+        let mut normalized = Self::normalized(self.core, self.phase, None);
+        normalized.wealth = self.wealth;
+        normalized.funding_cursor = self.funding_cursor;
+        normalized
+    }
+
+    pub(crate) fn advance_wealth(&mut self, change: Interval) -> Result<()> {
+        self.wealth = self.wealth.map(|wealth| WealthKey::new(wealth.interval().add(change)?)).transpose()?;
+        Ok(())
     }
 
     /// The exact identity of this state after generation renaming without
     /// counting anchors (`canonical_generations`): the form a canonical
     /// representation and a release table index it by.
     pub(crate) fn canonical(&self) -> Self {
-        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase }
+        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, wealth: self.wealth, funding_cursor: self.funding_cursor }
     }
 
     /// The counted fills of each side without the frozen bit, and whether
@@ -322,8 +360,8 @@ impl Observable {
     /// so at the cut (`pipeline::core_cut_state`) its bound is converted by
     /// subtracting the order's own displayed remainder.
     pub(crate) fn observe(before: &State, core: &mut State, tick_atoms: i64) {
-        let seen_before = Self::of(&ModelState { core: *before, phase: [0; 2] }).orders;
-        let view = Self::of(&ModelState { core: *core, phase: [0; 2] });
+        let seen_before = Self::of(&ModelState::normalized(*before, [0; 2], None)).orders;
+        let view = Self::of(&ModelState::normalized(*core, [0; 2], None));
         // The known remainder: a shown order's; under a Cancel or Amend in
         // flight, the last one less the fills reported since (every fill
         // waits unreported until its report, `Change::Report`, or the
@@ -401,6 +439,9 @@ pub(crate) struct PredictedEvent {
 /// unavailable; it does not stop the other rows.
 pub(crate) trait EventLaw {
     fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()>;
+    fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
+        None
+    }
     /// The private fill price tilt this law's marks already carry
     /// (`forecast::tilt_fill_marks`): the point a tilt response is taken
     /// at. None: the marks carry none (θ⁰ = 0).
@@ -421,6 +462,14 @@ pub(crate) struct FillTilt {
 /// intents it sends from the observable belief alone.
 pub(crate) trait ReactivePolicy {
     fn react(&self, observed: &Observable) -> Result<Vec<Change>>;
+
+    fn wealth_is_final(&self, _state: &State) -> bool {
+        false
+    }
+
+    fn continuation_state(&self, state: ModelState) -> ModelState {
+        state
+    }
 }
 
 /// The discrete responsibility structure of one side.
@@ -542,7 +591,7 @@ impl Representatives {
 
     /// The canonical identity of `state` in this representation.
     pub(crate) fn key(&self, state: &ModelState) -> ModelState {
-        ModelState { core: canonical_generations(state.core, &self.anchors), phase: state.phase }
+        ModelState { core: canonical_generations(state.core, &self.anchors), phase: state.phase, wealth: state.wealth, funding_cursor: state.funding_cursor }
     }
 
     /// The row of `state`, if it is one.
@@ -576,7 +625,10 @@ impl Representatives {
         if !(weight.is_finite() && weight > 0.0) {
             return Err("generator exposure weight must be positive and finite".into());
         }
-        if state != ModelState::normalized_counts(state.core, state.phase, state.core.fills.map(Some)) {
+        let mut normalized = ModelState::normalized_counts(state.core, state.phase, state.core.fills.map(Some));
+        normalized.wealth = state.wealth;
+        normalized.funding_cursor = state.funding_cursor;
+        if state != normalized {
             return Err("generator exposure point carries coordinates that are not state axes".into());
         }
         let index = self.admit(&state, work)?;
@@ -763,7 +815,8 @@ pub(crate) struct JointRows {
     pub column: Vec<usize>,
     pub rate: Vec<f64>,
     pub diagonal: Vec<f64>,
-    /// Scored reward rate b_i (USDC per second), with its enclosure.
+    /// Reward rate b_i with its enclosure. Funded value rows use log wealth
+    /// per second.
     pub reward: Vec<Interval>,
     /// Unscored components of b_i: profit, running risk, resources.
     pub components: Vec<ValueVector>,
@@ -834,15 +887,19 @@ fn apply_mark(
 ) -> Result<Successor> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
+    let mut cash = Interval::point(0.0);
     let (start_counts, frozen) = from.counts();
     let mut counted = counting.map(|_| start_counts);
     let x_before = x_ticks(&from.core, economics.tick_atoms);
-    let apply = |next: &mut State, change: Change, reward: &mut ValueVector, counted: &mut Option<[u64; 2]>| -> Result<()> {
+    let mut apply = |next: &mut State, change: Change, reward: &mut ValueVector, counted: &mut Option<[u64; 2]>| -> Result<()> {
         match change {
             Change::EconomicBbo(bbo) => {
                 let before = price(next)?;
                 next.economic_bbo_atoms = bbo;
-                economics.pricing.price_move(reward, next.inventory, before, price(next)?)?;
+                let (_, risk) = crate::control::reward::economic_quote_change(
+                    economics.pricing.contract, economics.pricing.quantity_atoms(next.inventory)?, before, price(next)?,
+                )?;
+                reward.running_risk = reward.running_risk.add(risk)?;
             }
             Change::OfficialMark { exact_atoms } => {
                 crate::control::reward::AccountingMark::from_exact_atoms(exact_atoms)?;
@@ -852,16 +909,16 @@ fn apply_mark(
                 // Priced against X before the position moves.
                 let x = price(next)?;
                 next.apply_change([0; 2], change)?;
-                let (profit, _) = economics.pricing.taker_reduction(x, side, filled_lots, cost_ticks)?;
-                reward.profit = reward.profit.add(profit)?;
+                let (_, net_cash) = economics.pricing.taker_reduction(x, side, filled_lots, cost_ticks)?;
+                cash = cash.add(net_cash)?;
             }
             change => {
                 if matches!(change, Change::Send { .. }) {
                     reward.resources[REQUESTS] = reward.resources[REQUESTS].add(Interval::point(1.0))?;
                 }
                 if let Some(fill) = next.apply_change([0; 2], change)? {
-                    let (profit, _) = economics.pricing.maker_execution(price(next)?, fill)?;
-                    reward.profit = reward.profit.add(profit)?;
+                    let (_, net_cash) = economics.pricing.maker_execution(price(next)?, fill)?;
+                    cash = cash.add(net_cash)?;
                     if let (Some(counting), Some(counts)) = (counting, counted.as_mut())
                         && !frozen
                         && let Some(target) = counting.targets[fill.side]
@@ -879,6 +936,7 @@ fn apply_mark(
     }
     let phase = mark.phase.unwrap_or(from.phase);
     next.market = mark.condition;
+    let mut opens_order = false;
     if mark.observed {
         Observable::observe(&from.core, &mut next, economics.tick_atoms);
         let view = Observable::of(&ModelState::normalized(next, phase, None));
@@ -886,8 +944,25 @@ fn apply_mark(
             if !matches!(change, Change::Send { .. } | Change::Abandon { .. }) {
                 return Err("reference policy may only send or abandon command intents".into());
             }
+            opens_order |= matches!(change, Change::Send { command, .. }
+                if matches!(command.kind, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }));
             apply(&mut next, change, &mut reward, &mut counted)?;
         }
+    }
+    // Price the combined event once from self-financing cash and the
+    // marked inventory on its two cuts. In particular a simultaneous fill
+    // and price move uses the closing price for the fill's inventory.
+    if from.core.inventory != next.inventory || from.core.economic_bbo_atoms != next.economic_bbo_atoms {
+        let inventory_value = |state: &State| -> Result<Interval> {
+            if state.inventory == 0 {
+                return Ok(Interval::point(0.0));
+            }
+            price(state)?.ok_or_else(|| "Unknown: joint event inventory lacks its economic BBO".to_string())?
+                .inventory_value(economics.pricing.contract, economics.pricing.quantity_atoms(state.inventory)?)
+        };
+        reward.profit = crate::control::reward::wealth_change(inventory_value(&from.core)?, inventory_value(&next)?, cash)?;
+    } else {
+        reward.profit = cash;
     }
     let x_after = x_ticks(&next, economics.tick_atoms);
     let x_increment = match (x_before, x_after) {
@@ -903,7 +978,33 @@ fn apply_mark(
         _ => [None; 2],
     };
     let next = canonical_generations(next, &identity_anchors(counting));
-    Ok(Successor { state: ModelState::normalized_counts(next, phase, counts), reward, x_increment })
+    let mut state = ModelState::normalized_counts(next, phase, counts);
+    state.wealth = from.wealth;
+    state.funding_cursor = from.funding_cursor;
+    state.advance_wealth(reward.profit)?;
+    if let Some(wealth) = state.wealth.filter(|_| opens_order) {
+        require_reaction_capital(&state.core, wealth, economics)?;
+    }
+    Ok(Successor { state, reward, x_increment })
+}
+
+/// Certify the modeled margin and fee obligations against the closing
+/// wealth cut. A failed path makes the proposed reaction unavailable; it
+/// must not let the policy choose a different action using latent state.
+fn require_reaction_capital(state: &State, wealth: WealthKey, economics: &RowEconomics<'_>) -> Result<()> {
+    let contract = economics.pricing.contract;
+    let mark_atoms = margin_mark_atoms(state)?.ok_or("Unknown: a funded reaction lacks an Official Mark")?;
+    let mark = state.official_mark_exact_atoms.map(crate::control::reward::AccountingMark::from_exact_atoms).transpose()?;
+    let position = economics.pricing.quantity_atoms(state.inventory)?;
+    let basis = crate::control::reward::inventory_basis(contract, position, price(state)?, mark)?;
+    let marked_equity = wealth.interval().sub(basis)?;
+    let required_atoms = economics.pricing.capital_atoms(state, mark_atoms, economics.segment_ns)?;
+    let scale = 10_i128.checked_pow(u32::from(contract.money_decimals)).ok_or("settlement money scale overflow")?;
+    let required = Interval::from_integer(required_atoms).div_positive(Interval::from_integer(scale))?;
+    if required.upper > marked_equity.lower {
+        return Err("Unknown: modeled margin and order fees exceed certified reaction equity".into());
+    }
+    Ok(())
 }
 
 /// The successor of one mark under a reaction policy and its reward, as
@@ -913,7 +1014,13 @@ pub(crate) fn mark_successor(
     from: &ModelState, mark: &JointMark, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
 ) -> Result<(ModelState, ValueVector)> {
     let successor = apply_mark(from, mark, policy, economics, None)?;
-    Ok((successor.state, successor.reward))
+    let mut reward = successor.reward;
+    if let Some(wealth) = from.wealth {
+        let (_, growth) = crate::control::reward::log_wealth_transition(wealth.interval(), reward.profit)?;
+        reward = ValueVector::zero();
+        reward.profit = growth;
+    }
+    Ok((successor.state, reward))
 }
 
 fn unknown(error: &str) -> bool {
@@ -979,16 +1086,22 @@ fn node_row(
     scratch: &mut crate::control::forecast::TiltScratch,
 ) -> Result<NodeRow> {
     let mut row = NodeRow::empty();
+    if counting.is_none() && state.wealth.is_some() && policy.wealth_is_final(&state.core) {
+        return Ok(row);
+    }
     events.clear();
     law.predict(state, events, work)?;
-    // Running capital time of the state's actual orders.
-    if let Some(mark) = margin_mark_atoms(&state.core)? {
-        let hold = economics.pricing.hold(&state.core, mark, Interval::point(1.0), economics.segment_ns)?;
-        row.components.resources[CAPITAL_SECONDS] = row.components.resources[CAPITAL_SECONDS]
-            .add(hold.resources[CAPITAL_SECONDS])?;
-        row.reward = row.reward.add(economics.constraints.score(&hold)?)?;
-    } else if state.core.inventory != 0 || !state.core.settled() {
-        return Err("Unknown: a state with exposure has no Official Mark for its capital".into());
+    if state.wealth.is_none() {
+        // Non-wealth fixtures and statistical reads keep their diagnostic
+        // running capital time of the state's actual orders.
+        if let Some(mark) = margin_mark_atoms(&state.core)? {
+            let hold = economics.pricing.hold(&state.core, mark, Interval::point(1.0), economics.segment_ns)?;
+            row.components.resources[CAPITAL_SECONDS] = row.components.resources[CAPITAL_SECONDS]
+                .add(hold.resources[CAPITAL_SECONDS])?;
+            row.reward = row.reward.add(economics.constraints.score(&hold)?)?;
+        } else if state.core.inventory != 0 || !state.core.settled() {
+            return Err("Unknown: a state with exposure has no Official Mark for its capital".into());
+        }
     }
     let respond = counting.is_some_and(|counting| counting.tilt_response);
     if respond {
@@ -1022,10 +1135,17 @@ fn node_row(
             if flux == 0.0 {
                 continue;
             }
-            let successor = apply_mark(state, mark, policy, economics, counting)?;
-            let scored = economics.constraints.score(&successor.reward)?;
+            let mut successor = apply_mark(state, mark, policy, economics, counting)?;
+            let scored = if let Some(wealth) = state.wealth {
+                crate::control::reward::log_wealth_transition(wealth.interval(), successor.reward.profit)?.1
+            } else {
+                economics.constraints.score(&successor.reward)?
+            };
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
+            if counting.is_none() {
+                successor.state = policy.continuation_state(successor.state);
+            }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
             let target = match stopped {
                 Some(counting) => stopped_index(successor.state.counts().0, &counting)?,
@@ -1305,7 +1425,7 @@ pub(crate) mod tests {
             inventory: 0,
             reduce: None,
         };
-        ModelState { core, phase: [0; 2] }
+        ModelState::normalized(core, [0; 2], None)
     }
 
     /// The forward Mark law's whole-atom bases (`mark_risk::quantized_basis`)
@@ -1607,6 +1727,28 @@ pub(crate) mod tests {
         let row_profit = rows.components[0].profit;
         assert!((row_profit.midpoint() - expected.midpoint()).abs() <= 1e-12 * expected.midpoint().abs().max(1.0));
         assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
+    }
+
+    #[test]
+    fn a_joint_fill_and_price_move_value_the_fill_at_the_closing_bbo() {
+        let contract = test_contract();
+        let economics = economics(&contract, &constraints());
+        let mut start = base();
+        start.core.inventory = 1;
+        start.core.economic_bbo_atoms = Some([100, 102]);
+        start.core.orders[0] = Some(order(1, 100, 2));
+        let mut changes = execution(0, 100, 1).to_vec();
+        changes.push(Change::EconomicBbo(Some([102, 104])));
+        let outcome = apply_mark(&start, &mark(1.0, changes, true), &Wait, &economics, None).unwrap();
+        assert_eq!(outcome.state.core.inventory, 2);
+        let fill = joint_fill::Fill { side: 0, key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, lots: 1 };
+        let initial = price(&start.core).unwrap();
+        let final_price = price(&outcome.state.core).unwrap();
+        let (execution, _) = economics.pricing.maker_execution(final_price, fill).unwrap();
+        let (inventory, _) = crate::control::reward::economic_quote_change(
+            &contract, economics.pricing.quantity_atoms(1_i64).unwrap(), initial, final_price,
+        ).unwrap();
+        assert!((outcome.reward.profit.midpoint() - execution.add(inventory).unwrap().midpoint()).abs() < 1e-12);
     }
 
     /// A mark law whose probabilities do not sum to one is refused, not

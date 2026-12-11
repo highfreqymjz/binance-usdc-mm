@@ -310,7 +310,7 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 
 ## 新实例一次性部署清单（新实例、新 WAL）
 
-旧生产版本切换到 R4 按 SYSTEM_INVARIANTS §5 一次性执行。旧实例关账留档，新实例用空目录、新 Core WAL 和核对后的实际事实启动。旧 WAL、检查点、学习状态及控制快照独立留存，生产代码退役旧格式兼容读取。同版 R4 重启和 Watchdog 接管/交还从同版检查点及必要 WAL 恢复。实际资金、杠杆/保证金、经营期限及已有亏损责任按当前签署授权核对，责任或额度有任何未核清即停止放行。
+旧生产版本切换到 R4 按 SYSTEM_INVARIANTS §5 一次性执行。用原版本关账及保留旧 WAL、检查点、学习状态、控制快照和历史授权。新实例使用独立的配置身份、空目录和新 WAL。当前版本的 Trader 与 Watchdog 只恢复同版 WAL。启动前核对实际权限、资产、未结责任及经营范围。
 
 下文 `OLD` 为旧实例名（以现场只读状态核实，不使用历史实例名），`NEW` 为新实例名，`SHA` 为新发布摘要，`HOST` 为目标主机 SSH 名。
 
@@ -377,21 +377,22 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
   sudo install -m 0600 -o mm -g mm /etc/mm/OLD.env /etc/mm/NEW.env
   ```
 
-- [ ] 生成策略：沿用旧配置已审的账户、资本授权、亏损锚（`loss_reference_equity_product_atoms`）、保护权益与最大亏损、杠杆/保证金、退出和经营授权，以及账户起始时间 `inception_ms`；只换部署身份、经营开始时刻、T、T_g，三个时刻均为维护者给出的绝对纳秒（T/T_g 由实际签署授权确定）：
+- [ ] 生成策略：复用已批准的账户、压力价格情景和退出政策，并核对账户起始时间。确认该账户专用于 SOLUSDC 和动态经营权益。经营开始时刻、T 与 T_g 使用批准的绝对纳秒。
 
   ```sh
   sudo python3 -I /opt/mm/current/bin/mm-mkpolicy.py --from-config /var/lib/mm/OLD/config.json \
     --deployment NEW --operating-start-not-before-ns "$START_NS" \
     --expires-ns "$T_NS" --disposal-cutoff-ns "$TG_NS" \
-    --account-product-access-confirmed --command-key "$COMMAND_KEY" --out /etc/mm/NEW.policy.json
+    --account-product-access-confirmed --dedicated-account-equity-confirmed \
+    --command-key "$COMMAND_KEY" --out /etc/mm/NEW.policy.json
   sudo chgrp mm /etc/mm/NEW.policy.json
   ```
 
-  `COMMAND_KEY` 由维护者声明：该账户已有获授权的 Ed25519 密钥时取 `ed25519`（优先），否则取 `hmac`（工具会打印复核提示）。工具不新建、不变更、不读取密钥。旧配置的 `risk_preference.basis` 必须是 `absolute`（或旧乘子格式，工具转成绝对 μ）；若为 `relative`，新实例的 μ 为 Unknown，系统不会报价，须先由维护者改为绝对值。
+  `COMMAND_KEY` 由维护者声明：该账户已有获授权的 Ed25519 密钥时取 `ed25519`（优先），否则取 `hmac`（工具会打印复核提示）。工具不新建、不变更、不读取密钥。迁移器只继承已批准的压力情景及适用的账户、退出授权。
 
   策略不含凭据；工具拒绝相同部署身份、缺少经营授权或不满足 now ≤ 开始 < T ≤ T_g 的输入，不推导任何时间、金额或比率。
 
-  **已用授权验收。** 从旧 WAL/检查点核对 `safety.consumed_loss`、权益锚及剩余额度。新账本初值不能证明旧额度已恢复。放行前以实际配置和 Core 恢复证明剩余额度未被扩大，或提供所有者明确签署的替代授权。旧实例金额、核账材料、差额及所有者决定写入部署前报告。
+  **旧责任验收。** 旧实例的历史已消耗亏损、终端账务及授权在旧版中保留。新授权明确接受专用经营权益可能全部损失，且在旧订单、仓位和未决命令核清后生效。
 
 - [ ] 生成配置（签名只读查询，凭据同样经 EnvironmentFile）：
 

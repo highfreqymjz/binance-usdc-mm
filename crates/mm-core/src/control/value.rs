@@ -1957,6 +1957,37 @@ pub(super) mod tests {
         assert_eq!((report.nonzeros_before, report.nonzeros_after), (6, 6));
     }
 
+    #[test]
+    fn sparse_propagation_matches_terminal_log_wealth_branches() {
+        use crate::control::interval::Interval;
+        use crate::control::reward::log_wealth_transition;
+
+        let start = Interval::point(100.0);
+        // The two absorbing branches have the same market/order state
+        // but different wealth after applying the booked cash changes.
+        let high = log_wealth_transition(start, Interval::point(4.0)).unwrap().1;
+        let low = log_wealth_transition(start, Interval::point(-3.0)).unwrap().1;
+        let rows = chain(3, &[(0, 1, 2.0), (0, 2, 1.0)], &[0.0; 3]);
+        let terminal = [0.0, high.midpoint(), low.midpoint()];
+        let nodes = [1.0];
+        let input = Segment {
+            rows: &rows,
+            terminal: &terminal,
+            terminal_span_error: high.width().max(low.width()),
+            terminal_available: None,
+            nodes: &nodes,
+            budget: 1e-10,
+        };
+        let mut work = crate::control::inventory::WorkUnits::new(100_000);
+        let values = evaluate(&input, &mut work).unwrap();
+        let node = &values.nodes[0];
+        assert_eq!(values.available, vec![true; 3]);
+        let truth = -(-3.0_f64).exp_m1()
+            * (2.0 * 0.04_f64.ln_1p() + (-0.03_f64).ln_1p()) / 3.0;
+        let difference = node.values[0] - node.values[1];
+        assert!((difference - (truth - 0.04_f64.ln_1p())).abs() <= node.span_error);
+    }
+
     /// The forward dual: from row 0 of L = [−λ, λ; 0, 0], the occupancy is
     /// ((1 − e^{−λs})/λ, s − (1 − e^{−λs})/λ) and the law at s is
     /// (e^{−λs}, 1 − e^{−λs}).

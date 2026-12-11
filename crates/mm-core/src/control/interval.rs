@@ -134,7 +134,76 @@ impl Interval {
             quotients.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         )
     }
+    /// Enclose ln(1+x) on its positive-wealth domain. Near zero, use the
+    /// atanh series in x/(2+x), which avoids subtracting nearly equal logs.
+    pub fn ln_1p(self) -> Result<Self> {
+        self.validate()?;
+        if self.lower <= -1.0 {
+            return Err("Unknown: nonpositive successor wealth in log utility".into());
+        }
+        let lower = log1p_point(self.lower)?;
+        let upper = log1p_point(self.upper)?;
+        Self::new(lower.lower, upper.upper)
+    }
+
+    /// Natural logarithm with outward arithmetic and a bounded series tail.
+    pub fn ln_positive(self) -> Result<Self> {
+        self.validate()?;
+        if self.lower <= 0.0 {
+            return Err("Unknown: nonpositive wealth in log utility".into());
+        }
+        Self::new(log_positive_point(self.lower)?.lower, log_positive_point(self.upper)?.upper)
+    }
+
 }
+
+/// Twice atanh(z). The first omitted term has degree 41. For |z|<1
+/// bound the remaining series by a geometric series times that term.
+fn log_series(z: Interval) -> Result<Interval> {
+    let z2 = z.square()?;
+    if z2.upper >= 1.0 {
+        return Err("logarithm series outside its domain".into());
+    }
+    let mut power = z;
+    let mut sum = power;
+    for k in 1..20 {
+        power = power.mul(z2)?;
+        sum = sum.add(power.div_positive(Interval::point(f64::from(2 * k + 1)))?)?;
+    }
+    let magnitude = power.mul(z2)?;
+    let bound = Interval::point(magnitude.lower.abs().max(magnitude.upper.abs()))
+        .div_positive(Interval::point(41.0).mul(Interval::point(1.0).sub(z2)?)?)?
+        .upper;
+    sum.add(Interval::new(-bound, bound)?)?.scale(2.0)
+}
+
+fn log1p_point(x: f64) -> Result<Interval> {
+    if x.abs() <= 0.5 {
+        let x = Interval::point(x);
+        return log_series(x.div_positive(Interval::point(2.0).add(x)?)?);
+    }
+    Interval::point(1.0).add(Interval::point(x))?.ln_positive()
+}
+
+fn log_positive_point(mut x: f64) -> Result<Interval> {
+    // Exact power-of-two renormalization of subnormals, then [1, 2) mantissa.
+    let mut shift = 0_i32;
+    if x < f64::MIN_POSITIVE {
+        x *= (1_u64 << 52) as f64;
+        shift = -52;
+    }
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) as i32 & 0x7ff) - 1023 + shift;
+    let mantissa = Interval::point(f64::from_bits((bits & ((1_u64 << 52) - 1)) | (1023_u64 << 52)));
+    let unit = Interval::point(1.0);
+    let mantissa_log = log_series(mantissa.sub(unit)?.div_positive(mantissa.add(unit)?)?)?;
+    if exponent == 0 {
+        return Ok(mantissa_log);
+    }
+    let log_two = log_series(unit.div_positive(Interval::point(3.0))?)?;
+    mantissa_log.add(log_two.scale(f64::from(exponent))?)
+}
+
 
 impl Interval {
     /// A validated interval from its endpoints.

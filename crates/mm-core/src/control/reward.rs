@@ -192,6 +192,30 @@ pub(crate) fn wealth_change(
     closing_inventory.sub(opening_inventory)?.add(net_trading_cash)
 }
 
+/// Apply one capital-neutral change to net wealth, carrying both the
+/// successor and the utility enclosure in the same wealth units. Actual
+/// capital transfers belong to a separate accounting boundary.
+pub fn log_wealth_transition(wealth: Interval, change: Interval) -> Result<(Interval, Interval)> {
+    wealth.validate()?;
+    change.validate()?;
+    if wealth.lower <= 0.0 {
+        return Err("Unknown: nonpositive starting wealth in log utility".into());
+    }
+    let successor = wealth.add(change)?;
+    if successor.lower <= 0.0 {
+        return Err("Unknown: nonpositive successor wealth in log utility".into());
+    }
+    let growth = match change.div_positive(wealth) {
+        Ok(relative) if relative.lower > -0.5 => relative.ln_1p()?,
+        _ => {
+            // Near ruin use the successor directly: 1 + relative can
+            // round to zero even when the successor is strictly positive.
+            successor.ln_positive()?.sub(wealth.ln_positive()?)?
+        }
+    };
+    Ok((successor, growth))
+}
+
 /// Intersect two calculations of the same change in X-denominated wealth.
 pub(crate) fn reconcile_wealth_change(
     direct_x: Interval, marked_change: Interval, opening_basis: Interval, closing_basis: Interval,
@@ -539,38 +563,45 @@ impl MakerFee {
     }
 }
 
-/// Risk and resource shadow prices used by the operating constraint contract.
-/// Net profit has unit weight. The request weight prices the authorized
-/// operating constraint, while actual venue windows determine eligibility.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Compatibility marker carried by value snapshots. Production has one
+/// economic objective and no configurable risk or resource multipliers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingConstraints {
-    /// Settlement currency per currency squared (inverse currency).
+    #[cfg(test)]
+    #[serde(skip)]
     pub running_risk: f64,
-    /// Settlement currency per request, then inverse seconds for capital time.
+    #[cfg(test)]
+    #[serde(skip)]
     pub resources: Vec<f64>,
 }
 impl OperatingConstraints {
     pub fn validate(&self) -> Result<()> {
-        if self.resources.len() != RESOURCE_DIMENSIONS.len()
-            || [self.running_risk]
-                .iter()
-                .chain(&self.resources)
-                .any(|&weight| !weight.is_finite() || weight < 0.0)
+        #[cfg(test)]
+        if (!self.resources.is_empty() && self.resources.len() != RESOURCE_DIMENSIONS.len())
+            || !self.running_risk.is_finite() || self.running_risk < 0.0
+            || self.resources.iter().any(|&weight| !weight.is_finite() || weight < 0.0)
         {
-            return Err("invalid operating constraints".into());
+            return Err("invalid diagnostic constraints".into());
         }
         Ok(())
     }
-    /// Apply the authorized risk and resource prices once to net profit.
+
+    /// Scalar projection for forecasts and fixtures without a wealth axis.
+    /// Funded value rows use the complete log wealth transition.
     pub fn score(&self, value: &ValueVector) -> Result<Interval> {
         self.validate()?;
         value.validate()?;
-        let mut score = value.profit.sub(value.running_risk.scale(self.running_risk)?)?;
-        for (component, &weight) in value.resources.into_iter().zip(&self.resources) {
-            score = score.sub(component.scale(weight)?)?;
+        #[cfg(test)]
+        {
+            let mut score = value.profit.sub(value.running_risk.scale(self.running_risk)?)?;
+            for (component, &weight) in value.resources.into_iter().zip(&self.resources) {
+                score = score.sub(component.scale(weight)?)?;
+            }
+            Ok(score)
         }
-        Ok(score)
+        #[cfg(not(test))]
+        Ok(value.profit)
     }
 }
 
@@ -582,6 +613,22 @@ mod tests {
     //! price atoms × quantity atoms is 1/100 USDC.
     use super::*;
     use crate::control::kernel::joint_fill::tests::test_contract;
+
+    #[test]
+    fn log_wealth_telescopes_across_joint_cash_moves() {
+        let mut wealth = Interval::point(100.0);
+        let mut growth = Interval::point(0.0);
+        for delta in [4.0, -5.0, 0.5] {
+            let (next, utility) = log_wealth_transition(wealth, Interval::point(delta)).unwrap();
+            growth = growth.add(utility).unwrap();
+            wealth = next;
+        }
+        assert!(wealth.contains(99.5));
+        assert!(growth.contains((-0.005_f64).ln_1p()));
+        assert!(log_wealth_transition(wealth, Interval::point(-100.0)).is_err());
+        let (_, tiny) = log_wealth_transition(Interval::point(1.0), Interval::point(1e-17)).unwrap();
+        assert!(tiny.lower > 0.0 && tiny.contains(1e-17_f64.ln_1p()));
+    }
 
     fn x(bid: i64, ask: i64) -> EconomicPrice {
         EconomicPrice::from_bbo_atoms(bid, ask).unwrap()

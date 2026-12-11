@@ -115,6 +115,14 @@ impl DisposalPolicy<'_> {
 }
 
 impl ReactivePolicy for DisposalPolicy<'_> {
+    fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
+        super::terminal::wealth_is_final(state)
+    }
+
+    fn continuation_state(&self, state: ModelState) -> ModelState {
+        super::terminal::disposal_continuation(state)
+    }
+
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         let mut changes = Vec::new();
         // No ordinary intent survives T.
@@ -203,13 +211,17 @@ pub(crate) fn settled(class: &ClassKey) -> bool {
 }
 
 /// The switch at T: every ordinary row's canonical state takes the
-/// disposal reaction (its requests scored once, here) and lands on the
-/// disposal row of the state it reaches. `add_points` first registers the
-/// switched states as the disposal rows' exposure; `successors` reads their
-/// rows once the disposal rows are built.
+/// disposal reaction (its requests scored once, here, for a state without
+/// wealth) and lands on the disposal row of the continuation state it
+/// reaches. A wealth state that has not crossed every ordinary Funding
+/// boundary (`funding_cursor`) cannot enter the disposal strip: its row has
+/// no successor (it is unavailable at the jump). `add_points` first
+/// registers the switched states as the disposal rows' exposure;
+/// `successors` reads their rows once the disposal rows are built.
 pub(crate) struct Switch {
-    /// Per ordinary row: the disposal state its reaction reaches.
-    points: Vec<ModelState>,
+    /// Per ordinary row: the disposal state its reaction reaches, if it
+    /// enters the strip.
+    points: Vec<Option<ModelState>>,
     /// Per ordinary row: the scored reward of the reaction's requests.
     pub reward: Vec<Interval>,
 }
@@ -217,14 +229,19 @@ pub(crate) struct Switch {
 impl Switch {
     pub(crate) fn new(
         ordinary: &Representatives, policy: &dyn ReactivePolicy, constraints: &OperatingConstraints,
-        work: &mut dyn SolverWork,
+        funding_cursor: usize, work: &mut dyn SolverWork,
     ) -> Result<Self> {
-        reserve_solver_items::<(ModelState, Interval)>(work, ordinary.len())?;
+        reserve_solver_items::<(Option<ModelState>, Interval)>(work, ordinary.len())?;
         let mut points = Vec::with_capacity(ordinary.len());
         let mut reward = Vec::with_capacity(ordinary.len());
         for node in &ordinary.nodes {
             work.charge(1)?;
             let state = node.state;
+            if state.wealth.is_some() && state.funding_cursor != funding_cursor {
+                points.push(None);
+                reward.push(Interval::point(0.0));
+                continue;
+            }
             let mut next = state;
             let mut requests = 0u32;
             for change in policy.react(&Observable::of(&state))? {
@@ -235,8 +252,8 @@ impl Switch {
             }
             let mut value = ValueVector::zero();
             value.resources[REQUESTS] = Interval::point(f64::from(requests));
-            points.push(ModelState::normalized(next.core, next.phase, None));
-            reward.push(constraints.score(&value)?);
+            points.push(Some(policy.continuation_state(next.without_transient())));
+            reward.push(if state.wealth.is_none() { constraints.score(&value)? } else { Interval::point(0.0) });
         }
         Ok(Self { points, reward })
     }
@@ -245,18 +262,22 @@ impl Switch {
     /// disposal rows (weight one each; any positive weight gives the same
     /// rows).
     pub(crate) fn add_points(&self, disposal: &mut Representatives, work: &mut dyn SolverWork) -> Result<()> {
-        for &state in &self.points {
-            disposal.add_exposure(state, 1.0, work)?;
+        for state in self.points.iter().flatten() {
+            disposal.add_exposure(*state, 1.0, work)?;
         }
         Ok(())
     }
 
     /// Per ordinary row: its successor law over disposal rows (the one row
-    /// of the state its reaction reaches).
+    /// of the state its reaction reaches; none for a row that does not
+    /// enter the strip).
     pub(crate) fn successors(&self, disposal: &Representatives) -> Result<Vec<Vec<(usize, f64)>>> {
-        self.points.iter().map(|state| match disposal.index(state) {
-            Some(row) => Ok(vec![(row, 1.0)]),
-            None => Err("switched point has no disposal row".into()),
+        self.points.iter().map(|state| match state {
+            None => Ok(Vec::new()),
+            Some(state) => match disposal.index(state) {
+                Some(row) => Ok(vec![(row, 1.0)]),
+                None => Err("switched point has no disposal row".into()),
+            },
         }).collect()
     }
 
@@ -486,34 +507,80 @@ pub(crate) fn settle_until_flat(
 /// unchanged (each row succeeds to itself). A model state's Mark may be the
 /// forward law's half-atom ceiling of the true one
 /// (`mark_risk::quantized_basis`): the cash encloses M over the half atom
-/// below it, the reward enclosure carrying that error. A row holding
-/// inventory without a Mark is unavailable (an infinite reward).
+/// below it, the reward enclosure carrying that error.
+pub(crate) fn funding_cash(
+    state: &ModelState, contract: &crate::contracts::Contract, rate: Interval,
+) -> Result<Interval> {
+    if state.core.inventory == 0 || (rate.lower == 0.0 && rate.upper == 0.0) {
+        return Ok(Interval::point(0.0));
+    }
+    let mark = state.core.official_mark_exact_atoms.ok_or("Unknown: Funding needs an Official Mark")?;
+    let atoms = state.core.inventory.checked_mul(contract.units().lot).ok_or("Funding position overflow")?;
+    let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
+    let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
+    let money = |value| super::reward::AccountingMark::from_exact_atoms(value)?.funding_cash(contract, atoms, rate);
+    Ok(money(mark)?.hull(money(below)?))
+}
+
+pub(crate) fn funded_calendar_successor(
+    state: ModelState, ordinal: usize, cash: Interval,
+) -> Result<ModelState> {
+    if state.wealth.is_none() || state.funding_cursor != ordinal {
+        return Err("Unknown: wealth state is outside this Funding boundary".into());
+    }
+    let mut successor = state;
+    successor.advance_wealth(cash)?;
+    successor.funding_cursor = ordinal.checked_add(1).ok_or("Funding cursor overflow")?;
+    Ok(successor)
+}
+
+/// The Funding jump over canonical rows: each row's state receives its
+/// Funding cash; a wealth state moves to the row of its funded successor
+/// (wealth advanced, cursor past `ordinal`), a state without wealth stays
+/// on its row with the scored cash. A row holding inventory without a
+/// Mark, outside this boundary, or whose funded successor is no row is
+/// unavailable (an infinite reward, no successor).
 pub(crate) fn funding_jump(
     states: &[ModelState], contract: &crate::contracts::Contract, rate: Interval,
-    constraints: &OperatingConstraints,
+    ordinal: usize, constraints: &OperatingConstraints,
 ) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let mut reward = Vec::with_capacity(states.len());
-    for state in states {
-        if state.core.inventory == 0 {
-            reward.push(Interval::point(0.0));
-            continue;
+    let exact: std::collections::BTreeMap<_, _> = states.iter().enumerate()
+        .filter(|(_, state)| state.wealth.is_some())
+        .map(|(row, state)| (state.canonical(), row)).collect();
+    let mut rewards = Vec::with_capacity(states.len());
+    let mut successors = Vec::with_capacity(states.len());
+    for (row, &state) in states.iter().enumerate() {
+        let jumped = (|| -> Result<Option<(Interval, usize)>> {
+            let cash = match funding_cash(&state, contract, rate) {
+                Ok(cash) => cash,
+                Err(reason) if reason.starts_with("Unknown") => return Ok(None),
+                Err(reason) => return Err(reason),
+            };
+            let Some(wealth) = state.wealth else {
+                let mut value = ValueVector::zero();
+                value.profit = cash;
+                return Ok(Some((constraints.score(&value)?, row)));
+            };
+            let successor = match funded_calendar_successor(state, ordinal, cash) {
+                Ok(successor) => successor,
+                Err(reason) if reason.starts_with("Unknown") => return Ok(None),
+                Err(reason) => return Err(reason),
+            };
+            let Some(&target) = exact.get(&successor.canonical()) else { return Ok(None) };
+            Ok(Some((super::reward::log_wealth_transition(wealth.interval(), cash)?.1, target)))
+        })()?;
+        match jumped {
+            Some((value, target)) => {
+                rewards.push(value);
+                successors.push(vec![(target, 1.0)]);
+            }
+            None => {
+                rewards.push(Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY });
+                successors.push(Vec::new());
+            }
         }
-        let Some(mark) = state.core.official_mark_exact_atoms else {
-            reward.push(Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY });
-            continue;
-        };
-        let atoms = i64::try_from(i128::from(state.core.inventory) * i128::from(contract.units().lot))
-            .map_err(|_| "Funding position overflow")?;
-        let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
-        let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
-        let cash = super::reward::AccountingMark::from_exact_atoms(mark)?.funding_cash(contract, atoms, rate)?
-            .hull(super::reward::AccountingMark::from_exact_atoms(below)?.funding_cash(contract, atoms, rate)?);
-        let mut value = ValueVector::zero();
-        value.profit = cash;
-        reward.push(constraints.score(&value)?);
     }
-    let successors = (0..states.len()).map(|row| vec![(row, 1.0)]).collect();
-    Ok((reward, successors))
+    Ok((rewards, successors))
 }
 
 #[cfg(test)]

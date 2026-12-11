@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
     pub now_ns: u64,
+    pub(crate) economic_wealth: Option<super::kernel::generator::WealthKey>,
     pub(crate) official_mark: &'a crate::facts::OfficialMark,
     /// Official Mark ticks the valuation prices (`State::valuation_mark_ticks`).
     pub mark_domain_ticks: Interval,
@@ -1490,6 +1491,7 @@ mod tests {
         let (bid, ask) = (venue.ticker.bid, venue.ticker.ask);
         ControlInputs {
             now_ns: 1_000,
+            economic_wealth: None,
             official_mark: &venue.mark,
             mark_domain_ticks: Interval::point(((bid + ask) / 2) as f64),
             inventory_lots,
