@@ -1655,6 +1655,7 @@ fn apply_mark(
     }
     let phase = mark.phase.unwrap_or(from.phase);
     next.market = mark.condition;
+    let mut opens_order = false;
     if mark.observed {
         Observable::observe(&from.core, &mut next, economics.tick_atoms);
         let view = Observable::of(&ModelState::normalized(next, phase, None));
@@ -1662,6 +1663,8 @@ fn apply_mark(
             if !matches!(change, Change::Send { .. } | Change::Abandon { .. }) {
                 return Err("reference policy may only send or abandon command intents".into());
             }
+            opens_order |= matches!(change, Change::Send { command, .. }
+                if matches!(command.kind, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }));
             apply(&mut next, change, &mut reward, &mut counted)?;
         }
     }
@@ -1698,7 +1701,29 @@ fn apply_mark(
     state.wealth = from.wealth;
     state.funding_cursor = from.funding_cursor;
     state.advance_wealth(reward.profit)?;
+    if let Some(wealth) = state.wealth.filter(|_| opens_order) {
+        require_reaction_capital(&state.core, wealth, economics)?;
+    }
     Ok(Successor { state, reward, x_increment })
+}
+
+/// Certify the modeled margin and fee obligations against the closing
+/// wealth cut. A failed path makes the proposed reaction unavailable; it
+/// must not let the policy choose a different action using latent state.
+fn require_reaction_capital(state: &State, wealth: WealthKey, economics: &RowEconomics<'_>) -> Result<()> {
+    let contract = economics.pricing.contract;
+    let mark_atoms = margin_mark_atoms(state)?.ok_or("Unknown: a funded reaction lacks an Official Mark")?;
+    let mark = state.official_mark_exact_atoms.map(crate::control::reward::AccountingMark::from_exact_atoms).transpose()?;
+    let position = economics.pricing.quantity_atoms(state.inventory)?;
+    let basis = crate::control::reward::inventory_basis(contract, position, price(state)?, mark)?;
+    let marked_equity = wealth.interval().sub(basis)?;
+    let required_atoms = economics.pricing.capital_atoms(state, mark_atoms, economics.segment_ns)?;
+    let scale = 10_i128.checked_pow(u32::from(contract.money_decimals)).ok_or("settlement money scale overflow")?;
+    let required = Interval::from_integer(required_atoms).div_positive(Interval::from_integer(scale))?;
+    if required.upper > marked_equity.lower {
+        return Err("Unknown: modeled margin and order fees exceed certified reaction equity".into());
+    }
+    Ok(())
 }
 
 /// The successor of one mark under a reaction policy and its reward, as
