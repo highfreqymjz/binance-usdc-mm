@@ -12,8 +12,6 @@ pub(crate) use service::service_distribution;
 /// Format of [`Model`].
 pub const MODEL_SCHEMA_VERSION: u32 = 57;
 
-/// Minimum resting age certified by the timed Post outcome.
-
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

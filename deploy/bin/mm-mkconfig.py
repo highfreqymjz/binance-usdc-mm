@@ -384,12 +384,6 @@ def check_learning_contract(lifecycle, public):
     """The Trader learns the public market law and the control in process."""
     if public is None and lifecycle is not None:
         raise Refused("model lifecycle requires a public learning policy: control learning consumes the market law")
-    if public is None:
-        return
-    if "statistical_confidence" in public:
-        # Retired: the learners decide by prospective scores and moment
-        # estimates, not a confidence level (final closeout §6).
-        raise Refused("public learning no longer takes statistical_confidence; regenerate the policy")
 
 
 def public_request_policy(limits, transport_drain_ms, server_uncertainty_ms):

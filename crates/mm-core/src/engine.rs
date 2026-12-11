@@ -4286,7 +4286,7 @@ impl State {
             contract,
             tick_atoms: units.tick,
             lot_atoms: units.lot,
-            memory_h: memory_h,
+            memory_h,
             features: market.features.clone(),
             orders: self.execution.orders.values().cloned().collect(),
             pending: self.pending_commands().filter_map(|(command_id, intent)| {
