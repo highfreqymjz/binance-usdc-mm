@@ -620,12 +620,22 @@ impl Representatives {
     /// keeps the rows not expanded as unbuilt responsibilities, their
     /// values Unknown; nothing falls back to another representation).
     pub(crate) fn admit(&mut self, state: &ModelState, work: &mut dyn SolverWork) -> Result<usize> {
+        self.register(state, work, false)
+    }
+
+    /// An already-budgeted row retains its known successors even if its
+    /// expansion deadline passes while applying the marks.
+    fn register(&mut self, state: &ModelState, work: &mut dyn SolverWork, finishing: bool) -> Result<usize> {
         let key = self.key(state);
         if let Some(&index) = self.by_state.get(&key) {
             return Ok(index);
         }
-        reserve_solver_items::<Node>(work, 1)?;
-        reserve_solver_items::<(ModelState, usize)>(work, 1)?;
+        let bytes = std::mem::size_of::<Node>() + std::mem::size_of::<(ModelState, usize)>();
+        if finishing {
+            work.reserve_memory(bytes)?;
+        } else {
+            work.reserve(bytes)?;
+        }
         let index = self.nodes.len();
         if index >= STOPPED {
             return Err("generator row count overflow".into());
@@ -1152,6 +1162,13 @@ fn node_row(
         scratch.admit(events.iter().map(|event| event.marks.len()).max().unwrap_or(0), work)?;
         row.tilt = Some(Box::default());
     }
+    // Admit the whole mark pass before applying any successor. A time
+    // refusal during the next expansion then leaves this row's rates and
+    // immediate rewards intact, including edges to the unbuilt frontier.
+    let mark_work = events.iter().try_fold(0usize, |total, event| {
+        total.checked_add(event.marks.len().max(1))
+    }).ok_or("generator mark work overflow")?;
+    work.charge(mark_work.max(1))?;
     for event in events.iter() {
         if !(event.rate.is_finite() && event.rate >= 0.0) {
             return Err("invalid predicted event rate".into());
@@ -1162,7 +1179,6 @@ fn node_row(
         {
             return Err("predicted joint marks are not one normalized law".into());
         }
-        work.charge(event.marks.len().max(1))?;
         if respond {
             // ∂p_θ(m)/∂θ_s of the event's (already tilted) marks: the same
             // grouping and statistic the tilt applies.
@@ -1188,7 +1204,7 @@ fn node_row(
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
             let target = match stopped {
                 Some(counting) => stopped_index(successor.state.counts().0, &counting)?,
-                None => representatives.admit(&successor.state, work)?,
+                None => representatives.register(&successor.state, work, true)?,
             };
             if target == index {
                 row.self_increment += flux * successor.x_increment;
