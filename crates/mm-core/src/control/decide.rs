@@ -70,7 +70,8 @@ pub(crate) struct PlanValue {
     pub span_error: f64,
     /// The staged law's unresolved mass times the span of the values read.
     pub truncation: f64,
-    /// Half width of the immediate reward's enclosure.
+    /// Independent enclosure error of the immediate reward and any
+    /// enclosing wealth-domain reads.
     pub rounding: f64,
 }
 
@@ -94,6 +95,13 @@ pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
         return Err("Unknown: numerically unresolved: the plan's value is not finite".into());
     }
     Ok(PlanValue { q, weights: read.weights, span_error: read.span_error, truncation, rounding: immediate.width() / 2.0 })
+}
+
+fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<'_>) -> Result<PlanValue> {
+    let (read, enclosure) = reader.read_with_wealth(&staged.states)?;
+    let mut value = score(staged, read)?;
+    value.rounding = Interval::point(value.rounding).add(Interval::point(enclosure))?.upper;
+    Ok(value)
 }
 
 /// A(a) = Q(a) − Q(a0) and ε_num(a, a0) (§2, §5.1: ‖w_a − w_0‖₁ E_V / 2
@@ -187,6 +195,7 @@ pub(crate) struct Coverage {
     pub plans: u64,
     /// Plans the enumeration reached (valued or omitted with a reason).
     pub visited: u64,
+    pub bounded: u64,
     pub valued: u64,
     /// Two-sided plans of the domain, and of them valued.
     pub pairs: u64,
@@ -529,7 +538,9 @@ fn visit_staged(
     cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool, work: &mut dyn SolverWork,
-    visit: &mut dyn FnMut(StagedPlan, &mut dyn SolverWork) -> Result<bool>,
+    region_dominated: &std::cell::Cell<bool>,
+    pending_dominated: &std::cell::Cell<[bool; 2]>,
+    visit: &mut dyn FnMut(StagedPlan, &[StageCut], &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
     if send_now && let Err(reason) = &cut.request_windows {
@@ -572,7 +583,20 @@ fn visit_staged(
     let mut ended = None;
     let search_refused = work.refusals();
     let prior: [&[RelativeCommand]; 2] = [previous.as_deref().unwrap_or(&[]), known];
-    let result = domain.for_each_from(&prior, work, &mut |plan, work| {
+    let bounded_plans = std::cell::Cell::new(0_u64);
+    let fixed_leg_dominated = |command: RelativeCommand| {
+        if !pending_dominated.get()[command.side()] { return false; }
+        let kind = match command {
+            RelativeCommand::Cancel { .. } => CommandKind::Cancel,
+            RelativeCommand::Post { .. } => CommandKind::Post,
+            RelativeCommand::Amend { .. } => CommandKind::Amend { previous_generation: 0 },
+        };
+        law.phases.waits_for_answer(kind)
+    };
+    let result = domain.for_each_from_until(
+        &prior, work, &|| region_dominated.get(), &fixed_leg_dominated,
+        &|count| bounded_plans.set(bounded_plans.get().saturating_add(u64::try_from(count).unwrap_or(u64::MAX))),
+        &mut |plan, work| {
         coverage.visited = coverage.visited.saturating_add(1);
         if let Some(level) = tally.level(&domain, plan) {
             level.reached += 1;
@@ -646,7 +670,7 @@ fn visit_staged(
                 }
             }
         };
-        let was_valued = visit(staged, work)?;
+        let was_valued = visit(staged, &stage_cuts, work)?;
         keep_visited |= keep;
         if was_valued {
             coverage.valued = coverage.valued.saturating_add(1);
@@ -660,6 +684,12 @@ fn visit_staged(
         Ok(())
     });
     tally.coverage(&domain, &mut coverage);
+    coverage.bounded = bounded_plans.get();
+    if result.is_ok() && region_dominated.get() {
+        coverage.bounded = coverage.bounded.saturating_add(
+            coverage.plans.saturating_sub(coverage.visited.saturating_add(coverage.bounded)),
+        );
+    }
     match result {
         Ok(()) => Ok((None, coverage)),
         Err(reason) if keep_visited && (ended.is_some() || exhausted(work)
@@ -707,7 +737,7 @@ pub(crate) fn release_exposure(
 ) -> Result<(Exposure, Option<PartitionPlans>)> {
     let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
     let mut plans = Vec::new();
-    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &mut |plan, work| {
+    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
         let StagedPlan::Staged(candidate, staged) = plan else {
             return Ok(false);
         };
@@ -773,7 +803,7 @@ impl PartitionPlans {
             let scored = (|| {
                 work.charge(1)?;
                 let values = staged.iter()
-                    .map(|stage| reader.read(&stage.states).and_then(|read| score(stage, read)))
+                    .map(|stage| score_published(stage, &reader))
                     .collect::<Result<Vec<_>>>();
                 selector.push(candidate, values, work)
             })();
@@ -825,11 +855,55 @@ pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
 struct Selector {
     selection: Selection,
     baseline: Vec<PlanValue>,
+    incumbent: f64,
 }
 
 impl Selector {
     fn new() -> Self {
-        Self { selection: Selection::default(), baseline: Vec::new() }
+        Self { selection: Selection::default(), baseline: Vec::new(), incumbent: 0.0 }
+    }
+
+    fn dominated(&self, stages: &[Staged], reader: &super::publication::ReleasedReader<'_>) -> bool {
+        if self.baseline.is_empty() || stages.len() != self.baseline.len() {
+            return false;
+        }
+        for (stage, baseline) in stages.iter().zip(&self.baseline) {
+            let Ok(immediate) = immediate_value(stage) else { continue };
+            let Ok(continuation) = reader.score_upper(stage.states.len().saturating_mul(2)) else { continue };
+            if !continuation.is_finite() {
+                continue;
+            }
+            let span = reader.value_span_upper().unwrap_or(f64::INFINITY);
+            let baseline_error = baseline.span_error + baseline.truncation + baseline.rounding;
+            let error = stage.error * span + baseline_error;
+            let upper = Interval::point(continuation).add(Interval::point(immediate.upper))
+                .and_then(|bound| bound.add(Interval::point(error)))
+                .and_then(|bound| bound.sub(Interval::point(baseline.q)));
+            if upper.is_ok_and(|upper| upper.upper.next_up() <= self.incumbent) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn entire_region_dominated(&self, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
+        !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
+            let Some((support, probability_error)) = cut.zero_reward_support() else { return false };
+            if probability_error != 0.0 { return false; }
+            let Ok(continuation) = reader.score_upper(support.saturating_mul(2)) else { return false };
+            Interval::point(continuation).sub(Interval::point(baseline.q))
+                .is_ok_and(|bound| bound.upper <= self.incumbent)
+        })
+    }
+
+    fn pending_region_dominated(&self, side: usize, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
+        !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
+            let Some((support, probability_error)) = cut.zero_reward_support() else { return false };
+            if probability_error != 0.0 { return false; }
+            let Some(continuation) = reader.pending_score_upper(side, support.saturating_mul(2)) else { return false };
+            Interval::point(continuation).sub(Interval::point(baseline.q))
+                .is_ok_and(|bound| bound.upper <= self.incumbent)
+        })
     }
 
     fn omit(&mut self, candidate: Candidate, reason: String, work: &mut dyn SolverWork) -> Result<()> {
@@ -884,6 +958,7 @@ impl Selector {
         };
         reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
         self.selection.valued.push(Valued { candidate, advantage, error });
+        self.incumbent = self.incumbent.max(advantage - error);
         Ok(true)
     }
 
@@ -941,17 +1016,27 @@ pub(crate) fn decide_over_support(
     }
     let reader = table.reader(cut.now_ns)?;
     let mut selector = Selector::new();
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &mut |plan, work| {
+    let region_dominated = std::cell::Cell::new(false);
+    let pending_dominated = std::cell::Cell::new([false; 2]);
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
                 Ok(false)
             }
             Err((candidate, staged)) => {
+                if send_now && selector.dominated(&staged, &reader) {
+                    return Ok(false);
+                }
                 let values = staged.iter()
-                    .map(|staged| reader.read(&staged.states).and_then(|read| score(staged, read)))
+                    .map(|staged| score_published(staged, &reader))
                     .collect::<Result<Vec<_>>>();
-                selector.push(candidate, values, work)
+                let valued = selector.push(candidate, values, work)?;
+                if send_now && valued {
+                    region_dominated.set(selector.entire_region_dominated(stage_cuts, &reader));
+                    pending_dominated.set([0, 1].map(|side| selector.pending_region_dominated(side, stage_cuts, &reader)));
+                }
+                Ok(valued)
             }
         }
     })?;

@@ -174,10 +174,54 @@ pub(crate) struct PendingRead {
     receiver: std::sync::mpsc::Receiver<(Result<Answer>, std::time::Instant)>,
     permit: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
+
+type ReadTask = Box<dyn FnOnce() + Send>;
+
+pub(crate) struct TaskPool {
+    name: &'static str,
+    sender: Option<std::sync::mpsc::Sender<ReadTask>>,
+    receiver: Option<std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<ReadTask>>>>,
+    workers: usize,
+}
+
+impl TaskPool {
+    pub(crate) fn new(name: &'static str) -> Self {
+        Self { name, sender: None, receiver: None, workers: 0 }
+    }
+
+    pub(crate) fn dispatch(&mut self, task: impl FnOnce() + Send + 'static, concurrency: usize) -> Result<()> {
+        if self.sender.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            self.sender = Some(sender);
+            self.receiver = Some(std::sync::Arc::new(std::sync::Mutex::new(receiver)));
+        }
+        while self.workers < concurrency.max(1) {
+            let receiver = std::sync::Arc::clone(self.receiver.as_ref().expect("worker receiver initialized"));
+            let name = format!("{}-{}", self.name, self.workers);
+            std::thread::Builder::new().name(name)
+                .spawn(move || {
+                    crate::model_lifecycle::placement::leave_event_core();
+                    loop {
+                        let task = receiver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+                        match task {
+                            Ok(task) => task(),
+                            Err(_) => return,
+                        }
+                    }
+                })
+                .map_err(|_| format!("unable to start {} worker", self.name))?;
+            self.workers += 1;
+        }
+        self.sender.as_ref().expect("worker sender initialized")
+            .send(Box::new(task)).map_err(|_| format!("{} worker stopped", self.name).into())
+    }
+}
+
 pub(crate) struct AsyncReads {
     pending: Vec<PendingRead>,
     completed_id: Option<u64>,
     capacity: usize,
+    ws_worker: TaskPool,
 }
 impl Default for AsyncReads {
     fn default() -> Self {
@@ -198,7 +242,13 @@ impl AsyncReads {
             pending: Vec::new(),
             completed_id: None,
             capacity: capacity.max(1),
+            ws_worker: TaskPool::new("account-read-ws"),
         }
+    }
+
+    fn dispatch_ws(&mut self, task: impl FnOnce() + Send + 'static) -> Result<()> {
+        let in_flight = self.pending.iter().filter(|pending| pending.kind == Kind::WsAccountRead).count();
+        self.ws_worker.dispatch(task, in_flight + 1)
     }
     /// Whether a command-connection read of `method` with `params`
     /// (`poll_ws`) is in flight.
@@ -566,13 +616,7 @@ impl AsyncReads {
             let answer = result.map(|response: Response| Answer::prepare(id, response, maximum_response_bytes, None));
             let _ = sender.send((answer, arrived));
         };
-        std::thread::Builder::new()
-            .name("account-read-ws".into())
-            .spawn(move || {
-                crate::model_lifecycle::placement::leave_event_core();
-                worker()
-            })
-            .map_err(|_| "unable to start recovery read worker")?;
+        self.dispatch_ws(worker)?;
         self.pending.push(PendingRead {
             abandoned: false,
             kind,

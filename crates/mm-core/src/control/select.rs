@@ -1244,6 +1244,9 @@ pub struct LiveScanCoverage {
     pub plans_domain: u64,
     /// Plans the enumeration reached: valued, or omitted with a reason.
     pub plans_visited: u64,
+    /// Plans skipped under one upper bound for the remaining region.
+    #[serde(default)]
+    pub plans_bounded: u64,
     /// Plans the quote gate, request quota, mandate or reachable lattice
     /// refused; of them, those the request windows refused now.
     pub plans_refused: u64,
@@ -1273,6 +1276,7 @@ impl LiveScanCoverage {
         Self {
             plans_domain: coverage.plans,
             plans_visited: coverage.visited,
+            plans_bounded: coverage.bounded,
             plans_refused: coverage.refused,
             plans_quota_refused: coverage.quota_refused,
             quantities_valued: coverage.valued.saturating_sub(1),

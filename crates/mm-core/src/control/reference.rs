@@ -171,6 +171,10 @@ pub(crate) struct ReferencePolicy {
 }
 
 impl ReactivePolicy for ReferencePolicy {
+    fn reuse_wealth_domains(&self) -> bool {
+        true
+    }
+
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         if self.decisions.is_empty() || observed.economic_bbo_atoms.is_none() {
             return Ok(Vec::new());
@@ -393,7 +397,9 @@ impl SideDomain {
 
     /// The number of one-sided commands.
     pub(crate) fn count(&self) -> u128 {
-        u128::from(self.cancel) + self.levels.iter().map(|level| u128::from(level.sizes())).sum::<u128>()
+        self.levels.iter().fold(u128::from(self.cancel), |count, level| {
+            count.saturating_add(u128::from(level.sizes()))
+        })
     }
 }
 
@@ -423,6 +429,10 @@ impl SideOrder {
 
     fn count(&self) -> u128 {
         self.ends.last().copied().unwrap_or(0)
+    }
+
+    fn run_end(&self, index: u128) -> u128 {
+        self.ends[self.ends.partition_point(|&end| end <= index)]
     }
 }
 
@@ -514,14 +524,17 @@ impl CandidateDomain {
     /// pairs whose prices do not cross.
     pub(crate) fn count(&self) -> u128 {
         let [bid, ask] = &self.sides;
-        let mut pairs = u128::from(bid.cancel) * ask.count() + u128::from(ask.cancel) * bid.count()
-            - u128::from(bid.cancel && ask.cancel);
+        let mut pairs = u128::from(bid.cancel).saturating_mul(ask.count())
+            .saturating_add(u128::from(ask.cancel).saturating_mul(bid.count()))
+            .saturating_sub(u128::from(bid.cancel && ask.cancel));
         for bid_level in &bid.levels {
             for ask_level in ask.levels.iter().filter(|ask_level| bid_level.price_ticks < ask_level.price_ticks) {
-                pairs += u128::from(bid_level.sizes()) * u128::from(ask_level.sizes());
+                pairs = pairs.saturating_add(
+                    u128::from(bid_level.sizes()).saturating_mul(u128::from(ask_level.sizes())),
+                );
             }
         }
-        1 + bid.count() + ask.count() + pairs
+        1_u128.saturating_add(bid.count()).saturating_add(ask.count()).saturating_add(pairs)
     }
 
     /// Every joint plan streamed to `visit` without forming the product,
@@ -568,12 +581,22 @@ impl CandidateDomain {
     ///    leading part of both sides alone and paired.
     ///
     /// The order is a proposal priority only: the domain, and the plan
-    /// counts of `count`, are unchanged. Each plan (and each crossing pair
-    /// passed over) is charged one unit of `work` before it is visited, so
+    /// counts of `count`, are unchanged. Each plan and each excluded run
+    /// of crossing pairs is charged one unit of `work`, so
     /// the search ends where the resources do (the error of the charge,
     /// with every plan visited before it valid).
     pub(crate) fn for_each_from(
         &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
+        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
+    ) -> Result<()> {
+        self.for_each_from_until(prior, work, &|| false, &|_| false, &|_| {}, visit)
+    }
+
+    pub(crate) fn for_each_from_until(
+        &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
+        dominated: &dyn Fn() -> bool,
+        fixed_leg_dominated: &dyn Fn(RelativeCommand) -> bool,
+        bounded: &dyn Fn(u128),
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
         work.charge(1)?;
@@ -581,6 +604,7 @@ impl CandidateDomain {
         let mut first: [&[RelativeCommand]; 2] = [&[]; 2];
         let mut firsts = 0;
         for &plan in prior.iter() {
+            if dominated() { return Ok(()); }
             let holds = !plan.is_empty() && plan.len() <= 2 && self.admits(plan) && !self.crosses(plan)
                 && plan.windows(2).all(|pair| pair[0].side() < pair[1].side());
             if !holds || first[..firsts].contains(&plan) || firsts == first.len() {
@@ -591,15 +615,13 @@ impl CandidateDomain {
             first[firsts] = plan;
             firsts += 1;
         }
+        if dominated() { return Ok(()); }
         let first = &first[..firsts];
         let mut step = |plan: &[RelativeCommand], work: &mut dyn SolverWork| -> Result<()> {
             if first.contains(&plan) {
                 return Ok(());
             }
             work.charge(1)?;
-            if self.crosses(plan) {
-                return Ok(());
-            }
             visit(plan, work)
         };
         let orders = [self.sides[0].priority(work)?, self.sides[1].priority(work)?];
@@ -609,18 +631,54 @@ impl CandidateDomain {
             for side in 0..2 {
                 if shell < counts[side] {
                     step(&[option(side, shell).0], work)?;
+                    if dominated() { return Ok(()); }
                 }
             }
             // The pairs whose later leg is the shell's: (bid k, ask t) for
             // t ≤ k and (bid t, ask k) for t < k, alternating.
             let bid_led = if shell < counts[0] { (shell + 1).min(counts[1]) } else { 0 };
             let ask_led = if shell < counts[1] { shell.min(counts[0]) } else { 0 };
-            for other in 0..bid_led.max(ask_led) {
-                if other < bid_led {
-                    step(&[option(0, shell).0, option(1, other).0], work)?;
+            let bid = (bid_led > 0).then(|| option(0, shell));
+            let ask = (ask_led > 0).then(|| option(1, shell));
+            let mut next_ask = 0;
+            let mut next_bid = 0;
+            while next_ask < bid_led || next_bid < ask_led {
+                let other = if next_ask >= bid_led { next_bid }
+                    else if next_bid >= ask_led { next_ask }
+                    else { next_ask.min(next_bid) };
+                if next_ask < bid_led && next_ask == other {
+                    let (bid, bid_price) = bid.expect("bid-led shell has a bid");
+                    let (ask, ask_price) = option(1, other);
+                    if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) {
+                        work.charge(1)?;
+                        next_ask = orders[1].run_end(other).min(bid_led);
+                    } else if fixed_leg_dominated(bid) {
+                        let end = orders[1].run_end(other).min(bid_led);
+                        bounded((end - other) as u128);
+                        work.charge(1)?;
+                        next_ask = end;
+                    } else {
+                        step(&[bid, ask], work)?;
+                        if dominated() { return Ok(()); }
+                        next_ask += 1;
+                    }
                 }
-                if other < ask_led {
-                    step(&[option(0, other).0, option(1, shell).0], work)?;
+                if next_bid < ask_led && next_bid == other {
+                    let (ask, ask_price) = ask.expect("ask-led shell has an ask");
+                    let (bid, bid_price) = option(0, other);
+                    if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) {
+                        work.charge(1)?;
+                        next_bid = orders[0].run_end(other).min(ask_led);
+                    } else if fixed_leg_dominated(ask) {
+                        let end = orders[0].run_end(other).min(ask_led);
+                        bounded((end - other) as u128);
+                        work.charge(1)?;
+                        next_bid = end;
+                    } else {
+                        step(&[bid, ask], work)?;
+                        if dominated() { return Ok(()); }
+                        next_bid += 1;
+                    }
                 }
             }
         }

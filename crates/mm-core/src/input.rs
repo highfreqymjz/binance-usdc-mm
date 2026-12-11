@@ -272,8 +272,15 @@ impl PublicObservation {
         {
             return Err("public source identity/hash mismatch".into());
         }
-        if self.stream == PublicStream::Mark && self.transaction_ms.is_some() {
-            return Err("funding schedule is not an exchange transaction clock".into());
+        if self.stream == PublicStream::Mark
+            && (self.transaction_ms.is_some() || self.native_sequence != self.event_ms)
+        {
+            return Err("Mark source position must be its exchange event time".into());
+        }
+        if self.stream == PublicStream::Mark
+            && frame.facts.iter().filter(|fact| matches!(fact, Fact::OfficialMark(_))).count() != 1
+        {
+            return Err("Mark source frame must contain exactly one OfficialMark".into());
         }
         if self.sampled_receive_ns.is_some_and(|sampled| sampled > frame.receive_ns) {
             return Err("sampled public receive time exceeds the ordered receipt time".into());

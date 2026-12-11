@@ -46,7 +46,9 @@ use super::kernel::generator::{
 };
 use super::kernel::joint_fill::Change;
 use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, for_each_candidate, materialize};
-use super::release::{DisposalPolicy, Switch, funding_jump};
+use super::release::{DisposalPolicy, Switch, funding_jump_for_representatives};
+#[cfg(test)]
+use super::release::funding_jump;
 use super::value::{
     CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, improvement_residual,
     interpolation_span_error,
@@ -139,6 +141,7 @@ impl Terminal {
 /// The rows with every reward at its midpoint: the model the values solve.
 fn midpoint(rows: &JointRows) -> JointRows {
     let mut mid = rows.clone();
+    mid.project_final_exit_frontier();
     for reward in &mut mid.reward {
         if reward.lower.is_finite() && reward.upper.is_finite() {
             *reward = Interval::point(reward.midpoint());
@@ -629,12 +632,29 @@ impl ReleasedTable {
         let upper = piece.nodes.partition_point(|node| node.seconds < remaining);
         let right = piece.nodes.get(upper).ok_or("release node grid does not reach this time")?;
         let left = &piece.nodes[upper.saturating_sub(1)];
-        let span = |node: &ReleasedNode| {
-            let (low, high) = node.values.iter().zip(&piece.available).filter(|(_, available)| **available)
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (value, _)| (low.min(*value), high.max(*value)));
-            if low <= high { high - low } else { 0.0 }
+        let mut pending_maximum = [None::<f64>; 2];
+        let mut extrema = |node: &ReleasedNode| {
+            let mut low = f64::INFINITY;
+            let mut high = f64::NEG_INFINITY;
+            for (row, state) in self.rows.iter().enumerate().filter(|(row, _)| piece.available[*row]) {
+                let value = node.values[row];
+                low = low.min(value);
+                high = high.max(value);
+                for (side, maximum) in pending_maximum.iter_mut().enumerate() {
+                    if state.core.pending[side].is_some() {
+                        *maximum = Some(maximum.map_or(value, |old| old.max(value)));
+                    }
+                }
+            }
+            if low <= high { (high - low, high, low.abs().max(high.abs())) } else { (0.0, 0.0, 0.0) }
         };
-        Ok(ReleasedReader { table: self, piece, left, right, remaining, span: span(left).max(span(right)) })
+        let (left_span, left_max, left_abs) = extrema(left);
+        let (right_span, right_max, right_abs) = extrema(right);
+        Ok(ReleasedReader {
+            table: self, piece, left, right, remaining,
+            span: left_span.max(right_span), maximum: left_max.max(right_max), magnitude: left_abs.max(right_abs),
+            pending_maximum,
+        })
     }
 }
 
@@ -645,17 +665,151 @@ pub(crate) struct ReleasedReader<'a> {
     right: &'a ReleasedNode,
     remaining: f64,
     span: f64,
+    maximum: f64,
+    magnitude: f64,
+    pending_maximum: [Option<f64>; 2],
+}
+
+struct WealthProjection {
+    rows: [(usize, f64); 2],
+    residual: f64,
 }
 
 impl ReleasedReader<'_> {
+    /// Upper bound for the continuation component of a staged score.
+    /// Both wealth and time projections are convex. Allow for the two
+    /// probability normalizations, accumulation and time interpolation.
+    pub(crate) fn score_upper(&self, support: usize) -> Result<f64> {
+        self.score_upper_from(self.maximum, support)
+    }
+
+    pub(crate) fn pending_score_upper(&self, side: usize, support: usize) -> Option<f64> {
+        self.score_upper_from(self.pending_maximum[side]?, support).ok()
+    }
+
+    fn score_upper_from(&self, maximum: f64, support: usize) -> Result<f64> {
+        let operations = 16.0 * (support as f64 + 1.0) * EPS;
+        if operations >= 0.5 {
+            return Ok(f64::INFINITY);
+        }
+        let rounding = Interval::point(self.magnitude).scale(operations * 2.0)?;
+        let numerical = Interval::point(self.left.span_error.max(self.right.span_error))
+            .add(Interval::point(self.piece.interpolation_error))?
+            .add(Interval::point(self.piece.enclosure))?
+            .add(rounding)?;
+        Ok(Interval::point(maximum).add(numerical)?.upper)
+    }
+
+    pub(crate) fn value_span_upper(&self) -> Result<f64> {
+        Interval::point(self.span)
+            .add(Interval::point(self.piece.enclosure).scale(2.0)?)?
+            .add(Interval::point(self.left.span_error.max(self.right.span_error)).scale(2.0)?)?
+            .add(Interval::point(self.piece.interpolation_error).scale(2.0)?)
+            .map(|span| span.upper)
+    }
+
+    #[cfg(test)]
     pub(crate) fn read(&self, states: &[(ModelState, f64)]) -> Result<ValueRead> {
+        self.read_wealth(states, false).map(|(read, _)| read)
+    }
+
+    /// Read a value certified on an enclosing wealth interval for the
+    /// same physical state and calendar phase. The additional enclosure
+    /// is carried independently of differences in projected weights.
+    pub(crate) fn read_with_wealth(&self, states: &[(ModelState, f64)]) -> Result<(ValueRead, f64)> {
+        self.read_wealth(states, true)
+    }
+
+    fn project_wealth(&self, state: &ModelState) -> Result<Option<WealthProjection>> {
+        let key = state.canonical();
+        let Some(wealth) = key.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
+        let physical = |row: usize| (self.table.rows[row].core, self.table.rows[row].phase);
+        let wanted = (key.core, key.phase);
+        let index = &self.table.rows_by_state;
+        let start = index.partition_point(|&row| physical(row) < wanted);
+        let domains = index[start..].iter().copied().take_while(|&row| physical(row) == wanted)
+            .filter(|&row| self.piece.available[row] && self.table.rows[row].funding_cursor == key.funding_cursor)
+            .filter_map(|row| Some((row, self.table.rows[row].wealth?.interval())));
+        if let Some((row, _)) = domains.clone()
+            .filter(|(_, domain)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
+            .min_by(|a, b| a.1.width().total_cmp(&b.1.width()))
+        {
+            return Ok(Some(WealthProjection { rows: [(row, 1.0), (row, 0.0)], residual: 0.0 }));
+        }
+
+        // The serialized state index orders each physical state's wealth
+        // intervals by their lower endpoint. An uninterrupted cover can
+        // certify a query that spans several cells without extrapolation.
+        let mut covered = wealth.lower;
+        let mut anchor = None;
+        let nodes = [self.left, self.right];
+        let mut extrema = [(f64::INFINITY, f64::NEG_INFINITY); 2];
+        for (row, domain) in domains {
+            if domain.lower > covered {
+                break;
+            }
+            if domain.upper <= covered {
+                continue;
+            }
+            let (first, left_wealth) = *anchor.get_or_insert((row, domain.midpoint()));
+            for (node, (low, high)) in nodes.iter().zip(&mut extrema) {
+                *low = low.min(node.values[row]);
+                *high = high.max(node.values[row]);
+            }
+            covered = domain.upper;
+            if covered >= wealth.upper {
+                let right_wealth = domain.midpoint();
+                if left_wealth > wealth.lower || right_wealth < wealth.upper {
+                    return Ok(None);
+                }
+                let right = if right_wealth > left_wealth {
+                    (wealth.midpoint() - left_wealth) / (right_wealth - left_wealth)
+                } else { 0.0 };
+                if !(right.is_finite() && (0.0..=1.0).contains(&right)) {
+                    return Ok(None);
+                }
+                let left = 1.0 - right;
+                let mut span = 0.0_f64;
+                for (node, (low, high)) in nodes.iter().zip(extrema) {
+                    let value = Interval::point(node.values[first]).scale(left)?
+                        .add(Interval::point(node.values[row]).scale(right)?)?;
+                    let difference = Interval::new(low, high)?.sub(value)?;
+                    span = span.max(difference.upper.max(-difference.lower));
+                }
+                let error = Interval::point(self.left.span_error.max(self.right.span_error))
+                    .add(Interval::point(self.piece.interpolation_error))?;
+                return Ok(Some(WealthProjection {
+                    rows: [(first, left), (row, right)],
+                    residual: Interval::point(span).add(error)?.upper,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_wealth(&self, states: &[(ModelState, f64)], allow_enclosure: bool) -> Result<(ValueRead, f64)> {
         let total: f64 = states.iter().map(|(_, mass)| mass).sum();
         if !(total.is_finite() && total > 0.0) || states.iter().any(|(_, mass)| !mass.is_finite() || *mass < 0.0) {
             return Err("value read needs a nonnegative normalized state law".into());
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut wealth_span = 0.0_f64;
         for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
-            let row = self.table.project(state).ok_or("Unknown: a decision state lies outside the released rows")?;
+            let exact = self.table.project(state);
+            let row = match exact {
+                Some(row) if self.piece.available[row] => row,
+                _ if allow_enclosure => {
+                    let projection = self.project_wealth(state)?
+                        .ok_or("Unknown: a decision state lies outside the released wealth domain")?;
+                    wealth_span = wealth_span.max(projection.residual);
+                    for (row, weight) in projection.rows.into_iter().filter(|(_, weight)| *weight > 0.0) {
+                        *law.entry(row).or_insert(0.0) += (mass / total) * weight;
+                    }
+                    continue;
+                }
+                Some(row) => row,
+                None => return Err("Unknown: a decision state lies outside the released rows".into()),
+            };
             if !self.piece.available[row] {
                 return Err(format!("Unknown: value of row {row} is unavailable"));
             }
@@ -676,7 +830,11 @@ impl ReleasedReader<'_> {
                 + rounding(a) + rounding(b);
             (value, error)
         };
-        Ok(ValueRead { value, weights, span_error, span: self.span })
+        let enclosure = if allow_enclosure {
+            Interval::point(self.piece.enclosure).add(Interval::point(wealth_span))?.upper
+        } else { 0.0 };
+        let span = Interval::point(self.span).add(Interval::point(enclosure).scale(2.0)?)?.upper;
+        Ok((ValueRead { value, weights, span_error, span }, enclosure))
     }
 }
 
@@ -750,6 +908,7 @@ pub struct EnclosureSource {
 }
 
 /// The canonical state of every row.
+#[cfg(test)]
 fn states(representatives: &Representatives) -> Vec<ModelState> {
     representatives.nodes.iter().map(|node| node.state).collect()
 }
@@ -812,7 +971,6 @@ fn propagate(
         .filter(|(_, settlement)| settlement.at_ns > start_ns && settlement.at_ns <= end_ns).collect();
     boundaries.sort_by_key(|(ordinal, settlement)| std::cmp::Reverse((settlement.at_ns, *ordinal)));
     let total_seconds = (end_ns - start_ns) as f64 / 1e9;
-    let rows_states = states(representatives);
     let interval_rows = rows;
     let mid = midpoint(rows);
     let rows = &mid;
@@ -837,11 +995,12 @@ fn propagate(
             // boundary changes only the calendar cursor.
             let zero_rate = settlement.rate.lower == 0.0 && settlement.rate.upper == 0.0;
             let moving_wealth = settlement.window_ns != 0 && !zero_rate
-                && rows_states.iter().any(|state| {
+                && representatives.nodes.iter().any(|node| {
+                    let state = node.state;
                     state.wealth.is_some() && state.funding_cursor == ordinal && state.core.inventory != 0
                 });
             let transition_rate = settlement.rate;
-            let (support, mut successors) = funding_jump(&rows_states, contract, transition_rate, ordinal)?;
+            let (support, mut successors) = funding_jump_for_representatives(representatives, contract, transition_rate, ordinal)?;
             let reward = support.clone();
             let wealth_timing = if moving_wealth {
                 let earliest = settlement.at_ns.checked_sub(settlement.window_ns)
@@ -888,7 +1047,9 @@ fn propagate(
                         .map(|(value, available)| if *available { *value } else { 0.0 }).collect();
                     // The bound is h² times its value at h = 1.
                     let graph = reverse.as_ref().ok_or("missing interpolation dependency graph")?;
-                    let available = graph.closed(rows, &terminal.available, work)?;
+                    let terminal_or_boundary = terminal.available.iter().zip(&rows.boundary_value)
+                        .map(|(&available, boundary)| available || boundary.is_some()).collect::<Vec<_>>();
+                    let available = graph.closed(rows, &terminal_or_boundary, work)?;
                     let unit = interpolation_span_error(rows, &finite, 1.0, &available)?;
                     let spacing = if unit > 0.0 { (interpolation / unit).sqrt().min(seconds) } else { seconds };
                     let count = (seconds / spacing).ceil();
@@ -963,8 +1124,13 @@ impl ReverseDependencies {
 
     fn closed(&self, rows: &JointRows, available: &[bool], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
         let n = rows.len();
+        if available.len() != n {
+            return Err("dependency availability vector does not match generator rows".into());
+        }
         work.reserve_memory(n.saturating_mul(std::mem::size_of::<usize>() + std::mem::size_of::<bool>()))?;
-        let mut out: Vec<bool> = (0..n).map(|i| available[i] && rows.status[i] == RowStatus::Built).collect();
+        let mut out: Vec<bool> = (0..n).map(|i| {
+            available[i] && (rows.status[i] == RowStatus::Built || rows.boundary_value[i].is_some())
+        }).collect();
         let mut missing = Vec::with_capacity(n);
         missing.extend((0..n).filter(|&i| !out[i]));
         while let Some(j) = missing.pop() {
@@ -1015,7 +1181,9 @@ fn admit_funding_successors(
             Err(reason) if reason.starts_with("Unknown") => continue,
             Err(reason) => return Err(reason),
         };
-        representatives.admit(&successor, work)?;
+        if representatives.funding_index(&successor).is_none() {
+            representatives.admit(&successor, work)?;
+        }
     }
     Ok(())
 }
@@ -1035,8 +1203,9 @@ fn operating_cutoff_switch(
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let switch = operating_cutoff_switch(inputs, ordinary, work)?;
     let mut representatives = Representatives::default();
-    switch.add_points(&mut representatives, work)?;
-    let rows = loop {
+    representatives.reuse_funding_domains = inputs.law.wealth_independent();
+    switch.add_points(&mut representatives, inputs.law.wealth_independent().then_some(budget), work)?;
+    let mut rows = loop {
         let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
         admit_funding_successors(&mut representatives, inputs.contract, inputs.funding, inputs.operating_end_ns, inputs.cutoff_ns, work)?;
         if rows.len() == representatives.len() {
@@ -1050,6 +1219,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
         span_error: 0.0,
         enclosure: 0.0,
     };
+    let mut frontier_terminal = None;
     for (row, node) in representatives.nodes.iter().enumerate() {
         let state = node.state;
         if state.funding_cursor != funding_cursor {
@@ -1067,8 +1237,18 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
         };
         terminal.values[row] = value.midpoint();
         terminal.available[row] = true;
+        if rows.frontier.as_ref().is_some_and(|(source, _)| *source == row) {
+            frontier_terminal = Some(value);
+        }
         let distance = value.sub(Interval::point(terminal.values[row]))?;
         terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
+    }
+    if let Some(closeout) = frontier_terminal
+        && !inputs.funding.iter().any(|event| event.at_ns > inputs.operating_end_ns && event.at_ns <= inputs.cutoff_ns)
+    {
+        let duration = Interval::from_integer(i128::from(inputs.cutoff_ns - inputs.operating_end_ns))
+            .div_positive(Interval::point(1e9))?;
+        rows.certify_final_exit_frontier(closeout, duration, &DisposalPolicy { contract: inputs.contract }, &representatives)?;
     }
     let reward = reward_half(&rows, &terminal.available).term(0.0);
     let (at_cutoff, reward) = (terminal, reward);
@@ -1277,7 +1457,7 @@ fn improved(
                     let domain = Domain { depth: Domain::depth_in_model(inputs.depth_law), ..inputs.domain };
                     for_each_candidate(&observed, &domain, tick, work, &mut |plan, work| {
                         let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
-                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, span, economics)? {
+                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, span, piece.enclosure, economics)? {
                             Reaction::Value(value) => value,
                             Reaction::Outside(successor) => {
                                 outside.push((successor, flux));
@@ -1360,7 +1540,6 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
     let mut cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0usize, usize::saturating_add);
     // The cached occupancy of every band, the law and its jump buffer.
     reserve_solver_items::<f64>(work, evaluated.bands.len().saturating_add(3).saturating_mul(n))?;
-    let rows_states = states(&evaluated.representatives);
     // L1 error of the law carried into the next piece (probability).
     let mut carried = 0.0_f64;
     for (index, range) in evaluated.bands.iter().enumerate() {
@@ -1392,7 +1571,7 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
             }
             if let Some((ordinal, settlement)) = settlement {
                 let transition_rate = settlement.rate;
-                let (_, successors) = funding_jump(&rows_states, inputs.contract, transition_rate, ordinal)?;
+                let (_, successors) = funding_jump_for_representatives(&evaluated.representatives, inputs.contract, transition_rate, ordinal)?;
                 let mut moved = vec![0.0; n];
                 for (row, mass) in law.iter().enumerate() {
                     match successors.get(row).filter(|list| !list.is_empty()) {
@@ -1431,6 +1610,7 @@ fn weights<'a>(inputs: &ReleaseInputs<'_>, evaluated: &'a Evaluated, band: usize
 struct Integrated {
     q: f64,
     rounding: f64,
+    span_error: f64,
     truncation: f64,
     weights: BTreeMap<usize, f64>,
     total: f64,
@@ -1444,6 +1624,7 @@ impl Integrated {
         self.q += weight * value.q;
         self.magnitude += (weight * value.q).abs();
         self.rounding += weight * value.rounding;
+        self.span_error += weight * value.span_error;
         self.truncation += weight * value.truncation;
         for &(row, mass) in &value.weights {
             *self.weights.entry(row).or_insert(0.0) += weight * mass;
@@ -1457,7 +1638,7 @@ impl Integrated {
         (self.total > 0.0).then(|| super::decide::PlanValue {
             q: self.q / self.total,
             weights: self.weights.iter().map(|(&row, &mass)| (row, mass / self.total)).collect(),
-            span_error,
+            span_error: span_error + self.span_error / self.total,
             truncation: self.truncation / self.total,
             // The mixture's own rounding: Σ weight·Q over `seen` hidden
             // states and the division by the total.
@@ -1524,28 +1705,39 @@ enum Reaction {
 #[allow(clippy::too_many_arguments)]
 fn score_reaction(
     state: &ModelState, mark: &JointMark, changes: Vec<Change>, evaluated: &Evaluated, values: &CenteredValues,
-    node: usize, span_error: f64, span: f64, economics: &RowEconomics<'_>,
+    node: usize, span_error: f64, span: f64, enclosure: f64, economics: &RowEconomics<'_>,
 ) -> Result<Reaction> {
     let (successor, reward) = match mark_successor(state, mark, &Fixed(changes), economics) {
         Ok(successor) => successor,
         Err(error) if error.starts_with("Unknown") => return Ok(Reaction::Unavailable),
         Err(error) => return Err(error),
     };
-    let Some(row) = evaluated.representatives.index(&successor) else {
+    let Some(row) = evaluated.representatives.index(&successor)
+        .or_else(|| evaluated.representatives.enclosing_index(&successor)) else {
         return Ok(Reaction::Outside(successor));
     };
     if !values.available[row] {
         return Ok(Reaction::Unavailable);
     }
+    let wealth_residual = match evaluated.representatives.wealth_value_residual(
+        &successor, &values.nodes[node].values, &values.available, values.nodes[node].values[row],
+    )? {
+        Some(residual) => residual,
+        None => return Ok(Reaction::Outside(successor)),
+    };
     // The decision's own Q(a) = j + wᵀV (`decide::score`) on the reaction's
     // one successor: its reward is the staged immediate reward.
     let staged = super::pipeline::Staged { states: vec![(successor, 1.0)], immediate: reward, error: 0.0 };
     let read = ValueRead {
-        value: values.nodes[node].values[row], weights: vec![(row, 1.0)], span_error,
+        value: values.nodes[node].values[row], weights: vec![(row, 1.0)],
+        span_error: Interval::point(span_error).add(Interval::point(wealth_residual))?.upper,
         span,
     };
     match super::decide::score(&staged, read) {
-        Ok(value) => Ok(Reaction::Value(value)),
+        Ok(mut value) => {
+            value.rounding = Interval::point(value.rounding).add(Interval::point(enclosure))?.upper;
+            Ok(Reaction::Value(value))
+        }
         Err(reason) if reason.starts_with("Unknown") => Ok(Reaction::Unavailable),
         Err(reason) => Err(reason),
     }
@@ -1566,14 +1758,17 @@ fn improvement_split(
         return Ok(None);
     }
     let range = &current.bands[band];
-    // The same midpoint model the values solve.
-    let (current_rows, proposed_rows) = (midpoint(&range.rows), midpoint(proposed_rows));
+    let current_rows = midpoint(&range.rows);
     let mut nodes: Vec<(u64, bool)> = Vec::new();
     for piece in current.pieces.iter().filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns) {
         let available = &piece.values.available;
         let n = available.len();
+        let boundary_matches = |i: usize| {
+            current_rows.boundary_value[i] == proposed_rows.boundary_value[i]
+                && current_rows.boundary_value[i].is_some()
+        };
         let closed_both = (0..n).filter(|&i| available[i]).all(|i| {
-            proposed_rows.status[i] == RowStatus::Built
+            (proposed_rows.status[i] == RowStatus::Built || boundary_matches(i))
                 && proposed_rows.column[proposed_rows.row_start[i]..proposed_rows.row_start[i + 1]].iter().all(|&j| available[j])
         });
         for node in &piece.values.nodes {
@@ -1662,8 +1857,13 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
         return Ok(false);
     }
     let available: Vec<bool> = (0..n).map(|i| old_pieces.iter().all(|piece| piece.values.available[i])).collect();
+    let modeled_in_both = |i: usize| {
+        (new_rows.status[i] == RowStatus::Built && old_rows.status[i] == RowStatus::Built)
+            || (new_rows.boundary_value[i].is_some()
+                && new_rows.boundary_value[i] == old_rows.boundary_value[i])
+    };
     if (0..n).any(|i| available[i] && new_pieces.iter().any(|piece| !piece.values.available[i]))
-        || (0..n).any(|i| available[i] && (new_rows.status[i] != RowStatus::Built || old_rows.status[i] != RowStatus::Built))
+        || (0..n).any(|i| available[i] && !modeled_in_both(i))
     {
         return Ok(false);
     }
@@ -1687,7 +1887,10 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
         }
         (sum, magnitude)
     };
-    let reward_gap = new_rows.reward[anchor].midpoint() - old_rows.reward[anchor].midpoint();
+    let reward_gap = other.rows.reward[anchor].sub(range.rows.reward[anchor])?;
+    let reward_gap_mid = reward_gap.midpoint();
+    let reward_gap_error = reward_gap.sub(Interval::point(reward_gap_mid))?;
+    let reward_gap_error = reward_gap_error.upper.max(-reward_gap_error.lower);
     let (mut c_low, mut c_high) = (0.0_f64, 0.0_f64);
     let mut start: Option<(Vec<f64>, f64)> = None;
     // δV just after the previous piece's start, per row (lower, upper).
@@ -1706,16 +1909,18 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
         for &seconds in &grid {
             let (old_values, old_error) = read_piece(old, seconds);
             let (new_values, new_error) = read_piece(new, seconds);
+            let old_error = old_error + old.enclosure;
+            let new_error = new_error + new.enclosure;
             let delta: Vec<f64> = (0..n).map(|j| {
                 (new_values[j] - new_values[anchor]) - (old_values[j] - old_values[anchor])
             }).collect();
             let (new_flow, new_magnitude) = flow(&new_rows, &delta);
             let (plus, plus_magnitude) = flow(&new_rows, &old_values);
             let (minus, minus_magnitude) = flow(&old_rows, &old_values);
-            let g = new_flow + reward_gap + plus - minus;
-            let g_error = new_departure * (old_error + new_error) + (new_departure + old_departure) * old_error
+            let g = new_flow + reward_gap_mid + plus - minus;
+            let g_error = reward_gap_error + new_departure * (old_error + new_error) + (new_departure + old_departure) * old_error
                 + gamma(old_rows.row_start[anchor + 1] - old_rows.row_start[anchor] + new_rows.row_start[anchor + 1] - new_rows.row_start[anchor] + 4)
-                    * (new_magnitude + plus_magnitude + minus_magnitude + reward_gap.abs());
+                    * (new_magnitude + plus_magnitude + minus_magnitude + reward_gap_mid.abs());
             if let Some((before, before_g, before_error)) = previous {
                 let width = seconds - before;
                 let integral = width * (before_g + g) / 2.0;
@@ -1802,11 +2007,14 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let tick = inputs.economics.tick_atoms;
     // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
     let (disposal_budget, tail_budget, interpolation_budget) = (inputs.budget / 4.0, inputs.budget / 4.0, inputs.budget / 2.0);
-    // The canonical generator: each canonical state reached from the
-    // decision exposure is its own row, solved directly.
     let mut representatives = Representatives::default();
-    for (state, weight) in inputs.exposure {
-        representatives.add_exposure(*state, *weight, work)?;
+    representatives.reuse_funding_domains = inputs.law.wealth_independent();
+    if inputs.law.wealth_independent() {
+        representatives.add_wealth_exposure(inputs.exposure, interpolation_budget, work)?;
+    } else {
+        for (state, weight) in inputs.exposure {
+            representatives.add_exposure(*state, *weight, work)?;
+        }
     }
     let mut reference = inputs.reference.clone();
     reference.tick_atoms = tick;

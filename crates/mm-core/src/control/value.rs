@@ -20,12 +20,13 @@
 //! errors of G and b carried through the non-expansive propagation. Only
 //! CSR mat-vecs and centering are used; no P^n, no dense matrix.
 //!
-//! A state whose row is not built, or that reaches one, has no value: it
-//! is marked unavailable; every other state's successors are available,
-//! so the available states form a closed subsystem.
+//! A state whose row is not built has no value unless an all-horizon
+//! certified boundary enclosure is supplied. Such a row is an absorbing
+//! projection leaf, and its enclosure is charged to the propagation span.
 
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{JointRows, RowStatus};
+use crate::control::interval::Interval;
 use crate::Result;
 
 mod reduction;
@@ -561,6 +562,9 @@ pub(super) struct Available {
 
 pub(super) fn available(rows: &JointRows, terminal_available: Option<&[bool]>) -> Result<Available> {
     let n = rows.len();
+    if terminal_available.is_some_and(|mask| mask.len() != n) {
+        return Err("terminal availability vector does not match generator rows".into());
+    }
     // Reverse reachability from every row that is not built.
     let mut predecessors = vec![Vec::new(); n];
     for i in 0..n {
@@ -570,7 +574,8 @@ pub(super) fn available(rows: &JointRows, terminal_available: Option<&[bool]>) -
     }
     let mut blocked = vec![false; n];
     let mut stack: Vec<usize> = (0..n)
-        .filter(|&i| rows.status[i] != RowStatus::Built || terminal_available.is_some_and(|mask| !mask[i]))
+        .filter(|&i| rows.boundary_value[i].is_none()
+            && (rows.status[i] != RowStatus::Built || terminal_available.is_some_and(|mask| !mask[i])))
         .collect();
     for &i in &stack {
         blocked[i] = true;
@@ -1012,7 +1017,8 @@ fn check_segment(segment: &Segment<'_>, rewards: Option<&[Vec<f64>]>) -> Result<
     if segment.terminal.len() != n
         || segment.terminal_available.is_some_and(|mask| mask.len() != n)
         || segment.terminal.iter().enumerate().any(|(i, value)| {
-            !value.is_finite() && segment.terminal_available.is_none_or(|mask| mask[i])
+            rows.boundary_value[i].is_none() && !value.is_finite()
+                && segment.terminal_available.is_none_or(|mask| mask[i])
         })
         || !(segment.terminal_span_error.is_finite() && segment.terminal_span_error >= 0.0)
         || !(segment.budget.is_finite() && segment.budget > 0.0)
@@ -1046,7 +1052,95 @@ fn evaluate_columns(
     if sub.index.is_empty() {
         return Err("Unknown: no row of the segment has a value".into());
     }
-    let terminal: Vec<f64> = sub.index.iter().map(|&i| segment.terminal[i]).collect();
+    let terminal: Vec<f64> = sub.index.iter().map(|&i| rows.boundary_value[i]
+        .map_or(segment.terminal[i], Interval::midpoint)).collect();
+    // A boundary is absorbing. Starting in the interior, its radius
+    // contributes only on first exit. Integrating the radius-weighted
+    // exit intensity up to exit bounds that expected radius at each time.
+    let mut boundary_radius = 0.0_f64;
+    let mut boundary_intensity = 0.0_f64;
+    let mut radii = Vec::new();
+    let mut exit_intensities = Vec::new();
+    let mut reaches_boundary = Vec::new();
+    if sub.index.iter().any(|&row| {
+        rows.boundary_value[row].is_some_and(|boundary| boundary.lower < boundary.upper)
+    }) {
+        reserve_solver_items::<f64>(work, n)?;
+        reserve_solver_items::<(f64, f64, f64)>(work, sub.index.len())?;
+        radii.try_reserve_exact(n).map_err(|_| super::inventory::allocation_refused(
+            work, "solver resource exhausted: boundary radii",
+        ))?;
+        radii.resize(n, 0.0);
+        exit_intensities.try_reserve_exact(sub.index.len()).map_err(|_| super::inventory::allocation_refused(
+            work, "solver resource exhausted: boundary exit intensities",
+        ))?;
+        for &row in &sub.index {
+            if let Some(boundary) = rows.boundary_value[row] {
+                let midpoint = Interval::point(boundary.midpoint());
+                let radius = midpoint.sub(Interval::point(boundary.lower))?.upper
+                    .max(Interval::point(boundary.upper).sub(midpoint)?.upper);
+                radii[row] = radius;
+                boundary_radius = boundary_radius.max(radius);
+            }
+        }
+        // A state outside the reverse closure of all uncertain boundaries
+        // has exactly zero first-exit error, even if propagation stops early.
+        let d = sub.index.len();
+        reserve_solver_items::<usize>(work, d.saturating_mul(5).saturating_add(sub.column.len().saturating_mul(4)))?;
+        work.charge(d.saturating_add(sub.column.len()))?;
+        reaches_boundary.resize(d, false);
+        let mut predecessors = vec![Vec::new(); sub.index.len()];
+        let mut pending = Vec::new();
+        for (i, &row) in sub.index.iter().enumerate() {
+            if radii[row] > 0.0 {
+                reaches_boundary[i] = true;
+                pending.push(i);
+            }
+            for edge in sub.row_start[i]..sub.row_start[i + 1] {
+                if sub.rate[edge] > 0.0 {
+                    predecessors[sub.column[edge]].push(i);
+                }
+            }
+        }
+        while let Some(target) = pending.pop() {
+            for &source in &predecessors[target] {
+                if !reaches_boundary[source] {
+                    reaches_boundary[source] = true;
+                    pending.push(source);
+                }
+            }
+        }
+        let bound_work = sub.index.len().saturating_mul(
+            1usize.saturating_add(segment.nodes.len().saturating_mul(checked.columns)),
+        ).saturating_add(sub.column.len().saturating_mul(2));
+        work.charge(bound_work)?;
+        for &row in &sub.index {
+            let mut intensity = Interval::point(0.0);
+            let mut departure = Interval::point(0.0);
+            for edge in rows.row_start[row]..rows.row_start[row + 1] {
+                let rate = rows.rate[edge];
+                departure = departure.add(Interval::point(rate))?;
+                let radius = radii[rows.column[edge]];
+                if radius > 0.0 {
+                    intensity = intensity.add(Interval::point(radius).scale(rate)?)?;
+                }
+            }
+            boundary_intensity = boundary_intensity.max(intensity.upper);
+            exit_intensities.push((intensity.upper, departure.upper, 0.0));
+        }
+        for i in 0..d {
+            let mut next_intensity = Interval::point(0.0);
+            for edge in sub.row_start[i]..sub.row_start[i + 1] {
+                let target = sub.column[edge];
+                next_intensity = next_intensity.add(
+                    Interval::point(exit_intensities[target].0).scale(sub.rate[edge])?,
+                )?;
+            }
+            exit_intensities[i].2 = next_intensity.upper;
+        }
+    }
+    let max_departure = exit_intensities.iter().map(|&(_, departure, _)| departure)
+        .fold(0.0_f64, f64::max);
     let columns = (0..checked.columns).map(|column| {
         let reward: Vec<f64> = sub.index.iter().map(|&i| {
             rewards.map_or_else(|| rows.reward[i].midpoint(), |rewards| rewards[i][column])
@@ -1056,8 +1150,90 @@ fn evaluate_columns(
         };
         (reward, half)
     }).collect();
-    let strip = Strip { nodes: segment.nodes, budget: segment.budget, terminal_span_error: segment.terminal_span_error, rows: n, to_rounding: false };
-    propagate_compact(&sub, &strip, &terminal, columns, checked.items, work)
+    let strip = Strip {
+        nodes: segment.nodes, budget: segment.budget,
+        terminal_span_error: segment.terminal_span_error,
+        rows: n, to_rounding: false,
+    };
+    let mut solved = propagate_compact(&sub, &strip, &terminal, columns, checked.items, work)?;
+    if boundary_radius > 0.0 {
+        // The homogeneous recurrence transports a boundary radius only
+        // after hitting its absorbing row. Recover absolute radii from
+        // centered differences using one absorbing row as the reference.
+        // A small reference radius reduces cancellation when recovering
+        // small first-exit probabilities from the centered result.
+        let reference = sub.index.iter().copied()
+            .filter(|&row| rows.boundary_value[row].is_some())
+            .min_by(|&a, &b| radii[a].total_cmp(&radii[b]))
+            .ok_or("missing absorbing boundary reference")?;
+        let refused = work.refusals();
+        let transported = match reserve_solver_items::<f64>(work, checked.items) {
+            Ok(()) => {
+                let initial: Vec<_> = sub.index.iter().map(|&row| radii[row]).collect();
+                let radius_strip = Strip { terminal_span_error: 0.0, ..strip };
+                propagate_compact(
+                    &sub, &radius_strip, &initial, vec![(vec![0.0; sub.index.len()], 0.0)],
+                    checked.items, work,
+                )?.pop()
+            }
+            Err(_) if work.refused_since(refused) => {
+                work.recovered();
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        for column in &mut solved {
+            for (index, node) in column.nodes.iter_mut().enumerate() {
+                let transported = transported.as_ref().map(|values| &values.nodes[index]);
+                // Before the first jump the exit intensity is that of the
+                // starting row. The chance of any jump by time u is at
+                // most departure*u. After a jump use the global intensity.
+                let seconds = Interval::point(node.seconds);
+                let mut largest = 0.0_f64;
+                let mut second = 0.0_f64;
+                for ((&row, &(direct, departure, next_intensity)), &reachable) in sub.index.iter().zip(&exit_intensities).zip(&reaches_boundary) {
+                    if !reachable {
+                        continue;
+                    }
+                    let mut radius = if rows.boundary_value[row].is_some() {
+                        radii[row]
+                    } else {
+                        let time_after_jump = seconds.scale(departure)?.scale(0.5)?.upper.min(1.0);
+                        let intensity = Interval::point(boundary_intensity)
+                            .scale(time_after_jump)?.add(Interval::point(direct))?;
+                        let mut bound = seconds.mul(intensity)?.upper.min(boundary_radius)
+                            .min(seconds.scale(boundary_intensity)?.upper);
+                        // At most one jump contributes through the actual
+                        // successor intensities. Two or more jumps by u
+                        // have probability at most departure·max_departure·u²/2.
+                        let local = (|| -> Result<f64> {
+                            let later = seconds.scale(departure)?.scale(max_departure)?
+                                .scale(boundary_intensity)?.div_positive(Interval::point(6.0))?;
+                            let rhs = later.add(Interval::point(next_intensity).scale(0.5)?)?;
+                            let average = seconds.mul(rhs)?.add(Interval::point(direct))?;
+                            Ok(seconds.mul(average)?.upper)
+                        })();
+                        if let Ok(local) = local {
+                            bound = bound.min(local);
+                        }
+                        bound
+                    };
+                    if let Some(value) = transported {
+                        let upper = Interval::point(value.values[row])
+                            .sub(Interval::point(value.values[reference]))?
+                            .add(Interval::point(radii[reference]))?
+                            .add(Interval::point(value.span_error))?.upper;
+                        radius = radius.min(upper.max(0.0));
+                    }
+                    second = second.max(largest.min(radius));
+                    largest = largest.max(radius);
+                }
+                let extra = Interval::point(largest).add(Interval::point(second))?;
+                node.span_error = Interval::point(node.span_error).add(extra)?.upper;
+            }
+        }
+    }
+    Ok(solved)
 }
 
 /// The centered uniformization on one compact closed CSR: per reward
@@ -1389,7 +1565,10 @@ pub(crate) fn improvement_residual(
     {
         return Err("invalid improvement residual input".into());
     }
-    if let Some(row) = (0..n).find(|&i| available[i] && (current.status[i] != RowStatus::Built || proposed.status[i] != RowStatus::Built)) {
+    let modeled = |rows: &JointRows, i: usize| rows.status[i] == RowStatus::Built || rows.boundary_value[i].is_some();
+    if let Some(row) = (0..n).find(|&i| available[i]
+        && (!modeled(current, i) || !modeled(proposed, i)
+            || current.boundary_value[i] != proposed.boundary_value[i])) {
         return Err(format!("Unknown: improvement residual reads row {row}, which is not built"));
     }
     for rows in [current, proposed] {
@@ -1441,7 +1620,8 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
     rows.validate()?;
     let n = rows.len();
     if terminal.len() != n || available.len() != n || !(spacing.is_finite() && spacing >= 0.0)
-        || (0..n).any(|i| available[i] && (rows.status[i] != RowStatus::Built || !terminal[i].is_finite()
+        || (0..n).any(|i| available[i]
+            && ((rows.status[i] != RowStatus::Built && rows.boundary_value[i].is_none()) || (rows.boundary_value[i].is_none() && !terminal[i].is_finite())
             || rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().any(|&j| !available[j])))
     {
         return Err("invalid interpolation error input".into());
@@ -1464,7 +1644,9 @@ pub(crate) fn interpolation_span_error(rows: &JointRows, terminal: &[f64], spaci
     let masked = |vector: &[f64]| -> Vec<f64> {
         (0..n).filter(|&i| available[i]).map(|i| vector[i]).collect()
     };
-    let terminal: Vec<f64> = (0..n).map(|i| if available[i] { terminal[i] } else { 0.0 }).collect();
+    let terminal: Vec<f64> = (0..n).map(|i| if available[i] {
+        rows.boundary_value[i].map_or(terminal[i], Interval::midpoint)
+    } else { 0.0 }).collect();
     let (mut first, first_error) = apply(&terminal);
     let mut reward_half = 0.0_f64;
     for i in (0..n).filter(|&i| available[i]) {

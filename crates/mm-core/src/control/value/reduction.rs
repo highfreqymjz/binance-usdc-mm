@@ -512,7 +512,7 @@ fn attempt(
     let rows = segment.rows;
     let n = rows.len();
     let seconds = segment.nodes[segment.nodes.len() - 1];
-    if seconds == 0.0 || checked.columns != 1 {
+    if seconds == 0.0 || checked.columns != 1 || rows.boundary_value.iter().any(Option::is_some) {
         return Ok(None);
     }
     let nonzeros = rows.column.len();

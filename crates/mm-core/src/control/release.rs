@@ -94,6 +94,10 @@ impl ReactivePolicy for DisposalPolicy<'_> {
         super::terminal::wealth_is_final(state)
     }
 
+    fn reuse_wealth_domains(&self) -> bool {
+        true
+    }
+
     fn continuation_state(&self, state: ModelState) -> ModelState {
         super::terminal::disposal_continuation(state)
     }
@@ -224,22 +228,31 @@ impl Switch {
     }
 
     /// Register the switched states as conditional exposure of the
-    /// disposal rows (weight one each; any positive weight gives the same
-    /// rows).
-    pub(crate) fn add_points(&self, disposal: &mut Representatives, work: &mut dyn SolverWork) -> Result<()> {
+    /// disposal rows. With a wealth-independent law, group switched
+    /// points on the same physical state and calendar phase within the
+    /// supplied logarithmic width.
+    pub(crate) fn add_points(
+        &self, disposal: &mut Representatives, log_width: Option<f64>, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        if let Some(log_width) = log_width {
+            let count = self.points.iter().flatten().count();
+            reserve_solver_items::<(ModelState, f64)>(work, count)?;
+            let points: Vec<_> = self.points.iter().flatten().map(|&state| (state, 1.0)).collect();
+            return disposal.add_wealth_exposure(&points, log_width, work);
+        }
         for state in self.points.iter().flatten() {
             disposal.add_exposure(*state, 1.0, work)?;
         }
         Ok(())
     }
 
-    /// Per ordinary row: its successor law over disposal rows (the one row
-    /// of the state its reaction reaches; none for a row that does not
-    /// enter the strip).
+    /// Per ordinary row: its successor law over disposal rows. A wealth
+    /// cell must cover the whole switched interval. Rows outside the
+    /// disposal strip have no successor.
     pub(crate) fn successors(&self, disposal: &Representatives) -> Result<Vec<Vec<(usize, f64)>>> {
         self.points.iter().map(|state| match state {
             None => Ok(Vec::new()),
-            Some(state) => match disposal.index(state) {
+            Some(state) => match disposal.index(state).or_else(|| disposal.enclosing_index(state)) {
                 Some(row) => Ok(vec![(row, 1.0)]),
                 None => Err("switched point has no disposal row".into()),
             },
@@ -287,6 +300,7 @@ pub(crate) fn funded_calendar_successor(
 /// (wealth advanced, cursor past `ordinal`). A row without wealth or holding inventory without a
 /// Mark, outside this boundary, or whose funded successor is no row is
 /// unavailable (an infinite reward, no successor).
+#[cfg(test)]
 pub(crate) fn funding_jump(
     states: &[ModelState], contract: &crate::contracts::Contract, rate: Interval,
     ordinal: usize,
@@ -294,9 +308,27 @@ pub(crate) fn funding_jump(
     let exact: std::collections::BTreeMap<_, _> = states.iter().enumerate()
         .filter(|(_, state)| state.wealth.is_some())
         .map(|(row, state)| (state.canonical(), row)).collect();
+    funding_jump_rows(states.iter().copied(), contract, rate, ordinal, |successor| {
+        exact.get(&successor.canonical()).copied()
+    })
+}
+
+pub(crate) fn funding_jump_for_representatives(
+    representatives: &Representatives, contract: &crate::contracts::Contract, rate: Interval,
+    ordinal: usize,
+) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
+    funding_jump_rows(representatives.nodes.iter().map(|node| node.state), contract, rate, ordinal, |successor| {
+        representatives.funding_index(successor)
+    })
+}
+
+fn funding_jump_rows(
+    states: impl ExactSizeIterator<Item = ModelState>, contract: &crate::contracts::Contract,
+    rate: Interval, ordinal: usize, target_row: impl Fn(&ModelState) -> Option<usize>,
+) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
     let mut rewards = Vec::with_capacity(states.len());
     let mut successors = Vec::with_capacity(states.len());
-    for &state in states {
+    for state in states {
         let jumped = (|| -> Result<Option<(Interval, usize)>> {
             let cash = match funding_cash(&state, contract, rate) {
                 Ok(cash) => cash,
@@ -309,7 +341,7 @@ pub(crate) fn funding_jump(
                 Err(reason) if reason.starts_with("Unknown") => return Ok(None),
                 Err(reason) => return Err(reason),
             };
-            let Some(&target) = exact.get(&successor.canonical()) else { return Ok(None) };
+            let Some(target) = target_row(&successor) else { return Ok(None) };
             Ok(Some((super::reward::log_wealth_transition(wealth.interval(), cash)?.1, target)))
         })()?;
         match jumped {

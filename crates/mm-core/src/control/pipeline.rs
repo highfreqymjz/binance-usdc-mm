@@ -465,6 +465,10 @@ pub(crate) struct CommandPhases<'a> {
 }
 
 impl CommandPhases<'_> {
+    pub(crate) fn waits_for_answer(&self, kind: joint_fill::CommandKind) -> bool {
+        self.of(kind).is_ok_and(|law| law.immediate.iter().all(|mass| *mass == 0.0))
+    }
+
     fn of(&self, kind: joint_fill::CommandKind) -> Result<&PhaseLaw> {
         let index = match kind {
             // A reduction answers on the new-order clock (`market_events`).
@@ -610,6 +614,16 @@ fn side_law(
 }
 
 impl StageCut {
+    /// A flat cut has zero log reward from submitting ordinary orders.
+    /// Immediate answers can install or remove orders and move the BBO,
+    /// but they cannot fill. At most four branches are made per side.
+    pub(crate) fn zero_reward_support(&self) -> Option<(usize, f64)> {
+        (self.obligations.inventory == 0).then(|| (
+            self.belief.len().saturating_mul(self.reduce_phase.len()).saturating_mul(16),
+            self.probability_tv,
+        ))
+    }
+
     pub(crate) fn new(
         cut: &ControlInputs<'_>, condition: usize, phases: &CommandPhases<'_>,
         work: &mut dyn super::inventory::SolverWork,

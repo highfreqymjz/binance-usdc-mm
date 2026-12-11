@@ -1535,6 +1535,10 @@ fn normalize(marks: &mut [JointMark]) -> Result<()> {
 }
 
 impl EventLaw for ProductionLaw<'_> {
+    fn wealth_independent(&self) -> bool {
+        true
+    }
+
     fn disposal_depth(&self) -> Option<&crate::control::model::DisposalDepthLaw> {
         self.disposal
     }
