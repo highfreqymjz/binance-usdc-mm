@@ -686,7 +686,10 @@ impl Representatives {
             if domain.lower > covered {
                 return Ok(None);
             }
-            if !available[row] {
+            let Some(&row_available) = available.get(row) else {
+                return Err("wealth availability row is outside the value vector".into());
+            };
+            if !row_available {
                 continue;
             }
             let Some(value) = values.get(row) else { return Err("wealth value row is outside the value vector".into()) };
