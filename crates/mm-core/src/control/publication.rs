@@ -1708,11 +1708,18 @@ fn score_reaction(
     if !values.available[row] {
         return Ok(Reaction::Unavailable);
     }
+    let wealth_residual = match evaluated.representatives.wealth_value_residual(
+        &successor, &values.nodes[node].values, values.nodes[node].values[row],
+    )? {
+        Some(residual) => residual,
+        None => return Ok(Reaction::Outside(successor)),
+    };
     // The decision's own Q(a) = j + wᵀV (`decide::score`) on the reaction's
     // one successor: its reward is the staged immediate reward.
     let staged = super::pipeline::Staged { states: vec![(successor, 1.0)], immediate: reward, error: 0.0 };
     let read = ValueRead {
-        value: values.nodes[node].values[row], weights: vec![(row, 1.0)], span_error,
+        value: values.nodes[node].values[row], weights: vec![(row, 1.0)],
+        span_error: Interval::point(span_error).add(Interval::point(wealth_residual))?.upper,
         span,
     };
     match super::decide::score(&staged, read) {

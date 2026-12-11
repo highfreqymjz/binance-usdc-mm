@@ -661,6 +661,32 @@ impl Representatives {
             .map(|(_, row)| row)
     }
 
+    pub(crate) fn wealth_value_residual(
+        &self, state: &ModelState, values: &[f64], reference: f64,
+    ) -> Result<Option<f64>> {
+        let Some(query) = state.wealth.map(|wealth| wealth.interval()) else { return Ok(Some(0.0)) };
+        let (physical, coordinate) = self.coordinates(state);
+        let Some(domains) = self.by_physical.get(&physical) else { return Ok(None) };
+        let first = ValueCoordinate { wealth: None, ..coordinate };
+        let mut residual = 0.0_f64;
+        let mut covered = query.lower;
+        for (&value_coordinate, &row) in domains.range(first..)
+            .take_while(|(value_coordinate, _)| value_coordinate.funding_cursor == coordinate.funding_cursor)
+        {
+            let Some(domain) = value_coordinate.wealth.map(|wealth| wealth.interval()) else { continue };
+            if domain.lower > query.upper { break; }
+            if domain.upper < query.lower { continue; }
+            let Some(value) = values.get(row) else { return Err("wealth value row is outside the value vector".into()) };
+            let delta = Interval::point(*value).sub(Interval::point(reference))?;
+            residual = residual.max(delta.lower.abs().max(delta.upper.abs()));
+            covered = covered.max(domain.upper.min(query.upper));
+        }
+        if covered < query.upper {
+            return Ok(None);
+        }
+        Ok(Some(residual))
+    }
+
     pub(crate) fn funding_index(&self, state: &ModelState) -> Option<usize> {
         self.index(state).or_else(|| {
             if self.reuse_funding_domains { self.enclosing_index(state) } else { None }
