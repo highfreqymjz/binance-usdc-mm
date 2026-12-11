@@ -51,21 +51,13 @@ const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 pub struct PublicLearning {
     /// Fixed origin of the model clock (ns).
     pub time_origin_ns: u64,
-    /// Measured execution timescale, when available. Public-only fits use the
-    /// observed receipt clock resolution as the decay floor.
-    #[serde(default)]
-    pub execution_latency_seconds: Option<f64>,
 }
 
 impl PublicLearning {
+    /// Nothing else is configured: the public fit's decay floor is the
+    /// observed receipt clock resolution, a measured quantity, never an
+    /// operator-supplied execution timescale.
     pub fn validate(&self) -> Result<()> {
-        if self.execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0)
-        {
-            return Err(
-                "invalid public learning policy: execution latency must be finite and positive"
-                    .into(),
-            );
-        }
         Ok(())
     }
 
@@ -267,7 +259,6 @@ mod evidence_tests {
         use crate::learning_window::{PublicEvent, PublicRun, PublicTradeMark};
         let policy = super::PublicLearning {
             time_origin_ns: 0,
-            execution_latency_seconds: None,
         };
         // Exponential gaps at two events a second (a fixed LCG stream).
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
@@ -1830,7 +1821,7 @@ fn fit(
         &runs,
         last_run_serial.is_some(),
         &mark_bins.edges,
-        policy.execution_latency_seconds,
+        None,
         deadline,
     )?;
     let fit_cpu_ns = cpu_started.zip(super::resource_pressure::thread_cpu_ns()).map(|(from, to)| to.saturating_sub(from));
