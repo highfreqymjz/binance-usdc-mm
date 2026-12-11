@@ -1563,12 +1563,16 @@ pub(crate) fn calendar_jump(after: &CenteredValues, node: usize, jump: &Calendar
         {
             return Err("calendar jump successors are not one normalized law".into());
         }
-        if successors.iter().any(|&(row, weight)| {
-            weight > 0.0 && post.values.get(row) == Some(&f64::NEG_INFINITY)
-        }) {
-            // A positive-probability bankrupt branch makes the expectation
-            // negative infinity, even when other branches remain unknown.
-            values[i] = f64::NEG_INFINITY;
+        // Classify every positive-weight branch before deciding: a ruined
+        // branch makes the expectation −∞ only when every other branch is
+        // bounded above (finite, available) or ruined; with a branch of
+        // unknown upper bound the expectation is Unknown (−∞ + ∞).
+        let ruined = |row: usize| post.values.get(row) == Some(&f64::NEG_INFINITY);
+        let positive = || successors.iter().filter(|(_, weight)| *weight > 0.0);
+        if positive().any(|&(row, _)| ruined(row)) {
+            if positive().all(|&(row, _)| ruined(row) || after.available.get(row).copied().unwrap_or(false)) {
+                values[i] = f64::NEG_INFINITY;
+            }
             continue;
         }
         if successors.iter().any(|&(row, weight)| weight > 0.0

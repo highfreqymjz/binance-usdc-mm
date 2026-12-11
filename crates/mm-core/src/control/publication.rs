@@ -823,29 +823,58 @@ impl ReleasedReader<'_> {
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
         let mut wealth_span = 0.0_f64;
+        // Every positive-mass state is classified before the read decides:
+        // finite (its rows available), certified ruin, or Unknown. The
+        // expectation is −∞ only when some state is ruined and every other
+        // is finite (bounded above); a ruined state beside an Unknown one is
+        // Unknown (−∞ + ∞ undefined); otherwise any Unknown withholds it.
+        let mut ruined = false;
+        let mut unknown: Option<String> = None;
         for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
             let exact = self.table.project(state);
             if exact.is_some_and(|row| self.ruin_rows_at_read().binary_search(&row).is_ok()) {
-                return Err(format!("{}certified ruin, successor log wealth is negative infinity", super::economic_value::RUIN));
+                ruined = true;
+                continue;
             }
             let row = match exact {
                 Some(row) if self.piece.available[row] => row,
                 _ if allow_enclosure => {
-                    let projection = self.project_wealth(state)?
-                        .ok_or("Unknown: a decision state lies outside the released wealth domain")?;
-                    wealth_span = wealth_span.max(projection.residual);
-                    for (row, weight) in projection.rows.into_iter().filter(|(_, weight)| *weight > 0.0) {
-                        *law.entry(row).or_insert(0.0) += (mass / total) * weight;
+                    match self.project_wealth(state) {
+                        Ok(Some(projection)) => {
+                            wealth_span = wealth_span.max(projection.residual);
+                            for (row, weight) in projection.rows.into_iter().filter(|(_, weight)| *weight > 0.0) {
+                                *law.entry(row).or_insert(0.0) += (mass / total) * weight;
+                            }
+                        }
+                        Ok(None) => {
+                            unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released wealth domain".into());
+                        }
+                        Err(reason) if reason.starts_with("Unknown") => { unknown.get_or_insert(reason); }
+                        Err(reason) => return Err(reason),
                     }
                     continue;
                 }
                 Some(row) => row,
-                None => return Err("Unknown: a decision state lies outside the released rows".into()),
+                None => {
+                    unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
+                    continue;
+                }
             };
             if !self.piece.available[row] {
-                return Err(format!("Unknown: value of row {row} is unavailable"));
+                unknown.get_or_insert_with(|| format!("Unknown: value of row {row} is unavailable"));
+                continue;
             }
             *law.entry(row).or_insert(0.0) += mass / total;
+        }
+        match (ruined, unknown) {
+            (_, Some(reason)) if ruined => {
+                return Err(format!("Unknown: a branch reaches certified ruin while another is not bounded above ({reason})"));
+            }
+            (_, Some(reason)) => return Err(reason),
+            (true, None) => {
+                return Err(format!("{}certified ruin, successor log wealth is negative infinity", super::economic_value::RUIN));
+            }
+            (false, None) => {}
         }
         let normalized: f64 = law.values().sum();
         let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
@@ -1131,7 +1160,7 @@ fn propagate(
                     owned = ReverseDependencies::new(rows, work)?;
                     &owned
                 };
-                let ruin = graph.reaches_ruin(rows, &terminal.values, work)?;
+                let ruin = graph.reaches_ruin(rows, &terminal.values, &values.available, work)?;
                 for node in &mut values.nodes {
                     for (i, value) in node.values.iter_mut().enumerate() {
                         if if node.seconds > 0.0 { ruin[i] } else { terminal.values[i] == f64::NEG_INFINITY } {
@@ -1194,25 +1223,67 @@ impl ReverseDependencies {
         Ok(Self { start, predecessors })
     }
 
+    /// Rows whose value over any positive remaining time is −∞: the seeds
+    /// (certified-ruin rows, terminal −∞) and every built row with a
+    /// positive-rate transition to a ruined row whose other positive-rate
+    /// successors all have a finite value (`available`) or are ruined. A
+    /// row with a successor of unknown upper bound stays Unknown (−∞ + ∞ is
+    /// undefined). In a continuous-time chain a positive-rate path has
+    /// positive probability over any positive horizon, so the set holds at
+    /// every node of the piece with s > 0; the piece's end (s = 0) keeps
+    /// its own terminal, and calendar jumps are classified separately
+    /// (`value::calendar_jump`). Worklist over the reverse adjacency: each
+    /// source counts its successors that are neither available nor
+    /// ruined, counted once on first touch and decremented as they ruin,
+    /// so every edge is visited O(1) times: O(N + E), charged to `work`.
     fn reaches_ruin(
-        &self, rows: &JointRows, terminal: &[f64], work: &mut dyn SolverWork,
+        &self, rows: &JointRows, terminal: &[f64], available: &[bool], work: &mut dyn SolverWork,
     ) -> Result<Vec<bool>> {
-        reserve_solver_items::<(usize, bool)>(work, rows.len())?;
+        let n = rows.len();
+        if terminal.len() != n || available.len() != n {
+            return Err("ruin closure needs one entry per row".into());
+        }
+        reserve_solver_items::<(usize, bool, Option<usize>, bool)>(work, n)?;
         let mut ruin: Vec<_> = rows.status.iter().zip(terminal).map(|(status, &value)| {
             *status == RowStatus::Ruin || value == f64::NEG_INFINITY
         }).collect();
-        let mut stack: Vec<_> = (0..rows.len()).filter(|&row| ruin[row]).collect();
+        // `order[j]`: when j was marked ruined (seeds 0); `touched[i]`: the
+        // count of marks when i's blocked successors were counted. A popped
+        // target decrements i only if it was ruined after that count, so
+        // each blocked successor is removed exactly once.
+        reserve_solver_items::<(u64, u64)>(work, n)?;
+        let mut order = vec![0_u64; n];
+        let mut touched = vec![0_u64; n];
+        let mut marked = 0_u64;
+        let mut unresolved: Vec<Option<usize>> = vec![None; n];
+        let mut stack: Vec<_> = (0..n).filter(|&row| ruin[row]).collect();
         while let Some(target) = stack.pop() {
             for &source in &self.predecessors[self.start[target]..self.start[target + 1]] {
                 work.charge(1)?;
                 if ruin[source] || rows.status[source] != RowStatus::Built {
                     continue;
                 }
-                let start = rows.row_start[source];
-                let end = rows.row_start[source + 1];
-                if let Ok(at) = rows.column[start..end].binary_search(&target)
-                    && rows.rate[start + at] > 0.0
-                {
+                let (start, end) = (rows.row_start[source], rows.row_start[source + 1]);
+                let Ok(at) = rows.column[start..end].binary_search(&target) else { continue };
+                if rows.rate[start + at] <= 0.0 {
+                    continue;
+                }
+                let blocked = match unresolved[source] {
+                    Some(count) if order[target] > touched[source] && !available[target] => count
+                        .checked_sub(1).ok_or("ruin closure counted a successor twice")?,
+                    Some(count) => count,
+                    None => {
+                        work.charge(end - start)?;
+                        touched[source] = marked;
+                        (start..end).filter(|&entry| rows.rate[entry] > 0.0)
+                            .filter(|&entry| { let j = rows.column[entry]; !ruin[j] && !available[j] })
+                            .count()
+                    }
+                };
+                unresolved[source] = Some(blocked);
+                if blocked == 0 {
+                    marked += 1;
+                    order[source] = marked;
                     ruin[source] = true;
                     stack.push(source);
                 }
