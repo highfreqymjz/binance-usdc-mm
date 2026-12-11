@@ -892,7 +892,7 @@ struct JointTradeSum {
 
 impl JointTradeSum {
     fn observe_quantity(&mut self, lots: i64, weight: f64) {
-        let unresolved = self.unresolved_quantity_weight.get_or_insert(self.sums[WEIGHT]);
+        let unresolved = self.unresolved_quantity_weight.get_or_insert(0.0);
         match self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0) {
             Ok(index) => self.quantity_weights[index].1 += weight,
             // Under a memory shortage a new quantity is not tracked: its
