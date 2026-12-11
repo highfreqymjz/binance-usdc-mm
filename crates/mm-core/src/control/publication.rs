@@ -1311,7 +1311,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
         enclosure: 0.0,
     };
     let mut terms = vec![None; rows.len()];
-    let mut frontier_terminal = None;
+    let mut frontier_terminal = Vec::new();
     for (row, node) in representatives.nodes.iter().enumerate() {
         let state = node.state;
         if state.funding_cursor != funding_cursor {
@@ -1332,18 +1332,23 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
         if let Some(wealth) = state.wealth.filter(|_| !rows.wealth_final[row]) {
             terms[row] = Some(wealth.interval().add(change)?);
         }
-        if rows.frontier.as_ref().is_some_and(|(source, _)| *source == row) {
-            frontier_terminal = Some((value, change));
+        if rows.frontier.iter().any(|frontier| frontier.row == row) {
+            frontier_terminal.push((row, value, change));
         }
         let distance = value.sub(Interval::point(terminal.values[row]))?;
         terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
     }
-    if let Some((closeout, change)) = frontier_terminal
-        && !inputs.funding.iter().any(|event| event.at_ns > inputs.operating_end_ns && event.at_ns <= inputs.cutoff_ns)
-    {
+    // Every truncated disposal row whose whole law is known and whose
+    // exits all end economic exposure is an absorbing boundary with its
+    // certified enclosure (`certify_final_exit_frontier`); the others stay
+    // Unknown, with their predecessors.
+    if !inputs.funding.iter().any(|event| event.at_ns > inputs.operating_end_ns && event.at_ns <= inputs.cutoff_ns) {
         let duration = Interval::from_integer(i128::from(inputs.cutoff_ns - inputs.operating_end_ns))
             .div_positive(Interval::point(1e9))?;
-        rows.certify_final_exit_frontier(closeout, change, duration, &DisposalPolicy { contract: inputs.contract }, &representatives)?;
+        for (row, closeout, change) in frontier_terminal {
+            work.charge(1)?;
+            rows.certify_final_exit_frontier(row, closeout, change, duration, &DisposalPolicy { contract: inputs.contract }, &representatives)?;
+        }
     }
     let envelope = if representatives.interpolates_wealth() {
         let funding = funding_edges(&representatives, inputs.contract, inputs.funding, inputs.operating_end_ns, inputs.cutoff_ns)?;

@@ -1242,8 +1242,9 @@ pub(crate) struct JointRows {
     /// release horizon. Such rows are absorbing leaves in value projection.
     /// No enclosure means the row remains Unknown.
     pub boundary_value: Vec<Option<Interval>>,
-    /// Marks whose destination could not be admitted to the CSR.
-    pub frontier: Option<(usize, Vec<FrontierMark>)>,
+    /// Per truncated row, the marks whose destination could not be
+    /// admitted to the CSR (finite-state projection boundary).
+    pub frontier: Vec<Frontier>,
     /// Interpolated wealth reads (a representation with wealth
     /// interpolation, `Representatives::interpolate_wealth`).
     pub wealth_reads: Option<WealthReads>,
@@ -1253,8 +1254,8 @@ pub(crate) struct JointRows {
     /// Wealth-final rows: their value is zero at every wealth and their
     /// paths' wealth ends where they are entered (`RowRead::entry`).
     pub wealth_final: Vec<bool>,
-    pub frontier_complete: bool,
-    final_exit_certificate: Option<(usize, Interval, Interval)>,
+    /// Certified truncated rows: (row, value enclosure, terminal wealth).
+    final_exit_certificate: Vec<(usize, Interval, Interval)>,
     /// The counted pair (bid, ask) of each absorbing stopped row, appended
     /// after the state rows (a counting extension with an absorbing stop).
     pub stopped: Vec<[u64; 2]>,
@@ -1283,6 +1284,18 @@ pub(crate) struct WealthReads {
     /// The reads' interpolation error has been added to the rewards
     /// (`JointRows::certify_wealth_reads`).
     pub certified: bool,
+}
+
+/// One truncated row's boundary: every mark of the row whose destination
+/// was not admitted, with its rate, actual target, cash and log reward.
+/// `complete`: every mark of the row was enumerated (the CSR entries and
+/// these marks are the row's whole law); otherwise part of its law is
+/// unknown and no certificate applies.
+#[derive(Clone, Debug)]
+pub(crate) struct Frontier {
+    pub row: usize,
+    pub marks: Vec<FrontierMark>,
+    pub complete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1536,6 +1549,9 @@ fn response_error(error: impl std::fmt::Display) -> String {
 struct NodeRow {
     ruin: bool,
     truncated: bool,
+    /// The work budget (not memory) stopped this row: nothing more can be
+    /// expanded in this build.
+    work_stopped: bool,
     frontier_complete: bool,
     frontier: Vec<FrontierMark>,
     /// The row's interpolated wealth reads and wealth-final entries.
@@ -1573,6 +1589,7 @@ impl NodeRow {
         Self {
             ruin: false,
             truncated: false,
+            work_stopped: false,
             frontier_complete: true,
             frontier: Vec::new(),
             reads: Vec::new(),
@@ -1714,6 +1731,7 @@ fn node_row(
             if let Err(error) = work.charge(1) {
                 if !work.refused_since(refused) { return Err(error); }
                 row.truncated = true;
+                row.work_stopped = true;
                 row.frontier_complete = false;
                 break 'event_pass;
             }
@@ -1960,14 +1978,19 @@ pub(crate) fn build_rows(
             Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
             Err(error) => return Err(error),
         };
-        let truncated = row.as_ref().is_ok_and(|row| row.truncated);
+        // A memory refusal leaves this row truncated, with its unadmitted
+        // marks kept on its frontier (`Frontier`), and the build goes on:
+        // the rows already registered are expanded as far as memory lets
+        // them, each truncated row carrying its own frontier. Only the work
+        // budget ends the build.
+        let work_stopped = row.as_ref().is_ok_and(|row| row.work_stopped);
         if index < built.len() {
             built[index] = row;
         } else {
             built.push(row);
         }
         next += 1;
-        if truncated {
+        if work_stopped {
             break;
         }
     }
@@ -1999,12 +2022,11 @@ pub(crate) fn build_rows(
         price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
         status: Vec::new(),
         boundary_value: Vec::with_capacity(boundary_rows),
-        frontier: None,
+        frontier: Vec::new(),
         wealth_reads: representatives.interpolates_wealth().then(|| WealthReads { row_start: vec![0], ..WealthReads::default() }),
         boundary_wealth: Vec::with_capacity(boundary_rows),
         wealth_final: Vec::with_capacity(boundary_rows),
-        frontier_complete: false,
-        final_exit_certificate: None,
+        final_exit_certificate: Vec::new(),
         stopped: stopped.clone(),
         tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
             let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
@@ -2023,10 +2045,7 @@ pub(crate) fn build_rows(
             reads.row_start.push(reads.reads.len());
         }
         if !row.frontier.is_empty() {
-            rows.frontier = Some((rows.status.len(), row.frontier));
-            rows.frontier_complete = row.frontier_complete;
-        } else if row.truncated {
-            rows.frontier_complete = false;
+            rows.frontier.push(Frontier { row: rows.status.len(), marks: row.frontier, complete: row.frontier_complete });
         }
         let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
         entries.sort_unstable_by_key(|(target, _)| *target);
@@ -2170,10 +2189,10 @@ impl JointRows {
                 hull(slot, *wealth);
             }
         }
-        if let Some((row, _, wealth)) = self.final_exit_certificate
-            && let Some(slot) = terms.get_mut(row)
-        {
-            hull(slot, wealth);
+        for &(row, _, wealth) in &self.final_exit_certificate {
+            if let Some(slot) = terms.get_mut(row) {
+                hull(slot, wealth);
+            }
         }
     }
 
@@ -2196,7 +2215,7 @@ impl JointRows {
     /// the separately certified closeout. The absorbing projection replaces
     /// this continuation by its enclosure and keeps the frontier marks.
     pub(crate) fn certify_final_exit_frontier(
-        &mut self, closeout: Interval, closeout_change: Interval, duration: Interval, policy: &dyn ReactivePolicy,
+        &mut self, row: usize, closeout: Interval, closeout_change: Interval, duration: Interval, policy: &dyn ReactivePolicy,
         representatives: &Representatives,
     ) -> Result<()> {
         closeout.validate()?;
@@ -2205,9 +2224,10 @@ impl JointRows {
         if duration.lower < 0.0 || !duration.upper.is_finite() {
             return Ok(());
         }
-        let Some((row, marks)) = &self.frontier else { return Ok(()) };
-        let row = *row;
-        if self.price_increment.is_some() || self.tilt_response.is_some() || !self.frontier_complete
+        let Some(frontier) = self.frontier.iter().find(|frontier| frontier.row == row) else { return Ok(()) };
+        let marks = &frontier.marks;
+        if self.price_increment.is_some() || self.tilt_response.is_some() || !frontier.complete
+            || self.final_exit_certificate.iter().any(|(certified, ..)| *certified == row)
             || marks.iter().any(|mark| !policy.wealth_is_final(&mark.target.core))
             || self.column[self.row_start[row]..self.row_start[row + 1]].iter().any(|&target| {
                 representatives.nodes.get(target).is_none_or(|node| !policy.wealth_is_final(&node.state.core))
@@ -2242,25 +2262,43 @@ impl JointRows {
         let Some(wealth) = representatives.nodes.get(row).and_then(|node| node.state.wealth) else { return Ok(()) };
         let wealth = marks.iter().filter_map(|mark| mark.target.wealth)
             .fold(wealth.interval().add(closeout_change)?, |range, target| range.hull(target.interval()));
-        self.final_exit_certificate = Some((row, value, wealth));
+        self.final_exit_certificate.push((row, value, wealth));
         Ok(())
     }
 
-    /// Apply the absorbing boundary on the solver's copy of the CSR.
+    /// Apply every certified absorbing boundary on the solver's copy of
+    /// the CSR (one compaction pass over the rows).
     pub(crate) fn project_final_exit_frontier(&mut self) {
-        let Some((row, value, wealth)) = self.final_exit_certificate.take() else { return };
-        let start = self.row_start[row];
-        let end = self.row_start[row + 1];
-        self.column.drain(start..end);
-        self.rate.drain(start..end);
-        for offset in &mut self.row_start[row + 1..] {
-            *offset -= end - start;
+        let certificates = std::mem::take(&mut self.final_exit_certificate);
+        if certificates.is_empty() {
+            return;
         }
-        self.diagonal[row] = 0.0;
-        self.boundary_value[row] = Some(value);
-        self.boundary_wealth[row] = Some(wealth);
-        self.reward[row] = Interval::point(0.0);
-        self.components[row] = ValueVector::zero();
+        let mut absorbing = vec![false; self.len()];
+        for &(row, value, wealth) in &certificates {
+            absorbing[row] = true;
+            self.diagonal[row] = 0.0;
+            self.boundary_value[row] = Some(value);
+            self.boundary_wealth[row] = Some(wealth);
+            self.reward[row] = Interval::point(0.0);
+            self.components[row] = ValueVector::zero();
+        }
+        let mut write = 0;
+        let mut row_start = Vec::with_capacity(self.row_start.len());
+        row_start.push(0);
+        for row in 0..self.len() {
+            let (start, end) = (self.row_start[row], self.row_start[row + 1]);
+            if !absorbing[row] {
+                for read in start..end {
+                    self.column[write] = self.column[read];
+                    self.rate[write] = self.rate[read];
+                    write += 1;
+                }
+            }
+            row_start.push(write);
+        }
+        self.column.truncate(write);
+        self.rate.truncate(write);
+        self.row_start = row_start;
     }
 
     /// Heap retained by the sparse value generator, including row metadata
@@ -2277,8 +2315,9 @@ impl JointRows {
         if let Some(reads) = &self.wealth_reads {
             bytes = bytes.saturating_add(vec_heap(&reads.row_start)).saturating_add(vec_heap(&reads.reads));
         }
-        if let Some((_, marks)) = &self.frontier {
-            bytes = bytes.saturating_add(vec_heap(marks));
+        bytes = bytes.saturating_add(vec_heap(&self.frontier)).saturating_add(vec_heap(&self.final_exit_certificate));
+        for frontier in &self.frontier {
+            bytes = bytes.saturating_add(vec_heap(&frontier.marks));
         }
         if let Some(coupling) = &self.price_increment {
             bytes = bytes.saturating_add(vec_heap(&coupling.row_start)).saturating_add(vec_heap(&coupling.column))
@@ -2316,12 +2355,11 @@ impl JointRows {
             price_increment: None,
             status: vec![RowStatus::Built; n],
             boundary_value: vec![None; n],
-            frontier: None,
+            frontier: Vec::new(),
             wealth_reads: None,
             boundary_wealth: vec![None; n],
             wealth_final: vec![false; n],
-            frontier_complete: false,
-            final_exit_certificate: None,
+            final_exit_certificate: Vec::new(),
             stopped: Vec::new(),
             tilt_response: None,
         };
@@ -2337,7 +2375,10 @@ impl JointRows {
     /// distinct sorted columns, no stored diagonal, rows summing to zero.
     pub(crate) fn validate(&self) -> Result<()> {
         let n = self.len();
-        if let Some((row, marks)) = &self.frontier {
+        if self.frontier.windows(2).any(|pair| pair[0].row >= pair[1].row) {
+            return Err("generator frontier rows are not distinct and ordered".into());
+        }
+        for Frontier { row, marks, .. } in &self.frontier {
             if self.status.get(*row) != Some(&RowStatus::Unbuilt) || marks.is_empty() {
                 return Err("invalid generator frontier row".into());
             }
