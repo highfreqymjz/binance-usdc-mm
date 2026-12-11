@@ -83,7 +83,7 @@ pub(crate) struct ModelState {
 
 /// Coordinates read by the frozen physical event law. Funding moves
 /// between calendar segments and does not change the event prediction.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalState {
     core: State,
     phase: [u8; 2],
@@ -602,8 +602,8 @@ pub(crate) struct Node {
     pub exposure: f64,
 }
 
-/// The canonical representation: every canonical state reached from the
-/// exposure is its own row, by state. States are identified exactly after
+/// The canonical representation: value coordinates are indexed within
+/// each physical state. Physical states are identified exactly after
 /// generation renaming (`canonical_generations`) with the anchors the
 /// generator compares from outside the state (a counting extension's
 /// target generations, `identity_anchors`), so renamed states with the
@@ -612,8 +612,14 @@ pub(crate) struct Node {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Representatives {
     pub nodes: Vec<Node>,
-    by_state: BTreeMap<ModelState, usize>,
+    by_physical: BTreeMap<PhysicalState, BTreeMap<ValueCoordinate, usize>>,
     anchors: Vec<OrderKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ValueCoordinate {
+    funding_cursor: usize,
+    wealth: Option<WealthKey>,
 }
 
 impl Representatives {
@@ -623,14 +629,19 @@ impl Representatives {
         Self { anchors: identity_anchors(Some(counting)), ..Self::default() }
     }
 
-    /// The canonical identity of `state` in this representation.
-    pub(crate) fn key(&self, state: &ModelState) -> ModelState {
-        ModelState { core: canonical_generations(state.core, &self.anchors), phase: state.phase, wealth: state.wealth, funding_cursor: state.funding_cursor }
+    fn coordinates(&self, state: &ModelState) -> (PhysicalState, ValueCoordinate) {
+        let physical = PhysicalState {
+            core: canonical_generations(state.core, &self.anchors),
+            phase: state.phase,
+        };
+        let value = ValueCoordinate { funding_cursor: state.funding_cursor, wealth: state.wealth };
+        (physical, value)
     }
 
     /// The row of `state`, if it is one.
     pub(crate) fn index(&self, state: &ModelState) -> Option<usize> {
-        self.by_state.get(&self.key(state)).copied()
+        let (physical, value) = self.coordinates(state);
+        self.by_physical.get(&physical)?.get(&value).copied()
     }
 
     /// The row of `state`, a new one when it is none yet, admitted against
@@ -644,11 +655,15 @@ impl Representatives {
     /// An already-budgeted row retains its known successors even if its
     /// expansion deadline passes while applying the marks.
     fn register(&mut self, state: &ModelState, work: &mut dyn SolverWork, finishing: bool) -> Result<usize> {
-        let key = self.key(state);
-        if let Some(&index) = self.by_state.get(&key) {
+        let (physical, value) = self.coordinates(state);
+        let coordinates = self.by_physical.get(&physical);
+        if let Some(&index) = coordinates.and_then(|coordinates| coordinates.get(&value)) {
             return Ok(index);
         }
-        let bytes = std::mem::size_of::<Node>() + std::mem::size_of::<(ModelState, usize)>();
+        let mut bytes = std::mem::size_of::<Node>() + std::mem::size_of::<(ValueCoordinate, usize)>();
+        if coordinates.is_none() {
+            bytes += std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>();
+        }
         if finishing {
             work.reserve_memory(bytes)?;
         } else {
@@ -658,8 +673,9 @@ impl Representatives {
         if index >= STOPPED {
             return Err("generator row count overflow".into());
         }
-        self.nodes.push(Node { class: ClassKey::of(&key), state: key, exposure: 0.0 });
-        self.by_state.insert(key, index);
+        let state = ModelState { core: physical.core, phase: physical.phase, ..*state };
+        self.nodes.push(Node { class: ClassKey::of(&state), state, exposure: 0.0 });
+        self.by_physical.entry(physical).or_default().insert(value, index);
         Ok(index)
     }
 
@@ -689,7 +705,10 @@ impl Representatives {
     /// (`inventory::btree_heap`).
     pub(crate) fn heap_bytes(&self) -> u64 {
         use crate::control::inventory::{btree_heap, vec_heap};
-        vec_heap(&self.nodes).saturating_add(btree_heap(&self.by_state)).saturating_add(vec_heap(&self.anchors))
+        self.by_physical.values().fold(
+            vec_heap(&self.nodes).saturating_add(btree_heap(&self.by_physical)).saturating_add(vec_heap(&self.anchors)),
+            |bytes, coordinates| bytes.saturating_add(btree_heap(coordinates)),
+        )
     }
 }
 
