@@ -55,7 +55,7 @@ impl WealthKey {
     pub(crate) fn new(wealth: Interval) -> Result<Self> {
         wealth.validate()?;
         if wealth.lower <= 0.0 {
-            return Err("Unknown: nonpositive economic wealth".into());
+            return Err(super::super::reward::nonpositive_wealth_reason(wealth).into());
         }
         Ok(Self([wealth.lower.to_bits(), wealth.upper.to_bits()]))
     }
@@ -79,6 +79,24 @@ pub(crate) struct ModelState {
     pub phase: [u8; 2],
     pub wealth: Option<WealthKey>,
     pub funding_cursor: usize,
+}
+
+/// Coordinates read by the frozen physical event law. Funding moves
+/// between calendar segments and does not change the event prediction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PhysicalState {
+    core: State,
+    phase: [u8; 2],
+}
+
+impl PhysicalState {
+    fn of(state: &ModelState) -> Self {
+        Self { core: state.core, phase: state.phase }
+    }
+
+    fn prediction_state(self) -> ModelState {
+        ModelState { core: self.core, phase: self.phase, wealth: None, funding_cursor: 0 }
+    }
 }
 
 impl ModelState {
@@ -1123,20 +1141,20 @@ fn node_row(
     counting: Option<Counting>,
     work: &mut dyn SolverWork,
     events: &mut Vec<PredictedEvent>,
-    predicted_at: &mut Option<ModelState>,
+    predicted_at: &mut Option<PhysicalState>,
     scratch: &mut crate::control::forecast::TiltScratch,
 ) -> Result<NodeRow> {
     let mut row = NodeRow::empty();
     if counting.is_none() && state.wealth.is_some() && policy.wealth_is_final(&state.core) {
         return Ok(row);
     }
-    let mut physical = *state;
-    physical.wealth = None;
+    let physical = PhysicalState::of(state);
     let shared = law.wealth_independent();
     if !shared || *predicted_at != Some(physical) {
         *predicted_at = None;
         events.clear();
-        law.predict(if shared { &physical } else { state }, events, work)?;
+        let physical_input = physical.prediction_state();
+        law.predict(if shared { &physical_input } else { state }, events, work)?;
         *predicted_at = shared.then_some(physical);
     }
     if state.wealth.is_none() {

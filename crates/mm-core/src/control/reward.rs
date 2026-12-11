@@ -190,6 +190,16 @@ pub(crate) fn wealth_change(
     closing_inventory.sub(opening_inventory)?.add(net_trading_cash)
 }
 
+/// A wholly nonpositive enclosure proves ruin. A straddling enclosure
+/// admits arbitrarily small positive wealth and has no finite log lower bound.
+pub(crate) fn nonpositive_wealth_reason(wealth: Interval) -> &'static str {
+    if wealth.upper <= 0.0 {
+        "Unknown: certified ruin, successor log wealth is negative infinity"
+    } else {
+        "Unknown: wealth enclosure reaches zero, no finite lower log bound"
+    }
+}
+
 /// Apply one capital-neutral change to net wealth, carrying both the
 /// successor and the utility enclosure in the same wealth units. Actual
 /// capital transfers belong to a separate accounting boundary.
@@ -201,7 +211,7 @@ pub fn log_wealth_transition(wealth: Interval, change: Interval) -> Result<(Inte
     }
     let successor = wealth.add(change)?;
     if successor.lower <= 0.0 {
-        return Err("Unknown: nonpositive successor wealth in log utility".into());
+        return Err(nonpositive_wealth_reason(successor).into());
     }
     let growth = match change.div_positive(wealth) {
         Ok(relative) if relative.lower > -0.5 => relative.ln_1p()?,
