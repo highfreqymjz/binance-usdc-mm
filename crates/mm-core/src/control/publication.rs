@@ -649,14 +649,52 @@ pub(crate) struct ReleasedReader<'a> {
 }
 
 impl ReleasedReader<'_> {
+    #[cfg(test)]
     pub(crate) fn read(&self, states: &[(ModelState, f64)]) -> Result<ValueRead> {
+        self.read_wealth(states, false).map(|(read, _)| read)
+    }
+
+    /// Read a value certified on an enclosing wealth interval for the
+    /// same physical state and calendar phase. The additional enclosure
+    /// is carried independently of differences in projected weights.
+    pub(crate) fn read_with_wealth(&self, states: &[(ModelState, f64)]) -> Result<(ValueRead, f64)> {
+        self.read_wealth(states, true)
+    }
+
+    fn enclosing_row(&self, state: &ModelState) -> Option<usize> {
+        let key = state.canonical();
+        let wealth = key.wealth?.interval();
+        let physical = |row: usize| (self.table.rows[row].core, self.table.rows[row].phase);
+        let wanted = (key.core, key.phase);
+        let index = &self.table.rows_by_state;
+        let start = index.partition_point(|&row| physical(row) < wanted);
+        index[start..].iter().copied().take_while(|&row| physical(row) == wanted)
+            .filter(|&row| self.piece.available[row] && self.table.rows[row].funding_cursor == key.funding_cursor)
+            .filter_map(|row| {
+                let domain = self.table.rows[row].wealth?.interval();
+                (domain.lower <= wealth.lower && domain.upper >= wealth.upper).then_some((row, domain.width()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(row, _)| row)
+    }
+
+    fn read_wealth(&self, states: &[(ModelState, f64)], allow_enclosure: bool) -> Result<(ValueRead, f64)> {
         let total: f64 = states.iter().map(|(_, mass)| mass).sum();
         if !(total.is_finite() && total > 0.0) || states.iter().any(|(_, mass)| !mass.is_finite() || *mass < 0.0) {
             return Err("value read needs a nonnegative normalized state law".into());
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut enclosed = false;
         for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
-            let row = self.table.project(state).ok_or("Unknown: a decision state lies outside the released rows")?;
+            let exact = self.table.project(state);
+            let row = match exact {
+                Some(row) if self.piece.available[row] => row,
+                _ if allow_enclosure => {
+                    enclosed = true;
+                    self.enclosing_row(state).ok_or("Unknown: a decision state lies outside the released wealth domain")?
+                }
+                Some(row) => row,
+                None => return Err("Unknown: a decision state lies outside the released rows".into()),
+            };
             if !self.piece.available[row] {
                 return Err(format!("Unknown: value of row {row} is unavailable"));
             }
@@ -677,7 +715,9 @@ impl ReleasedReader<'_> {
                 + rounding(a) + rounding(b);
             (value, error)
         };
-        Ok(ValueRead { value, weights, span_error, span: self.span })
+        let enclosure = if enclosed { self.piece.enclosure } else { 0.0 };
+        let span = Interval::point(self.span).add(Interval::point(enclosure))?.upper;
+        Ok((ValueRead { value, weights, span_error, span }, enclosure))
     }
 }
 

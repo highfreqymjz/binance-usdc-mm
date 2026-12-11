@@ -70,7 +70,8 @@ pub(crate) struct PlanValue {
     pub span_error: f64,
     /// The staged law's unresolved mass times the span of the values read.
     pub truncation: f64,
-    /// Half width of the immediate reward's enclosure.
+    /// Independent enclosure error of the immediate reward and any
+    /// enclosing wealth-domain reads.
     pub rounding: f64,
 }
 
@@ -94,6 +95,13 @@ pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
         return Err("Unknown: numerically unresolved: the plan's value is not finite".into());
     }
     Ok(PlanValue { q, weights: read.weights, span_error: read.span_error, truncation, rounding: immediate.width() / 2.0 })
+}
+
+fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<'_>) -> Result<PlanValue> {
+    let (read, enclosure) = reader.read_with_wealth(&staged.states)?;
+    let mut value = score(staged, read)?;
+    value.rounding = Interval::point(value.rounding).add(Interval::point(enclosure))?.upper;
+    Ok(value)
 }
 
 /// A(a) = Q(a) − Q(a0) and ε_num(a, a0) (§2, §5.1: ‖w_a − w_0‖₁ E_V / 2
@@ -773,7 +781,7 @@ impl PartitionPlans {
             let scored = (|| {
                 work.charge(1)?;
                 let values = staged.iter()
-                    .map(|stage| reader.read(&stage.states).and_then(|read| score(stage, read)))
+                    .map(|stage| score_published(stage, &reader))
                     .collect::<Result<Vec<_>>>();
                 selector.push(candidate, values, work)
             })();
@@ -949,7 +957,7 @@ pub(crate) fn decide_over_support(
             }
             Err((candidate, staged)) => {
                 let values = staged.iter()
-                    .map(|staged| reader.read(&staged.states).and_then(|read| score(staged, read)))
+                    .map(|staged| score_published(staged, &reader))
                     .collect::<Result<Vec<_>>>();
                 selector.push(candidate, values, work)
             }
