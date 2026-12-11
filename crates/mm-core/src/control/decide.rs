@@ -833,11 +833,31 @@ pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
 struct Selector {
     selection: Selection,
     baseline: Vec<PlanValue>,
+    incumbent: f64,
 }
 
 impl Selector {
     fn new() -> Self {
-        Self { selection: Selection::default(), baseline: Vec::new() }
+        Self { selection: Selection::default(), baseline: Vec::new(), incumbent: 0.0 }
+    }
+
+    fn dominated(&self, stages: &[Staged], reader: &super::publication::ReleasedReader<'_>) -> bool {
+        if self.baseline.is_empty() || stages.len() != self.baseline.len() {
+            return false;
+        }
+        for (stage, baseline) in stages.iter().zip(&self.baseline) {
+            let Ok(immediate) = immediate_value(stage) else { continue };
+            let Ok(continuation) = reader.score_upper(stage.states.len().saturating_mul(2)) else { continue };
+            if !continuation.is_finite() {
+                continue;
+            }
+            let upper = Interval::point(continuation).add(Interval::point(immediate.upper))
+                .and_then(|bound| bound.sub(Interval::point(baseline.q)));
+            if upper.is_ok_and(|upper| upper.upper.next_up() <= self.incumbent) {
+                return true;
+            }
+        }
+        false
     }
 
     fn omit(&mut self, candidate: Candidate, reason: String, work: &mut dyn SolverWork) -> Result<()> {
@@ -892,6 +912,7 @@ impl Selector {
         };
         reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
         self.selection.valued.push(Valued { candidate, advantage, error });
+        self.incumbent = self.incumbent.max(advantage - error);
         Ok(true)
     }
 
@@ -956,6 +977,9 @@ pub(crate) fn decide_over_support(
                 Ok(false)
             }
             Err((candidate, staged)) => {
+                if send_now && selector.dominated(&staged, &reader) {
+                    return Ok(false);
+                }
                 let values = staged.iter()
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Result<Vec<_>>>();

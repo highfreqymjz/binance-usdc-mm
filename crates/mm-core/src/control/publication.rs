@@ -630,12 +630,17 @@ impl ReleasedTable {
         let upper = piece.nodes.partition_point(|node| node.seconds < remaining);
         let right = piece.nodes.get(upper).ok_or("release node grid does not reach this time")?;
         let left = &piece.nodes[upper.saturating_sub(1)];
-        let span = |node: &ReleasedNode| {
+        let extrema = |node: &ReleasedNode| {
             let (low, high) = node.values.iter().zip(&piece.available).filter(|(_, available)| **available)
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (value, _)| (low.min(*value), high.max(*value)));
-            if low <= high { high - low } else { 0.0 }
+            if low <= high { (high - low, high, low.abs().max(high.abs())) } else { (0.0, 0.0, 0.0) }
         };
-        Ok(ReleasedReader { table: self, piece, left, right, remaining, span: span(left).max(span(right)) })
+        let (left_span, left_max, left_abs) = extrema(left);
+        let (right_span, right_max, right_abs) = extrema(right);
+        Ok(ReleasedReader {
+            table: self, piece, left, right, remaining,
+            span: left_span.max(right_span), maximum: left_max.max(right_max), magnitude: left_abs.max(right_abs),
+        })
     }
 }
 
@@ -646,6 +651,8 @@ pub(crate) struct ReleasedReader<'a> {
     right: &'a ReleasedNode,
     remaining: f64,
     span: f64,
+    maximum: f64,
+    magnitude: f64,
 }
 
 struct WealthProjection {
@@ -654,6 +661,18 @@ struct WealthProjection {
 }
 
 impl ReleasedReader<'_> {
+    /// Upper bound for the continuation component of a staged score.
+    /// Both wealth and time projections are convex. Allow for the two
+    /// probability normalizations, accumulation and time interpolation.
+    pub(crate) fn score_upper(&self, support: usize) -> Result<f64> {
+        let operations = 16.0 * (support as f64 + 1.0) * EPS;
+        if operations >= 0.5 {
+            return Ok(f64::INFINITY);
+        }
+        let rounding = Interval::point(self.magnitude).scale(operations * 2.0)?;
+        Ok(Interval::point(self.maximum).add(rounding)?.upper)
+    }
+
     #[cfg(test)]
     pub(crate) fn read(&self, states: &[(ModelState, f64)]) -> Result<ValueRead> {
         self.read_wealth(states, false).map(|(read, _)| read)
