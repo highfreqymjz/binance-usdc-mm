@@ -424,6 +424,10 @@ impl SideOrder {
     fn count(&self) -> u128 {
         self.ends.last().copied().unwrap_or(0)
     }
+
+    fn run_end(&self, index: u128) -> u128 {
+        self.ends[self.ends.partition_point(|&end| end <= index)]
+    }
 }
 
 /// The legal joint domain at an observation (direct enumeration, §6.1):
@@ -568,8 +572,8 @@ impl CandidateDomain {
     ///    leading part of both sides alone and paired.
     ///
     /// The order is a proposal priority only: the domain, and the plan
-    /// counts of `count`, are unchanged. Each plan (and each crossing pair
-    /// passed over) is charged one unit of `work` before it is visited, so
+    /// counts of `count`, are unchanged. Each plan and each excluded run
+    /// of crossing pairs is charged one unit of `work`, so
     /// the search ends where the resources do (the error of the charge,
     /// with every plan visited before it valid).
     pub(crate) fn for_each_from(
@@ -597,9 +601,6 @@ impl CandidateDomain {
                 return Ok(());
             }
             work.charge(1)?;
-            if self.crosses(plan) {
-                return Ok(());
-            }
             visit(plan, work)
         };
         let orders = [self.sides[0].priority(work)?, self.sides[1].priority(work)?];
@@ -615,12 +616,35 @@ impl CandidateDomain {
             // t ≤ k and (bid t, ask k) for t < k, alternating.
             let bid_led = if shell < counts[0] { (shell + 1).min(counts[1]) } else { 0 };
             let ask_led = if shell < counts[1] { shell.min(counts[0]) } else { 0 };
-            for other in 0..bid_led.max(ask_led) {
-                if other < bid_led {
-                    step(&[option(0, shell).0, option(1, other).0], work)?;
+            let bid = (bid_led > 0).then(|| option(0, shell));
+            let ask = (ask_led > 0).then(|| option(1, shell));
+            let mut next_ask = 0;
+            let mut next_bid = 0;
+            while next_ask < bid_led || next_bid < ask_led {
+                let other = if next_ask >= bid_led { next_bid }
+                    else if next_bid >= ask_led { next_ask }
+                    else { next_ask.min(next_bid) };
+                if next_ask < bid_led && next_ask == other {
+                    let (bid, bid_price) = bid.expect("bid-led shell has a bid");
+                    let (ask, ask_price) = option(1, other);
+                    if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) {
+                        work.charge(1)?;
+                        next_ask = orders[1].run_end(other).min(bid_led);
+                    } else {
+                        step(&[bid, ask], work)?;
+                        next_ask += 1;
+                    }
                 }
-                if other < ask_led {
-                    step(&[option(0, other).0, option(1, shell).0], work)?;
+                if next_bid < ask_led && next_bid == other {
+                    let (ask, ask_price) = ask.expect("ask-led shell has an ask");
+                    let (bid, bid_price) = option(0, other);
+                    if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) {
+                        work.charge(1)?;
+                        next_bid = orders[0].run_end(other).min(ask_led);
+                    } else {
+                        step(&[bid, ask], work)?;
+                        next_bid += 1;
+                    }
                 }
             }
         }
