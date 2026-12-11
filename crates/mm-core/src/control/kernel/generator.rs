@@ -916,6 +916,7 @@ fn margin_mark_atoms(state: &State) -> Result<Option<i64>> {
     i64::try_from(atoms).map(Some).map_err(|_| "Official Mark atoms overflow".into())
 }
 
+#[derive(Clone)]
 struct Successor {
     state: ModelState,
     reward: ValueVector,
@@ -1037,7 +1038,16 @@ fn apply_mark(
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
 ) -> Result<Successor> {
-    let (mut successor, opens_order) = physical_successor(from, mark, policy, economics, counting)?;
+    let physical = physical_successor(from, mark, policy, economics, counting)?;
+    value_successor(from, physical, economics)
+}
+
+fn value_successor(
+    from: &ModelState,
+    (mut successor, opens_order): (Successor, bool),
+    economics: &RowEconomics<'_>,
+) -> Result<Successor> {
+    successor.state.funding_cursor = from.funding_cursor;
     successor.state.wealth = from.wealth;
     successor.state.advance_wealth(successor.reward.profit)?;
     if let Some(wealth) = successor.state.wealth.filter(|_| opens_order) {
@@ -1142,6 +1152,7 @@ fn node_row(
     work: &mut dyn SolverWork,
     events: &mut Vec<PredictedEvent>,
     predicted_at: &mut Option<PhysicalState>,
+    physical_marks: &mut Vec<Option<(Successor, bool)>>,
     scratch: &mut crate::control::forecast::TiltScratch,
 ) -> Result<NodeRow> {
     let mut row = NodeRow::empty();
@@ -1153,6 +1164,7 @@ fn node_row(
     if !shared || *predicted_at != Some(physical) {
         *predicted_at = None;
         events.clear();
+        physical_marks.clear();
         let physical_input = physical.prediction_state();
         law.predict(if shared { &physical_input } else { state }, events, work)?;
         *predicted_at = shared.then_some(physical);
@@ -1187,6 +1199,28 @@ fn node_row(
         total.checked_add(event.marks.len().max(1))
     }).ok_or("generator mark work overflow")?;
     work.charge(mark_work.max(1))?;
+    let mut reuse_marks = shared && state.wealth.is_some();
+    if reuse_marks && physical_marks.len() < mark_work {
+        let additional = mark_work - physical_marks.len();
+        if physical_marks.capacity() < mark_work {
+            let refused = work.refusals();
+            let reserved = reserve_solver_items::<Option<(Successor, bool)>>(work, mark_work - physical_marks.capacity())
+                .and_then(|()| physical_marks.try_reserve_exact(additional).map_err(|_| {
+                    crate::control::inventory::allocation_refused(work, "solver resource exhausted: physical successors")
+                }));
+            if let Err(error) = reserved {
+                if !work.refused_since(refused) {
+                    return Err(error);
+                }
+                work.recovered();
+                reuse_marks = false;
+            }
+        }
+        if reuse_marks {
+            physical_marks.resize_with(mark_work, || None);
+        }
+    }
+    let mut mark_index = 0;
     for event in events.iter() {
         if !(event.rate.is_finite() && event.rate >= 0.0) {
             return Err("invalid predicted event rate".into());
@@ -1203,11 +1237,21 @@ fn node_row(
             crate::control::forecast::tilt_slopes(state, &event.marks, economics.tick_atoms, scratch).map_err(response_error)?;
         }
         for (position, mark) in event.marks.iter().enumerate() {
+            let slot = mark_index;
+            mark_index += 1;
             let flux = event.rate * mark.probability;
             if flux == 0.0 {
                 continue;
             }
-            let mut successor = apply_mark(state, mark, policy, economics, counting)?;
+            let mut successor = if reuse_marks {
+                let cached = &mut physical_marks[slot];
+                if cached.is_none() {
+                    *cached = Some(physical_successor(state, mark, policy, economics, counting)?);
+                }
+                value_successor(state, (*cached.as_ref().expect("physical successor initialized")).clone(), economics)?
+            } else {
+                apply_mark(state, mark, policy, economics, counting)?
+            };
             let scored = if let Some(wealth) = state.wealth {
                 crate::control::reward::log_wealth_transition(wealth.interval(), successor.reward.profit)?.1
             } else {
@@ -1277,12 +1321,13 @@ pub(crate) fn build_rows(
     let mut built: Vec<std::result::Result<NodeRow, RowStatus>> = Vec::new();
     let mut events = Vec::new();
     let mut predicted_at = None;
+    let mut physical_marks = Vec::new();
     let mut scratch = crate::control::forecast::TiltScratch::default();
     let mut next = 0;
     while next < representatives.nodes.len() {
         let refused = work.refusals();
         let state = representatives.nodes[next].state;
-        match node_row(representatives, next, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut scratch) {
+        match node_row(representatives, next, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch) {
             Ok(row) => built.push(Ok(row)),
             Err(_) if work.refused_since(refused) => {
                 work.recovered();
