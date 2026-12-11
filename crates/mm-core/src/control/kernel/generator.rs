@@ -1352,6 +1352,24 @@ struct NodeRow {
     reward: Interval,
 }
 
+fn retain_frontier(
+    row: &mut NodeRow, mark: FrontierMark, work: &mut dyn SolverWork,
+) -> Result<bool> {
+    let refused = work.refusals();
+    let admitted = work.reserve_memory(std::mem::size_of::<FrontierMark>()).and_then(|()| {
+        row.frontier.try_reserve(1).map_err(|_| {
+            crate::control::inventory::allocation_refused(work, "solver resource exhausted: frontier marks")
+        })
+    });
+    if let Err(error) = admitted {
+        if !work.refused_since(refused) { return Err(error); }
+        work.recovered();
+        return Ok(false);
+    }
+    row.frontier.push(mark);
+    Ok(true)
+}
+
 impl NodeRow {
     fn empty() -> Self {
         Self {
@@ -1494,20 +1512,7 @@ fn node_row(
                 return Err("Unknown: positive joint mark intensity underflows".into());
             }
             let refused = work.refusals();
-            let bytes = entry_bytes + tilt_bytes + stopped_bytes
-                + if state.wealth.is_some() && counting.is_none() { std::mem::size_of::<FrontierMark>() } else { 0 };
-            let admission = work.charge(1).and_then(|()| work.reserve_memory(bytes));
-            if let Err(error) = admission {
-                if !work.refused_since(refused) { return Err(error); }
-                row.truncated = true;
-                row.frontier_complete = false;
-                break 'event_pass;
-            }
-            if state.wealth.is_some() && counting.is_none()
-                && row.frontier.try_reserve_exact(1).is_err()
-            {
-                let refused = work.refusals();
-                let error = crate::control::inventory::allocation_refused(work, "solver resource exhausted: frontier marks");
+            if let Err(error) = work.charge(1) {
                 if !work.refused_since(refused) { return Err(error); }
                 row.truncated = true;
                 row.frontier_complete = false;
@@ -1542,6 +1547,26 @@ fn node_row(
             if counting.is_none() {
                 successor.state = policy.continuation_state(successor.state);
             }
+            let entry_bytes = entry_bytes + tilt_bytes + stopped_bytes;
+            let refused = work.refusals();
+            if let Err(error) = work.reserve_memory(entry_bytes) {
+                if !work.refused_since(refused) { return Err(error); }
+                work.recovered();
+                if state.wealth.is_none() || counting.is_some() {
+                    row.truncated = true;
+                    row.frontier_complete = false;
+                    break 'event_pass;
+                }
+                row.truncated = true;
+                let retained = retain_frontier(&mut row, FrontierMark {
+                    target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
+                }, work)?;
+                if !retained {
+                    row.frontier_complete = false;
+                    break 'event_pass;
+                }
+                continue;
+            }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
             let existing = representatives.index(&successor.state).or_else(|| {
                 reuse_domains.then(|| representatives.enclosing_index(&successor.state)).flatten()
@@ -1556,9 +1581,13 @@ fn node_row(
                     representatives.register(&successor.state, None)?
                 }
                 (None, None) if row.truncated => {
-                    row.frontier.push(FrontierMark {
+                    let retained = retain_frontier(&mut row, FrontierMark {
                         target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
-                    });
+                    }, work)?;
+                    if !retained {
+                        row.frontier_complete = false;
+                        break 'event_pass;
+                    }
                     continue;
                 }
                 (None, None) => {
@@ -1575,9 +1604,13 @@ fn node_row(
                         Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
                             work.recovered();
                             row.truncated = true;
-                            row.frontier.push(FrontierMark {
+                            let retained = retain_frontier(&mut row, FrontierMark {
                                 target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
-                            });
+                            }, work)?;
+                            if !retained {
+                                row.frontier_complete = false;
+                                break 'event_pass;
+                            }
                             continue;
                         }
                         Err(error) => return Err(error),
