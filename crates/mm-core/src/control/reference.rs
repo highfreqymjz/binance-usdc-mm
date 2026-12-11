@@ -580,11 +580,20 @@ impl CandidateDomain {
         &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
+        self.for_each_from_until(prior, work, &|| false, visit)
+    }
+
+    pub(crate) fn for_each_from_until(
+        &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
+        dominated: &dyn Fn() -> bool,
+        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
+    ) -> Result<()> {
         work.charge(1)?;
         visit(&[], work)?;
         let mut first: [&[RelativeCommand]; 2] = [&[]; 2];
         let mut firsts = 0;
         for &plan in prior.iter() {
+            if dominated() { return Ok(()); }
             let holds = !plan.is_empty() && plan.len() <= 2 && self.admits(plan) && !self.crosses(plan)
                 && plan.windows(2).all(|pair| pair[0].side() < pair[1].side());
             if !holds || first[..firsts].contains(&plan) || firsts == first.len() {
@@ -595,6 +604,7 @@ impl CandidateDomain {
             first[firsts] = plan;
             firsts += 1;
         }
+        if dominated() { return Ok(()); }
         let first = &first[..firsts];
         let mut step = |plan: &[RelativeCommand], work: &mut dyn SolverWork| -> Result<()> {
             if first.contains(&plan) {
@@ -610,6 +620,7 @@ impl CandidateDomain {
             for side in 0..2 {
                 if shell < counts[side] {
                     step(&[option(side, shell).0], work)?;
+                    if dominated() { return Ok(()); }
                 }
             }
             // The pairs whose later leg is the shell's: (bid k, ask t) for
@@ -632,6 +643,7 @@ impl CandidateDomain {
                         next_ask = orders[1].run_end(other).min(bid_led);
                     } else {
                         step(&[bid, ask], work)?;
+                        if dominated() { return Ok(()); }
                         next_ask += 1;
                     }
                 }
@@ -643,6 +655,7 @@ impl CandidateDomain {
                         next_bid = orders[0].run_end(other).min(ask_led);
                     } else {
                         step(&[bid, ask], work)?;
+                        if dominated() { return Ok(()); }
                         next_bid += 1;
                     }
                 }
