@@ -660,7 +660,8 @@ impl Representatives {
         if let Some(&index) = coordinates.and_then(|coordinates| coordinates.get(&value)) {
             return Ok(index);
         }
-        let mut bytes = std::mem::size_of::<Node>() + std::mem::size_of::<(ValueCoordinate, usize)>();
+        let mut bytes = std::mem::size_of::<Node>() + std::mem::size_of::<(ValueCoordinate, usize)>()
+            + std::mem::size_of::<Option<Interval>>();
         if coordinates.is_none() {
             bytes += std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>();
         }
@@ -1132,6 +1133,7 @@ fn response_error(error: impl std::fmt::Display) -> String {
 #[derive(Clone, Debug)]
 struct NodeRow {
     ruin: bool,
+    truncated: bool,
     entries: BTreeMap<usize, (f64, f64)>,
     self_increment: f64,
     /// The tilt response of the entries, per side: (∂rate, ∂rate·ΔX) by
@@ -1146,6 +1148,7 @@ impl NodeRow {
     fn empty() -> Self {
         Self {
             ruin: false,
+            truncated: false,
             entries: BTreeMap::new(),
             self_increment: 0.0,
             tilt: None,
@@ -1224,6 +1227,17 @@ fn node_row(
         total.checked_add(event.marks.len().max(1))
     }).ok_or("generator mark work overflow")?;
     work.charge(mark_work.max(1))?;
+    // Reserve CSR assembly storage before applying marks. Materialization
+    // must keep completed rows even after the next expansion is refused.
+    let entry_bytes = std::mem::size_of::<(usize, (f64, f64))>();
+    let tilt_bytes = if respond { 5 * std::mem::size_of::<(usize, f64)>() } else { 0 };
+    let stopped_bytes = if counting.is_some_and(|counting| counting.stop == StopRule::FirstPrintOrShift) {
+        std::mem::size_of::<Option<Interval>>()
+    } else {
+        0
+    };
+    work.reserve_memory(mark_work.checked_mul(entry_bytes + tilt_bytes + stopped_bytes)
+        .ok_or("generator entry allocation size overflow")?)?;
     let mut reuse_marks = shared && state.wealth.is_some();
     if reuse_marks && physical_marks.len() < mark_work {
         let additional = mark_work - physical_marks.len();
@@ -1291,16 +1305,25 @@ fn node_row(
                 successor.reward.validate()?;
                 successor.reward.profit
             };
-            row.reward = row.reward.add(scored.scale(flux)?)?;
-            row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
             if counting.is_none() {
                 successor.state = policy.continuation_state(successor.state);
             }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
+            let refused = work.refusals();
             let target = match stopped {
                 Some(counting) => stopped_index(successor.state.counts().0, &counting)?,
-                None => representatives.register(&successor.state, work, true)?,
+                None => match representatives.register(&successor.state, work, true) {
+                    Ok(target) => target,
+                    Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
+                        work.recovered();
+                        row.truncated = true;
+                        return Ok(row);
+                    }
+                    Err(error) => return Err(error),
+                },
             };
+            row.reward = row.reward.add(scored.scale(flux)?)?;
+            row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
             if target == index {
                 row.self_increment += flux * successor.x_increment;
             } else {
@@ -1384,12 +1407,16 @@ pub(crate) fn build_rows(
             Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
             Err(error) => return Err(error),
         };
+        let truncated = row.as_ref().is_ok_and(|row| row.truncated);
         if index < seeds {
             built[index] = row;
         } else {
             built.push(row);
         }
         next += 1;
+        if truncated {
+            break;
+        }
     }
     let nodes = representatives.nodes.len();
     built.resize_with(nodes, || Err(RowStatus::Unbuilt));
@@ -1409,9 +1436,6 @@ pub(crate) fn build_rows(
         }
     };
     let boundary_rows = nodes.checked_add(stopped.len()).ok_or("generator boundary row count overflow")?;
-    let boundary_bytes = boundary_rows.checked_mul(std::mem::size_of::<Option<Interval>>())
-        .ok_or("generator boundary allocation size overflow")?;
-    work.reserve_memory(boundary_bytes)?;
     let mut rows = JointRows {
         row_start: vec![0],
         column: Vec::new(),
@@ -1431,22 +1455,10 @@ pub(crate) fn build_rows(
     let absorbing = (0..stopped.len()).map(|_| Ok(NodeRow::empty()));
     for row in built.into_iter().chain(absorbing) {
         let (row, status) = match row {
+            Ok(row) if row.truncated => (row, RowStatus::Unbuilt),
             Ok(row) => (row, RowStatus::Built),
             Err(status) => (NodeRow::empty(), status),
         };
-        // Expansion may have exhausted its time budget. Materializing the
-        // completed rows must still enforce memory admission while retaining
-        // the Unbuilt frontier for dependency propagation.
-        let entry_bytes = row.entries.len().checked_mul(std::mem::size_of::<(usize, (f64, f64))>())
-            .ok_or("generator entry allocation size overflow")?;
-        work.reserve_memory(entry_bytes)?;
-        if rows.tilt_response.is_some() {
-            // Two couplings per side on L's pattern, and the placed map.
-            let tilt_bytes = row.entries.len().checked_mul(5)
-                .and_then(|count| count.checked_mul(std::mem::size_of::<(usize, f64)>()))
-                .ok_or("generator tilt allocation size overflow")?;
-            work.reserve_memory(tilt_bytes)?;
-        }
         let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
         entries.sort_unstable_by_key(|(target, _)| *target);
         let mut departure = 0.0;
