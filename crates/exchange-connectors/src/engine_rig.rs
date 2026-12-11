@@ -237,6 +237,7 @@ impl Rig {
         let valid_until_ns = observed_ns.checked_add(valid_ns).ok_or("account validity overflow")?;
         let health = mm_core::engine::AccountHealth {
             observed_ns, valid_until_ns, mark_price, equity, free_margin, position_equity,
+            isolated_account: None,
             reconciled_position: state.ledger.position,
             facts_version: state.health.as_ref().map_or(1, |health| health.facts_version + 1),
             public_valid_until_ns: valid_until_ns,

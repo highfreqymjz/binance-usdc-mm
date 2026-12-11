@@ -167,6 +167,8 @@ fn training_exclusion(
 ) -> Option<String> {
     if unsupported_query {
         Some("historical query lacks a joint observation contract".into())
+    } else if frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::ForcedFill { .. })) {
+        Some("exchange-initiated execution lacks an ordinary order likelihood".into())
     } else if frame.is_funding_cash_batch() {
         Some("settled funding is ledger evidence without a qualified receipt likelihood".into())
     } else if metadata_only {
@@ -1495,6 +1497,7 @@ impl Session {
         });
         let requires_account_refresh = terminal_generation_unknown
             || foreign_contract_event || evidence.unknown || external > 0 || unknown_order
+            || evidence.update.execution.as_deref() == Some("CALCULATED")
             || matches!(
                 event,
                 Some("MARGIN_CALL" | "ACCOUNT_CONFIG_UPDATE")
@@ -1543,6 +1546,14 @@ impl Session {
             )
             .filter_map(forced_close_halt)
             .collect();
+        // CALCULATED can identify a liquidation execution independently
+        // of the shape of its client order ID. It proves a venue event,
+        // not its cash settlement or the account's terminal wealth.
+        if forced.is_empty() && !foreign_contract_event
+            && evidence.update.execution.as_deref() == Some("CALCULATED")
+        {
+            forced.push(LIQUIDATION_EXECUTION_HALT);
+        }
         forced.sort_unstable();
         forced.dedup();
         for reason in forced {

@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 216;
+pub const STATE_VERSION: u32 = 220;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -77,6 +77,38 @@ pub struct Config {
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
 }
+/// Exchange observations in settlement-money atoms at the reconciled cut.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolatedAccountCut {
+    pub wallet: [i128; 2],
+    pub unrealized: [i128; 2],
+    /// Total account equity less the bound symbol's isolated equity.
+    /// Available balance is already part of the remainder, not an addend.
+    pub other_equity: [i128; 2],
+    /// Price atoms of the position-risk response's own marking cut.
+    pub position_mark: [i64; 2],
+}
+
+impl IsolatedAccountCut {
+    pub fn position_equity(&self) -> Result<[i128; 2]> {
+        for bounds in [self.wallet, self.unrealized, self.other_equity] {
+            if bounds[0] > bounds[1] {
+                return Err("invalid isolated account bounds".into());
+            }
+        }
+        if self.wallet[0] < 0 || self.position_mark[0] <= 0
+            || self.position_mark[0] > self.position_mark[1]
+        {
+            return Err("invalid isolated wallet or position mark".into());
+        }
+        Ok([
+            self.wallet[0].checked_add(self.unrealized[0]).ok_or("isolated equity overflow")?,
+            self.wallet[1].checked_add(self.unrealized[1]).ok_or("isolated equity overflow")?,
+        ])
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountHealth {
     pub observed_ns: u64,
@@ -92,6 +124,7 @@ pub struct AccountHealth {
     /// margins the position (cross margin). Left out when None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_equity: Option<i128>,
+    pub isolated_account: Option<IsolatedAccountCut>,
     pub reconciled_position: i64,
     pub facts_version: u64,
     pub public_valid_until_ns: u64,
@@ -2327,6 +2360,16 @@ impl State {
     fn marked(&self, h: &AccountHealth) -> Result<AccountHealth> {
         let mark = self.latest_mark().unwrap_or(h.mark_price);
         let mut updated = h.clone();
+        if let Some(cut) = h.isolated_account {
+            // The isolated PnL belongs to the position-risk response's own
+            // Mark. Take the endpoint giving the largest possible loss.
+            let anchor = cut.position_mark[usize::from(self.ledger.position > 0)];
+            let loss = self.ledger.marked_position(mark)?
+                .checked_sub(self.ledger.marked_position(anchor)?)
+                .ok_or("isolated mark change overflow")?.min(0);
+            updated.position_equity = Some(cut.position_equity()?[0]
+                .checked_add(loss).ok_or("position equity overflow")?);
+        }
         if mark == h.mark_price {
             return Ok(updated);
         }
@@ -2358,10 +2401,12 @@ impl State {
             .checked_add(loss)
             .and_then(|m| m.checked_sub(rise))
             .ok_or("free margin overflow")?;
-        updated.position_equity = h
-            .position_equity
-            .map(|own| own.checked_add(loss).ok_or("position equity overflow"))
-            .transpose()?;
+        if h.isolated_account.is_none() {
+            updated.position_equity = h
+                .position_equity
+                .map(|own| own.checked_add(loss).ok_or("position equity overflow"))
+                .transpose()?;
+        }
         Ok(updated)
     }
     /// The safety interlock's view of the account health at the latest mark.
@@ -6880,7 +6925,7 @@ impl State {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) =>
                 frame.facts.iter().fold((0, 0), |(cash, trades), fact| match fact {
                     crate::input::Fact::Cash { .. } => (cash + 1, trades),
-                    crate::input::Fact::Fill { .. } => (cash, trades + 1),
+                    crate::input::Fact::Fill { .. } | crate::input::Fact::ForcedFill { .. } => (cash, trades + 1),
                     _ => (cash, trades),
                 }),
             _ => (0, 0),
@@ -7069,6 +7114,30 @@ impl State {
                     generation: *generation,
                     trade: trade.clone(),
                 },
+                Fact::ForcedFill { trade } => {
+                    let reason = trade.forced_close_reason.as_ref().ok_or("forced execution lacks its cause")?;
+                    if !matches!(frame.source.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE" | "private/history")
+                        || trade.native_trade_id.is_none()
+                        || trade.execution_ms.is_none_or(|time| time == 0)
+                        || trade.managed_order_id.is_some() || trade.managed_order_generation.is_some()
+                        || self.ledger.lookup_trade(trade.id)?.is_some_and(|prior| prior.managed_order_id.is_some())
+                    {
+                        return Err("invalid authoritative forced execution".into());
+                    }
+                    let delta = self.ledger.trade(trade.clone())?;
+                    self.halted.insert(reason.clone());
+                    self.halted.insert("account_refresh_required".into());
+                    self.position_confirmed = false;
+                    self.health = None;
+                    self.safety.health = None;
+                    self.last_decision = None;
+                    if delta != 0 && self.model.is_some() {
+                        self.apply_scoped(&Event::ModelFault {
+                            reason: "exchange-initiated fill outside the reference execution law".into(),
+                        }, joint_frame)?;
+                    }
+                    continue;
+                }
                 Fact::Receipt(r) => Event::Receipt(r.clone()),
                 Fact::OrderTerminal {
                     order,
@@ -8210,6 +8279,11 @@ impl State {
                     || h.book_sequence == 0
                 {
                     return Err("invalid public/private transport health evidence".into());
+                }
+                if let Some(cut) = h.isolated_account
+                    && h.position_equity != Some(cut.position_equity()?[0])
+                {
+                    return Err("isolated equity disagrees with its account cut".into());
                 }
                 self.safety.tick(h.observed_ns / 1_000_000)?;
                 self.observe_trading_loss(h.mark_price)?;

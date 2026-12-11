@@ -29,6 +29,7 @@ use super::kernel::generator::{JointRows, RowStatus};
 use crate::control::interval::Interval;
 use crate::Result;
 
+pub(crate) mod reward_moments;
 mod reduction;
 
 pub(crate) use reduction::{ReductionOutcome, ReductionRefusal};
@@ -167,7 +168,18 @@ impl PoissonTails {
         if !(mean.is_finite() && mean >= 0.0) {
             return Err("invalid Poisson mean".into());
         }
-        Ok(Self { next: 0, table: std::sync::Arc::new(TailTable::new(mean)?) })
+        Ok(Self { next: 0, table: std::sync::Arc::new(TailTable::new(mean, |_, _| Ok(()))?) })
+    }
+
+    pub(crate) fn admitted(mean: f64, work: &mut dyn SolverWork) -> Result<Self> {
+        if !(mean.is_finite() && mean >= 0.0) {
+            return Err("invalid Poisson mean".into());
+        }
+        let table = TailTable::new(mean, |items, bytes| {
+            work.charge(items)?;
+            work.reserve_memory(bytes)
+        })?;
+        Ok(Self { next: 0, table: std::sync::Arc::new(table) })
     }
 
     /// The tail at the next m (0 on the first call).
@@ -192,7 +204,8 @@ impl PoissonTails {
 }
 
 impl TailTable {
-    fn new(x: f64) -> Result<Self> {
+    fn new(x: f64, mut admit: impl FnMut(usize, usize) -> Result<()>) -> Result<Self> {
+        admit(1, std::mem::size_of::<Self>() + std::mem::size_of::<[f64; 4]>())?;
         if x == 0.0 {
             return Ok(Self {
                 mean: 0.0, left: 0, right: 0, probability: vec![1.0], tails: vec![[0.0; 3]], first: 0,
@@ -221,6 +234,9 @@ impl TailTable {
                 break;
             }
             let next = w * x / (index as f64 + 1.0);
+            // Charge the new sample and leave room for geometric capacity
+            // growth and the old allocation during reallocation.
+            admit(1, 4 * std::mem::size_of::<f64>())?;
             right_weights.try_reserve(1).map_err(|_| "Poisson tail table allocation refused")?;
             right_weights.push(next);
             total += next;
@@ -243,6 +259,7 @@ impl TailTable {
                 break;
             }
             let next = lowest * left as f64 / x;
+            admit(1, 4 * std::mem::size_of::<f64>())?;
             left_weights.try_reserve(1).map_err(|_| "Poisson tail table allocation refused")?;
             left_weights.push(next);
             total += next;
@@ -256,8 +273,9 @@ impl TailTable {
         let normalization = (left_mass_scaled + right_mass_scaled) / w_total;
         // p̂ on [L, R].
         let length = usize::try_from(right - left + 1).map_err(|_| "Poisson tail table size overflow")?;
+        admit(length, length.checked_mul(std::mem::size_of::<f64>()).ok_or("Poisson weights overflow")?)?;
         let mut probability = Vec::new();
-        probability.try_reserve(length).map_err(|_| "Poisson tail table allocation refused")?;
+        probability.try_reserve_exact(length).map_err(|_| "Poisson tail table allocation refused")?;
         for w in left_weights.iter().rev() {
             probability.push(w / w_total);
         }
@@ -267,8 +285,9 @@ impl TailTable {
         // Tails on [L − 1, R] backward (m = L − 1 only when L > 0).
         let first = left.saturating_sub(1);
         let count = usize::try_from(right - first + 1).map_err(|_| "Poisson tail table size overflow")?;
+        admit(count, count.checked_mul(std::mem::size_of::<[f64; 3]>()).ok_or("Poisson tails overflow")?)?;
         let mut tails = Vec::new();
-        tails.try_reserve(count).map_err(|_| "Poisson tail table allocation refused")?;
+        tails.try_reserve_exact(count).map_err(|_| "Poisson tail table allocation refused")?;
         tails.resize(count, [0.0; 3]);
         let (mut s, mut m1, mut m2) = (0.0_f64, 0.0_f64, 0.0_f64);
         for m in (first..right).rev() {
@@ -1393,6 +1412,8 @@ pub(crate) struct Occupancy {
     pub law_error: f64,
     /// Sparse work spent (counted against `limit`).
     pub used: usize,
+    /// Approximate mass absorbed at known omitted transitions.
+    pub escaped_mass: f64,
 }
 
 pub(crate) fn occupancy(
@@ -1404,36 +1425,51 @@ pub(crate) fn occupancy(
     if initial.len() != n || initial.iter().any(|mass| !(mass.is_finite() && *mass >= 0.0)) || !(seconds.is_finite() && seconds >= 0.0) {
         return Err("invalid forward law".into());
     }
-    let built = |i: usize| rows.status[i] == RowStatus::Built;
-    let departure = (0..n).filter(|&i| built(i)).map(|i| -rows.diagonal[i]).fold(0.0_f64, f64::max);
+    // A fully enumerated frontier row still has a known outgoing law.
+    // Keep every omitted transition in an absorbing sink; other unbuilt
+    // rows remain unknown absorbing states for proposal weighting.
+    let frontier = rows.frontier.as_ref().filter(|_| rows.frontier_complete);
+    let frontier_source = frontier.map(|(source, _)| *source);
+    let exit_rate = frontier.map_or(0.0, |(_, marks)| marks.iter().map(|mark| mark.rate).sum());
+    let width = n.checked_add(usize::from(frontier.is_some())).ok_or("forward projection size overflow")?;
+    let built = |i: usize| rows.status[i] == RowStatus::Built || frontier_source == Some(i);
+    let diagonal = |i: usize| rows.diagonal[i] - if frontier_source == Some(i) { exit_rate } else { 0.0 };
+    let departure = (0..n).filter(|&i| built(i)).map(|i| -diagonal(i)).fold(0.0_f64, f64::max);
     if departure == 0.0 || seconds == 0.0 || total == 0.0 {
         return Ok(Occupancy {
             occupancy: initial.iter().map(|mass| mass * seconds).collect(), law: initial.to_vec(), complete: true,
-            occupancy_error: 0.0, law_error: 0.0, used: 0,
+            occupancy_error: 0.0, law_error: 0.0, used: 0, escaped_mass: 0.0,
         });
     }
-    let step = rows.column.len() + 2 * n;
-    reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
+    let step = rows.column.len().saturating_add(width.saturating_mul(2));
+    reserve_solver_items::<f64>(work, width.saturating_mul(4))?;
     let uniform = minimal_safe_rate(departure)?;
     let x = uniform * seconds;
     let tolerance = EPS * seconds * total;
     let mut tails = PoissonTails::new(x)?;
     let mut current = initial.to_vec();
-    let mut next = vec![0.0; n];
-    let mut occupied = vec![0.0; n];
-    let mut law = vec![0.0; n];
+    current.resize(width, 0.0);
+    let mut next = vec![0.0; width];
+    let mut occupied = vec![0.0; width];
+    let mut law = vec![0.0; width];
     let mut used = 0usize;
     let mut k = 0u64;
+    let finish = |mut occupancy: Vec<f64>, mut law: Vec<f64>, complete, occupancy_error, law_error, used| {
+        let escaped_mass = law.get(n).copied().unwrap_or(0.0);
+        law.truncate(n);
+        occupancy.truncate(n);
+        Occupancy { occupancy, law, complete, occupancy_error, law_error, used, escaped_mass }
+    };
     loop {
         let tail = tails.advance()?;
         let (pmf, _) = tails.pmf(k);
-        for i in 0..n {
+        for i in 0..width {
             occupied[i] += tail.survival / uniform * current[i];
             law[i] += pmf * current[i];
         }
         let left = (tail.survival + tail.survival_error) * total;
         if left <= EPS * total {
-            return Ok(Occupancy { occupancy: occupied, law, complete: true, occupancy_error: tail.m1_upper() / uniform * total, law_error: left, used });
+            return Ok(finish(occupied, law, true, tail.m1_upper() / uniform * total, left, used));
         }
         let refused = work.refusals();
         let stop = used.saturating_add(step) > limit || match work.charge(step) {
@@ -1442,7 +1478,7 @@ pub(crate) fn occupancy(
             Err(reason) => return Err(reason),
         };
         if stop {
-            return Ok(Occupancy { occupancy: occupied, law, complete: false, occupancy_error: tail.m1_upper() / uniform * total, law_error: left, used });
+            return Ok(finish(occupied, law, false, tail.m1_upper() / uniform * total, left, used));
         }
         used += step;
         for value in next.iter_mut() {
@@ -1453,10 +1489,13 @@ pub(crate) fn occupancy(
                 next[i] += current[i];
                 continue;
             }
-            next[i] += (1.0 + rows.diagonal[i] / uniform) * current[i];
+            next[i] += (1.0 + diagonal(i) / uniform) * current[i];
             for entry in rows.row_start[i]..rows.row_start[i + 1] {
                 next[rows.column[entry]] += rows.rate[entry] / uniform * current[i];
             }
+        }
+        if let Some(source) = frontier_source {
+            next[n] = current[n] + exit_rate / uniform * current[source];
         }
         let change: f64 = next.iter().zip(&current).map(|(a, b)| (a - b).abs()).sum();
         let ahead = tails.clone().advance()?;
@@ -1472,11 +1511,11 @@ pub(crate) fn occupancy(
             } else {
                 (ahead.m1 / uniform, tail.survival, hold)
             };
-            for i in 0..n {
+            for i in 0..width {
                 occupied[i] += scale * next[i];
                 law[i] += weight * next[i];
             }
-            return Ok(Occupancy { occupancy: occupied, law, complete: true, occupancy_error: error.0, law_error: error.1, used });
+            return Ok(finish(occupied, law, true, error.0, error.1, used));
         }
         std::mem::swap(&mut current, &mut next);
         k += 1;
@@ -1524,12 +1563,22 @@ pub(crate) fn calendar_jump(after: &CenteredValues, node: usize, jump: &Calendar
         {
             return Err("calendar jump successors are not one normalized law".into());
         }
-        if successors.iter().any(|&(row, _)| !after.available.get(row).copied().unwrap_or(false)) {
+        if successors.iter().any(|&(row, weight)| {
+            weight > 0.0 && post.values.get(row) == Some(&f64::NEG_INFINITY)
+        }) {
+            // A positive-probability bankrupt branch makes the expectation
+            // negative infinity, even when other branches remain unknown.
+            values[i] = f64::NEG_INFINITY;
+            continue;
+        }
+        if successors.iter().any(|&(row, weight)| weight > 0.0
+            && !after.available.get(row).copied().unwrap_or(false))
+        {
             continue;
         }
         let mut sum = reward.midpoint();
         let mut magnitude = sum.abs();
-        for &(row, weight) in successors {
+        for &(row, weight) in successors.iter().filter(|(_, weight)| *weight > 0.0) {
             sum += weight * post.values[row];
             magnitude += (weight * post.values[row]).abs();
         }
@@ -2358,11 +2407,11 @@ pub(super) mod tests {
         }
     }
 
-    /// A reward rate inside the fast block: the fast state pays −2/s while
-    /// it lasts (≈ 10⁻⁴ s per visit); the reduction keeps it in ŷ
-    /// (b_red = b_S + L_SF ŷ) and agrees with the unreduced solve.
+    /// §5.0 BBO risk inside the fast block: the fast state pays a running
+    /// risk −2/s while it lasts (≈ 10⁻⁴ s per visit); the reduction keeps it
+    /// in ŷ (b_red = b_S + L_SF ŷ) and agrees with the unreduced solve.
     #[test]
-    fn a_reward_rate_inside_the_fast_block_is_kept() {
+    fn running_risk_inside_the_fast_block_is_kept() {
         let rows = chain(3, &[(0, 1, 1.0), (1, 2, 1e4), (2, 0, 1.0)], &[1.0, -2.0, 0.0]);
         let terminal = [0.0, 0.0, 0.0];
         let seg = segment(&rows, &terminal, &[0.0, 5.0], 1e-2);

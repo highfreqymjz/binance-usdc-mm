@@ -22,9 +22,10 @@
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
-    ModelState, Observable, ReactivePolicy, Representatives, WealthRead,
+    ModelState, Observable, ReactivePolicy, Representatives,
 };
 use super::kernel::joint_fill::{Change, CommandKind, PendingCommand, RequestedOrder};
+use super::value::CalendarJump;
 use crate::Result;
 use crate::joint::control::OrderKey;
 
@@ -93,6 +94,9 @@ impl ReactivePolicy for DisposalPolicy<'_> {
         super::terminal::wealth_is_final(state)
     }
 
+    fn reuse_wealth_domains(&self) -> bool {
+        true
+    }
 
     fn continuation_state(&self, state: ModelState) -> ModelState {
         super::terminal::disposal_continuation(state)
@@ -178,34 +182,18 @@ impl super::reference::SizeRule for VenueSizes<'_> {
 }
 
 /// The switch at T: every ordinary row's canonical state takes the
-/// disposal reaction and is read on the disposal rows of the continuation
-/// state it reaches (interpolated in wealth when the disposal
-/// representation interpolates). A wealth state that has not crossed every
-/// ordinary Funding boundary (`funding_cursor`) cannot enter the disposal
-/// strip: its row has no successor (it is unavailable at the jump).
-/// `add_points` first registers the switched states as the disposal rows'
-/// exposure; `reads` reads their rows once the disposal rows are built.
+/// disposal reaction and lands on the disposal row of the continuation state it
+/// reaches. A wealth state that has not crossed every ordinary Funding
+/// boundary (`funding_cursor`) cannot enter the disposal strip: its row has
+/// no successor (it is unavailable at the jump). `add_points` first
+/// registers the switched states as the disposal rows' exposure;
+/// `successors` reads their rows once the disposal rows are built.
 pub(crate) struct Switch {
-    /// Per ordinary row: the disposal state its reaction reaches, whether
-    /// it is wealth-final (read as its own row), and its actual wealth.
-    points: Vec<Option<SwitchPoint>>,
+    /// Per ordinary row: the disposal state its reaction reaches, if it
+    /// enters the strip.
+    points: Vec<Option<ModelState>>,
     /// Per ordinary row: the switch's immediate log-wealth increment.
     pub reward: Vec<Interval>,
-}
-
-#[derive(Clone, Copy)]
-struct SwitchPoint {
-    state: ModelState,
-    wealth_final: bool,
-    wealth: Interval,
-}
-
-/// One ordinary row's read of the disposal values at the switch, and the
-/// actual wealth a wealth-final continuation is entered at.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SwitchRead {
-    pub read: WealthRead,
-    pub entry: Option<Interval>,
 }
 
 impl Switch {
@@ -213,17 +201,17 @@ impl Switch {
         ordinary: &Representatives, policy: &dyn ReactivePolicy,
         funding_cursor: usize, work: &mut dyn SolverWork,
     ) -> Result<Self> {
-        reserve_solver_items::<(Option<SwitchPoint>, Interval)>(work, ordinary.len())?;
+        reserve_solver_items::<(Option<ModelState>, Interval)>(work, ordinary.len())?;
         let mut points = Vec::with_capacity(ordinary.len());
         let mut reward = Vec::with_capacity(ordinary.len());
         for node in &ordinary.nodes {
             work.charge(1)?;
             let state = node.state;
-            let Some(wealth) = state.wealth.map(|wealth| wealth.interval()) else {
+            if state.wealth.is_none() {
                 points.push(None);
                 reward.push(Interval::point(0.0));
                 continue;
-            };
+            }
             if state.funding_cursor != funding_cursor {
                 points.push(None);
                 reward.push(Interval::point(0.0));
@@ -233,43 +221,46 @@ impl Switch {
             for change in policy.react(&Observable::of(&state))? {
                 next.core.apply_change([0; 2], change)?;
             }
-            let next = next.without_transient();
-            let wealth_final = policy.wealth_is_final(&next.core);
-            points.push(Some(SwitchPoint { state: policy.continuation_state(next), wealth_final, wealth }));
+            points.push(Some(policy.continuation_state(next.without_transient())));
             reward.push(Interval::point(0.0));
         }
         Ok(Self { points, reward })
     }
 
     /// Register the switched states as conditional exposure of the
-    /// disposal rows: a wealth-final continuation as its own row, any other
-    /// on the rows its wealth is read on.
-    pub(crate) fn add_points(&self, disposal: &mut Representatives, work: &mut dyn SolverWork) -> Result<()> {
-        for point in self.points.iter().flatten() {
-            disposal.add_exposure_at(point.state, 1.0, point.wealth_final, work)?;
+    /// disposal rows. With a wealth-independent law, group switched
+    /// points on the same physical state and calendar phase within the
+    /// supplied logarithmic width.
+    pub(crate) fn add_points(
+        &self, disposal: &mut Representatives, log_width: Option<f64>, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        if let Some(log_width) = log_width {
+            let count = self.points.iter().flatten().count();
+            reserve_solver_items::<(ModelState, f64)>(work, count)?;
+            let points: Vec<_> = self.points.iter().flatten().map(|&state| (state, 1.0)).collect();
+            return disposal.add_wealth_exposure(&points, log_width, work);
+        }
+        for state in self.points.iter().flatten() {
+            disposal.add_exposure(*state, 1.0, work)?;
         }
         Ok(())
     }
 
-    /// Per ordinary row: its read of the disposal rows. Rows outside the
-    /// disposal strip have none.
-    pub(crate) fn reads(&self, disposal: &Representatives) -> Result<Vec<Option<SwitchRead>>> {
-        self.points.iter().map(|point| match point {
-            None => Ok(None),
-            Some(point) => match disposal.lookup(&point.state, point.wealth_final) {
-                Some(read) => Ok(Some(SwitchRead { read, entry: point.wealth_final.then_some(point.wealth) })),
+    /// Per ordinary row: its successor law over disposal rows. A wealth
+    /// cell must cover the whole switched interval. Rows outside the
+    /// disposal strip have no successor.
+    pub(crate) fn successors(&self, disposal: &Representatives) -> Result<Vec<Vec<(usize, f64)>>> {
+        self.points.iter().map(|state| match state {
+            None => Ok(Vec::new()),
+            Some(state) => match disposal.index(state).or_else(|| disposal.enclosing_index(state)) {
+                Some(row) => Ok(vec![(row, 1.0)]),
                 None => Err("switched point has no disposal row".into()),
             },
         }).collect()
     }
 
-    /// Per ordinary row: its successor law over disposal rows.
-    pub(crate) fn successors(&self, disposal: &Representatives) -> Result<Vec<Vec<(usize, f64)>>> {
-        Ok(Self::laws(&self.reads(disposal)?))
-    }
-
-    pub(crate) fn laws(reads: &[Option<SwitchRead>]) -> Vec<Vec<(usize, f64)>> {
-        reads.iter().map(|read| read.map_or_else(Vec::new, |read| read.read.targets().collect())).collect()
+    pub(crate) fn jump<'a>(&'a self, successors: &'a [Vec<(usize, f64)>]) -> CalendarJump<'a> {
+        CalendarJump { reward: &self.reward, successors }
     }
 }
 
@@ -295,22 +286,39 @@ pub(crate) fn funding_cash(
 pub(crate) fn funded_calendar_successor(
     state: ModelState, ordinal: usize, cash: Interval,
 ) -> Result<ModelState> {
-    if state.wealth.is_none() || state.funding_cursor != ordinal {
+    if state.wealth.is_none() {
         return Err("Unknown: wealth state is outside this Funding boundary".into());
     }
-    let mut successor = state;
+    let mut successor = calendar_successor(state, ordinal)?;
     successor.advance_wealth(cash)?;
-    successor.funding_cursor = ordinal.checked_add(1).ok_or("Funding cursor overflow")?;
     Ok(successor)
 }
 
+fn calendar_successor(mut state: ModelState, ordinal: usize) -> Result<ModelState> {
+    if state.funding_cursor != ordinal {
+        return Err("Unknown: state is outside this Funding boundary".into());
+    }
+    state.funding_cursor = ordinal.checked_add(1).ok_or("Funding cursor overflow")?;
+    Ok(state)
+}
+
+/// The conditional Funding cash and destination on the same physical mark.
+/// The backward moment jump shifts this row's continuation by this cash.
+pub(crate) fn physical_funding_successor(
+    state: ModelState, contract: &crate::contracts::Contract, rate: Interval, ordinal: usize,
+) -> Result<(ModelState, Interval)> {
+    if state.wealth.is_some() {
+        return Err("physical Funding successor requires a physical state".into());
+    }
+    let cash = funding_cash(&state, contract, rate)?;
+    Ok((calendar_successor(state, ordinal)?, cash))
+}
+
 /// The Funding jump over canonical rows: each row's state receives its
-/// Funding cash; a wealth state moves to the rows its funded successor is
-/// read on (wealth advanced, cursor past `ordinal`; interpolated when the
-/// representation interpolates). A row without wealth or holding inventory
-/// without a Mark, outside this boundary, or whose funded successor is no
-/// row is unavailable (an infinite reward, no successor). The reads are
-/// returned for their interpolation error.
+/// Funding cash; a wealth state moves to the row of its funded successor
+/// (wealth advanced, cursor past `ordinal`). A row without wealth or holding inventory without a
+/// Mark, outside this boundary, or whose funded successor is no row is
+/// unavailable (an infinite reward, no successor).
 #[cfg(test)]
 pub(crate) fn funding_jump(
     states: &[ModelState], contract: &crate::contracts::Contract, rate: Interval,
@@ -319,40 +327,28 @@ pub(crate) fn funding_jump(
     let exact: std::collections::BTreeMap<_, _> = states.iter().enumerate()
         .filter(|(_, state)| state.wealth.is_some())
         .map(|(row, state)| (state.canonical(), row)).collect();
-    let jump = funding_jump_rows(states.iter().copied(), contract, rate, ordinal, |successor| {
-        exact.get(&successor.canonical()).map(|&row| WealthRead {
-            left: row, right: row, weight: 0.0, wealth: successor.wealth.map_or(Interval::point(0.0), |wealth| wealth.interval()),
-            exact: true,
-        })
-    })?;
-    Ok((jump.reward, jump.successors))
-}
-
-/// One Funding jump over a representation's rows.
-pub(crate) struct FundingJump {
-    pub reward: Vec<Interval>,
-    pub successors: Vec<Vec<(usize, f64)>>,
-    pub reads: Vec<Option<WealthRead>>,
+    funding_jump_rows(states.iter().copied(), contract, rate, ordinal, |successor| {
+        exact.get(&successor.canonical()).copied()
+    })
 }
 
 pub(crate) fn funding_jump_for_representatives(
     representatives: &Representatives, contract: &crate::contracts::Contract, rate: Interval,
     ordinal: usize,
-) -> Result<FundingJump> {
+) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
     funding_jump_rows(representatives.nodes.iter().map(|node| node.state), contract, rate, ordinal, |successor| {
-        representatives.lookup(successor, false)
+        representatives.funding_index(successor)
     })
 }
 
 fn funding_jump_rows(
     states: impl ExactSizeIterator<Item = ModelState>, contract: &crate::contracts::Contract,
-    rate: Interval, ordinal: usize, target_read: impl Fn(&ModelState) -> Option<WealthRead>,
-) -> Result<FundingJump> {
-    let mut reward = Vec::with_capacity(states.len());
+    rate: Interval, ordinal: usize, target_row: impl Fn(&ModelState) -> Option<usize>,
+) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
+    let mut rewards = Vec::with_capacity(states.len());
     let mut successors = Vec::with_capacity(states.len());
-    let mut reads = Vec::with_capacity(states.len());
     for state in states {
-        let jumped = (|| -> Result<Option<(Interval, WealthRead)>> {
+        let jumped = (|| -> Result<Option<(Interval, usize)>> {
             let cash = match funding_cash(&state, contract, rate) {
                 Ok(cash) => cash,
                 Err(reason) if reason.starts_with("Unknown") => return Ok(None),
@@ -364,23 +360,21 @@ fn funding_jump_rows(
                 Err(reason) if reason.starts_with("Unknown") => return Ok(None),
                 Err(reason) => return Err(reason),
             };
-            let Some(read) = target_read(&successor) else { return Ok(None) };
-            Ok(Some((super::reward::log_wealth_transition(wealth.interval(), cash)?.1, read)))
+            let Some(target) = target_row(&successor) else { return Ok(None) };
+            Ok(Some((super::reward::log_wealth_transition(wealth.interval(), cash)?.1, target)))
         })()?;
         match jumped {
-            Some((value, read)) => {
-                reward.push(value);
-                successors.push(read.targets().collect());
-                reads.push(Some(read));
+            Some((value, target)) => {
+                rewards.push(value);
+                successors.push(vec![(target, 1.0)]);
             }
             None => {
-                reward.push(Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY });
+                rewards.push(Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY });
                 successors.push(Vec::new());
-                reads.push(None);
             }
         }
     }
-    Ok(FundingJump { reward, successors, reads })
+    Ok((rewards, successors))
 }
 
 #[cfg(test)]
