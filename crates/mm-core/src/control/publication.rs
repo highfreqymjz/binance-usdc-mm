@@ -259,6 +259,9 @@ fn representation_envelope(
 pub(crate) struct PublishedPiece {
     pub start_ns: u64,
     pub end_ns: u64,
+    /// Rows of certified ruin (value −∞, `economic_value::ruin_closure`);
+    /// never available.
+    pub ruin: Vec<bool>,
     pub values: CenteredValues,
     pub interpolation_error: f64,
     /// Span bound of the reward enclosures' effect anywhere in the piece.
@@ -413,6 +416,7 @@ impl PublishedValue {
                 start_ns: piece.start_ns,
                 end_ns: piece.end_ns,
                 available: piece.values.available.clone(),
+                ruin: if piece.ruin.iter().any(|ruin| *ruin) { piece.ruin.clone() } else { Vec::new() },
                 nodes: piece.values.nodes.iter().map(|node| ReleasedNode {
                     seconds: node.seconds,
                     values: node.values.iter().zip(&piece.values.available)
@@ -494,6 +498,10 @@ pub(crate) struct ReleasedPiece {
     pub start_ns: u64,
     pub end_ns: u64,
     pub available: Vec<bool>,
+    /// Rows of certified ruin: a read with positive weight on one is −∞
+    /// (`economic_value::RUIN`), never Unknown and never finite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ruin: Vec<bool>,
     /// Ascending remaining seconds inside the piece, from 0 to its length.
     pub nodes: Vec<ReleasedNode>,
     pub interpolation_error: f64,
@@ -683,6 +691,8 @@ impl ReleasedTable {
                 || ((piece.nodes.last().map_or(0.0, |node| node.seconds) * 1e9).round() as u64) != piece.end_ns - piece.start_ns
                 || !(piece.interpolation_error.is_finite() && piece.interpolation_error >= 0.0)
                 || !(piece.enclosure.is_finite() && piece.enclosure >= 0.0)
+                || !(piece.ruin.is_empty() || piece.ruin.len() == n)
+                || piece.ruin.iter().zip(&piece.available).any(|(ruin, available)| *ruin && *available)
                 || piece.nodes.iter().any(|node| node.values.len() != n || node.values.iter().any(|v| !v.is_finite())
                     || !(node.span_error.is_finite() && node.span_error >= 0.0))
             {
@@ -721,7 +731,7 @@ impl ReleasedTable {
             });
         }
         for piece in &self.pieces {
-            bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes));
+            bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes)).saturating_add(vec_heap(&piece.ruin));
             for node in &piece.nodes {
                 bytes = bytes.saturating_add(vec_heap(&node.values));
             }
@@ -922,6 +932,7 @@ impl ReleasedReader<'_> {
             let exact = self.table.project(state);
             let row = match exact {
                 Some(row) if self.piece.available[row] => row,
+                Some(row) if self.piece.ruin.get(row).copied().unwrap_or(false) => row,
                 _ if allow_enclosure => {
                     let projection = self.project_wealth(state)?
                         .ok_or("Unknown: a decision state lies outside the released wealth domain")?;
@@ -934,6 +945,9 @@ impl ReleasedReader<'_> {
                 Some(row) => row,
                 None => return Err("Unknown: a decision state lies outside the released rows".into()),
             };
+            if self.piece.ruin.get(row).copied().unwrap_or(false) {
+                return Err(format!("{}row {row} reaches certified nonpositive settled terminal wealth", super::economic_value::RUIN));
+            }
             if !self.piece.available[row] {
                 return Err(format!("Unknown: value of row {row} is unavailable"));
             }
@@ -1203,7 +1217,7 @@ fn propagate(
                 let error = interpolation_span_error(rows, &finite, spacing, &values.available)?;
                 debug_assert!(error <= interpolation * (1.0 + 1e-9) || spacing == seconds);
                 let solve_work = remaining.saturating_sub(work.remaining());
-                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, reward, solve_work });
+                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, ruin: Vec::new(), values, interpolation_error: error, enclosure, reward, solve_work });
             }
             terminal = next;
         }
@@ -1283,6 +1297,8 @@ struct Disposal {
     envelope: Vec<Option<Interval>>,
     /// The largest reward widening of its wealth reads.
     wealth_error: f64,
+    /// Rows of certified ruin at its start (`economic_value::ruin_closure`).
+    ruin: Vec<bool>,
 }
 
 /// Admit, once, the funded calendar successor of every wealth row whose
@@ -1372,6 +1388,7 @@ fn disposal_from(
         enclosure: 0.0,
     };
     let mut terms = vec![None; rows.len()];
+    let mut terminal_ruin = vec![false; rows.len()];
     let mut frontier_terminal = Vec::new();
     for (row, node) in representatives.nodes.iter().enumerate() {
         let state = node.state;
@@ -1385,6 +1402,12 @@ fn disposal_from(
         ) {
             Ok(Some(closeout)) => closeout,
             Ok(None) => continue,
+            // Certified nonpositive settled terminal wealth (the covered
+            // disposal of the whole position, fees included): −∞.
+            Err(reason) if reason.contains("certified ruin") && !work.refused_since(refusals) => {
+                terminal_ruin[row] = true;
+                continue;
+            }
             Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refusals) => continue,
             Err(reason) => return Err(reason),
         };
@@ -1426,7 +1449,8 @@ fn disposal_from(
         inputs.contract, representatives.interpolates_wealth().then_some(envelope.as_slice()), budget, None, work,
     )?;
     let wealth_error = rows.wealth_read_error_max();
-    Ok(Disposal { representatives, at_operating_end, reward, envelope, wealth_error })
+    let ruin = super::economic_value::ruin_closure(&rows.row_start, &rows.column, &rows.rate, &terminal_ruin, &at_operating_end.available)?;
+    Ok(Disposal { representatives, at_operating_end, reward, envelope, wealth_error, ruin })
 }
 
 /// The switch jump at T from `ordinary` into the disposal values: the
@@ -1439,6 +1463,9 @@ fn disposal_from(
 struct Switched {
     terminal: Terminal,
     terms: Vec<Option<Interval>>,
+    /// Ordinary rows whose certified switch read puts positive weight on a
+    /// ruined disposal row and every other weight on bounded rows.
+    ruin: Vec<bool>,
 }
 
 fn switch_terminal(
@@ -1476,6 +1503,12 @@ fn switch_terminal(
             None => certified.push(None),
         }
     }
+    let ruin = certified.iter().map(|read| read.as_ref().is_some_and(|read| {
+        let targets: Vec<(usize, f64)> = read.read.targets().filter(|(_, weight)| *weight > 0.0).collect();
+        targets.iter().any(|(target, _)| disposal.ruin.get(*target).copied().unwrap_or(false))
+            && targets.iter().all(|(target, _)| disposal.ruin.get(*target).copied().unwrap_or(false)
+                || disposal.at_operating_end.available.get(*target).copied().unwrap_or(false))
+    })).collect();
     let successors = Switch::laws(&certified);
     let reward: Vec<Interval> = switch.reward.iter().zip(&successors)
         .map(|(reward, targets)| if targets.is_empty() { Interval::point(0.0) } else { *reward }).collect();
@@ -1486,6 +1519,7 @@ fn switch_terminal(
     Ok(Switched {
         terminal: Terminal { values: jumped.values, available: jumped.available, span_error: jumped.span_error, enclosure },
         terms,
+        ruin,
     })
 }
 
@@ -1561,7 +1595,8 @@ fn ordinary_values(
     inputs: &ReleaseInputs<'_>, representatives: Representatives, mut bands: Vec<Band>, disposal: &Disposal,
     tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
-    let Switched { mut terminal, terms: switch_terms } = switch_terminal(inputs, &representatives, disposal, work)?;
+    let Switched { mut terminal, terms: switch_terms, ruin: switch_ruin } = switch_terminal(inputs, &representatives, disposal, work)?;
+    let mut ruin = switch_ruin;
     let envelope = {
         let rows: Vec<&JointRows> = bands.iter().map(|band| &band.rows).collect();
         ordinary_envelope(inputs, &representatives, &rows, &switch_terms, work)?
@@ -1580,7 +1615,14 @@ fn ordinary_values(
             &band.rows, &representatives, terminal, band.start_ns, band.end_ns, inputs.funding, inputs.contract,
             certified, share, Some(interpolation_budget), work,
         )?;
-        pieces.extend(band_pieces);
+        // Ruin carried from the band's end through its positive-rate
+        // transitions (the rows are the same representatives across bands).
+        ruin.resize(band.rows.len(), false);
+        ruin = super::economic_value::ruin_closure(&band.rows.row_start, &band.rows.column, &band.rows.rate, &ruin, &next.available)?;
+        pieces.extend(band_pieces.into_iter().map(|mut piece| {
+            piece.ruin = ruin.clone();
+            piece
+        }));
         terminal = next;
     }
     Ok(Evaluated { representatives, bands, pieces, switch_terms, envelope, weights: std::cell::OnceCell::new() })
@@ -2530,7 +2572,7 @@ mod tests {
         Evaluated {
             representatives,
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
-            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0 }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, ruin: Vec::new(), values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0 }],
             weights: std::cell::OnceCell::new(),
             switch_terms: vec![None; terminal.len()],
             envelope: vec![None; terminal.len()],

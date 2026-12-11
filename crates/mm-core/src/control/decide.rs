@@ -220,6 +220,8 @@ pub(crate) struct Selection {
     /// visited: the plans valued before it keep their B.
     pub search_ended: Option<String>,
     pub coverage: Coverage,
+    /// Keep reached certified ruin; `choice` ranks by own lower bounds.
+    pub baseline_ruin: bool,
 }
 
 /// Heap bytes a retained candidate owns beyond its own size.
@@ -856,11 +858,15 @@ struct Selector {
     selection: Selection,
     baseline: Vec<PlanValue>,
     incumbent: f64,
+    /// The baseline reaches certified ruin (−∞, `economic_value::RUIN`):
+    /// every certified finite candidate is strictly better, and the one of
+    /// the largest certified lower bound is chosen (`finish`).
+    baseline_ruin: bool,
 }
 
 impl Selector {
     fn new() -> Self {
-        Self { selection: Selection::default(), baseline: Vec::new(), incumbent: 0.0 }
+        Self { selection: Selection::default(), baseline: Vec::new(), incumbent: 0.0, baseline_ruin: false }
     }
 
     fn dominated(&self, stages: &[Staged], reader: &super::publication::ReleasedReader<'_>) -> bool {
@@ -926,6 +932,16 @@ impl Selector {
         let baseline = candidate.plan.commands.is_empty();
         let values = match values {
             Ok(values) => values,
+            Err(reason) if reason.starts_with(super::economic_value::RUIN) => {
+                work.recovered();
+                if baseline && self.baseline.is_empty() && !self.baseline_ruin {
+                    self.baseline_ruin = true;
+                    return Ok(false);
+                }
+                // −∞ against a baseline that is not: dominated, excluded.
+                self.omit(candidate, reason, work)?;
+                return Ok(false);
+            }
             Err(reason) if reason.starts_with("Unknown") && !baseline => {
                 // An Unknown plan (its staging or read refused or Unknown) is
                 // omitted and the search goes on: whatever it was refused is
@@ -936,6 +952,28 @@ impl Selector {
             }
             Err(reason) => return Err(reason),
         };
+        if self.baseline_ruin {
+            if baseline {
+                return Err("the baseline is valued twice".into());
+            }
+            // Against −∞ every certified finite value is an advantage; the
+            // plan ranks by its own least certified lower bound over the
+            // support: q − (span + truncation + rounding + 4·EPS·|q|).
+            let own = values.iter()
+                .map(|value| (value.q, value.span_error + value.truncation + value.rounding + 4.0 * EPS * value.q.abs()))
+                .filter(|(q, error)| q.is_finite() && error.is_finite())
+                .fold(None::<(f64, f64)>, |least, (q, error)| match least {
+                    Some((lq, le)) if lq - le <= q - error => Some((lq, le)),
+                    _ => Some((q, error)),
+                });
+            let Some((q, error)) = own.filter(|_| !values.is_empty()) else {
+                self.omit(candidate, "Unknown: numerically unresolved against a ruined baseline".into(), work)?;
+                return Ok(false);
+            };
+            reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
+            self.selection.valued.push(Valued { candidate, advantage: q, error });
+            return Ok(true);
+        }
         let (advantage, error) = if self.baseline.is_empty() {
             if !baseline || values.is_empty() {
                 return Err("the first candidate is not the baseline".into());
@@ -970,8 +1008,20 @@ impl Selector {
     }
 
     fn finish(mut self, search_ended: Option<String>, coverage: Coverage) -> Selection {
-        self.selection.choice = choose(&self.selection.valued);
+        self.selection.choice = if self.baseline_ruin {
+            // B = +∞ for every certified finite plan: the largest lower bound.
+            self.selection.valued.iter().enumerate()
+                .filter(|(_, valued)| valued.bound().is_finite())
+                .fold(None::<(usize, f64)>, |best, (index, valued)| match best {
+                    Some((_, bound)) if bound >= valued.bound() => best,
+                    _ => Some((index, valued.bound())),
+                })
+                .map(|(index, _)| index)
+        } else {
+            choose(&self.selection.valued)
+        };
         self.selection.search_ended = search_ended;
+        self.selection.baseline_ruin = self.baseline_ruin;
         self.selection.coverage = coverage;
         self.selection
     }

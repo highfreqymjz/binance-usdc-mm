@@ -60,6 +60,7 @@
 //! Model+Value release (`engine::State::compatible_release`) of one
 //! immutable state, once.
 pub mod condition;
+pub mod economic_value;
 pub(crate) mod decide;
 pub(crate) mod forecast;
 pub mod execution;

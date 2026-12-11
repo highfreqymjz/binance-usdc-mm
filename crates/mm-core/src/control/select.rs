@@ -698,6 +698,10 @@ pub enum EconomicQualification {
     /// side is valued again from an identifiable entry afterwards (final
     /// design §7: model missing is not no advantage). Risk-reducing only.
     QueueLawMissing,
+    /// Keep reaches certified ruin (value −∞, `economic_value::RUIN`): the
+    /// chosen plan is the certified finite one of the largest lower bound;
+    /// its advantage over −∞ is +∞, so no finite advantage bound is stated.
+    BaselineCertifiedRuin,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -838,6 +842,10 @@ impl Decision {
 
     pub(crate) fn economic_admission_matches(&self, chosen: &Evaluated) -> bool {
         let score = chosen.score;
+        if self.economic_qualification == EconomicQualification::BaselineCertifiedRuin {
+            return score.validate().is_ok() && score.lower.is_finite() && self.advantage.is_none()
+                && self.live_status.is_some_and(|status| status.positive_economic_advantage);
+        }
         // The signed lower endpoint of the full action-difference interval.
         score.validate().is_ok()
             && self.advantage.is_some_and(|bound| {
@@ -1197,6 +1205,9 @@ pub(crate) fn optimize_live_quotes(
                 elapsed_seconds,
             });
         }
+        if selection.baseline_ruin && selection.choice.is_none() {
+            return Err("Unknown: Keep reaches certified ruin and no plan has a certified finite value".into());
+        }
         let positive = selection.choice.is_some();
         // Plans the quote gate, quota or reachable lattice refuse are
         // outside the legal domain: not a gap of the search.
@@ -1211,11 +1222,16 @@ pub(crate) fn optimize_live_quotes(
             let valued = &selection.valued[position];
             decision.choice = Choice::Candidate(position);
             decision.desired_state = Some(working.propose(inputs, &valued.candidate)?);
-            decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
-            decision.advantage = Some(AdvantageBound {
-                lower_bound: valued.advantage - valued.error,
-                upper_bound: valued.advantage + valued.error,
-            });
+            if selection.baseline_ruin {
+                decision.economic_qualification = EconomicQualification::BaselineCertifiedRuin;
+                decision.advantage = None;
+            } else {
+                decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
+                decision.advantage = Some(AdvantageBound {
+                    lower_bound: valued.advantage - valued.error,
+                    upper_bound: valued.advantage + valued.error,
+                });
+            }
         }
         decision.live_status = Some(LiveStatus {
             positive_economic_advantage: positive,
@@ -1598,6 +1614,7 @@ mod tests {
             exposure_ended: None,
             pieces: vec![ReleasedPiece {
                 start_ns: 0, end_ns: END_NS, available: vec![true; n],
+                ruin: Vec::new(),
                 nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0,
                 reward: crate::control::EnclosureTerm { row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 },
                 reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
