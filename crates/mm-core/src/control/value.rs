@@ -1055,29 +1055,38 @@ fn evaluate_columns(
     // contributes only on first exit. Integrating the radius-weighted
     // exit intensity up to exit bounds that expected radius at each time.
     let mut boundary_radius = 0.0_f64;
-    let mut second_boundary_radius = 0.0_f64;
     let mut boundary_intensity = 0.0_f64;
-    let radius = |row: usize| -> Result<f64> {
-        let Some(boundary) = rows.boundary_value[row] else { return Ok(0.0) };
-        let midpoint = Interval::point(boundary.midpoint());
-        Ok(midpoint.sub(Interval::point(boundary.lower))?.upper
-            .max(Interval::point(boundary.upper).sub(midpoint)?.upper))
-    };
+    let mut radii = vec![0.0; n];
     for &row in &sub.index {
-        let row_radius = radius(row)?;
-        second_boundary_radius = second_boundary_radius.max(boundary_radius.min(row_radius));
-        boundary_radius = boundary_radius.max(row_radius);
-        if rows.boundary_value[row].is_some() {
-            continue;
+        if let Some(boundary) = rows.boundary_value[row] {
+            let midpoint = Interval::point(boundary.midpoint());
+            let radius = midpoint.sub(Interval::point(boundary.lower))?.upper
+                .max(Interval::point(boundary.upper).sub(midpoint)?.upper);
+            radii[row] = radius;
+            boundary_radius = boundary_radius.max(radius);
         }
-        let mut intensity = Interval::point(0.0);
-        for edge in rows.row_start[row]..rows.row_start[row + 1] {
-            let target_radius = radius(rows.column[edge])?;
-            if target_radius > 0.0 {
-                intensity = intensity.add(Interval::point(target_radius).scale(rows.rate[edge])?)?;
+    }
+    let mut exit_intensities = Vec::new();
+    if boundary_radius > 0.0 {
+        let bound_work = sub.index.len().saturating_mul(
+            1usize.saturating_add(segment.nodes.len().saturating_mul(checked.columns)),
+        ).saturating_add(sub.column.len());
+        work.charge(bound_work)?;
+        exit_intensities.reserve_exact(sub.index.len());
+        for &row in &sub.index {
+            let mut intensity = Interval::point(0.0);
+            let mut departure = Interval::point(0.0);
+            for edge in rows.row_start[row]..rows.row_start[row + 1] {
+                let rate = rows.rate[edge];
+                departure = departure.add(Interval::point(rate))?;
+                let radius = radii[rows.column[edge]];
+                if radius > 0.0 {
+                    intensity = intensity.add(Interval::point(radius).scale(rate)?)?;
+                }
             }
+            boundary_intensity = boundary_intensity.max(intensity.upper);
+            exit_intensities.push((intensity.upper, departure.upper));
         }
-        boundary_intensity = boundary_intensity.max(intensity.upper);
     }
     let columns = (0..checked.columns).map(|column| {
         let reward: Vec<f64> = sub.index.iter().map(|&i| {
@@ -1097,10 +1106,26 @@ fn evaluate_columns(
     if boundary_radius > 0.0 {
         for column in &mut solved {
             for node in &mut column.nodes {
-                // Starting on a leaf incurs its radius immediately. All
-                // interior states share the smaller time-dependent bound.
-                let interior = (node.seconds * boundary_intensity).next_up().min(boundary_radius);
-                let extra = Interval::point(boundary_radius).add(Interval::point(interior.max(second_boundary_radius)))?;
+                // Before the first jump the exit intensity is that of the
+                // starting row. The chance of any jump by time u is at
+                // most departure*u. After a jump use the global intensity.
+                let seconds = Interval::point(node.seconds);
+                let mut largest = 0.0_f64;
+                let mut second = 0.0_f64;
+                for (&row, &(direct, departure)) in sub.index.iter().zip(&exit_intensities) {
+                    let radius = if rows.boundary_value[row].is_some() {
+                        radii[row]
+                    } else {
+                        let time_after_jump = seconds.scale(departure)?.scale(0.5)?.upper.min(1.0);
+                        let intensity = Interval::point(boundary_intensity)
+                            .scale(time_after_jump)?.add(Interval::point(direct))?;
+                        seconds.mul(intensity)?.upper.min(boundary_radius)
+                            .min(seconds.scale(boundary_intensity)?.upper)
+                    };
+                    second = second.max(largest.min(radius));
+                    largest = largest.max(radius);
+                }
+                let extra = Interval::point(largest).add(Interval::point(second))?;
                 node.span_error = Interval::point(node.span_error).add(extra)?.upper;
             }
         }
