@@ -449,6 +449,12 @@ pub(crate) struct PredictedEvent {
 /// unavailable; it does not stop the other rows.
 pub(crate) trait EventLaw {
     fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()>;
+    /// Reuse a prediction across wealth coordinates only for laws that
+    /// read the physical state alone.
+    fn wealth_independent(&self) -> bool {
+        false
+    }
+
     fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
         None
     }
@@ -1107,14 +1113,22 @@ fn node_row(
     counting: Option<Counting>,
     work: &mut dyn SolverWork,
     events: &mut Vec<PredictedEvent>,
+    predicted_at: &mut Option<ModelState>,
     scratch: &mut crate::control::forecast::TiltScratch,
 ) -> Result<NodeRow> {
     let mut row = NodeRow::empty();
     if counting.is_none() && state.wealth.is_some() && policy.wealth_is_final(&state.core) {
         return Ok(row);
     }
-    events.clear();
-    law.predict(state, events, work)?;
+    let mut physical = *state;
+    physical.wealth = None;
+    let shared = law.wealth_independent();
+    if !shared || *predicted_at != Some(physical) {
+        *predicted_at = None;
+        events.clear();
+        law.predict(if shared { &physical } else { state }, events, work)?;
+        *predicted_at = shared.then_some(physical);
+    }
     if state.wealth.is_none() {
         // Non-wealth fixtures and statistical reads keep their diagnostic
         // running capital time of the state's actual orders.
@@ -1228,12 +1242,13 @@ pub(crate) fn build_rows(
     }
     let mut built: Vec<std::result::Result<NodeRow, RowStatus>> = Vec::new();
     let mut events = Vec::new();
+    let mut predicted_at = None;
     let mut scratch = crate::control::forecast::TiltScratch::default();
     let mut next = 0;
     while next < representatives.nodes.len() {
         let refused = work.refusals();
         let state = representatives.nodes[next].state;
-        match node_row(representatives, next, &state, law, policy, economics, counting, work, &mut events, &mut scratch) {
+        match node_row(representatives, next, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut scratch) {
             Ok(row) => built.push(Ok(row)),
             Err(_) if work.refused_since(refused) => {
                 work.recovered();
