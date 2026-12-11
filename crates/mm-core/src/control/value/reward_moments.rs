@@ -682,3 +682,38 @@ pub(crate) fn required_start_wealth(
     }
     Err("Unknown: cannot certify funded reactions on all physical paths".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The per-successor aggregate gives the same moment step as the marks
+    /// one by one: Σ p_e (c + d_e) and Σ p_e (s + d_e² + 2 d_e c).
+    #[test]
+    fn aggregated_edge_matches_the_marks() {
+        let marks = [(0.7, Interval::point(-2.0)), (1.1, Interval::point(3.0)), (0.2, Interval::point(0.5))];
+        let mut edge = RewardEdge::new(0);
+        for &(rate, change) in &marks {
+            edge.absorb(rate, change, Some(Interval::point(10.0))).unwrap();
+        }
+        let successor = RewardMoments { mean: Interval::point(1.5), second: Interval::point(4.0) };
+        let row = RewardRow { flow: Interval::point(0.0), marks: vec![edge] };
+        let uniform = Interval::point(4.0);
+        let exit = Interval::point(2.0);
+        let step = uniform_step(&row, exit, successor, &[successor], uniform).unwrap();
+        let idle = 1.0 - 2.0 / 4.0;
+        let (mut mean, mut second) = (idle * 1.5, idle * 4.0);
+        for &(rate, change) in &marks {
+            let (p, d) = (rate / 4.0, change.lower);
+            mean += p * (1.5 + d);
+            second += p * (4.0 + d * d + 2.0 * d * 1.5);
+        }
+        assert!(step.mean.contains(mean) && step.mean.width() < 1e-12);
+        assert!(step.second.contains(second) && step.second.width() < 1e-12);
+        assert_eq!(edge.support, Interval::new(-2.0, 3.0).unwrap());
+        assert_eq!(edge.magnitude, 3.0);
+        // Funding floor: max_e(max(c, K) − d_e) with K = 10: 10 − (−2).
+        assert_eq!(edge.capital, Some(12.0));
+        assert_eq!(edge.release, 2.0);
+    }
+}

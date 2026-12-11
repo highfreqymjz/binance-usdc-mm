@@ -1444,6 +1444,52 @@ mod tests {
         assert_eq!(selection.choice, Some(1));
     }
 
+    /// Support classified per inventory: Keep ruined at one inventory and
+    /// finite at the other; a plan finite at both is bounded only by the
+    /// finite inventory; a plan ruined where Keep is finite is excluded;
+    /// a plan ruined where Keep is ruined is Unknown.
+    #[test]
+    fn ruin_is_classified_per_inventory_of_the_support() {
+        let at = |requests: f64, value: f64, row: usize| {
+            let (staged, read) = staged_read(requests, value, row, 0.00001);
+            score(&staged, read).unwrap()
+        };
+        let ruin = || Err(format!("{}test", crate::control::economic_value::RUIN));
+        let mut selector = Selector::new();
+        let mut work = usize::MAX;
+        selector.push(baseline(), vec![ruin(), Ok(at(0.0, 0.0010, 1))], &mut work).unwrap();
+        assert!(!selector.baseline_ruin);
+        assert!(selector.push(joint(vec![bid(9999)]), vec![Ok(at(1.0, 0.5, 2)), Ok(at(1.0, 0.0021, 3))], &mut work).unwrap());
+        assert!(!selector.push(joint(vec![ask(10001)]), vec![Ok(at(1.0, 0.5, 2)), ruin()], &mut work).unwrap());
+        assert!(!selector.push(joint(vec![bid(9998)]), vec![ruin(), Ok(at(1.0, 0.9, 3))], &mut work).unwrap());
+        let selection = selector.finish(None, Coverage::default());
+        assert_eq!(selection.valued.len(), 2);
+        // B from the finite inventory alone: .0021 − .0010 − errors.
+        assert!((selection.valued[1].advantage - 0.0011).abs() < 1e-12);
+        assert_eq!(selection.choice, Some(1));
+        assert!(selection.omitted.iter().any(|(_, reason)| reason.starts_with(crate::control::economic_value::RUIN)));
+        assert!(selection.omitted.iter().any(|(_, reason)| reason.contains("both reach certified ruin")));
+    }
+
+    /// Keep ruined at every inventory: plans rank by their own certified
+    /// lower bound; the baseline itself never wins.
+    #[test]
+    fn a_ruined_keep_everywhere_takes_the_best_certified_finite_plan() {
+        let at = |requests: f64, value: f64, row: usize| {
+            let (staged, read) = staged_read(requests, value, row, 0.00001);
+            score(&staged, read).unwrap()
+        };
+        let ruin = || Err(format!("{}test", crate::control::economic_value::RUIN));
+        let mut selector = Selector::new();
+        let mut work = usize::MAX;
+        assert!(!selector.push(baseline(), vec![ruin()], &mut work).unwrap());
+        selector.push(joint(vec![bid(9999)]), vec![Ok(at(1.0, -0.2, 2))], &mut work).unwrap();
+        selector.push(joint(vec![ask(10001)]), vec![Ok(at(1.0, -0.1, 3))], &mut work).unwrap();
+        let selection = selector.finish(None, Coverage::default());
+        assert!(selection.baseline_ruin);
+        assert_eq!(selection.choice, Some(2));
+    }
+
     /// A test size rule: the venue minimum grows to 2 lots at prices ≥ 102
     /// and the mandate admits 3 Post lots per side.
     struct Sizes;

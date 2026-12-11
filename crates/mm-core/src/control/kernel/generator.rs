@@ -2015,6 +2015,21 @@ impl JointRows {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The aggregated reward rows are part of the generator's heap.
+    #[test]
+    fn reward_aggregates_are_counted_in_heap_bytes() {
+        use crate::control::value::reward_moments::{RewardEdge, RewardRow};
+        let mut rows = JointRows::from_csr(vec![0, 1, 1], vec![1], vec![1.0], vec![Interval::point(0.0); 2]).unwrap();
+        let before = rows.heap_bytes();
+        let mut edge = RewardEdge::new(1);
+        edge.absorb(1.0, Interval::point(2.0), None).unwrap();
+        let marks = vec![edge; 8];
+        let edges = crate::control::inventory::vec_heap(&marks);
+        rows.reward_rows = Some(vec![RewardRow { flow: Interval::point(0.0), marks }, RewardRow { flow: Interval::point(0.0), marks: Vec::new() }]);
+        let table = crate::control::inventory::vec_heap(rows.reward_rows.as_ref().unwrap());
+        assert_eq!(rows.heap_bytes(), before + table + edges);
+    }
     use joint_fill::tests::test_contract;
 
     pub(crate) fn base() -> ModelState {

@@ -2644,6 +2644,43 @@ fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn So
 mod tests {
     use super::*;
 
+    fn one_row_moments(support: Interval, required: f64) -> ReleasedMoments {
+        use super::super::value::reward_moments::{PoissonMomentError, RewardMoments};
+        let moments = RewardMoments { mean: Interval::point(1.0), second: Interval::point(4.0) };
+        ReleasedMoments {
+            rows: vec![Some(0)], support: vec![support], support_hull: support, required_wealth: vec![required],
+            timing_path_cash: Interval::point(0.0), timing_mean_cash: Interval::point(0.0),
+            departure: 1.0, flow: 0.0,
+            nodes: vec![
+                MomentNode { seconds: 0.0, at: Interval::point(0.0), moments: vec![moments], poisson: PoissonMomentError::default() },
+                MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: vec![moments], poisson: PoissonMomentError::default() },
+            ],
+        }
+    }
+
+    /// A moment read classifies by the whole-path support at its own
+    /// wealth: finite log interval, certified ruin when every path ends at
+    /// nonpositive wealth, Unknown when the support reaches zero or the
+    /// funded-reaction floor is not met.
+    #[test]
+    fn moment_reads_classify_at_their_own_wealth() {
+        let moments = one_row_moments(Interval::new(-5.0, 6.0).unwrap(), 20.0);
+        moments.validate(1).unwrap();
+        // At a node: E log(1 + C/100) with E C = 1, E C² = 4 is near
+        // 0.0098, enclosed tightly by the Taylor remainder.
+        let MomentRead::Value(at_node) = moments.read(0, Interval::point(100.0), 1.0).unwrap() else { panic!() };
+        assert!(at_node.contains(0.0098) && at_node.width() < 0.001, "{at_node:?}");
+        // Between nodes the slope bound at this wealth widens it, and the
+        // read still contains the node value.
+        let MomentRead::Value(between) = moments.read(0, Interval::point(100.0), 0.5).unwrap() else { panic!() };
+        assert!(between.contains(0.0098) && between.width() > at_node.width());
+        assert!(matches!(moments.read(0, Interval::point(4.0), 0.5).unwrap(), MomentRead::Unknown(_)));
+        assert!(matches!(moments.read(0, Interval::point(-7.0), 0.5).unwrap(), MomentRead::Ruin));
+        let unfunded = one_row_moments(Interval::new(-5.0, 6.0).unwrap(), 200.0);
+        assert!(matches!(unfunded.read(0, Interval::point(100.0), 0.5).unwrap(), MomentRead::Unknown(_)));
+        assert!(moments.heap_bytes() > 0);
+    }
+
 
     use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
