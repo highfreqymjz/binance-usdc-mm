@@ -25,7 +25,6 @@ pub struct FundingPager {
     pub symbol: String,
     pub since_ms: u64,
     pub before_ms: u64,
-    pub maximum_pages: usize,
     pub pages: usize,
     pub complete: bool,
     pub evidence_hashes: Vec<String>,
@@ -45,17 +44,15 @@ impl FundingPager {
         symbol: String,
         since_ms: u64,
         before_ms: u64,
-        maximum_pages: usize,
     ) -> Result<Self> {
         crate::validate_symbol(&symbol)?;
-        if since_ms > before_ms || maximum_pages == 0 {
+        if since_ms > before_ms {
             return Err("invalid funding history interval".into());
         }
         Ok(Self {
             symbol,
             since_ms,
             before_ms,
-            maximum_pages,
             pages: 0,
             complete: false,
             evidence_hashes: vec![],
@@ -81,8 +78,8 @@ impl FundingPager {
     }
 
     pub fn request(&self) -> Result<WireRequest> {
-        if self.complete || self.pages >= self.maximum_pages {
-            return Err("funding history complete or page budget exhausted".into());
+        if self.complete {
+            return Err("funding history complete".into());
         }
         let mut parameters = BTreeMap::new();
         parameters.insert("symbol".into(), self.symbol.clone());
@@ -238,7 +235,6 @@ pub struct Pager {
     pub kind: Kind,
     pub since_ms: u64,
     pub before_ms: u64,
-    pub maximum_pages: usize,
     pub pages: usize,
     pub complete: bool,
     pub evidence_hashes: Vec<String>,
@@ -254,10 +250,9 @@ impl Pager {
         kind: Kind,
         since_ms: u64,
         before_ms: u64,
-        maximum_pages: usize,
     ) -> Result<Self> {
         binding.validate()?;
-        if since_ms >= before_ms || maximum_pages == 0 {
+        if since_ms >= before_ms {
             return Err("invalid bounded history interval".into());
         }
         // Binance userTrades supports at most seven days per time-range query.
@@ -269,7 +264,6 @@ impl Pager {
             kind,
             since_ms,
             before_ms,
-            maximum_pages,
             pages: 0,
             complete: false,
             evidence_hashes: vec![],
@@ -279,8 +273,8 @@ impl Pager {
         })
     }
     pub fn request(&self) -> Result<WireRequest> {
-        if self.complete || self.pages >= self.maximum_pages {
-            return Err("history complete or page budget exhausted".into());
+        if self.complete {
+            return Err("history complete".into());
         }
         let mut p = BTreeMap::new();
         let path = match self.kind {
@@ -468,7 +462,7 @@ mod funding_tests {
 
     #[test]
     fn funding_pager_uses_bounded_inclusive_query_and_completes_short_page() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200).unwrap();
         let request = pager.request().unwrap();
         assert_eq!(request.path, "/fapi/v1/fundingRate");
         assert_eq!(request.parameters["startTime"], "100");
@@ -487,7 +481,7 @@ mod funding_tests {
 
     #[test]
     fn funding_pager_overlaps_the_boundary_and_deduplicates_by_rate_identity() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 1200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 1200).unwrap();
         let first_page = serde_json::Value::Array(
             (100..1100)
                 .map(|funding_time| {
@@ -518,7 +512,7 @@ mod funding_tests {
 
     #[test]
     fn funding_pager_rejects_conflicting_identity_without_advancing() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200).unwrap();
         pager
             .accept(&response(
                 r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"Regular"}]"#,
@@ -533,7 +527,7 @@ mod funding_tests {
 
     #[test]
     fn funding_pager_rejects_unknown_rate_type_without_advancing() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200).unwrap();
         let unknown_type = response(
             r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"NORMAL"}]"#,
         );
@@ -544,7 +538,7 @@ mod funding_tests {
 
     #[test]
     fn funding_rate_type_is_part_of_the_identity_at_the_same_settlement_time() {
-        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200, 2).unwrap();
+        let mut pager = FundingPager::new("BTCUSDC".into(), 100, 200).unwrap();
         let rows = pager
             .accept(&response(
                 r#"[{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"0.0001","markPrice":"50000.0","rateType":"Regular"},{"symbol":"BTCUSDC","fundingTime":100,"fundingRate":"-0.0002","markPrice":"50000.0","rateType":"Special"}]"#,

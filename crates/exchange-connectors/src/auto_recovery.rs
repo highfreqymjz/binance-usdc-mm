@@ -59,8 +59,10 @@ pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u6
 pub struct Policy {
     /// First event included in the configured initial cash/position boundary.
     pub inception_ms: u64,
-    pub maximum_pages: usize,
-    /// Period of light refreshes that renew account health.
+    /// Period of light refreshes that renew account health: derived
+    /// (`daemon::derive_recovery_cadence`), the longest that still renews
+    /// health before it expires; never configured.
+    #[serde(skip)]
     pub refresh_ms: u64,
     pub health_ttl_ms: u64,
     pub maximum_cycle_ms: u64,
@@ -80,19 +82,28 @@ pub struct Policy {
 #[serde(deny_unknown_fields)]
 pub struct LightPolicy {
     /// A full reconciliation is due this long after the last clean one
-    /// completed. Light refreshes keep renewing health while the due one
-    /// is attempted (and retried after a transport or time-bound failure),
-    /// up to `full_valid_ms`.
+    /// completed: derived, `full_valid_ms − health_ttl_ms`, the latest that
+    /// lets the last light refresh before it grant its whole health.
+    /// Account events, light-refresh differences and failed cycles start
+    /// one earlier (event-driven); light refreshes keep renewing health
+    /// while it is attempted, up to `full_valid_ms`.
+    #[serde(skip)]
     pub full_refresh_ms: u64,
     /// Full cycles start at most once per this period, whatever triggers
-    /// them (schedule, account event, a light refresh's difference, a
-    /// failed cycle): the request budget is sized on it.
+    /// them: derived, the shortest period whose load with the light
+    /// refreshes, commission reads and deadman renewals leaves every
+    /// request dimension its standing reserve
+    /// (`daemon::derive_recovery_cadence`).
+    #[serde(skip)]
     pub full_spacing_ms: u64,
     /// The longest age of the last clean full reconciliation at which
     /// health is still granted; a light refresh's health never outlasts it.
     pub full_valid_ms: u64,
-    /// Binance with a bound fee schedule: a full reconciliation reads the
-    /// account's commission rate only when the last read is this old.
+    /// Binance with a bound fee schedule: the account's commission rate is
+    /// re-read when the last read is this old: derived, the full
+    /// reconciliation's own evidence validity (`full_valid_ms`), the
+    /// periodic fee check the closeout contract keeps.
+    #[serde(skip)]
     pub commission_refresh_ms: u64,
 }
 /// The longest `LightPolicy::full_valid_ms`: account history, fees and
@@ -107,8 +118,7 @@ pub const MAXIMUM_FULL_VALID_MS: u64 = 15 * 60_000;
 pub const MAXIMUM_COMMISSION_REFRESH_MS: u64 = 24 * 3_600_000;
 impl Policy {
     pub fn validate(&self) -> Result<()> {
-        if self.maximum_pages == 0
-            || self.refresh_ms == 0
+        if self.refresh_ms == 0
             || self.health_ttl_ms <= self.refresh_ms
             || self.maximum_cycle_ms == 0
         {
@@ -873,7 +883,6 @@ impl Recovery {
                         binding.contract.identity.instrument.clone(),
                         since,
                         self.end_ms,
-                        self.policy.maximum_pages,
                     )?);
                 }
                 let mut queries = vec![];
@@ -1149,24 +1158,16 @@ impl Recovery {
                         kind,
                         since,
                         before,
-                        self.policy.maximum_pages,
                     )?);
                     self.pager_slots.push(slot);
                 }
                 let mut index = 0;
                 while index < self.pagers.len() {
                     let slot = self.pager_slots[index];
+                    // Read to the end: every page is admitted through the
+                    // request budget and the cycle is bounded by
+                    // `maximum_cycle_ms`, never by a configured page count.
                     let pager = &mut self.pagers[index];
-                    if !pager.complete && pager.pages >= pager.maximum_pages {
-                        // Read to the page budget, not to the end: the kernel
-                        // is told this kind is not complete and does not
-                        // reconcile.
-                        self.incomplete.insert(kind_name(pager.kind));
-                        self.history_hashes.insert(slot, vec![]);
-                        self.pagers.remove(index);
-                        self.pager_slots.remove(index);
-                        continue;
-                    }
                     if refused.is_some() {
                         index += 1;
                         continue;
@@ -1197,7 +1198,7 @@ impl Recovery {
                     index += 1;
                 }
                 if let Some(pager) = self.funding_pager.as_mut()
-                    && !pager.complete && pager.pages < pager.maximum_pages
+                    && !pager.complete
                     && refused.is_none()
                 {
                     match io.funding_page(engine, binding, pager) {
@@ -1215,7 +1216,7 @@ impl Recovery {
                 let shards = self.plan.as_ref().map_or(0, VecDeque::len);
                 if !self.open_orders_read || self.history_hashes.len() < shards
                     || self.funding_pager.as_ref().is_some_and(|pager| {
-                        !pager.complete && pager.pages < pager.maximum_pages
+                        !pager.complete
                     })
                 {
                     return Ok(());

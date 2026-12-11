@@ -518,7 +518,7 @@ impl Rig {
     pub(crate) fn funding_history(
         &mut self, since_ms: u64, before_ms: u64, rows: &[(u64, &str, &str)], receive_ns: u64,
     ) -> RigResult<u64> {
-        let mut pager = crate::binance_history::FundingPager::new(SYMBOL.into(), since_ms, before_ms, 1)?;
+        let mut pager = crate::binance_history::FundingPager::new(SYMBOL.into(), since_ms, before_ms)?;
         let body = serde_json::to_vec(&rows.iter().map(|&(time, rate, mark)| json!({
             "symbol": SYMBOL, "fundingTime": time, "fundingRate": rate, "markPrice": mark, "rateType": "Regular",
         })).collect::<Vec<_>>())?;

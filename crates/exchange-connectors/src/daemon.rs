@@ -592,6 +592,62 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   Binance USD-M request-weight pool the same reserve (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
+/// The recovery cadence, derived from the configured health and cycle
+/// bounds, the network timing and the request budget (closeout contract
+/// §3.6: reconciliation is event-driven, its periodic floor follows its
+/// evidence validity, never a configured period):
+///
+/// - light refreshes: `refresh_ms`, the longest period for which a deadman
+///   renewal admitted late in it still completes within health
+///   (`health_ttl_ms − 2 × maximum_cycle_ms − ping − 2 × admission − 1`,
+///   the timing rule of `validate_execution_timing`);
+/// - full cycles due `full_valid_ms − health_ttl_ms` after the last clean
+///   one (the last light refresh before it grants its whole health);
+/// - the commission rate re-read at the full evidence validity;
+/// - full cycles spaced by the shortest period whose load passes every
+///   request-budget check: the load falls as the spacing grows, so the
+///   shortest passing spacing is found by bisection.
+pub fn derive_recovery_cadence(config: &mut ConfigFile) -> Result<()> {
+    let ping = config.ping_interval_ms;
+    let admission = config.execution.maximum_admission_ms;
+    let recovery = &mut config.execution.recovery;
+    let slack = recovery.maximum_cycle_ms.checked_mul(2)
+        .and_then(|cycles| cycles.checked_add(ping))
+        .and_then(|used| used.checked_add(admission.checked_mul(2)?))
+        .and_then(|used| used.checked_add(1))
+        .ok_or("recovery timing overflow")?;
+    recovery.refresh_ms = recovery.health_ttl_ms.checked_sub(slack).filter(|refresh| *refresh > 0)
+        .ok_or_else(|| format!(
+            "execution.recovery.health_ttl_ms ({}) leaves no light refresh period after \
+             2 × maximum_cycle_ms ({}) + ping ({ping}) + 2 × maximum_admission_ms ({admission})",
+            recovery.health_ttl_ms, recovery.maximum_cycle_ms))?;
+    let light = &mut recovery.light;
+    light.full_refresh_ms = light.full_valid_ms.checked_sub(recovery.health_ttl_ms)
+        .filter(|due| *due > 0)
+        .ok_or("execution.recovery.light.full_valid_ms must exceed recovery.health_ttl_ms")?;
+    light.commission_refresh_ms = light.full_valid_ms;
+    let lower = recovery.refresh_ms.max(recovery.maximum_cycle_ms).saturating_add(1);
+    let upper = light.full_refresh_ms;
+    let fits = |config: &ConfigFile, spacing: u64| -> Result<()> {
+        let mut trial = config.clone();
+        trial.execution.recovery.light.full_spacing_ms = spacing;
+        trial.execution.recovery.validate()?;
+        validate_execution_timing(&trial, &trial.execution)
+    };
+    if lower > upper {
+        return Err(format!(
+            "execution.recovery: full cycles cannot be spaced above the light refresh and \
+             cycle bounds ({lower} ms) and below their due time ({upper} ms)"));
+    }
+    fits(config, upper)?;
+    let (mut low, mut high) = (lower, upper);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if fits(config, middle).is_ok() { high = middle } else { low = middle + 1 }
+    }
+    config.execution.recovery.light.full_spacing_ms = high;
+    Ok(())
+}
 pub fn validate_execution_timing(
     config: &ConfigFile,
     execution: &crate::driver::Config,
@@ -3186,7 +3242,8 @@ pub fn load_approved(
 }
 
 fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
-    let config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let mut config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    derive_recovery_cadence(&mut config)?;
     if let Some(policy) = &config.model_lifecycle {
         policy.validate()?;
     }

@@ -497,10 +497,10 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
         "execution": {"owner": "live-" + os.path.basename(directory), "clock_epoch": policy["deployment"],
                       "lease_ms": 6_000, "maximum_admission_ms": 350,
                       "recovery": {"inception_ms": inception,
-                                   "maximum_pages": 32, "refresh_ms": 2_000, "health_ttl_ms": 5_000,
-                                   "maximum_cycle_ms": 950, "light": {"full_refresh_ms": 120_000,
-                                       "full_spacing_ms": 60_000, "full_valid_ms": 900_000,
-                                       "commission_refresh_ms": 300_000}}},
+                                   # Refresh, full-cycle due and spacing and the commission
+                                   # re-read are derived at load (daemon::derive_recovery_cadence).
+                                   "health_ttl_ms": 5_000,
+                                   "maximum_cycle_ms": 950, "light": {"full_valid_ms": 900_000}}},
     }
 
 
