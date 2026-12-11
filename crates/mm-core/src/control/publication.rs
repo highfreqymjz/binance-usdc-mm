@@ -1601,6 +1601,7 @@ fn weights<'a>(inputs: &ReleaseInputs<'_>, evaluated: &'a Evaluated, band: usize
 struct Integrated {
     q: f64,
     rounding: f64,
+    span_error: f64,
     truncation: f64,
     weights: BTreeMap<usize, f64>,
     total: f64,
@@ -1614,6 +1615,7 @@ impl Integrated {
         self.q += weight * value.q;
         self.magnitude += (weight * value.q).abs();
         self.rounding += weight * value.rounding;
+        self.span_error += weight * value.span_error;
         self.truncation += weight * value.truncation;
         for &(row, mass) in &value.weights {
             *self.weights.entry(row).or_insert(0.0) += weight * mass;
@@ -1627,7 +1629,7 @@ impl Integrated {
         (self.total > 0.0).then(|| super::decide::PlanValue {
             q: self.q / self.total,
             weights: self.weights.iter().map(|(&row, &mass)| (row, mass / self.total)).collect(),
-            span_error,
+            span_error: span_error + self.span_error / self.total,
             truncation: self.truncation / self.total,
             // The mixture's own rounding: Σ weight·Q over `seen` hidden
             // states and the division by the total.
