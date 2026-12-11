@@ -618,6 +618,7 @@ pub(crate) struct Representatives {
     pub nodes: Vec<Node>,
     by_physical: BTreeMap<PhysicalState, BTreeMap<ValueCoordinate, usize>>,
     anchors: Vec<OrderKey>,
+    pub(crate) reuse_funding_domains: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -658,6 +659,12 @@ impl Representatives {
             .filter(|(domain, _)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
             .min_by(|(a, _), (b, _)| a.width().total_cmp(&b.width()))
             .map(|(_, row)| row)
+    }
+
+    pub(crate) fn funding_index(&self, state: &ModelState) -> Option<usize> {
+        self.index(state).or_else(|| {
+            if self.reuse_funding_domains { self.enclosing_index(state) } else { None }
+        })
     }
 
     /// The row of `state`, a new one when it is none yet, admitted against

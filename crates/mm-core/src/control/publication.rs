@@ -46,7 +46,9 @@ use super::kernel::generator::{
 };
 use super::kernel::joint_fill::Change;
 use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, for_each_candidate, materialize};
-use super::release::{DisposalPolicy, Switch, funding_jump};
+use super::release::{DisposalPolicy, Switch, funding_jump_for_representatives};
+#[cfg(test)]
+use super::release::funding_jump;
 use super::value::{
     CalendarJump, CenteredValues, NodeValue, Segment, calendar_jump, improvement_residual,
     interpolation_span_error,
@@ -900,6 +902,7 @@ pub struct EnclosureSource {
 }
 
 /// The canonical state of every row.
+#[cfg(test)]
 fn states(representatives: &Representatives) -> Vec<ModelState> {
     representatives.nodes.iter().map(|node| node.state).collect()
 }
@@ -962,7 +965,6 @@ fn propagate(
         .filter(|(_, settlement)| settlement.at_ns > start_ns && settlement.at_ns <= end_ns).collect();
     boundaries.sort_by_key(|(ordinal, settlement)| std::cmp::Reverse((settlement.at_ns, *ordinal)));
     let total_seconds = (end_ns - start_ns) as f64 / 1e9;
-    let rows_states = states(representatives);
     let interval_rows = rows;
     let mid = midpoint(rows);
     let rows = &mid;
@@ -987,11 +989,12 @@ fn propagate(
             // boundary changes only the calendar cursor.
             let zero_rate = settlement.rate.lower == 0.0 && settlement.rate.upper == 0.0;
             let moving_wealth = settlement.window_ns != 0 && !zero_rate
-                && rows_states.iter().any(|state| {
+                && representatives.nodes.iter().any(|node| {
+                    let state = node.state;
                     state.wealth.is_some() && state.funding_cursor == ordinal && state.core.inventory != 0
                 });
             let transition_rate = settlement.rate;
-            let (support, mut successors) = funding_jump(&rows_states, contract, transition_rate, ordinal)?;
+            let (support, mut successors) = funding_jump_for_representatives(representatives, contract, transition_rate, ordinal)?;
             let reward = support.clone();
             let wealth_timing = if moving_wealth {
                 let earliest = settlement.at_ns.checked_sub(settlement.window_ns)
@@ -1169,7 +1172,9 @@ fn admit_funding_successors(
             Err(reason) if reason.starts_with("Unknown") => continue,
             Err(reason) => return Err(reason),
         };
-        representatives.admit(&successor, work)?;
+        if representatives.funding_index(&successor).is_none() {
+            representatives.admit(&successor, work)?;
+        }
     }
     Ok(())
 }
@@ -1189,6 +1194,7 @@ fn operating_cutoff_switch(
 fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
     let switch = operating_cutoff_switch(inputs, ordinary, work)?;
     let mut representatives = Representatives::default();
+    representatives.reuse_funding_domains = inputs.law.wealth_independent();
     switch.add_points(&mut representatives, inputs.law.wealth_independent().then_some(budget), work)?;
     let mut rows = loop {
         let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
@@ -1525,7 +1531,6 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
     let mut cap: usize = evaluated.pieces.iter().map(|piece| piece.solve_work).fold(0usize, usize::saturating_add);
     // The cached occupancy of every band, the law and its jump buffer.
     reserve_solver_items::<f64>(work, evaluated.bands.len().saturating_add(3).saturating_mul(n))?;
-    let rows_states = states(&evaluated.representatives);
     // L1 error of the law carried into the next piece (probability).
     let mut carried = 0.0_f64;
     for (index, range) in evaluated.bands.iter().enumerate() {
@@ -1557,7 +1562,7 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
             }
             if let Some((ordinal, settlement)) = settlement {
                 let transition_rate = settlement.rate;
-                let (_, successors) = funding_jump(&rows_states, inputs.contract, transition_rate, ordinal)?;
+                let (_, successors) = funding_jump_for_representatives(&evaluated.representatives, inputs.contract, transition_rate, ordinal)?;
                 let mut moved = vec![0.0; n];
                 for (row, mass) in law.iter().enumerate() {
                     match successors.get(row).filter(|list| !list.is_empty()) {
@@ -1985,6 +1990,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
     let (disposal_budget, tail_budget, interpolation_budget) = (inputs.budget / 4.0, inputs.budget / 4.0, inputs.budget / 2.0);
     let mut representatives = Representatives::default();
+    representatives.reuse_funding_domains = inputs.law.wealth_independent();
     if inputs.law.wealth_independent() {
         representatives.add_wealth_exposure(inputs.exposure, interpolation_budget, work)?;
     } else {
