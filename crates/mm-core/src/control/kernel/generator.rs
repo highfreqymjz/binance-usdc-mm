@@ -1067,7 +1067,9 @@ struct Successor {
 
 #[derive(Clone)]
 struct PhysicalSuccessor {
-    successor: Successor,
+    state: PhysicalState,
+    reward: ValueVector,
+    x_increment: f64,
     reaction_capital: Option<Result<ReactionCapital>>,
 }
 
@@ -1180,11 +1182,10 @@ fn physical_successor(
         _ => [None; 2],
     };
     let next = canonical_generations(next, &identity_anchors(counting));
-    let mut state = ModelState::normalized_counts(next, phase, counts);
-    state.funding_cursor = from.funding_cursor;
+    let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
     let reaction_capital = (opens_order && from.wealth.is_some())
         .then(|| reaction_capital(&state.core, economics));
-    Ok(PhysicalSuccessor { successor: Successor { state, reward, x_increment }, reaction_capital })
+    Ok(PhysicalSuccessor { state, reward, x_increment, reaction_capital })
 }
 
 fn apply_mark(
@@ -1200,18 +1201,19 @@ fn apply_mark(
 
 fn value_successor(
     from: &ModelState,
-    PhysicalSuccessor { mut successor, reaction_capital }: PhysicalSuccessor,
+    PhysicalSuccessor { state: physical, reward, x_increment, reaction_capital }: PhysicalSuccessor,
 ) -> Result<Successor> {
-    successor.state.funding_cursor = from.funding_cursor;
-    successor.state.wealth = from.wealth;
-    successor.state.advance_wealth(successor.reward.profit)?;
-    if let (Some(wealth), Some(capital)) = (successor.state.wealth, reaction_capital) {
+    let mut state = ModelState {
+        core: physical.core, phase: physical.phase, wealth: from.wealth, funding_cursor: from.funding_cursor,
+    };
+    state.advance_wealth(reward.profit)?;
+    if let (Some(wealth), Some(capital)) = (state.wealth, reaction_capital) {
         let capital = capital?;
         if capital.required.upper > wealth.interval().sub(capital.basis)?.lower {
             return Err("Unknown: modeled margin and order fees exceed certified reaction equity".into());
         }
     }
-    Ok(successor)
+    Ok(Successor { state, reward, x_increment })
 }
 
 /// Compute the wealth-independent terms of the closing capital constraint.
@@ -1444,7 +1446,7 @@ fn node_row(
                 physical_successor(state, mark, policy, economics, counting)?
             };
             if let Some(wealth) = state.wealth
-                && wealth.interval().add(physical.successor.reward.profit)?.upper <= 0.0
+                && wealth.interval().add(physical.reward.profit)?.upper <= 0.0
             {
                 let mut ruined = NodeRow::empty();
                 ruined.ruin = true;
