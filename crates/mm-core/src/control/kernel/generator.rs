@@ -1317,6 +1317,9 @@ pub(crate) struct WealthReads {
     /// The reads' interpolation error has been added to the rewards
     /// (`JointRows::certify_wealth_reads`).
     pub certified: bool,
+    /// The largest per-row reward widening those reads added (a rate),
+    /// for the release's error allocation (`publication::refine`).
+    pub max_error: f64,
 }
 
 /// One truncated row's boundary: every mark of the row whose destination
@@ -2227,6 +2230,7 @@ impl JointRows {
             }
             widen.push(certified.then_some(error.upper));
         }
+        let max_widen = widen.iter().flatten().copied().fold(0.0_f64, f64::max);
         for (row, widen) in widen.into_iter().enumerate() {
             match widen {
                 Some(width) if width > 0.0 => {
@@ -2239,10 +2243,18 @@ impl JointRows {
                 None => {}
             }
         }
+        let max_error = max_widen;
         if let Some(reads) = &mut self.wealth_reads {
             reads.certified = true;
+            reads.max_error = max_error;
         }
         Ok(())
+    }
+
+    /// The largest reward widening of the rows' wealth reads (0 without
+    /// interpolation or before certification).
+    pub(crate) fn wealth_read_error_max(&self) -> f64 {
+        self.wealth_reads.as_ref().map_or(0.0, |reads| reads.max_error)
     }
 
     /// The rows' own terminal wealth terms past which `wealth_envelope`

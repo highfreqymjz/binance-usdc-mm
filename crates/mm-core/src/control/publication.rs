@@ -271,6 +271,48 @@ pub(crate) struct PublishedPiece {
     pub exits: Vec<usize>,
 }
 
+/// The span budget of one build, by the error source it bounds: the
+/// disposal's Poisson tails, the ordinary tails, the time interpolation
+/// between published nodes, and the wealth interpolation (its node
+/// spacing, `wealth_spacing`). The certificate is their sum; how it is
+/// split is the release's own allocation (`refine`), not a fixed ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ErrorBudget {
+    pub disposal: f64,
+    pub tail: f64,
+    pub time: f64,
+    pub wealth: f64,
+}
+
+impl ErrorBudget {
+    /// The first build's split of `total`: no source is yet known to
+    /// dominate, so each gets the same share.
+    pub(crate) fn even(total: f64) -> Self {
+        let share = total / 4.0;
+        Self { disposal: share, tail: share, time: share, wealth: share }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if [self.disposal, self.tail, self.time, self.wealth].iter().any(|share| !(share.is_finite() && *share > 0.0)) {
+            return Err("invalid release error budget".into());
+        }
+        Ok(())
+    }
+}
+
+/// The errors a build actually incurred, by the same sources as
+/// `ErrorBudget`: the disposal value's span error at T, the largest node
+/// span error of an ordinary piece, the largest time-interpolation error
+/// and the largest wealth-read reward widening (a rate, scaled by the
+/// horizon to a value bound).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ErrorReading {
+    pub disposal: f64,
+    pub tail: f64,
+    pub time: f64,
+    pub wealth: f64,
+}
+
 /// The published release: the ordinary representation, its rows and
 /// reference, and the values every decision reads.
 #[derive(Clone, Debug)]
@@ -293,6 +335,8 @@ pub(crate) struct PublishedValue {
     exposure_ended: Option<String>,
     /// The ordinary rows' terminal wealth envelope (`wealth_envelope`).
     envelope: Vec<Option<Interval>>,
+    /// The errors this build incurred (`refine` allocates by them).
+    pub errors: ErrorReading,
 }
 
 /// How the reference proposals were weighed (§5.3, maintainer 12-09):
@@ -1259,6 +1303,8 @@ struct Disposal {
     reward: EnclosureTerm,
     /// The disposal rows' terminal wealth envelope (`wealth_envelope`).
     envelope: Vec<Option<Interval>>,
+    /// The largest reward widening of its wealth reads.
+    wealth_error: f64,
 }
 
 /// Admit, once, the funded calendar successor of every wealth row whose
@@ -1308,11 +1354,13 @@ fn operating_cutoff_switch(
 /// disposal rows' terminal wealth envelope: each row's closeout at T_g
 /// (its node wealth plus the closeout's change), the wealth-final states
 /// it enters and its certified boundaries, over its rows and Funding jumps.
-fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
+fn disposal(
+    inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, wealth_budget: f64, work: &mut dyn SolverWork,
+) -> Result<Disposal> {
     let switch = operating_cutoff_switch(inputs, ordinary, work)?;
     let mut representatives = Representatives::default();
     if inputs.law.wealth_independent() {
-        representatives.interpolate_wealth(wealth_spacing(budget)?)?;
+        representatives.interpolate_wealth(wealth_spacing(wealth_budget)?)?;
     }
     representatives.expansion_horizon = Some((inputs.cutoff_ns - inputs.operating_end_ns) as f64 / 1e9);
     switch.add_points(&mut representatives, work)?;
@@ -1382,9 +1430,10 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     let (at_cutoff, reward) = (terminal, reward);
     let (at_operating_end, _) = propagate(
         &rows, &representatives, at_cutoff, inputs.operating_end_ns, inputs.cutoff_ns, inputs.funding,
-        inputs.contract, representatives.interpolates_wealth().then_some(envelope.as_slice()), budget / 2.0, None, work,
+        inputs.contract, representatives.interpolates_wealth().then_some(envelope.as_slice()), budget, None, work,
     )?;
-    Ok(Disposal { representatives, at_operating_end, reward, envelope })
+    let wealth_error = rows.wealth_read_error_max();
+    Ok(Disposal { representatives, at_operating_end, reward, envelope, wealth_error })
 }
 
 /// The switch jump at T from `ordinary` into the disposal values: the
@@ -2221,30 +2270,52 @@ fn gamma(terms: usize) -> f64 {
 }
 
 /// Build the release (module doc).
-/// The release at the finest span budget the resources reach (§5:
-/// "误差预算按实际动作差分辨率、算术精度和计算资源决定"). The first build
-/// uses the action resolution `resolution`: the money of one lot moved by
-/// one tick, the smallest price step a decision distinguishes. Each
-/// refinement quarters the budget (twice the interpolation nodes) while
-/// the wall time left holds at least twice the last build's; a refinement
-/// that fails (resources, arithmetic resolution) ends it and the finest
-/// completed release stands. The first build's failure is the release's.
+/// The release at the finest error the resources reach (§5: "误差预算按实际
+/// 动作差分辨率、算术精度和计算资源决定"; closeout contract §8: allocated
+/// by each source's effect, not a fixed ratio). The first build splits the
+/// action resolution `resolution` (the money of one lot moved by one tick,
+/// the smallest price step a decision distinguishes) evenly over the error
+/// sources (`ErrorBudget::even`). Each refinement reads the errors the
+/// last build actually incurred (`ErrorReading`) and quarters the budget
+/// of the source that dominates them only: the work goes where it reduces
+/// the action-value error most, and a source already well inside its share
+/// is not refined further. It continues while the wall time left holds at
+/// least twice the last build's; a refinement that fails (resources,
+/// arithmetic resolution) ends it and the finest completed release stands.
+/// The first build's failure is the release's.
 pub(crate) fn refine(mut inputs: ReleaseInputs<'_>, resolution: f64, work: &mut dyn SolverWork) -> Result<PublishedValue> {
     if !(resolution.is_finite() && resolution > 0.0) {
         return Err("invalid release action resolution".into());
     }
     inputs.budget = resolution;
+    let mut budget = ErrorBudget::even(resolution);
     let mut started = std::time::Instant::now();
-    let mut finest = build(&inputs, work)?;
+    let mut finest = build_with(&inputs, budget, work)?;
     loop {
         let spent = started.elapsed();
         let Some(left) = work.time_left() else { break };
         if left < spent.saturating_mul(2) {
             break;
         }
-        inputs.budget /= 4.0;
+        let horizon = (inputs.operating_end_ns - inputs.now_ns) as f64 / 1e9;
+        let reading = finest.errors;
+        let sources = [
+            (reading.disposal, 0usize), (reading.tail, 1), (reading.time, 2), (reading.wealth * horizon, 3),
+        ];
+        let Some(&(largest, source)) = sources.iter().filter(|(error, _)| error.is_finite())
+            .max_by(|a, b| a.0.total_cmp(&b.0)) else { break };
+        if largest <= 0.0 {
+            break;
+        }
+        match source {
+            0 => budget.disposal /= 4.0,
+            1 => budget.tail /= 4.0,
+            2 => budget.time /= 4.0,
+            _ => budget.wealth /= 4.0,
+        }
+        inputs.budget = budget.disposal + budget.tail + budget.time + budget.wealth;
         started = std::time::Instant::now();
-        match build(&inputs, work) {
+        match build_with(&inputs, budget, work) {
             Ok(release) => finest = release,
             Err(_) => break,
         }
@@ -2253,6 +2324,11 @@ pub(crate) fn refine(mut inputs: ReleaseInputs<'_>, resolution: f64, work: &mut 
 }
 
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
+    build_with(inputs, ErrorBudget::even(inputs.budget), work)
+}
+
+fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn SolverWork) -> Result<PublishedValue> {
+    budget.validate()?;
     if !(inputs.now_ns < inputs.operating_end_ns && inputs.operating_end_ns <= inputs.cutoff_ns)
         || !(inputs.budget.is_finite() && inputs.budget > 0.0) || inputs.exposure.is_empty()
         || inputs.funding.windows(2).any(|pair| pair[0].at_ns > pair[1].at_ns)
@@ -2260,11 +2336,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         return Err("invalid release inputs".into());
     }
     let tick = inputs.economics.tick_atoms;
-    // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
-    let (disposal_budget, tail_budget, interpolation_budget) = (inputs.budget / 4.0, inputs.budget / 4.0, inputs.budget / 2.0);
+    let ErrorBudget { disposal: disposal_budget, tail: tail_budget, time: interpolation_budget, wealth: wealth_budget } = budget;
     let mut representatives = Representatives::default();
     if inputs.law.wealth_independent() {
-        representatives.interpolate_wealth(wealth_spacing(interpolation_budget)?)?;
+        representatives.interpolate_wealth(wealth_spacing(wealth_budget)?)?;
     }
     representatives.expansion_horizon = Some((inputs.operating_end_ns - inputs.now_ns) as f64 / 1e9);
     for (state, weight) in inputs.exposure {
@@ -2298,7 +2373,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         };
         let disposal = match reusable {
             Some(disposal) => disposal.clone(),
-            None => disposal(inputs, &representatives, disposal_budget, work)?,
+            None => disposal(inputs, &representatives, disposal_budget, wealth_budget, work)?,
         };
         let evaluated = ordinary_values(inputs, representatives, bands, &disposal, tail_budget, interpolation_budget, work)?;
         Ok((disposal, evaluated))
@@ -2456,6 +2531,14 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             Err(error) => return Err(error),
         }
     }
+    let errors = ErrorReading {
+        disposal: disposal.at_operating_end.span_error,
+        tail: evaluated.pieces.iter().flat_map(|piece| piece.values.nodes.iter().map(|node| node.span_error))
+            .fold(0.0, f64::max),
+        time: evaluated.pieces.iter().map(|piece| piece.interpolation_error).fold(0.0, f64::max),
+        wealth: evaluated.bands.iter().map(|band| band.rows.wealth_read_error_max())
+            .fold(disposal.wealth_error, f64::max),
+    };
     Ok(PublishedValue {
         representatives: evaluated.representatives,
         bands: evaluated.bands,
@@ -2466,6 +2549,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         disposal_reward: Some(disposal.reward),
         exposure_ended: inputs.exposure_ended.map(str::to_owned),
         envelope: evaluated.envelope,
+        errors,
     })
 }
 
