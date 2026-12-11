@@ -1131,13 +1131,12 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     let settled_rows: Vec<bool> = representatives.leaves.iter().map(|leaf| settled(&leaf.class)).collect();
     let wealth_rows = ordinary.leaves.iter().any(|leaf| leaf.points().iter().any(|(state, _)| state.wealth.is_some()));
     let (at_cutoff, reward) = if wealth_rows {
-        // At T_g already settled wealth has no further log increment.
-        // Unsettled liabilities require a terminal wealth enclosure.
+        let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.cutoff_ns);
         let terminal = Terminal {
             values: vec![0.0; rows.len()],
-            available: settled_rows.into_iter().zip(&representatives.leaves).map(|(settled, leaf)| {
-                settled && leaf.point.is_some_and(|state| {
-                    state.funding_cursor == inputs.funding.partition_point(|event| event.at_ns <= inputs.cutoff_ns)
+            available: representatives.leaves.iter().map(|leaf| {
+                leaf.point.is_some_and(|state| {
+                    state.funding_cursor == funding_cursor && super::terminal::wealth_is_final(&state.core)
                 })
             }).collect(),
             span_error: 0.0,

@@ -3,7 +3,21 @@
 //! the value release. The terminal value G itself is solved on the one joint
 //! generator by the release (`release.rs`); no separate terminal path
 //! evaluator exists.
-use super::interval::Interval;
+use super::{interval::Interval, kernel::joint_fill::{CommandKind, State}};
+
+/// The venue position is flat and no unresolved command can create
+/// inventory. Receipts and reports remain operational obligations, but
+/// their already executed economics are in the state's wealth.
+pub(super) fn wealth_is_final(state: &State) -> bool {
+    state.inventory == 0
+        && state.orders.iter().all(Option::is_none)
+        && state.deferred.iter().all(|waiting| {
+            waiting.is_none_or(|waiting| waiting.command.kind == CommandKind::Cancel)
+        })
+        && state.pending.iter().zip(&state.awaiting_receipt).all(|(pending, receipt)| {
+            pending.is_none_or(|command| command.kind == CommandKind::Cancel || receipt.is_some())
+        })
+}
 use crate::{contracts::Contract, joint::control::Action};
 use serde::Serialize;
 

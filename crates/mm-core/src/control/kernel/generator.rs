@@ -466,6 +466,10 @@ pub(crate) struct FillTilt {
 /// intents it sends from the observable belief alone.
 pub(crate) trait ReactivePolicy {
     fn react(&self, observed: &Observable) -> Result<Vec<Change>>;
+
+    fn wealth_is_final(&self, _state: &State) -> bool {
+        false
+    }
 }
 
 /// The discrete responsibility structure of one side.
@@ -1891,6 +1895,9 @@ fn point_row(
     scratch: &mut crate::control::forecast::TiltScratch,
 ) -> Result<(LeafRow, f64)> {
     let mut row = LeafRow::empty();
+    if counting.is_none() && state.wealth.is_some() && policy.wealth_is_final(&state.core) {
+        return Ok((row, 0.0));
+    }
     let mut departure = 0.0;
     let canonical_self = ModelState { core: canonical_generations(state.core, &identity_anchors(counting)), phase: state.phase, wealth: state.wealth, funding_cursor: state.funding_cursor };
     events.clear();

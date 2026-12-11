@@ -115,6 +115,10 @@ impl DisposalPolicy<'_> {
 }
 
 impl ReactivePolicy for DisposalPolicy<'_> {
+    fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
+        super::terminal::wealth_is_final(state)
+    }
+
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         let mut changes = Vec::new();
         // No ordinary intent survives T.
