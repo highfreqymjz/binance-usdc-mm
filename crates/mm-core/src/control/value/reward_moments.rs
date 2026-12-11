@@ -148,19 +148,86 @@ impl RewardMoments {
     }
 }
 
-/// One rate and cash mark from a physical state to another physical state.
-#[derive(Clone, Debug)]
-pub(crate) struct RewardMark {
+/// The marks from one physical state to one successor, aggregated as they
+/// are generated (nothing per mark is kept): with λ_e, d_e each mark's
+/// rate and cash enclosure,
+///
+/// - `rate` = Σ λ_e;
+/// - `first` ⊇ Σ λ_e d_e (D_ij: m₁' = L m₁ + b₁, m₂' gains 2 D m₁);
+/// - `second` ⊇ Σ λ_e d_e² (b₂), each square enclosed before summing;
+/// - `support` = hull d_e (cumulative cash support: hull(d_e + c_j) =
+///   hull d_e + c_j);
+/// - `magnitude` = max |d_e| (the Poisson tail growth);
+/// - `release` = max(−d_e.lower) and `capital` = max(K_e.upper − d_e.lower)
+///   over marks with an opening requirement K_e (the funded-reaction
+///   floor: max_e(max(c_j, K_e) − d_e.lower) = max(c_j + release, capital)).
+///
+/// Every quantity the moment, support and funding recursions read is a
+/// sum or a maximum over the marks, so the aggregate gives the same
+/// enclosures as the marks themselves.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RewardEdge {
     pub target: usize,
     pub rate: f64,
-    pub change: Interval,
-    pub required_wealth_after: Option<Interval>,
+    pub first: Interval,
+    pub second: Interval,
+    pub support: Interval,
+    pub magnitude: f64,
+    pub release: f64,
+    pub capital: Option<f64>,
+}
+
+impl RewardEdge {
+    pub(crate) fn new(target: usize) -> Self {
+        let zero = Interval::point(0.0);
+        Self {
+            target, rate: 0.0, first: zero, second: zero,
+            support: Interval { lower: f64::INFINITY, upper: f64::NEG_INFINITY },
+            magnitude: 0.0, release: f64::NEG_INFINITY, capital: None,
+        }
+    }
+
+    /// Absorb one mark of positive rate.
+    pub(crate) fn absorb(&mut self, rate: f64, change: Interval, required_after: Option<Interval>) -> Result<()> {
+        change.validate()?;
+        if !(rate.is_finite() && rate > 0.0) {
+            return Err("invalid marked reward rate".into());
+        }
+        let weight = Interval::point(rate);
+        self.rate += rate;
+        self.first = self.first.add(weight.mul(change)?)?;
+        self.second = self.second.add(weight.mul(change.square()?)?)?;
+        self.support = Interval {
+            lower: self.support.lower.min(change.lower),
+            upper: self.support.upper.max(change.upper),
+        };
+        self.magnitude = self.magnitude.max(magnitude(change));
+        self.release = self.release.max(Interval::point(0.0).sub(Interval::point(change.lower))?.upper);
+        if let Some(capital) = required_after {
+            capital.validate()?;
+            let needed = Interval::point(capital.upper).sub(Interval::point(change.lower))?.upper;
+            self.capital = Some(self.capital.map_or(needed, |held| held.max(needed)));
+        }
+        Ok(())
+    }
+
+    fn validate(&self, count: usize) -> Result<()> {
+        if self.target >= count || !(self.rate.is_finite() && self.rate > 0.0)
+            || self.support.validate().is_err() || !self.magnitude.is_finite() || !self.release.is_finite()
+            || self.capital.is_some_and(|capital| !capital.is_finite())
+        {
+            return Err("invalid marked reward successor or rate".into());
+        }
+        self.first.validate()?;
+        self.second.validate()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct RewardRow {
     pub flow: Interval,
-    pub marks: Vec<RewardMark>,
+    /// One aggregate per successor, ascending in target.
+    pub marks: Vec<RewardEdge>,
 }
 
 fn magnitude(value: Interval) -> f64 {
@@ -186,11 +253,17 @@ fn uniform_step(
         .second
         .mul(idle)?
         .add(Interval::point(2.0).mul(flow)?.mul(source.mean)?)?;
-    for mark in &row.marks {
-        let probability = Interval::point(mark.rate).div_positive(uniform)?;
-        let shifted = current[mark.target].shifted(mark.change)?;
-        mean = mean.add(shifted.mean.mul(probability)?)?;
-        second = second.add(shifted.second.mul(probability)?)?;
+    for edge in &row.marks {
+        // Σ_e p_e (c + d_e) and Σ_e p_e (s + d_e² + 2 d_e c) over the marks
+        // into one successor (c, s its moments): (R c + D)/Λ and
+        // (R s + Q + 2 D c)/Λ.
+        let successor = current[edge.target];
+        let probability = Interval::point(edge.rate).div_positive(uniform)?;
+        let first = edge.first.div_positive(uniform)?;
+        mean = mean.add(successor.mean.mul(probability)?)?.add(first)?;
+        second = second.add(successor.second.mul(probability)?)?
+            .add(edge.second.div_positive(uniform)?)?
+            .add(Interval::point(2.0).mul(first)?.mul(successor.mean)?)?;
     }
     Ok(RewardMoments { mean, second })
 }
@@ -308,15 +381,10 @@ pub(crate) fn uniformize_grid(
         }
         largest_flow = largest_flow.max(magnitude(row.flow));
         let mut exit = Interval::point(0.0);
-        for mark in &row.marks {
-            mark.change.validate()?;
-            if mark.target >= count || !mark.rate.is_finite() || mark.rate < 0.0 {
-                return Err("invalid marked reward successor or rate".into());
-            }
-            if mark.rate > 0.0 {
-                largest_change = largest_change.max(magnitude(mark.change));
-            }
-            exit = exit.add(Interval::point(mark.rate))?;
+        for edge in &row.marks {
+            edge.validate(count)?;
+            largest_change = largest_change.max(edge.magnitude);
+            exit = exit.add(Interval::point(edge.rate))?;
         }
         exits.push(exit);
         cost = cost
@@ -532,8 +600,8 @@ pub(crate) fn cash_support(
         work.charge(cost)?;
         for (index, row) in rows.iter().enumerate() {
             let mut range = current[index];
-            for mark in row.marks.iter().filter(|mark| mark.rate > 0.0) {
-                range = range.hull(mark.change.add(current[mark.target])?);
+            for edge in &row.marks {
+                range = range.hull(edge.support.add(current[edge.target])?);
             }
             next[index] = range;
         }
@@ -595,13 +663,11 @@ pub(crate) fn required_start_wealth(
         work.charge(cost)?;
         for (index, row) in rows.iter().enumerate() {
             let mut floor = current[index];
-            for mark in row.marks.iter().filter(|mark| mark.rate > 0.0) {
-                let mut needed = current[mark.target];
-                if let Some(capital) = mark.required_wealth_after {
-                    capital.validate()?;
-                    needed = needed.max(capital.upper);
+            for edge in &row.marks {
+                let mut before = Interval::point(current[edge.target]).add(Interval::point(edge.release))?.upper;
+                if let Some(capital) = edge.capital {
+                    before = before.max(capital);
                 }
-                let before = Interval::point(needed).sub(mark.change)?.upper;
                 floor = floor.max(before);
             }
             next[index] = floor;

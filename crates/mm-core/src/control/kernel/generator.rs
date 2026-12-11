@@ -1368,7 +1368,8 @@ struct NodeRow {
     truncated: bool,
     frontier_complete: bool,
     frontier: Vec<FrontierMark>,
-    reward_marks: Vec<crate::control::value::reward_moments::RewardMark>,
+    /// Marked cash aggregated per successor as generated (`RewardEdge`).
+    reward_marks: BTreeMap<usize, crate::control::value::reward_moments::RewardEdge>,
     cash_flow: Interval,
     entries: BTreeMap<usize, (f64, f64)>,
     self_increment: f64,
@@ -1405,7 +1406,7 @@ impl NodeRow {
             truncated: false,
             frontier_complete: true,
             frontier: Vec::new(),
-            reward_marks: Vec::new(),
+            reward_marks: BTreeMap::new(),
             cash_flow: Interval::point(0.0),
             entries: BTreeMap::new(),
             self_increment: 0.0,
@@ -1662,15 +1663,14 @@ fn node_row(
                     }
                 }
             };
-            if retain_rewards {
-                use crate::control::value::reward_moments::RewardMark;
-                work.reserve_memory(std::mem::size_of::<RewardMark>())?;
-                row.reward_marks.try_reserve_exact(1).map_err(|_| {
-                    crate::control::inventory::allocation_refused(work, "solver resource exhausted: reward marks")
-                })?;
-                row.reward_marks.push(RewardMark {
-                    target, rate: flux, change: successor.reward.profit, required_wealth_after,
-                });
+            if retain_rewards && flux > 0.0 {
+                use crate::control::value::reward_moments::RewardEdge;
+                if !row.reward_marks.contains_key(&target) {
+                    // One aggregate per successor, entry and node counted.
+                    work.reserve_memory(std::mem::size_of::<(usize, RewardEdge)>().saturating_mul(2))?;
+                }
+                row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target))
+                    .absorb(flux, successor.reward.profit, required_wealth_after)?;
             }
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
@@ -2043,7 +2043,7 @@ fn build_rows_inner(
         if let Some(rewards) = &mut rows.reward_rows {
             rewards.push(crate::control::value::reward_moments::RewardRow {
                 flow: row.cash_flow,
-                marks: row.reward_marks,
+                marks: row.reward_marks.into_values().collect(),
             });
         }
         rows.reward.push(row.reward);
