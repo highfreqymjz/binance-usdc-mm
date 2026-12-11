@@ -661,20 +661,49 @@ impl ReleasedReader<'_> {
         self.read_wealth(states, true)
     }
 
-    fn enclosing_row(&self, state: &ModelState) -> Option<usize> {
+    fn enclosing_row(&self, state: &ModelState) -> Result<Option<(usize, f64)>> {
         let key = state.canonical();
-        let wealth = key.wealth?.interval();
+        let Some(wealth) = key.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
         let physical = |row: usize| (self.table.rows[row].core, self.table.rows[row].phase);
         let wanted = (key.core, key.phase);
         let index = &self.table.rows_by_state;
         let start = index.partition_point(|&row| physical(row) < wanted);
-        index[start..].iter().copied().take_while(|&row| physical(row) == wanted)
+        let domains = index[start..].iter().copied().take_while(|&row| physical(row) == wanted)
             .filter(|&row| self.piece.available[row] && self.table.rows[row].funding_cursor == key.funding_cursor)
-            .filter_map(|row| {
-                let domain = self.table.rows[row].wealth?.interval();
-                (domain.lower <= wealth.lower && domain.upper >= wealth.upper).then_some((row, domain.width()))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(row, _)| row)
+            .filter_map(|row| Some((row, self.table.rows[row].wealth?.interval())));
+        if let Some((row, _)) = domains.clone()
+            .filter(|(_, domain)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
+            .min_by(|a, b| a.1.width().total_cmp(&b.1.width()))
+        {
+            return Ok(Some((row, 0.0)));
+        }
+
+        // The serialized state index orders each physical state's wealth
+        // intervals by their lower endpoint. An uninterrupted cover can
+        // certify a query that spans several cells without extrapolation.
+        let mut covered = wealth.lower;
+        let mut anchor = None;
+        let mut span = 0.0_f64;
+        for (row, domain) in domains {
+            if domain.lower > covered {
+                break;
+            }
+            if domain.upper <= covered {
+                continue;
+            }
+            let first = *anchor.get_or_insert(row);
+            for node in [self.left, self.right] {
+                let difference = Interval::point(node.values[row]).sub(Interval::point(node.values[first]))?;
+                span = span.max(difference.upper.max(-difference.lower));
+            }
+            covered = domain.upper;
+            if covered >= wealth.upper {
+                let error = Interval::point(self.left.span_error.max(self.right.span_error))
+                    .add(Interval::point(self.piece.interpolation_error))?;
+                return Ok(Some((first, Interval::point(span).add(error)?.upper)));
+            }
+        }
+        Ok(None)
     }
 
     fn read_wealth(&self, states: &[(ModelState, f64)], allow_enclosure: bool) -> Result<(ValueRead, f64)> {
@@ -684,13 +713,17 @@ impl ReleasedReader<'_> {
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
         let mut enclosed = false;
+        let mut wealth_span = 0.0_f64;
         for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
             let exact = self.table.project(state);
             let row = match exact {
                 Some(row) if self.piece.available[row] => row,
                 _ if allow_enclosure => {
                     enclosed = true;
-                    self.enclosing_row(state).ok_or("Unknown: a decision state lies outside the released wealth domain")?
+                    let (row, span) = self.enclosing_row(state)?
+                        .ok_or("Unknown: a decision state lies outside the released wealth domain")?;
+                    wealth_span = wealth_span.max(span);
+                    row
                 }
                 Some(row) => row,
                 None => return Err("Unknown: a decision state lies outside the released rows".into()),
@@ -715,8 +748,10 @@ impl ReleasedReader<'_> {
                 + rounding(a) + rounding(b);
             (value, error)
         };
-        let enclosure = if enclosed { self.piece.enclosure } else { 0.0 };
-        let span = Interval::point(self.span).add(Interval::point(enclosure))?.upper;
+        let enclosure = if enclosed {
+            Interval::point(self.piece.enclosure).add(Interval::point(wealth_span))?.upper
+        } else { 0.0 };
+        let span = Interval::point(self.span).add(Interval::point(enclosure).scale(2.0)?)?.upper;
         Ok((ValueRead { value, weights, span_error, span }, enclosure))
     }
 }
