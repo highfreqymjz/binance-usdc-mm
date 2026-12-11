@@ -727,6 +727,9 @@ impl Representatives {
     pub(crate) fn add_wealth_exposure(
         &mut self, points: &[(ModelState, f64)], log_width: f64, work: &mut dyn SolverWork,
     ) -> Result<()> {
+        if !(log_width.is_finite() && log_width > 0.0) {
+            return Err("invalid wealth-cell log width".into());
+        }
         let refused = work.refusals();
         let mut order = Vec::new();
         let admitted = reserve_solver_items::<usize>(work, points.len())
@@ -756,12 +759,13 @@ impl Representatives {
                     && let (Some(a), Some(b)) = (cell.wealth, state.wealth)
                 {
                     let hull = a.interval().hull(b.interval());
-                    let change = Interval::point(hull.upper).sub(Interval::point(hull.lower))?;
-                    let relative_width = change.div_positive(Interval::point(hull.lower))
-                        .and_then(Interval::ln_1p);
-                    if hull == a.interval() || relative_width.is_ok_and(|width| width.upper <= log_width) {
+                    let log_span = Interval::point(hull.upper).ln_positive()?.sub(Interval::point(hull.lower).ln_positive()?)?;
+                    if hull == a.interval() || log_span.upper <= log_width {
                         cell.wealth = Some(WealthKey::new(hull)?);
                         *total += weight;
+                        if !total.is_finite() {
+                            return Err("generator exposure weight overflow".into());
+                        }
                         continue;
                     }
                 }
