@@ -501,6 +501,10 @@ pub(crate) trait ReactivePolicy {
         false
     }
 
+    fn reuse_wealth_domains(&self) -> bool {
+        false
+    }
+
     fn continuation_state(&self, state: ModelState) -> ModelState {
         state
     }
@@ -642,6 +646,19 @@ impl Representatives {
     pub(crate) fn index(&self, state: &ModelState) -> Option<usize> {
         let (physical, value) = self.coordinates(state);
         self.by_physical.get(&physical)?.get(&value).copied()
+    }
+
+    fn enclosing_index(&self, state: &ModelState) -> Option<usize> {
+        let (physical, value) = self.coordinates(state);
+        let wealth = value.wealth?.interval();
+        let first = ValueCoordinate { wealth: None, ..value };
+        self.by_physical.get(&physical)?.range(first..)
+            .take_while(|(coordinate, _)| coordinate.funding_cursor == value.funding_cursor)
+            .filter_map(|(coordinate, &row)| Some((coordinate.wealth?.interval(), row)))
+            .take_while(|(domain, _)| domain.lower <= wealth.lower)
+            .filter(|(domain, _)| domain.upper >= wealth.upper)
+            .min_by(|(a, _), (b, _)| a.width().total_cmp(&b.width()))
+            .map(|(_, row)| row)
     }
 
     /// The row of `state`, a new one when it is none yet, admitted against
@@ -1241,6 +1258,7 @@ fn node_row(
         }
     }
     let respond = counting.is_some_and(|counting| counting.tilt_response);
+    let reuse_domains = shared && counting.is_none() && policy.reuse_wealth_domains();
     if respond {
         // The statistic is counted in the tick the law tilted with.
         if let Some(tilt) = law.fill_tilt()
@@ -1347,21 +1365,25 @@ fn node_row(
                 successor.state = policy.continuation_state(successor.state);
             }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
+            let existing = representatives.index(&successor.state).or_else(|| {
+                reuse_domains.then(|| representatives.enclosing_index(&successor.state)).flatten()
+            });
             let refused = work.refusals();
-            let target = match stopped {
-                Some(counting) => stopped_index(successor.state.counts().0, &counting)?,
-                None if *final_slot && actual_target.wealth.is_some() && policy.wealth_is_final(&actual_target.core)
-                    && policy.wealth_is_final(&successor.state.core) && representatives.index(&successor.state).is_none() => {
+            let target = match (stopped, existing) {
+                (Some(counting), _) => stopped_index(successor.state.counts().0, &counting)?,
+                (None, Some(index)) => index,
+                (None, None) if *final_slot && actual_target.wealth.is_some() && policy.wealth_is_final(&actual_target.core)
+                    && policy.wealth_is_final(&successor.state.core) => {
                     *final_slot = false;
                     representatives.register(&successor.state, None)?
                 }
-                None if row.truncated && representatives.index(&successor.state).is_none() => {
+                (None, None) if row.truncated => {
                     row.frontier.push(FrontierMark {
                         target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
                     });
                     continue;
                 }
-                None => match representatives.register(&successor.state, Some((work, true))) {
+                (None, None) => match representatives.register(&successor.state, Some((work, true))) {
                     Ok(target) => target,
                     Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
                         work.recovered();

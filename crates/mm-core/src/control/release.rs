@@ -94,6 +94,10 @@ impl ReactivePolicy for DisposalPolicy<'_> {
         super::terminal::wealth_is_final(state)
     }
 
+    fn reuse_wealth_domains(&self) -> bool {
+        true
+    }
+
     fn continuation_state(&self, state: ModelState) -> ModelState {
         super::terminal::disposal_continuation(state)
     }

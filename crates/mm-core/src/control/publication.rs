@@ -733,14 +733,12 @@ impl ReleasedReader<'_> {
             return Err("value read needs a nonnegative normalized state law".into());
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
-        let mut enclosed = false;
         let mut wealth_span = 0.0_f64;
         for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
             let exact = self.table.project(state);
             let row = match exact {
                 Some(row) if self.piece.available[row] => row,
                 _ if allow_enclosure => {
-                    enclosed = true;
                     let projection = self.project_wealth(state)?
                         .ok_or("Unknown: a decision state lies outside the released wealth domain")?;
                     wealth_span = wealth_span.max(projection.residual);
@@ -772,7 +770,7 @@ impl ReleasedReader<'_> {
                 + rounding(a) + rounding(b);
             (value, error)
         };
-        let enclosure = if enclosed {
+        let enclosure = if allow_enclosure {
             Interval::point(self.piece.enclosure).add(Interval::point(wealth_span))?.upper
         } else { 0.0 };
         let span = Interval::point(self.span).add(Interval::point(enclosure).scale(2.0)?)?.upper;
