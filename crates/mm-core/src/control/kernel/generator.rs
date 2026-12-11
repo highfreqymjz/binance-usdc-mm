@@ -997,6 +997,7 @@ pub(crate) struct JointRows {
     pub boundary_value: Vec<Option<Interval>>,
     /// Marks whose destination could not be admitted to the CSR.
     pub frontier: Option<(usize, Vec<FrontierMark>)>,
+    pub frontier_complete: bool,
     final_exit_certificate: Option<(usize, Interval)>,
     /// The counted pair (bid, ask) of each absorbing stopped row, appended
     /// after the state rows (a counting extension with an absorbing stop).
@@ -1256,6 +1257,7 @@ fn response_error(error: impl std::fmt::Display) -> String {
 struct NodeRow {
     ruin: bool,
     truncated: bool,
+    frontier_complete: bool,
     frontier: Vec<FrontierMark>,
     entries: BTreeMap<usize, (f64, f64)>,
     self_increment: f64,
@@ -1272,6 +1274,7 @@ impl NodeRow {
         Self {
             ruin: false,
             truncated: false,
+            frontier_complete: true,
             frontier: Vec::new(),
             entries: BTreeMap::new(),
             self_increment: 0.0,
@@ -1346,15 +1349,11 @@ fn node_row(
         scratch.admit(events.iter().map(|event| event.marks.len()).max().unwrap_or(0), work)?;
         row.tilt = Some(Box::default());
     }
-    // Admit the whole mark pass before applying any successor. A time
-    // refusal during the next expansion then leaves this row's rates and
-    // immediate rewards intact, including edges to the unbuilt frontier.
+    // Count marks for stable cache indexing. Work and memory are admitted
+    // per mark below so a refusal preserves the completed row prefix.
     let mark_work = events.iter().try_fold(0usize, |total, event| {
         total.checked_add(event.marks.len().max(1))
     }).ok_or("generator mark work overflow")?;
-    work.charge(mark_work.max(1))?;
-    // Reserve CSR assembly storage before applying marks. Materialization
-    // must keep completed rows even after the next expansion is refused.
     let entry_bytes = std::mem::size_of::<(usize, (f64, f64))>();
     let tilt_bytes = if respond { 5 * std::mem::size_of::<(usize, f64)>() } else { 0 };
     let stopped_bytes = if counting.is_some_and(|counting| counting.stop == StopRule::FirstPrintOrShift) {
@@ -1362,12 +1361,6 @@ fn node_row(
     } else {
         0
     };
-    work.reserve_memory(mark_work.checked_mul(entry_bytes + tilt_bytes + stopped_bytes)
-        .ok_or("generator entry allocation size overflow")?)?;
-    if state.wealth.is_some() && counting.is_none() {
-        work.reserve_memory(mark_work.checked_mul(std::mem::size_of::<FrontierMark>())
-            .ok_or("generator frontier allocation size overflow")?)?;
-    }
     let mut reuse_marks = shared && state.wealth.is_some();
     if reuse_marks && physical_marks.len() < mark_work {
         let additional = mark_work - physical_marks.len();
@@ -1390,7 +1383,7 @@ fn node_row(
         }
     }
     let mut mark_index = 0;
-    for event in events.iter() {
+    'event_pass: for event in events.iter() {
         if !(event.rate.is_finite() && event.rate >= 0.0) {
             return Err("invalid predicted event rate".into());
         }
@@ -1411,6 +1404,26 @@ fn node_row(
             let flux = event.rate * mark.probability;
             if flux == 0.0 {
                 continue;
+            }
+            let refused = work.refusals();
+            let bytes = entry_bytes + tilt_bytes + stopped_bytes
+                + if state.wealth.is_some() && counting.is_none() { std::mem::size_of::<FrontierMark>() } else { 0 };
+            let admission = work.charge(1).and_then(|()| work.reserve_memory(bytes));
+            if let Err(error) = admission {
+                if !work.refused_since(refused) { return Err(error); }
+                row.truncated = true;
+                row.frontier_complete = false;
+                break 'event_pass;
+            }
+            if state.wealth.is_some() && counting.is_none()
+                && row.frontier.try_reserve(1).is_err()
+            {
+                let refused = work.refusals();
+                let error = crate::control::inventory::allocation_refused(work, "solver resource exhausted: frontier marks");
+                if !work.refused_since(refused) { return Err(error); }
+                row.truncated = true;
+                row.frontier_complete = false;
+                break 'event_pass;
             }
             let physical = if reuse_marks {
                 let cached = &mut physical_marks[slot];
@@ -1643,6 +1656,7 @@ pub(crate) fn build_rows(
         status: Vec::new(),
         boundary_value: Vec::with_capacity(boundary_rows),
         frontier: None,
+        frontier_complete: false,
         final_exit_certificate: None,
         stopped: stopped.clone(),
         tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
@@ -1659,6 +1673,9 @@ pub(crate) fn build_rows(
         };
         if !row.frontier.is_empty() {
             rows.frontier = Some((rows.status.len(), row.frontier));
+            rows.frontier_complete = row.frontier_complete;
+        } else if row.truncated {
+            rows.frontier_complete = false;
         }
         let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
         entries.sort_unstable_by_key(|(target, _)| *target);
@@ -1749,7 +1766,7 @@ impl JointRows {
         }
         let Some((row, marks)) = &self.frontier else { return Ok(()) };
         let row = *row;
-        if self.price_increment.is_some() || self.tilt_response.is_some()
+        if self.price_increment.is_some() || self.tilt_response.is_some() || !self.frontier_complete
             || marks.iter().any(|mark| !policy.wealth_is_final(&mark.target.core))
             || self.column[self.row_start[row]..self.row_start[row + 1]].iter().any(|&target| {
                 representatives.nodes.get(target).is_none_or(|node| !policy.wealth_is_final(&node.state.core))
@@ -1833,6 +1850,7 @@ impl JointRows {
             status: vec![RowStatus::Built; n],
             boundary_value: vec![None; n],
             frontier: None,
+            frontier_complete: false,
             final_exit_certificate: None,
             stopped: Vec::new(),
             tilt_response: None,
