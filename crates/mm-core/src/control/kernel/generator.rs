@@ -2343,6 +2343,37 @@ impl JointRows {
         Ok(())
     }
 
+    /// The ordinary horizon's exit boundary (maintainer decision
+    /// 2026-12-11): a row the resources left unexpanded (`Unbuilt`) is the
+    /// state at which the Trader performs the covered reduce-only exit
+    /// while this release is in force (`ReleasedPiece::exits`). Its value
+    /// is the exit's log-wealth utility `value` and its terminal wealth the
+    /// closeout's `wealth`; after the exit the position is flat with no
+    /// order, so the value is constant in time. Rows with a known law
+    /// (`Built`), an unknown law (`Missing`) or a ruin are never exit rows.
+    pub(crate) fn certify_exit_boundary(&mut self, row: usize, value: Interval, wealth: Interval) -> Result<()> {
+        value.validate()?;
+        wealth.validate()?;
+        if !(wealth.lower > 0.0 && value.lower.is_finite() && value.upper.is_finite()) {
+            return Err("invalid exit boundary".into());
+        }
+        if self.status.get(row) != Some(&RowStatus::Unbuilt) || self.price_increment.is_some()
+            || self.tilt_response.is_some()
+            || self.final_exit_certificate.iter().any(|(certified, ..)| *certified == row)
+        {
+            return Ok(());
+        }
+        self.final_exit_certificate.push((row, value, wealth));
+        Ok(())
+    }
+
+    /// The rows certified as absorbing boundaries, ascending.
+    pub(crate) fn exit_rows(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = self.final_exit_certificate.iter().map(|(row, ..)| *row).collect();
+        rows.sort_unstable();
+        rows
+    }
+
     /// Apply every certified absorbing boundary on the solver's copy of
     /// the CSR (one compaction pass over the rows).
     pub(crate) fn project_final_exit_frontier(&mut self) {

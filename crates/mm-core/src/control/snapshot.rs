@@ -9,7 +9,8 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 116;
+/// 117: released wealth envelope and per-piece exit rows.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 117;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.

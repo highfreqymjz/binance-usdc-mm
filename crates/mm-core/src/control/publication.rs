@@ -267,6 +267,8 @@ pub(crate) struct PublishedPiece {
     pub reward: EnclosureTerm,
     /// Sparse work its value solve took (the cap of its forward dual).
     pub solve_work: usize,
+    /// The band's exit rows (`JointRows::certify_exit_boundary`).
+    pub exits: Vec<usize>,
 }
 
 /// The published release: the ordinary representation, its rows and
@@ -382,6 +384,7 @@ impl PublishedValue {
                 reduction: piece.values.reduction.clone(),
                 solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
                 mixing: piece.values.mixing,
+                exits: piece.exits.clone(),
             }).collect(),
         };
         table.validate()?;
@@ -467,6 +470,11 @@ pub(crate) struct ReleasedPiece {
     pub solve_work: u64,
     /// How its uniformization mixed: steps m against Λs (§5.1, #408).
     pub mixing: super::value::Mixing,
+    /// Exit rows of the piece, ascending: rows the resources left
+    /// unexpanded and that are valued by the covered reduce-only exit; the
+    /// Trader performs that exit on reaching one while this release is in
+    /// force (maintainer decision 2026-12-11).
+    pub exits: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -514,6 +522,14 @@ pub struct ReductionSummary {
     pub alternating_pieces: usize,
     pub lazy_pieces: usize,
     pub incomplete_pieces: usize,
+}
+
+impl ReleasedReader<'_> {
+    /// Whether `row` is an exit row of the piece in force: the Trader
+    /// performs the covered reduce-only exit on reaching it.
+    pub(crate) fn exit_row(&self, row: usize) -> bool {
+        self.piece.exits.binary_search(&row).is_ok()
+    }
 }
 
 impl ReleasedTable {
@@ -644,6 +660,8 @@ impl ReleasedTable {
                 || !(piece.enclosure.is_finite() && piece.enclosure >= 0.0)
                 || piece.nodes.iter().any(|node| node.values.len() != n || node.values.iter().any(|v| !v.is_finite())
                     || !(node.span_error.is_finite() && node.span_error >= 0.0))
+                || piece.exits.windows(2).any(|pair| pair[0] >= pair[1])
+                || piece.exits.iter().any(|&row| row >= n || !piece.available[row])
             {
                 return Err("invalid released value piece".into());
             }
@@ -680,7 +698,8 @@ impl ReleasedTable {
             });
         }
         for piece in &self.pieces {
-            bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes));
+            bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes))
+                .saturating_add(vec_heap(&piece.exits));
             for node in &piece.nodes {
                 bytes = bytes.saturating_add(vec_heap(&node.values));
             }
@@ -1162,7 +1181,7 @@ fn propagate(
                 let error = interpolation_span_error(rows, &finite, spacing, &values.available)?;
                 debug_assert!(error <= interpolation * (1.0 + 1e-9) || spacing == seconds);
                 let solve_work = remaining.saturating_sub(work.remaining());
-                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, reward, solve_work });
+                pieces.push(PublishedPiece { start_ns: piece_start, end_ns: piece_end, values, interpolation_error: error, enclosure, reward, solve_work, exits: Vec::new() });
             }
             terminal = next;
         }
@@ -1473,6 +1492,48 @@ fn band_rows(
     }
 }
 
+/// Value every row of `rows` the resources left unexpanded by the covered
+/// reduce-only exit (maintainer decision 2026-12-11,
+/// `JointRows::certify_exit_boundary`): the closeout of
+/// `terminal::covered_closeout`, which needs the whole position covered by
+/// one reduce-only request and no order, pending command or unreported
+/// execution, at the band's start and its end (its fee schedule usable
+/// throughout); the hull of both is the boundary. A state the exit does
+/// not cover stays Unknown, with its predecessors.
+fn certify_exit_rows(
+    inputs: &ReleaseInputs<'_>, representatives: &Representatives, rows: &mut JointRows, start_ns: u64, end_ns: u64,
+    work: &mut dyn SolverWork,
+) -> Result<()> {
+    for row in 0..rows.len() {
+        if rows.status[row] != RowStatus::Unbuilt {
+            continue;
+        }
+        let state = representatives.nodes[row].state;
+        let Some(wealth) = state.wealth else { continue };
+        work.charge(1)?;
+        let mut exit: Option<(Interval, Interval)> = None;
+        let mut covered = true;
+        for at_ns in [start_ns, end_ns.saturating_sub(1).max(start_ns)] {
+            let refusals = work.refusals();
+            match super::terminal::covered_closeout(&state, inputs.contract, inputs.economics, at_ns, inputs.law.disposal_depth(), work) {
+                Ok(Some((change, utility))) => {
+                    exit = Some(exit.map_or((change, utility), |(c, u)| (c.hull(change), u.hull(utility))));
+                }
+                Ok(None) => covered = false,
+                Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refusals) => covered = false,
+                Err(reason) => return Err(reason),
+            }
+            if !covered {
+                break;
+            }
+        }
+        if let (true, Some((change, utility))) = (covered, exit) {
+            rows.certify_exit_boundary(row, utility, wealth.interval().add(change)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// The ordinary rows' terminal wealth envelope over the row sets `rows`
 /// (every band, and a proposal compared on the same rows), the ordinary
 /// Funding jumps and the switch terms.
@@ -1492,6 +1553,9 @@ fn ordinary_values(
     tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
     let Switched { mut terminal, terms: switch_terms } = switch_terminal(inputs, &representatives, disposal, work)?;
+    for band in &mut bands {
+        certify_exit_rows(inputs, &representatives, &mut band.rows, band.start_ns, band.end_ns, work)?;
+    }
     let envelope = {
         let rows: Vec<&JointRows> = bands.iter().map(|band| &band.rows).collect();
         ordinary_envelope(inputs, &representatives, &rows, &switch_terms, work)?
@@ -1510,7 +1574,11 @@ fn ordinary_values(
             &band.rows, &representatives, terminal, band.start_ns, band.end_ns, inputs.funding, inputs.contract,
             certified, share, Some(interpolation_budget), work,
         )?;
-        pieces.extend(band_pieces);
+        let exits = band.rows.exit_rows();
+        pieces.extend(band_pieces.into_iter().map(|mut piece| {
+            piece.exits = exits.clone();
+            piece
+        }));
         terminal = next;
     }
     Ok(Evaluated { representatives, bands, pieces, switch_terms, envelope, weights: std::cell::OnceCell::new() })
@@ -2330,6 +2398,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let refused = work.refusals();
         let step = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
             let mut proposed_rows = build_rows(&mut proposed_representatives, inputs.law, &proposal, inputs.economics, None, work)?;
+            {
+                let (start, end, _) = &ranges[band];
+                certify_exit_rows(inputs, &proposed_representatives, &mut proposed_rows, *start, *end, work)?;
+            }
             if proposed_representatives.interpolates_wealth() && proposed_representatives.len() == evaluated.representatives.len() {
                 // Compared on the same rows: certified on the envelope over
                 // every band and the proposal.
@@ -2425,7 +2497,7 @@ mod tests {
         Evaluated {
             representatives,
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
-            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0 }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, values, interpolation_error, enclosure: 0.0, reward: RewardHalf::default().term(0.0), solve_work: 0, exits: Vec::new() }],
             weights: std::cell::OnceCell::new(),
             switch_terms: vec![None; terminal.len()],
             envelope: vec![None; terminal.len()],
