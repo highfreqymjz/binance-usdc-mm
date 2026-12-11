@@ -886,6 +886,13 @@ impl Selector {
         false
     }
 
+    /// Region pruning, sound against the selection rule itself: a plan wins
+    /// only with the largest positive B = Â − ε (`choose`), where Â = q̂_a −
+    /// q̂₀ is the computed advantage and ε ≥ 0. Every computed read is a
+    /// convex combination of available released values, so q̂_a ≤
+    /// `score_upper` (immediate reward zero on this support), hence B ≤ Â ≤
+    /// `score_upper` − q̂₀. The baseline's model error enters ε and only
+    /// lowers B; it cannot make a pruned plan's B exceed the incumbent.
     fn entire_region_dominated(&self, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
         !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
             let Some((support, probability_error)) = cut.zero_reward_support() else { return false };

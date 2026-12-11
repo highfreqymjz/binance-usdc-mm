@@ -704,6 +704,26 @@ impl WealthRead {
 /// sup|V'| ≤ max(|1/high − 1/wl|, |1/low − 1/wr|). The linear interpolant
 /// at `at` is within (at − wl)(wr − at)/2 · sup|V''| of V(at), and V moves
 /// by at most half · sup|V'| over the enclosure. Outward-rounded.
+///
+/// Premises this rests on, each held by the code it names; a change that
+/// breaks one must make the read Unknown, not keep this bound:
+/// - Wealth never selects an action. `ReactivePolicy::react` reads an
+///   `Observable`, which has no wealth axis; the reference and disposal
+///   policies react identically at every wealth of a bracket.
+/// - Wealth-dependent legality is availability only. The margin and fee
+///   check (`value_successor`) refuses a reaction whose required capital
+///   exceeds the successor's equity by making the row Unknown, never by
+///   substituting another reaction; the check is monotone (if it passes
+///   at a wealth it passes at every larger one), so the left chain's
+///   availability certifies every exact path above it.
+/// - Cash changes are physical. Event cash, fees, Funding amounts
+///   (`funding_jump_for_representatives`) and the closeout change
+///   (`terminal::covered_closeout`) read the physical path, not wealth.
+/// - The envelope covers real paths: `wealth_envelope` takes the min and
+///   max over both targets of every read, so it brackets w + C for every
+///   w in [wl, wr], not only the node chains.
+/// - Nonpositive wealth is never interpolated: a ruin row is not
+///   available, and `low > 0` is required here.
 pub(crate) fn wealth_read_error(wl: f64, wr: f64, at: f64, half: f64, low: f64, high: f64) -> Result<f64> {
     if !(wl.is_finite() && wr.is_finite() && at.is_finite() && half.is_finite() && half >= 0.0)
         || !(wl > 0.0 && wl <= at - half && at + half <= wr)
