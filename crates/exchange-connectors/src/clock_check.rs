@@ -24,17 +24,17 @@ use std::{
 };
 
 /// Core halt latched when the venue clock offset is out of bounds or unverified.
-pub const SERVER_CLOCK_HALT: &str = "server_clock_offset";
+pub(crate) const SERVER_CLOCK_HALT: &str = "server_clock_offset";
 /// Default `execution.clock_check_interval_ms`.
-pub const DEFAULT_CLOCK_CHECK_INTERVAL_MS: u64 = 300_000;
+pub(crate) const DEFAULT_CLOCK_CHECK_INTERVAL_MS: u64 = 300_000;
 /// Measurements failing in a row (transport, HTTP or admission) after which
 /// the offset counts as unverified.
-pub const MAXIMUM_CLOCK_CHECK_FAILURES: u32 = 3;
+pub(crate) const MAXIMUM_CLOCK_CHECK_FAILURES: u32 = 3;
 /// Delay before measuring again after a failed measurement. The proof still
 /// held stays valid for one interval; waiting a whole interval per failure
 /// left a restarted Trader without streams for five minutes after one slow
 /// first TLS round trip on Tokyo Live.
-pub const CLOCK_CHECK_RETRY_MS: u64 = 2_000;
+pub(crate) const CLOCK_CHECK_RETRY_MS: u64 = 2_000;
 
 /// One server-time response and the local wall times around it.
 pub(crate) struct Measured {
@@ -80,7 +80,7 @@ pub(crate) struct ClockCheck {
 impl ClockCheck {
     /// Schedule a measurement an interval after `now`; a new driver calls
     /// `request_now` to acquire its initial clock proof immediately.
-    pub fn new(
+    pub(crate) fn new(
         interval_ms: u64,
         uncertainty_ms: u64,
         timeout_ms: u64,
@@ -112,10 +112,10 @@ impl ClockCheck {
         })
     }
     /// Whether this run latched the halt.
-    pub fn tripped(&self) -> bool {
+    pub(crate) fn tripped(&self) -> bool {
         self.tripped
     }
-    pub fn request_now(&mut self, now: Instant) {
+    pub(crate) fn request_now(&mut self, now: Instant) {
         self.next_due = now;
     }
     /// Starts a measurement when one is due: none in flight, the interval
@@ -123,7 +123,7 @@ impl ClockCheck {
     /// `wall_ms` (venue time within `uncertainty_ms` of it). `admit` books
     /// the request in the request budget and returns its service id;
     /// `send` runs on its own thread.
-    pub fn start(
+    pub(crate) fn start(
         &mut self,
         engine: &mut Engine,
         now: Instant,
@@ -189,7 +189,7 @@ impl ClockCheck {
     }
     /// Forget an old connection/clock epoch without freeing a worker slot.
     /// An already running HTTP read may finish, but cannot restore authority.
-    pub fn invalidate(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
+    pub(crate) fn invalidate(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
         self.minimum_request_ns = self.minimum_request_ns.max(now_ns);
         if let Some(pending) = &mut self.inflight
             && !pending.retired
@@ -212,7 +212,7 @@ impl ClockCheck {
     }
     /// Persist exact response/timing before counters, completion or authority.
     /// Processing time judges expiry only; it never replaces receive time.
-    pub fn poll(
+    pub(crate) fn poll(
         &mut self,
         engine: &mut Engine,
         now: impl FnOnce() -> Result<u64>,

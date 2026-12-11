@@ -13,14 +13,14 @@ use std::{collections::BTreeMap, sync::Arc};
 /// The observation contract of public market learning.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Spec {
+pub(crate) struct Spec {
     /// Immutable origin of the model clock; record times are seconds after it.
     pub time_origin_ns: u64,
     pub support: MarketSupport,
     pub maximum_market_age_ns: u64,
 }
 impl Spec {
-    pub fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.maximum_market_age_ns == 0 {
             return Err("learning window needs a market age bound".into());
         }
@@ -47,7 +47,7 @@ pub(crate) fn timestamp_resolution_ns(times: impl Iterator<Item = u64>) -> Resul
 /// One canonical aggregate trade message, in exchange lot units.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PublicTradeMark {
+pub(crate) struct PublicTradeMark {
     pub native_sequence: u64,
     pub event_ms: Option<u64>,
     pub transaction_ms: Option<u64>,
@@ -70,7 +70,7 @@ impl PublicTradeMark {
 /// A committed public receipt with its receive clock and native trade mark.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PublicEvent {
+pub(crate) struct PublicEvent {
     pub end: f64,
     pub receive_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +98,7 @@ impl PublicEvent {
         resolved
     }
 
-    pub fn aggressor_counts(&self) -> [u64; 2] {
+    pub(crate) fn aggressor_counts(&self) -> [u64; 2] {
         match self.trade.map(|trade| trade.side) {
             Some(1) => [1, 0],
             Some(-1) => [0, 1],
@@ -108,7 +108,7 @@ impl PublicEvent {
 }
 /// One uninterrupted observed sequence as the public fits read it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PublicRun {
+pub(crate) struct PublicRun {
     pub start: f64,
     /// Last observed covariate at the left edge after trimming.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -134,7 +134,7 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
 /// Applies the receipt gates to committed public batches and keeps the
 /// coverage boundary: a batch the gates refuse ends the run.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Assembler {
+pub(crate) struct Assembler {
     spec: Spec,
     /// Book levels per side of the depth imbalance covariate in force
     /// (the public learner's choice, `public_learner::DepthLevels`).
@@ -152,7 +152,7 @@ pub struct Assembler {
 }
 
 impl Assembler {
-    pub fn new(spec: Spec, levels: usize) -> Result<Self> {
+    pub(crate) fn new(spec: Spec, levels: usize) -> Result<Self> {
         spec.validate()?;
         if levels == 0 {
             return Err("the depth imbalance needs at least one level".into());
@@ -169,7 +169,7 @@ impl Assembler {
         })
     }
     /// A new level count for the records from now on.
-    pub fn set_levels(&mut self, levels: usize) -> Result<()> {
+    pub(crate) fn set_levels(&mut self, levels: usize) -> Result<()> {
         if levels == 0 {
             return Err("the depth imbalance needs at least one level".into());
         }
@@ -177,10 +177,10 @@ impl Assembler {
         Ok(())
     }
     /// The level count in force.
-    pub fn levels(&self) -> usize {
+    pub(crate) fn levels(&self) -> usize {
         self.levels
     }
-    pub fn breaks(&self) -> &BTreeMap<String, u64> {
+    pub(crate) fn breaks(&self) -> &BTreeMap<String, u64> {
         &self.breaks
     }
     /// Check the coverage state read from a checkpoint.
@@ -196,7 +196,7 @@ impl Assembler {
     pub(crate) fn has_open_run(&self) -> bool {
         self.public_start.is_some()
     }
-    pub fn end(&mut self, reason: &str) {
+    pub(crate) fn end(&mut self, reason: &str) {
         count(&mut self.breaks, reason);
         self.public_start = None;
         self.last_time = None;

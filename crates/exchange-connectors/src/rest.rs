@@ -44,7 +44,7 @@ pub struct Derived {
 }
 mod body_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(body: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         match std::str::from_utf8(body) {
             Ok(text) => serializer.serialize_str(text),
             Err(_) => serializer.collect_seq(body),
@@ -56,7 +56,7 @@ mod body_bytes {
         Text(String),
         Bytes(Vec<u8>),
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         Ok(match Body::deserialize(deserializer)? {
             Body::Text(text) => text.into_bytes(),
             Body::Bytes(bytes) => bytes,

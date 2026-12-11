@@ -75,12 +75,12 @@ fn sigmoid(x: f64) -> f64 {
 
 impl DepthLevels {
     /// The candidates the selection holds now.
-    pub fn candidates(&self) -> usize {
+    pub(crate) fn candidates(&self) -> usize {
         self.candidates.len()
     }
 
     /// A coverage break: the next record opens a new run.
-    pub fn interrupt(&mut self) {
+    pub(crate) fn interrupt(&mut self) {
         self.previous = None;
     }
 
@@ -90,7 +90,7 @@ impl DepthLevels {
     /// record (`memory`, at the features in force `features`). Returns the
     /// count that comes in force, if one does.
     #[allow(clippy::too_many_arguments)]
-    pub fn observe(
+    pub(crate) fn observe(
         &mut self, time: f64, receive_ns: u64, imbalances: &[Option<f64>], channel: Option<usize>,
         parameters: &Parameters, memory: Option<&mm_core::joint::hawkes::Memory>, features: &[f64],
         forgetting_per_second: f64,

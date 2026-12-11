@@ -193,7 +193,7 @@ fn ws_request_hash(method: crate::network::command::WsMethod, params: &BTreeMap<
 impl AsyncReads {
     /// Independent reads in flight at once, at most `capacity` (at least 1);
     /// each is admitted, reserved and journaled on its own.
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             pending: Vec::new(),
             completed_id: None,
@@ -211,11 +211,11 @@ impl AsyncReads {
         Ok(self.pending.iter().any(|p| p.request_hash == request_hash))
     }
     /// Whether `wire` would start a new read (none of it is in flight).
-    pub fn needs_admission(&self, wire: &WireRequest) -> Result<bool> {
+    pub(crate) fn needs_admission(&self, wire: &WireRequest) -> Result<bool> {
         let request_hash = fingerprint(wire)?;
         Ok(!self.pending.iter().any(|p| p.request_hash == request_hash))
     }
-    pub fn cancel_unsent(&self) {
+    pub(crate) fn cancel_unsent(&self) {
         for pending in &self.pending {
             let _ = pending.permit.compare_exchange(
                 0,
@@ -225,7 +225,7 @@ impl AsyncReads {
             );
         }
     }
-    pub fn abandon(&mut self, engine: &mut Engine) -> Result<()> {
+    pub(crate) fn abandon(&mut self, engine: &mut Engine) -> Result<()> {
         self.cancel_unsent();
         for pending in &mut self.pending {
             if !pending.abandoned {
@@ -240,19 +240,19 @@ impl AsyncReads {
         }
         Ok(())
     }
-    pub fn completed_id(&self) -> Option<u64> {
+    pub(crate) fn completed_id(&self) -> Option<u64> {
         self.completed_id
     }
-    pub fn write_pending(&self) -> bool {
+    pub(crate) fn write_pending(&self) -> bool {
         self.pending_write_kind().is_some()
     }
-    pub fn pending_write_kind(&self) -> Option<Kind> {
+    pub(crate) fn pending_write_kind(&self) -> Option<Kind> {
         self.pending.iter().find_map(|pending| {
             (!pending.kind.is_query()).then_some(pending.kind)
         })
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn poll(
+    pub(crate) fn poll(
         &mut self,
         engine: &mut Engine,
         binding: &Binding,
