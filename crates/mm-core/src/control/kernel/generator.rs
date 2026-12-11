@@ -1434,9 +1434,10 @@ impl JointRows {
             if let Some(boundary) = self.boundary_value[i] {
                 boundary.validate()?;
                 let price_empty = self.price_increment.as_ref()
-                    .is_none_or(|coupling| coupling.diagonal[i] == 0.0);
+                    .is_none_or(|coupling| coupling.diagonal.get(i).is_some_and(|&value| value == 0.0));
                 let tilt_empty = self.tilt_response.as_ref().is_none_or(|responses| responses.iter().all(|response| {
-                    response.rate.diagonal[i] == 0.0 && response.increment.diagonal[i] == 0.0
+                    response.rate.diagonal.get(i).is_some_and(|&value| value == 0.0)
+                        && response.increment.diagonal.get(i).is_some_and(|&value| value == 0.0)
                 }));
                 if self.status[i] != RowStatus::Unbuilt || departure != 0.0
                     || start != end || self.reward[i] != Interval::point(0.0)
