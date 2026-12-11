@@ -589,12 +589,29 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   Binance USD-M request-weight pool the same reserve (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
+/// The admission bound split by responsibility (review P0 on #882):
+/// `admission = network + decision + durable/handoff`. The decision share is
+/// the decision SLO (`resource_pressure::DECISION_SLO_NS`, final design §7),
+/// the durable record and worker hand-off share is
+/// `rest::DELIVERY_SCHEDULING_MARGIN_MS`, and the network timeout is what
+/// remains. An admission bound leaving no positive network share is refused;
+/// the event thread's decision budget is exactly the decision share
+/// (`driver::Driver::with_claim`).
+pub fn network_timeout_ms(admission_ms: u64) -> Result<u64> {
+    let decision = crate::model_lifecycle::resource_pressure::DECISION_SLO_NS.div_ceil(1_000_000);
+    admission_ms.checked_sub(decision)
+        .and_then(|rest| rest.checked_sub(crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
+        .filter(|network| *network > 0)
+        .ok_or_else(|| format!(
+            "execution.maximum_admission_ms ({admission_ms}) leaves no network time after the \
+             decision share ({decision} ms) and the durable/hand-off share \
+             ({} ms)", crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
+}
 /// The one network timing contract (closeout contract §3.3), derived from
 /// the configured admission, health and cycle bounds, the venue's routes and
 /// the request budget's official limits; nothing about it is configured.
 ///
-/// - A request completes within its admission bound: `timeout_ms =
-///   maximum_admission_ms`.
+/// - A request's network share of its admission bound (`network_timeout_ms`).
 /// - The light refresh period `r` and the ping interval `p` share one slack:
 ///   a deadman renewal admitted late in a refresh period completes within
 ///   health only if `r + p ≤ S = health_ttl_ms − 2 × maximum_cycle_ms −
@@ -611,7 +628,7 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   completion bound without a frame (`silence_timeout_ms = p + timeout`).
 pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
     let admission = config.execution.maximum_admission_ms;
-    config.timeout_ms = admission;
+    config.timeout_ms = network_timeout_ms(admission)?;
     let recovery = &config.execution.recovery;
     let slack = recovery.health_ttl_ms
         .checked_sub(recovery.maximum_cycle_ms.checked_mul(2).ok_or("cycle overflow")?)
@@ -659,7 +676,7 @@ pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
             messages.capacity, messages.window_ms));
     }
     config.ping_interval_ms = ping;
-    config.silence_timeout_ms = ping.checked_add(admission).ok_or("silence overflow")?;
+    config.silence_timeout_ms = ping.checked_add(config.timeout_ms).ok_or("silence overflow")?;
     Ok(())
 }
 /// The recovery cadence, derived from the configured health and cycle

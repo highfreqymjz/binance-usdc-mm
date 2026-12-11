@@ -1033,6 +1033,13 @@ pub(crate) fn optimize_live_quotes(
     // The decision runs on the event thread, which must also renew its writer
     // lease; its compute time is bounded by that host budget as well.
     let budget_ns = EVENT_THREAD_COMPUTE_BUDGET_NS.with(std::cell::Cell::get);
+    // Only a positive remaining budget starts the economic search; without
+    // one the decision is Unknown (no fabricated completed decision), and
+    // due obligations are served by the protective path, which does not
+    // depend on it.
+    if budget_ns == 0 {
+        return Err("Unknown: no event-thread decision budget remains".into());
+    }
     let mut work = super::inventory::ResourceLimitedWork::new(
         control
             .active_continuation()

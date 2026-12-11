@@ -256,14 +256,18 @@ impl Driver {
         {
             return Err("invalid driver lease/write bounds".into());
         }
-        // A service response may arrive up to the client timeout after its
-        // send and must be persisted before its reservation retires at the
-        // admission bound; the event thread stays unresponsive at most for the
-        // difference, so a live decision on it may spend no more. That is also
-        // well within the lease renewal third.
+        // The admission bound is split by responsibility
+        // (`daemon::network_timeout_ms`): network, durable record and
+        // hand-off, and the decision. A live decision on the event thread may
+        // spend only the decision share, within the lease renewal third; a
+        // split leaving it nothing is refused, never run with a zero budget.
+        let decision_ms = config.maximum_admission_ms.checked_sub(timeout_ms)
+            .and_then(|rest| rest.checked_sub(crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
+            .filter(|decision| *decision > 0)
+            .ok_or("execution.maximum_admission_ms leaves no decision share after the \
+                    network timeout and the durable/hand-off share")?;
         mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|budget| budget.set(
-            config.maximum_admission_ms.saturating_sub(timeout_ms)
-                .min(config.lease_ms / 3).saturating_mul(1_000_000),
+            decision_ms.min(config.lease_ms / 3).saturating_mul(1_000_000),
         ));
         let Link {
             client,
