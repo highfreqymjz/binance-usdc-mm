@@ -1132,16 +1132,24 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     let wealth_rows = ordinary.leaves.iter().any(|leaf| leaf.points().iter().any(|(state, _)| state.wealth.is_some()));
     let (at_cutoff, reward) = if wealth_rows {
         let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.cutoff_ns);
-        let terminal = Terminal {
+        let mut terminal = Terminal {
             values: vec![0.0; rows.len()],
-            available: representatives.leaves.iter().map(|leaf| {
-                leaf.point.is_some_and(|state| {
-                    state.funding_cursor == funding_cursor && super::terminal::wealth_is_final(&state.core)
-                })
-            }).collect(),
+            available: vec![false; rows.len()],
             span_error: 0.0,
             enclosure: 0.0,
         };
+        for (row, leaf) in representatives.leaves.iter().enumerate() {
+            let Some(state) = leaf.point.filter(|state| state.funding_cursor == funding_cursor) else { continue };
+            work.charge(1)?;
+            if let Some(value) = super::terminal::covered_closeout(
+                &state, inputs.contract, inputs.disposal_economics, inputs.cutoff_ns,
+            )? {
+                terminal.values[row] = value.midpoint();
+                terminal.available[row] = true;
+                let distance = value.sub(Interval::point(terminal.values[row]))?;
+                terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
+            }
+        }
         let reward = reward_half(&rows, &terminal.available).term(0.0);
         (terminal, reward)
     } else {

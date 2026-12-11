@@ -59,6 +59,68 @@ pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
 
 use serde::Serialize;
 
+/// At the valuation cutoff, price the remaining position against a fully
+/// covered executable touch. This marks the residual liability at that
+/// instant; the actual protective order still follows its execution clock.
+pub(super) fn covered_closeout(
+    state: &ModelState, contract: &Contract, economics: &super::kernel::generator::RowEconomics<'_>,
+    cutoff_ns: u64,
+) -> crate::Result<Option<Interval>> {
+    let Some(wealth) = state.wealth else { return Ok(None) };
+    let core = &state.core;
+    if wealth_is_final(core) {
+        return Ok(Some(Interval::point(0.0)));
+    }
+    if core.inventory == 0 || core.orders.iter().any(Option::is_some)
+        || core.pending.iter().any(Option::is_some) || core.deferred.iter().any(Option::is_some)
+        || core.unreported.iter().any(Option::is_some)
+        || !contract.fee_schedule.as_ref().is_some_and(|fees| fees.usable_at(cutoff_ns / 1_000_000))
+    {
+        return Ok(None);
+    }
+
+    let Some([bid, ask]) = core.economic_bbo_atoms else { return Ok(None) };
+    let tick = economics.tick_atoms;
+    if tick <= 0 || bid <= 0 || ask <= bid || bid % tick != 0 || ask % tick != 0 {
+        return Ok(None);
+    }
+    let side = usize::from(core.inventory > 0);
+    let lots = core.inventory.unsigned_abs();
+    let opposite = 1 - side;
+    let touch = [bid, ask][opposite];
+    // BookTicker depth is stored rounded up to lots. One less than the
+    // rounded quantity is covered even when the original depth was fractional.
+    if core.touch_lots[opposite].is_none_or(|depth| depth.saturating_sub(1) < lots) {
+        return Ok(None);
+    }
+    let limit = if let Some(reduce) = core.reduce {
+        let Some(request) = reduce.command.replacement else { return Ok(None) };
+        if reduce.side != side || reduce.executed.is_some() || request.lots < lots || request.price_ticks <= 0 {
+            return Ok(None);
+        }
+        request.price_ticks
+    } else {
+        match disposal_action(contract, core.inventory, core.economic_bbo_atoms)? {
+            DisposalAction::TouchLimit { lots: covered, price_ticks, .. } if covered == lots => price_ticks,
+            _ => return Ok(None),
+        }
+    };
+    if (side == 0 && limit < touch / tick) || (side == 1 && limit > touch / tick) {
+        return Ok(None);
+    }
+
+    let x = super::reward::EconomicPrice::from_bbo_atoms(bid, ask)?;
+    let cost_ticks = Interval::from_integer(i128::from(ask - bid))
+        .mul(Interval::from_integer(i128::from(lots)))?
+        .div_positive(Interval::from_integer(2 * i128::from(tick)))?;
+    let (change, _) = economics.pricing.taker_reduction(Some(x), side, lots, cost_ticks)?;
+    match super::reward::log_wealth_transition(wealth.interval(), change) {
+        Ok((_, utility)) => Ok(Some(utility)),
+        Err(reason) if reason.starts_with("Unknown") => Ok(None),
+        Err(reason) => Err(reason),
+    }
+}
+
 /// Covered canonical depth at a protective decision, on the reducing side.
 /// Its touch can differ from the economic BookTicker BBO.
 #[derive(Debug, Clone, Copy, Serialize)]
