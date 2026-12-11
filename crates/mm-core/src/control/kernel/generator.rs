@@ -894,6 +894,8 @@ pub(crate) struct JointRows {
     /// release horizon. Such rows are absorbing leaves in value projection.
     /// No enclosure means the row remains Unknown.
     pub boundary_value: Vec<Option<Interval>>,
+    /// Marks whose destination could not be admitted to the CSR.
+    pub frontier: Option<(usize, Vec<FrontierMark>)>,
     /// The counted pair (bid, ask) of each absorbing stopped row, appended
     /// after the state rows (a counting extension with an absorbing stop).
     pub stopped: Vec<[u64; 2]>,
@@ -901,6 +903,13 @@ pub(crate) struct JointRows {
     /// private fill price tilt θ_s at the law's θ⁰ (`Counting::tilt_response`),
     /// on the same projection and integration weights as L and L¹.
     pub tilt_response: Option<[TiltCoupling; 2]>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FrontierMark {
+    pub target: ModelState,
+    pub rate: f64,
+    pub reward: Interval,
 }
 
 /// ∂L/∂θ_s (`rate`: off-diagonal on L's pattern, diagonal minus their sum,
@@ -1134,6 +1143,7 @@ fn response_error(error: impl std::fmt::Display) -> String {
 struct NodeRow {
     ruin: bool,
     truncated: bool,
+    frontier: Vec<FrontierMark>,
     entries: BTreeMap<usize, (f64, f64)>,
     self_increment: f64,
     /// The tilt response of the entries, per side: (∂rate, ∂rate·ΔX) by
@@ -1149,6 +1159,7 @@ impl NodeRow {
         Self {
             ruin: false,
             truncated: false,
+            frontier: Vec::new(),
             entries: BTreeMap::new(),
             self_increment: 0.0,
             tilt: None,
@@ -1238,6 +1249,10 @@ fn node_row(
     };
     work.reserve_memory(mark_work.checked_mul(entry_bytes + tilt_bytes + stopped_bytes)
         .ok_or("generator entry allocation size overflow")?)?;
+    if state.wealth.is_some() && counting.is_none() {
+        work.reserve_memory(mark_work.checked_mul(std::mem::size_of::<FrontierMark>())
+            .ok_or("generator frontier allocation size overflow")?)?;
+    }
     let mut reuse_marks = shared && state.wealth.is_some();
     if reuse_marks && physical_marks.len() < mark_work {
         let additional = mark_work - physical_marks.len();
@@ -1312,12 +1327,17 @@ fn node_row(
             let refused = work.refusals();
             let target = match stopped {
                 Some(counting) => stopped_index(successor.state.counts().0, &counting)?,
+                None if row.truncated && representatives.index(&successor.state).is_none() => {
+                    row.frontier.push(FrontierMark { target: successor.state, rate: flux, reward: scored });
+                    continue;
+                }
                 None => match representatives.register(&successor.state, work, true) {
                     Ok(target) => target,
                     Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
                         work.recovered();
                         row.truncated = true;
-                        return Ok(row);
+                        row.frontier.push(FrontierMark { target: successor.state, rate: flux, reward: scored });
+                        continue;
                     }
                     Err(error) => return Err(error),
                 },
@@ -1446,6 +1466,7 @@ pub(crate) fn build_rows(
         price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
         status: Vec::new(),
         boundary_value: Vec::with_capacity(boundary_rows),
+        frontier: None,
         stopped: stopped.clone(),
         tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
             let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
@@ -1459,6 +1480,9 @@ pub(crate) fn build_rows(
             Ok(row) => (row, RowStatus::Built),
             Err(status) => (NodeRow::empty(), status),
         };
+        if !row.frontier.is_empty() {
+            rows.frontier = Some((rows.status.len(), row.frontier));
+        }
         let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
         entries.sort_unstable_by_key(|(target, _)| *target);
         let mut departure = 0.0;
@@ -1542,6 +1566,9 @@ impl JointRows {
             .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
             .saturating_add(vec_heap(&self.boundary_value))
             .saturating_add(vec_heap(&self.stopped));
+        if let Some((_, marks)) = &self.frontier {
+            bytes = bytes.saturating_add(vec_heap(marks));
+        }
         if let Some(coupling) = &self.price_increment {
             bytes = bytes.saturating_add(vec_heap(&coupling.row_start)).saturating_add(vec_heap(&coupling.column))
                 .saturating_add(vec_heap(&coupling.value)).saturating_add(vec_heap(&coupling.diagonal));
@@ -1578,6 +1605,7 @@ impl JointRows {
             price_increment: None,
             status: vec![RowStatus::Built; n],
             boundary_value: vec![None; n],
+            frontier: None,
             stopped: Vec::new(),
             tilt_response: None,
         };
@@ -1593,6 +1621,17 @@ impl JointRows {
     /// distinct sorted columns, no stored diagonal, rows summing to zero.
     pub(crate) fn validate(&self) -> Result<()> {
         let n = self.len();
+        if let Some((row, marks)) = &self.frontier {
+            if self.status.get(*row) != Some(&RowStatus::Unbuilt) || marks.is_empty() {
+                return Err("invalid generator frontier row".into());
+            }
+            for mark in marks {
+                if mark.target.wealth.is_none() || !(mark.rate.is_finite() && mark.rate > 0.0) {
+                    return Err("invalid generator frontier mark".into());
+                }
+                mark.reward.validate()?;
+            }
+        }
         if self.row_start.len() != n + 1 || self.reward.len() != n || self.status.len() != n
             || self.boundary_value.len() != n
             || self.components.len() != n || self.column.len() != self.rate.len()
