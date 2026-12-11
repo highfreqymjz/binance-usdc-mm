@@ -619,6 +619,7 @@ pub(crate) struct Representatives {
     by_physical: BTreeMap<PhysicalState, BTreeMap<ValueCoordinate, usize>>,
     anchors: Vec<OrderKey>,
     pub(crate) reuse_funding_domains: bool,
+    wealth_cell_log_width: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -693,6 +694,48 @@ impl Representatives {
         })
     }
 
+    fn coalesce_pending_wealth(
+        &mut self, state: &ModelState, expanded: &[bool], work: &mut dyn SolverWork,
+    ) -> Result<Option<usize>> {
+        let Some(width_limit) = self.wealth_cell_log_width else { return Ok(None) };
+        if let Some(index) = self.index(state).or_else(|| self.enclosing_index(state)) {
+            return Ok(Some(index));
+        }
+        let (physical, coordinate) = self.coordinates(state);
+        let Some(wanted) = coordinate.wealth.map(|wealth| wealth.interval()) else { return Ok(None) };
+        let Some(domains) = self.by_physical.get(&physical) else { return Ok(None) };
+        work.charge(domains.len())?;
+        let first = ValueCoordinate { wealth: None, ..coordinate };
+        let mut best: Option<(f64, ValueCoordinate, usize, Interval)> = None;
+        for (&candidate, &row) in domains.range(first..)
+            .take_while(|(candidate, _)| candidate.funding_cursor == coordinate.funding_cursor)
+        {
+            if expanded.get(row).copied().unwrap_or(false) { continue; }
+            let Some(current) = candidate.wealth.map(|wealth| wealth.interval()) else { continue };
+            let hull = current.hull(wanted);
+            let log_width = Interval::point(hull.upper).ln_positive()?
+                .sub(Interval::point(hull.lower).ln_positive()?)?.upper;
+            if log_width > width_limit { continue; }
+            if best.as_ref().is_none_or(|(smallest, ..)| log_width < *smallest) {
+                best = Some((log_width, candidate, row, hull));
+            }
+        }
+        let Some((_, old_coordinate, row, hull)) = best else { return Ok(None) };
+        let widened = ValueCoordinate { wealth: Some(WealthKey::new(hull)?), ..old_coordinate };
+        if widened == old_coordinate { return Ok(Some(row)); }
+        if self.by_physical.get(&physical).is_some_and(|domains| domains.contains_key(&widened)) {
+            return Err("pending wealth cell collided with an existing domain".into());
+        }
+        work.reserve_memory(std::mem::size_of::<(ValueCoordinate, usize)>())?;
+        let coordinates = self.by_physical.get_mut(&physical).ok_or("missing physical wealth domains")?;
+        if coordinates.remove(&old_coordinate) != Some(row) {
+            return Err("pending wealth cell index changed during coalescing".into());
+        }
+        coordinates.insert(widened, row);
+        self.nodes[row].state.wealth = widened.wealth;
+        Ok(Some(row))
+    }
+
     /// The row of `state`, a new one when it is none yet, admitted against
     /// the resources first: past them the refusal is the error (the build
     /// keeps the rows not expanded as unbuilt responsibilities, their
@@ -765,6 +808,7 @@ impl Representatives {
         if !(log_width.is_finite() && log_width > 0.0) {
             return Err("invalid wealth-cell log width".into());
         }
+        self.wealth_cell_log_width = Some(log_width);
         let refused = work.refusals();
         let mut order = Vec::new();
         let admitted = reserve_solver_items::<usize>(work, points.len())
@@ -1337,6 +1381,7 @@ fn node_row(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
+    expanded: &[bool],
     work: &mut dyn SolverWork,
     events: &mut Vec<PredictedEvent>,
     predicted_at: &mut Option<PhysicalState>,
@@ -1510,18 +1555,28 @@ fn node_row(
                     });
                     continue;
                 }
-                (None, None) => match representatives.register(&successor.state, Some((work, true))) {
-                    Ok(target) => target,
-                    Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
-                        work.recovered();
-                        row.truncated = true;
-                        row.frontier.push(FrontierMark {
-                            target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
-                        });
-                        continue;
+                (None, None) => {
+                    let pending = if reuse_domains {
+                        representatives.coalesce_pending_wealth(&successor.state, expanded, work)
+                    } else {
+                        Ok(None)
+                    };
+                    match pending.and_then(|pending| match pending {
+                        Some(target) => Ok(target),
+                        None => representatives.register(&successor.state, Some((work, true))),
+                    }) {
+                        Ok(target) => target,
+                        Err(_) if state.wealth.is_some() && counting.is_none() && work.refused_since(refused) => {
+                            work.recovered();
+                            row.truncated = true;
+                            row.frontier.push(FrontierMark {
+                                target: actual_target, rate: flux, cash_change: successor.reward.profit, log_reward: scored,
+                            });
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
-                },
+                }
             };
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
@@ -1589,6 +1644,8 @@ pub(crate) fn build_rows(
     }
     let mut built = Vec::with_capacity(seeds);
     built.resize_with(seeds, || Err(RowStatus::Unbuilt));
+    reserve_solver_items::<bool>(work, seeds)?;
+    let mut expanded = vec![false; seeds];
     let mut events = Vec::new();
     let mut predicted_at = None;
     let mut physical_marks = Vec::new();
@@ -1641,9 +1698,26 @@ pub(crate) fn build_rows(
             built.resize_with(batch_end, || Err(RowStatus::Unbuilt));
         }
         let index = order.get(next - batch_start).copied().unwrap_or(next);
+        if expanded.len() < representatives.len() {
+            let additional = representatives.len() - expanded.len();
+            let refused = work.refusals();
+            let growth = reserve_solver_items::<bool>(work, additional)
+                .and_then(|()| expanded.try_reserve_exact(additional).map_err(|_| {
+                    crate::control::inventory::allocation_refused(work, "solver resource exhausted: expanded row marks")
+                }));
+            match growth {
+                Ok(()) => expanded.resize(representatives.len(), false),
+                Err(_) if work.refused_since(refused) => {
+                    work.recovered();
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        expanded[index] = true;
         let refused = work.refusals();
         let state = representatives.nodes[index].state;
-        let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
+        let row = match node_row(representatives, index, &state, law, policy, economics, counting, &expanded, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
             Ok(row) if row.ruin => Err(RowStatus::Ruin),
             Ok(row) => Ok(row),
             Err(_) if work.refused_since(refused) => {
