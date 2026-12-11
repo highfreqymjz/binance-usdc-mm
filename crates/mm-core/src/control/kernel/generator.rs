@@ -1789,8 +1789,24 @@ impl JointRows {
             rate.add(mark.log_reward.scale(mark.rate)?)
         })?;
         reward_rate.validate()?;
+        let edges = self.row_start[row]..self.row_start[row + 1];
+        // Non-CSR marks all leave the source here: the source has a
+        // closeout liability, while each omitted destination is final.
+        let exit = self.rate[edges].iter().copied().chain(marks.iter().map(|mark| mark.rate))
+            .try_fold(Interval::point(0.0), |sum, rate| sum.add(Interval::point(rate)))?;
         let elapsed = Interval::new(0.0, duration.upper)?;
-        let value = closeout.hull(Interval::point(0.0)).add(elapsed.mul(reward_rate)?)?;
+        let log_survival = Interval::point(0.0).sub(elapsed.mul(exit)?)?;
+        let survival = log_survival.exp()?.clamp(0.0, 1.0)?;
+        // Integrate survival while the liability remains open. The
+        // expected time in the source is at most both t and 1 / λ.
+        let holding = if exit.lower > 0.0 {
+            let reciprocal = Interval::point(1.0).div_positive(Interval::point(exit.lower))
+                .map_or(duration.upper, |bound| bound.upper);
+            Interval::new(0.0, duration.upper.min(reciprocal))?
+        } else {
+            elapsed
+        };
+        let value = survival.mul(closeout)?.add(holding.mul(reward_rate)?)?;
         self.final_exit_certificate = Some((row, value));
         Ok(())
     }
