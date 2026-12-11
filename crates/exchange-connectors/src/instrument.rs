@@ -28,19 +28,6 @@ pub fn official_rules(binding: &Binding, parsed: &Result<Value>) -> OfficialRule
         },
     }
 }
-/// The kernel's `maximum_orders` (concurrent nonterminal orders) within the
-/// venue's per-symbol open-order limit (Binance MAX_NUM_ORDERS; none when
-/// the filter is absent). Recovery checks this at every rules read.
-pub fn check_orders(max_num_orders: Option<u64>, maximum_orders: usize) -> Result<()> {
-    if let Some(limit) = max_num_orders
-        && u64::try_from(maximum_orders).map_or(true, |n| n > limit)
-    {
-        return Err(format!(
-            "maximum_orders {maximum_orders} exceeds Binance MAX_NUM_ORDERS {limit}"
-        ));
-    }
-    Ok(())
-}
 /// The parsed exchangeInfo reply against the bound contract; the symbol's
 /// MAX_NUM_ORDERS when they agree.
 pub fn validate(binding: &Binding, raw: &Value) -> Result<Option<u64>> {

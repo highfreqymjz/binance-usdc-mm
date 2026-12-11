@@ -428,7 +428,7 @@ impl Recovery {
             watermarks_before: None,
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
-            read_commission: true,
+            read_commission: reads_commission(&binding),
             read_rules: true,
             proof: vec![],
             before: vec![],
@@ -459,9 +459,14 @@ impl Recovery {
         self.read_commission = false;
         self
     }
-    /// Whether this cycle reads the commission rate.
-    pub fn reads_commission(&self) -> bool {
-        self.read_commission
+    pub(crate) fn started_ns(&self) -> u64 {
+        self.started_ns
+    }
+
+    /// Conservative start of the commission proof for a recovered cycle.
+    /// Later account reads do not extend validity of an earlier fee read.
+    pub(crate) fn commission_proof_started_ns(&self) -> Option<u64> {
+        self.read_commission.then_some(self.started_ns)
     }
     /// One step of the cycle: the reads of the current wave are sent or
     /// collected.
@@ -704,11 +709,8 @@ impl Recovery {
                         reported_income_ms: Some(self.policy.inception_ms),
                     });
                 }
-                let bound = engine.state().config.maximum_frame_facts;
-                if bound == 0 {
-                    return Err("zero recovery fact bound".into());
-                }
-                for chunk in fills.chunks(bound) {
+                let page_rows = crate::binance_history::HISTORY_PAGE_ROWS;
+                for chunk in fills.chunks(page_rows) {
                     session.apply_history(engine, chunk, &trade_history_hash, vec![], now)?;
                 }
                 let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
@@ -720,7 +722,7 @@ impl Recovery {
                     for group in extra.chunk_by(|left, right| {
                         left.is_funding_cash() == right.is_funding_cash()
                     }) {
-                        for chunk in group.chunks(bound) {
+                        for chunk in group.chunks(page_rows) {
                             session.apply_history(engine, &[], &cash_history_hash, chunk.to_vec(), now)?;
                         }
                     }
@@ -977,6 +979,7 @@ impl Recovery {
                         let reserve = crate::binance_request_load::standing_reserve(
                             &engine.state().config,
                             &engine.state().requests,
+                            engine.state().protection_order_scope()?,
                         )?;
                         let pools = crate::binance_request_load::pools_from_limits(limits, &reserve)?;
                         let renewal = Some(engine.state().safety.policy.renewal_interval_ms());
@@ -1433,6 +1436,9 @@ pub fn refresh_refusal(
     let light = &policy.light;
     if state.handback_sequence.is_some() {
         return Err("watchdog handback requires full reconciliation".into());
+    }
+    if state.reduce_reconciliation_required_after().is_some() {
+        return Err("disputed reduction requires full reconciliation".into());
     }
     for halt in std::iter::once("reconciliation_required").chain(session.reconcile_clears()) {
         if state.halted.contains(halt) {

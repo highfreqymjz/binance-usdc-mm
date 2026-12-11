@@ -74,10 +74,6 @@ const BINANCE_NOT_AMENDED: &[i64] = &[
 /// only. Every other 5xx is unknown.
 const BINANCE_THROTTLED: i64 = -1008;
 
-/// Refusals of a reduce-only order that say it would not reduce the venue's
-/// position: the venue's inventory is not the ledger's. Binance -2022 ReduceOnly rejected, -2024 position
-/// not sufficient, -4118 reduce-only margin check failed.
-const NOT_REDUCING: &[&str] = &["binance:-2022", "binance:-2024", "binance:-4118"];
 /// Binance codes that say the account itself is restricted, whatever the
 /// write: -2017 API keys locked, -4109 inactive account, -4192 cooling-off
 /// period, -4402 regional compliance restriction. Every write fails while
@@ -96,11 +92,6 @@ pub fn account_restriction(response: &Response) -> Option<i64> {
     }
     let body = serde_json::from_slice::<Value>(&response.body).ok()?;
     body.get("code")?.as_i64().filter(|code| BINANCE_ACCOUNT_RESTRICTED.contains(code))
-}
-
-/// Whether a `Verdict::NotExecuted` rule disputes the position.
-pub fn disputes_position(rule: &str) -> bool {
-    NOT_REDUCING.contains(&rule)
 }
 
 pub fn classify(binding: &Binding, operation: Operation, response: &Response) -> Verdict {

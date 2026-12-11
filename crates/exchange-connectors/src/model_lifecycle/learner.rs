@@ -5502,7 +5502,7 @@ fn queue_filter_budget_at(
     // and by one event's share of the 5 ms SLO (the SLO itself before that
     // share is measured). The Core reads `stop` each time the entries formed
     // double, so the clock's own cost stays out of the cost per entry.
-    let states = resource_pressure::memory_for_queue_filter().and_then(|memory| {
+    let states = resource_pressure::unreserved_memory_headroom().and_then(|memory| {
         u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok()
             .filter(|bytes| *bytes > 0).map(|bytes| memory / bytes)
     });

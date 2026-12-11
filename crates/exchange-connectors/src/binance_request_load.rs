@@ -72,9 +72,9 @@ pub fn background_allowance(capacity: u64, reserved: u64) -> u64 {
 pub fn standing_reserve(
     config: &mm_core::engine::Config,
     requests: &ManagedRequests,
+    orders: u64,
 ) -> Result<mm_core::request_budget::Costs> {
-    let mut reserve = protection_footprint(config, requests)?;
-    let orders = u64::try_from(config.maximum_orders).map_err(|_| "reserve order count overflow")?;
+    let mut reserve = protection_footprint(config, requests, orders)?;
     for (kind, times) in [
         ("ws_cancel", orders),
         ("ws_order_status", orders),
@@ -362,7 +362,7 @@ pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
 }
 
 /// One bounded protective continuation, reserved before any new risk. It
-/// covers all configured possible orders (including a pending candidate),
+/// covers live and unresolved orders (including prospective quotes),
 /// both venue sweep types, one full account/history page per kind, per-order
 /// queries/cancels, the declared three renewal attempts, stream maintenance,
 /// and one reduce when the contract permits it. Further pages, repeated
@@ -371,20 +371,20 @@ pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
 pub fn protection_footprint(
     config: &mm_core::engine::Config,
     requests: &ManagedRequests,
+    count: u64,
 ) -> Result<mm_core::request_budget::Costs> {
-    protection_footprint_for_scope(config, requests,
+    protection_footprint_for_scope(config, requests, count,
         config.contract.capabilities.reduce_only_limit || config.contract.capabilities.reduce_only_market)
 }
 
 pub(crate) fn protection_footprint_for_scope(
     config: &mm_core::engine::Config,
     requests: &ManagedRequests,
+    count: u64,
     includes_reduce: bool,
 ) -> Result<mm_core::request_budget::Costs> {
     use mm_core::{request_budget::Costs, service::Kind};
     validate_capability_costs(requests)?;
-    let count =
-        u64::try_from(config.maximum_orders).map_err(|_| "protection order count overflow")?;
     let mut total = Costs::new();
     let mut add = |costs: Costs, times: u64| -> Result<()> {
         for (dimension, cost) in costs {

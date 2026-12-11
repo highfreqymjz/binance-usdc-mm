@@ -117,6 +117,13 @@ impl ClockCheck {
     pub(crate) fn request_now(&mut self, now: Instant) {
         self.next_due = now;
     }
+    fn schedule_before_expiry(&mut self, sampled: Instant, now_ns: u64, valid_until_ns: u64) -> Result<()> {
+        let remaining = Duration::from_nanos(valid_until_ns.saturating_sub(now_ns));
+        let dispatch = remaining.saturating_sub(self.admission).saturating_sub(self.timeout);
+        let latest_start = sampled.checked_add(dispatch).ok_or("clock refresh deadline overflow")?;
+        self.next_due = latest_start;
+        Ok(())
+    }
     /// Starts a measurement when one is due: none in flight, the interval
     /// passed, and no recorded rate-limit cooldown may still hold at
     /// `wall_ms` (venue time within `uncertainty_ms` of it). `admit` books
@@ -282,6 +289,7 @@ impl ClockCheck {
         }
         // Sample after dequeuing and durability: sampling before try_recv can
         // race a new arrival and falsely label its genuine receipt as future.
+        let sampled = Instant::now();
         let now_ns = now()?;
         let valid_until = measured.request_started_ns.checked_add(self.validity_ns);
         let usable = response.status == 200
@@ -368,7 +376,10 @@ impl ClockCheck {
         engine.apply(Event::AuthorityObservation(observation))?;
         self.failures = 0;
         match crate::rest::check_binance_clock(offset, self.uncertainty_ms) {
-            Ok(()) => Ok(Some(Outcome::Within(offset))),
+            Ok(()) => {
+                self.schedule_before_expiry(sampled, now_ns, valid_until.ok_or("clock validity overflow")?)?;
+                Ok(Some(Outcome::Within(offset)))
+            }
             Err(reason) => self.trip(engine, reason).map(Some),
         }
     }
@@ -443,5 +454,6 @@ pub(crate) fn clock_observation(
                     .map_err(|_| "clock timeout overflow")?,
             }),
         rate_limits: Default::default(),
+        max_open_orders: None,
     })
 }

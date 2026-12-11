@@ -1151,11 +1151,11 @@ impl Driver {
             )
             .is_ok()
         {
-            // The scheduled full cycle, once it may start; until then (and
-            // while a failed one waits for its retry) light refreshes keep
-            // renewing health within `full_valid_ms`.
+            // Rules may become invalid between scheduled full cycles.
+            // The same evidence check chooses the read when the cycle starts.
             if full_ready
-                && crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now)
+                && (crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now)
+                    || self.rules_due(engine, now)?)
             {
                 return Ok(Some(Cycle::Full));
             }
@@ -1182,6 +1182,10 @@ impl Driver {
     /// current canonical observation remains valid through the next scheduled
     /// full cycle and its bounded reads.
     fn rules_due(&self, engine: &Engine, now: u64) -> Result<bool> {
+        let endpoint = "/fapi/v1/exchangeInfo";
+        if engine.state().authority_faults.contains_key(endpoint) {
+            return Ok(true);
+        }
         let light = &self.config.recovery.light;
         let through = light
             .full_refresh_ms
@@ -1192,7 +1196,7 @@ impl Driver {
         Ok(engine
             .state()
             .authority_sources
-            .get("/fapi/v1/exchangeInfo")
+            .get(endpoint)
             .is_none_or(|facts| {
                 facts.rate_limits.is_empty()
                     || facts.receive_ns > now
@@ -1261,10 +1265,10 @@ impl Driver {
     /// A configuration that cannot fit it locks risk while the existing
     /// safety scheduler continues to cancel, reconcile and reduce.
     fn protect_requests(&self, engine: &mut Engine) -> Result<bool> {
-        let footprint = crate::binance_request_load::protection_footprint(
-            &engine.state().config,
-            &engine.state().requests,
-        );
+        let state = engine.state();
+        let footprint = state.protection_order_scope().and_then(|count| {
+            crate::binance_request_load::protection_footprint(&state.config, &state.requests, count)
+        });
         let update = footprint.and_then(|costs| {
             if costs.iter().any(|(key, cost)| {
                 engine
@@ -1680,6 +1684,17 @@ impl Driver {
         if self.verify_identities(engine, session, now, time, timestamp)? {
             return Ok(crate::session::Step::Progress);
         }
+        if let Some(required_after) = engine.state().reduce_reconciliation_required_after()
+            && (self.refresh.is_some() || self.recovery.as_ref().is_some_and(|cycle| {
+                cycle.started_ns() <= required_after
+            }))
+        {
+            self.note_abandoned_in_flight(engine, "reduction refusal requires a later full reconciliation");
+            self.reads.abandon(engine)?;
+            self.recovery = None;
+            self.refresh = None;
+            self.full_required = true;
+        }
         let private_ready = engine
             .state()
             .source_sequences
@@ -1841,8 +1856,8 @@ impl Driver {
                         self.last_recovery_ns = now;
                         self.backoff.recovered();
                         self.full_required = false;
-                        if recovery.reads_commission() {
-                            self.last_commission_ns = Some(now);
+                        if let Some(proved_since) = recovery.commission_proof_started_ns() {
+                            self.last_commission_ns = Some(proved_since);
                         }
                         crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);

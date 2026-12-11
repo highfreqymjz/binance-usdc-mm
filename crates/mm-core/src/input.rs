@@ -127,6 +127,7 @@ pub struct AuthorityObservation {
     /// Actual exchangeInfo limits, keyed by their response-header dimension.
     /// Required current schema field; an empty map conveys no rate authority.
     pub rate_limits: BTreeMap<String, crate::request_budget::Limit>,
+    pub max_open_orders: Option<u64>,
 }
 impl AuthorityObservation {
     /// Enclose a transaction's monotonic timestamp within this clock
@@ -724,15 +725,39 @@ impl Frame {
             })
     }
 
-    pub fn validate(&self, maximum_facts: usize) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         self.identity.validate()?;
         if self.run_id.is_empty()
-            || self.source.is_empty()
+            || !matches!(
+                self.source.as_str(),
+                "public/depth"
+                    | "public/aggTrade"
+                    | "public/bookTicker"
+                    | "public/markPrice"
+                    | "public/transport"
+                    | "public/transport/depth"
+                    | "private/ORDER_TRADE_UPDATE"
+                    | "private/TRADE_LITE"
+                    | "private/ACCOUNT_UPDATE"
+                    | "private/MARGIN_CALL"
+                    | "private/ACCOUNT_CONFIG_UPDATE"
+                    | "private/CONDITIONAL_ORDER_TRIGGER_REJECT"
+                    | "private/STRATEGY_UPDATE"
+                    | "private/GRID_UPDATE"
+                    | "private/ALGO_UPDATE"
+                    | "private/listenKeyExpired"
+                    | "private/unknown"
+                    | "private/transport"
+                    | "private/history"
+                    | "private/order-query"
+                    | "official/fapi/v1/exchangeInfo"
+                    | "recovery/account_refresh"
+                    | "recovery/history"
+            )
             || self.epoch == 0
             || self.sequence == 0
             || self.evidence_hash.len() != 64
             || !self.evidence_hash.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.facts.len() > maximum_facts
         {
             return Err("invalid normalized evidence frame".into());
         }

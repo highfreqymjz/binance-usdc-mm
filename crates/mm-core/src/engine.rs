@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 204;
+pub const STATE_VERSION: u32 = 213;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -73,13 +73,8 @@ fn check_operator_note(note: &str, what: &str) -> Result<()> {
 pub struct Config {
     pub contract: Contract,
     pub mandate: RiskMandate,
-    /// Concurrent nonterminal orders; resolved evidence is retained for replay.
-    pub maximum_orders: usize,
     pub maximum_book_levels: usize,
-    pub maximum_frame_facts: usize,
-    pub maximum_sources: usize,
     /// Concurrent unresolved intents, not lifetime turnover.
-    pub maximum_commands: usize,
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
 }
@@ -1056,12 +1051,6 @@ pub enum EventOf<C, M, D, R, F> {
         filled: i64,
         evidence: String,
     },
-    /// The venue refused a reduce-only order because it would not reduce its
-    /// venue and ledger disagree about inventory. Follows the refusal receipt.
-    ReduceRefused {
-        command_id: u64,
-        now_ns: u64,
-    },
     Fill {
         order_id: u64,
         generation: Option<u64>,
@@ -1607,10 +1596,8 @@ pub struct State {
     pub position_confirmed: bool,
     /// Active halts declared with `TripReduce`.
     pub reduce_halts: BTreeSet<String>,
-    /// Consecutive `ReduceRefused` since the last accepted reduce.
-    pub reduce_refusals: u32,
-    /// No reduce is planned before this instant after a refusal.
-    pub reduce_retry_ns: u64,
+    /// Position, receipt time and action of the most recent disputed reduction.
+    last_reduce_refusal: Option<(i64, u64, Action)>,
     /// The condition chain of the model being valued, built once per frozen
     /// market law and exposure and read by every release and decision
     /// (`ConditionCache`). Derived, not state: never journaled.
@@ -1815,12 +1802,8 @@ pub struct OperatingWalAnchor {
     pub sequence: u64,
     pub chain_sha256: String,
 }
-/// Halt latched once `MAXIMUM_REDUCE_REFUSALS` reduces have been refused as
-/// not reducing: cancel-only from then on, inventory left to an operator.
+/// A freshly reconciled position still refused the same reduction.
 pub const REDUCE_REFUSED_HALT: &str = "reduce_refused_repeatedly";
-pub const MAXIMUM_REDUCE_REFUSALS: u32 = 3;
-/// Backoff after the first refusal, doubled for each further one.
-pub const REDUCE_REFUSAL_BACKOFF_NS: u64 = 1_000_000_000;
 impl State {
     pub fn terminal_report(&self, id: u64) -> Result<Option<std::borrow::Cow<'_, TerminalReport>>> {
         if let Some(report) = self.terminal_reports.get(&id) {
@@ -2119,13 +2102,6 @@ impl State {
     pub fn new(config: Config) -> Result<Self> {
         config.contract.validate()?;
         config.mandate.validate()?;
-        if config.maximum_orders == 0
-            || config.maximum_commands == 0
-            || config.maximum_frame_facts == 0
-            || config.maximum_sources == 0
-        {
-            return Err("invalid core resource bounds".into());
-        }
         // The strategy ledger records self-financing gains and losses only.
         // Account equity and operating capital come from reconciled exchange
         // facts of the dedicated account.
@@ -2220,8 +2196,7 @@ impl State {
             last_ticker: None,
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
-            reduce_refusals: 0,
-            reduce_retry_ns: 0,
+            last_reduce_refusal: None,
             condition_cache: Arc::default(),
         })
     }
@@ -2274,7 +2249,7 @@ impl State {
         Ok(false)
     }
     pub fn public_duplicate(&self, frame: &crate::input::Frame) -> Result<bool> {
-        frame.validate(self.config.maximum_frame_facts)?;
+        frame.validate()?;
         if frame.identity != self.config.contract.identity {
             return Err("input belongs to another account/product".into());
         }
@@ -2621,8 +2596,8 @@ impl State {
     }
     /// Prefix exposure and visible exit liquidity need no private balance.
     /// They do not establish margin, reconciliation or whole-path safety.
-    fn check_prefix_exposure(&self, obligations: Obligations<'_>, active: usize) -> Result<((i64, i64), i64)> {
-        if active.max(obligations.len()) > self.config.maximum_orders {
+    fn check_prefix_exposure(&self, now: u64, obligations: Obligations<'_>, active: usize) -> Result<((i64, i64), i64)> {
+        if active.max(obligations.len()) > self.venue_order_limit(now) {
             return Err("active order capacity exceeded".into());
         }
         let (low, high) = self.reachable_inventory_from(obligations)?;
@@ -3372,7 +3347,7 @@ impl State {
     /// with every obligation added (margin, fee reserve, the authorized
     /// stress loss). Reads the obligations in place; allocates nothing.
     fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<()> {
-        let (reachable, gross) = self.check_prefix_exposure(obligations, active)?;
+        let (reachable, gross) = self.check_prefix_exposure(now, obligations, active)?;
         let (funding, price) = self.funded_margin_and_price_from(&cut.health, now, obligations)?;
         let mut base = cut.base;
         let mut sides = [false; 2];
@@ -3507,19 +3482,33 @@ impl State {
         let model = self.model.as_deref().ok_or("no installed model")?;
         let account = self.control_account_cut(now)?;
         let risk = self.risk_cut(now);
-        let mut overlay = Vec::with_capacity(self.config.maximum_commands);
-        let mut certain = Vec::with_capacity(self.config.maximum_commands);
+        let mut overlay = Vec::new();
+        let mut certain = Vec::new();
         let mut work = usize::MAX;
         self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, (&mut overlay, &mut certain), &mut work)
     }
-    /// Every new command occupies a pending record, including commands that
-    /// will wait for an acknowledgement before activation.
-    pub(crate) fn pending_command_headroom(&self) -> Result<usize> {
-        let pending = self.pending_command_index().ids.len();
-        self.config
-            .maximum_commands
-            .checked_sub(pending)
-            .ok_or_else(|| "pending command capacity exceeded".into())
+    fn venue_order_limit(&self, now: u64) -> usize {
+        self.authority_sources.get("/fapi/v1/exchangeInfo")
+            .filter(|proof| proof.receive_ns <= now && proof.valid_until_ns.is_some_and(|end| now < end))
+            .and_then(|proof| proof.max_open_orders)
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap_or(0)
+    }
+
+    /// Actual distinct order identities, plus one prospective quote per side.
+    pub fn protection_order_scope(&self) -> Result<u64> {
+        let mut ids: std::collections::BTreeSet<_> = self.active_order_ids().iter().copied().collect();
+        ids.extend(self.pending_command_index().by_order.keys().copied());
+        ids.extend(self.unsettled_terminal_ids().iter().copied());
+        u64::try_from(ids.len()).ok().and_then(|count| count.checked_add(2))
+            .ok_or_else(|| "protection order scope overflow".into())
+    }
+
+    /// A quote replacement can carry a cancel for the old order and a post
+    /// for the replacement. The venue-backed order limit bounds both sets.
+    fn pending_command_headroom(&self) -> usize {
+        self.venue_order_limit(self.clock_ns).saturating_mul(2)
+            .saturating_sub(self.pending_command_index().ids.len())
     }
 
     fn validate_plan_prefix(&self, plan: &Plan, now: u64, expires: u64) -> Result<()> {
@@ -3531,8 +3520,17 @@ impl State {
         }
         // The identities the Core already knows, read in place.
         plan.validate_after(|id| self.commands.contains_key(&id))?;
-        if plan.commands.len() > self.pending_command_headroom()? {
-            return Err("pending command capacity exceeded".into());
+        let has_maker = plan.commands.iter().any(|command| {
+            matches!(command.action, Action::Post { .. } | Action::Amend { .. })
+        });
+        let headroom = if has_maker {
+            self.pending_command_headroom()
+        } else {
+            // One cancel per live target and at most one position reduction.
+            self.active_order_ids().len().saturating_add(1)
+        };
+        if plan.commands.len() > headroom {
+            return Err("plan exceeds available command capacity".into());
         }
         Ok(())
     }
@@ -4275,7 +4273,7 @@ impl State {
             amend_allowed: contract.capabilities.amend_loses_priority,
             cancel_allowed: contract.capabilities.cancel,
             money_per_lot_tick,
-            request_headroom: self.pending_command_headroom()?.min(u32::MAX as usize) as u32,
+            request_headroom: self.pending_command_headroom().min(u32::MAX as usize) as u32,
             request_windows: {
                 // The cost of one economic Post, Cancel and Amend in a
                 // dimension (an economic cancel is a ws-fapi one); a
@@ -4428,7 +4426,7 @@ impl State {
         let market = self.market.as_ref().ok_or("no market state")?;
         let account = self.control_account_cut(now_ns)?;
         let execution_signature = self.execution_signature()?;
-        let pending_command_headroom = self.pending_command_headroom()?;
+        let pending_command_headroom = self.pending_command_headroom();
         let economic_observation = self.economic_observation_with_headroom(pending_command_headroom)?;
         if !self.control_cuts_verified {
             return Err("Unknown: installed control requires WAL cut verification".into());
@@ -4462,7 +4460,7 @@ impl State {
             // decision (`check_live_plan`).
             let risk = self.risk_cut(now_ns);
             let overlay = std::cell::RefCell::new((
-                Vec::with_capacity(self.config.maximum_commands), Vec::with_capacity(self.config.maximum_commands),
+                Vec::new(), Vec::new(),
             ));
             // The previous winner (R4 A3 "仍相容上一赢家"): the last
             // committed decision's chosen plan, searched first where still
@@ -5724,7 +5722,7 @@ impl State {
                 lots,
             } => {
                 if !caps.post_only
-                    || active >= self.config.maximum_orders
+                    || active >= self.venue_order_limit(now)
                     || self.orders.contains_key(&key.id)
                 {
                     return Err("unsupported post or reused order identity".into());
@@ -6085,7 +6083,7 @@ impl State {
     /// The market and account facts a decision binds (`DecisionRecord::
     /// economic_observation`), as of this state.
     pub fn economic_observation(&self) -> Result<String> {
-        let headroom = self.pending_command_headroom()?;
+        let headroom = self.pending_command_headroom();
         self.economic_observation_with_headroom(headroom)
     }
 
@@ -6550,17 +6548,25 @@ impl State {
         Ok(())
     }
 
+    /// A disputed reduction requires a later complete reconciliation.
+    pub fn reduce_reconciliation_required_after(&self) -> Option<u64> {
+        let &(_, refused_ns, _) = self.last_reduce_refusal.as_ref()?;
+        self.recovery.as_ref().is_none_or(|report| {
+            !report.issues.is_empty() || report.started_ns <= refused_ns
+        }).then_some(refused_ns)
+    }
+
     /// The one reduce-only order the verified capabilities allow right now,
     /// with its quantity in atoms, or the reason none can be sent.
     fn exit_reduce(&self, now: u64) -> std::result::Result<(Action, i64), &'static str> {
         if !self.position_confirmed {
             return Err("position_unconfirmed");
         }
-        if self.reduce_refusals >= MAXIMUM_REDUCE_REFUSALS {
-            return Err("reduce_refused_repeatedly");
+        if self.halted.contains(REDUCE_REFUSED_HALT) {
+            return Err(REDUCE_REFUSED_HALT);
         }
-        if now < self.reduce_retry_ns {
-            return Err("reduce_refusal_backoff");
+        if self.reduce_reconciliation_required_after().is_some() {
+            return Err("reduce_refusal_requires_complete_reconciliation");
         }
         if self
             .pending_commands()
@@ -7023,8 +7029,6 @@ impl State {
             if frame.sequence <= *sequence {
                 return Err("duplicate/conflicting or backward input source".into());
             }
-        } else if self.source_sequences.len() >= self.config.maximum_sources {
-            return Err("input-source capacity exceeded".into());
         }
         self.source_epochs.insert(frame.source.clone(), frame.epoch);
         self.clock(frame.receive_ns)?;
@@ -7499,6 +7503,15 @@ impl State {
                             o.order.side == fact.side && o.order.remaining_bound() >= live
                         })
                 });
+                if report.issues.is_empty() && self.position_confirmed
+                    && !self.halted.contains(REDUCE_REFUSED_HALT)
+                    && self.last_reduce_refusal.as_ref().is_some_and(|&(old, at, _)| {
+                        old != self.ledger.position && report.started_ns > at
+                    })
+                {
+                    // A newly confirmed position is a different basis for sizing.
+                    self.last_reduce_refusal = None;
+                }
                 if report.issues.is_empty() && self.handback_sequence.take().is_some() {
                     for reason in [WATCHDOG_TAKEOVER_HALT, SHUTDOWN_HALT, "driver_failure"] {
                         self.halted.remove(reason);
@@ -7530,12 +7543,10 @@ impl State {
                 }
                 self.halted.remove(reason);
                 self.reduce_halts.remove(reason);
-                // The count can only otherwise reset on an accepted reduce,
-                // which it forbids: clearing the halt on a complete
-                // reconciliation is what lets the exit reduce again.
+                // Clearing this halt on complete reconciliation starts a new
+                // reduction proof, independent of the prior refused action.
                 if reason == REDUCE_REFUSED_HALT {
-                    self.reduce_refusals = 0;
-                    self.reduce_retry_ns = 0;
+                    self.last_reduce_refusal = None;
                 }
                 if self.halted.is_empty() {
                     self.safety.emergency_reason = None;
@@ -7680,7 +7691,7 @@ impl State {
                 self.clock_ns = *applied_ns;
             }
             Event::EvidenceFrame(frame) => {
-                frame.validate(self.config.maximum_frame_facts)?;
+                frame.validate()?;
                 if frame.identity != self.config.contract.identity {
                     return Err("input belongs to another account/product".into());
                 }
@@ -7740,7 +7751,10 @@ impl State {
                             || limit.window_ms == 0
                             || limit.capacity == 0
                     })
-                    || (value.endpoint != "/fapi/v1/exchangeInfo" && !value.rate_limits.is_empty())
+                    || (value.endpoint != "/fapi/v1/exchangeInfo"
+                        && (!value.rate_limits.is_empty() || value.max_open_orders.is_some()))
+                    || (value.endpoint == "/fapi/v1/exchangeInfo"
+                        && value.max_open_orders.is_none_or(|limit| limit == 0))
                 {
                     return Err("invalid official response identity/validity".into());
                 }
@@ -8812,8 +8826,7 @@ impl State {
                 if receipt.outcome.confirms_command()
                     && matches!(intent.command.action, Action::Reduce { .. })
                 {
-                    self.reduce_refusals = 0;
-                    self.reduce_retry_ns = 0;
+                    self.last_reduce_refusal = None;
                 }
                 item.resolved_evidence = Some(receipt.evidence.clone());
                 item.receipt = Some(receipt.clone());
@@ -8824,6 +8837,31 @@ impl State {
                         .request_serial
                         .ok_or("missing receipt request serial")?,
                 )?;
+                if matches!(intent.command.action, Action::Reduce { .. })
+                    && receipt.outcome == ReceiptOutcome::Rejected
+                    && matches!(receipt.rejection_rule.as_deref(),
+                        Some("binance:-2022" | "binance:-2024" | "binance:-4118"))
+                {
+                    // This refusal makes the current reduction basis uncertain.
+                    // Reconcile the position and obligations before the next
+                    // attempt. Repeated refusals latch cancel-only protection.
+                    self.position_confirmed = false;
+                    self.health = None;
+                    let repeated_after_reconciliation =
+                        self.last_reduce_refusal.as_ref().is_some_and(|(position, at, action)| {
+                            *position == self.ledger.position && action == &intent.command.action
+                                && self.recovery.as_ref().is_some_and(|report| {
+                                    report.issues.is_empty() && report.started_ns > *at
+                                        && intent.attempted_ns.is_some_and(|sent| report.completed_ns <= sent)
+                                })
+                        });
+                    self.last_reduce_refusal = Some((self.ledger.position, self.clock_ns, intent.command.action.clone()));
+                    if repeated_after_reconciliation {
+                        self.halted.insert(REDUCE_REFUSED_HALT.into());
+                        self.safety.health = None;
+                        self.safety.emergency_reason = Some(REDUCE_REFUSED_HALT.into());
+                    }
+                }
                 // The account health stays: risk checks compare its free
                 // margin with the margin of every known obligation, so a
                 // snapshot taken before this order is exact and one taken
@@ -8866,32 +8904,6 @@ impl State {
                 self.refresh_order_indexes(*order_id);
                 self.health = None;
                 self.activate_ready(self.clock_ns)?;
-            }
-            Event::ReduceRefused { command_id, now_ns } => {
-                self.clock(*now_ns)?;
-                let intent = self
-                    .commands
-                    .get(command_id)
-                    .ok_or("unknown refused reduce")?;
-                if !matches!(intent.command.action, Action::Reduce { .. })
-                    || intent.status != CommandStatus::Rejected
-                {
-                    return Err("reduce refusal without a rejected reduce".into());
-                }
-                // The venue's inventory differs from the ledger's: reconcile
-                // before any further reduce, then back off; repeated refusals
-                // stop reducing altogether.
-                self.position_confirmed = false;
-                self.health = None;
-                self.reduce_refusals = self.reduce_refusals.saturating_add(1);
-                let backoff = REDUCE_REFUSAL_BACKOFF_NS
-                    .saturating_mul(1 << (self.reduce_refusals - 1).min(32));
-                self.reduce_retry_ns = now_ns.saturating_add(backoff);
-                if self.reduce_refusals >= MAXIMUM_REDUCE_REFUSALS {
-                    self.halted.insert(REDUCE_REFUSED_HALT.into());
-                    self.safety.health = None;
-                    self.safety.emergency_reason = Some(REDUCE_REFUSED_HALT.into());
-                }
             }
             Event::Fill { order_id, generation, trade } => {
                 let order = self.orders.get_mut(order_id).ok_or("orphan execution")?;
@@ -12138,18 +12150,14 @@ impl Engine {
             }) {
                 return Ok(Work::Submit { command_id });
             }
-            let headroom = self.state.pending_command_headroom()?;
-            if headroom > 0 {
-                let mut commands = self.state.resting_cancels(next_command_id)?;
-                commands.truncate(headroom);
-                if !commands.is_empty() {
-                    return Ok(Work::ProtectiveCancel {
-                        plan: Plan { commands },
-                        expires_ns: now_ns
-                            .checked_add(cancel_ttl_ns)
-                            .ok_or("cancel deadline overflow")?,
-                    });
-                }
+            let commands = self.state.resting_cancels(next_command_id)?;
+            if !commands.is_empty() {
+                return Ok(Work::ProtectiveCancel {
+                    plan: Plan { commands },
+                    expires_ns: now_ns
+                        .checked_add(cancel_ttl_ns)
+                        .ok_or("cancel deadline overflow")?,
+                });
             }
         }
         if self

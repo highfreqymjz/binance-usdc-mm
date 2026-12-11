@@ -66,8 +66,8 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
             }
         },
         "mandate": mandate,
-        "maximum_orders": 2, "maximum_book_levels": 20, "maximum_frame_facts": 8,
-        "maximum_sources": 32, "maximum_commands": 4, "requests": requests,
+        "maximum_book_levels": 20,
+        "requests": requests,
         "safety_policy": { "provenance": "engine rig", "health_ttl_ms": 1_000, "countdown_ms": 10_000, "delivery_budget_ms": 10 }
     }))?)
 }

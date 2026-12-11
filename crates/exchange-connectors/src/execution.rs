@@ -349,7 +349,7 @@ pub(crate) fn settle(
     evidence_hash: &str,
     receive_ns: Option<u64>,
 ) -> Option<String> {
-    use crate::outcome::{account_restriction, disputes_position};
+    use crate::outcome::account_restriction;
     // The account itself is restricted: no write can succeed, so the
     // account's trading health ends here, beside the command's own
     // (unknown) outcome; only a complete reconciliation clears it.
@@ -359,27 +359,13 @@ pub(crate) fn settle(
         }
     }
     let state = engine.state();
-    let action = &state.commands.get(&id)?.command.action;
-    let receipt = receipt_of(binding, state, id, response, evidence_hash);
-    let disputed = matches!(action, Action::Reduce { .. }) && receipt.as_ref()
-        .is_ok_and(|receipt| receipt.rejection_rule.as_deref().is_some_and(disputes_position));
-    receipt
+    state.commands.get(&id)?;
+    receipt_of(binding, state, id, response, evidence_hash)
         .and_then(|receipt| {
             engine.apply(match receive_ns {
                 Some(receive_ns) => Event::ReceiptObserved { receipt, receive_ns },
                 None => Event::Receipt(receipt),
             })
-        })
-        .and_then(|_| {
-            // Released, but the position is reconciled before the next reduce.
-            if disputed {
-                let now_ns = engine.state().clock_ns;
-                engine.apply(Event::ReduceRefused {
-                    command_id: id,
-                    now_ns,
-                })?;
-            }
-            Ok(())
         })
         .err()
 }

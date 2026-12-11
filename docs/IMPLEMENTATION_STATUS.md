@@ -17,12 +17,16 @@
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以上述「当前收敛状态」为准。以下历史段落保留当时事实，不再作为执行合同。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
 ## 配置合同收敛（工作树，基于 `6f260e9c`）
-本工作树的版本为 STATE 204、MODEL 61、SNAPSHOT 117（发布表新增财富包络与逐段退出行）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
+本工作树的版本为 STATE 213、MODEL 61、SNAPSHOT 117（发布表新增财富包络与逐段退出行）。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
 
 
 | 已删除 | 生产消费者与来源 |
 | --- | --- |
 | Live 授权中的 `quantity_decimals` | `mm-mkconfig.py` 从 Binance `LOT_SIZE.stepSize` 推导数量精度，写入合约规则。 |
+| `maximum_orders` | Core 用有效 exchangeInfo 中的 `MAX_NUM_ORDERS` 约束新增订单和报价风险。缺少有效证明时停止新增订单，存量责任继续参与撤单、减仓和核账。请求保护按活动、未决和待结算订单的不同标识去重，再计入每侧一个潜在报价。 |
+| `maximum_commands` | 报价更新按 Binance 订单上限为旧单撤销和新单提交预留命令记录，再扣除实际未决命令。保护计划按活动订单生成撤单，另可处理持仓减仓，独立于普通报价命令余额。 |
+| `maximum_frame_facts` | 删除 Core 对规范事实帧的统一条数限制。恢复按 Binance 历史接口每页最多 1,000 行分批，资金费分组保持独立；WAL 按记录字节保护持久化边界。 |
+| `maximum_sources` | Core 按规范化协议来源校验 Frame，序列、水位及去重记录随首次出现的来源建立。未知私有事件使用共享来源。深度和其他公共传输独立记录心跳，恢复时从两种来源中的最高 epoch 延续。 |
 | 模型与部署配置中的 `maximum_order_lots` | Core 的普通报价候选域和发单前检查使用合约规则的 `max_quantity / lot`。候选还受资金余量与模型估值覆盖约束。模型 schema 为 61。 |
 | 模型与部署配置中的 `maximum_inventory_lots` | Core 以已核账权益、可用保证金、当前保证金分档、退出成本及可能成交的未决责任推导库存域。发布和前台共用此域，并检查发布表的库存和 gross 覆盖。 |
 | `minimum_spread_ticks` | 正价差是盘口结构条件。Core 与公开学习继续拒绝零或负价差。 |
@@ -38,7 +42,11 @@
 
 Binance USDⓈ-M 官方文档分别规定行情连接每秒最多 10 条入站消息，命令 WebSocket API 的 ping/pong 每秒最多 5 条。命令握手消耗 5 IP 权重，订单计数按 UID 与 REST 共享，IP 权重池按官方重叠规则计账。现行 `ws-connect-local`（30 次/分钟）与 `ws-message-local`（32 条/秒）是本地聚合窗口。Broker 的消息窗口由同一进程的流 worker 共享。行情流现按连接滚动计数 ping/pong，并为响应服务端 ping 保留一个额度。命令连接和部署只读探测分别按官方 5 条/秒检查自动 pong，超限关闭底层 TCP，交易命令的未决责任沿用既有 Unknown 处理。两个本地窗口仍生效。 [行情流协议](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Connect) · [命令 WebSocket API 限流](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits)
 
-当前仍保留单一行情年龄阈值及固定请求账本容量。人工压力情景、按数据源判定有效性、自动时钟与核账、运行时资源准入和自适应误差仍待完成。本节依据工作树源码与差异核对，尚无编译、测试或现场性能结果。
+深度簿有效期来自本路连接、快照和增量连续性。普通报价与模型恢复核对原生 Mark 的事件时间、接收时间及官方时钟证明。Funding 预测绑定同一 Mark 更新，额外受其结算窗口限制。Mark 及部分决策排队路径仍保留原模型年龄上限。
+
+减仓拒绝目前按回执区分账户限制、可能的执行未知和需要核账的确定拒绝。Binance `-2022`、`-2024`、`-4118` 的确定减仓拒绝在同一持久回执事务内使持仓确认失效。继续减仓须有在拒绝之后启动并成功完成的完整核账。同一持仓下，同一减仓动作在拒绝之后启动的完整核账成功后再次被明确拒绝时锁存撤单保护。持仓改变时按新事实重新计算。重试受完整核账的准入与退避、交易所请求额度和未决命令约束。
+
+当前仍保留固定请求账本容量。人工压力情景、按数据源判定有效性、自动时钟与核账、运行时资源准入和自适应误差仍待完成。本节依据工作树源码与差异核对，尚无编译、测试或现场性能结果。
 
 ## 规范收敛（2026-12-10，分支 `claude/r4-canonical-convergence`，基于 main `d856aa10`，合并 `codex/r4-dynamic-equity` `f873132b`）
 本节取代下面「最终收尾」中关于聚合后备、残差细化与数量断点的条目。验证只有编译：按维护者指示未运行任何测试。

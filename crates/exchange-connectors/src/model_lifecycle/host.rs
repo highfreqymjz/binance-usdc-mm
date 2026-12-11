@@ -782,7 +782,7 @@ impl Dependencies {
             touch_due,
             queue_filter_budget_due: (state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
                 && pending.is_none_or(|publication| publication.model.queue_filter_budget.is_none())
-                && super::resource_pressure::memory_for_queue_filter().is_some()
+                && super::resource_pressure::unreserved_memory_headroom().is_some()
                 && super::resource_pressure::queue_filter_share_ns(crate::runlog::apply_besides_queue_filter_p99_ns()).is_some())
                 .then(|| (super::resource_pressure::queue_filter_probes() == 0)
                     .then(|| state.last_public_trade.as_ref().map(|trade| trade.receive_ns)).flatten()),

@@ -88,7 +88,7 @@ impl FundingPager {
         parameters.insert("symbol".into(), self.symbol.clone());
         parameters.insert("startTime".into(), self.next_start_ms.to_string());
         parameters.insert("endTime".into(), self.before_ms.to_string());
-        parameters.insert("limit".into(), "1000".into());
+        parameters.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
         Ok(WireRequest {
             method: "GET".into(),
             path: "/fapi/v1/fundingRate".into(),
@@ -107,7 +107,7 @@ impl FundingPager {
         let value: Value =
             serde_json::from_slice(&response.body).map_err(|_| "invalid funding history JSON")?;
         let rows = value.as_array().ok_or("missing funding history records")?;
-        if rows.len() > 1000 {
+        if rows.len() > HISTORY_PAGE_ROWS {
             return Err("funding history page exceeds requested count".into());
         }
 
@@ -187,7 +187,7 @@ impl FundingPager {
 
         next.pages += 1;
         next.evidence_hashes.push(response.body_sha256());
-        if rows.len() < 1000 || last_time.is_some_and(|time| time >= self.before_ms) {
+        if rows.len() < HISTORY_PAGE_ROWS || last_time.is_some_and(|time| time >= self.before_ms) {
             next.complete = true;
         } else {
             let last_time = last_time.ok_or("full funding page has no rows")?;
@@ -289,7 +289,7 @@ impl Pager {
                     "symbol".into(),
                     self.binding.contract.identity.instrument.clone(),
                 );
-                p.insert("limit".into(), "1000".into());
+                p.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
                 if let Some(id) = self.next_id {
                     p.insert("fromId".into(), id.to_string());
                 } else {
@@ -303,7 +303,7 @@ impl Pager {
                     "symbol".into(),
                     self.binding.contract.identity.instrument.clone(),
                 );
-                p.insert("limit".into(), "1000".into());
+                p.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
                 if let Some(id) = self.next_id {
                     p.insert("orderId".into(), id.to_string());
                 } else {
@@ -324,7 +324,7 @@ impl Pager {
                 let (start, end) = *self.cash_ranges.last().ok_or("history complete")?;
                 p.insert("startTime".into(), start.to_string());
                 p.insert("endTime".into(), end.to_string());
-                p.insert("limit".into(), "1000".into());
+                p.insert("limit".into(), HISTORY_PAGE_ROWS.to_string());
                 "/fapi/v1/income"
             }
         };
@@ -343,7 +343,7 @@ impl Pager {
             serde_json::from_slice(&response.body).map_err(|_| "invalid history JSON")?;
         let mut next = self.clone();
         let rows = v.as_array().ok_or("missing history records")?;
-        if rows.len() > 1000 {
+        if rows.len() > HISTORY_PAGE_ROWS {
             return Err("history page exceeds requested count".into());
         }
         let mut out = Vec::new();
@@ -413,7 +413,7 @@ impl Pager {
                 // documents no row order), so read both halves of it again;
                 // rows already seen are deduplicated by `seen`.
                 let (start, end) = next.cash_ranges.pop().ok_or("history complete")?;
-                if rows.len() >= 1000 {
+                if rows.len() >= HISTORY_PAGE_ROWS {
                     if start == end {
                         return Err(
                             "1000 or more income rows in one millisecond; cannot page".into()
@@ -426,7 +426,7 @@ impl Pager {
                 next.complete = next.cash_ranges.is_empty();
             }
             Kind::Fills | Kind::Orders => {
-                next.complete = rows.len() < 1000 || reached_end;
+                next.complete = rows.len() < HISTORY_PAGE_ROWS || reached_end;
                 if !next.complete {
                     next.next_id = Some(
                         max_id
@@ -554,3 +554,6 @@ mod funding_tests {
         assert!(pager.complete);
     }
 }
+
+/// Maximum rows requested and accepted per Binance history response.
+pub(crate) const HISTORY_PAGE_ROWS: usize = 1_000;

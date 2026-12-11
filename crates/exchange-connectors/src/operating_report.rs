@@ -568,8 +568,8 @@ mod tests {
                 "provenance": "report test",
                 "expires_ns": null, "quote_sides": null, "exit_policy": null
             },
-            "maximum_orders": 1, "maximum_book_levels": 1, "maximum_frame_facts": 1,
-            "maximum_sources": 1, "maximum_commands": 1, "requests": requests,
+            "maximum_book_levels": 1,
+            "requests": requests,
             "safety_policy": {
                 "provenance": "report test", "health_ttl_ms": 100, "countdown_ms": 1_000,
                 "delivery_budget_ms": 10

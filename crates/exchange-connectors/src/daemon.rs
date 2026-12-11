@@ -659,7 +659,9 @@ pub fn validate_execution_timing(
         }
     }
     let interval = Some(core.safety_policy.renewal_interval_ms());
-    let reserve = crate::binance_request_load::standing_reserve(core, &core.requests)?;
+    // Startup checks the minimum scope of one prospective order per side.
+    // Recovery and the driver recalculate it from the recovered obligations.
+    let reserve = crate::binance_request_load::standing_reserve(core, &core.requests, 2)?;
     let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits, &reserve)?;
     crate::binance_request_load::check_scheduler(&config.binding, recovery, interval, &pools)?;
     crate::binance_request_load::check_ws_light(recovery, &core.requests.budget.limits, &reserve)?;

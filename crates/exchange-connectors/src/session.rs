@@ -184,7 +184,8 @@ fn causal_gap(after: &mm_core::engine::State) -> Option<String> {
 }
 impl<'a> LearningReceipt<'a> {
     pub(crate) fn observes_history_frame(frame: &Frame) -> bool {
-        !frame.source.starts_with("private/") && frame.source != "public/transport"
+        !frame.source.starts_with("private/")
+            && !matches!(frame.source.as_str(), "public/transport" | "public/transport/depth")
     }
 
     /// Reconstruct a Learner observation from one committed EvidenceApplied record.
@@ -309,8 +310,12 @@ impl Session {
             public_epoch: engine
                 .state()
                 .source_epochs
-                .get("public/transport")
-                .copied()
+                .iter()
+                .filter(|(source, _)| {
+                    matches!(source.as_str(), "public/transport" | "public/transport/depth")
+                })
+                .map(|(_, epoch)| *epoch)
+                .max()
                 .unwrap_or(0),
             private_epoch: engine
                 .state()
@@ -885,16 +890,14 @@ impl Session {
     ) -> Result<u64> {
         let endpoint = "/fapi/v1/exchangeInfo";
         let validated = (|| {
-            crate::instrument::check_orders(
-                rules.max_num_orders.clone()?,
-                engine.state().config.maximum_orders,
-            )?;
+            let max_open_orders = rules.max_num_orders.clone()?
+                .ok_or("exchangeInfo lacks MAX_NUM_ORDERS")?;
             if valid_until_ns.is_some_and(|until| until <= receive_ns) {
                 return Err("official rules validity already expired at receipt".into());
             }
-            rules.limits.clone()
+            Ok((rules.limits.clone()?, max_open_orders))
         })();
-        let rate_limits = match validated {
+        let (rate_limits, max_open_orders) = match validated {
             Ok(limits) => limits,
             Err(reason) => {
                 engine.apply(Event::Trip {
@@ -922,6 +925,7 @@ impl Session {
             clock_offset_ms: None,
             accounting_time_policy: None,
             rate_limits,
+            max_open_orders: Some(max_open_orders),
         };
         self.canonical(
             engine,

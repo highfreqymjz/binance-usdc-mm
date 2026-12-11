@@ -100,6 +100,7 @@ pub fn equivalent_cash_allowance_18(state: &State, factor: i128, tolerance: i128
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub snapshot_hash: String,
+    pub started_ns: u64,
     pub completed_ns: u64,
     pub issues: Vec<String>,
 }
@@ -216,6 +217,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
     issues.dedup();
     Ok(Report {
         snapshot_hash: crate::joint::controller::fingerprint(snapshot)?,
+        started_ns: snapshot.started_ns,
         completed_ns: snapshot.completed_ns,
         issues,
     })
