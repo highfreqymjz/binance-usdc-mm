@@ -1434,8 +1434,8 @@ pub(crate) fn build_rows(
     // indices for incoming edges, Funding successors and publication.
     if counting.is_none() {
         order.sort_unstable_by(|&a, &b| {
-        representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
-            .then_with(|| a.cmp(&b))
+            representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
+                .then_with(|| a.cmp(&b))
         });
     }
     let mut built = Vec::with_capacity(seeds);
@@ -1453,9 +1453,45 @@ pub(crate) fn build_rows(
             Err(error) => return Err(error),
         }
     }
+    let group_successors = counting.is_none() && law.wealth_independent()
+        && representatives.nodes.iter().any(|node| node.state.wealth.is_some());
+    let mut batch_start = 0;
+    let mut batch_end = seeds;
+    let mut grow_order = true;
     let mut next = 0;
     while next < representatives.nodes.len() {
-        let index = order.get(next).copied().unwrap_or(next);
+        if group_successors && next == batch_end {
+            // Expansion order is local to this batch; incoming edges keep
+            // their registration indices. Reuse the smaller workspace if
+            // the pending layer cannot fit in a single batch.
+            batch_start = next;
+            order.clear();
+            let pending = representatives.nodes.len() - next;
+            if grow_order && pending > order.capacity() {
+                let refused = work.refusals();
+                let growth = reserve_solver_items::<usize>(work, pending - order.capacity())
+                    .and_then(|()| order.try_reserve_exact(pending).map_err(|_| {
+                        crate::control::inventory::allocation_refused(work, "solver resource exhausted: physical expansion order")
+                    }));
+                match growth {
+                    Ok(()) => {}
+                    Err(_) if work.refused_since(refused) => {
+                        work.recovered();
+                        grow_order = false;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            batch_end = representatives.nodes.len().min(next.saturating_add(order.capacity()));
+            order.extend(batch_start..batch_end);
+            order.sort_unstable_by(|&a, &b| {
+                PhysicalState::of(&representatives.nodes[a].state)
+                    .cmp(&PhysicalState::of(&representatives.nodes[b].state))
+                    .then_with(|| a.cmp(&b))
+            });
+            built.resize_with(batch_end, || Err(RowStatus::Unbuilt));
+        }
+        let index = order.get(next - batch_start).copied().unwrap_or(next);
         let refused = work.refusals();
         let state = representatives.nodes[index].state;
         let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
@@ -1469,7 +1505,7 @@ pub(crate) fn build_rows(
             Err(error) => return Err(error),
         };
         let truncated = row.as_ref().is_ok_and(|row| row.truncated);
-        if index < seeds {
+        if index < built.len() {
             built[index] = row;
         } else {
             built.push(row);
