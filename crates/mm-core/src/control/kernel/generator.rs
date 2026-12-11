@@ -1354,7 +1354,8 @@ fn node_row(
     let mark_work = events.iter().try_fold(0usize, |total, event| {
         total.checked_add(event.marks.len().max(1))
     }).ok_or("generator mark work overflow")?;
-    let entry_bytes = std::mem::size_of::<(usize, (f64, f64))>();
+    // A unique mark can occupy both the ordered accumulator and final CSR.
+    let entry_bytes = 2 * std::mem::size_of::<(usize, (f64, f64))>();
     let tilt_bytes = if respond { 5 * std::mem::size_of::<(usize, f64)>() } else { 0 };
     let stopped_bytes = if counting.is_some_and(|counting| counting.stop == StopRule::FirstPrintOrShift) {
         std::mem::size_of::<Option<Interval>>()
@@ -1416,7 +1417,7 @@ fn node_row(
                 break 'event_pass;
             }
             if state.wealth.is_some() && counting.is_none()
-                && row.frontier.try_reserve(1).is_err()
+                && row.frontier.try_reserve_exact(1).is_err()
             {
                 let refused = work.refusals();
                 let error = crate::control::inventory::allocation_refused(work, "solver resource exhausted: frontier marks");
