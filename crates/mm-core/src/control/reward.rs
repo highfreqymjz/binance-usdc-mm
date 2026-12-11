@@ -216,9 +216,16 @@ pub fn log_wealth_transition(wealth: Interval, change: Interval) -> Result<(Inte
     let growth = match change.div_positive(wealth) {
         Ok(relative) if relative.lower > -0.5 => relative.ln_1p()?,
         _ => {
-            // Near ruin use the successor directly: 1 + relative can
-            // round to zero even when the successor is strictly positive.
-            successor.ln_positive()?.sub(wealth.ln_positive()?)?
+            // g(W,d) increases in d; its derivative in W has the
+            // opposite sign to d. Pair the extrema before subtracting
+            // logs so the same starting wealth appears in both terms.
+            let at = |w: f64, d: f64| -> Result<Interval> {
+                let w = Interval::point(w);
+                w.add(Interval::point(d))?.ln_positive()?.sub(w.ln_positive()?)
+            };
+            let lower_w = if change.lower < 0.0 { wealth.lower } else { wealth.upper };
+            let upper_w = if change.upper < 0.0 { wealth.upper } else { wealth.lower };
+            Interval::new(at(lower_w, change.lower)?.lower, at(upper_w, change.upper)?.upper)?
         }
     };
     Ok((successor, growth))
