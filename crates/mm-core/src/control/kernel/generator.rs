@@ -1346,6 +1346,16 @@ pub(crate) fn build_rows(
         rows.status.push(status);
         rows.boundary_value.push(None);
     }
+    if counting.is_none() {
+        for (index, node) in representatives.nodes.iter().enumerate() {
+            if matches!(rows.status[index], RowStatus::Unbuilt)
+                && node.state.wealth.is_some()
+                && policy.wealth_is_final(&node.state.core)
+            {
+                rows.boundary_value[index] = Some(Interval::point(0.0));
+            }
+        }
+    }
     rows.validate()?;
     Ok(rows)
 }
