@@ -448,6 +448,9 @@ pub(crate) struct PredictedEvent {
 /// unavailable; it does not stop the other rows.
 pub(crate) trait EventLaw {
     fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()>;
+    fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
+        None
+    }
     /// The private fill price tilt this law's marks already carry
     /// (`forecast::tilt_fill_marks`): the point a tilt response is taken
     /// at. None: the marks carry none (θ⁰ = 0).

@@ -1535,6 +1535,10 @@ fn normalize(marks: &mut [JointMark]) -> Result<()> {
 }
 
 impl EventLaw for ProductionLaw<'_> {
+    fn disposal_depth(&self) -> Option<&crate::control::model::DisposalDepthLaw> {
+        self.disposal
+    }
+
     fn fill_tilt(&self) -> Option<crate::control::kernel::generator::FillTilt> {
         Some(crate::control::kernel::generator::FillTilt { theta: self.fill_tilt, tick_atoms: self.tick_atoms })
     }

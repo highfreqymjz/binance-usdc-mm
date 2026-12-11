@@ -1142,7 +1142,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
             let Some(state) = leaf.point.filter(|state| state.funding_cursor == funding_cursor) else { continue };
             work.charge(1)?;
             if let Some(value) = super::terminal::covered_closeout(
-                &state, inputs.contract, inputs.disposal_economics, inputs.cutoff_ns,
+                &state, inputs.contract, inputs.disposal_economics, inputs.cutoff_ns, inputs.law.disposal_depth(), work,
             )? {
                 terminal.values[row] = value.midpoint();
                 terminal.available[row] = true;
