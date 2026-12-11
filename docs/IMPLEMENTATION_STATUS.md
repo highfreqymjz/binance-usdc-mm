@@ -2,6 +2,18 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以下面「最终收尾」为准（每条写明实际做过的验证）；数学验收、协议验收与目标机性能仍为 NotVerified。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
+## 规范收敛（2026-12-10，分支 `claude/r4-canonical-convergence`，基于 main `d856aa10`，合并 `codex/r4-dynamic-equity` `f873132b`）
+本节取代下面「最终收尾」中关于聚合后备、残差细化与数量断点的条目。验证只有编译：按维护者指示未运行任何测试。
+- `c27d8310` P0 数量证明冲突：规范行是 `Leaf::whole`（无界盒），`breakpoints::same_rows` 因此对整侧返回 `[minimum, maximum]`，一个数量的值被当作整侧的值。删除 `control/breakpoints.rs`、`decide_lot_by_lot`、`quantity_intervals`、`BreakpointCut`、`Coverage.proven/proof_work`、`LevelCount.proven`、`LiveScanCoverage.quantities_proven/breakpoint_proof_work`；`select_over_support` 并入 `decide_over_support`。现在每侧每个合法整数数量都直接估值。新增回归测试 `canonical_rows_value_every_lots_of_a_side`（未运行）。
+- `83b781ab` 规范生成器唯一表示：删除 `Leaf`、`Integration`、`ArrivalFlux`、`TiltSlope`、`stay_weights`/`stay_weight_slopes`、`entered_stay`、`exp_divided_difference`、`Projection`、`with_exact_axes`、`canonical_exhausted`、`add_class/split/merge/siblings_of`、`ParentArrivals`、`horizon_seconds`、`ModelState::digest/features`、`kernel/refine.rs`、`decide::comparisons`。新增 `Representatives { nodes: Vec<Node>, by_state, anchors }`，`admit` 资源拒绝即错误，`build_rows` 中断后余行 Unbuilt、读不到律为 Missing，不回退。`ReleasedTable` 改为 `rows: Vec<ModelState>` + `rows_by_state` 排序索引，`project` 二分精确查找（热路径不再计算 SHA）。暴露枚举未完成时记 `exposure_ended`，刷新视为覆盖缺失。私有成交预测（`forecast::solve`）用 `Representatives::counting` 在规范生成器上求解，`exact_leaves` 改名 `queue_states`（报告键 `by_queue_states`、`log2_queue_states`）。
+- `ed4c9ffc` 普通 WS 写不再每单开 `order-write` 线程：Trader 在零等待授权守卫下内联发送，非阻塞取回执（`CommandSender::take/abandon`）；保护/恢复 REST 写保留工作线程。listenKey 续期移出私有流读循环，每个私有会话一个 `listen-key` 保活线程，读循环只检查其失败。`model_lifecycle/host.rs` 观察队列的 `Arc<State>` 经核对保留：各 learner 的 `observe(before, after, event)` 读取前后两个状态。
+- `a237b1b6` 合并动态权益分支：财富坐标与 Funding 游标进入规范 `ModelState`（serde，拒绝未知字段）；对方分支的叶投影/类叶路径不再存在，财富状态就是自己的规范行。`Switch` 每行一个状态，未越过普通 Funding 边界的财富状态无后继；`funding_jump` 把每个规范行移到其已资金后继行；`admit_funding_successors` 在节点表上登记。`improvement_split` 不在 Funding 时钟窗内切分并计入片段包络（移植自对方工作树最后一处未提交修改）。
+- `36ed9caa` mkconfig 删除已退役 `statistical_confidence` 拒绝（Rust `PublicLearning` 本就拒绝未知字段，mkconfig 每次新建该策略）；两处 lint 残留。
+- `3b0cd5ac` 43 个 crate 根不可达的 `pub` 收窄为 `pub(crate)`/`pub(super)`。
+- 验证：`cargo check --workspace --all-targets --all-features --locked` 无警告；`cargo clippy --workspace --all-features --all-targets --locked -- -D dead_code -D unused` 无错误；`python3 -m py_compile` 通过 mkconfig/mkpolicy/report。未运行测试；WS 内联发送是安全路径改动，未在任何环境执行。
+- 版本：STATE 203、MODEL 57、SNAPSHOT 116。部署必须新实例、新 WAL。
+- 仍未完成：规范可达状态的实际规模、非零元、内存与目标机资源测量；资源不足时只有 Unknown（没有有证投影）；release 内自身 cut 的 `decide` 仍单独枚举一次（与暴露枚举未共享）；读路径（`order-identity`、`account-read-ws`）仍按请求开后台线程。
+
 ## 最终收尾（2026-12-10，分支 `claude/r4-final-closeout`，基于 main `62f0c58d`，已推送，PR #878 未合并）
 提交（按顺序）与实际验证，没有一项是生产验收：
 - `3575edf7` 恢复 main 的 Linux 构建：`background::note_stopped` 恢复原职责（后台线程上停止中的单元计数、记 STOPS/LAST_STOP，供 `Unit::record` 与 `BackgroundStatus::stopped`），`resource_pressure::check_solver_memory` 调用者保持；市场律测试夹具的维度统一来自 `MarketFeature::law`/`test_values`/`test_weights` 与 `Model::test_minimal/test_quoting`。验证：`cargo zigbuild --target x86_64-unknown-linux-gnu --workspace --all-targets` 通过；macOS `cargo build --workspace --all-targets --locked` 通过；新增单测通过。
@@ -128,10 +140,10 @@
 处置深度 Model 57 保留各成交量的已观测成本区间，并拒绝用较浅历史样本认证更深扫单的成本。旧条件成本均值累积已退役。该区间依赖已观测参考模型，不能认证未覆盖的市场尾部。生产对数目标仍需把现金纳入规范状态键，接通 Funding 的财富后继行、T_g 剩余负债及遗漏路径的效用界。
 
 
-规范财富坐标已从交易者核账切面接入，BBO 与交易所 Mark 在初始化时按同一切面换算。普通联合事件和已可解析的资金费后继用对数增量；候选比较保留该坐标，发布读取拒绝旧叶聚合替代财富行。Funding 以日历序号扩展后继，缺少财富节点时只标记不可估。T_g 尚无剩余义务的完整净财富证书，持仓账务、Funding 时钟窗和资源拒绝仍需闭环验证。最新通过打包的快照是 c6fc4188，早于这些改动；正机会夹具在 GTX 修复后已进入求值，但实际截止仍返回 Unknown。
+规范财富坐标已从交易者核账切面接入，BBO 与交易所 Mark 在初始化时按同一切面换算。普通联合事件和已可解析的资金费后继用对数增量；候选比较保留该坐标，发布表只按规范状态（含财富键）精确读数。Funding 以日历序号扩展后继，缺少财富节点时只标记不可估。T_g 尚无剩余义务的完整净财富证书，持仓账务、Funding 时钟窗和资源拒绝仍需闭环验证。最新通过打包的快照是 c6fc4188，早于这些改动；正机会夹具在 GTX 修复后已进入求值，但实际截止仍返回 Unknown。
 
 
-Core State 203 移除了新授权中的风险偏好、请求价格和资本秒价格，配置迁移只承接批准的压力幅度。规范财富估值在外部资金流、成交和 Mark 变更后使用新的已核账 BBO 财富切面。Snapshot 114 的前台读值要求精确财富键。仍待完成的生产资格包括 T_g 未结责任的净财富区间、非零宽度 Funding 时钟窗的价值证书、有限资源下的可用值以及整条实盘准备链。
+Core State 203 移除了新授权中的风险偏好、请求价格和资本秒价格，配置迁移只承接批准的压力幅度。规范财富估值在外部资金流、成交和 Mark 变更后使用新的已核账 BBO 财富切面。Snapshot 116 的前台读值要求精确财富键。仍待完成的生产资格包括 T_g 未结责任的净财富区间、非零宽度 Funding 时钟窗的价值证书、有限资源下的可用值以及整条实盘准备链。
 
 财富截断的认证必须覆盖被截去的事件路径。若从当前财富 W 出发，遗漏路径的概率上界为 p，且这些路径的最终净财富经证明都落在正区间 [L,U]，则它们未计入的期望对数增量落在由 0、p·log(L/W)、p·log(U/W) 决定的区间内。仅有 Poisson 尾部概率不能提供该证书。若正下界无法成立，现有尾部概率不能排除无界损失。Funding 的时间误差也必须界定两种事件顺序造成的全部净财富差异，包括后续处置，单独界定当次 Funding 金额不足以作证。最小名义金额、离散手数与保证金档位会让两条相对敞口相同的路径具有不同的后续合法行动，因此当前实现保留绝对财富坐标。
 
