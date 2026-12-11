@@ -1556,7 +1556,7 @@ fn node_row(
                     continue;
                 }
                 (None, None) => {
-                    let pending = if reuse_domains {
+                    let pending = if reuse_domains && !expanded.is_empty() {
                         representatives.coalesce_pending_wealth(&successor.state, expanded, work)
                     } else {
                         Ok(None)
@@ -1644,8 +1644,16 @@ pub(crate) fn build_rows(
     }
     let mut built = Vec::with_capacity(seeds);
     built.resize_with(seeds, || Err(RowStatus::Unbuilt));
-    reserve_solver_items::<bool>(work, seeds)?;
-    let mut expanded = vec![false; seeds];
+    let coalesce_wealth = counting.is_none() && law.wealth_independent()
+        && policy.reuse_wealth_domains() && representatives.wealth_cell_log_width.is_some();
+    let mut expanded = Vec::new();
+    if coalesce_wealth {
+        reserve_solver_items::<bool>(work, seeds)?;
+        expanded.try_reserve_exact(seeds).map_err(|_| {
+            crate::control::inventory::allocation_refused(work, "solver resource exhausted: expanded row marks")
+        })?;
+        expanded.resize(seeds, false);
+    }
     let mut events = Vec::new();
     let mut predicted_at = None;
     let mut physical_marks = Vec::new();
@@ -1698,7 +1706,7 @@ pub(crate) fn build_rows(
             built.resize_with(batch_end, || Err(RowStatus::Unbuilt));
         }
         let index = order.get(next - batch_start).copied().unwrap_or(next);
-        if expanded.len() < representatives.len() {
+        if coalesce_wealth && expanded.len() < representatives.len() {
             let additional = representatives.len() - expanded.len();
             let refused = work.refusals();
             let growth = reserve_solver_items::<bool>(work, additional)
@@ -1714,7 +1722,7 @@ pub(crate) fn build_rows(
                 Err(error) => return Err(error),
             }
         }
-        expanded[index] = true;
+        if coalesce_wealth { expanded[index] = true; }
         let refused = work.refusals();
         let state = representatives.nodes[index].state;
         let row = match node_row(representatives, index, &state, law, policy, economics, counting, &expanded, work, &mut events, &mut predicted_at, &mut physical_marks, &mut scratch, &mut final_slot) {
