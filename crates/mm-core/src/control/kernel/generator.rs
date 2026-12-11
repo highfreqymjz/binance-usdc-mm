@@ -1652,7 +1652,10 @@ pub(crate) fn build_rows(
         expanded.try_reserve_exact(seeds).map_err(|_| {
             crate::control::inventory::allocation_refused(work, "solver resource exhausted: expanded row marks")
         })?;
-        expanded.resize(seeds, false);
+        // Rows already present may back CSR generators from earlier policy
+        // builds on this shared representation. Only rows appended during
+        // this invocation are eligible for cell widening.
+        expanded.resize(seeds, true);
     }
     let mut events = Vec::new();
     let mut predicted_at = None;
