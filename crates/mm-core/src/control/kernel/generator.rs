@@ -1586,6 +1586,32 @@ pub(crate) fn build_rows(
 }
 
 impl JointRows {
+    /// Certify the continuation on a funding-free disposal strip where the
+    /// only exits of the truncated row end economic exposure. Until exit,
+    /// the row earns its reward rate. At cutoff its remaining liability is
+    /// the separately certified closeout. The absorbing projection replaces
+    /// this continuation by its enclosure and keeps the frontier marks.
+    pub(crate) fn certify_final_exit_frontier(
+        &mut self, closeout: Interval, duration: Interval, policy: &dyn ReactivePolicy,
+    ) -> Result<()> {
+        let Some((row, marks)) = &self.frontier else { return Ok(()) };
+        let row = *row;
+        if self.price_increment.is_some() || self.tilt_response.is_some()
+            || self.row_start[row] != self.row_start[row + 1]
+            || marks.iter().any(|mark| !policy.wealth_is_final(&mark.target.core))
+        {
+            return Ok(());
+        }
+        let reward_rate = marks.iter().try_fold(self.reward[row], |rate, mark| {
+            rate.add(mark.log_reward.scale(mark.rate)?)
+        })?;
+        let elapsed = Interval::new(0.0, duration.upper)?;
+        self.boundary_value[row] = Some(closeout.hull(Interval::point(0.0)).add(elapsed.mul(reward_rate)?)?);
+        self.reward[row] = Interval::point(0.0);
+        self.components[row] = ValueVector::zero();
+        Ok(())
+    }
+
     /// Heap retained by the sparse value generator, including row metadata
     /// and optional price and tilt couplings.
     pub(crate) fn heap_bytes(&self) -> u64 {

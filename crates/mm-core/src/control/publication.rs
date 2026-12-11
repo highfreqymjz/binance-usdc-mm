@@ -1040,7 +1040,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
     let switch = operating_cutoff_switch(inputs, ordinary, work)?;
     let mut representatives = Representatives::default();
     switch.add_points(&mut representatives, work)?;
-    let rows = loop {
+    let mut rows = loop {
         let rows = build_rows(&mut representatives, inputs.law, &DisposalPolicy { contract: inputs.contract }, inputs.disposal_economics, None, work)?;
         admit_funding_successors(&mut representatives, inputs.contract, inputs.funding, inputs.operating_end_ns, inputs.cutoff_ns, work)?;
         if rows.len() == representatives.len() {
@@ -1054,6 +1054,7 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
         span_error: 0.0,
         enclosure: 0.0,
     };
+    let mut frontier_terminal = None;
     for (row, node) in representatives.nodes.iter().enumerate() {
         let state = node.state;
         if state.funding_cursor != funding_cursor {
@@ -1071,8 +1072,18 @@ fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64,
         };
         terminal.values[row] = value.midpoint();
         terminal.available[row] = true;
+        if rows.frontier.as_ref().is_some_and(|(source, _)| *source == row) {
+            frontier_terminal = Some(value);
+        }
         let distance = value.sub(Interval::point(terminal.values[row]))?;
         terminal.enclosure = terminal.enclosure.max(distance.upper.max(-distance.lower) * 2.0);
+    }
+    if let Some(closeout) = frontier_terminal
+        && !inputs.funding.iter().any(|event| event.at_ns > inputs.operating_end_ns && event.at_ns <= inputs.cutoff_ns)
+    {
+        let duration = Interval::from_integer(i128::from(inputs.cutoff_ns - inputs.operating_end_ns))
+            .div_positive(Interval::point(1e9))?;
+        rows.certify_final_exit_frontier(closeout, duration, &DisposalPolicy { contract: inputs.contract })?;
     }
     let reward = reward_half(&rows, &terminal.available).term(0.0);
     let (at_cutoff, reward) = (terminal, reward);
