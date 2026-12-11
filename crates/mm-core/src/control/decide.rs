@@ -583,7 +583,7 @@ fn visit_staged(
     let mut ended = None;
     let search_refused = work.refusals();
     let prior: [&[RelativeCommand]; 2] = [previous.as_deref().unwrap_or(&[]), known];
-    let skipped_pair_region = std::cell::Cell::new(false);
+    let bounded_plans = std::cell::Cell::new(0_u64);
     let fixed_leg_dominated = |command: RelativeCommand| {
         if !pending_dominated.get()[command.side()] { return false; }
         let kind = match command {
@@ -591,11 +591,12 @@ fn visit_staged(
             RelativeCommand::Post { .. } => CommandKind::Post,
             RelativeCommand::Amend { .. } => CommandKind::Amend { previous_generation: 0 },
         };
-        let dominated = law.phases.waits_for_answer(kind);
-        if dominated { skipped_pair_region.set(true); }
-        dominated
+        law.phases.waits_for_answer(kind)
     };
-    let result = domain.for_each_from_until(&prior, work, &|| region_dominated.get(), &fixed_leg_dominated, &mut |plan, work| {
+    let result = domain.for_each_from_until(
+        &prior, work, &|| region_dominated.get(), &fixed_leg_dominated,
+        &|count| bounded_plans.set(bounded_plans.get().saturating_add(u64::try_from(count).unwrap_or(u64::MAX))),
+        &mut |plan, work| {
         coverage.visited = coverage.visited.saturating_add(1);
         if let Some(level) = tally.level(&domain, plan) {
             level.reached += 1;
@@ -683,8 +684,11 @@ fn visit_staged(
         Ok(())
     });
     tally.coverage(&domain, &mut coverage);
-    if result.is_ok() && (region_dominated.get() || skipped_pair_region.get()) {
-        coverage.bounded = coverage.plans.saturating_sub(coverage.visited);
+    coverage.bounded = bounded_plans.get();
+    if result.is_ok() && region_dominated.get() {
+        coverage.bounded = coverage.bounded.saturating_add(
+            coverage.plans.saturating_sub(coverage.visited.saturating_add(coverage.bounded)),
+        );
     }
     match result {
         Ok(()) => Ok((None, coverage)),
@@ -879,7 +883,7 @@ impl Selector {
     }
 
     fn entire_region_dominated(&self, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
-        self.baseline.iter().zip(cuts).any(|(baseline, cut)| {
+        !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
             let Some(support) = cut.zero_reward_support() else { return false };
             let Ok(continuation) = reader.score_upper(support.saturating_mul(2)) else { return false };
             Interval::point(continuation).sub(Interval::point(baseline.q))
@@ -888,7 +892,7 @@ impl Selector {
     }
 
     fn pending_region_dominated(&self, side: usize, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
-        self.baseline.iter().zip(cuts).any(|(baseline, cut)| {
+        !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
             let Some(support) = cut.zero_reward_support() else { return false };
             let Some(continuation) = reader.pending_score_upper(side, support.saturating_mul(2)) else { return false };
             Interval::point(continuation).sub(Interval::point(baseline.q))
