@@ -965,6 +965,18 @@ struct Successor {
     x_increment: f64,
 }
 
+#[derive(Clone)]
+struct PhysicalSuccessor {
+    successor: Successor,
+    reaction_capital: Option<Result<ReactionCapital>>,
+}
+
+#[derive(Clone, Copy)]
+struct ReactionCapital {
+    basis: Interval,
+    required: Interval,
+}
+
 /// Apply the wealth-independent part of the mark and the frozen reaction.
 /// The reaction's capital requirement is certified against closing wealth
 /// before this successor can be used by a value row.
@@ -974,7 +986,7 @@ fn physical_successor(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-) -> Result<(Successor, bool)> {
+) -> Result<PhysicalSuccessor> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
     let mut cash = Interval::point(0.0);
@@ -1070,7 +1082,9 @@ fn physical_successor(
     let next = canonical_generations(next, &identity_anchors(counting));
     let mut state = ModelState::normalized_counts(next, phase, counts);
     state.funding_cursor = from.funding_cursor;
-    Ok((Successor { state, reward, x_increment }, opens_order))
+    let reaction_capital = (opens_order && from.wealth.is_some())
+        .then(|| reaction_capital(&state.core, economics));
+    Ok(PhysicalSuccessor { successor: Successor { state, reward, x_increment }, reaction_capital })
 }
 
 fn apply_mark(
@@ -1081,40 +1095,36 @@ fn apply_mark(
     counting: Option<Counting>,
 ) -> Result<Successor> {
     let physical = physical_successor(from, mark, policy, economics, counting)?;
-    value_successor(from, physical, economics)
+    value_successor(from, physical)
 }
 
 fn value_successor(
     from: &ModelState,
-    (mut successor, opens_order): (Successor, bool),
-    economics: &RowEconomics<'_>,
+    PhysicalSuccessor { mut successor, reaction_capital }: PhysicalSuccessor,
 ) -> Result<Successor> {
     successor.state.funding_cursor = from.funding_cursor;
     successor.state.wealth = from.wealth;
     successor.state.advance_wealth(successor.reward.profit)?;
-    if let Some(wealth) = successor.state.wealth.filter(|_| opens_order) {
-        require_reaction_capital(&successor.state.core, wealth, economics)?;
+    if let (Some(wealth), Some(capital)) = (successor.state.wealth, reaction_capital) {
+        let capital = capital?;
+        if capital.required.upper > wealth.interval().sub(capital.basis)?.lower {
+            return Err("Unknown: modeled margin and order fees exceed certified reaction equity".into());
+        }
     }
     Ok(successor)
 }
 
-/// Certify the modeled margin and fee obligations against the closing
-/// wealth cut. A failed path makes the proposed reaction unavailable; it
-/// must not let the policy choose a different action using latent state.
-fn require_reaction_capital(state: &State, wealth: WealthKey, economics: &RowEconomics<'_>) -> Result<()> {
+/// Compute the wealth-independent terms of the closing capital constraint.
+fn reaction_capital(state: &State, economics: &RowEconomics<'_>) -> Result<ReactionCapital> {
     let contract = economics.pricing.contract;
     let mark_atoms = margin_mark_atoms(state)?.ok_or("Unknown: a funded reaction lacks an Official Mark")?;
     let mark = state.official_mark_exact_atoms.map(crate::control::reward::AccountingMark::from_exact_atoms).transpose()?;
     let position = economics.pricing.quantity_atoms(state.inventory)?;
     let basis = crate::control::reward::inventory_basis(contract, position, price(state)?, mark)?;
-    let marked_equity = wealth.interval().sub(basis)?;
     let required_atoms = economics.pricing.capital_atoms(state, mark_atoms, economics.segment_ns)?;
     let scale = 10_i128.checked_pow(u32::from(contract.money_decimals)).ok_or("settlement money scale overflow")?;
     let required = Interval::from_integer(required_atoms).div_positive(Interval::from_integer(scale))?;
-    if required.upper > marked_equity.lower {
-        return Err("Unknown: modeled margin and order fees exceed certified reaction equity".into());
-    }
-    Ok(())
+    Ok(ReactionCapital { basis, required })
 }
 
 /// The successor of one mark under a reaction policy and its reward, as
@@ -1200,7 +1210,7 @@ fn node_row(
     work: &mut dyn SolverWork,
     events: &mut Vec<PredictedEvent>,
     predicted_at: &mut Option<PhysicalState>,
-    physical_marks: &mut Vec<Option<(Successor, bool)>>,
+    physical_marks: &mut Vec<Option<PhysicalSuccessor>>,
     scratch: &mut crate::control::forecast::TiltScratch,
     final_slot: &mut bool,
 ) -> Result<NodeRow> {
@@ -1268,7 +1278,7 @@ fn node_row(
         let additional = mark_work - physical_marks.len();
         if physical_marks.capacity() < mark_work {
             let refused = work.refusals();
-            let reserved = reserve_solver_items::<Option<(Successor, bool)>>(work, mark_work - physical_marks.capacity())
+            let reserved = reserve_solver_items::<Option<PhysicalSuccessor>>(work, mark_work - physical_marks.capacity())
                 .and_then(|()| physical_marks.try_reserve_exact(additional).map_err(|_| {
                     crate::control::inventory::allocation_refused(work, "solver resource exhausted: physical successors")
                 }));
@@ -1317,13 +1327,13 @@ fn node_row(
                 physical_successor(state, mark, policy, economics, counting)?
             };
             if let Some(wealth) = state.wealth
-                && wealth.interval().add(physical.0.reward.profit)?.upper <= 0.0
+                && wealth.interval().add(physical.successor.reward.profit)?.upper <= 0.0
             {
                 let mut ruined = NodeRow::empty();
                 ruined.ruin = true;
                 return Ok(ruined);
             }
-            let mut successor = value_successor(state, physical, economics)?;
+            let mut successor = value_successor(state, physical)?;
             let scored = if let Some(wealth) = state.wealth {
                 crate::control::reward::log_wealth_transition(wealth.interval(), successor.reward.profit)?.1
             } else {
