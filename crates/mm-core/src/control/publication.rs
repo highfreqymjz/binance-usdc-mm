@@ -1714,7 +1714,7 @@ fn score_reaction(
         return Ok(Reaction::Unavailable);
     }
     let wealth_residual = match evaluated.representatives.wealth_value_residual(
-        &successor, &values.nodes[node].values, values.nodes[node].values[row],
+        &successor, &values.nodes[node].values, &values.available, values.nodes[node].values[row],
     )? {
         Some(residual) => residual,
         None => return Ok(Reaction::Outside(successor)),

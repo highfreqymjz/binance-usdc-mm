@@ -663,8 +663,11 @@ impl Representatives {
     }
 
     pub(crate) fn wealth_value_residual(
-        &self, state: &ModelState, values: &[f64], reference: f64,
+        &self, state: &ModelState, values: &[f64], available: &[bool], reference: f64,
     ) -> Result<Option<f64>> {
+        if values.len() != available.len() {
+            return Err("wealth value and availability vectors have different lengths".into());
+        }
         let Some(query) = state.wealth.map(|wealth| wealth.interval()) else { return Ok(Some(0.0)) };
         let (physical, coordinate) = self.coordinates(state);
         let Some(domains) = self.by_physical.get(&physical) else { return Ok(None) };
@@ -682,6 +685,9 @@ impl Representatives {
             // at query.lower, not the largest endpoint seen so far.
             if domain.lower > covered {
                 return Ok(None);
+            }
+            if !available[row] {
+                continue;
             }
             let Some(value) = values.get(row) else { return Err("wealth value row is outside the value vector".into()) };
             let delta = Interval::point(*value).sub(Interval::point(reference))?;
