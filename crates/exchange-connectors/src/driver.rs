@@ -158,6 +158,7 @@ pub struct Driver {
     /// Identity checks in flight: (service id, command id, when it was
     /// sent, answer).
     verifications: Vec<(u64, u64, u64, std::sync::mpsc::Receiver<Result<crate::rest::Response>>)>,
+    identity_workers: crate::service::TaskPool,
     clock: Clock,
     last_renew: Instant,
     maximum_bytes: usize,
@@ -350,6 +351,7 @@ impl Driver {
             session_counters: Vec::new(),
             command_unavailable: None,
             verifications: Vec::new(),
+            identity_workers: crate::service::TaskPool::new("order-identity"),
             dispatch: None,
             send_trace: None,
             dispatch_paused: false,
@@ -491,15 +493,14 @@ impl Driver {
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let worker_io = std::sync::Arc::clone(&io);
             let waker = self.waker.clone();
-            std::thread::Builder::new().name("order-identity".into()).spawn(move || {
-                crate::model_lifecycle::placement::leave_event_core();
+            self.identity_workers.dispatch(move || {
                 let answer = match worker_io.send(write) {
                     Ok(handoff) => crate::command_link::response_of(worker_io.wait(&handoff, until)),
                     Err(refused) => Err(format!("identity check not sent: {refused:?}")),
                 };
                 let _ = sender.send(answer);
                 if let Some(waker) = &waker { waker.wake(); }
-            }).map_err(|_| "identity check worker could not start")?;
+            }, self.verifications.len() + 1)?;
             self.verifications.push((service, command_id, now, receiver));
         }
         Ok(stepped)
