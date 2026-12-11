@@ -655,8 +655,6 @@ impl Representatives {
         self.by_physical.get(&physical)?.range(first..)
             .take_while(|(coordinate, _)| coordinate.funding_cursor == value.funding_cursor)
             .filter_map(|(coordinate, &row)| Some((coordinate.wealth?.interval(), row)))
-            .collect::<Vec<_>>()
-            .into_iter()
             .filter(|(domain, _)| domain.lower <= wealth.lower && domain.upper >= wealth.upper)
             .min_by(|(a, _), (b, _)| a.width().total_cmp(&b.width()))
             .map(|(_, row)| row)
