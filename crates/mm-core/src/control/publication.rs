@@ -42,7 +42,7 @@ use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
     EventLaw, JointMark, JointRows, ModelState, Observable, ReactivePolicy, Representatives,
-    RowEconomics, build_rows, mark_successor,
+    RowEconomics, mark_successor,
 };
 use super::kernel::joint_fill::Change;
 use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, for_each_candidate, materialize};
@@ -1284,7 +1284,7 @@ fn band_rows(
     loop {
         let nodes = representatives.len();
         let rows = policies.iter()
-            .map(|policy| build_rows(representatives, inputs.law, *policy, inputs.economics, None, work))
+            .map(|policy| super::kernel::generator::build_reward_rows(representatives, inputs.law, *policy, inputs.economics, work))
             .collect::<Result<Vec<_>>>()?;
         admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.operating_end_ns, work)?;
         // Stable: no new canonical state reached by a band or a Funding jump.
@@ -1312,7 +1312,7 @@ fn reference_wealth(inputs: &ReleaseInputs<'_>) -> Result<Interval> {
 /// log only for the published time grid at the reference wealth; the
 /// moments themselves are published for reads at any wealth.
 fn ordinary_moment_piece(
-    inputs: &ReleaseInputs<'_>, funded: &Representatives, reference: &ReferencePolicy,
+    inputs: &ReleaseInputs<'_>, funded: &Representatives, band_rows: &JointRows,
     start_ns: u64, end_ns: u64, disposal: &Disposal, later: Option<&OrdinaryMomentCut>, tail_budget: f64,
     interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Option<(PublishedPiece, OrdinaryMomentCut)>> {
@@ -1342,26 +1342,23 @@ fn ordinary_moment_piece(
         None => return Ok(None),
     };
     let before = work.remaining();
-    let mut physical = Representatives::default();
-    let mut starts = Vec::new();
-    reserve_solver_items::<Option<(usize, Interval)>>(work, funded.len())?;
     let reference_wealth = reference_wealth(inputs)?;
     let minimum = reference_wealth.lower;
-    for node in &funded.nodes {
-        let state = node.state;
-        let entry = if state.funding_cursor == cursor {
-            Some((physical.add_exposure(state, 1.0, work)?, reference_wealth))
-        } else {
-            None
-        };
-        starts.push(entry);
-    }
-    if physical.nodes.is_empty() {
+    // The band's one physical event structure, restricted to the class of
+    // this piece's Funding cursor (ordinary events keep the cursor): no
+    // second prediction or build.
+    reserve_solver_items::<(usize, ModelState)>(work, funded.len())?;
+    let kept: Vec<usize> = (0..funded.len()).filter(|&row| funded.nodes[row].state.funding_cursor == cursor).collect();
+    if kept.is_empty() {
         return Ok(None);
     }
-    let rows = super::kernel::generator::build_reward_rows(
-        &mut physical, inputs.law, reference, inputs.economics, work,
-    )?;
+    let physical: Vec<ModelState> = kept.iter().map(|&row| funded.nodes[row].state).collect();
+    let rows = band_rows.restrict(&kept, work)?;
+    reserve_solver_items::<Option<(usize, Interval)>>(work, funded.len())?;
+    let mut starts = vec![None; funded.len()];
+    for (restricted, &row) in kept.iter().enumerate() {
+        starts[row] = Some((restricted, reference_wealth));
+    }
     let marked = rows.reward_rows()?;
     let mut disposal_destinations = std::collections::BTreeMap::new();
     if later.is_none() {
@@ -1379,9 +1376,9 @@ fn ordinary_moment_piece(
     reserve_solver_items::<Option<Interval>>(work, settlements.len())?;
     let mut settlement_ranges = vec![None::<Interval>; settlements.len()];
     let mut terminal_cash_hull = Interval::point(0.0);
-    for node in &physical.nodes {
+    for &start_state in &physical {
         work.charge(1)?;
-        let mut state = node.state;
+        let mut state = start_state;
         let mut funding_cash = Interval::point(0.0);
         let mut funding_support = funding_cash;
         for (offset, event) in settlements.iter().enumerate() {
@@ -1530,7 +1527,7 @@ fn ordinary_moment_piece(
     };
     reserve_solver_items::<(ModelState, usize)>(work, physical.len())?;
     let start = OrdinaryMomentCut {
-        rows: physical.nodes.iter().enumerate().map(|(row, node)| (node.state.canonical(), row)).collect(),
+        rows: physical.iter().enumerate().map(|(row, state)| (state.canonical(), row)).collect(),
         physical: DisposalMomentCut {
             destination: Vec::new(),
             support,
@@ -1578,7 +1575,7 @@ fn ordinary_moment_band(
             continue;
         }
         let Some((piece, cut)) = ordinary_moment_piece(
-            inputs, funded, &band.policy, start_ns, end_ns, disposal,
+            inputs, funded, &band.rows, start_ns, end_ns, disposal,
             next.as_ref().or(later), tail_budget, interpolation_budget, work,
         )? else { return Ok(None) };
         end_ns = start_ns;
@@ -2354,7 +2351,6 @@ fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn So
         })();
         match step {
             Ok(Some((next_disposal, next, next_ranges))) => {
-                let split_band = next_ranges.len() > ranges.len();
                 disposal = next_disposal;
                 evaluated = next;
                 ranges = next_ranges;
@@ -2367,10 +2363,7 @@ fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn So
                     settled_bands = vec![false; ranges.len()];
                     continue;
                 }
-                // The improved band is reconsidered; a split adds one more.
-                if split_band {
-                    settled_bands.insert(band + 1, false);
-                }
+                // The improved band is reconsidered.
                 settled_bands[band] = false;
             }
             Ok(None) => settled_bands[band] = true,

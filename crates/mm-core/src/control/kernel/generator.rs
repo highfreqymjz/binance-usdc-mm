@@ -1555,6 +1555,74 @@ impl JointRows {
         self.reward_rows.as_deref().ok_or_else(|| "generator has no marked monetary rows".into())
     }
 
+    /// The rows `keep` (ascending, closed: every successor of a kept row
+    /// is kept) as their own generator, row `keep[k]` becoming row k, with
+    /// their monetary marks retargeted. One physical event structure
+    /// serves every piece of a band: a piece reads the class of its
+    /// Funding cursor without rebuilding it. Work and memory are admitted
+    /// first; a counting extension's couplings are not restricted.
+    pub(crate) fn restrict(&self, keep: &[usize], work: &mut dyn SolverWork) -> Result<Self> {
+        let n = self.len();
+        if keep.windows(2).any(|pair| pair[0] >= pair[1]) || keep.last().is_some_and(|&last| last >= n)
+            || self.price_increment.is_some() || self.tilt_response.is_some() || !self.stopped.is_empty()
+        {
+            return Err("invalid generator restriction".into());
+        }
+        let mut position = vec![None; n];
+        for (k, &row) in keep.iter().enumerate() {
+            position[row] = Some(k);
+        }
+        let entries: usize = keep.iter().map(|&row| self.row_start[row + 1] - self.row_start[row]).sum();
+        work.charge(entries.saturating_add(keep.len()))?;
+        reserve_solver_items::<(usize, f64)>(work, entries)?;
+        reserve_solver_items::<(f64, Interval, ValueVector, RowStatus, Option<Interval>)>(work, keep.len())?;
+        let mut out = JointRows {
+            reward_rows: None,
+            row_start: Vec::with_capacity(keep.len() + 1),
+            column: Vec::with_capacity(entries),
+            rate: Vec::with_capacity(entries),
+            diagonal: Vec::with_capacity(keep.len()),
+            reward: Vec::with_capacity(keep.len()),
+            components: Vec::with_capacity(keep.len()),
+            price_increment: None,
+            status: Vec::with_capacity(keep.len()),
+            boundary_value: Vec::with_capacity(keep.len()),
+            stopped: Vec::new(),
+            tilt_response: None,
+        };
+        out.row_start.push(0);
+        for &row in keep {
+            for entry in self.row_start[row]..self.row_start[row + 1] {
+                let target = position[self.column[entry]].ok_or("generator restriction is not closed")?;
+                out.column.push(target);
+                out.rate.push(self.rate[entry]);
+            }
+            out.row_start.push(out.column.len());
+            out.diagonal.push(self.diagonal[row]);
+            out.reward.push(self.reward[row]);
+            out.components.push(self.components[row].clone());
+            out.status.push(self.status[row].clone());
+            out.boundary_value.push(self.boundary_value[row]);
+        }
+        if let Some(rewards) = &self.reward_rows {
+            reserve_solver_items::<crate::control::value::reward_moments::RewardRow>(work, keep.len())?;
+            let mut restricted = Vec::with_capacity(keep.len());
+            for &row in keep {
+                let source = &rewards[row];
+                let mut marks = Vec::with_capacity(source.marks.len());
+                for mark in &source.marks {
+                    let mut mark = mark.clone();
+                    mark.target = position[mark.target].ok_or("generator restriction drops a marked successor")?;
+                    marks.push(mark);
+                }
+                restricted.push(crate::control::value::reward_moments::RewardRow { flow: source.flow, marks });
+            }
+            out.reward_rows = Some(restricted);
+        }
+        out.validate()?;
+        Ok(out)
+    }
+
     /// Heap retained by the sparse value generator, including row metadata
     /// and optional price and tilt couplings.
     pub(crate) fn heap_bytes(&self) -> u64 {
