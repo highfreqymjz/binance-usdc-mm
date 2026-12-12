@@ -3267,7 +3267,10 @@ impl State {
         let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
         // Coverage only: a plan the quote gate would refuse at the
         // decision adds rows, never a value a decision reads for itself.
-        let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
+        let previous_winner = self.last_decision.as_deref()
+            .and_then(|record| record.decision.chosen())
+            .map(|chosen| &chosen.candidate);
+        let exposure = decide::exposure(&cut, &decision_law, previous_winner, &|_, _| Ok(()), work)?;
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,

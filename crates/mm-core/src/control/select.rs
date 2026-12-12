@@ -804,7 +804,7 @@ impl Decision {
         // The selected candidate owns the risk authorization and command
         // forecast. Counts feed telemetry.
         if self.evaluated.len() > 2 && self.baseline == 0 {
-            self.evaluated_count = Some(self.evaluated.len());
+            self.evaluated_count.get_or_insert(self.evaluated.len());
             if let Choice::Candidate(index) = self.choice
                 && index > 0
             {
@@ -1188,10 +1188,11 @@ pub(crate) fn optimize_live_quotes(
         if let Some(reason) = &selection.search_ended {
             decision.omissions.push(Omission::text(OmissionSubject::Search, OmissionCode::SearchBudgetEnded, reason.clone()));
         }
-        let mut model_unidentified = false;
+        let model_unidentified = selection.model_unidentified;
+        decision.evaluated_count = Some(selection.valued_count);
+        decision.omission_count = Some(selection.omitted_count);
         for (candidate, reason) in selection.omitted {
             let unknown = reason.starts_with("Unknown");
-            model_unidentified |= unknown;
             let code = if unknown { OmissionCode::UnvaluedModel } else { OmissionCode::CandidateRejected };
             decision.omissions.push(Omission::text(OmissionSubject::Candidate(candidate.kind), code, reason));
         }
@@ -1201,11 +1202,8 @@ pub(crate) fn optimize_live_quotes(
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
             .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
-        let unresolved = |valued: &&super::decide::Valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
-        let numerical_unresolved = selection.valued.iter().skip(1).any(|valued| unresolved(&valued));
-        let numerical_unresolved_posts = [-1i8, 1].map(|side| selection.valued.iter().skip(1).filter(unresolved)
-            .any(|valued| matches!(&valued.candidate.kind, CandidateKind::Joint { legs }
-                if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)))));
+        let numerical_unresolved = selection.numerical_unresolved;
+        let numerical_unresolved_posts = selection.numerical_unresolved_posts;
         for valued in &selection.valued {
             decision.evaluated.push(Evaluated {
                 candidate: valued.candidate.clone(),
@@ -1222,9 +1220,7 @@ pub(crate) fn optimize_live_quotes(
         let search_incomplete = search_ended;
         let ranking_unproven = selection.choice.is_some_and(|position| {
             let winner = selection.valued[position].bound();
-            search_incomplete || model_unidentified || decision.evaluated.iter().enumerate().any(|(index, candidate)| {
-                index != 0 && index != position && candidate.score.upper >= winner
-            })
+            search_incomplete || model_unidentified || selection.runner_up_upper >= winner
         });
         if let Some(position) = selection.choice {
             let valued = &selection.valued[position];
@@ -1604,7 +1600,7 @@ mod tests {
         let mut states = std::collections::BTreeSet::<ModelState>::new();
         for law in exposed {
             let mut work = usize::MAX;
-            let exposure = decide::exposure(cut, law, &|_, _| Ok(()), &mut work).unwrap();
+            let exposure = decide::exposure(cut, law, None, &|_, _| Ok(()), &mut work).unwrap();
             states.extend(exposure.points.iter().map(|(state, _)| state.canonical()));
         }
         let rows: Vec<ModelState> = states.into_iter().collect();
@@ -1739,7 +1735,7 @@ mod tests {
         };
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
-        let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
+        let exposure = decide::exposure(&cut, &law, None, &|_, _| Ok(()), &mut work).unwrap();
         assert!(!exposure.points.is_empty());
         let branches: Vec<_> = exposure.points.iter().map(|&(state, mass)| crate::control::pipeline::Branch {
             state, wealth: exposure.wealth, cash: crate::control::interval::Interval::point(0.0), mass,
@@ -2120,7 +2116,7 @@ mod tests {
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let mut work = usize::MAX;
-        let states = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap().points;
+        let states = decide::exposure(&cut, &law, None, &|_, _| Ok(()), &mut work).unwrap().points;
         assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
         // Unreadable windows: the live decision is Unknown.
         cut.request_windows = Err("no server-counter baseline".into());

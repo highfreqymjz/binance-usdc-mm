@@ -231,6 +231,20 @@ pub(crate) struct Selection {
     pub coverage: Coverage,
     /// Keep reached certified ruin; `choice` ranks by own lower bounds.
     pub baseline_ruin: bool,
+    /// Aggregates over every plan valued or omitted, retained or not
+    /// (a streaming selection keeps only the baseline and the current
+    /// best in `valued` and the first omission of each kind in `omitted`).
+    pub valued_count: usize,
+    pub omitted_count: usize,
+    /// The largest A + ε of a valued plan other than the baseline and the
+    /// choice: the winner's ranking is unproven when it reaches B*.
+    pub runner_up_upper: f64,
+    /// Some plan with A + ε > 0 ≥ B (numerically unresolved), and per side
+    /// such a plan posting on it (bid, ask).
+    pub numerical_unresolved: bool,
+    pub numerical_unresolved_posts: [bool; 2],
+    /// Some omission was an Unknown (model unidentified).
+    pub model_unidentified: bool,
 }
 
 /// Heap bytes a retained candidate owns beyond its own size.
@@ -762,12 +776,18 @@ pub(crate) struct Exposure {
 /// enumeration the resources end keeps the states of the plans it visited
 /// and says so (`Exposure::ended`); one that visits no plan with a staged
 /// law is the release's error.
+/// Coverage order (final design "联合报价搜索"): the baseline Keep/Wait
+/// first (always: the release reservation starts only after it), then the
+/// previous winner where still compatible (`previous`), then the domain's
+/// representative order, so the rows a decision needs most are published
+/// before the work runs out.
 pub(crate) fn exposure(
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
+    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, previous: Option<&Candidate>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
     let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
     let mut wealth: Option<Interval> = None;
-    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
+    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, previous, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
         let StagedPlan::Staged(_, staged) = plan else {
             return Ok(false);
         };
@@ -836,14 +856,64 @@ struct Selector {
     /// ruin there); `baseline` holds them only when every cut is finite.
     baseline_cuts: Vec<Option<PlanValue>>,
     baseline_seen: bool,
+    /// Keep only the baseline, the current best and the aggregates (the
+    /// live decision); otherwise every valued and omitted plan (a release's
+    /// own-cut comparison reads them plan by plan).
+    streaming: bool,
 }
 
 impl Selector {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_retention(false)
+    }
+
+    fn with_retention(streaming: bool) -> Self {
         Self {
-            selection: Selection::default(), baseline: Vec::new(), incumbent: 0.0, baseline_ruin: false,
-            baseline_cuts: Vec::new(), baseline_seen: false,
+            selection: Selection { runner_up_upper: f64::NEG_INFINITY, ..Selection::default() },
+            baseline: Vec::new(), incumbent: 0.0, baseline_ruin: false,
+            baseline_cuts: Vec::new(), baseline_seen: false, streaming,
         }
+    }
+
+    /// A valued plan after the baseline: aggregates, then retained in
+    /// full or, streaming, only while it is the best by the rule of
+    /// `finish` (the plan it displaces and every plan not retained count
+    /// toward `runner_up_upper`).
+    fn retain_valued(&mut self, valued: Valued, work: &mut dyn SolverWork) -> Result<()> {
+        let unresolved = valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
+        if unresolved {
+            self.selection.numerical_unresolved = true;
+            if let CandidateKind::Joint { legs } = &valued.candidate.kind {
+                for (index, side) in [-1i8, 1].into_iter().enumerate() {
+                    if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)) {
+                        self.selection.numerical_unresolved_posts[index] = true;
+                    }
+                }
+            }
+        }
+        if !self.streaming {
+            reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&valued.candidate), work)?;
+            self.selection.valued.push(valued);
+            return Ok(());
+        }
+        let eligible = |plan: &Valued, ruin: bool| if ruin { plan.bound().is_finite() } else { plan.bound() > 0.0 };
+        let better = match self.selection.valued.get(1) {
+            Some(best) => eligible(&valued, self.baseline_ruin) && valued.bound() > best.bound(),
+            None => eligible(&valued, self.baseline_ruin),
+        };
+        let upper = |plan: &Valued| plan.advantage + plan.error;
+        if better {
+            if self.selection.valued.len() > 1 {
+                let displaced = self.selection.valued.pop().ok_or("missing retained best")?;
+                self.selection.runner_up_upper = self.selection.runner_up_upper.max(upper(&displaced));
+            }
+            reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&valued.candidate), work)?;
+            self.selection.valued.push(valued);
+        } else {
+            self.selection.runner_up_upper = self.selection.runner_up_upper.max(upper(&valued));
+        }
+        Ok(())
     }
 
     fn dominated(&self, stages: &[Staged], reader: &super::publication::ReleasedReader<'_>) -> bool {
@@ -898,6 +968,13 @@ impl Selector {
     }
 
     fn omit(&mut self, candidate: Candidate, reason: String, work: &mut dyn SolverWork) -> Result<()> {
+        self.selection.omitted_count = self.selection.omitted_count.saturating_add(1);
+        let unknown = reason.starts_with("Unknown");
+        self.selection.model_unidentified |= unknown;
+        // Streaming: the first omission of each kind is the evidence.
+        if self.streaming && self.selection.omitted.iter().any(|(_, held)| held.starts_with("Unknown") == unknown) {
+            return Ok(());
+        }
         let extra = candidate_heap_bytes(&candidate) + reason.capacity();
         reserve_selection_entry(&mut self.selection.omitted, extra, work)?;
         self.selection.omitted.push((candidate, reason));
@@ -956,6 +1033,7 @@ impl Selector {
             let error = 0.0;
             reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
             self.selection.valued.push(Valued { candidate, advantage: 0.0, error });
+            self.selection.valued_count = self.selection.valued_count.saturating_add(1);
             return Ok(!self.baseline_ruin);
         }
         if !self.baseline_seen {
@@ -1017,8 +1095,8 @@ impl Selector {
                 }
             }
         };
-        reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
-        self.selection.valued.push(Valued { candidate, advantage, error });
+        self.selection.valued_count = self.selection.valued_count.saturating_add(1);
+        self.retain_valued(Valued { candidate, advantage, error }, work)?;
         if !self.baseline_ruin {
             self.incumbent = self.incumbent.max(advantage - error);
         }
@@ -1038,6 +1116,14 @@ impl Selector {
         } else {
             choose(&self.selection.valued)
         };
+        // Retained in full: the runner-up from the plans not chosen.
+        if !self.streaming {
+            let chosen = self.selection.choice;
+            self.selection.runner_up_upper = self.selection.valued.iter().enumerate().skip(1)
+                .filter(|(index, _)| Some(*index) != chosen)
+                .map(|(_, plan)| plan.advantage + plan.error)
+                .fold(f64::NEG_INFINITY, f64::max);
+        }
         self.selection.search_ended = search_ended;
         self.selection.baseline_ruin = self.baseline_ruin;
         self.selection.coverage = coverage;
@@ -1090,7 +1176,10 @@ pub(crate) fn decide_over_support(
         return Err("the inventories of an unbooked support are cuts of different times".into());
     }
     let reader = table.reader(cut.now_ns)?;
-    let mut selector = Selector::new();
+    // The live decision streams (it sends one plan and records the
+    // baseline, the choice and counts); a release's own-cut decision keeps
+    // every plan for its plan-by-plan comparison.
+    let mut selector = Selector::with_retention(send_now);
     let region_dominated = std::cell::Cell::new(false);
     let pending_dominated = std::cell::Cell::new([false; 2]);
     let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
