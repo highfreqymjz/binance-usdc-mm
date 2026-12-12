@@ -322,6 +322,10 @@ pub(crate) struct ReleasedMoments {
     pub moment_slopes: [f64; 2],
     /// Ascending remaining seconds, as `ReleasedPiece::nodes`.
     pub nodes: Vec<MomentNode>,
+    /// Per moment row: r_H, the probability that an order or command
+    /// responsibility is still unresolved at the piece's end (final plan
+    /// §4.4), None where the row is not certified.
+    pub unresolved: Vec<Option<Interval>>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -575,6 +579,7 @@ impl ReleasedTable {
         super::reference::ReferencePolicy {
             tick_atoms: self.tick_atoms,
             decisions: self.reference.iter().cloned().collect(),
+            absorption: None,
         }
     }
 
@@ -1247,7 +1252,8 @@ fn moment_disposal(
             return Err("Funding mean rate outside its support".into());
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, &policy, inputs.disposal_economics, event.at_ns - piece_start, work,
+            &mut physical, inputs.law, &policy, inputs.disposal_economics, event.at_ns - piece_start,
+            &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
         // a boundary certificate stays Unknown; no other row is rejected.
@@ -1279,7 +1285,8 @@ fn moment_disposal(
         physical = next;
     }
     let rows = super::kernel::generator::build_reward_rows(
-        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, work,
+        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start,
+        &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
     )?;
     let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
     let certified = certified_rows(&rows, &boundary, work)?;
@@ -1416,6 +1423,24 @@ struct Evaluated {
 /// canonical states no row had (its reference reacts differently): every
 /// band is then rebuilt on the extended representation, until a pass
 /// reaches no new state, so all bands read the same rows.
+/// Final plan §5.2: the width of an unbuilt state's own first-exit
+/// boundary certificate over `horizon`, the ΔV of the expansion priority
+/// (infinite where none is certified: such a state is expanded first).
+fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: Interval)
+    -> impl FnMut(&ModelState, &mut dyn SolverWork) -> Result<f64> + 'a
+{
+    move |state, work| {
+        let refused = work.refusals();
+        Ok(match inputs.law.boundary_certificate(state, horizon, inputs, work) {
+            Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => f64::INFINITY,
+            Err(reason) => return Err(reason),
+            Ok(None) => f64::INFINITY,
+            Ok(Some(certificate)) => certificate.support.and_then(|support| support.interval())
+                .map_or(f64::INFINITY, |range| range.width()),
+        })
+    }
+}
+
 fn band_rows(
     inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policies: &[&ReferencePolicy],
     work: &mut dyn SolverWork,
@@ -1423,7 +1448,8 @@ fn band_rows(
     loop {
         let mut rows = policies.iter()
             .map(|policy| super::kernel::generator::build_reward_rows(
-                representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns, work,
+                representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
+                &mut boundary_width(inputs, disposal_duration(inputs.now_ns, inputs.cutoff_ns)?), work,
             ))
             .collect::<Result<Vec<_>>>()?;
         admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.bridge_ns, inputs.contract, work)?;
@@ -1716,6 +1742,24 @@ fn ordinary_moment_piece(
         Ok(duration.mul(fraction)?.max(Interval::point(0.0)))
     }).collect::<Result<Vec<_>>>()?;
     let grid = uniformize_grid(&rows, &terminal_moments, &times, tolerance, inherited, work)?;
+    // Final plan §4.4: r_H = e^{HL}g, g the indicator of an unresolved
+    // order or command responsibility, by linearity of the first moment in
+    // its terminal: the same propagation with g added to the terminal mean,
+    // minus the plain one. No occupancy integral and no second generator.
+    let open = |state: &ModelState| (0..2).any(|side| state.core.orders[side].is_some()
+        || state.core.pending[side].is_some() || state.core.deferred[side].is_some()
+        || state.core.unreported[side].is_some());
+    reserve_solver_items::<Option<RewardMoments>>(work, terminal_moments.len().saturating_mul(2))?;
+    let indicated = terminal_moments.iter().enumerate().map(|(row, terminal)| terminal.map(|terminal| {
+        if physical.get(row).is_some_and(open) { terminal.shifted(Interval::point(1.0)) } else { Ok(terminal) }
+    }).transpose()).collect::<Result<Vec<_>>>()?;
+    let (with_g, _) = super::value::reward_moments::uniformize(&rows, &indicated, duration, tolerance, inherited, work)?;
+    let unresolved: Vec<Option<Interval>> = grid.last().map(|(plain, _)| plain.iter().zip(&with_g)
+        .map(|(plain, with_g)| match (plain, with_g) {
+            (Some(plain), Some(with_g)) => with_g.mean.sub(plain.mean).ok()
+                .map(|mass| mass.max(Interval::point(0.0)).min(Interval::point(1.0))),
+            _ => None,
+        }).collect()).unwrap_or_default();
     reserve_solver_items::<MomentNode>(work, node_count)?;
     reserve_solver_items::<RewardMoments>(work, node_count.checked_mul(physical.len())
         .ok_or("Unknown: ordinary reward grid too large")?)?;
@@ -1772,7 +1816,7 @@ fn ordinary_moment_piece(
     let released = ReleasedMoments {
         rows: moment_rows,
         support: support.clone(), support_hull, required_wealth: capital.clone(),
-        timing_path_cash, timing_mean_cash, moment_slopes, nodes: moment_nodes,
+        timing_path_cash, timing_mean_cash, moment_slopes, nodes: moment_nodes, unresolved,
     };
     reserve_solver_items::<(ModelState, usize)>(work, physical.len())?;
     let start = OrdinaryMomentCut {
@@ -1901,6 +1945,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     }
     let mut reference = inputs.reference.clone();
     reference.tick_atoms = tick;
+    reference.absorption = Some(super::reference::AbsorptionLegality::of(inputs.contract));
     let mut rows = band_rows(inputs, &mut representatives, &[&reference], work)?;
     let band = Band {
         start_ns: inputs.now_ns, end_ns: inputs.bridge_ns, policy: reference,
@@ -1931,6 +1976,7 @@ mod tests {
             rows: vec![Some(0)], support: vec![Some(CashSupport::two_sided(support).unwrap())], support_hull: CashSupport::two_sided(support).unwrap(), required_wealth: vec![Some(required)],
             timing_path_cash: Interval::point(0.0), timing_mean_cash: Interval::point(0.0),
             moment_slopes: [1.0, 2.0],
+            unresolved: vec![Some(Interval::point(0.0))],
             nodes: vec![
                 MomentNode { seconds: 0.0, at: Interval::point(0.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
                 MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },

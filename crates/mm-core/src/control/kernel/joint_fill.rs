@@ -336,6 +336,21 @@ impl State {
 
 
 
+    /// Two-sided remaining-fill potential (final plan §3.2): with R_b, R_a
+    /// the committed lots and q the signed inventory,
+    /// P_b = max(R_b, R_a − q, 0) and P_a = max(R_a, R_b + q, 0) bound the
+    /// cumulative future buys and sells of an ordinary reference path. A
+    /// fill f_b, f_a gives q' = q + f_b − f_a, R' = R − f, so P' = P − f;
+    /// cancels never raise P and an absorbing order within the safe
+    /// reduction leaves it unchanged. Liquidation, ADL and protective
+    /// reduction are not ordinary fills and are certified separately.
+    pub(crate) fn commitment_potential(&self) -> Result<[u64; 2]> {
+        let [bid, ask] = self.committed_lots()?;
+        let (bid, ask, q) = (i128::from(bid), i128::from(ask), i128::from(self.inventory));
+        let to = |v: i128| u64::try_from(v).map_err(|_| "commitment potential overflow".to_string());
+        Ok([to(bid.max(ask - q).max(0))?, to(ask.max(bid + q).max(0))?])
+    }
+
     pub(crate) fn committed_lots(&self) -> Result<[u64; 2]> {
         let mut result = [0u64; 2];
         for (side, total) in result.iter_mut().enumerate() {

@@ -1563,7 +1563,12 @@ impl ProductionLaw<'_> {
             .ok_or("Unknown: Mark envelope overflow")?.max(current);
         let max_mark = i64::try_from(ceiling / scale + i128::from(ceiling % scale != 0))
             .map_err(|_| "Unknown: Mark outside price units")?;
-        let [buy, sell] = core.committed_lots()?;
+        // Ordinary reference fills are bounded by the two-sided commitment
+        // potential (final plan §3.2): P_b, P_a bound the cumulative Maker
+        // buys and sells, the declared inventory absorption included, so
+        // its orders' fees and capital are funded below even where no
+        // order is working now. Liquidation is accounted separately.
+        let [buy, sell] = core.commitment_potential()?;
         let atoms = |lots: u64| release.economics.pricing.quantity_atoms(lots);
         let purchases = atoms(buy)?;
         let sales = atoms(sell)?;
@@ -1587,6 +1592,9 @@ impl ProductionLaw<'_> {
         let liquidation = unit.mul(Interval::from_integer(clearance))?
             .div_positive(Interval::from_integer(10_i128.pow(18)))?
             .add(Interval::point(1.0).div_positive(money)?)?;
+        // Maker fees on every ordinary fill (≤ P_b + P_a, at the certified
+        // per-atom upward rounding), and separately the taker and
+        // liquidation fees of every forced or terminal reduction.
         let fees = maker.mul(Interval::from_integer(opening))?
             .add(taker.add(liquidation)?.mul(Interval::from_integer(reduced))?)?;
         let notional = contract.notional(max_mark, peak)?;

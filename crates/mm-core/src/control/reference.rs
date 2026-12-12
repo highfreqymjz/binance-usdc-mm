@@ -205,21 +205,94 @@ fn committed_reaction(observed: &Observable, plan: &[RelativeCommand]) -> bool {
     })
 }
 
+/// The venue domain an absorbing Maker Post must satisfy (final plan
+/// §3.2): the LIMIT filters (lot, quantity range, price range, minimum
+/// notional — a Maker Post is not reduce-only) and the `PERCENT_PRICE`
+/// band around the Official Mark the Trader sees.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AbsorptionLegality {
+    pub limits: crate::rules::LimitRules,
+    pub lot_atoms: i64,
+    pub band: Option<crate::rules::PriceBand>,
+}
+
+impl AbsorptionLegality {
+    pub(crate) fn of(contract: &crate::contracts::Contract) -> Self {
+        Self { limits: contract.limits.clone(), lot_atoms: contract.units().lot, band: contract.price_band.clone() }
+    }
+
+    /// The largest legal lots ≤ `wanted` at `price_ticks` on `side`, or
+    /// None where no positive legal quantity exists there.
+    fn lots(&self, observed: &Observable, side: usize, price_ticks: i64, tick_atoms: i64, wanted: u64) -> Result<Option<u64>> {
+        let price = price_ticks.checked_mul(tick_atoms).ok_or("absorption price overflow")?;
+        if let Some(band) = &self.band {
+            band.validate()?;
+            let Some(mark) = observed.official_mark_exact_atoms.filter(|&mark| mark > 0) else {
+                return Ok(None);
+            };
+            // A forecast Mark is rounded up to a half atom: the true Mark
+            // lies in [mark − scale/2, mark]. Bound conservatively.
+            let scale = 10_i128.pow(crate::facts::MARK_EXACT_SCALE.into());
+            let low = if observed.rounded_mark { mark - scale / 2 } else { mark };
+            if low <= 0 { return Ok(None); }
+            let denominator = scale.checked_mul(10_i128.pow(u32::from(band.multiplier_decimals)))
+                .ok_or("price band scale overflow")?;
+            let legal = if side == 0 {
+                let ceiling = low.checked_mul(i128::from(band.multiplier_up)).ok_or("price band overflow")? / denominator;
+                i128::from(price) <= ceiling
+            } else {
+                let product = mark.checked_mul(i128::from(band.multiplier_down)).ok_or("price band overflow")?;
+                let floor = product / denominator + i128::from(product % denominator != 0);
+                i128::from(price) >= floor
+            };
+            if !legal { return Ok(None); }
+        }
+        let lot = self.lot_atoms;
+        if lot <= 0 { return Err("invalid lot size".into()); }
+        let maximum = u64::try_from(self.limits.max_quantity / lot).unwrap_or(0);
+        let mut lots = wanted.min(maximum);
+        while lots > 0 {
+            let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(lot))
+                .ok_or("absorption quantity overflow")?;
+            if self.limits.check(price, quantity, false).is_ok() {
+                return Ok(Some(lots));
+            }
+            // Below the minimum quantity or notional no smaller lots pass.
+            if quantity < self.limits.min_quantity
+                || i128::from(price) * i128::from(quantity) < self.limits.min_notional_product_atoms
+            {
+                return Ok(None);
+            }
+            lots -= 1;
+        }
+        Ok(None)
+    }
+}
+
 /// The declared inventory-absorbing reaction (final plan §4.2): where π has
 /// no decision for an observation holding inventory whose reducing side
 /// has no order and no command outstanding, a passive Maker Post at the
-/// own-side best for the whole seen inventory. It only reduces inventory
-/// (within the absorption budget of `committed_reaction`), opens no new
-/// directional risk and is no forced close: the cancel-and-reduce bridge
-/// remains the release's continuation (`ReleaseInputs::bridge_ns`).
-fn absorbing_reaction(observed: &Observable) -> Option<Vec<RelativeCommand>> {
-    let (side, lots) = absorbing_side(observed)?;
+/// own-side best. Its size is the safe reduction over the Trader's
+/// inventory belief: with no order and no command on the reducing side,
+/// no hidden fill there can reduce the true inventory below what is seen
+/// (unreported fills of the other side only enlarge |q|), so the infimum of
+/// |q| over the belief is the seen |q|; it is then cut to the venue's
+/// legal domain. It only reduces inventory, opens no new directional risk
+/// and is no forced close: the cancel-and-reduce bridge remains the
+/// release's continuation (`ReleaseInputs::bridge_ns`). It is a declared
+/// executable reference, not the optimal inventory continuation.
+fn absorbing_reaction(observed: &Observable, tick_atoms: i64, legality: &AbsorptionLegality) -> Result<Option<Vec<RelativeCommand>>> {
+    let Some((side, lots)) = absorbing_side(observed) else { return Ok(None) };
     if observed.orders[side].is_some() || observed.in_flight[side].is_some()
         || observed.waiting[side].is_some() || observed.reducing
     {
-        return None;
+        return Ok(None);
     }
-    Some(vec![RelativeCommand::Post { side, improve_ticks: 0, lots }])
+    let best = best_ticks(observed, tick_atoms)?;
+    let Some(lots) = legality.lots(observed, side, price(best, side, 0)?, tick_atoms, lots)? else {
+        return Ok(None);
+    };
+    Ok(Some(vec![RelativeCommand::Post { side, improve_ticks: 0, lots }]))
 }
 
 /// π: decisions by observation; Keep where none.
@@ -227,6 +300,9 @@ fn absorbing_reaction(observed: &Observable) -> Option<Vec<RelativeCommand>> {
 pub(crate) struct ReferencePolicy {
     pub tick_atoms: i64,
     pub decisions: BTreeMap<DecisionKey, Vec<RelativeCommand>>,
+    /// The venue domain of the declared absorbing reaction; None declares
+    /// no absorbing reaction (Keep where π has no decision).
+    pub absorption: Option<AbsorptionLegality>,
 }
 
 impl ReactivePolicy for ReferencePolicy {
@@ -244,7 +320,9 @@ impl ReactivePolicy for ReferencePolicy {
             Some(plan) if !committed_reaction(observed, plan) =>
                 Err("Unknown: reference reaction exceeds current order commitments".into()),
             Some(plan) => materialize(observed, plan, self.tick_atoms),
-            None => match absorbing_reaction(observed) {
+            None => match self.absorption.as_ref()
+                .map(|legality| absorbing_reaction(observed, self.tick_atoms, legality)).transpose()?.flatten()
+            {
                 Some(plan) => materialize(observed, &plan, self.tick_atoms),
                 None => Ok(Vec::new()),
             },

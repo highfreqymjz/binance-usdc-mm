@@ -912,7 +912,6 @@ impl CashSupport {
     }
 
     /// The two-sided range, when the upper bound is certified.
-    #[cfg(test)]
     pub(crate) fn interval(self) -> Option<Interval> {
         self.upper.map(|upper| Interval { lower: self.lower, upper })
     }

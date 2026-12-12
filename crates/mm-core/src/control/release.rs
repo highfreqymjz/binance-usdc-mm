@@ -291,6 +291,7 @@ mod tests {
         let order = Order { key: OrderKey { id: 4, generation: 2 }, price_ticks: 100, ahead: 0, remaining: 1 };
         let observed = |inventory, orders| Observable {
             condition: 0, inventory, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2], own_level: [None; 2], official_mark_exact_atoms: None,
+            rounded_mark: false,
             orders, in_flight: [None; 2], waiting: [None; 2], ahead_bound: [None; 2], reducing: false, own_remaining: [None; 2],
         };
         let changes = policy.react(&observed(2, [Some(order), None])).unwrap();
@@ -328,7 +329,7 @@ mod tests {
         let cancel = |order: Order| PendingCommand { id: 7 + order.key.id, kind: CommandKind::Cancel, key: order.key, replacement: None };
         let observed = |orders: [Option<Order>; 2], in_flight: [Option<PendingCommand>; 2], own_remaining| Observable {
             condition: 0, inventory: 5, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2], own_level: [None; 2],
-            official_mark_exact_atoms: None, orders, in_flight, waiting: [None; 2], ahead_bound: [None; 2],
+            official_mark_exact_atoms: None, rounded_mark: false, orders, in_flight, waiting: [None; 2], ahead_bound: [None; 2],
             reducing: false, own_remaining,
         };
         // Both orders shown: cancels only.

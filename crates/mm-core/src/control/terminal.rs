@@ -522,7 +522,7 @@ mod tests {
         let policy = DisposalPolicy { contract: &contract };
         let observed = |inventory, orders, in_flight, waiting| Observable {
             condition: 0, inventory, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2],
-            own_level: [None; 2], official_mark_exact_atoms: None, orders, in_flight, waiting,
+            own_level: [None; 2], official_mark_exact_atoms: None, rounded_mark: false, orders, in_flight, waiting,
             ahead_bound: [None; 2], reducing: false, own_remaining: [None; 2],
         };
         // Cancel in flight on the bid, a fill still possible: wait for it.
