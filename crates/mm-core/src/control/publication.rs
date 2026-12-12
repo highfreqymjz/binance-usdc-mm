@@ -46,7 +46,9 @@ use super::kernel::generator::{
 };
 use super::kernel::joint_fill::Change;
 use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, for_each_candidate, materialize};
-use super::release::{DisposalPolicy, Switch, funding_jump_for_representatives};
+use super::release::{DisposalPolicy, Switch, funding_successors};
+use super::pipeline::Branch;
+use super::reward::ValueVector;
 use super::value::{PieceValues, NodeValue};
 use crate::Result;
 use std::cell::RefCell;
@@ -80,6 +82,8 @@ pub(crate) struct ReleaseInputs<'a> {
     /// The decision exposure: the post-submission states of the decisions
     /// this release serves, with their weights.
     pub exposure: &'a [(ModelState, f64)],
+    /// The hull of the exposure's reconciled wealth (`decide::Exposure::wealth`).
+    pub wealth: Interval,
     /// The resource that ended the exposure's enumeration before every
     /// legal plan was visited (`decide::Exposure::ended`): the plans not
     /// visited seed no row.
@@ -770,14 +774,13 @@ impl ReleasedReader<'_> {
     }
 
     #[cfg(test)]
-    pub(crate) fn read(&self, states: &[(ModelState, f64)]) -> Result<ValueRead> {
+    pub(crate) fn read(&self, states: &[Branch]) -> Result<ValueRead> {
         self.read_wealth(states, false).map(|(read, _)| read)
     }
 
-    /// Read a value certified on an enclosing wealth interval for the
-    /// same physical state and calendar phase. The additional enclosure
-    /// is carried independently of differences in projected weights.
-    pub(crate) fn read_with_wealth(&self, states: &[(ModelState, f64)]) -> Result<(ValueRead, f64)> {
+    /// Read a staged law, each branch at its own reconciled wealth; the
+    /// read's independent enclosure half-width is returned beside it.
+    pub(crate) fn read_with_wealth(&self, states: &[Branch]) -> Result<(ValueRead, f64)> {
         self.read_wealth(states, true)
     }
 
@@ -788,21 +791,19 @@ impl ReleasedReader<'_> {
     /// read's enclosure (charged to the plan's own rounding), with no span
     /// error shared across plans; `span` bounds every row at the least
     /// wealth read, for the staged law's unresolved mass.
-    fn read_moments(&self, moments: &ReleasedMoments, states: &[(ModelState, f64)], total: f64) -> Result<(ValueRead, f64)> {
+    fn read_moments(&self, moments: &ReleasedMoments, states: &[Branch], total: f64) -> Result<(ValueRead, f64)> {
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
         let mut value = Interval::point(0.0);
         let mut ruined = false;
         let mut unknown: Option<String> = None;
         let mut least: Option<Interval> = None;
-        for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
-            let Some(wealth) = state.wealth.map(|wealth| wealth.interval()) else {
+        for Branch { state, wealth, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
+            let Some(wealth) = *wealth else {
                 unknown.get_or_insert_with(|| "Unknown: a decision state has no reconciled wealth".into());
                 continue;
             };
             least = Some(least.map_or(wealth, |held| if wealth.lower < held.lower { wealth } else { held }));
-            let mut physical = *state;
-            physical.wealth = None;
-            let Some(row) = self.table.project(&physical) else {
+            let Some(row) = self.table.project(state) else {
                 unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
                 continue;
             };
@@ -843,9 +844,9 @@ impl ReleasedReader<'_> {
         if self.remaining == 0.0 { &self.piece.ruin_at_end } else { &self.piece.ruin_before_end }
     }
 
-    fn read_wealth(&self, states: &[(ModelState, f64)], allow_enclosure: bool) -> Result<(ValueRead, f64)> {
-        let total: f64 = states.iter().map(|(_, mass)| mass).sum();
-        if !(total.is_finite() && total > 0.0) || states.iter().any(|(_, mass)| !mass.is_finite() || *mass < 0.0) {
+    fn read_wealth(&self, states: &[Branch], allow_enclosure: bool) -> Result<(ValueRead, f64)> {
+        let total: f64 = states.iter().map(|branch| branch.mass).sum();
+        if !(total.is_finite() && total > 0.0) || states.iter().any(|branch| !branch.mass.is_finite() || branch.mass < 0.0) {
             return Err("value read needs a nonnegative normalized state law".into());
         }
         if let Some(moments) = &self.piece.moments {
@@ -859,7 +860,7 @@ impl ReleasedReader<'_> {
         // Unknown (−∞ + ∞ undefined); otherwise any Unknown withholds it.
         let mut ruined = false;
         let mut unknown: Option<String> = None;
-        for (state, mass) in states.iter().filter(|(_, mass)| *mass > 0.0) {
+        for Branch { state, mass, .. } in states.iter().filter(|branch| branch.mass > 0.0) {
             let exact = self.table.project(state);
             if exact.is_some_and(|row| self.ruin_rows_at_read().binary_search(&row).is_ok()) {
                 ruined = true;
@@ -976,32 +977,23 @@ struct Disposal {
     reward: EnclosureTerm,
 }
 
-/// Admit, once, the funded calendar successor of every wealth row whose
-/// Funding boundary falls in (start, end]: new wealth rows are then closed
-/// under the same joint generator.
+/// Admit, once, the Funding successor (the next cursor) of every row
+/// whose Funding boundary falls in (start, end]: the rows are then closed
+/// under the ordinary events and the settlements of the horizon.
 fn admit_funding_successors(
-    representatives: &mut Representatives, contract: &crate::contracts::Contract,
-    funding: &[FundingSettlement], start_ns: u64, end_ns: u64, work: &mut dyn SolverWork,
+    representatives: &mut Representatives, funding: &[FundingSettlement], start_ns: u64, end_ns: u64,
+    work: &mut dyn SolverWork,
 ) -> Result<()> {
     let present = representatives.len();
     for row in 0..present {
         let point = representatives.nodes[row].state;
-        if point.wealth.is_none() {
-            continue;
-        }
         let ordinal = point.funding_cursor;
         let Some(event) = funding.get(ordinal) else { continue };
         if event.at_ns <= start_ns || event.at_ns > end_ns {
             continue;
         }
         work.charge(1)?;
-        let next = super::release::funding_cash(&point, contract, event.rate)
-            .and_then(|cash| super::release::funded_calendar_successor(point, ordinal, cash));
-        let successor = match next {
-            Ok(successor) => successor,
-            Err(reason) if reason.starts_with("Unknown") => continue,
-            Err(reason) => return Err(reason),
-        };
+        let successor = super::release::calendar_successor(point, ordinal)?;
         if representatives.funding_index(&successor).is_none() {
             representatives.admit(&successor, work)?;
         }
@@ -1083,9 +1075,6 @@ fn moment_disposal(
     inputs: &ReleaseInputs<'_>, switch: &Switch, budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Option<Disposal>> {
     use super::value::reward_moments::{RewardMoments, cash_support, required_start_wealth, uniformize};
-    if !inputs.law.wealth_independent() {
-        return Ok(None);
-    }
     let boundaries = || inputs.funding.iter().enumerate().filter(|(_, event)| {
         event.at_ns > inputs.operating_end_ns && event.at_ns <= inputs.cutoff_ns
     });
@@ -1101,14 +1090,12 @@ fn moment_disposal(
     let mut physical = Representatives::default();
     let minimum_wealth = reference.lower;
     for node in &funded.nodes {
-        let mut state = node.state;
-        state.wealth = None;
+        let state = node.state;
         physical.add_exposure(state, 1.0, work)?;
     }
     reserve_solver_items::<(usize, Interval, f64, bool)>(work, funded.len())?;
     let starts: Vec<_> = funded.nodes.iter().map(|node| {
-        let mut state = node.state;
-        state.wealth = None;
+        let state = node.state;
         let row = physical.index(&state).ok_or("missing physical disposal seed")?;
         Ok((row, reference))
     }).collect::<Result<_>>()?;
@@ -1299,7 +1286,7 @@ fn band_rows(
         let rows = policies.iter()
             .map(|policy| build_rows(representatives, inputs.law, *policy, inputs.economics, None, work))
             .collect::<Result<Vec<_>>>()?;
-        admit_funding_successors(representatives, inputs.contract, inputs.funding, inputs.now_ns, inputs.operating_end_ns, work)?;
+        admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.operating_end_ns, work)?;
         // Stable: no new canonical state reached by a band or a Funding jump.
         if representatives.len() == nodes && rows.iter().all(|rows| rows.len() == nodes) {
             return Ok(rows);
@@ -1313,18 +1300,12 @@ struct OrdinaryMomentCut {
 }
 
 /// The reconciled wealth the release's own row values are stated at: the
-/// hull of the exposure's wealth. The rows carry no wealth coordinate;
-/// decisions read the published moments at their own wealth, and these
-/// values serve the release's reference proposals and diagnostics.
+/// hull of the exposure's wealth (`ReleaseInputs::wealth`), positive. The
+/// rows carry no wealth coordinate; decisions read the published moments
+/// at their own wealth, and these values serve the release's reference
+/// proposals and diagnostics.
 fn reference_wealth(inputs: &ReleaseInputs<'_>) -> Result<Interval> {
-    inputs.exposure.iter()
-        .map(|(state, _)| state.wealth.map(|wealth| wealth.interval())
-            .ok_or_else(|| "Unknown: the release exposure has no reconciled wealth".to_string()))
-        .try_fold(None::<Interval>, |hull, wealth| {
-            let wealth = wealth?;
-            Ok::<_, String>(Some(hull.map_or(wealth, |hull| hull.hull(wealth))))
-        })?
-        .ok_or_else(|| "invalid release inputs".into())
+    super::reward::positive_wealth(inputs.wealth)
 }
 
 /// Carry cash moments through consecutive ordinary policies. Convert to
@@ -1367,8 +1348,7 @@ fn ordinary_moment_piece(
     let reference_wealth = reference_wealth(inputs)?;
     let minimum = reference_wealth.lower;
     for node in &funded.nodes {
-        let mut state = node.state;
-        state.wealth = None;
+        let state = node.state;
         let entry = if state.funding_cursor == cursor {
             Some((physical.add_exposure(state, 1.0, work)?, reference_wealth))
         } else {
@@ -1387,8 +1367,7 @@ fn ordinary_moment_piece(
     if later.is_none() {
         reserve_solver_items::<(ModelState, usize)>(work, disposal.representatives.len())?;
         for (i, node) in disposal.representatives.nodes.iter().enumerate() {
-            let mut state = node.state;
-            state.wealth = None;
+            let state = node.state;
             disposal_destinations.insert(state.canonical(), after.destination[i]);
         }
     }
@@ -1705,6 +1684,9 @@ fn improved(
     let span_error = values.nodes[node].span_error;
     // The span of the values read, once per band (ValueRead::span).
     let span = super::value::span_of(&values.nodes[node].values, &values.available);
+    // Reactions are valued at the release's own wealth: their cash moves
+    // it, and the successor's moments are read at the moved wealth.
+    let wealth = reference_wealth(inputs)?;
     // Per observation: per plan (index in first-seen legal order), the
     // integrated scores weighed by occupancy flux and by the fallback
     // point law; the observation's occurrences and occupancy flux.
@@ -1750,7 +1732,7 @@ fn improved(
                     let domain = Domain { depth: Domain::depth_in_model(inputs.depth_law), ..inputs.domain };
                     for_each_candidate(&observed, &domain, tick, work, &mut |plan, work| {
                         let Ok(changes) = materialize(&observed, plan, tick) else { return Ok(()) };
-                        let value = match score_reaction(state, mark, changes, evaluated, values, node, span_error, span, piece.enclosure, economics)? {
+                        let value = match score_reaction(state, mark, changes, evaluated, piece, node, wealth, span, economics)? {
                             Reaction::Value(value) => value,
                             Reaction::Outside(successor) => {
                                 outside.push((successor, if occupancy.is_some() { reached } else { flux }));
@@ -1842,7 +1824,7 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
         let mut at = range.start_ns;
         let mut stops: Vec<_> = inputs.funding.iter().copied().enumerate()
             .filter(|(_, settlement)| settlement.at_ns > range.start_ns && settlement.at_ns <= range.end_ns)
-            .map(|(ordinal, settlement)| (settlement.at_ns, Some((ordinal, settlement)))).collect();
+            .map(|(ordinal, settlement)| (settlement.at_ns, Some(ordinal))).collect();
         stops.push((range.end_ns, None));
         for (until, settlement) in stops {
             if until > at {
@@ -1858,16 +1840,15 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
                 // Absorbed boundary mass has no identified continuation.
                 // Do not distribute it to in-domain proposals or use it to
                 // certify an action. Later ranking carries its coverage gap.
-                carried += forward.law_error + forward.escaped_mass;
+                carried += forward.law_error;
                 for (sum, add) in occupied.iter_mut().zip(&forward.occupancy) {
                     *sum += add;
                 }
                 law = forward.law;
                 at = until;
             }
-            if let Some((ordinal, settlement)) = settlement {
-                let transition_rate = settlement.rate;
-                let (_, successors) = funding_jump_for_representatives(&evaluated.representatives, inputs.contract, transition_rate, ordinal)?;
+            if let Some(ordinal) = settlement {
+                let successors = funding_successors(&evaluated.representatives, ordinal);
                 let mut moved = vec![0.0; n];
                 for (row, mass) in law.iter().enumerate() {
                     match successors.get(row).filter(|list| !list.is_empty()) {
@@ -1996,12 +1977,16 @@ enum Reaction {
     Unavailable,
 }
 
-/// score(requests and reaction reward) + V(successor) at `node`, with the
-/// error of the read.
+/// Q of one reaction at `node` of `piece`, at the release's wealth w:
+/// ln((w + c)/w) for the reaction's cash c, plus the successor's log value
+/// read from the piece's cash moments at its own wealth w + c
+/// (`ReleasedMoments::read`), the read's enclosure carried as rounding. A
+/// successor not certified (Unknown, ruin, outside the moments) does not
+/// compete.
 #[allow(clippy::too_many_arguments)]
 fn score_reaction(
-    state: &ModelState, mark: &JointMark, changes: Vec<Change>, evaluated: &Evaluated, values: &PieceValues,
-    node: usize, span_error: f64, span: f64, enclosure: f64, economics: &RowEconomics<'_>,
+    state: &ModelState, mark: &JointMark, changes: Vec<Change>, evaluated: &Evaluated, piece: &PublishedPiece,
+    node: usize, wealth: Interval, span: f64, economics: &RowEconomics<'_>,
 ) -> Result<Reaction> {
     let (successor, reward) = match mark_successor(state, mark, &Fixed(changes), economics) {
         Ok(successor) => successor,
@@ -2012,20 +1997,36 @@ fn score_reaction(
     let Some(row) = evaluated.representatives.index(&successor) else {
         return Ok(Reaction::Outside(successor));
     };
-    if !values.available[row] {
+    if !piece.values.available[row] {
         return Ok(Reaction::Unavailable);
     }
-    // The decision's own Q(a) = j + wᵀV (`decide::score`) on the reaction's
-    // one successor: its reward is the staged immediate reward.
-    let staged = super::pipeline::Staged { states: vec![(successor, 1.0)], immediate: reward, error: 0.0 };
-    let read = ValueRead {
-        value: values.nodes[node].values[row], weights: vec![(row, 1.0)],
-        span_error,
-        span,
+    let Some(moments) = &piece.moments else { return Ok(Reaction::Unavailable) };
+    let Some(moment_row) = moments.rows[row] else { return Ok(Reaction::Unavailable) };
+    reward.profit.validate()?;
+    let moved = match super::reward::positive_wealth(wealth.add(reward.profit)?) {
+        Ok(moved) => moved,
+        Err(reason) if reason.starts_with("Unknown") => return Ok(Reaction::Unavailable),
+        Err(reason) => return Err(reason),
     };
-    match super::decide::score(&staged, read) {
+    let remaining = piece.values.nodes[node].seconds;
+    let read = match moments.read(moment_row, moved, remaining)? {
+        MomentRead::Value(read) => read,
+        MomentRead::Ruin | MomentRead::Unknown(_) => return Ok(Reaction::Unavailable),
+    };
+    let mut immediate = ValueVector::zero();
+    immediate.profit = moved.ln_positive()?.sub(wealth.ln_positive()?)?;
+    // The decision's own Q(a) = j + wᵀV (`decide::score`) on the reaction's
+    // one successor at its moved wealth.
+    let staged = super::pipeline::Staged {
+        states: vec![Branch { state: successor, wealth: Some(moved), mass: 1.0 }], immediate, error: 0.0,
+    };
+    let midpoint = read.midpoint();
+    let offset = read.sub(Interval::point(midpoint))?;
+    let half = offset.upper.max(-offset.lower);
+    let value = ValueRead { value: midpoint, weights: vec![(row, 1.0)], span_error: 0.0, span };
+    match super::decide::score(&staged, value) {
         Ok(mut value) => {
-            value.rounding = Interval::point(value.rounding).add(Interval::point(enclosure))?.upper;
+            value.rounding = Interval::point(value.rounding).add(Interval::point(half))?.upper;
             Ok(Reaction::Value(value))
         }
         Err(reason) if reason.starts_with("Unknown") => Ok(Reaction::Unavailable),
@@ -2199,17 +2200,11 @@ fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn So
     let ErrorBudget { disposal: disposal_budget, tail: tail_budget, interpolation: interpolation_budget } = budget;
     // Cumulative reward moments (maintainer 12-11): the rows are physical
     // states; wealth enters only when a read converts the published cash
-    // moments to log utility at its own wealth. A law whose events depend
-    // on wealth has no wealth-free moment generator: Unknown.
-    if !inputs.law.wealth_independent() {
-        return Err("Unknown: the event law depends on wealth; physical reward moments do not apply".into());
-    }
+    // moments to log utility at its own wealth.
     reference_wealth(inputs)?;
     let mut representatives = Representatives::default();
     for (state, weight) in inputs.exposure {
-        let mut physical = *state;
-        physical.wealth = None;
-        representatives.add_exposure(physical, *weight, work)?;
+        representatives.add_exposure(*state, *weight, work)?;
     }
     let mut reference = inputs.reference.clone();
     reference.tick_atoms = tick;

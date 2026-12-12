@@ -76,7 +76,7 @@ pub(crate) struct PlanValue {
 }
 
 fn immediate_value(staged: &Staged) -> Result<Interval> {
-    if staged.states.is_empty() || staged.states.iter().any(|(state, mass)| *mass > 0.0 && state.wealth.is_none()) {
+    if staged.states.is_empty() || staged.states.iter().any(|branch| branch.mass > 0.0 && branch.wealth.is_none()) {
         return Err("Unknown: economic plan has no reconciled wealth state".into());
     }
     staged.immediate.profit.validate()?;
@@ -657,8 +657,8 @@ fn visit_staged(
                     let refused = work.refusals();
                     match stage_cut.stage(cut, (!keep).then_some(&candidate.plan), law.phases, work) {
                         Ok(mut staged) => {
-                            for (state, _) in &mut staged.states {
-                                *state = state.without_transient();
+                            for branch in &mut staged.states {
+                                branch.state = branch.state.without_transient();
                             }
                             all.push(staged);
                         }
@@ -716,8 +716,12 @@ fn visit_staged(
 /// enumeration covered the whole domain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Exposure {
-    /// The visited plans' staged states, each plan's law with weight one.
+    /// The visited plans' staged physical states, each plan's law with
+    /// weight one.
     pub points: Vec<(ModelState, f64)>,
+    /// The hull of the visited branches' reconciled wealth: the wealth the
+    /// release states its own row values at (None without any).
+    pub wealth: Option<Interval>,
     /// The resource that ended the enumeration before every plan was
     /// visited. The plans not visited seed no row: a live decision reading
     /// one of their states finds it outside the released rows and omits
@@ -745,20 +749,24 @@ pub(crate) fn release_exposure(
     compare: bool, work: &mut dyn SolverWork,
 ) -> Result<(Exposure, Option<PartitionPlans>)> {
     let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
+    let mut wealth: Option<Interval> = None;
     let mut plans = Vec::new();
     let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
         let StagedPlan::Staged(candidate, staged) = plan else {
             return Ok(false);
         };
         for stage in &staged {
-            let total: f64 = stage.states.iter().map(|(_, mass)| mass).sum();
+            let total: f64 = stage.states.iter().map(|branch| branch.mass).sum();
             if !(total.is_finite() && total > 0.0)
-                || stage.states.iter().any(|(_, mass)| !mass.is_finite() || *mass < 0.0)
+                || stage.states.iter().any(|branch| !branch.mass.is_finite() || branch.mass < 0.0)
             {
                 return Err("release exposure needs a nonnegative state law".into());
             }
-            for &(state, mass) in &stage.states {
+            for &super::pipeline::Branch { state, wealth: held, mass } in &stage.states {
                 if mass > 0.0 {
+                    if let Some(held) = held {
+                        wealth = Some(wealth.map_or(held, |hull| hull.hull(held)));
+                    }
                     if !points.contains_key(&state) {
                         super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
                     }
@@ -778,7 +786,7 @@ pub(crate) fn release_exposure(
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
     let retained = compare.then(|| PartitionPlans { plans, ended: ended.clone(), coverage });
-    Ok((Exposure { points: points.into_iter().collect(), ended }, retained))
+    Ok((Exposure { points: points.into_iter().collect(), wealth, ended }, retained))
 }
 
 /// Staged laws retained for the action-difference comparison only.
@@ -1290,9 +1298,10 @@ mod tests {
     fn staged_read(requests: f64, value: f64, row: usize, span_error: f64) -> (Staged, ValueRead) {
         let mut immediate = ValueVector::zero();
         immediate.resources[REQUESTS] = Interval::point(requests);
-        let mut state = base();
-        state.wealth = Some(crate::control::kernel::generator::WealthKey::UNIT);
-        let staged = Staged { states: vec![(state, 1.0)], immediate, error: 0.0 };
+        let staged = Staged {
+            states: vec![crate::control::pipeline::Branch { state: base(), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
+            immediate, error: 0.0,
+        };
         (staged, ValueRead { value, weights: vec![(row, 1.0)], span_error, span: 0.01 })
     }
 

@@ -5,7 +5,7 @@
 //! evaluator exists.
 use super::{
     interval::Interval,
-    kernel::{generator::{ModelState, WealthKey}, joint_fill::{CommandKind, State}},
+    kernel::{generator::ModelState, joint_fill::{CommandKind, State}},
 };
 
 use crate::{contracts::Contract, joint::control::Action};
@@ -57,7 +57,6 @@ pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
     ModelState {
         core,
         phase: [0; 2],
-        wealth: state.wealth.map(|_| WealthKey::UNIT),
         funding_cursor: state.funding_cursor,
     }
 }

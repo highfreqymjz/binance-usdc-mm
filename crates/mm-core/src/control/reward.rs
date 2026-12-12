@@ -199,6 +199,16 @@ pub(crate) fn nonpositive_wealth_reason(wealth: Interval) -> &'static str {
     }
 }
 
+/// A reconciled wealth enclosure a decision reads its values at: valid and
+/// strictly positive (a nonpositive one is ruin or has no log bound).
+pub(crate) fn positive_wealth(wealth: Interval) -> crate::Result<Interval> {
+    wealth.validate()?;
+    if wealth.lower <= 0.0 {
+        return Err(nonpositive_wealth_reason(wealth).into());
+    }
+    Ok(wealth)
+}
+
 /// Apply one capital-neutral change to net wealth, carrying both the
 /// successor and the utility enclosure in the same wealth units. Actual
 /// capital transfers belong to a separate accounting boundary.

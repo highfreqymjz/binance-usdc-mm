@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
     pub now_ns: u64,
-    pub(crate) economic_wealth: Option<super::kernel::generator::WealthKey>,
+    /// The reconciled economic wealth enclosure (positive) of the cut.
+    pub(crate) economic_wealth: Option<super::interval::Interval>,
     pub(crate) official_mark: &'a crate::facts::OfficialMark,
     /// Official Mark ticks the valuation prices (`State::valuation_mark_ticks`).
     pub mark_domain_ticks: Interval,
@@ -991,7 +992,7 @@ pub(crate) fn fill_forecasts_of_decision(
     let plan = &decision.evaluated.get(chosen).ok_or("decision choice outside its plans")?.candidate.plan;
     let staged = super::pipeline::stage(inputs, condition, (!plan.commands.is_empty()).then_some(plan), &phases, work)?;
     let states: Vec<_> = staged.states.iter()
-        .map(|(state, mass)| (super::kernel::generator::ModelState::normalized(state.core, state.phase, None), *mass))
+        .map(|branch| (super::kernel::generator::ModelState::normalized(branch.state.core, branch.state.phase, None), branch.mass))
         .collect();
     let corrected = law.as_law();
     let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
@@ -1515,7 +1516,7 @@ mod tests {
         let (bid, ask) = (venue.ticker.bid, venue.ticker.ask);
         ControlInputs {
             now_ns: 1_000,
-            economic_wealth: Some(super::super::kernel::generator::WealthKey::UNIT),
+            economic_wealth: Some(super::super::interval::Interval::point(1.0)),
             official_mark: &venue.mark,
             mark_domain_ticks: Interval::point(((bid + ask) / 2) as f64),
             inventory_lots,
@@ -1727,13 +1728,16 @@ mod tests {
         };
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
-        let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap().points;
-        assert!(!exposure.is_empty());
+        let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
+        assert!(!exposure.points.is_empty());
+        let branches: Vec<_> = exposure.points.iter().map(|&(state, mass)| crate::control::pipeline::Branch {
+            state, wealth: exposure.wealth, mass,
+        }).collect();
         let reader = table.reader(0).unwrap();
-        assert!(reader.read(&exposure).is_ok());
-        let mut far = exposure[0].0;
-        far.core.inventory = 5;
-        assert!(reader.read(&[(far, 1.0)]).unwrap_err().starts_with("Unknown"));
+        assert!(reader.read(&branches).is_ok());
+        let mut far = branches[0];
+        far.state.core.inventory = 5;
+        assert!(reader.read(&[far]).unwrap_err().starts_with("Unknown"));
     }
 
     #[test]

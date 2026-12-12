@@ -440,8 +440,6 @@ pub(crate) struct Occupancy {
     pub law_error: f64,
     /// Sparse work spent (counted against `limit`).
     pub used: usize,
-    /// Approximate mass absorbed at known omitted transitions.
-    pub escaped_mass: f64,
 }
 
 pub(crate) fn occupancy(
@@ -453,45 +451,35 @@ pub(crate) fn occupancy(
     if initial.len() != n || initial.iter().any(|mass| !(mass.is_finite() && *mass >= 0.0)) || !(seconds.is_finite() && seconds >= 0.0) {
         return Err("invalid forward law".into());
     }
-    // A fully enumerated frontier row still has a known outgoing law.
-    // Keep every omitted transition in an absorbing sink; other unbuilt
-    // rows remain unknown absorbing states for proposal weighting.
-    let frontier = rows.frontier.as_ref().filter(|_| rows.frontier_complete);
-    let frontier_source = frontier.map(|(source, _)| *source);
-    let exit_rate = frontier.map_or(0.0, |(_, marks)| marks.iter().map(|mark| mark.rate).sum());
-    let width = n.checked_add(usize::from(frontier.is_some())).ok_or("forward projection size overflow")?;
-    let built = |i: usize| rows.status[i] == RowStatus::Built || frontier_source == Some(i);
-    let diagonal = |i: usize| rows.diagonal[i] - if frontier_source == Some(i) { exit_rate } else { 0.0 };
+    let built = |i: usize| rows.status[i] == RowStatus::Built;
+    let diagonal = |i: usize| rows.diagonal[i];
     let departure = (0..n).filter(|&i| built(i)).map(|i| -diagonal(i)).fold(0.0_f64, f64::max);
     if departure == 0.0 || seconds == 0.0 || total == 0.0 {
         return Ok(Occupancy {
             occupancy: initial.iter().map(|mass| mass * seconds).collect(), law: initial.to_vec(), complete: true,
-            occupancy_error: 0.0, law_error: 0.0, used: 0, escaped_mass: 0.0,
+            occupancy_error: 0.0, law_error: 0.0, used: 0,
         });
     }
-    let step = rows.column.len().saturating_add(width.saturating_mul(2));
-    reserve_solver_items::<f64>(work, width.saturating_mul(4))?;
+    let step = rows.column.len().saturating_add(n.saturating_mul(2));
+    reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
     let uniform = minimal_safe_rate(departure)?;
     let x = uniform * seconds;
     let tolerance = EPS * seconds * total;
     let mut tails = PoissonTails::new(x)?;
     let mut current = initial.to_vec();
-    current.resize(width, 0.0);
-    let mut next = vec![0.0; width];
-    let mut occupied = vec![0.0; width];
-    let mut law = vec![0.0; width];
+    current.resize(n, 0.0);
+    let mut next = vec![0.0; n];
+    let mut occupied = vec![0.0; n];
+    let mut law = vec![0.0; n];
     let mut used = 0usize;
     let mut k = 0u64;
-    let finish = |mut occupancy: Vec<f64>, mut law: Vec<f64>, complete, occupancy_error, law_error, used| {
-        let escaped_mass = law.get(n).copied().unwrap_or(0.0);
-        law.truncate(n);
-        occupancy.truncate(n);
-        Occupancy { occupancy, law, complete, occupancy_error, law_error, used, escaped_mass }
+    let finish = |occupancy: Vec<f64>, law: Vec<f64>, complete, occupancy_error, law_error, used| {
+        Occupancy { occupancy, law, complete, occupancy_error, law_error, used }
     };
     loop {
         let tail = tails.advance()?;
         let (pmf, _) = tails.pmf(k);
-        for i in 0..width {
+        for i in 0..n {
             occupied[i] += tail.survival / uniform * current[i];
             law[i] += pmf * current[i];
         }
@@ -522,9 +510,6 @@ pub(crate) fn occupancy(
                 next[rows.column[entry]] += rows.rate[entry] / uniform * current[i];
             }
         }
-        if let Some(source) = frontier_source {
-            next[n] = current[n] + exit_rate / uniform * current[source];
-        }
         let change: f64 = next.iter().zip(&current).map(|(a, b)| (a - b).abs()).sum();
         let ahead = tails.clone().advance()?;
         let law_tolerance = EPS * total;
@@ -539,7 +524,7 @@ pub(crate) fn occupancy(
             } else {
                 (ahead.m1 / uniform, tail.survival, hold)
             };
-            for i in 0..width {
+            for i in 0..n {
                 occupied[i] += scale * next[i];
                 law[i] += weight * next[i];
             }

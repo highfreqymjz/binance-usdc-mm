@@ -259,18 +259,9 @@ pub(crate) fn funding_cash(
     Ok(money(mark)?.hull(money(below)?))
 }
 
-pub(crate) fn funded_calendar_successor(
-    state: ModelState, ordinal: usize, cash: Interval,
-) -> Result<ModelState> {
-    if state.wealth.is_none() {
-        return Err("Unknown: wealth state is outside this Funding boundary".into());
-    }
-    let mut successor = calendar_successor(state, ordinal)?;
-    successor.advance_wealth(cash)?;
-    Ok(successor)
-}
-
-fn calendar_successor(mut state: ModelState, ordinal: usize) -> Result<ModelState> {
+/// The state after the Funding settlement `ordinal`: the same physical
+/// state with the next Funding cursor (its cash is `funding_cash`).
+pub(crate) fn calendar_successor(mut state: ModelState, ordinal: usize) -> Result<ModelState> {
     if state.funding_cursor != ordinal {
         return Err("Unknown: state is outside this Funding boundary".into());
     }
@@ -283,56 +274,19 @@ fn calendar_successor(mut state: ModelState, ordinal: usize) -> Result<ModelStat
 pub(crate) fn physical_funding_successor(
     state: ModelState, contract: &crate::contracts::Contract, rate: Interval, ordinal: usize,
 ) -> Result<(ModelState, Interval)> {
-    if state.wealth.is_some() {
-        return Err("physical Funding successor requires a physical state".into());
-    }
     let cash = funding_cash(&state, contract, rate)?;
     Ok((calendar_successor(state, ordinal)?, cash))
 }
 
-pub(crate) fn funding_jump_for_representatives(
-    representatives: &Representatives, contract: &crate::contracts::Contract, rate: Interval,
-    ordinal: usize,
-) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    funding_jump_rows(representatives.nodes.iter().map(|node| node.state), contract, rate, ordinal, |successor| {
-        representatives.funding_index(successor)
-    })
-}
-
-fn funding_jump_rows(
-    states: impl ExactSizeIterator<Item = ModelState>, contract: &crate::contracts::Contract,
-    rate: Interval, ordinal: usize, target_row: impl Fn(&ModelState) -> Option<usize>,
-) -> Result<(Vec<Interval>, Vec<Vec<(usize, f64)>>)> {
-    let mut rewards = Vec::with_capacity(states.len());
-    let mut successors = Vec::with_capacity(states.len());
-    for state in states {
-        let jumped = (|| -> Result<Option<(Interval, usize)>> {
-            let cash = match funding_cash(&state, contract, rate) {
-                Ok(cash) => cash,
-                Err(reason) if reason.starts_with("Unknown") => return Ok(None),
-                Err(reason) => return Err(reason),
-            };
-            let Some(wealth) = state.wealth else { return Ok(None) };
-            let successor = match funded_calendar_successor(state, ordinal, cash) {
-                Ok(successor) => successor,
-                Err(reason) if reason.starts_with("Unknown") => return Ok(None),
-                Err(reason) => return Err(reason),
-            };
-            let Some(target) = target_row(&successor) else { return Ok(None) };
-            Ok(Some((super::reward::log_wealth_transition(wealth.interval(), cash)?.1, target)))
-        })()?;
-        match jumped {
-            Some((value, target)) => {
-                rewards.push(value);
-                successors.push(vec![(target, 1.0)]);
-            }
-            None => {
-                rewards.push(Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY });
-                successors.push(Vec::new());
-            }
-        }
-    }
-    Ok((rewards, successors))
+/// Per row: its successor law across the Funding settlement `ordinal`
+/// (the row of the same physical state at the next cursor), or none for a
+/// row at another cursor or whose successor has no row.
+pub(crate) fn funding_successors(representatives: &Representatives, ordinal: usize) -> Vec<Vec<(usize, f64)>> {
+    representatives.nodes.iter().map(|node| {
+        calendar_successor(node.state, ordinal).ok()
+            .and_then(|successor| representatives.funding_index(&successor))
+            .map_or_else(Vec::new, |target| vec![(target, 1.0)])
+    }).collect()
 }
 
 #[cfg(test)]

@@ -192,12 +192,10 @@ pub struct WalCommit {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseMetrics {
     /// Rows of the final published release (physical state × calendar
-    /// cursor × wealth node).
+    /// cursor).
     pub canonical_states: usize,
-    /// Distinct physical states × calendar cursors among them.
+    /// Distinct physical states among them.
     pub physical_states: usize,
-    /// Rows that carry a wealth node (`Representatives::counts`).
-    pub wealth_nodes: usize,
     pub generator_nonzeros: usize,
     pub representation_bytes: u64,
     pub table_bytes: u64,
@@ -214,7 +212,6 @@ pub struct ReleaseSolve {
     /// Canonical generator size of the final published release.
     pub(crate) canonical_states: usize,
     pub(crate) physical_states: usize,
-    pub(crate) wealth_nodes: usize,
     pub(crate) generator_nonzeros: usize,
     pub(crate) representation_bytes: u64,
     pub(crate) table_bytes: u64,
@@ -226,7 +223,6 @@ impl ReleaseSolve {
         ReleaseMetrics {
             canonical_states: self.canonical_states,
             physical_states: self.physical_states,
-            wealth_nodes: self.wealth_nodes,
             generator_nonzeros: self.generator_nonzeros,
             representation_bytes: self.representation_bytes,
             table_bytes: self.table_bytes,
@@ -3186,7 +3182,7 @@ impl State {
         let wealth = cut.economic_wealth
             .ok_or("Unknown: the release requires reconciled operating wealth")?;
         let resolution = Interval::point(cut.money_per_lot_tick)
-            .div_positive(wealth.interval())?.ln_1p()?.lower;
+            .div_positive(wealth)?.ln_1p()?.lower;
         if !(resolution.is_finite() && resolution > 0.0) {
             return Err("Unknown: the wealth valuation resolution is not positive".into());
         }
@@ -3246,7 +3242,7 @@ impl State {
             let (exposure, plans) = decide::release_exposure(&cut, &decision_law, &|_, _| Ok(()), !finest, work)?;
             let inputs = publication::ReleaseInputs {
                 law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-                exposure: &exposure.points, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
+                exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
                 funding: &settlements, budget: resolution,
                 domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
             };
@@ -3283,7 +3279,7 @@ impl State {
         let (table, _, _, published) = solve(&partition, true, work)?;
         let level_law_atoms = level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let canonical_states = published.representatives.nodes.len();
-        let (physical_states, wealth_nodes) = published.representatives.counts();
+        let physical_states = published.representatives.physical_states();
         let generator_nonzeros = published.bands.iter().map(|band| band.rows.column.len())
             .fold(0usize, usize::saturating_add);
         let generator_bytes = published.bands.iter().map(|band| band.rows.heap_bytes())
@@ -3292,7 +3288,7 @@ impl State {
         let table_bytes = table.heap_bytes();
         let currently_covered_states = table.covered_rows_at(now_ns);
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
-            level_law_atoms, canonical_states, physical_states, wealth_nodes, generator_nonzeros,
+            level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
         }, refresh))
     }
@@ -4194,7 +4190,7 @@ impl State {
         let economic_bbo = self.economic_bbo_at(now_ns)?;
         let economic_wealth = account.funded_account.as_ref().map(|(health, _, _)| {
             self.economic_equity_at_account(health, economic_bbo)
-                .and_then(crate::control::kernel::generator::WealthKey::new)
+                .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
         Ok(ControlInputs {
             now_ns,
