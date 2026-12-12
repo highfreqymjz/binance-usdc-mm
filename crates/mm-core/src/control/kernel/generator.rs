@@ -1555,6 +1555,47 @@ impl JointRows {
         self.reward_rows.as_deref().ok_or_else(|| "generator has no marked monetary rows".into())
     }
 
+    /// Per row: whether every row it reaches is built (a closed set). A
+    /// row reaching an unbuilt or missing row has no certified future: its
+    /// absorbing placeholder carries no events, and treating it as a
+    /// boundary with zero further cash would certify a value it does not
+    /// have. Reverse reachability, O(rows + entries).
+    pub(crate) fn certified(&self, work: &mut dyn SolverWork) -> Result<Vec<bool>> {
+        let n = self.len();
+        work.charge(n.saturating_add(self.column.len()))?;
+        reserve_solver_items::<usize>(work, n.saturating_mul(2).saturating_add(self.column.len()))?;
+        let mut incoming = vec![0usize; n + 1];
+        for &target in &self.column {
+            incoming[target + 1] += 1;
+        }
+        for i in 0..n {
+            incoming[i + 1] += incoming[i];
+        }
+        let mut fill = incoming.clone();
+        let mut source = vec![0usize; self.column.len()];
+        for i in 0..n {
+            for entry in self.row_start[i]..self.row_start[i + 1] {
+                let target = self.column[entry];
+                source[fill[target]] = i;
+                fill[target] += 1;
+            }
+        }
+        let mut certified = vec![true; n];
+        let mut stack: Vec<usize> = (0..n).filter(|&i| self.status[i] != RowStatus::Built).collect();
+        for &i in &stack {
+            certified[i] = false;
+        }
+        while let Some(j) = stack.pop() {
+            for &i in &source[incoming[j]..incoming[j + 1]] {
+                if certified[i] {
+                    certified[i] = false;
+                    stack.push(i);
+                }
+            }
+        }
+        Ok(certified)
+    }
+
     /// The rows `keep` (ascending, closed: every successor of a kept row
     /// is kept) as their own generator, row `keep[k]` becoming row k, with
     /// their monetary marks retargeted. One physical event structure

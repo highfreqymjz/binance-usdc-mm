@@ -1120,6 +1120,11 @@ fn moment_disposal(
             &mut physical, inputs.law, &policy, inputs.disposal_economics, work,
         )?;
         rows.reward_rows()?;
+        // Every row here is a seed or reached from one: an unbuilt or
+        // missing row leaves the disposal uncertified (all-or-nothing).
+        if rows.certified(work)?.iter().any(|certified| !certified) {
+            return Ok(None);
+        }
         let mut next = Representatives::default();
         reserve_solver_items::<(usize, Interval)>(work, physical.len())?;
         let mut funding = Vec::with_capacity(physical.len());
@@ -1156,6 +1161,9 @@ fn moment_disposal(
         &mut physical, inputs.law, &policy, inputs.disposal_economics, work,
     )?;
     rows.reward_rows()?;
+    if rows.certified(work)?.iter().any(|certified| !certified) {
+        return Ok(None);
+    }
     reserve_solver_items::<(Interval, RewardMoments)>(work, physical.len())?;
     let mut support = Vec::with_capacity(physical.len());
     let mut moments = Vec::with_capacity(physical.len());
@@ -1348,7 +1356,13 @@ fn ordinary_moment_piece(
     // this piece's Funding cursor (ordinary events keep the cursor): no
     // second prediction or build.
     reserve_solver_items::<(usize, ModelState)>(work, funded.len())?;
-    let kept: Vec<usize> = (0..funded.len()).filter(|&row| funded.nodes[row].state.funding_cursor == cursor).collect();
+    // Only rows whose every reachable row is built carry a value: a row
+    // reaching an unbuilt or missing one stays Unknown (and the set kept
+    // is closed under the events).
+    let certified = band_rows.certified(work)?;
+    let kept: Vec<usize> = (0..funded.len())
+        .filter(|&row| funded.nodes[row].state.funding_cursor == cursor && certified[row])
+        .collect();
     if kept.is_empty() {
         return Ok(None);
     }
