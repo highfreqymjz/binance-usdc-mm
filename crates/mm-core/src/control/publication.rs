@@ -1248,7 +1248,8 @@ fn moment_disposal(
             return Err("Funding mean rate outside its support".into());
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, &policy, inputs.disposal_economics, event.at_ns - piece_start, work,
+            &mut physical, inputs.law, &policy, inputs.disposal_economics, event.at_ns - piece_start,
+            &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
         // a boundary certificate stays Unknown; no other row is rejected.
@@ -1280,7 +1281,8 @@ fn moment_disposal(
         physical = next;
     }
     let rows = super::kernel::generator::build_reward_rows(
-        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, work,
+        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start,
+        &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
     )?;
     let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
     let certified = certified_rows(&rows, &boundary, work)?;
@@ -1417,6 +1419,24 @@ struct Evaluated {
 /// canonical states no row had (its reference reacts differently): every
 /// band is then rebuilt on the extended representation, until a pass
 /// reaches no new state, so all bands read the same rows.
+/// Final plan §5.2: the width of an unbuilt state's own first-exit
+/// boundary certificate over `horizon`, the ΔV of the expansion priority
+/// (infinite where none is certified: such a state is expanded first).
+fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: Interval)
+    -> impl FnMut(&ModelState, &mut dyn SolverWork) -> Result<f64> + 'a
+{
+    move |state, work| {
+        let refused = work.refusals();
+        Ok(match inputs.law.boundary_certificate(state, horizon, inputs, work) {
+            Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => f64::INFINITY,
+            Err(reason) => return Err(reason),
+            Ok(None) => f64::INFINITY,
+            Ok(Some(certificate)) => certificate.support.and_then(|support| support.interval())
+                .map_or(f64::INFINITY, |range| range.width()),
+        })
+    }
+}
+
 fn band_rows(
     inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policies: &[&ReferencePolicy],
     work: &mut dyn SolverWork,
@@ -1424,7 +1444,8 @@ fn band_rows(
     loop {
         let mut rows = policies.iter()
             .map(|policy| super::kernel::generator::build_reward_rows(
-                representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns, work,
+                representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
+                &mut boundary_width(inputs, disposal_duration(inputs.now_ns, inputs.cutoff_ns)?), work,
             ))
             .collect::<Result<Vec<_>>>()?;
         admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.bridge_ns, inputs.contract, work)?;

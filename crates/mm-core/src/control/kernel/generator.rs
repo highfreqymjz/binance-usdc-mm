@@ -1428,10 +1428,16 @@ pub(crate) fn build_reward_rows(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     horizon_ns: u64,
+    boundary_width: BoundaryWidth<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    build_rows_inner(representatives, law, policy, economics, None, Some(horizon_ns), work)
+    build_rows_inner(representatives, law, policy, economics, None, Some((horizon_ns, boundary_width)), work)
 }
+
+/// The remaining cash width ΔV of an unbuilt state's own first-exit
+/// boundary certificate (final plan §5.2), infinite where none is
+/// certified: the economic uncertainty that leaving it unbuilt costs.
+pub(crate) type BoundaryWidth<'a> = &'a mut dyn FnMut(&ModelState, &mut dyn SolverWork) -> Result<f64>;
 
 fn build_rows_inner(
     representatives: &mut Representatives,
@@ -1439,11 +1445,12 @@ fn build_rows_inner(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-    reward_horizon_ns: Option<u64>,
+    reward: Option<(u64, BoundaryWidth<'_>)>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    let retain_rewards = reward_horizon_ns.is_some();
-    let horizon = reward_horizon_ns.unwrap_or_default() as f64 / 1e9;
+    let retain_rewards = reward.is_some();
+    let horizon = reward.as_ref().map_or(0, |(ns, _)| *ns) as f64 / 1e9;
+    let mut boundary_width = reward.map(|(_, width)| width);
     if representatives.nodes.iter().all(|node| node.exposure == 0.0) {
         return Err("generator build needs conditional exposure points".into());
     }
@@ -1488,10 +1495,12 @@ fn build_rows_inner(
     let mut edges = 0usize;
     let mut next = 0;
     let mut priority = std::collections::BTreeSet::new();
-    let mut reach: Vec<(f64, f64)> = Vec::new();
+    // Per state: reach mass, own boundary width ΔV (negative: not yet
+    // certified), and the estimated cost ĉ of building its row.
+    let mut reach: Vec<(f64, f64, f64)> = Vec::new();
     if retain_rewards {
-        reserve_solver_items::<(f64, f64)>(work, seeds)?;
-        reach.extend(representatives.nodes.iter().map(|node| (node.exposure, 0.0)));
+        reserve_solver_items::<(f64, f64, f64)>(work, seeds)?;
+        reach.extend(representatives.nodes.iter().map(|node| (node.exposure, 0.0, 1.0)));
     }
     while next < representatives.nodes.len() {
         if retain_rewards && next > 0 {
@@ -1539,8 +1548,8 @@ fn build_rows_inner(
         if retain_rewards {
             let added = representatives.nodes.len() - reach.len();
             if added > 0 {
-                reserve_solver_items::<((f64, f64), (u64, usize), std::result::Result<NodeRow, RowStatus>)>(work, added)?;
-                reach.resize(representatives.nodes.len(), (0.0, 0.0));
+                reserve_solver_items::<((f64, f64, f64), (u64, usize), std::result::Result<NodeRow, RowStatus>)>(work, added)?;
+                reach.resize(representatives.nodes.len(), (0.0, -1.0, 1.0));
                 built.resize_with(reach.len(), || Err(RowStatus::Unbuilt));
             }
             let mass = reach[index].0;
@@ -1550,16 +1559,32 @@ fn build_rows_inner(
                 fastest = fastest.max(source.reward_marks.values().map(|edge| edge.rate).sum());
                 let total: f64 = source.entries.values().map(|entry| entry.0).sum();
                 let arrival = -(-total * horizon).exp_m1();
+                // Final plan §5.2: Priority = h·ΔV/ĉ. h is the reach mass
+                // (a first-arrival heuristic, not a certified first-exit
+                // probability: it orders work and proves nothing), ΔV the
+                // state's own boundary certificate width, ĉ the nonzeros
+                // of the row that discovered it plus one.
+                let cost = (source.entries.len() + 1) as f64;
+                let key = |target: usize, (mass, width, cost): (f64, f64, f64)| {
+                    let score = if mass > 0.0 && width > 0.0 { mass * width / cost } else { 0.0 };
+                    (score.to_bits(), std::cmp::Reverse(target))
+                };
                 for (&target, &(rate, _)) in &source.entries {
                     if target < seeds || reach[target].0 < 0.0 || !(total > 0.0) { continue; }
-                    let (weight, error) = &mut reach[target];
-                    let key = |mass: f64, width: f64| ((mass * (1.0 + width)).to_bits(), std::cmp::Reverse(target));
-                    priority.remove(&key(*weight, *error));
-                    *weight += mass * arrival * (rate / total);
-                    if let Some(mark) = source.reward_marks.get(&target) {
-                        *error = error.max(mark.support.width());
+                    if reach[target].1 < 0.0 {
+                        let width = match boundary_width.as_mut() {
+                            Some(width) => width(&representatives.nodes[target].state, work)?,
+                            None => f64::INFINITY,
+                        };
+                        if !(width >= 0.0) { return Err("boundary width is not a width".into()); }
+                        reach[target].1 = width;
+                        reach[target].2 = cost;
+                    } else {
+                        priority.remove(&key(target, reach[target]));
                     }
-                    priority.insert(key(*weight, *error));
+                    reach[target].0 += mass * arrival * (rate / total);
+                    reach[target].2 = reach[target].2.min(cost);
+                    priority.insert(key(target, reach[target]));
                 }
             }
         }
@@ -2204,7 +2229,7 @@ pub(crate) mod tests {
         let mut work = usize::MAX;
         let mut states = Representatives::default();
         let start = states.add_exposure(point, 1.0, &mut work).unwrap();
-        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, &mut work).unwrap();
+        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, &mut |_: &ModelState, _: &mut dyn SolverWork| Ok(f64::INFINITY), &mut work).unwrap();
         let mut terminal = Vec::new();
         let mut support = Vec::new();
         for node in &states.nodes {
