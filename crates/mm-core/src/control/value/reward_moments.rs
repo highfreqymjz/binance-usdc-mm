@@ -1513,6 +1513,35 @@ mod tests {
         assert_eq!((moments[2], moments[3]), (None, None));
     }
 
+    /// Across a Funding settlement between two time slices (the disposal
+    /// walk, `publication::disposal_moments`): the later slice's Unknown row
+    /// stays Unknown through the jump map (None is never shifted into a
+    /// value) and the earlier slice's reverse closure carries it to every
+    /// row that reaches it, while a row that never reaches it keeps its
+    /// value, shifted by the settlement cash exactly.
+    #[test]
+    fn unknown_crosses_funding_jumps_and_time_slices_by_reverse_reachability() {
+        let p = Interval::point;
+        let zero = RewardMoments::deterministic(p(0.0)).unwrap();
+        let tolerance = RewardMoments { mean: p(1e-12), second: p(1e-12) };
+        // Later slice: 1 -> 2, row 2 Unknown at the operating end; row 0 isolated.
+        let later = marked(3, &[(1, 2, 1.5, p(2.0))]);
+        let (after, _) = uniformize(&later, &[Some(zero), Some(zero), None], p(0.4), tolerance, PoissonMomentError::default(), &mut work()).unwrap();
+        assert!(after[0].is_some() && after[1].is_none() && after[2].is_none());
+        // The settlement maps each earlier row to its post-settlement row
+        // with cash c; None stays None.
+        let cash = p(-0.25);
+        let jumped: Vec<Option<RewardMoments>> = [0usize, 1, 0].iter()
+            .map(|&target| after[target].map(|moments| moments.shifted(cash).unwrap())).collect();
+        let shifted = jumped[0].unwrap();
+        assert!(shifted.mean.contains(-0.25) && shifted.second.contains(0.0625));
+        // Earlier slice: 2 -> 1 (reaches the Unknown), 0 isolated.
+        let earlier = marked(3, &[(2, 1, 0.8, p(1.0))]);
+        let (before, _) = uniformize(&earlier, &jumped, p(0.3), tolerance, PoissonMomentError::default(), &mut work()).unwrap();
+        assert!(before[0].is_some_and(|row| row.mean.contains(-0.25)));
+        assert_eq!((before[1], before[2]), (None, None));
+    }
+
     /// Only a terminal floor δ is needed: the bound holds for an unbounded
     /// gain law and encloses E log Y; a ceiling only tightens it.
     #[test]
