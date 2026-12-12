@@ -1606,6 +1606,7 @@ mod tests {
         let table = ReleasedTable {
             tick_atoms: 1,
             operating_end_ns: END_NS,
+            bridge_ns: END_NS,
             disposal_reward: None,
             reference: Vec::new(),
             condition_partition: ConditionPartition::coarse(0),

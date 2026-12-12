@@ -1,6 +1,6 @@
 # AGENTS — R4 实施入口
 
-先读 [唯一数学规范](docs/FINAL_SYSTEM_DESIGN.md)、[权威不变量](docs/SYSTEM_INVARIANTS.md) 和 [实施/验收](docs/IMPLEMENTATION_STATUS.md)，再读当前 Issue。2026-12-09 UTC 完整生产闭环优先修订取代所有旧数学合同、Issue 历史评论和半成品；历史只用于取证。目标是实际生产闭环，不是新增架构。仅 Trader 权威写者，Watchdog 独立保护，无风险或部署授权变化。
+先读 [唯一数学规范](docs/FINAL_SYSTEM_DESIGN.md)、[权威不变量](docs/SYSTEM_INVARIANTS.md) 和 [实施/验收](docs/IMPLEMENTATION_STATUS.md)，再读当前 Issue。2026-12-12 UTC #485 最终约化决定（有限承诺参考、发布有效期内局部生命周期加撤单减仓续值、累计现金矩、首次退出边界证书）取代所有旧数学合同、Issue 历史评论和半成品；历史只用于取证。目标是实际生产闭环，不是新增架构。仅 Trader 权威写者，Watchdog 独立保护，无风险或部署授权变化。
 
 A0 为唯一集成负责人，独占共享 engine/snapshot 接线；A1 #407 拥有预测接口、kernel 条件流量联合行；A5 #410 拥有 reward/mark_risk/quota/risk/terminal；A6 #409 拥有 market/execution/Hawkes/Trader 内 lifecycle 的预测及反馈（与 A1 冻结接口）；A2 #407 拥有 inventory 中心化增量均匀化及相容价值发布；A3 #407 拥有 select 正 B 联合评分及默认直接枚举；A4 #409 接入非阻塞发布/性能（select 移交后）；A7 #408/#411 独立核对，实际删除由文件所有者负责。
 

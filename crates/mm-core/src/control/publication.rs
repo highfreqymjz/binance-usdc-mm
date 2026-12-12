@@ -100,6 +100,13 @@ pub(crate) struct ReleaseInputs<'a> {
     pub now_ns: u64,
     /// T: ordinary operation stops.
     pub operating_end_ns: u64,
+    /// The release's bridge (≤ T): the finite-commitment reference holds
+    /// through it, then switches to the cancel-and-reduce continuation
+    /// (`DisposalPolicy`) through T_g. It is the end of the release's own
+    /// validity (the next Funding window, the clock proof, the fee
+    /// schedule, or T): a declared reference continuation, a lower bound on
+    /// the optimal value, never a cancel of the Trader's real orders.
+    pub bridge_ns: u64,
     /// T_g: the disposal solve's cutoff (≥ T).
     pub cutoff_ns: u64,
     /// Ascending; those in (now, T_g] are applied.
@@ -137,9 +144,11 @@ pub(crate) struct PublishedValue {
     pub representatives: Representatives,
     /// Policy bands ascending in time, each with its rows.
     pub bands: Vec<Band>,
-    /// Descending in time: the first piece ends at T.
+    /// Descending in time: the first piece ends at the bridge.
     pub pieces: Vec<PublishedPiece>,
     pub operating_end_ns: u64,
+    /// `ReleaseInputs::bridge_ns`.
+    pub bridge_ns: u64,
     /// The disposal's reward term of the enclosure the ordinary terminal
     /// carries from T_g.
     pub disposal_reward: Option<EnclosureTerm>,
@@ -179,6 +188,7 @@ impl PublishedValue {
         let table = ReleasedTable {
             tick_atoms,
             operating_end_ns: self.operating_end_ns,
+            bridge_ns: self.bridge_ns,
             disposal_reward: self.disposal_reward,
             condition_partition: condition_partition.clone(),
             command_phases,
@@ -236,6 +246,9 @@ pub struct ReleasedRowValue {
 pub struct ReleasedTable {
     pub(crate) tick_atoms: i64,
     pub(crate) operating_end_ns: u64,
+    /// The bridge to the cancel-and-reduce continuation (≤ T): the first
+    /// piece ends here (`ReleaseInputs::bridge_ns`).
+    pub(crate) bridge_ns: u64,
     /// The disposal's reward term of the enclosure carried from T_g.
     pub(crate) disposal_reward: Option<EnclosureTerm>,
     /// The proved reference policy in force from the release's start (its
@@ -256,7 +269,7 @@ pub struct ReleasedTable {
     /// every legal plan was visited: those plans' states have no row, and a
     /// decision reading one omits the plan as Unknown.
     pub(crate) exposure_ended: Option<String>,
-    /// Descending in time: the first piece ends at T.
+    /// Descending in time: the first piece ends at the bridge.
     pub(crate) pieces: Vec<ReleasedPiece>,
 }
 
@@ -586,7 +599,8 @@ impl ReleasedTable {
         let n = self.rows.len();
         if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
             || self.rows.iter().any(|state| *state != state.canonical())
-            || self.pieces.first().map(|piece| piece.end_ns) != Some(self.operating_end_ns)
+            || self.bridge_ns > self.operating_end_ns
+            || self.pieces.first().map(|piece| piece.end_ns) != Some(self.bridge_ns)
             || self.pieces.windows(2).any(|pair| pair[1].end_ns != pair[0].start_ns)
         {
             return Err("invalid released value table".into());
@@ -965,7 +979,8 @@ pub struct EnclosureSource {
     pub enclosure: Option<f64>,
 }
 
-/// The disposal after T: its rows, representation and value at T.
+/// The cancel-and-reduce continuation after the bridge (`ReleaseInputs::
+/// bridge_ns`): its rows, representation and value at the bridge.
 #[derive(Clone)]
 struct Disposal {
     representatives: Representatives,
@@ -1003,7 +1018,7 @@ fn admit_funding_successors(
 fn operating_cutoff_switch(
     inputs: &ReleaseInputs<'_>, ordinary: &Representatives, work: &mut dyn SolverWork,
 ) -> Result<Switch> {
-    let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.operating_end_ns);
+    let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.bridge_ns);
     Switch::new(
         ordinary, &DisposalPolicy { contract: inputs.contract },
         funding_cursor, work,
@@ -1191,7 +1206,7 @@ fn moment_disposal(
 ) -> Result<Option<Disposal>> {
     use super::value::reward_moments::{RewardMoments, cash_support, required_start_wealth, uniformize};
     let boundaries = || inputs.funding.iter().enumerate().filter(|(_, event)| {
-        event.at_ns > inputs.operating_end_ns && event.at_ns <= inputs.cutoff_ns
+        event.at_ns > inputs.bridge_ns && event.at_ns <= inputs.cutoff_ns
     });
 
     let mut funded = Representatives::default();
@@ -1218,7 +1233,7 @@ fn moment_disposal(
     let segment_count = boundaries().count().checked_add(1).ok_or("disposal segment count overflow")?;
     reserve_solver_items::<DisposalRewardSegment>(work, segment_count)?;
     let mut segments = Vec::with_capacity(segment_count);
-    let mut piece_start = inputs.operating_end_ns;
+    let mut piece_start = inputs.bridge_ns;
     let mut timing_path_cash = Interval::point(0.0);
     let mut timing_mean_cash = Interval::point(0.0);
     for (ordinal, event) in boundaries() {
@@ -1408,10 +1423,10 @@ fn band_rows(
     loop {
         let mut rows = policies.iter()
             .map(|policy| super::kernel::generator::build_reward_rows(
-                representatives, inputs.law, *policy, inputs.economics, inputs.operating_end_ns - inputs.now_ns, work,
+                representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns, work,
             ))
             .collect::<Result<Vec<_>>>()?;
-        admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.operating_end_ns, inputs.contract, work)?;
+        admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.bridge_ns, inputs.contract, work)?;
         // Stable: no new canonical state reached by a band or a Funding jump.
         if rows.iter().all(|rows| rows.len() == representatives.len()) {
             return Ok(rows);
@@ -1481,7 +1496,7 @@ fn ordinary_moment_piece(
     }
     let after = match later {
         Some(later) => &later.physical,
-        None if end_ns == inputs.operating_end_ns => {
+        None if end_ns == inputs.bridge_ns => {
             let Some(cut) = &disposal.physical else { return Ok(None) };
             cut
         }
@@ -1792,7 +1807,7 @@ fn ordinary_moment_band(
     disposal: &Disposal, later: Option<&OrdinaryMomentCut>, tail_budget: f64,
     interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Option<(Vec<PublishedPiece>, OrdinaryMomentCut)>> {
-    if later.is_none() && band.end_ns != inputs.operating_end_ns {
+    if later.is_none() && band.end_ns != inputs.bridge_ns {
         return Ok(None);
     }
     let cursor = inputs.funding.partition_point(|event| event.at_ns <= band.start_ns);
@@ -1823,7 +1838,7 @@ fn ordinary_values(
     inputs: &ReleaseInputs<'_>, representatives: Representatives, bands: Vec<Band>, disposal: &Disposal,
     tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
-    let total = (inputs.operating_end_ns - inputs.now_ns) as f64;
+    let total = (inputs.bridge_ns - inputs.now_ns) as f64;
     let mut pieces = Vec::new();
     let mut later = None;
     for band in bands.iter().rev() {
@@ -1866,7 +1881,8 @@ impl ErrorBudget {
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
     let budget = ErrorBudget::even(inputs.budget);
     budget.validate()?;
-    if !(inputs.now_ns < inputs.operating_end_ns && inputs.operating_end_ns <= inputs.cutoff_ns)
+    if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns
+        && inputs.operating_end_ns <= inputs.cutoff_ns)
         || !(inputs.budget.is_finite() && inputs.budget > 0.0) || inputs.exposure.is_empty()
         || inputs.funding.windows(2).any(|pair| pair[0].at_ns > pair[1].at_ns)
     {
@@ -1887,7 +1903,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     reference.tick_atoms = tick;
     let mut rows = band_rows(inputs, &mut representatives, &[&reference], work)?;
     let band = Band {
-        start_ns: inputs.now_ns, end_ns: inputs.operating_end_ns, policy: reference,
+        start_ns: inputs.now_ns, end_ns: inputs.bridge_ns, policy: reference,
         rows: rows.pop().ok_or("missing ordinary generator")?,
     };
     let disposal = disposal(inputs, &representatives, disposal_budget, work)?;
@@ -1898,6 +1914,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         bands: evaluated.bands,
         pieces: evaluated.pieces,
         operating_end_ns: inputs.operating_end_ns,
+        bridge_ns: inputs.bridge_ns,
         disposal_reward: Some(disposal.reward),
         exposure_ended: inputs.exposure_ended.map(str::to_owned),
     })
@@ -1985,137 +2002,11 @@ mod tests {
         assert_eq!(moments.span(Interval::point(8.0)).unwrap(), f64::INFINITY);
     }
 
-
-    #[derive(Clone, Debug, Default)]
-    struct Integrated {
-        q: f64,
-        rounding: f64,
-        span_error: f64,
-        truncation: f64,
-        weights: BTreeMap<usize, f64>,
-        total: f64,
-        /// Σ weight·|Q|: the magnitude whose summation rounding is an error.
-        magnitude: f64,
-        seen: usize,
-    }
-
-    impl Integrated {
-        fn add(&mut self, weight: f64, value: &crate::control::decide::PlanValue) {
-            self.q += weight * value.q;
-            self.magnitude += (weight * value.q).abs();
-            self.rounding += weight * value.rounding;
-            self.span_error += weight * value.span_error;
-            self.truncation += weight * value.truncation;
-            for &(row, mass) in &value.weights {
-                *self.weights.entry(row).or_insert(0.0) += weight * mass;
-            }
-            self.total += weight;
-            self.seen += 1;
-        }
-
-        /// The integrated plan as one `decide::PlanValue` read at `span_error`.
-        fn value(&self, span_error: f64) -> Option<crate::control::decide::PlanValue> {
-            (self.total > 0.0).then(|| crate::control::decide::PlanValue {
-                q: self.q / self.total,
-                weights: self.weights.iter().map(|(&row, &mass)| (row, mass / self.total)).collect(),
-                span_error: span_error + self.span_error / self.total,
-                truncation: self.truncation / self.total,
-                // The mixture's own rounding: Σ weight·Q over `seen` hidden
-                // states and the division by the total.
-                rounding: self.rounding / self.total
-                    + 2.0 * EPS * (self.seen as f64 + 2.0) * self.magnitude / self.total,
-            })
-        }
-    }
-
-    /// The one common action of an observation history (maintainer 12-09):
-    /// integrate over the hidden states first, then maximize — max E[Q], never
-    /// E[max Q] (a maximum per hidden state the Trader cannot see). Only plans
-    /// valued at every hidden state (`count`) compete. Strict: the decision's
-    /// own numbers and rule — A and ε_num against the present plan from
-    /// `decide::advantage`, chosen by `decide::choose_by_advantage` (the one
-    /// implementation the live decision uses). Not strict: the largest Q, the
-    /// present plan included, ties first. `plans` is in first-enumerated order.
-    fn common_action(
-        plans: &[Integrated], present: usize, count: usize, strict: bool, span_error: f64,
-    ) -> Result<Option<usize>> {
-        let Some(base) = plans.get(present).filter(|base| base.seen == count).and_then(|base| base.value(span_error)) else {
-            return Ok(None);
-        };
-        if strict {
-            // The decision's own rule (`decide::choose_by_advantage`, which
-            // `decide::choose` calls): (A, ε) against the present plan, in the
-            // stable legal order; the first largest B = A − ε > 0.
-            let mut indices = Vec::with_capacity(plans.len());
-            let mut items = Vec::with_capacity(plans.len());
-            for (i, plan) in plans.iter().enumerate() {
-                if i == present || plan.seen != count {
-                    continue;
-                }
-                let Some(value) = plan.value(span_error) else { continue };
-                indices.push(i);
-                items.push(crate::control::decide::advantage(&value, &base)?);
-            }
-            return Ok(crate::control::decide::choose_by_advantage(items).map(|chosen| indices[chosen]));
-        }
-        // Not strict: the largest integrated Q, the present plan included,
-        // ties to the first.
-        let mut best: Option<(usize, f64)> = None;
-        for (i, plan) in plans.iter().enumerate() {
-            if plan.seen != count {
-                continue;
-            }
-            let Some(value) = plan.value(span_error) else { continue };
-            if best.is_none_or(|(_, top)| value.q > top) {
-                best = Some((i, value.q));
-            }
-        }
-        Ok(best.map(|(i, _)| i))
-    }
-
-    /// Maintainer 12-09: one common action per observation history. Two
-    /// hidden states of one observation, each with weight 1/2: plan a
-    /// earns (2, −2), b (−2, 2), c (0.5, 0.5), Wait (0, 0); each hidden
-    /// state's successor is its own row. The maximum per hidden state would
-    /// take a in one and b in the other, E[max Q] = 2; the Trader cannot
-    /// tell them apart, and max E[Q] = 0.5 is c's, chosen by B = A − ε from
-    /// `decide::advantage` (ε = ‖w_a − w_0‖₁E_V/2 + the rest).
+    /// Policy memory: two hidden queues ahead of the same shown order with
+    /// the same observable bound give one DecisionKey; another bound is
+    /// another key. The latent ahead itself never reaches the key.
     #[test]
-    fn integrate_over_hidden_states_before_maximizing() {
-        let hidden = [0.5, 0.5];
-        let q = [[0.0, 0.0], [2.0, -2.0], [-2.0, 2.0], [0.5, 0.5]];
-        let span_error = 1e-6;
-        let plan = |plan: usize, values: &[f64; 2], seen: usize| {
-            let mut integrated = Integrated::default();
-            for (h, value) in values.iter().enumerate().take(seen) {
-                let read = crate::control::decide::PlanValue {
-                    q: *value, weights: vec![(2 * plan + h, 1.0)], span_error, truncation: 0.0, rounding: 0.0,
-                };
-                integrated.add(hidden[h], &read);
-            }
-            integrated
-        };
-        let plans: Vec<Integrated> = q.iter().enumerate().map(|(i, values)| plan(i, values, 2)).collect();
-        let per_state_max: f64 = (0..2).map(|h| q.iter().map(|plan| plan[h]).fold(f64::NEG_INFINITY, f64::max) * hidden[h]).sum();
-        assert_eq!(per_state_max, 2.0);
-        assert_eq!(common_action(&plans, 0, 2, true, span_error).unwrap(), Some(3));
-        assert_eq!(common_action(&plans, 0, 2, false, span_error).unwrap(), Some(3));
-        // A plan not valued at every hidden state does not compete.
-        let mut partial = plans.clone();
-        partial[3] = plan(3, &q[3], 1);
-        assert_eq!(common_action(&partial, 0, 2, true, span_error).unwrap(), None);
-        // Ties go to the first in the stable legal order.
-        let tied: Vec<Integrated> = [[0.0, 0.0], [1.0, 1.0], [1.0, 1.0]].iter().enumerate().map(|(i, v)| plan(i, v, 2)).collect();
-        assert_eq!(common_action(&tied, 0, 2, true, span_error).unwrap(), Some(1));
-        assert_eq!(common_action(&tied, 0, 2, false, span_error).unwrap(), Some(1));
-    }
-
-    /// Maintainer 12-09 policy memory: two hidden queues ahead of the same
-    /// shown order with the same observable bound give one DecisionKey (one
-    /// common action, integrated over both); another bound is another key
-    /// (integrated apart). The latent ahead itself never reaches the key.
-    #[test]
-    fn ahead_bound_keys_the_integration_and_hidden_ahead_does_not() {
+    fn ahead_bound_keys_the_decision_and_hidden_ahead_does_not() {
         use crate::control::kernel::generator::Observable;
         use crate::control::kernel::joint_fill::Order;
         let key = crate::joint::control::OrderKey { id: 7, generation: 1 };
@@ -2129,24 +2020,8 @@ mod tests {
         let decision = |state: &ModelState| DecisionKey::of(&Observable::of(state), 1).unwrap();
         // Same bound, different hidden ahead: one key.
         assert_eq!(decision(&state(0, 5)), decision(&state(4, 5)));
-        // Different bound: different keys, integrated apart.
+        // Different bound: different keys.
         assert_ne!(decision(&state(4, 5)), decision(&state(4, 2)));
-        // On one key the hidden states are integrated before choosing: a
-        // plan better for one hidden ahead and worse for the other is
-        // judged on the mixture (here c, with the larger mixture value).
-        let span_error = 1e-6;
-        let plan = |plan: usize, values: [f64; 2]| {
-            let mut integrated = Integrated::default();
-            for (hidden, value) in values.iter().enumerate() {
-                let read = crate::control::decide::PlanValue {
-                    q: *value, weights: vec![(2 * plan + hidden, 1.0)], span_error, truncation: 0.0, rounding: 0.0,
-                };
-                integrated.add(0.5, &read);
-            }
-            integrated
-        };
-        let plans = vec![plan(0, [0.0, 0.0]), plan(1, [1.0, -1.5]), plan(2, [0.2, 0.2])];
-        assert_eq!(common_action(&plans, 0, 2, true, span_error).unwrap(), Some(2));
     }
 
 
