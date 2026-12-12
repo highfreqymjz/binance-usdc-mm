@@ -4,7 +4,7 @@
 
 ## 版本
 
-产品版本 1.0.0（两个 crate、Cargo.lock、运行日志与网络标识均取 `CARGO_PKG_VERSION`）。内部兼容性版本独立：STATE 221、MODEL 62、SNAPSHOT 128、ONLINE_STATS 10。旧实例保留原 WAL、快照和账务材料，由对应版本读取；新实例用新目录、新 WAL 和新授权。
+产品版本 1.0.0（两个 crate、Cargo.lock、运行日志与网络标识均取 `CARGO_PKG_VERSION`）。内部兼容性版本独立：STATE 221、MODEL 62、SNAPSHOT 129、ONLINE_STATS 10。旧实例保留原 WAL、快照和账务材料，由对应版本读取；新实例用新目录、新 WAL 和新授权。
 
 ## 生产价值链（现状）
 
@@ -53,6 +53,7 @@
 - 收紧 Mark 支持域：用有限时间条件矩界与首次退出概率代替"交易价格上限加最大基差"。
 - 部分强平的成交价规律：只在真实清算数据足够时建立。当前用逐仓权益区间，不假设分布。
 - 前台候选结果流式聚合：已实现。实时决策只保留基准、当前最佳、每类首个省略证据与聚合（计数、次优 A+ε、数值未分辨标志、模型 Unknown）；release 自身切面比较保留全部计划。DecisionRecord/WAL 结构不变。
+- 破产认证：只在矩路径上。每行累计现金律覆盖全部后继、Funding 跳转与时间节点，读取时以 E[Y]≤0 ⇒ P(Y≤0)>0 及二阶矩矛盾在该行全路径律上认证，无需图闭包；节点值表只含有限值，原 `ruin_at_end/ruin_before_end` 死结构已删除（SNAPSHOT 129）。库存支持集合按切面逐一分类，单一库存破产不代表整个 Keep 为 −∞（`Selector::push`）。
 - 运营与计算常量审计：已处理。误差预算不再固定拆分（每源以发布分辨率为精度目标，实际包络进入 B）；矩容差 δ=目标/2 由 log_growth 系数推出；`RELEASE_PASSES_PER_BRANCH=5` 为管线阶段计数；续发于有效期中点由求解至多用半窗的预算推出；遗留 `RefreshOutcome` 未产生变体已删除。协议、授权、独立保护与容量常量保留。
 - 前台共享准备与 Anytime 联合搜索的收尾审计、分阶段资源计量（Stage/Generator/SCC/Propagation/Publication/Foreground/Learning）。
 - 有效区域 Branch-and-Bound 剪枝：仅在实测直接枚举成为瓶颈时启用。

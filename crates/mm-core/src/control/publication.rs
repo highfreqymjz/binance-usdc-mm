@@ -203,8 +203,6 @@ impl PublishedValue {
                 end_ns: piece.end_ns,
                 available: piece.values.available.clone(),
                 moments: piece.moments.clone(),
-                ruin_at_end: ruin_rows(piece.values.nodes.iter().find(|node| node.seconds == 0.0)),
-                ruin_before_end: ruin_rows(piece.values.nodes.iter().find(|node| node.seconds > 0.0)),
                 nodes: piece.values.nodes.iter().map(|node| ReleasedNode {
                     seconds: node.seconds,
                     values: node.values.iter().zip(&piece.values.available)
@@ -283,9 +281,6 @@ pub(crate) struct ReleasedPiece {
     /// log utility at its own wealth from them (`ReleasedReader`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moments: Option<ReleasedMoments>,
-    /// Sorted row identities with certified negative-infinite utility.
-    pub ruin_at_end: Vec<usize>,
-    pub ruin_before_end: Vec<usize>,
     /// Ascending remaining seconds inside the piece, from 0 to its length.
     pub nodes: Vec<ReleasedNode>,
     pub interpolation_error: f64,
@@ -503,12 +498,6 @@ impl ReleasedMoments {
     }
 }
 
-fn ruin_rows(node: Option<&NodeValue>) -> Vec<usize> {
-    node.into_iter().flat_map(|node| node.values.iter().enumerate())
-        .filter_map(|(row, &value)| (value == f64::NEG_INFINITY).then_some(row))
-        .collect()
-}
-
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleasedNode {
@@ -616,12 +605,7 @@ impl ReleasedTable {
             return Err("invalid released row index".into());
         }
         for piece in &self.pieces {
-            let valid_ruin = |ruin: &[usize]| {
-                ruin.windows(2).all(|pair| pair[0] < pair[1])
-                    && ruin.iter().all(|&row| piece.available.get(row) == Some(&false))
-            };
             if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
-                || !valid_ruin(&piece.ruin_at_end) || !valid_ruin(&piece.ruin_before_end)
                 || piece.moments.as_ref().is_some_and(|moments| moments.validate(n).is_err())
                 || piece.reward.moment_errors.is_some_and(|errors| !errors.valid())
                 || piece.nodes.first().map(|node| node.seconds) != Some(0.0)
@@ -670,8 +654,6 @@ impl ReleasedTable {
             if let Some(moments) = &piece.moments {
                 bytes = bytes.saturating_add(moments.heap_bytes());
             }
-            bytes = bytes.saturating_add(vec_heap(&piece.ruin_at_end))
-                .saturating_add(vec_heap(&piece.ruin_before_end));
             for node in &piece.nodes {
                 bytes = bytes.saturating_add(vec_heap(&node.values));
             }
@@ -877,10 +859,6 @@ impl ReleasedReader<'_> {
         Ok((ValueRead { value: midpoint, weights, span_error: 0.0, span }, half))
     }
 
-    fn ruin_rows_at_read(&self) -> &[usize] {
-        if self.remaining == 0.0 { &self.piece.ruin_at_end } else { &self.piece.ruin_before_end }
-    }
-
     fn read_wealth(&self, states: &[Branch], allow_enclosure: bool) -> Result<(ValueRead, f64)> {
         let total: f64 = states.iter().map(|branch| branch.mass).sum();
         if !(total.is_finite() && total > 0.0) || states.iter().any(|branch| !branch.mass.is_finite() || branch.mass < 0.0) {
@@ -890,21 +868,17 @@ impl ReleasedReader<'_> {
             return self.read_moments(moments, states, total);
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
-        // Every positive-mass state is classified before the read decides:
-        // finite (its rows available), certified ruin, or Unknown. The
-        // expectation is −∞ only when some state is ruined and every other
-        // is finite (bounded above); a ruined state beside an Unknown one is
-        // Unknown (−∞ + ∞ undefined); otherwise any Unknown withholds it.
-        let mut ruined = false;
+        // A table without cash moments holds finite node values only
+        // (`validate`): ruin is certified on the moment path alone, where
+        // each row's whole-path cash law (every successor, Funding jump and
+        // time node) is its own witness (`ReleasedMoments::read_shifted`),
+        // so no graph closure of ruined rows exists to read here. Every
+        // positive-mass state is still classified before the read decides.
+        let ruined = false;
         let mut unknown: Option<String> = None;
         for Branch { state, mass, .. } in states.iter().filter(|branch| branch.mass > 0.0) {
             let exact = self.table.project(state);
-            if exact.is_some_and(|row| self.ruin_rows_at_read().binary_search(&row).is_ok()) {
-                ruined = true;
-                continue;
-            }
             let row = match exact {
-                Some(row) if self.piece.available[row] => row,
                 Some(row) => row,
                 None => {
                     unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
