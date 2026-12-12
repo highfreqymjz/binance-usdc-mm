@@ -1317,4 +1317,28 @@ mod tests {
         assert!(moments.log_growth(wealth, -1.0, None).unwrap_err().starts_with("Unknown"));
     }
 
+    /// Components cost exactly rows + edges of work (one Tarjan pass), and
+    /// the generator's retained heap counts every aggregated mark.
+    #[test]
+    fn components_are_linear_and_marks_are_counted() {
+        let p = Interval::point;
+        let rows = marked(5, &[(0, 1, 1.0, p(1.0)), (1, 0, 1.0, p(-1.0)), (1, 2, 1.0, p(0.0)), (3, 4, 1.0, p(2.0))]);
+        let rewards = rows.reward_rows().unwrap();
+        let edges: usize = rewards.iter().map(|row| row.marks.len()).sum();
+        let mut exact: usize = 5 + edges;
+        let (component, _, starts) = components(rewards, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+        assert_eq!(starts.len() - 1, 4);
+        assert_eq!(component[0], component[1]);
+        let mut short: usize = 5 + edges - 1;
+        assert!(components(rewards, &mut short).is_err());
+        let mut bare = rewards.to_vec();
+        for row in &mut bare {
+            row.marks = Vec::with_capacity(0);
+        }
+        let without = JointRows::from_csr(vec![0, 0, 0, 0, 0, 0], vec![], vec![], vec![p(0.0); 5]).unwrap().with_reward_rows(bare);
+        let marks_bytes = rewards.iter().map(|row| row.marks.capacity() * std::mem::size_of::<RewardEdge>()).sum::<usize>() as u64;
+        assert!(rows.heap_bytes() >= without.heap_bytes() + marks_bytes);
+    }
+
 }

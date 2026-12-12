@@ -52,6 +52,21 @@ use super::reward::ValueVector;
 use super::value::{PieceValues, NodeValue};
 use super::value::reward_moments::CashSupport;
 
+/// Decide a read only after every positive-mass successor is classified:
+/// all finite → Ok (propagate); certified ruin with every other branch
+/// finite (bounded above) → RUIN (−∞); ruin beside an unbounded branch →
+/// Unknown (−∞ + ∞ is undefined); any Unknown without ruin → Unknown.
+fn classify_successors(ruined: bool, unknown: Option<String>, ruin: &str) -> Result<()> {
+    match (ruined, unknown) {
+        (true, Some(reason)) => Err(format!(
+            "Unknown: a branch reaches certified ruin while another is not bounded above ({reason})"
+        )),
+        (false, Some(reason)) => Err(reason),
+        (true, None) => Err(format!("{}{ruin}", super::economic_value::RUIN)),
+        (false, None) => Ok(()),
+    }
+}
+
 /// Cash range over wealth: the floor ratio (always certified) and the
 /// ceiling ratio when the upper side is, both rounded outwards.
 fn normalized(support: CashSupport, wealth: Interval) -> Result<(f64, Option<f64>)> {
@@ -866,16 +881,7 @@ impl ReleasedReader<'_> {
                 MomentRead::Unknown(reason) => { unknown.get_or_insert(reason); }
             }
         }
-        match (ruined, unknown) {
-            (true, Some(reason)) => {
-                return Err(format!("Unknown: a branch reaches certified ruin while another is not bounded above ({reason})"));
-            }
-            (false, Some(reason)) => return Err(reason),
-            (true, None) => {
-                return Err(format!("{}every path of a branch ends at nonpositive wealth", super::economic_value::RUIN));
-            }
-            (false, None) => {}
-        }
+        classify_successors(ruined, unknown, "every path of a branch ends at nonpositive wealth")?;
         let normalized: f64 = law.values().sum();
         let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
         let midpoint = value.midpoint();
@@ -925,16 +931,7 @@ impl ReleasedReader<'_> {
             }
             *law.entry(row).or_insert(0.0) += mass / total;
         }
-        match (ruined, unknown) {
-            (_, Some(reason)) if ruined => {
-                return Err(format!("Unknown: a branch reaches certified ruin while another is not bounded above ({reason})"));
-            }
-            (_, Some(reason)) => return Err(reason),
-            (true, None) => {
-                return Err(format!("{}certified ruin, successor log wealth is negative infinity", super::economic_value::RUIN));
-            }
-            (false, None) => {}
-        }
+        classify_successors(ruined, unknown, "certified ruin, successor log wealth is negative infinity")?;
         let normalized: f64 = law.values().sum();
         let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
         let at = |node: &ReleasedNode| weights.iter().map(|&(row, w)| w * node.values[row]).sum::<f64>();
@@ -2810,5 +2807,17 @@ mod tests {
     }
 
 
+
+    /// The read decides only on the whole successor set (the four cases).
+    #[test]
+    fn successor_classification_reads_every_branch_first() {
+        let ruin = super::super::economic_value::RUIN;
+        assert!(classify_successors(false, None, "x").is_ok());
+        let err = classify_successors(true, None, "x").unwrap_err();
+        assert!(err.starts_with(ruin), "{err}");
+        let err = classify_successors(true, Some("Unknown: open".into()), "x").unwrap_err();
+        assert!(err.starts_with("Unknown") && !err.starts_with(ruin), "{err}");
+        assert_eq!(classify_successors(false, Some("Unknown: open".into()), "x").unwrap_err(), "Unknown: open");
+    }
 
 }
