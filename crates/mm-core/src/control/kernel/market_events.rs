@@ -1615,6 +1615,37 @@ impl ProductionLaw<'_> {
         let change = unit.mul(Interval::new(-Interval::from_integer(buy_atoms).upper,
             Interval::from_integer(sell_atoms).upper)?)?.sub(initial)?
             .add(Interval::new(-friction, friction)?)?;
+        // Final plan §6.2: a triggered isolated liquidation is a certified
+        // interval successor, not total ruin. The venue cancels the
+        // position's orders and closes it in full or in part between the
+        // bankruptcy price and the Mark, the clearance fee coming out of the
+        // isolated collateral; a deficit beyond that collateral is the
+        // insurance fund's. The liquidated position's loss, its remainder
+        // after a partial liquidation included, is therefore at most its
+        // isolated equity at X, E_X = basis + q·X. Fills of commitments
+        // still outstanding are bounded by the same envelope taken flat
+        // (q = 0). No liquidation price law is assumed: the lower end
+        // tightens, the rest of the envelope is unchanged.
+        let change = if core.liquidation(contract).unwrap_or(false) {
+            let [_, basis_high] = core.isolated_basis.ok_or("Unknown: liquidation without an isolated basis")?;
+            let equity = Interval::from_integer(basis_high).div_positive(money)?.add(initial)?.upper.max(0.0);
+            let mut flat = *state;
+            flat.core.inventory = 0;
+            flat.core.isolated_basis = None;
+            let remaining = self.committed_boundary(&flat, release, work)?
+                .and_then(|certificate| certificate.support)
+                .map(|support| support.lower);
+            match remaining {
+                Some(remaining) => {
+                    let floor = Interval::point(remaining).sub(Interval::point(equity))?.lower;
+                    if floor > change.upper {
+                        return Err("Unknown: liquidation floor exceeds its envelope".into());
+                    }
+                    Interval::new(change.lower.max(floor), change.upper)?
+                }
+                None => change,
+            }
+        } else { change };
         let support = change.hull(Interval::point(0.0));
         let capital = if opening == 0 {
             0.0

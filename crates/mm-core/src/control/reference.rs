@@ -281,7 +281,7 @@ impl AbsorptionLegality {
 /// and is no forced close: the cancel-and-reduce bridge remains the
 /// release's continuation (`ReleaseInputs::bridge_ns`). It is a declared
 /// executable reference, not the optimal inventory continuation.
-fn absorbing_reaction(observed: &Observable, tick_atoms: i64, legality: &AbsorptionLegality) -> Result<Option<Vec<RelativeCommand>>> {
+pub(crate) fn absorbing_reaction(observed: &Observable, tick_atoms: i64, legality: &AbsorptionLegality) -> Result<Option<Vec<RelativeCommand>>> {
     let Some((side, lots)) = absorbing_side(observed) else { return Ok(None) };
     if observed.orders[side].is_some() || observed.in_flight[side].is_some()
         || observed.waiting[side].is_some() || observed.reducing
