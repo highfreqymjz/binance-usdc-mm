@@ -174,8 +174,9 @@ impl RewardMoments {
 pub(crate) struct BoundaryCertificate {
     /// E[C] and E[C²] of the remaining cumulative cash (A6).
     pub moments: RewardMoments,
-    /// Deterministic remaining path cash support (A5), if proved.
-    pub support: Option<Interval>,
+    /// Remaining path cash range (A5), if proved: a lower bound, and an
+    /// upper bound when one is proved.
+    pub support: Option<CashSupport>,
     /// Start wealth funding every remaining opening reaction (A5), if proved.
     pub required_wealth: Option<f64>,
 }
@@ -190,7 +191,7 @@ impl BoundaryCertificate {
         if let Some(support) = self.support {
             support.validate()?;
             if !self.moments.mean.lower.is_finite() || support.lower > self.moments.mean.upper
-                || support.upper < self.moments.mean.lower
+                || support.upper.is_some_and(|upper| upper < self.moments.mean.lower)
             {
                 return Err("boundary certificate mean outside its support".into());
             }
@@ -779,22 +780,143 @@ fn components(
     Ok((component, members, starts))
 }
 
-/// Certify each row's cumulative cash support from terminal cash and the
-/// marked edges, or leave it uncertified (None). A component with an
-/// internal mark of nonzero cash carries a signed reward cycle: under the
-/// unbounded Poisson event count its paths escape every finite support,
-/// so it and every row reaching it stay None. A row whose terminal is
-/// None (no certified continuation) does the same. Elsewhere, members of
-/// one component reach each other at zero cash and share the exact hull
-/// of their terminals and of their outgoing marks' supports shifted by
-/// the target's certified support; continuous flow adds at most H·flow.
-/// One pass in reverse topological order: O(rows + edges).
+/// A row's certified cumulative cash range: an exact lower bound, and an
+/// upper bound when one is certified. The log value needs only the lower
+/// bound (a positive terminal wealth floor); the upper bound tightens the
+/// log remainder, certifies ruin and bounds the time slope.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CashSupport {
+    pub lower: f64,
+    pub upper: Option<f64>,
+}
+
+impl CashSupport {
+    pub(crate) fn two_sided(range: Interval) -> Result<Self> {
+        range.validate()?;
+        Ok(Self { lower: range.lower, upper: Some(range.upper) })
+    }
+
+    pub(crate) fn validate(self) -> Result<()> {
+        if !self.lower.is_finite() || self.upper.is_some_and(|upper| !upper.is_finite() || upper < self.lower) {
+            return Err("invalid cash support".into());
+        }
+        Ok(())
+    }
+
+    /// The two-sided range, when the upper bound is certified.
+    pub(crate) fn interval(self) -> Option<Interval> {
+        self.upper.map(|upper| Interval { lower: self.lower, upper })
+    }
+
+    /// Shift by a cash interval, rounding outwards.
+    pub(crate) fn add(self, cash: Interval) -> Result<Self> {
+        self.validate()?;
+        let lower = Interval::point(self.lower).add(Interval::point(cash.lower))?.lower;
+        let upper = self
+            .upper
+            .map(|upper| Interval::point(upper).add(Interval::point(cash.upper)).map(|sum| sum.upper))
+            .transpose()?;
+        Ok(Self { lower, upper })
+    }
+
+    pub(crate) fn hull(self, other: Self) -> Self {
+        Self {
+            lower: self.lower.min(other.lower),
+            upper: self.upper.zip(other.upper).map(|(a, b)| a.max(b)),
+        }
+    }
+
+    /// Include zero cash (the path that stops at once).
+    pub(crate) fn with_zero(self) -> Self {
+        Self { lower: self.lower.min(0.0), upper: self.upper.map(|upper| upper.max(0.0)) }
+    }
+}
+
+/// An exact state potential on one strongly connected component: φ with
+/// d_ij = φ(j) − φ(i) for every internal edge, so the cash accumulated
+/// on any path inside the component telescopes to φ(end) − φ(start)
+/// however often it cycles. It exists only when every internal edge has
+/// one deterministic cash change (a point support) and the changes are
+/// consistent around every cycle; each φ is computed by exact binary64
+/// sums (a sum with a rounding residual is not certified, so the
+/// telescoping identity holds exactly). Spanning search plus one check
+/// per internal edge: O(members + internal edges). Writes φ for the
+/// members into `phi` and returns whether the potential exists.
+fn potential(
+    rows: &[RewardRow],
+    component: &[usize],
+    id: usize,
+    members: &[usize],
+    phi: &mut [Option<f64>],
+    queue: &mut Vec<usize>,
+    work: &mut dyn crate::control::inventory::SolverWork,
+) -> Result<bool> {
+    let Some(&root) = members.first() else {
+        return Err("empty strongly connected component".into());
+    };
+    phi[root] = Some(0.0);
+    queue.clear();
+    queue.push(root);
+    let mut head = 0;
+    while let Some(&row) = queue.get(head) {
+        head += 1;
+        work.charge(rows[row].marks.len().saturating_add(1))?;
+        let here = phi[row].ok_or("potential search reached an unlabelled row")?;
+        for edge in &rows[row].marks {
+            if component[edge.target] != id {
+                continue;
+            }
+            if edge.support.lower != edge.support.upper {
+                return Ok(false);
+            }
+            let sum = Interval::point(here).add(Interval::point(edge.support.lower))?;
+            if sum.lower != sum.upper {
+                return Ok(false);
+            }
+            match phi[edge.target] {
+                None => {
+                    phi[edge.target] = Some(sum.lower);
+                    queue.push(edge.target);
+                }
+                Some(there) if there == sum.lower => {}
+                Some(_) => return Ok(false),
+            }
+        }
+    }
+    if queue.len() != members.len() {
+        return Err("strongly connected component is not connected".into());
+    }
+    Ok(true)
+}
+
+/// Certify each row's cumulative cash range from its terminal range and
+/// the marked edges, side by side, in one pass in reverse topological
+/// order over the strongly connected components: O(rows + edges).
+///
+/// Inside a component a path may cycle an unbounded number of times
+/// (the Poisson event count is unbounded), so its cash is bounded only
+/// when the cycles cannot drift:
+/// - with an exact potential φ (`potential`), the cash from member i to
+///   member k is exactly φ(k) − φ(i), so row i's range is
+///   −φ(i) + hull_k(φ(k) + terminal(k), φ(k) + d_e + after(e)) over k's
+///   terminal and k's edges e leaving the component. This covers
+///   inventory marks that move back and forth and cancel.
+/// - otherwise, a side is still certified when every internal change is
+///   one-signed toward it (all d.lower ≥ 0 bounds the lower side by the
+///   members' terminals and exits; all d.upper ≤ 0 the upper side), and
+///   the members share that bound.
+/// - a genuinely drifting cycle on a side leaves that side uncertified,
+///   and so does every row reaching it; real ruin from a losing cycle is
+///   the capital policy's (A5) to bound, never assumed away here.
+/// A row without a certified lower side is None. Continuous flow adds
+/// H·[min flow, max flow].
 pub(crate) fn cash_support(
     generator: &crate::control::kernel::generator::JointRows,
-    terminal_cash: &[Option<Interval>],
+    terminal_cash: &[Option<CashSupport>],
     seconds: f64,
     work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<Vec<Option<Interval>>> {
+) -> Result<Vec<Option<CashSupport>>> {
     use crate::control::inventory::reserve_solver_items;
     let rows = generator.reward_rows()?;
     if rows.len() != terminal_cash.len() || !seconds.is_finite() || seconds < 0.0 {
@@ -812,52 +934,94 @@ pub(crate) fn cash_support(
         })?
         .scale(seconds)?;
     let (component, members, starts) = components(rows, work)?;
-    reserve_solver_items::<Option<Interval>>(work, starts.len().saturating_add(rows.len()))?;
-    let mut shared: Vec<Option<Interval>> = Vec::with_capacity(starts.len() - 1);
+    let n = rows.len();
+    // Shared (component) bounds per side, potentials, and the search queue.
+    reserve_solver_items::<Option<f64>>(work, starts.len().saturating_mul(2).saturating_add(n.saturating_mul(2)))?;
+    reserve_solver_items::<usize>(work, n)?;
+    let mut lower: Vec<Option<f64>> = Vec::with_capacity(starts.len() - 1);
+    let mut upper: Vec<Option<f64>> = Vec::with_capacity(starts.len() - 1);
+    let mut phi: Vec<Option<f64>> = vec![None; n];
+    let mut exact = vec![false; starts.len() - 1];
+    let mut queue = Vec::with_capacity(n);
     for (id, span) in starts.windows(2).enumerate() {
-        let mut range: Option<Interval> = None;
-        let mut certified = true;
-        'members: for &row in &members[span[0]..span[1]] {
+        let group = &members[span[0]..span[1]];
+        let has_potential = potential(rows, &component, id, group, &mut phi, &mut queue, work)?;
+        exact[id] = has_potential;
+        // Each side in the potential frame (φ = 0 when one-signed).
+        let mut low: Option<f64> = Some(f64::INFINITY);
+        let mut high: Option<f64> = Some(f64::NEG_INFINITY);
+        for &row in group {
             work.charge(rows[row].marks.len().saturating_add(1))?;
+            let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { 0.0 };
             let Some(cash) = terminal_cash[row] else {
-                certified = false;
+                low = None;
+                high = None;
                 break;
             };
-            range = Some(range.map_or(cash, |held| held.hull(cash)));
+            let shifted = cash.add(Interval::point(shift))?;
+            low = low.map(|held| held.min(shifted.lower));
+            high = high.zip(shifted.upper).map(|(held, value)| held.max(value));
             for edge in &rows[row].marks {
-                if component[edge.target] == id {
-                    if edge.support != zero {
-                        certified = false;
-                        break 'members;
+                let target = component[edge.target];
+                if target == id {
+                    if !has_potential {
+                        if edge.support.lower < 0.0 {
+                            low = None;
+                        }
+                        if edge.support.upper > 0.0 {
+                            high = None;
+                        }
                     }
                     continue;
                 }
-                let Some(after) = shared[component[edge.target]] else {
-                    certified = false;
-                    break 'members;
-                };
-                let reached = edge.support.add(after)?;
-                range = Some(range.map_or(reached, |held| held.hull(reached)));
+                let reached_low = lower[target]
+                    .map(|after| Interval::point(after).add(edge.support).and_then(|sum| sum.add(Interval::point(shift))))
+                    .transpose()?;
+                let reached_high = upper[target]
+                    .map(|after| Interval::point(after).add(edge.support).and_then(|sum| sum.add(Interval::point(shift))))
+                    .transpose()?;
+                low = low.zip(reached_low).map(|(held, value)| held.min(value.lower));
+                high = high.zip(reached_high).map(|(held, value)| held.max(value.upper));
             }
         }
-        shared.push(if certified { range } else { None });
+        lower.push(low);
+        upper.push(high);
     }
-    (0..rows.len())
-        .map(|row| shared[component[row]].map(|cash| cash.add(flow)).transpose())
+    (0..n)
+        .map(|row| {
+            let id = component[row];
+            let Some(low) = lower[id] else { return Ok(None) };
+            let shift = if exact[id] { phi[row].ok_or("unlabelled member")? } else { 0.0 };
+            let back = Interval::point(0.0).sub(Interval::point(shift))?;
+            let low = Interval::point(low).add(back)?.add(Interval::point(flow.lower))?.lower;
+            let high = upper[id]
+                .map(|high| Interval::point(high).add(back)?.add(Interval::point(flow.upper)).map(|sum| sum.upper))
+                .transpose()?;
+            let support = CashSupport { lower: low, upper: high };
+            support.validate()?;
+            Ok(Some(support))
+        })
         .collect()
 }
 
 /// Per row, a start wealth that funds every opening reaction on every
 /// supported path and meets the requirement at the next calendar
-/// boundary, or None. A component with an internal mark that can release
-/// cash (−d.lower > 0) repeats an outflow an unbounded number of times:
-/// no finite wealth funds it, so it and every row reaching it stay None,
-/// as does a row whose boundary requirement is None. Elsewhere every
-/// internal mark only gains: the members share the maximum over their
-/// boundaries, their marks' opening requirements and their outgoing
-/// marks' target requirements plus release. Internal releases are ≤ 0,
-/// so this shared value is sufficient for each member (a member reaching
-/// the maximum only through a gain needs at most that). O(rows + edges).
+/// boundary, or None. One pass in reverse topological order over the
+/// strongly connected components: O(rows + edges). A member k's local
+/// requirement is the maximum of its boundary, its marks' opening
+/// requirements, and its edges e leaving the component, after(e) +
+/// release(e).
+/// - with an exact potential φ, wealth at member k reached from member i
+///   is w + φ(k) − φ(i) however the path cycles, so row i needs
+///   φ(i) + max_k(local(k) − φ(k)) (at least 0).
+/// - otherwise, when every internal mark only gains (release ≤ 0), the
+///   members share the maximum of their local requirements, which is
+///   sufficient for each (a member reaching it only through a gain needs
+///   at most that).
+/// - a cycle that can release cash without a potential repeats an
+///   outflow an unbounded number of times: no finite wealth funds it,
+///   so it and every row reaching it stay None, as does a row whose
+///   boundary requirement is None.
 pub(crate) fn required_start_wealth(
     generator: &crate::control::kernel::generator::JointRows,
     boundary: &[Option<f64>],
@@ -883,24 +1047,33 @@ pub(crate) fn required_start_wealth(
     }
     let outflow = Interval::point(maximum_outflow).scale(seconds)?;
     let (component, members, starts) = components(rows, work)?;
-    reserve_solver_items::<Option<f64>>(work, starts.len().saturating_add(rows.len()))?;
+    let n = rows.len();
+    reserve_solver_items::<Option<f64>>(work, starts.len().saturating_add(n.saturating_mul(2)))?;
+    reserve_solver_items::<usize>(work, n)?;
     let mut shared: Vec<Option<f64>> = Vec::with_capacity(starts.len() - 1);
+    let mut phi: Vec<Option<f64>> = vec![None; n];
+    let mut exact = vec![false; starts.len() - 1];
+    let mut queue = Vec::with_capacity(n);
     for (id, span) in starts.windows(2).enumerate() {
-        let mut floor = 0.0_f64;
+        let group = &members[span[0]..span[1]];
+        let has_potential = potential(rows, &component, id, group, &mut phi, &mut queue, work)?;
+        exact[id] = has_potential;
+        // max_k(local(k) − φ(k)), φ = 0 without a potential.
+        let mut floor = f64::NEG_INFINITY;
         let mut certified = true;
-        'members: for &row in &members[span[0]..span[1]] {
+        'members: for &row in group {
             work.charge(rows[row].marks.len().saturating_add(1))?;
             let Some(own) = boundary[row] else {
                 certified = false;
                 break;
             };
-            floor = floor.max(own);
+            let mut local = own;
             for edge in &rows[row].marks {
                 if let Some(capital) = edge.capital {
-                    floor = floor.max(capital);
+                    local = local.max(capital);
                 }
                 if component[edge.target] == id {
-                    if edge.release > 0.0 {
+                    if !has_potential && edge.release > 0.0 {
                         certified = false;
                         break 'members;
                     }
@@ -910,15 +1083,22 @@ pub(crate) fn required_start_wealth(
                     certified = false;
                     break 'members;
                 };
-                floor = floor.max(Interval::point(after).add(Interval::point(edge.release))?.upper);
+                local = local.max(Interval::point(after).add(Interval::point(edge.release))?.upper);
             }
+            let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { 0.0 };
+            floor = floor.max(Interval::point(local).sub(Interval::point(shift))?.upper);
         }
         shared.push(certified.then_some(floor));
     }
-    (0..rows.len())
+    (0..n)
         .map(|row| {
-            shared[component[row]]
-                .map(|floor| Ok(Interval::point(floor).add(outflow)?.upper))
+            let id = component[row];
+            shared[id]
+                .map(|floor| {
+                    let shift = if exact[id] { phi[row].ok_or("unlabelled member")? } else { 0.0 };
+                    let own = Interval::point(floor).add(Interval::point(shift))?.upper.max(0.0);
+                    Ok(Interval::point(own).add(outflow)?.upper)
+                })
                 .transpose()
         })
         .collect()
@@ -1009,15 +1189,65 @@ mod tests {
             (4, 5, 1.0, p(0.0)), (5, 4, 2.0, p(0.0)), (5, 1, 1.0, p(4.0)),
             (6, 7, 1.0, p(1.0)),
         ]);
-        let terminal = [Some(p(0.0)), Some(p(1.0)), Some(p(0.0)), Some(p(0.0)), Some(p(-1.0)), Some(p(2.0)), Some(p(0.0)), None];
+        let c = |lower: f64, upper: f64| Some(CashSupport { lower, upper: Some(upper) });
+        let terminal = [c(0.0, 0.0), c(1.0, 1.0), c(0.0, 0.0), c(0.0, 0.0), c(-1.0, -1.0), c(2.0, 2.0), c(0.0, 0.0), None];
         let support = cash_support(&rows, &terminal, 1.0, &mut work()).unwrap();
-        assert_eq!(support[0], Some(Interval::new(-1.0, 4.0).unwrap()));
-        assert_eq!(support[1], Some(p(1.0)));
+        assert_eq!(support[0], c(-1.0, 4.0));
+        assert_eq!(support[1], c(1.0, 1.0));
         assert_eq!((support[2], support[3]), (None, None));
         // Hull of terminals −1, 2 and 4 + support(1) = 5.
-        assert_eq!(support[4], Some(Interval::new(-1.0, 5.0).unwrap()));
+        assert_eq!(support[4], c(-1.0, 5.0));
         assert_eq!(support[5], support[4]);
         assert_eq!((support[6], support[7]), (None, None));
+    }
+
+    /// A cycle whose cash changes cancel (+2 out, −2 back: an inventory
+    /// mark moving back and forth) has the exact potential φ = (0, 2):
+    /// any number of round trips telescopes, so each row's range is
+    /// −φ(i) + hull_k(φ(k) + terminal(k), φ(k) + d_e + after(e)). Row 0:
+    /// terminal 0, row 1's terminal 1 at +2, exit 0.5 + 3 at +2 → [0, 5.5];
+    /// row 1 is the same shifted by −2. Without a potential, a cycle that
+    /// only gains certifies its lower side alone, and one that loses its
+    /// upper side alone (so no published floor).
+    #[test]
+    fn cancelling_cycles_are_certified_by_a_potential() {
+        let p = Interval::point;
+        let c = |lower: f64, upper: f64| Some(CashSupport { lower, upper: Some(upper) });
+        let rows = marked(7, &[
+            (0, 1, 1.0, p(2.0)), (1, 0, 3.0, p(-2.0)), (1, 2, 1.0, p(0.5)),
+            (3, 4, 1.0, p(1.0)), (4, 3, 1.0, p(0.25)),
+            (5, 6, 1.0, p(-1.0)), (6, 5, 1.0, p(-0.5)),
+        ]);
+        let terminal = [c(0.0, 0.0), c(1.0, 1.0), c(3.0, 3.0), c(0.0, 0.0), c(-1.0, 2.0), c(0.0, 0.0), c(4.0, 4.0)];
+        let support = cash_support(&rows, &terminal, 0.0, &mut work()).unwrap();
+        assert_eq!(support[0], c(0.0, 5.5));
+        assert_eq!(support[1], c(-2.0, 3.5));
+        assert_eq!(support[2], c(3.0, 3.0));
+        // Gain-only cycle: the members' lowest terminal or exit, no ceiling.
+        assert_eq!(support[3], Some(CashSupport { lower: -1.0, upper: None }));
+        assert_eq!(support[4], support[3]);
+        // Losing cycle: no floor, so not certified at all.
+        assert_eq!((support[5], support[6]), (None, None));
+        // An inconsistent cycle (+2 then −1) has no potential and drifts.
+        let drift = marked(2, &[(0, 1, 1.0, p(2.0)), (1, 0, 1.0, p(-1.0))]);
+        let support = cash_support(&drift, &[c(0.0, 0.0), c(0.0, 0.0)], 0.0, &mut work()).unwrap();
+        assert_eq!(support, vec![None, None]);
+    }
+
+    /// With the potential φ = (0, −3) a releasing round trip (−3 out, +3
+    /// back) is funded by a finite wealth: row i needs
+    /// φ(i) + max_k(local(k) − φ(k)) = max(2 − 0, 1 + 3) − φ(i), i.e. 4 at
+    /// row 0 and 1 at row 1. Without the potential no finite wealth funds
+    /// a repeated release.
+    #[test]
+    fn releasing_round_trips_are_funded_through_the_potential() {
+        let p = Interval::point;
+        let rows = marked(2, &[(0, 1, 1.0, p(-3.0)), (1, 0, 1.0, p(3.0))]);
+        let floor = required_start_wealth(&rows, &[Some(2.0), Some(1.0)], 0.0, &mut work()).unwrap();
+        assert_eq!(floor, vec![Some(4.0), Some(1.0)]);
+        let drift = marked(2, &[(0, 1, 1.0, p(-3.0)), (1, 0, 1.0, p(2.0))]);
+        let floor = required_start_wealth(&drift, &[Some(2.0), Some(1.0)], 0.0, &mut work()).unwrap();
+        assert_eq!(floor, vec![None, None]);
     }
 
     /// A cycle that can release cash needs unbounded wealth (None, with the
@@ -1085,6 +1315,30 @@ mod tests {
         assert!(closed.contains(exact) && closed.upper <= open.upper);
         // No strictly positive floor: no value.
         assert!(moments.log_growth(wealth, -1.0, None).unwrap_err().starts_with("Unknown"));
+    }
+
+    /// Components cost exactly rows + edges of work (one Tarjan pass), and
+    /// the generator's retained heap counts every aggregated mark.
+    #[test]
+    fn components_are_linear_and_marks_are_counted() {
+        let p = Interval::point;
+        let rows = marked(5, &[(0, 1, 1.0, p(1.0)), (1, 0, 1.0, p(-1.0)), (1, 2, 1.0, p(0.0)), (3, 4, 1.0, p(2.0))]);
+        let rewards = rows.reward_rows().unwrap();
+        let edges: usize = rewards.iter().map(|row| row.marks.len()).sum();
+        let mut exact: usize = 5 + edges;
+        let (component, _, starts) = components(rewards, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+        assert_eq!(starts.len() - 1, 4);
+        assert_eq!(component[0], component[1]);
+        let mut short: usize = 5 + edges - 1;
+        assert!(components(rewards, &mut short).is_err());
+        let mut bare = rewards.to_vec();
+        for row in &mut bare {
+            row.marks = Vec::with_capacity(0);
+        }
+        let without = JointRows::from_csr(vec![0, 0, 0, 0, 0, 0], vec![], vec![], vec![p(0.0); 5]).unwrap().with_reward_rows(bare);
+        let marks_bytes = rewards.iter().map(|row| row.marks.capacity() * std::mem::size_of::<RewardEdge>()).sum::<usize>() as u64;
+        assert!(rows.heap_bytes() >= without.heap_bytes() + marks_bytes);
     }
 
 }
