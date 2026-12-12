@@ -18,7 +18,7 @@
 //! | `stage(cut, legal_plan) → (post_decision_belief, immediate_model_reward)` | `pipeline::StageCut::stage` → `pipeline::Staged { states, immediate, error }` | A0 |
 //! | `project(post_decision_belief, release) → sparse weights + applicability` | `kernel::generator::Representatives::project` → `Projection`; read by `publication::ReleasedReader::read` | A1 / A2 |
 //! | `build_rows(exposure_weighted_leaves, policy, model) → sparse L, reward b` | `kernel::generator::build_rows` → `JointRows` (CSR) | A1 |
-//! | `evaluate(L, b, calendar, terminal) → centered V + span_error + time-strip` | `value::evaluate(&Segment)` → `CenteredValues`; terminal `terminal::covered_closeout`, calendar `value::CalendarJump`; publication `publication::refine` → `ReleasedTable` | A2 / A5 |
+//! | `evaluate(L, rewards, calendar, terminal) → cumulative cash moments + log read + time-strip` | `value::reward_moments::uniformize_grid` (coupled first/second cash moments, Fox–Glynn uniformization) → `publication::ReleasedMoments`, read at each decision's wealth by `RewardMoments::log_growth`; calendar `RewardMoments::calendar_jump`; publication `publication::refine` → `ReleasedTable` | A2 / A5 |
 //! | `enumerate(legal_domain, coverage) → joint plans` | `reference::for_each_candidate`; every legal lots valued (canonical rows: no leaf-box quantity proof) | A3 |
 //! | `score(plan, cut, release) → advantage + numerical error + coverage` | `decide::decide` → `Selection` of `Valued { advantage, error }` (B = A − ε_num); funded rewards evaluated in log wealth units | A3 / A5 |
 //! | `freeze_prediction(exposure, release) → labels; mature(real_facts) → update` | `forecast::step_forecast` (through `engine::State::decision_fill_forecasts`); labels opened and matured by the Learner's `DecisionLabels::decision` (`exchange-connectors` `model_lifecycle/learner/private_calibration.rs`, fed each committed `DecisionRecord` with its decision cut) | A6 |
@@ -71,7 +71,7 @@ pub mod mark_risk;
 pub(crate) mod pipeline;
 pub(crate) mod publication;
 /// The release readings the run log and status read (A4).
-pub use publication::{EnclosureSource, EnclosureTerm, ProposalWeights, ReductionSummary, ReleasedRowValue};
+pub use publication::{EnclosureSource, EnclosureTerm, ProposalWeights, SolveSummary, ReleasedRowValue};
 pub(crate) mod reference;
 pub(crate) mod release;
 pub mod market;

@@ -5,7 +5,7 @@
 //! evaluator exists.
 use super::{
     interval::Interval,
-    kernel::{generator::{ModelState, WealthKey}, joint_fill::{CommandKind, State}},
+    kernel::{generator::ModelState, joint_fill::{CommandKind, State}},
 };
 
 use crate::{contracts::Contract, joint::control::Action};
@@ -32,7 +32,7 @@ fn has_opening_obligation(state: &State) -> bool {
 /// reward has already used the path's actual wealth. The unit coordinate
 /// here represents every positive wealth with an identical zero continuation.
 pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
-    if state.wealth.is_none() || !wealth_is_final(&state.core) {
+    if !wealth_is_final(&state.core) {
         return state;
     }
     let core = State {
@@ -57,24 +57,20 @@ pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
     ModelState {
         core,
         phase: [0; 2],
-        wealth: Some(WealthKey::UNIT),
         funding_cursor: state.funding_cursor,
     }
 }
 
-/// At the valuation cutoff, price the remaining position against an
-/// executable touch or sweep covering the full quantity. This marks the
-/// residual liability at that instant. Actual execution follows its clock.
-/// Returns the closeout's wealth change and its log-wealth utility.
-pub(super) fn covered_closeout(
+/// Net economic change from valuing the covered residual disposal at cutoff.
+/// Both wealth-coordinate and physical-state valuations use this pricing.
+pub(super) fn covered_closeout_cash(
     state: &ModelState, contract: &Contract, economics: &super::kernel::generator::RowEconomics<'_>,
     cutoff_ns: u64, sweep: Option<&super::model::DisposalDepthLaw>,
     work: &mut dyn super::inventory::SolverWork,
-) -> crate::Result<Option<(Interval, Interval)>> {
-    let Some(wealth) = state.wealth else { return Ok(None) };
+) -> crate::Result<Option<Interval>> {
     let core = &state.core;
     if wealth_is_final(core) {
-        return Ok(Some((Interval::point(0.0), Interval::point(0.0))));
+        return Ok(Some(Interval::point(0.0)));
     }
     if core.inventory == 0 || has_opening_obligation(core)
         || !contract.fee_schedule.as_ref().is_some_and(|fees| fees.usable_at(cutoff_ns / 1_000_000))
@@ -143,11 +139,7 @@ pub(super) fn covered_closeout(
         cost
     };
     let (change, _) = economics.pricing.taker_reduction(Some(x), side, lots, cost_ticks)?;
-    match super::reward::log_wealth_transition(wealth.interval(), change) {
-        Ok((_, utility)) => Ok(Some((change, utility))),
-        Err(reason) if reason.starts_with("Unknown") => Ok(None),
-        Err(reason) => Err(reason),
-    }
+    Ok(Some(change))
 }
 
 /// Covered canonical depth at a protective decision, on the reducing side.
@@ -438,7 +430,11 @@ mod disposal_rule_tests {
         // without one, Unknown; so is a BBO off the tick grid.
         assert!(fill(1, 3, 100, Some([101, 103]), touch).unwrap_err().to_string().starts_with("Unknown"));
         assert!(fill(1, 3, 100, Some([100, 102]), [None, Some(5)]).unwrap_err().to_string().starts_with("Unknown"));
-        assert!(touch_limit_fill(1, 3, 100, Some([100, 102]), touch, 2, &no_law, work).unwrap_err().to_string().starts_with("Unknown"));
+        // Tick 2: a best at 101 atoms is off the grid.
+        assert!(touch_limit_fill(1, 3, 50, Some([101, 103]), touch, 2, &no_law, work).unwrap_err().to_string().starts_with("Unknown"));
+        // On the grid of tick 2, a sell limit of 51 ticks (102 atoms) lies
+        // above the 100-atom bid: nothing fills, all 3 lots expire.
+        assert_eq!(one(touch_limit_fill(1, 3, 51, Some([100, 102]), touch, 2, &no_law, work)), point(0, 3, 0.0));
         assert!(touch_limit_fill(1, 3, 100, None, touch, 1, &no_law, work).is_err());
     }
 
@@ -479,7 +475,9 @@ mod disposal_rule_tests {
     /// taker fee on 2.00 USDC of notional (0.002, rounded to the cent).
     #[test]
     fn the_touch_reduction_pays_the_taker_fee() {
-        let contract = test_contract();
+        // Prices in cents (price_decimals 2): X = 101 atoms is 1.01 USDC.
+        let mut contract = test_contract();
+        contract.limits.units.price_decimals = 2;
         let pricing = EventPricing {
             contract: &contract,
             maker_fee: MakerFee::new(&contract, 1_000_000).unwrap(),

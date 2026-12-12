@@ -114,7 +114,7 @@ pub struct Status {
     /// The reduction readings of the installed control snapshot's value
     /// release (final design §5.0; #408 measurement): taken once per
     /// installed snapshot, by its identity.
-    pub release_reduction: Option<mm_core::control::ReductionSummary>,
+    pub release_solve: Option<mm_core::control::SolveSummary>,
     /// How the installed release weighed its reference proposals (#752):
     /// bands, bands that fell back to the conditional point law, largest
     /// occupancy error (seconds × probability). None: not computed.
@@ -231,7 +231,7 @@ pub struct Lifecycle {
     adapter_binding: String,
     learning: Option<host::Host>,
     observed_ns: u64,
-    /// The installed control snapshot `status.release_reduction` was read from.
+    /// The installed control snapshot `status.release_solve` was read from.
     reduction_of: Option<String>,
     /// The control solve totals last recorded in the run log (completed and
     /// stopped units, their wall and CPU time): each newer pass is recorded
@@ -384,7 +384,7 @@ impl Lifecycle {
                 installation_cut_refusals: 0,
                 installation_history_refusals: 0,
                 timings: Timings::default(),
-                release_reduction: None,
+                release_solve: None,
                 release_proposal_weights: None,
                 queue_filter_states_binding: 0,
                 queue_filter_ns_per_entry: None,
@@ -1079,7 +1079,7 @@ impl Lifecycle {
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
         if installed != self.reduction_of {
             let table = state.control.as_ref().and_then(|control| control.active_continuation().released.as_ref());
-            self.status.release_reduction = table.map(|table| table.reduction_summary());
+            self.status.release_solve = table.map(|table| table.solve_summary());
             self.status.release_proposal_weights = table.and_then(|table| table.proposal_weights().copied());
             self.status.release_enclosure = table.map(|table| table.enclosure_sources()).unwrap_or_default();
             self.reduction_of = installed;

@@ -1936,9 +1936,9 @@ impl OperatingMetrics {
             "decision_sequence": decision.map(|record| record.sequence),
             // The installed release's reduction readings (§5.0): its
             // refusals by name, rows, nonzeros, structural bound and work.
-            "release_reduction": state.control.as_ref()
+            "release_solve": state.control.as_ref()
                 .and_then(|control| control.active_continuation().released.as_ref())
-                .map(|table| table.reduction_summary()),
+                .map(|table| table.solve_summary()),
             // How that release weighed its reference proposals (#752).
             // Its largest enclosure reward term over the pieces, and the
             // disposal's (A5 diagnostic; the full list is in the status).
