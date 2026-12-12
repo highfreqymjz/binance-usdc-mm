@@ -1966,72 +1966,30 @@ impl ErrorBudget {
     }
 }
 
-/// Final plan §4.4: the ordinary band's end H. `inputs.bridge_ns` is the
-/// release's applicability bound (Funding, clock proof, fee schedule, T),
-/// not the economic horizon. Every H in (now, bridge] gives a valid lower
-/// bound on the optimal value (the finite-commitment reference to H, then
-/// the absorbing continuation to T, then the disposal), so the release
-/// keeps the H whose exposure-weighted certified lower value is largest.
-/// It builds at the bound first, then halves H while the work left covers
-/// another build of the measured cost and the shorter horizon still
-/// improves the bound; it stops at the first candidate that is not
-/// certified, costs more than is left, or does not improve.
+/// The ordinary band's end H (final design "参考策略、局部生命周期与库存续值").
+/// `inputs.bridge_ns` is the release's applicability bound (Funding, clock
+/// proof, fee schedule, T), not the economic horizon. Every H in
+/// (now, bridge] is a valid declared continuation (the finite-commitment
+/// reference to H, the absorbing continuation to T, the disposal to T_g).
+///
+/// The generator is shared: the ordinary rows are built once, at the bound,
+/// and every candidate H reads the same rows. Rows are transitions of
+/// physical states, independent of the horizon; their boundary
+/// certificates are taken over the whole remaining time to T_g; a shorter
+/// band only reaches a subset of what the longer one reached. Only the
+/// part that depends on H is recomputed per candidate: the switch at H,
+/// the continuation from H, and the moment propagation over [now, H).
+///
+/// Selection is by the resolution of action differences, not by the level
+/// of the value: a decision's ε (`value::action_difference_error`) is
+/// ‖w_a − w_0‖₁·E/2 + other, with E the node span error plus the piece's
+/// reward enclosure, common to every row read. The release keeps the H with
+/// the smallest E over the start node, all exposure rows available; on a
+/// tie the longer H is kept. It halves H while the work left covers the
+/// measured cost of one more candidate (the shared rows excluded), and
+/// stops at the first candidate that is not certified, does not fit, or
+/// does not resolve better.
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
-    let before = work.remaining();
-    let mut best = build_at(inputs, work)?;
-    let Some(mut best_score) = exposure_lower_value(&best) else { return Ok(best) };
-    let mut spent = before.saturating_sub(work.remaining());
-    let mut horizon = inputs.bridge_ns - inputs.now_ns;
-    loop {
-        horizon /= 2;
-        if horizon == 0 || work.remaining() <= spent
-            || work.time_left().is_some_and(|left| left.is_zero())
-        {
-            break;
-        }
-        let candidate_inputs = ReleaseInputs {
-            bridge_ns: inputs.now_ns + horizon, reference: inputs.reference.clone(), ..*inputs
-        };
-        let start = work.remaining();
-        let refused = work.refusals();
-        let candidate = match build_at(&candidate_inputs, work) {
-            Ok(candidate) => candidate,
-            Err(reason) if reason.starts_with("Unknown:") || work.refused_since(refused) => {
-                if work.refused_since(refused) { work.recovered(); }
-                break;
-            }
-            Err(reason) => return Err(reason),
-        };
-        spent = start.saturating_sub(work.remaining());
-        match exposure_lower_value(&candidate) {
-            Some(score) if score > best_score => {
-                best = candidate;
-                best_score = score;
-            }
-            _ => break,
-        }
-    }
-    Ok(best)
-}
-
-/// Σ_i w_i (V_i − E_i) over the exposure rows at the release's start: the
-/// certified lower value of the decisions it serves; None when an exposure
-/// row is not available.
-fn exposure_lower_value(value: &PublishedValue) -> Option<f64> {
-    let piece = value.pieces.last()?;
-    let node = piece.values.nodes.last()?;
-    let mut total = 0.0;
-    for (row, representative) in value.representatives.nodes.iter().enumerate() {
-        if representative.exposure <= 0.0 { continue; }
-        if !*piece.values.available.get(row)? { return None; }
-        let lower = node.values.get(row)? - node.span_error - piece.enclosure;
-        if !lower.is_finite() { return None; }
-        total += representative.exposure * lower;
-    }
-    Some(total)
-}
-
-fn build_at(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
     let budget = ErrorBudget::even(inputs.budget);
     budget.validate()?;
     if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns
@@ -2041,37 +1999,112 @@ fn build_at(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<Pub
     {
         return Err("invalid release inputs".into());
     }
-    let tick = inputs.economics.tick_atoms;
-    // Budget shares: disposal ¼, ordinary tails ¼, interpolation ½.
-    let ErrorBudget { disposal: disposal_budget, tail: tail_budget, interpolation: interpolation_budget } = budget;
-    // Cumulative reward moments (maintainer 12-11): the rows are physical
-    // states; wealth enters only when a read converts the published cash
-    // moments to log utility at its own wealth.
+    // Cumulative reward moments: the rows are physical states; wealth
+    // enters only when a read converts the published cash moments to log
+    // utility at its own wealth.
     reference_wealth(inputs)?;
-    let mut representatives = Representatives::default();
-    for (state, weight) in inputs.exposure {
-        representatives.add_exposure(*state, *weight, work)?;
+    let shared = SharedOrdinary::build(inputs, work)?;
+    let start = work.remaining();
+    let mut best = shared.finish(inputs, inputs.bridge_ns, budget, work)?;
+    let Some(mut best_error) = exposure_resolution(&best) else { return Ok(best) };
+    let mut spent = start.saturating_sub(work.remaining());
+    let mut horizon = inputs.bridge_ns - inputs.now_ns;
+    loop {
+        horizon /= 2;
+        if horizon == 0 || work.remaining() <= spent
+            || work.time_left().is_some_and(|left| left.is_zero())
+        {
+            break;
+        }
+        let start = work.remaining();
+        let refused = work.refusals();
+        let candidate = match shared.finish(inputs, inputs.now_ns + horizon, budget, work) {
+            Ok(candidate) => candidate,
+            Err(reason) if reason.starts_with("Unknown:") || work.refused_since(refused) => {
+                if work.refused_since(refused) { work.recovered(); }
+                break;
+            }
+            Err(reason) => return Err(reason),
+        };
+        spent = start.saturating_sub(work.remaining());
+        match exposure_resolution(&candidate) {
+            Some(error) if error < best_error => {
+                best = candidate;
+                best_error = error;
+            }
+            _ => break,
+        }
     }
-    let mut reference = inputs.reference.clone();
-    reference.tick_atoms = tick;
-    reference.absorption = Some(super::reference::AbsorptionLegality::of(inputs.contract));
-    let mut rows = band_rows(inputs, &mut representatives, &[&reference], work)?;
-    let band = Band {
-        start_ns: inputs.now_ns, end_ns: inputs.bridge_ns, policy: reference,
-        rows: rows.pop().ok_or("missing ordinary generator")?,
-    };
-    let disposal = disposal(inputs, &representatives, disposal_budget, work)?;
-    let evaluated = ordinary_values(inputs, representatives, vec![band], &disposal,
-        tail_budget, interpolation_budget, work)?;
-    Ok(PublishedValue {
-        representatives: evaluated.representatives,
-        bands: evaluated.bands,
-        pieces: evaluated.pieces,
-        operating_end_ns: inputs.operating_end_ns,
-        bridge_ns: inputs.bridge_ns,
-        disposal_reward: Some(disposal.reward),
-        exposure_ended: inputs.exposure_ended.map(str::to_owned),
-    })
+    Ok(best)
+}
+
+/// The value error E every decision at the release's start reads (node span
+/// error plus the piece's reward enclosure), when every exposure row is
+/// available there; None otherwise.
+fn exposure_resolution(value: &PublishedValue) -> Option<f64> {
+    let piece = value.pieces.last()?;
+    let node = piece.values.nodes.last()?;
+    for (row, representative) in value.representatives.nodes.iter().enumerate() {
+        if representative.exposure <= 0.0 { continue; }
+        if !*piece.values.available.get(row)? { return None; }
+        if !node.values.get(row)?.is_finite() { return None; }
+    }
+    let error = node.span_error + piece.enclosure;
+    error.is_finite().then_some(error)
+}
+
+/// The ordinary generator shared by every candidate H: the representation
+/// and the finite-commitment reference's rows, built once at the bound.
+struct SharedOrdinary {
+    representatives: Representatives,
+    reference: ReferencePolicy,
+    rows: JointRows,
+}
+
+impl SharedOrdinary {
+    fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<Self> {
+        let mut representatives = Representatives::default();
+        for (state, weight) in inputs.exposure {
+            representatives.add_exposure(*state, *weight, work)?;
+        }
+        let mut reference = inputs.reference.clone();
+        reference.tick_atoms = inputs.economics.tick_atoms;
+        reference.absorption = Some(super::reference::AbsorptionLegality::of(inputs.contract));
+        let mut rows = band_rows(inputs, &mut representatives, &[&reference], work)?;
+        let rows = rows.pop().ok_or("missing ordinary generator")?;
+        Ok(Self { representatives, reference, rows })
+    }
+
+    /// The release with the ordinary band ending at `bridge_ns`, on copies
+    /// of the shared rows (their memory reserved): the switch at H, the
+    /// absorbing continuation and the disposal from H, and the moments.
+    fn finish(
+        &self, inputs: &ReleaseInputs<'_>, bridge_ns: u64, budget: ErrorBudget, work: &mut dyn SolverWork,
+    ) -> Result<PublishedValue> {
+        if !(inputs.now_ns < bridge_ns && bridge_ns <= inputs.bridge_ns) {
+            return Err("candidate H outside the release's applicability".into());
+        }
+        let candidate = ReleaseInputs { bridge_ns, reference: self.reference.clone(), ..*inputs };
+        let ErrorBudget { disposal: disposal_budget, tail: tail_budget, interpolation: interpolation_budget } = budget;
+        work.reserve(usize::try_from(self.representatives.heap_bytes().saturating_add(self.rows.heap_bytes()))
+            .unwrap_or(usize::MAX))?;
+        let representatives = self.representatives.clone();
+        let band = Band {
+            start_ns: candidate.now_ns, end_ns: bridge_ns, policy: self.reference.clone(), rows: self.rows.clone(),
+        };
+        let disposal = disposal(&candidate, &representatives, disposal_budget, work)?;
+        let evaluated = ordinary_values(&candidate, representatives, vec![band], &disposal,
+            tail_budget, interpolation_budget, work)?;
+        Ok(PublishedValue {
+            representatives: evaluated.representatives,
+            bands: evaluated.bands,
+            pieces: evaluated.pieces,
+            operating_end_ns: candidate.operating_end_ns,
+            bridge_ns,
+            disposal_reward: Some(disposal.reward),
+            exposure_ended: candidate.exposure_ended.map(str::to_owned),
+        })
+    }
 }
 
 #[cfg(test)]

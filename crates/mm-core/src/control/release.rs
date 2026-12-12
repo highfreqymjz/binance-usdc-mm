@@ -151,23 +151,33 @@ impl ReactivePolicy for DisposalPolicy<'_> {
     }
 }
 
-/// The low-dimensional inventory-absorbing continuation between the
-/// ordinary band's end H and T (final plan §4.2–4.3): every waiting intent
-/// is abandoned, every order that does not reduce the seen inventory (or
-/// any order when flat) is cancelled, an order on the reducing side larger
-/// than the seen |q| is cancelled, and where the reducing side holds
-/// nothing a legal passive Maker Post for the safe |q| at the own best is
-/// sent (`reference::absorbing_reaction`). It never takes liquidity and
-/// never opens exposure: every fill reduces |q|, so |q| is non-increasing
-/// along every path and the reachable states stratify by |q| (flat first).
-/// Its state carries only inventory, market condition, the Funding cursor
-/// and the one absorbing order's responsibility (q, ξ, ℓ, f): the
-/// ordinary queue and command detail of H is retired by its cancels. It
-/// is propagated by the same generator and the same cumulative moment
-/// propagator, so E[C_H u₁(Y_H)] — the cross term — is carried by the
-/// chain itself. At T the disposal (`DisposalPolicy`) follows. It is a
-/// declared executable continuation, a lower bound on the optimal one,
-/// not a forced close at H.
+/// The inventory-absorbing reference continuation between the ordinary
+/// band's end H and T: every waiting intent is abandoned, every order that
+/// does not reduce the seen inventory (or any order when flat) is
+/// cancelled, an order on the reducing side larger than the seen |q| is
+/// cancelled, and where the reducing side holds nothing a legal passive
+/// Maker Post for the safe |q| at the own best is sent
+/// (`reference::absorbing_reaction`). It never takes liquidity.
+///
+/// |q| is NOT monotone along a path: until a cancel takes effect the
+/// cancelled order can still fill (a long of 5 with a bid of 2 under
+/// cancel can become 7), and fills not yet reported move the true
+/// inventory past the seen one. What bounds every path is the two-sided
+/// commitment potential (`joint_fill::State::commitment_potential`,
+/// checked on every transition since `finite_commitment` is true): the
+/// cumulative buys and sells from any state are at most P_b and P_a, the
+/// cancels never raise them and the absorbing Post (≤ the seen |q| with no
+/// other same-side obligation) leaves them unchanged. Once every cancel
+/// and report has resolved, only reducing fills remain and |q| is then
+/// non-increasing.
+///
+/// It runs on the full generator state and the same cumulative moment
+/// propagator, so the cross term E[C_H u₁(Y_H)] is carried by the chain
+/// itself. It is no proven low-dimensional projection: the state space is
+/// smaller only because the ordinary queue and command detail is retired
+/// by its cancels, not by an aggregation with a certified error. At T the
+/// disposal (`DisposalPolicy`) follows. It is a declared executable
+/// continuation, a lower bound on the optimal one, not a forced close at H.
 pub(crate) struct AbsorbingContinuation<'a> {
     pub contract: &'a crate::contracts::Contract,
     pub tick_atoms: i64,

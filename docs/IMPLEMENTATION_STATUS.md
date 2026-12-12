@@ -14,10 +14,10 @@
    - 生成元逐转移检查双侧剩余成交势函数 P_b=max(R_b,R_a−q,0)、P_a=max(R_a,R_b+q,0)（`joint_fill::State::commitment_potential`）。
    - 库存吸收反应（`reference::absorbing_reaction`）的数量取库存信念的下确界，并截至 LIMIT 过滤与 Mark 价格带内。
 2. **扩展与首次退出边界。** 扩展按 h·ΔV/ĉ 排序（h 为可达质量启发）。
-   - 未展开行由 `committed_boundary` 认证：Maker 成交总量受 P_b、P_a 约束，费用分列，资本含吸收单。触发的逐仓强平按逐仓权益界给出有证区间。
-3. **吸收续值 [H,T)。** 使用 `release::AbsorbingContinuation`：只保留不超过 |q| 的合法被动减仓 Maker 单，|q| 单调不增；它与普通段共用同一生成元和传播器。
+   - 未展开行由 `committed_boundary` 认证：Maker 成交总量受 P_b、P_a 约束，费用分列，资本含吸收单。触发的逐仓强平（逐仓且不自动追加保证金时）按 q=0 包络 − E_X − Funding 上界给出有证下界，证明见规范。
+3. **吸收续值 [H,T)。** 使用 `release::AbsorbingContinuation`：只保留不超过已见 |q| 的合法被动减仓 Maker 单。|q| 不单调（撤单生效前仍可能成交），路径有界性来自承诺势函数；在完整生成元状态上运行，不是带认证误差的低维投影。
 4. **处置 [T,T_g]。** 使用 `release::DisposalPolicy`。
-5. **视界 H。** 由 `publication::build` 选定：从 `bridge_ns` 适用域上限起逐次折半，保留暴露加权认证下界价值最大者，受实测资源约束。每个普通段同时发布 r_H=e^{HL}g（`ReleasedMoments::unresolved`）。
+5. **视界 H。** 由 `publication::build` 选定：普通段生成元只在 `bridge_ns` 上限构建一次（`SharedOrdinary`），各候选 H 只重算切换、续值与传播；按决策误差 E（起点跨度误差加包络）最小选择，逐次折半，受实测单候选成本约束。每个普通段同时发布 r_H=e^{HL}g（`ReleasedMoments::unresolved`）。
 6. **矩传播与读取。** 累计现金一、二阶矩均匀化（`value::reward_moments`）。
    - SCC 精确势函数加跨分量恢复，前驱计数工作队列 O(N+E)；单侧现金下界；矩导数时间插值。
    - 对数读取取 Taylor、κ(ρ) 二次包络、终端下界与 Jensen 的交集。
@@ -43,6 +43,8 @@
 
 ## v1.x 后续优化（不阻塞正确性、风险与性能；未实现，不得标记为已实现）
 
+- 真正的低维库存续值：在 (q,ξ,ℓ,f) 上带认证约化误差的投影。当前吸收续值在完整生成元上运行。
+- H 的选择实测：共享生成元后每个候选仍重算续值与传播，须在目标机确认发布耗时。
 - 吸收价量的经济选择：在低维状态上对等待、保持队列、合法 Maker 价量和授权处置取 argmax。当前用 Touch Maker 声明参考。
 - 首次退出概率的严格计算：在保留集合子生成元上传播 h_B(H)。当前优先级中的 h 是可达质量启发。
 - H 的增量延伸：在同一冻结生成元上延长 H 并共享动作端点。当前每个候选 H 都整体重建。
