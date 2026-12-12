@@ -2148,6 +2148,28 @@ pub(crate) mod tests {
     /// from mid to flatten any inventory, paying the taker fee as well.
     #[test]
     fn finite_commitment_preserves_a_profitable_round_trip() {
+        let growth = full_cut_growth(3, 1.0, 0);
+        let p = 1.0 - (-1.0_f64).exp();
+        let worst = p*p * (1.79_f64 / 10_000.0).ln_1p()
+            + 2.0*p*(1.0-p) * (-0.22_f64 / 10_000.0).ln_1p();
+        assert!(worst > 0.0 && growth.lower > 0.0 && growth.upper >= worst);
+    }
+
+    #[test]
+    fn small_domain_full_cut_ranking() {
+        for (seconds, q) in [(1.0, 0), (0.125, 1), (0.125, -1)] {
+            let keep = full_cut_growth(0, seconds, q);
+            let mut scores = vec![(0, 0.0)];
+            for mask in 1..=3 {
+                let value = full_cut_growth(mask, seconds, q);
+                scores.push((mask, value.sub(keep).unwrap().lower));
+            }
+            scores.sort_by(|a,b| b.1.total_cmp(&a.1));
+            println!("T={seconds} q={q} {scores:?}");
+        }
+    }
+
+    fn full_cut_growth(mask: u8, seconds: f64, inventory: i64) -> Interval {
         use crate::control::value::reward_moments::{RewardMoments, uniformize, cash_support, CashSupport};
         let contract = joint_fill::tests::test_contract();
         let mut economics = economics(&contract);
@@ -2155,7 +2177,9 @@ pub(crate) mod tests {
         let policy = crate::control::reference::ReferencePolicy { tick_atoms: 1, ..Default::default() };
         let mut point = base();
         point.core.economic_bbo_atoms = Some([100, 102]);
-        point.core.orders = [Some(order(1, 100, 1)), Some(order(2, 102, 1))];
+        point.core.inventory = inventory;
+        point.core.orders = [(mask & 1 != 0).then(|| order(1, 100, 1)),
+            (mask & 2 != 0).then(|| order(2, 102, 1))];
         let law = Law(Box::new(|state| Ok(state.core.orders.iter().enumerate()
             .filter_map(|(side, order)| order.map(|order| PredictedEvent {
                 rate: 1.0, marks: vec![mark(1.0, execution(side, order.price_ticks, 1).to_vec(), true)],
@@ -2163,7 +2187,7 @@ pub(crate) mod tests {
         let mut work = usize::MAX;
         let mut states = Representatives::default();
         let start = states.add_exposure(point, 1.0, &mut work).unwrap();
-        let rows = build_reward_rows(&mut states, &law, &policy, &economics, 1_000_000_000, &mut work).unwrap();
+        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, &mut work).unwrap();
         let mut terminal = Vec::new();
         let mut support = Vec::new();
         for node in &states.nodes {
@@ -2176,16 +2200,13 @@ pub(crate) mod tests {
             support.push(Some(CashSupport::two_sided(exit).unwrap()));
         }
         let tolerance = RewardMoments { mean: Interval::point(1e-10), second: Interval::point(1e-10) };
-        let (moments, _) = uniformize(&rows, &terminal, Interval::point(1.0), tolerance,
+        let (moments, _) = uniformize(&rows, &terminal, Interval::point(seconds), tolerance,
             Default::default(), &mut work).unwrap();
-        let cash = cash_support(&rows, &support, 1.0, &mut work).unwrap()[start].unwrap();
+        let cash = cash_support(&rows, &support, seconds, &mut work).unwrap()[start].unwrap();
         let wealth = Interval::point(10_000.0);
         let range = cash.interval().unwrap().div_positive(wealth).unwrap();
         let (growth, _) = moments[start].unwrap().log_growth(wealth, range.lower, Some(range.upper)).unwrap();
-        let p = 1.0 - (-1.0_f64).exp();
-        let worst = p*p * (1.79_f64 / 10_000.0).ln_1p()
-            + 2.0*p*(1.0-p) * (-0.22_f64 / 10_000.0).ln_1p();
-        assert!(worst > 0.0 && growth.lower > 0.0 && growth.upper >= worst);
+        growth
     }
 
     pub(crate) fn successor_mass(rows: &JointRows, from: usize, to: usize) -> f64 {
