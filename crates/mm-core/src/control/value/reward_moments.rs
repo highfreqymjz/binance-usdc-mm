@@ -136,11 +136,22 @@ impl RewardMoments {
         let quadratic = normalized_mean.sub(Interval::point(0.5).mul(normalized_second)?)?;
         let taylor = quadratic.add(Interval::new(-negative, positive)?)?;
         let floor_log = Interval::point(floor).ln_1p()?;
+        // Quadratic envelope on the certified support x ≥ −ρ (0 ≤ ρ < 1):
+        // (x − ln(1+x))/x² decreases on (−1, ∞), so ln(1+x) ≥ x − κ(ρ)x²
+        // with κ(ρ) = (−ρ − ln(1−ρ))/ρ² = Σ_{k≥2} ρ^{k−2}/k
+        // ≤ 1/2 + ρ/3 + ρ²/(4(1−ρ)) (no cancellation at small ρ), hence
+        // E ln(1+x) ≥ μ − κ(ρ)·s₂. Tighter than the Taylor remainder's
+        // 1/2 + ρ/(3(1−ρ)); both are kept and the larger lower bound wins.
+        let kappa = Interval::point(0.5)
+            .add(loss.div_positive(three)?)?
+            .add(loss.mul(loss)?.div_positive(Interval::point(4.0).mul(one.sub(loss)?)?)?)?
+            .upper;
+        let envelope = normalized_mean.sub(Interval::point(kappa).mul(moment_upper)?)?.lower;
         let mut upper = taylor.upper.min(self.jensen_upper(wealth)?);
         if let Some(gain) = ceiling {
             upper = upper.min(Interval::point(gain).ln_1p()?.upper);
         }
-        let lower = taylor.lower.max(floor_log.lower);
+        let lower = taylor.lower.max(envelope).max(floor_log.lower);
         if lower > upper {
             return Err(
                 "Unknown: cumulative moments and the terminal floor have incompatible value bounds"
