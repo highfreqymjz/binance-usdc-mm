@@ -140,7 +140,7 @@ impl Rig {
             ],
             "symbols": [{
                 "symbol": SYMBOL, "status": "TRADING", "contractType": "PERPETUAL", "underlyingType": "COIN",
-                "baseAsset": "TEST", "quoteAsset": "USDC", "marginAsset": "USDC",
+                "baseAsset": "TEST", "quoteAsset": "USDC", "marginAsset": "USDC", "liquidationFee": "0.010000",
                 "timeInForce": ["GTC", "IOC", "FOK", "GTX"], "orderTypes": ["LIMIT", "MARKET"],
                 "filters": [
                     { "filterType": "PRICE_FILTER", "tickSize": "1", "minPrice": "1", "maxPrice": "1000" },
