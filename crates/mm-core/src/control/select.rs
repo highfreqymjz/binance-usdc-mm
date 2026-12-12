@@ -716,6 +716,11 @@ pub struct Decision {
     pub evaluated: Vec<Evaluated>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub evaluated_count: Option<usize>,
+    /// The staged law the chosen plan (the baseline without one) was valued
+    /// on at the decision cut, for the decision's own consumers (fill
+    /// forecasts): runtime only, not part of the record.
+    #[serde(skip)]
+    pub(crate) chosen_states: Option<Vec<super::pipeline::Branch>>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub omission_count: Option<usize>,
     pub baseline: usize,
@@ -995,8 +1000,13 @@ pub(crate) fn fill_forecasts_of_decision(
     };
     let chosen = match decision.choice { Choice::Candidate(index) => index, _ => decision.baseline };
     let plan = &decision.evaluated.get(chosen).ok_or("decision choice outside its plans")?.candidate.plan;
-    let staged = super::pipeline::stage(inputs, condition, (!plan.commands.is_empty()).then_some(plan), &phases, work)?;
-    let states: Vec<_> = staged.states.iter()
+    // The law the decision valued (`Decision::chosen_states`); staged
+    // here only for a decision that did not keep it.
+    let staged_states = match &decision.chosen_states {
+        Some(states) => states.clone(),
+        None => super::pipeline::stage(inputs, condition, (!plan.commands.is_empty()).then_some(plan), &phases, work)?.states,
+    };
+    let states: Vec<_> = staged_states.iter()
         .map(|branch| (super::kernel::generator::ModelState::normalized(branch.state.core, branch.state.phase, None), branch.mass))
         .collect();
     let corrected = law.as_law();
@@ -1078,6 +1088,7 @@ pub(crate) fn optimize_live_quotes(
         model_sha256: model.sha256()?,
         basis_sha256: control.sha256()?,
         evaluated_count: None,
+        chosen_states: None,
         omission_count: None,
         evaluated,
         baseline: 0,
@@ -1222,6 +1233,11 @@ pub(crate) fn optimize_live_quotes(
             let winner = selection.valued[position].bound();
             search_incomplete || model_unidentified || selection.runner_up_upper >= winner
         });
+        decision.chosen_states = if selection.choice.is_some() {
+            selection.best_states.clone()
+        } else {
+            selection.baseline_states.clone()
+        };
         if let Some(position) = selection.choice {
             let valued = &selection.valued[position];
             decision.choice = Choice::Candidate(position);

@@ -245,6 +245,11 @@ pub(crate) struct Selection {
     pub numerical_unresolved_posts: [bool; 2],
     /// Some omission was an Unknown (model unidentified).
     pub model_unidentified: bool,
+    /// Streaming: the staged law at the first cut of the baseline and of
+    /// the retained best, so the decision's consumers read the law it was
+    /// valued on instead of staging the same plan at the same cut again.
+    pub baseline_states: Option<Vec<super::pipeline::Branch>>,
+    pub best_states: Option<Vec<super::pipeline::Branch>>,
 }
 
 /// Heap bytes a retained candidate owns beyond its own size.
@@ -860,6 +865,8 @@ struct Selector {
     /// live decision); otherwise every valued and omitted plan (a release's
     /// own-cut comparison reads them plan by plan).
     streaming: bool,
+    /// The last `retain_valued` made its plan the retained best.
+    replaced: bool,
 }
 
 impl Selector {
@@ -872,7 +879,7 @@ impl Selector {
         Self {
             selection: Selection { runner_up_upper: f64::NEG_INFINITY, ..Selection::default() },
             baseline: Vec::new(), incumbent: 0.0, baseline_ruin: false,
-            baseline_cuts: Vec::new(), baseline_seen: false, streaming,
+            baseline_cuts: Vec::new(), baseline_seen: false, streaming, replaced: false,
         }
     }
 
@@ -903,6 +910,7 @@ impl Selector {
             None => eligible(&valued, self.baseline_ruin),
         };
         let upper = |plan: &Valued| plan.advantage + plan.error;
+        self.replaced = better;
         if better {
             if self.selection.valued.len() > 1 {
                 let displaced = self.selection.valued.pop().ok_or("missing retained best")?;
@@ -1195,7 +1203,17 @@ pub(crate) fn decide_over_support(
                 let values = staged.iter()
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Vec<_>>();
+                let baseline = candidate.plan.commands.is_empty();
+                selector.replaced = false;
                 let valued = selector.push(candidate, values, work)?;
+                if selector.streaming && (baseline || selector.replaced) {
+                    let first = staged.into_iter().next().map(|stage| stage.states);
+                    if baseline {
+                        selector.selection.baseline_states = first;
+                    } else {
+                        selector.selection.best_states = first;
+                    }
+                }
                 if send_now && valued {
                     region_dominated.set(selector.entire_region_dominated(stage_cuts, &reader));
                     pending_dominated.set([0, 1].map(|side| selector.pending_region_dominated(side, stage_cuts, &reader)));
