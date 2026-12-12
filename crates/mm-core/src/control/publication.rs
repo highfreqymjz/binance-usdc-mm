@@ -322,6 +322,10 @@ pub(crate) struct ReleasedMoments {
     pub moment_slopes: [f64; 2],
     /// Ascending remaining seconds, as `ReleasedPiece::nodes`.
     pub nodes: Vec<MomentNode>,
+    /// Per moment row: r_H, the probability that an order or command
+    /// responsibility is still unresolved at the piece's end (final plan
+    /// §4.4), None where the row is not certified.
+    pub unresolved: Vec<Option<Interval>>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1738,6 +1742,24 @@ fn ordinary_moment_piece(
         Ok(duration.mul(fraction)?.max(Interval::point(0.0)))
     }).collect::<Result<Vec<_>>>()?;
     let grid = uniformize_grid(&rows, &terminal_moments, &times, tolerance, inherited, work)?;
+    // Final plan §4.4: r_H = e^{HL}g, g the indicator of an unresolved
+    // order or command responsibility, by linearity of the first moment in
+    // its terminal: the same propagation with g added to the terminal mean,
+    // minus the plain one. No occupancy integral and no second generator.
+    let open = |state: &ModelState| (0..2).any(|side| state.core.orders[side].is_some()
+        || state.core.pending[side].is_some() || state.core.deferred[side].is_some()
+        || state.core.unreported[side].is_some());
+    reserve_solver_items::<Option<RewardMoments>>(work, terminal_moments.len().saturating_mul(2))?;
+    let indicated = terminal_moments.iter().enumerate().map(|(row, terminal)| terminal.map(|terminal| {
+        if physical.get(row).is_some_and(open) { terminal.shifted(Interval::point(1.0)) } else { Ok(terminal) }
+    }).transpose()).collect::<Result<Vec<_>>>()?;
+    let (with_g, _) = super::value::reward_moments::uniformize(&rows, &indicated, duration, tolerance, inherited, work)?;
+    let unresolved: Vec<Option<Interval>> = grid.last().map(|(plain, _)| plain.iter().zip(&with_g)
+        .map(|(plain, with_g)| match (plain, with_g) {
+            (Some(plain), Some(with_g)) => with_g.mean.sub(plain.mean).ok()
+                .map(|mass| mass.max(Interval::point(0.0)).min(Interval::point(1.0))),
+            _ => None,
+        }).collect()).unwrap_or_default();
     reserve_solver_items::<MomentNode>(work, node_count)?;
     reserve_solver_items::<RewardMoments>(work, node_count.checked_mul(physical.len())
         .ok_or("Unknown: ordinary reward grid too large")?)?;
@@ -1794,7 +1816,7 @@ fn ordinary_moment_piece(
     let released = ReleasedMoments {
         rows: moment_rows,
         support: support.clone(), support_hull, required_wealth: capital.clone(),
-        timing_path_cash, timing_mean_cash, moment_slopes, nodes: moment_nodes,
+        timing_path_cash, timing_mean_cash, moment_slopes, nodes: moment_nodes, unresolved,
     };
     reserve_solver_items::<(ModelState, usize)>(work, physical.len())?;
     let start = OrdinaryMomentCut {
@@ -1954,6 +1976,7 @@ mod tests {
             rows: vec![Some(0)], support: vec![Some(CashSupport::two_sided(support).unwrap())], support_hull: CashSupport::two_sided(support).unwrap(), required_wealth: vec![Some(required)],
             timing_path_cash: Interval::point(0.0), timing_mean_cash: Interval::point(0.0),
             moment_slopes: [1.0, 2.0],
+            unresolved: vec![Some(Interval::point(0.0))],
             nodes: vec![
                 MomentNode { seconds: 0.0, at: Interval::point(0.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
                 MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
