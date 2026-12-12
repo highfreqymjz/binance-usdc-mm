@@ -108,7 +108,7 @@ pub struct WireRequest {
     pub path: String,
     pub parameters: BTreeMap<String, String>,
 }
-/// Where a durable command goes (final design R4 closing line 12): an
+/// Where a durable command goes (final design "Binance 连接"): an
 /// ordinary command (a post, an amendment, a cancel the economic decision
 /// made) is a ws-fapi request on the one command connection, never REST
 /// and never both; a protective one (a reduce-only disposal, a cancel the

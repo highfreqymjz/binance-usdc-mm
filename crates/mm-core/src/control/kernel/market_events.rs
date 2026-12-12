@@ -1,5 +1,5 @@
-//! Production event law of the joint generator (final design §3; #407 A1
-//! interface, inputs from #409 A6 and the installed model).
+//! Production event law of the joint generator (final design §3; #407 the generator
+//! interface, inputs from #409 the learner and the installed model).
 //!
 //! At a model state with public condition leaf c it predicts:
 //!
@@ -160,7 +160,7 @@ pub(crate) struct ProductionLaw<'a> {
 
 /// The condition chain of one frozen market law and its exposure evidence
 /// (`condition::build_evidence_rows`): a pure function of the two, built
-/// once and read by every decision and release of the model (A4). Not
+/// once and read by every decision and release of the model. Not
 /// journaled: it is rebuilt from the model after a restart.
 #[derive(Debug, Default)]
 pub(crate) struct ConditionCache {
@@ -1097,8 +1097,8 @@ pub(crate) fn installation(
 
 /// The law of the external lots displayed at the level `distance` ticks
 /// behind the best on `side` where the model state does not follow it
-/// (final design A0/A1/A2/A6: the deep levels' conditional support of a
-/// future reference; A2 reference reactions at depth). The level's own
+/// (final design the integration: the deep levels' conditional support of a
+/// future reference; the publication reference reactions at depth). The level's own
 /// law is the depth law of its distance (`QueueRemovalLaw::depth_rates`,
 /// the one `own_levels` evolves a followed level by): external lots join at
 /// α_d per second and each leaves at κ_d per second, an immigration–death
@@ -2228,7 +2228,7 @@ pub(crate) mod tests {
         assert_eq!(amend, vec![(vec![Change::Resolve { side: 0, command: 7, effect: Effect::Cancel }], 1.0)]);
     }
 
-    /// A2 reference reactions at depth: an order a model reaction sent
+    /// the publication reference reactions at depth: an order a model reaction sent
     /// behind the best, to a level the model state does not follow, joins
     /// that distance's invariant level law at its effect — every atom
     /// installs the generation behind the level's lots and follows the

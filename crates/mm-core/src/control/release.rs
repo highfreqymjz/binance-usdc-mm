@@ -1,5 +1,5 @@
 //! The terminal and calendar pieces of the one value release (final design
-//! §5.2; #407 A2, #410 A5): the authorized disposal after T and its value
+//! §5.2; #407 the publication): the authorized disposal after T and its value
 //! G_X at T, the switch at T, and Regular Funding calendar jumps. All of
 //! them use the same rows (`generator::build_rows`), projection and value
 //! propagation (`value::reward_moments::uniformize_grid`, `RewardMoments::calendar_jump`) as the ordinary
@@ -53,7 +53,7 @@ pub(crate) const DISPOSAL_REDUCE_ID: u64 = u64::MAX - 3;
 /// terminal report). The policy waits while a command is in flight on
 /// either side; that the reduction stays in flight until its fill reports
 /// are booked is the kernel's transition of the reduction (see the PR:
-/// required A1 change), not a reaction here.
+/// required the generator change), not a reaction here.
 pub(crate) struct DisposalPolicy<'a> {
     pub contract: &'a crate::contracts::Contract,
 }

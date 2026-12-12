@@ -402,7 +402,7 @@ pub(crate) fn quoting_rig_configured(
     //   prediction of its cash; with none, the next settlement (an hour
     //   after the cut) must lie after T_g;
     // - the conditional price response must cover T − cut
-    //   (`PriceResponse::maximum_seconds`, A6's fixture);
+    //  (`PriceResponse::maximum_seconds`, the learner's fixture);
     // - `local_continuation_from_facts`: a flat funded lattice gives the
     //   exact settled flat policy (no release, the decision Keeps);
     // - `release_from_facts`: any law of `Model::test_quoting` a row
@@ -814,7 +814,7 @@ mod tests {
     fn a_positive_two_sided_opportunity_is_decided_and_attempted() -> RigResult {
         let (mut rig, _, now) = quoting_rig("two-sided")?;
         let (record, posts) = decide_and_attempt(&mut rig, now)?;
-        // The published release consumed (A2, publication level): a
+        // The published release consumed (publication level): a
         // certified positive B (advantage less its error, the bound's lower
         // end) for Posts on both sides, not the baseline Keep/Wait.
         let bound = record.decision.advantage.ok_or("no positive advantage was certified")?;
@@ -875,7 +875,7 @@ mod tests {
     /// it (`LocalFundingPrediction`), so by the code the Funding horizon is
     /// refused (no signed cash evidence) and no release is published: the
     /// release that carries the settlement needs the Learner's prediction
-    /// (gap, A6 private).
+    /// (gap, the learner private).
     #[test]
     fn a_release_across_a_funding_settlement_needs_its_cash_prediction() -> RigResult {
         let refused = quoting_rig_with("funding", |mandate| {
@@ -887,7 +887,7 @@ mod tests {
     }
 
 
-    /// #407 A2 publication level (a): the installed release values
+    /// #407 publication level (a): the installed release values
     /// responsibility classes, not leaves. In some market condition a flat
     /// row with nothing working or in flight and a flat row with an own
     /// order working are different rows whose centered values differ by

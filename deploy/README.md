@@ -6,7 +6,7 @@
 
 ## 放行与连续经营合同
 
-R4 完整生产源码、数学及权威不变量、#411 清理、#408 第一阶段资格及维护者实际 release 批准在先。不设置单独历史统计或容量研究前置任务；性能在实际生产链验收。前台只读适用的联合反应式价值表、默认直接联合价量枚举（实测必要才有效剪枝）、成交/终态重评；后台同一 Trader 内有界预测/中心化增量均匀化价值及最小私有校准。无独立 Learner、回测或策略训练。实测 committed cut→Diff P99 目标≤5ms、可估覆盖、沉默原因、补单、资源；授权经营后真实在簿率、实际净财富；真实经营经济研究只在授权后进行，不要求先证明盈利。保护和 durable Attempt 优先，禁止长时间占核诊断。
+v1.0 发布源码、数学及权威不变量、#408 第一阶段资格及维护者实际 release 批准在先。不设置单独历史统计或容量研究前置任务；性能在实际生产链验收。前台只读适用的联合反应式价值表、默认直接联合价量枚举（实测必要才有效剪枝）、成交/终态重评；后台同一 Trader 内有界预测/累计现金矩价值发布及最小私有校准。无独立 Learner、回测或策略训练。实测 committed cut→Diff P99 目标≤5ms、可估覆盖、沉默原因、补单、资源；授权经营后真实在簿率、实际净财富；真实经营经济研究只在授权后进行，不要求先证明盈利。保护和 durable Attempt 优先，禁止长时间占核诊断。
 
 ## 发布反馈
 
@@ -169,7 +169,7 @@ mm-mkconfig.py --venue binance --symbol "$SYMBOL" --out "$INSTANCE_DIR" \
   --live-policy "$POLICY" --exclusive-request-scopes
 ```
 
-策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`fee_rounding_scale` 和 `command_key`（普通命令 ws-fapi 连接的密钥类型：`hmac` 用 `{VENUE}_API_KEY`/`{VENUE}_API_SECRET`；`ed25519` 用 `{VENUE}_ED25519_API_KEY` 和 `{VENUE}_ED25519_PRIVATE_KEY_PATH` 指向的 PKCS#8 DER 私钥；只声明类型，密钥由实例环境提供。选择规则：账户已有获授权的 Ed25519 密钥则优先 `ed25519`（每条连接一次 `session.logon`，逐命令仍带 timestamp/recvWindow），没有才用 `hmac`；选 `hmac` 时配置生成器打印复核提示。生成器不新建、不变更、不读取任何密钥或密钥文件）。生成器在东京主机上先发一次只读的 ws-fapi `session.status`（握手权重 5，请求权重 2），从应答的 `rateLimits` 读出 WebSocket API 的权重窗口写进配置，读不到即拒绝生成；输出打印读到的窗口和这次读取的权重，不打印任何密钥。数量精度从交易所数量步长推导并记录在合约规则中。资金、期限、处置时限及普通经营授权由账户负责人填写。旧版切换到 R4 使用新实例、新目录、新 WAL。账户负责人为新实例提供并审核新的策略文件。放行须核清旧仓位、订单及未结命令。新实例使用专用 SOLUSDC 动态权益授权，沿用已批准的压力情景及保护权限。压力情景和资金覆盖依然计入合法域。旧 WAL 独立留证。同版重启及 Watchdog 接管/交还恢复当前检查点和必要 WAL。生成器核对实际 5 倍杠杆、逐仓、单向模式及关闭自动追加保证金、费率及分档保证金。Trader 再核对账户、仓位和订单。部署步骤见[新实例一次性部署清单](../docs/OPERATIONS.md#新实例一次性部署清单新实例新-wal)。
+策略文件包含 `deployment`、`account`、`account_inception_ms`、`account_product_access_confirmed`、`account_policy`、`capabilities`、`mandate`、`money_decimals`、`fee_rounding_scale` 和 `command_key`（普通命令 ws-fapi 连接的密钥类型：`hmac` 用 `{VENUE}_API_KEY`/`{VENUE}_API_SECRET`；`ed25519` 用 `{VENUE}_ED25519_API_KEY` 和 `{VENUE}_ED25519_PRIVATE_KEY_PATH` 指向的 PKCS#8 DER 私钥；只声明类型，密钥由实例环境提供。选择规则：账户已有获授权的 Ed25519 密钥则优先 `ed25519`（每条连接一次 `session.logon`，逐命令仍带 timestamp/recvWindow），没有才用 `hmac`；选 `hmac` 时配置生成器打印复核提示。生成器不新建、不变更、不读取任何密钥或密钥文件）。生成器在东京主机上先发一次只读的 ws-fapi `session.status`（握手权重 5，请求权重 2），从应答的 `rateLimits` 读出 WebSocket API 的权重窗口写进配置，读不到即拒绝生成；输出打印读到的窗口和这次读取的权重，不打印任何密钥。数量精度从交易所数量步长推导并记录在合约规则中。资金、期限、处置时限及普通经营授权由账户负责人填写。旧版切换到 v1.0 使用新实例、新目录、新 WAL。账户负责人为新实例提供并审核新的策略文件。放行须核清旧仓位、订单及未结命令。新实例使用专用 SOLUSDC 动态权益授权，沿用已批准的压力情景及保护权限。压力情景和资金覆盖依然计入合法域。旧 WAL 独立留证。同版重启及 Watchdog 接管/交还恢复当前检查点和必要 WAL。生成器核对实际 5 倍杠杆、逐仓、单向模式及关闭自动追加保证金、费率及分档保证金。Trader 再核对账户、仓位和订单。部署步骤见[新实例一次性部署清单](../docs/OPERATIONS.md#新实例一次性部署清单新实例新-wal)。
 
 
 ## 最终交易连接验收

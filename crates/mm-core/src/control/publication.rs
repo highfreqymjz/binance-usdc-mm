@@ -1,4 +1,4 @@
-//! The one value release (final design §5; #407 A2): the reference π, its
+//! The one value release (final design §5): the reference π, its
 //! ordinary rows from the cut to T, the switch to the authorized disposal
 //! at T, the disposal's own value G until settled, and Regular Funding
 //! calendar jumps, propagated by the one coupled cash moment uniformization
@@ -290,7 +290,7 @@ pub(crate) struct ReleasedPiece {
     pub nodes: Vec<ReleasedNode>,
     pub interpolation_error: f64,
     pub enclosure: f64,
-    /// The piece's own reward term of `enclosure` (A5 diagnostic).
+    /// The piece's own reward term of `enclosure` (diagnostic).
     pub reward: EnclosureTerm,
     /// Sparse work the piece's solve actually took (work units charged).
     pub solve_work: u64,
@@ -534,9 +534,9 @@ pub struct SolveSummary {
 
 impl ReleasedTable {
     /// How the release's reference proposals were weighed (§5.3): for the
-    /// run log and status (A4). None when they were never computed.
+    /// run log and status. None when they were never computed.
     /// The reward terms of the release's enclosures, for the run log and
-    /// status (A5 diagnostic): each piece's own (its row named by its
+    /// status (diagnostic): each piece's own (its row named by its
     /// state's class) and the disposal's. Read-only; the solve is unchanged.
     pub fn enclosure_sources(&self) -> Vec<EnclosureSource> {
         let pieces = self.pieces.iter().map(|piece| EnclosureSource {
@@ -561,7 +561,7 @@ impl ReleasedTable {
     }
 
     /// The release's solve readings (`SolveSummary`): for the run log and
-    /// status (A4).
+    /// status.
     pub fn solve_summary(&self) -> SolveSummary {
         let mut out = SolveSummary { pieces: self.pieces.len(), ..Default::default() };
         for piece in &self.pieces {
@@ -645,7 +645,7 @@ impl ReleasedTable {
         self.rows_by_state.binary_search_by(|&row| self.rows[row].cmp(&key)).ok().map(|index| self.rows_by_state[index])
     }
 
-    /// Heap bytes of this table (memory accounting, A4 b_state double
+    /// Heap bytes of this table (memory accounting, the execution b_state double
     /// buffer): every Vec and String buffer by its capacity, exactly,
     /// nested heaps included (the table holds no B-tree). The struct itself
     /// is not heap and not counted.
@@ -687,8 +687,8 @@ impl ReleasedTable {
     /// Every available row of the release at `at_ns` with its class and
     /// value (the piece's node or the linear interpolant between its nodes,
     /// as decisions read it; centered USDC, comparable within one call)
-    /// and the span error of the read: for rig assertions and diagnostics
-    /// (A0 #406), e.g. that two responsibility classes under one market
+    /// and the span error of the read: for rig assertions and diagnostics,
+    /// e.g. that two responsibility classes under one market
     /// condition carry different values and each reads its own row.
     pub fn row_values(&self, at_ns: u64) -> Result<Vec<ReleasedRowValue>> {
         let reader = self.reader(at_ns)?;
@@ -930,7 +930,7 @@ impl ReleasedReader<'_> {
     }
 }
 
-/// The reward term of an enclosure (A5 diagnostic, read-only): the row
+/// The reward term of an enclosure (diagnostic, read-only): the row
 /// whose reward interval has the largest half-width among the rows the
 /// term covers, that interval, the half-width, its multiplier and its
 /// contribution 2 · multiplier · half-width to the enclosure (USDC).

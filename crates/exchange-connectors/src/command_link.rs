@@ -1,5 +1,5 @@
 //! The ordinary command path's semantics over the ws-fapi transport (final
-//! design R4 closing line 12; transport: `network::command`, A4).
+//! design "Binance 连接"; transport: `network::command`).
 //!
 //! An ordinary command (`execution::Wire::Ws`) is handed to the one command
 //! connection at the same socket handoff point a REST write uses, after its
@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 /// The command connection as the order writer sees it: a nonblocking send
 /// and a nonblocking take of one request's answer. Implemented over the transport's
-/// IO owner (A4), which reads the connection and routes each answer to the
+/// IO owner, which reads the connection and routes each answer to the
 /// request it belongs to.
 pub(crate) trait CommandSender: Send + Sync {
     /// Validate the dispatch window at the transport's handoff boundary.

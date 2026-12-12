@@ -1,5 +1,5 @@
 //! The one signed block propagation of the joint generator (final design
-//! §5.4; #407 A1), and the conditional fill economics T/C on its counting
+//! §5.4), and the conditional fill economics T/C on its counting
 //! extension.
 //!
 //! A signed block system couples a value u with its first-order companion

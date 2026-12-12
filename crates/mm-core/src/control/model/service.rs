@@ -21,7 +21,7 @@
 //! * the private row where one exists at exactly its condition.
 //!
 //! p = 1 is a structural prior, not a claim that public aggregate service
-//! is the own order's service (R4 §3; SYSTEM_INVARIANTS: own effective
+//! is the own order's service (final design §3; SYSTEM_INVARIANTS: own effective
 //! service is a conditional distribution calibrated on real order
 //! lifecycles): the queue position uncertainty is carried by the FIFO belief
 //! π_A, and departures by the public and private layers. It does not apply

@@ -172,9 +172,9 @@ impl RewardMoments {
     }
 }
 
-/// ETFSP boundary responsibility of one unbuilt physical state (A1 owns
-/// this interface; A6 supplies `moments` from the Hawkes and marked event
-/// law's finite-time Lyapunov moment certificates; A5 supplies the real
+/// ETFSP boundary responsibility of one unbuilt physical state (the
+/// learner supplies `moments` from the Hawkes and marked event
+/// law's finite-time Lyapunov moment certificates; the reward/terminal supplies the real
 /// capital and terminal solvency parts). Every field holds from that
 /// state for every remaining time in [0, horizon] up to the valuation's
 /// end, terminal responsibility included, so it is an envelope of
@@ -183,12 +183,12 @@ impl RewardMoments {
 /// or the full self-exciting evolution); its producer states which.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BoundaryCertificate {
-    /// E[C] and E[C²] of the remaining cumulative cash (A6).
+    /// E[C] and E[C²] of the remaining cumulative cash.
     pub moments: RewardMoments,
-    /// Remaining path cash range (A5), if proved: a lower bound, and an
+    /// Remaining path cash range, if proved: a lower bound, and an
     /// upper bound when one is proved.
     pub support: Option<CashSupport>,
-    /// Start wealth funding every remaining opening reaction (A5), if proved.
+    /// Start wealth funding every remaining opening reaction, if proved.
     pub required_wealth: Option<f64>,
 }
 
@@ -1033,7 +1033,7 @@ fn potential(
 ///   the members share that bound.
 /// - a genuinely drifting cycle on a side leaves that side uncertified,
 ///   and so does every row reaching it; real ruin from a losing cycle is
-///   the capital policy's (A5) to bound, never assumed away here.
+///  the capital policy's to bound, never assumed away here.
 /// A row without a certified lower side is None. Continuous flow adds
 /// H·[min flow, max flow].
 pub(crate) fn cash_support(

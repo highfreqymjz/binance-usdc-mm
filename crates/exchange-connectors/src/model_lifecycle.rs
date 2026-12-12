@@ -141,7 +141,7 @@ pub struct Status {
     pub queue_filter_evaluations: u64,
     #[serde(default)]
     pub queue_filter_refusal_rate: Option<f64>,
-    /// The reward terms of the installed release's enclosures (A5
+    /// The reward terms of the installed release's enclosures (reward
     /// diagnostic): each piece's own row of largest reward half-width, and
     /// the disposal's, with their contributions.
     pub release_enclosure: Vec<mm_core::control::EnclosureSource>,
@@ -591,7 +591,7 @@ impl Lifecycle {
                     Some(_) => {}
                     None => self.refreshes_recorded = Some(refreshes.clone()),
                 }
-                // A new largest deep level law (A2 deep reactions, #857
+                // A new largest deep level law (deep reactions, #857
                 // F3): its atoms multiply the installation's successors.
                 let atoms = learning.status().largest_level_law_atoms;
                 if atoms > self.level_law_atoms_recorded {

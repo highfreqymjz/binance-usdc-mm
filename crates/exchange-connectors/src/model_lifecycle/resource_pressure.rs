@@ -297,7 +297,7 @@ pub(crate) fn queue_filter_ns_per_unit() -> Option<f64> {
 }
 
 /// The application time of one record less its queue filter expansion, for
-/// `Stage::ApplyBesidesQueueFilter` (A0 records it at the SessionApply
+/// `Stage::ApplyBesidesQueueFilter` (the session records it at the SessionApply
 /// timing point): `apply_ns` − `units` × the measured ns per entry, `units`
 /// the entries that record formed (the difference of the Core's cumulative
 /// count). None before a probe measured the rate.

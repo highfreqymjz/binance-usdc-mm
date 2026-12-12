@@ -1,5 +1,5 @@
 //! The private conditional price response (final design §3 price, §5.4,
-//! §6.3; #409 A6): the window-level fit of the tilt θ of the joint
+//! §6.3): the window-level fit of the tilt θ of the joint
 //! trade-mark law (`mm_core::control::forecast::tilt_fill_marks`, within
 //! each own-fill group, so the fill law is not moved) against matured
 //! private labels and their frozen exposure response.
@@ -220,7 +220,7 @@ impl TiltFit {
 }
 
 /// Fill-conditional markout of one side's matured labels, paired with
-/// their frozen forecasts (the report's data; its format is A4's): sums of
+/// their frozen forecasts (the report's data; its format is the execution's): sums of
 /// the realized F·ΔM (lots × ticks), of the corrected (installed law) and
 /// base (public law) forecasts of the same labels, and the filled lots.
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

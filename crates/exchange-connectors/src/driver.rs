@@ -134,7 +134,7 @@ pub struct Driver {
     command_io: Option<std::sync::Arc<crate::network::command::CommandIo>>,
     /// A new command connection is ready: the ordinary commands whose
     /// outcome is unknown are checked by identity (`order.status`) before
-    /// any other way (final design R4 closing line 12).
+    /// any other way (final design "Binance 连接").
     verify_unknown: bool,
     /// The epoch of the command connection that is sending, from its
     /// session events: a light refresh's account reads go by it
@@ -379,8 +379,8 @@ impl Driver {
         self.waker = Some(waker);
     }
     /// The identity check of ordinary commands whose outcome is unknown,
-    /// once a new command connection is ready (final design R4 closing line
-    /// 12: by identity, never a resend). Each check is one `order.status`
+    /// once a new command connection is ready (final design
+    /// "Binance 连接": by identity, never a resend). Each check is one `order.status`
     /// (by `origClientOrderId`) admitted by the Core's request budget as a
     /// service read (`Kind::WsOrderStatus`) and run off this thread; an
     /// answer with the order books it by the outcome rules (the order the

@@ -1,5 +1,5 @@
 //! Finite-phase Markov form of a command's answer law (final design §3
-//! "命令"; #407 A1 / #409 A6): the non-exponential resolution clock R of
+//! "命令"; #407 the generator / #409 the learner): the non-exponential resolution clock R of
 //! one operation, published as retained points with the mean of the mass
 //! each adds, becomes an age-phase chain the joint generator can carry in
 //! `ModelState::phase`.

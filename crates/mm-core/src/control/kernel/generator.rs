@@ -1,4 +1,4 @@
-//! Shared sparse joint generator (final design §3, §4.2–4.3, §5.4; #407 A1).
+//! Shared sparse joint generator (final design §3, §4.2–4.3, §5.4).
 //!
 //! The canonical sparse Markov reward process: every canonical state z
 //! reached from the exposure is its own row (`Representatives`), built once
@@ -698,7 +698,7 @@ impl Representatives {
     }
 
     /// Heap bytes of the representation (memory accounting of a resident
-    /// release, A2/A4): Vec buffers exactly, the B-tree by its bound
+    /// release): Vec buffers exactly, the B-tree by its bound
     /// (`inventory::btree_heap`).
     pub(crate) fn heap_bytes(&self) -> u64 {
         use crate::control::inventory::{btree_heap, vec_heap};

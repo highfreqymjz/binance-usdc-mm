@@ -1,4 +1,4 @@
-//! The A0 pieces of the frozen shared interface (#485/#406; final design
+//! The the integration pieces of the frozen shared interface (#485/#406; final design
 //! §1, §2; the full table and units are in the `control` module doc):
 //!
 //! ```text
@@ -584,7 +584,7 @@ pub(crate) fn stage(
 /// - Own fills already matched but not yet reported are not in the Core's
 ///   belief (`QueueBelief` is over the lots ahead only), so the support
 ///   holds none at the cut (gap: a joint (ahead, unreported fill) belief
-///   from A6 replaces this once the Core keeps one).
+///  from the learner replaces this once the Core keeps one).
 pub(crate) struct StageCut {
     /// Obligations: the Core's orders, commands in flight, deferred intents,
     /// inventory (lots) and BBO (atoms) as one model state; its `market` is
