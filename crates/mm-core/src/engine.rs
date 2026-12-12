@@ -3115,6 +3115,14 @@ impl State {
             if valid_until_ns <= now_ns {
                 return Err("Unknown: the official fee schedule ends at the continuation's cut".into());
             }
+            // The release covers only to the H it selected
+            // (`publication::build`): the continuation, the snapshot's
+            // `active_valid_until_ns` and `renewal_due` end there too, so
+            // no reader or renewal schedule outlives the table.
+            let valid_until_ns = valid_until_ns.min(released.bridge_ns);
+            if valid_until_ns <= now_ns {
+                return Err("Unknown: the release's selected horizon ends at the continuation's cut".into());
+            }
             // The measured b_state (§7): bytes the solve admitted per
             // published state.
             let states = released.rows.len();

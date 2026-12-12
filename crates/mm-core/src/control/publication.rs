@@ -727,6 +727,17 @@ impl ReleasedTable {
         let upper = piece.nodes.partition_point(|node| node.seconds < remaining);
         let right = piece.nodes.get(upper).ok_or("release node grid does not reach this time")?;
         let left = &piece.nodes[upper.saturating_sub(1)];
+        if piece.moments.is_some() {
+            // Cumulative cash moments are read at each state's own wealth
+            // (`read_moments`), whose span comes from the moments: the
+            // reference-wealth row extrema bound no read and prune nothing
+            // (`score_upper_from` is infinite), so no O(rows) scan here.
+            return Ok(ReleasedReader {
+                table: self, piece, left, right, remaining,
+                span: f64::INFINITY, maximum: f64::INFINITY, magnitude: f64::INFINITY,
+                pending_maximum: [None; 2],
+            });
+        }
         let mut pending_maximum = [None::<f64>; 2];
         let mut extrema = |node: &ReleasedNode| {
             let mut low = f64::INFINITY;
@@ -1024,16 +1035,21 @@ fn operating_cutoff_switch(
     inputs: &ReleaseInputs<'_>, ordinary: &Representatives, work: &mut dyn SolverWork,
 ) -> Result<Switch> {
     let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.bridge_ns);
+    Switch::new(ordinary, switch_policy(inputs).as_ref(), funding_cursor, work)
+}
+
+/// The one policy of the switch at H: it registers the continuation's
+/// seeds (`operating_cutoff_switch`) and reads the ordinary rows'
+/// terminal successors (`ordinary_moment_piece`), so the state registered
+/// and the state read are the same.
+fn switch_policy<'a>(inputs: &'a ReleaseInputs<'a>) -> Box<dyn super::kernel::generator::ReactivePolicy + 'a> {
     if absorbs(inputs) {
-        let policy = super::release::AbsorbingContinuation {
+        Box::new(super::release::AbsorbingContinuation {
             contract: inputs.contract, tick_atoms: inputs.economics.tick_atoms,
-        };
-        return Switch::new(ordinary, &policy, funding_cursor, work);
+        })
+    } else {
+        Box::new(DisposalPolicy { contract: inputs.contract })
     }
-    Switch::new(
-        ordinary, &DisposalPolicy { contract: inputs.contract },
-        funding_cursor, work,
-    )
 }
 
 /// The low-dimensional absorbing continuation runs on [H, T) when the
@@ -1411,9 +1427,9 @@ fn moment_disposal(
         let midpoint = log.midpoint();
         let error = log.sub(Interval::point(midpoint))?;
         let span = Interval::point(error.upper.max(-error.lower)).scale(2.0)?.upper;
-        // The full enclosed moments, including wide ones, still cross
-        // the switch. Only qualified rows contribute to this diagnostic.
-        if span > budget { continue; }
+        // Every certified row, of any width, crosses the switch and is
+        // part of this diagnostic: the budget sets accuracy, not existence.
+        if !span.is_finite() { continue; }
         valued += 1;
         errors.merge(diagnostics);
         if span > enclosure {
@@ -1421,7 +1437,7 @@ fn moment_disposal(
             largest = log;
         }
     }
-    if valued == 0 || enclosure > budget {
+    if valued == 0 {
         return Ok(None);
     }
     Ok(Some(Disposal {
@@ -1547,7 +1563,7 @@ fn ordinary_moment_piece(
     start_ns: u64, end_ns: u64, disposal: &Disposal, later: Option<&OrdinaryMomentCut>, tail_budget: f64,
     interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Option<(PublishedPiece, OrdinaryMomentCut)>> {
-    use super::value::reward_moments::{RewardMoments, cash_support, required_start_wealth, uniformize_grid};
+    use super::value::reward_moments::{RewardMoments, cash_support, required_start_wealth};
     if start_ns >= end_ns {
         return Ok(None);
     }
@@ -1604,7 +1620,7 @@ fn ordinary_moment_piece(
             disposal_destinations.insert(state.canonical(), after.destination[i]);
         }
     }
-    let policy = DisposalPolicy { contract: inputs.contract };
+    let policy = switch_policy(inputs);
     reserve_solver_items::<(Option<CashSupport>, Option<RewardMoments>, Option<f64>)>(work, physical.len())?;
     let mut terminal_support = Vec::with_capacity(physical.len());
     let mut terminal_moments = Vec::with_capacity(physical.len());
@@ -1785,25 +1801,20 @@ fn ordinary_moment_piece(
             .div_positive(Interval::from_integer(count as i128))?;
         Ok(duration.mul(fraction)?.max(Interval::point(0.0)))
     }).collect::<Result<Vec<_>>>()?;
-    let grid = uniformize_grid(&rows, &terminal_moments, &times, tolerance, inherited, work)?;
-    // Final plan §4.4: r_H = e^{HL}g, g the indicator of an unresolved
-    // order or command responsibility, by linearity of the first moment in
-    // its terminal: the same propagation with g added to the terminal mean,
-    // minus the plain one. No occupancy integral and no second generator.
+    // r_H = e^{HL}g, g the indicator of an unresolved order or command
+    // responsibility, in the same sparse propagation as the moments: one
+    // more column sharing the Poisson weights and the CSR sweep (dr/ds =
+    // Lr), not a second propagation of the moments.
     let open = |state: &ModelState| (0..2).any(|side| state.core.orders[side].is_some()
         || state.core.pending[side].is_some() || state.core.deferred[side].is_some()
         || state.core.unreported[side].is_some());
-    reserve_solver_items::<Option<RewardMoments>>(work, terminal_moments.len().saturating_mul(2))?;
-    let indicated = terminal_moments.iter().enumerate().map(|(row, terminal)| terminal.map(|terminal| {
-        if physical.get(row).is_some_and(open) { terminal.shifted(Interval::point(1.0)) } else { Ok(terminal) }
-    }).transpose()).collect::<Result<Vec<_>>>()?;
-    let (with_g, _) = super::value::reward_moments::uniformize(&rows, &indicated, duration, tolerance, inherited, work)?;
-    let unresolved: Vec<Option<Interval>> = grid.last().map(|(plain, _)| plain.iter().zip(&with_g)
-        .map(|(plain, with_g)| match (plain, with_g) {
-            (Some(plain), Some(with_g)) => with_g.mean.sub(plain.mean).ok()
-                .map(|mass| mass.max(Interval::point(0.0)).min(Interval::point(1.0))),
-            _ => None,
-        }).collect()).unwrap_or_default();
+    reserve_solver_items::<f64>(work, terminal_moments.len())?;
+    let indicator: Vec<f64> = (0..terminal_moments.len())
+        .map(|row| if physical.get(row).is_some_and(open) { 1.0 } else { 0.0 }).collect();
+    let (grid, unresolved) = super::value::reward_moments::uniformize_grid_with(
+        &rows, &terminal_moments, &times, tolerance, inherited, Some(&indicator), work,
+    )?;
+    let unresolved = unresolved.ok_or("missing unresolved column")?;
     reserve_solver_items::<MomentNode>(work, node_count)?;
     reserve_solver_items::<RewardMoments>(work, node_count.checked_mul(physical.len())
         .ok_or("Unknown: ordinary reward grid too large")?)?;
@@ -1812,7 +1823,7 @@ fn ordinary_moment_piece(
         let elapsed_seconds = if index == count { seconds } else { seconds * index as f64 / count as f64 };
         moment_nodes.push(MomentNode { seconds: elapsed_seconds, at, moments: moments.clone(), poisson });
         let mut values = vec![0.0; funded.len()];
-        for (value, entry) in values.iter_mut().zip(&mut starts) {
+        for (funded_row, (value, entry)) in values.iter_mut().zip(&mut starts).enumerate() {
             let Some((row, wealth)) = *entry else { continue };
             let (Some(row_support), Some(row_moments)) = (support[row], moments[row]) else {
                 return Err("published row lost its certified moments".into());
@@ -1830,11 +1841,22 @@ fn ordinary_moment_piece(
             *value = log.midpoint();
             let offset = log.sub(Interval::point(*value))?;
             let width = Interval::point(offset.upper.max(-offset.lower)).scale(2.0)?.upper;
-            if width > tail_budget {
+            // The computation budget sets the propagation's accuracy and
+            // work, never whether a value exists: a valid interval of any
+            // width is published, and the decision's B = lower(Q(a)) −
+            // upper(Q(a₀)) > 0 alone decides whether it trades (a 10-tick
+            // edge read with 2 + 1 ticks of error is a trade). Only a
+            // non-finite interval is not a value. Moment reads carry their
+            // own interval at the reader's wealth; `enclosure` is the
+            // widest exposure row at the reference wealth, a diagnostic
+            // and the H selection's resolution, never a row gate.
+            if !width.is_finite() {
                 *entry = None;
                 continue;
             }
-            enclosure = enclosure.max(width);
+            if funded.nodes[funded_row].exposure > 0.0 {
+                enclosure = enclosure.max(width);
+            }
         }
         if starts.iter().all(Option::is_none) { return Ok(None); }
         let elapsed = if index == count { seconds } else { seconds * index as f64 / count as f64 };
@@ -1852,7 +1874,11 @@ fn ordinary_moment_piece(
     let spacing = nodes.windows(2).map(|pair| pair[1].seconds - pair[0].seconds).fold(0.0, f64::max);
     let interpolation_error = Interval::point(spacing.next_up())
         .add(Interval::point(time_error))?.scale(span_slope)?.upper;
-    if interpolation_error > interpolation_budget {
+    // The node count was chosen from `interpolation_budget`; the error that
+    // results is carried, not a gate: moment reads bound their own time
+    // interpolation at the reader's wealth (`moment_slopes`). Only a
+    // non-finite error publishes nothing.
+    if !interpolation_error.is_finite() {
         return Ok(None);
     }
     let support_hull = starts.iter().flatten().filter_map(|&(row, _)| support[row])

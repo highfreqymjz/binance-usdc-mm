@@ -471,7 +471,27 @@ pub(crate) fn uniformize_grid(
     inherited: PoissonMomentError,
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>> {
+    uniformize_grid_with(generator, terminal, times, tolerance, inherited, None, work).map(|(grid, _)| grid)
+}
+
+/// `uniformize_grid` with one more column in the same propagation: for a
+/// terminal indicator g (0 ≤ g ≤ 1 per row), r = e^{sL}g at the last time
+/// node, sharing the Poisson weights, the CSR sweep and the work
+/// admission (dr/ds = Lr: the step carries no cash). None per row where
+/// the row is not certified.
+pub(crate) fn uniformize_grid_with(
+    generator: &crate::control::kernel::generator::JointRows,
+    terminal: &[Option<RewardMoments>],
+    times: &[Interval],
+    tolerance: RewardMoments,
+    inherited: PoissonMomentError,
+    indicator: Option<&[f64]>,
+    work: &mut dyn crate::control::inventory::SolverWork,
+) -> Result<(Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>, Option<Vec<Option<Interval>>>)> {
     let rows = generator.reward_rows()?;
+    if indicator.is_some_and(|g| g.len() != terminal.len() || g.iter().any(|v| !(0.0..=1.0).contains(v))) {
+        return Err("invalid unresolved indicator".into());
+    }
     if rows.len() != terminal.len() {
         return Err("invalid reward moment segment".into());
     }
@@ -480,8 +500,9 @@ pub(crate) fn uniformize_grid(
     if !unknown.iter().any(|missing| *missing) {
         reserve_solver_items::<RewardMoments>(work, terminal.len())?;
         let ends = terminal.iter().copied().flatten().collect::<Vec<_>>();
-        return uniformize_certified(rows, &ends, times, tolerance, inherited, work)?
-            .into_iter().map(|(values, error)| Ok((values.into_iter().map(Some).collect(), error))).collect();
+        let (grid, probability) = uniformize_certified(rows, &ends, times, tolerance, inherited, indicator, work)?;
+        let grid = grid.into_iter().map(|(values, error)| (values.into_iter().map(Some).collect(), error)).collect();
+        return Ok((grid, probability.map(|r| r.into_iter().map(Some).collect())));
     }
     // The complement of reverse reachability is successor closed. Exclude
     // unknown rows before computing even the uniformization rate.
@@ -496,7 +517,8 @@ pub(crate) fn uniformize_grid(
     }
     reserve_solver_items::<Option<RewardMoments>>(work, rows.len().saturating_mul(times.len()))?;
     if count == 0 {
-        return Ok(times.iter().map(|_| (vec![None; rows.len()], inherited)).collect());
+        return Ok((times.iter().map(|_| (vec![None; rows.len()], inherited)).collect(),
+            indicator.map(|_| vec![None; rows.len()])));
     }
     reserve_solver_items::<(RewardRow, RewardMoments)>(work, count)?;
     let mut compact = Vec::with_capacity(count);
@@ -513,10 +535,15 @@ pub(crate) fn uniformize_grid(
         compact.push(kept);
         ends.push(terminal[i].ok_or("missing certified terminal")?);
     }
-    let grid = uniformize_certified(&compact, &ends, times, tolerance, inherited, work)?;
-    Ok(grid.into_iter().map(|(values, error)| {
+    let compact_indicator = indicator.map(|g| (0..rows.len()).filter(|&i| !unknown[i]).map(|i| g[i]).collect::<Vec<_>>());
+    let (grid, probability) = uniformize_certified(
+        &compact, &ends, times, tolerance, inherited, compact_indicator.as_deref(), work,
+    )?;
+    let grid = grid.into_iter().map(|(values, error)| {
         (map.iter().map(|&i| values.get(i).copied()).collect(), error)
-    }).collect())
+    }).collect();
+    let probability = probability.map(|r| map.iter().map(|&i| r.get(i).copied()).collect());
+    Ok((grid, probability))
 }
 
 fn uniformize_certified(
@@ -525,8 +552,9 @@ fn uniformize_certified(
     times: &[Interval],
     tolerance: RewardMoments,
     inherited: PoissonMomentError,
+    indicator: Option<&[f64]>,
     work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<Vec<(Vec<RewardMoments>, PoissonMomentError)>> {
+) -> Result<(Vec<(Vec<RewardMoments>, PoissonMomentError)>, Option<Vec<Interval>>)> {
     use crate::control::inventory::reserve_solver_items;
     if rows.is_empty()
         || rows.len() != terminal.len()
@@ -588,7 +616,8 @@ fn uniformize_certified(
                 let flow = Interval::point(largest_flow).mul(seconds)?;
                 Ok((moments, inherited.shifted(flow)?))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()
+            .map(|grid| (grid, indicator.map(|g| g.iter().map(|&v| Interval::point(v)).collect())));
     }
 
     let uniform = Interval::point(rate);
@@ -641,10 +670,25 @@ fn uniformize_certified(
     }
     let mut current = terminal.to_vec();
     let mut next = vec![zero; count];
+    // The unresolved column r: accumulated at the last time node only.
+    let last = grid.len() - 1;
+    let mut probability_current: Option<Vec<Interval>> = match indicator {
+        Some(g) => {
+            reserve_solver_items::<Interval>(work, count.saturating_mul(3))?;
+            Some(g.iter().map(|&v| Interval::point(v)).collect())
+        }
+        None => None,
+    };
+    let mut probability_next = probability_current.as_ref().map(|_| vec![Interval::point(0.0); count]);
+    let mut probability_sum = probability_current.as_ref().map(|_| vec![Interval::point(0.0); count]);
+    if grid[last].error.is_some() {
+        // A zero-length last node: r = g.
+        probability_sum = probability_current.clone();
+    }
     let mut k = 0_u64;
     while pending > 0 {
         let steps = Interval::from_integer(i128::from(k));
-        for point in grid.iter_mut().filter(|point| point.error.is_none()) {
+        for (position, point) in grid.iter_mut().enumerate().filter(|(_, point)| point.error.is_none()) {
             work.charge(count)?;
             let GridPoint {
                 seconds,
@@ -662,6 +706,11 @@ fn uniformize_certified(
             for (sum, term) in accumulated.iter_mut().zip(&current) {
                 sum.mean = sum.mean.add(weight.mul(term.mean)?)?;
                 sum.second = sum.second.add(weight.mul(term.second)?)?;
+            }
+            if position == last && let (Some(sums), Some(terms)) = (probability_sum.as_mut(), probability_current.as_ref()) {
+                for (sum, term) in sums.iter_mut().zip(terms) {
+                    *sum = sum.add(weight.mul(*term)?)?;
+                }
             }
 
             // On N=k+J>k, |m1(N)|≤a+dN and
@@ -688,6 +737,13 @@ fn uniformize_certified(
                 .add(quadratic_second.mul(second)?)?
                 .upper;
             if mean_tail <= tolerance.mean.lower && second_tail <= tolerance.second.lower {
+                if position == last && let Some(sums) = probability_sum.as_mut() {
+                    // 0 ≤ Pⁿg ≤ 1: the omitted Poisson mass bounds the tail.
+                    for sum in sums.iter_mut() {
+                        *sum = sum.add(Interval::new(0.0, survival.upper)?)?
+                            .max(Interval::point(0.0)).min(Interval::point(1.0));
+                    }
+                }
                 for sum in accumulated.iter_mut() {
                     sum.mean = sum.mean.add(Interval::new(-mean_tail, mean_tail)?)?;
                     sum.second = sum
@@ -723,19 +779,33 @@ fn uniformize_certified(
         {
             *result = uniform_step(row, exit, *source, &current, uniform)?;
         }
+        if let (Some(from), Some(to)) = (probability_current.as_ref(), probability_next.as_mut()) {
+            for ((result, &here), (row, &exit)) in to.iter_mut().zip(from).zip(rows.iter().zip(&exits)) {
+                let idle = Interval::point(1.0).sub(exit.div_positive(uniform)?)?.max(Interval::point(0.0));
+                let mut value = here.mul(idle)?;
+                for edge in &row.marks {
+                    value = value.add(from[edge.target].mul(Interval::point(edge.rate).div_positive(uniform)?)?)?;
+                }
+                *result = value;
+            }
+        }
+        if let (Some(from), Some(to)) = (probability_current.as_mut(), probability_next.as_mut()) {
+            std::mem::swap(from, to);
+        }
         std::mem::swap(&mut current, &mut next);
         k = k
             .checked_add(1)
             .ok_or("reward moment Poisson index overflow")?;
     }
-    grid.into_iter()
+    let grid = grid.into_iter()
         .map(|point| {
             Ok((
                 point.accumulated,
                 point.error.ok_or("unresolved reward moment time node")?,
             ))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((grid, probability_sum))
 }
 
 /// Strongly connected components of the marked graph, in reverse
