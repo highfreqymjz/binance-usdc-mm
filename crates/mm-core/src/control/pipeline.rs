@@ -482,10 +482,21 @@ impl CommandPhases<'_> {
     }
 }
 
+/// One branch of a staged plan: its physical post-submission state, the
+/// reconciled wealth enclosure it holds (the cut's plus the cash its
+/// immediate answers booked; None without reconciled wealth), and its
+/// probability.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Branch {
+    pub state: ModelState,
+    pub wealth: Option<Interval>,
+    pub mass: f64,
+}
+
 /// S_a: the normalized post-submission state law and j_a.
 #[derive(Clone, Debug)]
 pub(crate) struct Staged {
-    pub states: Vec<(ModelState, f64)>,
+    pub states: Vec<Branch>,
     /// The reward booked by the decision itself: the requests sent now.
     pub immediate: ValueVector,
     /// Probability error of `states` as a total-variation distance (½ L1;
@@ -751,29 +762,38 @@ impl StageCut {
             if let Some(reduce) = &mut core.reduce {
                 reduce.phase = reduce_phase;
             }
-            states.push((ModelState { core, phase, wealth: cut.economic_wealth, funding_cursor: 0 }, mass));
+            states.push((ModelState { core, phase, funding_cursor: 0 }, Interval::point(0.0), mass));
         }
         }
         let states = immediate_answers(states, sent_now, phases, cut.contract, send_ns, work)?;
-        // Identical physical successors (e.g. every queue atom of an order
-        // an immediate answer removed) are one state of the law.
-        let mut merged: std::collections::BTreeMap<ModelState, f64> = std::collections::BTreeMap::new();
-        for (state, mass) in states {
-            *merged.entry(state).or_insert(0.0) += mass;
+        // Identical physical successors with the same booked cash (e.g.
+        // every queue atom of an order an immediate answer removed) are one
+        // branch of the law; the cash is keyed by its exact bounds.
+        let mut merged: std::collections::BTreeMap<(ModelState, [u64; 2]), (Interval, f64)> = std::collections::BTreeMap::new();
+        for (state, cash, mass) in states {
+            merged.entry((state, [cash.lower.to_bits(), cash.upper.to_bits()])).or_insert((cash, 0.0)).1 += mass;
         }
-        let total: f64 = merged.values().sum();
+        let total: f64 = merged.values().map(|(_, mass)| mass).sum();
         if !(total > 0.0) {
             return Err("staged state law has no mass".into());
         }
-        let states: Vec<_> = merged.into_iter().map(|(state, mass)| (state, mass / total)).collect();
+        let mut states = Vec::with_capacity(merged.len());
         if let Some(opening) = cut.economic_wealth {
+            // j_a in log units: Σ p ln((w + cash)/w) of the booked cash; the
+            // continuation is read at each branch's own wealth w + cash.
             immediate = ValueVector::zero();
-            for &(state, probability) in &states {
-                let next = state.wealth.ok_or("Unknown: staged candidate lost its wealth")?;
-                if next != opening {
-                    let growth = next.interval().ln_positive()?.sub(opening.interval().ln_positive()?)?;
+            for ((state, _), (cash, mass)) in merged {
+                let probability = mass / total;
+                let wealth = super::reward::positive_wealth(opening.add(cash)?)?;
+                if cash != Interval::point(0.0) {
+                    let growth = wealth.ln_positive()?.sub(opening.ln_positive()?)?;
                     immediate.profit = immediate.profit.add(growth.scale(probability)?)?;
                 }
+                states.push(Branch { state, wealth: Some(wealth), mass: probability });
+            }
+        } else {
+            for ((state, _), (_, mass)) in merged {
+                states.push(Branch { state, wealth: None, mass: mass / total });
             }
         }
         Ok(Staged { states, immediate, error: self.probability_tv })
@@ -785,10 +805,10 @@ impl StageCut {
 /// atoms are answered on sending: rejection, removal, or the installation
 /// of its generation in the visible queue (`market_events::installation`).
 pub(crate) fn immediate_answers(
-    mut states: Vec<(ModelState, f64)>, sent_now: [Option<joint_fill::PendingCommand>; 2],
+    mut states: Vec<(ModelState, Interval, f64)>, sent_now: [Option<joint_fill::PendingCommand>; 2],
     phases: &CommandPhases<'_>, contract: &crate::contracts::Contract, send_ns: [u64; 2],
     work: &mut dyn super::inventory::SolverWork,
-) -> Result<Vec<(ModelState, f64)>> {
+) -> Result<Vec<(ModelState, Interval, f64)>> {
     for side in 0..2 {
         let Some(command) = sent_now[side] else { continue };
         let law = phases.of(command.kind)?;
@@ -799,11 +819,11 @@ pub(crate) fn immediate_answers(
         let branches = usize::from(answered < 1.0) + law.immediate.iter().filter(|&&mass| mass > 0.0).count();
         let count = states.len().checked_mul(branches).ok_or("immediate answer state count overflow")?;
         work.charge(count)?;
-        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, count)?;
+        super::inventory::reserve_solver_items::<(ModelState, Interval, f64)>(work, count)?;
         let mut next = Vec::with_capacity(count);
-        for (state, mass) in states {
+        for (state, cash, mass) in states {
             if answered < 1.0 {
-                next.push((state, mass * (1.0 - answered)));
+                next.push((state, cash, mass * (1.0 - answered)));
             }
             for (outcome, &probability) in law.immediate.iter().enumerate() {
                 if probability == 0.0 {
@@ -826,9 +846,10 @@ pub(crate) fn immediate_answers(
                         let [(changes, certain)] = <[_; 1]>::try_from(law)
                             .map_err(|_| "a staged installation is not one certain change list")?;
                         let mut answered_state = state;
+                        let mut answered_cash = cash;
                         for change in changes {
                             if let joint_fill::Change::EconomicBbo(bbo) = change {
-                                if answered_state.wealth.is_some() && answered_state.core.inventory != 0 {
+                                if answered_state.core.inventory != 0 {
                                     use super::reward::{EconomicPrice, economic_quote_change};
                                     let price = |book: Option<[i64; 2]>| {
                                         book.map(|[bid, ask]| EconomicPrice::from_bbo_atoms(bid, ask)).transpose()
@@ -838,21 +859,21 @@ pub(crate) fn immediate_answers(
                                     let (change, _) = economic_quote_change(
                                         contract, position, price(answered_state.core.economic_bbo_atoms)?, price(bbo)?,
                                     )?;
-                                    answered_state.advance_wealth(change)?;
+                                    answered_cash = answered_cash.add(change)?;
                                 }
                                 answered_state.core.economic_bbo_atoms = bbo;
                             } else {
                                 answered_state.core.apply_change(send_ns, change)?;
                             }
                         }
-                        next.push((answered_state, mass * probability * certain));
+                        next.push((answered_state, answered_cash, mass * probability * certain));
                         continue;
                     }
                     _ => unreachable!(),
                 };
                 let mut answered_state = state;
                 answered_state.core.apply_change(send_ns, joint_fill::Change::Resolve { side, command: command.id, effect })?;
-                next.push((answered_state, mass * probability));
+                next.push((answered_state, cash, mass * probability));
             }
         }
         states = next;

@@ -21,6 +21,7 @@ pub struct Trade {
     /// optional attribution arrives, and a later report can complete it.
     #[serde(default)]
     pub managed_order_generation: Option<u64>,
+    pub forced_close_reason: Option<String>,
     pub side: i64,
     pub quantity: i64,
     pub price: i64,
@@ -296,10 +297,19 @@ impl Ledger {
         if t.fee.is_none() && t.fee_residual != 0 {
             return Err("fee residual without a fee".into());
         }
+        if t.forced_close_reason.as_deref().is_some_and(|reason| {
+            t.managed_order_id.is_some()
+                || !matches!(reason, "liquidation_execution" | "adl_execution" | "settlement_execution")
+        }) {
+            return Err("invalid forced trade attribution".into());
+        }
         if t.managed_order_generation.is_some() && t.managed_order_id.is_none() {
             return Err("trade generation lacks its managed order identity".into());
         }
         if let Some(old) = self.lookup_trade(t.id)? {
+            if old.forced_close_reason != t.forced_close_reason {
+                return Err("conflicting forced trade attribution".into());
+            }
             if old.side != t.side || old.quantity != t.quantity || old.price != t.price {
                 return Err("conflicting trade ID".into());
             }
@@ -675,7 +685,7 @@ mod tests {
             id: 17,
             native_trade_id: None,
             managed_order_id: None,
-            managed_order_generation: None,
+            managed_order_generation: None, forced_close_reason: None,
             side: 1,
             quantity: 2,
             price: 3,
@@ -707,7 +717,7 @@ mod tests {
     fn fill(id: u64, side: i64, quantity: i64, price: i64, fee: Option<i128>) -> Trade {
         Trade {
             symbol: "TEST".into(), id, native_trade_id: Some(id), managed_order_id: Some(1),
-            managed_order_generation: None, side, quantity, price, maker: Some(true),
+            managed_order_generation: None, forced_close_reason: None, side, quantity, price, maker: Some(true),
             execution_ms: Some(id), fee, fee_residual: 0,
         }
     }

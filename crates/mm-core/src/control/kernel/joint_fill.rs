@@ -1015,6 +1015,12 @@ pub(crate) mod tests {
         assert!(state.clone().apply([state.time; 2], Change::Reduction { side: 1, command: 9, filled_lots: 3, cost_ticks: Interval::point(0.0) }).is_err());
         state.apply([state.time; 2], Change::Reduction { side: 1, command: 9, filled_lots: 1, cost_ticks: Interval::point(0.5) }).unwrap();
         assert_eq!((state.inventory, state.pending[1]), (2, None));
+        // An executed reduction stays in flight, unreported, until its
+        // report: no second reduction is sent before it.
+        assert!(state.reduce.is_some_and(|reduce| reduce.executed == Some(1)));
+        assert!(state.clone().apply([state.time; 2], Change::Send { side: 0, command: reduce(1) }).is_err());
+        state.apply([state.time; 2], Change::Receipt { side: 1, command: 9 }).unwrap();
+        assert!(state.reduce.is_none());
         // A buy reduction of a long position would increase it.
         state.apply([state.time; 2], Change::Send { side: 0, command: reduce(1) }).unwrap();
         assert!(state.apply([state.time; 2], Change::Reduction { side: 0, command: 9, filled_lots: 1, cost_ticks: Interval::point(0.0) }).is_err());

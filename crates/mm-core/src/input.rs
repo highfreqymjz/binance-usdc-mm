@@ -36,6 +36,8 @@ pub enum Fact {
         generation: Option<u64>,
         trade: Trade,
     },
+    /// An identified exchange-initiated execution, without a managed order.
+    ForcedFill { trade: Trade },
     Receipt(Receipt),
     /// Actual private-stream terminal status, atomically ordered after the
     /// fills carried by that same message. Missing executions never become

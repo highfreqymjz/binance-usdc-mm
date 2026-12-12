@@ -371,7 +371,7 @@ mod evidence_tests {
 
     #[test]
     fn reads_fractional_fields_from_tagged_checkpoint() -> serde_json::Result<()> {
-        let input = r#"{"method":"Warmup","window_sha256":"window","window_records":42,"window_evicted_records":3,"plan_sha256":"plan","time_resolution":1e-9,"train_events":35,"poisson_rates":[0.20497412345678934,0.125],"note":"fixture"}"#;
+        let input = r#"{"method":"Warmup","window_sha256":"window","window_records":42,"window_evicted_records":3,"plan_sha256":"plan","time_resolution":1e-9,"train_events":35,"poisson_rates":[0.20497412345678934,0.125],"note":"fixture","mark_bins":{"edges":[2,3,5],"gains":{},"scored_through_ns":null},"fit_evaluations":17,"fit_cpu_ns":null,"fit_termination":"Converged"}"#;
         let evidence: CandidateEvidence = serde_json::from_reader(input.as_bytes())?;
         let CandidateEvidence::Warmup(payload) = &evidence else {
             panic!("expected warmup evidence");

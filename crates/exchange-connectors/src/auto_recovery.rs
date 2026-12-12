@@ -666,9 +666,9 @@ impl Recovery {
                 // delivery/delisting settlement ("settlement_autoclose-")
                 // client ids; a manual order has the venue's own. They are
                 // not order evidence of the kernel's orders and never order
-                // facts. Their fills, if any, are external fills (the session
-                // latches account_refresh_required) and show as a position or
-                // cash difference. One still open means activity this
+                // facts. Identified forced executions book against their
+                // native trade IDs without settling managed orders. Unmatched
+                // external fills remain unreconciled. An external order still open means activity this
                 // system does not control in its dedicated account: the
                 // cycle does not commit and the account stays unreconciled.
                 let (orders, external): (Vec<_>, Vec<_>) = orders.into_iter().partition(|o| {
@@ -1388,6 +1388,7 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
         equity: account.equity,
         free_margin: account.free_margin,
         position_equity: account.position_equity,
+        isolated_account: account.isolated_account,
         reconciled_position: account.position,
         facts_version: version,
         public_valid_until_ns: public_until,
@@ -2074,7 +2075,8 @@ fn attribute_known_trades(
         if booked.native_trade_id.is_some_and(|id| id != native_id) {
             return Err("conflicting native trade identity in history".into());
         }
-        let id = booked.managed_order_id.ok_or("booked trade lacks canonical managed-order identity")?;
+        // Leave history without a matching exchange order unattributed.
+        let Some(id) = booked.managed_order_id else { continue };
         if state.orders.get(&id).is_some_and(|order| order.order.has_trade(trade)) {
             fill.client_id = Some(binding.client_id(id)?);
         }

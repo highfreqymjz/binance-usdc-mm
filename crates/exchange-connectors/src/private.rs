@@ -422,6 +422,23 @@ pub(crate) fn stage_fills(
     let mut facts = Vec::new();
     let mut external = 0usize;
     for fill in fills {
+        let (id, _) = trade_identity(binding, &fill.symbol, &fill.external_id)?;
+        let reason = match fill.client_id.as_deref() {
+            Some(client) => crate::session::forced_close_halt(client).map(str::to_owned),
+            None => state.ledger.lookup_trade(id)?.and_then(|booked| booked.forced_close_reason.clone()),
+        };
+        if let Some(reason) = reason {
+            external = external.checked_add(1).ok_or("external fill count overflow")?;
+            let native_trade_id = native_trade_id(&fill.external_id)?;
+            facts.push(Fact::ForcedFill { trade: Trade {
+                symbol: fill.symbol.clone(), id, native_trade_id: Some(native_trade_id),
+                managed_order_id: None, managed_order_generation: None, forced_close_reason: Some(reason),
+                side: fill.side, quantity: fill.quantity, price: fill.price,
+                maker: fill.maker, execution_ms: Some(fill.event_ms),
+                fee: fill.fee, fee_residual: fill.fee_residual,
+            }});
+            continue;
+        }
         let Some(id) = fill.client_id.as_deref().and_then(|client| binding.order_id(client).ok())
         else {
             external = external.checked_add(1).ok_or("external fill count overflow")?;
@@ -431,16 +448,16 @@ pub(crate) fn stage_fills(
             return Err("unknown managed order; reconciliation required".into());
         }
         let native_id = native_trade_id(&fill.external_id)?;
-        let (trade_id, _) = trade_identity(binding, &fill.symbol, &fill.external_id)?;
         facts.push(Fact::Fill {
             order_id: id,
             generation: order_generation(state, id, fill.event_ms, Some((fill.side, fill.price))),
             trade: Trade {
                 symbol: fill.symbol.clone(),
-                id: trade_id,
+                id,
                 native_trade_id: Some(native_id),
                 managed_order_id: Some(id),
                 managed_order_generation: None,
+                forced_close_reason: None,
                 side: fill.side,
                 quantity: fill.quantity,
                 price: fill.price,

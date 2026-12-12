@@ -951,8 +951,10 @@ mod tests {
         let mut calibration = ServiceCalibration::default();
         let mut forgetting = Forgetting::default();
         let front = QueueBelief::point(0);
-        for (at, filled) in [0u64, 1, 1, 0].into_iter().enumerate() {
-            calibration.observe(condition(1), filled, &front, at as u64, &mut forgetting, LIMITS.0, LIMITS.1);
+        // All four at one instant: the same weight under any forgetting rate
+        // the block learns (a rate per ns would weigh later steps more).
+        for filled in [0u64, 1, 1, 0] {
+            calibration.observe(condition(1), filled, &front, 0, &mut forgetting, LIMITS.0, LIMITS.1);
         }
         let p = fitted(&calibration, 1);
         // Censored MLE: P(S ≥ 1) = 1/2, so 1 − (1 − p)⁴ = 1/2. EM stops on

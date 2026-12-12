@@ -575,22 +575,27 @@ mod tests {
         assert!(first_only.condition(&phases.answer_rates(2).unwrap()).is_err());
     }
 
-    /// Answers that cluster at the first retained time favour the fine law
-    /// over the coarse incumbent: the differences sum to the score gap, and
-    /// accumulated they establish the gain beyond its standard error.
+    /// The count follows the prospective score, whichever way it points.
+    /// Answers at 8–10 ms, just before the first retained time: the fine
+    /// law's first phase is an exponential stay (its answer density is
+    /// largest at age 0), so the single coarse phase over [0, 50 ms]
+    /// scores them higher. Against the fine incumbent, the coarse
+    /// candidate's per-sample differences sum to the score gap, and
+    /// accumulated they establish its gain beyond its standard error.
     #[test]
     fn the_phase_count_follows_the_prospective_score() {
         let points = vec![point(0.01, 0.5, 0.009), point(0.02, 0.6, 0.015), point(0.05, 1.0, 0.03)];
         let law = law(points, None, 0.0);
         let samples: Vec<(f64, Option<usize>)> = (0..20).map(|i| (0.008 + 0.0001 * i as f64, Some(0))).collect();
         let candidates = [Some(vec![0.05]), None];
-        let differences = PhaseLaw::score_differences(&law, CommandOperation::Post, &candidates, 0, &samples, &mut usize::MAX.clone()).unwrap();
+        let differences = PhaseLaw::score_differences(&law, CommandOperation::Post, &candidates, 1, &samples, &mut usize::MAX.clone()).unwrap();
         assert_eq!(differences.len(), 1);
-        assert_eq!(differences[0].0, 1);
+        assert_eq!(differences[0].0, 0);
         let fine = PhaseLaw::of(&law, CommandOperation::Post, None).unwrap().log_score(&samples, &mut usize::MAX.clone()).unwrap();
         let coarse = PhaseLaw::of(&law, CommandOperation::Post, Some(&[0.05])).unwrap()
             .log_score(&samples, &mut usize::MAX.clone()).unwrap();
-        assert!((fine - coarse - differences[0].1.iter().sum::<f64>()).abs() < 1e-9);
+        assert!(coarse > fine);
+        assert!((coarse - fine - differences[0].1.iter().sum::<f64>()).abs() < 1e-9);
         // Two formations' samples accumulate; one sample establishes nothing.
         let mut gain = crate::control::model::ScoreGain::default();
         gain.add(1, differences[0].1[0], 0.0);

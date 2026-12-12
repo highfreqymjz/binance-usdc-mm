@@ -188,8 +188,23 @@ impl MarkLaw {
         }
         let mut mean = 0.0;
         for bin in self.bins.iter().filter(|bin| bin.probability > 0.0) {
-            let width = (bin.upper - bin.lower + 1) as f64;
-            let complement = scale * (digamma(bin.upper as f64 + scale + 1.0)? - digamma(bin.lower as f64 + scale)?);
+            let count = bin.upper - bin.lower + 1;
+            let width = count as f64;
+            // A narrow bin is summed term by term (compensated, error of a
+            // few ulps); the digamma difference, whose own error is ~1e-13,
+            // only for a bin too wide to sum.
+            let complement = if count <= DIRECT_STRENGTH_TERMS {
+                let (mut sum, mut carry) = (0.0_f64, 0.0_f64);
+                for q in bin.lower..=bin.upper {
+                    let term = scale / (q as f64 + scale);
+                    let next = sum + term;
+                    carry += if sum.abs() >= term.abs() { (sum - next) + term } else { (term - next) + sum };
+                    sum = next;
+                }
+                sum + carry
+            } else {
+                scale * (digamma(bin.upper as f64 + scale + 1.0)? - digamma(bin.lower as f64 + scale)?)
+            };
             mean += bin.probability * (1.0 - complement / width);
         }
         if self.tail_probability > 0.0 {
@@ -836,6 +851,9 @@ impl MarkContext {
 
 }
 
+/// The widest mark bin `MarkLaw::mean_strength` sums term by term.
+const DIRECT_STRENGTH_TERMS: i64 = 1 << 16;
+
 #[cfg(test)]
 mod conditional_mark_tests {
     use super::*;
@@ -849,9 +867,20 @@ mod conditional_mark_tests {
         };
         let s = 2.5;
         let g = |q: f64| q / (q + s);
-        let direct = 0.5 * (1..=3).map(|q| g(q as f64)).sum::<f64>() / 3.0
-            + 0.2 * (4..=9).map(|q| g(q as f64)).sum::<f64>() / 6.0
-            + 0.3 * (0..4000).map(|n| 0.2 * 0.8f64.powi(n) * g(10.0 + n as f64)).sum::<f64>();
+        // Neumaier-compensated sums: the reference's own rounding stays far
+        // below the tolerance (a plain 4000-term sum carries ~1e-13).
+        let compensated = |terms: &mut dyn Iterator<Item = f64>| {
+            let (mut sum, mut carry) = (0.0_f64, 0.0_f64);
+            for term in terms {
+                let next = sum + term;
+                carry += if sum.abs() >= term.abs() { (sum - next) + term } else { (term - next) + sum };
+                sum = next;
+            }
+            sum + carry
+        };
+        let direct = 0.5 * compensated(&mut (1..=3).map(|q| g(q as f64))) / 3.0
+            + 0.2 * compensated(&mut (4..=9).map(|q| g(q as f64))) / 6.0
+            + 0.3 * compensated(&mut (0..4000).map(|n| 0.2 * 0.8f64.powi(n) * g(10.0 + n as f64)));
         let mean = marks.mean_strength(s).unwrap();
         assert!((mean - direct).abs() < 1e-13, "{mean} vs {direct}");
     }

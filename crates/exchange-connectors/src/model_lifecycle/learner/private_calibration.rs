@@ -3785,18 +3785,24 @@ mod price_label_tests {
     #[test]
     fn zero_and_filled_labels_mature_into_the_tilt_fit() {
         let state = State::new(crate::engine_rig::config_with(crate::engine_rig::mandate()).unwrap()).unwrap();
+        // Decisions while the official fee schedule is in force (a label
+        // carries the Maker fee law of its decision instant).
+        let fees = state.config.contract.fee_schedule.as_ref().expect("the rig contract has a fee schedule");
+        let start = fees.effective_ms * 1_000_000;
         let mut labels = DecisionLabels::default();
-        labels.mature(label(&state, 0, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
+        labels.mature(label(&state, start, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 1);
-        labels.mature(label(&state, 100, 2, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
+        labels.mature(label(&state, start + 100, 2, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 2);
-        labels.mature(label(&state, 200, 1, 1.0, forecast(0.1, None)), &state, &mut Forgetting::default());
+        labels.mature(label(&state, start + 200, 1, 1.0, forecast(0.1, None)), &state, &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 2);
         assert_eq!(labels.counts.price_unavailable, 1);
         // Both labels are one side's: the fit stays the public law.
         labels.finish_blocks(u64::MAX);
         let status = serde_json::to_value(labels.price.status()).unwrap();
-        assert_eq!(status["labels_per_side"][1].as_u64(), Some(2));
+        // The bid (side +1) is side index 0 (`usize::from(side < 0)`).
+        assert_eq!(status["labels_per_side"][0].as_u64(), Some(2));
+        assert_eq!(status["labels_per_side"][1].as_u64(), Some(0));
         assert_eq!(status["retained_windows"].as_u64(), Some(0));
         assert_eq!(status["fit"]["identified"].as_bool(), Some(false));
     }

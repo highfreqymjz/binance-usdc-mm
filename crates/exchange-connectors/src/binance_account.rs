@@ -46,6 +46,7 @@ pub struct Observation {
     /// account's equity margins it.
     #[serde(default)]
     pub position_equity: Option<i128>,
+    pub isolated_account: Option<mm_core::engine::IsolatedAccountCut>,
     pub evidence_hashes: Vec<String>,
 }
 fn money_text(v: &Value) -> Result<String> {
@@ -227,7 +228,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
     let account: Value = serde_json::from_slice(account_raw).map_err(|_| "invalid account JSON")?;
     let positions = validated_positions(binding, positions_raw)?;
     let c = &binding.contract;
-    let (position, entry, wallet, equity, free_margin, position_equity) = {
+    let (position, entry, wallet, equity, free_margin, position_equity, isolated_account) = {
         // `/fapi/v3/account` (Account-Information-V3) has no permission,
         // position-mode or margin-type fields; those are proven by
         // `binance_mode` from accountConfig and symbolConfig.
@@ -326,19 +327,44 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         // so the sum is never overstated; an open position without them
         // is refused. Not verified against the live venue.
         let floor = |v: &Value| resource_money(v, c.money_decimals);
-        let position_equity = match row {
-            Some(row) if position != 0 => floor(&row["isolatedWallet"])?
-                .checked_add(floor(&row["unRealizedProfit"])?)
-                .ok_or("isolated equity overflow")?,
-            _ => 0,
+        let bounds = |value: &Value, scale| -> Result<[i128; 2]> {
+            let (atoms, residual) = mm_core::rounded_atoms(&money_text(value)?, scale)?;
+            let lower = atoms.checked_sub(i128::from(residual < 0)).ok_or("amount lower bound overflow")?;
+            let upper = atoms.checked_add(i128::from(residual > 0)).ok_or("amount upper bound overflow")?;
+            Ok([lower, upper])
         };
+        let total_equity = bounds(&asset["marginBalance"], c.money_decimals)?;
+        let isolated_account = match row {
+            Some(row) if position != 0 => {
+                let wallet = bounds(&row["isolatedWallet"], c.money_decimals)?;
+                let unrealized = bounds(&row["unRealizedProfit"], c.money_decimals)?;
+                let mark = bounds(&row["markPrice"], c.units().price_decimals)?;
+                Some(mm_core::engine::IsolatedAccountCut {
+                    wallet,
+                    unrealized,
+                    other_equity: [
+                        total_equity[0].checked_sub(wallet[1]).and_then(|v| v.checked_sub(unrealized[1]))
+                            .ok_or("other account equity overflow")?,
+                        total_equity[1].checked_sub(wallet[0]).and_then(|v| v.checked_sub(unrealized[0]))
+                            .ok_or("other account equity overflow")?,
+                    ],
+                    position_mark: [
+                        i64::try_from(mark[0]).map_err(|_| "position mark overflow")?,
+                        i64::try_from(mark[1]).map_err(|_| "position mark overflow")?,
+                    ],
+                })
+            }
+            _ => None,
+        };
+        let position_equity = isolated_account.as_ref().map(|cut| cut.position_equity())
+            .transpose()?.map_or(0, |equity| equity[0]);
         let wallet = wallet_money(&money_text(&asset["walletBalance"])?, c.money_decimals)?;
         // Equity is the asset's `marginBalance` ("margin balance": the
         // wallet plus unrealized PnL); free margin its `availableBalance`
         // ("available balance"), never above equity. Both rounded down.
-        let equity = floor(&asset["marginBalance"])?;
+        let equity = total_equity[0];
         let free = floor(&asset["availableBalance"])?.min(equity);
-        (position, entry, wallet, equity, free, Some(position_equity))
+        (position, entry, wallet, equity, free, Some(position_equity), isolated_account)
     };
     let ((wallet, wallet_tolerance), equity, free_margin) = (wallet, equity, free_margin);
     if equity < 0 || free_margin < 0 || wallet < 0 {
@@ -359,6 +385,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         equity,
         free_margin,
         position_equity,
+        isolated_account,
         evidence_hashes: vec![hash(account_raw), hash(positions_raw)],
     })
 }

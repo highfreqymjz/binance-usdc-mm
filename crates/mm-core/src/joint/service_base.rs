@@ -453,7 +453,8 @@ mod tests {
         // Blocks of 4, 2 and 2 lots: 8²/(16 + 4 + 4) effective blocks.
         assert_eq!((cell.served, cell.ordinary), (7.0, 8.0));
         assert!((cell.effective_blocks - 64.0 / 24.0).abs() < 1e-15);
-        assert_eq!(law.strength, Some(8.0));
+        // Stored as ln s: published exp(ln 8), equal to 8 within its rounding.
+        assert!(law.strength.is_some_and(|strength| (strength - 8.0).abs() <= 8.0 * 4.0 * f64::EPSILON), "{:?}", law.strength);
         assert_eq!(learner.status().unscorable_blocks, 3);
     }
 
