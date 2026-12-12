@@ -226,11 +226,7 @@ pub(crate) struct Domain<'a> {
     /// (`depth_at_cut`); for a model reaction, every distance the law
     /// supports (`depth_in_model`). The source says which.
     pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)>,
-    /// The legal sizes of the reference policy's commands
-    /// (`for_each_candidate`): the venue rule of the release
-    /// (`release::VenueSizes`), so reference reactions and live decisions
-    /// share one legal domain; `LotGrid` only in tests.
-    pub sizes: &'a dyn SizeRule,
+
 }
 
 impl std::fmt::Debug for Domain<'_> {
@@ -257,6 +253,7 @@ pub(crate) enum DepthSource {
     /// decision may still quote on the covered book while a model reaction
     /// never does: a deliberate, conservative difference (no level law is
     /// made up for the reaction; the live level is the book's).
+    #[cfg(test)]
     Model,
 }
 
@@ -281,6 +278,7 @@ impl<'a> Domain<'a> {
     /// untracked_level` itself: exposure, and lots that leave where lots
     /// join); the level a reaction's order joins there is that law at its
     /// effect, never a level the state does not hold. None without the law.
+    #[cfg(test)]
     pub(crate) fn depth_in_model(
         queue: Option<&'a super::model::QueueRemovalLaw>,
     ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)> {
@@ -565,6 +563,7 @@ impl CandidateDomain {
 
     /// Every joint plan streamed to `visit` without forming the product,
     /// in the search priority of `for_each_from` with no prior plan.
+    #[cfg(test)]
     pub(crate) fn for_each(
         &self, work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
@@ -611,6 +610,7 @@ impl CandidateDomain {
     /// of crossing pairs is charged one unit of `work`, so
     /// the search ends where the resources do (the error of the charge,
     /// with every plan visited before it valid).
+    #[cfg(test)]
     pub(crate) fn for_each_from(
         &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
@@ -712,31 +712,6 @@ impl CandidateDomain {
     }
 }
 
-/// Every legal joint relative plan at an observation under the domain's
-/// size rule (`CandidateDomain::for_each`, `Domain::sizes`: the venue's,
-/// `release::VenueSizes`): the enumeration of a model reaction.
-pub(crate) fn for_each_candidate(
-    observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, work: &mut dyn SolverWork,
-    visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
-) -> Result<()> {
-    let mut finite = *domain;
-    for side in 0..2 {
-        finite.quote_sides[side] &= observed.orders[side].is_some();
-    }
-    let mut candidates = CandidateDomain::of(observed, &finite, tick_atoms, domain.sizes, work)?;
-    for (side, choices) in candidates.sides.iter_mut().enumerate() {
-        let cap = observed.orders[side].map_or(0, |order|
-            order.remaining.min(observed.own_remaining[side].unwrap_or(order.remaining)));
-        for level in &mut choices.levels {
-            level.maximum = level.maximum.min(cap);
-        }
-        choices.levels.retain(|level| level.minimum <= level.maximum);
-    }
-    candidates.for_each(work, &mut |plan, work| {
-        if committed_reaction(observed, plan) { visit(plan, work) } else { Ok(()) }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,7 +747,7 @@ mod tests {
             domain.sides[side].levels.iter().map(|level| level.improve_ticks).filter(|&inside| inside < 0).collect()
         };
         let domain = Domain {
-            quote_sides: [true, true], maximum_inventory_lots: 1, depth: Domain::depth_in_model(Some(&queue)), sizes: &LotGrid,
+            quote_sides: [true, true], maximum_inventory_lots: 1, depth: Domain::depth_in_model(Some(&queue)),
         };
         let candidates = CandidateDomain::of(&observed, &domain, 1, &LotGrid, work).unwrap();
         assert_eq!(deep(&candidates, 0), vec![-1]);

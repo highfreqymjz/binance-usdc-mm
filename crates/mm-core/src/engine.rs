@@ -3167,12 +3167,11 @@ impl State {
 
     /// The one value release (#407 A2) at this cut: the frozen model's
     /// event law (`ProductionLaw::from_model`), the decision exposure of
-    /// every legal plan at the cut (`decide::release_exposure`), the ordinary
+    /// the visited legal plans at the cut (`decide::exposure`), the ordinary
     /// economics (official maker schedule) and the disposal's (official
     /// taker schedule for its reduce-only reductions), the Funding
     /// calendar through T_g at its supported rates, and the net-wealth
-    /// terminal closeout certificate. Solved at
-    /// the finest span budget the resources reach (`publication::refine`).
+    /// terminal closeout certificate. One build at the cut's price resolution.
     ///
     /// Wealth-coordinate reuse requires a certified bound on the changed
     /// successors. Until such a certificate is available, solve anew.
@@ -3184,7 +3183,7 @@ impl State {
         incumbent: Option<IncumbentRelease<'_>>,
         work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>, ReleaseSolve, Option<RefreshOutcome>)> {
-        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference, release};
+        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference};
         let contract = &self.config.contract;
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
             .ok_or("Unknown: the release lacks covered market memory")?;
@@ -3200,12 +3199,10 @@ impl State {
         let tick = cut.tick_atoms;
         // The venue's size rule: reference reactions in the release and
         // live decisions admit the same legal sizes.
-        let venue_sizes = release::VenueSizes { contract, tick_atoms: tick };
         let domain = reference::Domain {
             quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
             maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
             depth: None,
-            sizes: &venue_sizes,
         };
         // The official Maker schedule with the private booked-fee residual
         // measured under it (final design §12), and the disposal's taker

@@ -1098,6 +1098,7 @@ fn physical_successor(
     Ok(PhysicalSuccessor { state, reward, x_increment, reaction_capital, pure_repricing })
 }
 
+#[cfg(test)]
 fn apply_mark(
     from: &ModelState,
     mark: &JointMark,
@@ -1135,6 +1136,7 @@ fn reaction_capital(state: &State, economics: &RowEconomics<'_>) -> Result<React
 /// The successor of one mark under a reaction policy and its reward, as
 /// the rows apply it (no counting extension): what a policy improvement
 /// scores per candidate reaction.
+#[cfg(test)]
 pub(crate) fn mark_successor(
     from: &ModelState, mark: &JointMark, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
 ) -> Result<(ModelState, ValueVector)> {

@@ -1951,9 +1951,6 @@ impl OperatingMetrics {
                     let disposal = sources.into_iter().find(|source| source.disposal);
                     serde_json::json!({ "largest_piece": piece, "disposal": disposal })
                 }),
-            "release_proposal_weights": state.control.as_ref()
-                .and_then(|control| control.active_continuation().released.as_ref())
-                .and_then(|table| table.proposal_weights()),
         }));
         if let Some(identity) = &state.service_identity {
             event = event.value("service_identity_sequence", identity.sequence);

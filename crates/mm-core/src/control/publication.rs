@@ -140,41 +140,12 @@ pub(crate) struct PublishedValue {
     /// Descending in time: the first piece ends at T.
     pub pieces: Vec<PublishedPiece>,
     pub operating_end_ns: u64,
-    /// Accepted improvement rounds.
-    pub improvements: usize,
-    /// The reference proposals' weights on the final evaluation (§5.3),
-    /// when they were computed.
-    pub proposal_weights: Option<ProposalWeights>,
     /// The disposal's reward term of the enclosure the ordinary terminal
     /// carries from T_g.
     pub disposal_reward: Option<EnclosureTerm>,
     /// `ReleaseInputs::exposure_ended`.
     exposure_ended: Option<String>,
-    /// The errors this build reached, by budget source (`refine`).
-    pub(crate) errors: ErrorReading,
-}
 
-/// How the reference proposals were weighed (§5.3, maintainer 12-09):
-/// bands with actual arrival-flux weights, bands that fell back to the
-/// conditional point law (the forward law did not complete within its
-/// cap), and the largest L1 occupancy error of a weighed band (seconds ×
-/// probability; weights rank proposals only and never enter ε_num).
-/// Journaled with the release for the live measurement (A4).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProposalWeights {
-    pub bands: usize,
-    pub fallback_bands: usize,
-    pub occupancy_error: f64,
-}
-
-impl ProposalWeights {
-    fn validate(&self) -> Result<()> {
-        if self.fallback_bands > self.bands || !(self.occupancy_error.is_finite() && self.occupancy_error >= 0.0) {
-            return Err("invalid proposal weights record".into());
-        }
-        Ok(())
-    }
 }
 
 use super::inventory::{string_heap, vec_heap};
@@ -208,8 +179,6 @@ impl PublishedValue {
         let table = ReleasedTable {
             tick_atoms,
             operating_end_ns: self.operating_end_ns,
-            improvements: self.improvements,
-            proposal_weights: self.proposal_weights,
             disposal_reward: self.disposal_reward,
             condition_partition: condition_partition.clone(),
             command_phases,
@@ -267,9 +236,6 @@ pub struct ReleasedRowValue {
 pub struct ReleasedTable {
     pub(crate) tick_atoms: i64,
     pub(crate) operating_end_ns: u64,
-    pub(crate) improvements: usize,
-    /// How the release's reference proposals were weighed (§5.3).
-    pub(crate) proposal_weights: Option<ProposalWeights>,
     /// The disposal's reward term of the enclosure carried from T_g.
     pub(crate) disposal_reward: Option<EnclosureTerm>,
     /// The proved reference policy in force from the release's start (its
@@ -421,8 +387,13 @@ impl ReleasedMoments {
 
     /// Intersect the time cones in cash coordinates before evaluating log.
     /// No deterministic bound on gains is needed for either step.
+    #[cfg(test)]
     fn read(&self, row: usize, wealth: Interval, remaining: f64) -> Result<MomentRead> {
-        let path = self.path(row, wealth)?;
+        self.read_shifted(row, wealth, remaining, Interval::point(0.0))
+    }
+
+    fn read_shifted(&self, row: usize, wealth: Interval, remaining: f64, cash: Interval) -> Result<MomentRead> {
+        let path = self.path(row, wealth.add(cash)?)?;
         let Some(support) = self.support[row] else {
             return Ok(MomentRead::Unknown("Unknown: missing cash support".into()));
         };
@@ -449,6 +420,10 @@ impl ReleasedMoments {
         let Some([mean, second]) = bounds else {
             return Ok(MomentRead::Unknown("Unknown: no moment node at this time".into()));
         };
+        // Shift before mixing: retain 2 * cash * conditional mean.
+        let support = support.add(cash)?;
+        let moments = super::value::reward_moments::RewardMoments { mean, second }.shifted(cash)?;
+        let (mean, second) = (moments.mean, moments.second);
         // E[Y] <= 0 implies P(Y <= 0) > 0. With Y <= U, nonnegative
         // Y would also have E[Y²] <= U E[Y]. Either contradiction is
         // a ruin witness. Finite moments bound the positive log part.
@@ -471,7 +446,6 @@ impl ReleasedMoments {
             Err(read) => return Ok(read),
         };
         let (lower, upper) = normalized(support, wealth)?;
-        let moments = super::value::reward_moments::RewardMoments { mean, second };
         let (log, _) = match moments.log_growth(wealth, lower, upper) {
             Ok(value) => value,
             Err(reason) if reason.starts_with("Unknown") => return Ok(MomentRead::Unknown(reason)),
@@ -482,9 +456,14 @@ impl ReleasedMoments {
     }
 
     /// Bound expected log across rows. Jensen only needs a mean ceiling.
+    #[cfg(test)]
     fn span(&self, wealth: Interval) -> Result<f64> {
+        self.shifted_span(wealth, Interval::point(0.0))
+    }
+
+    fn shifted_span(&self, wealth: Interval, cash: Interval) -> Result<f64> {
         let prefix = self.timing_path_cash.upper;
-        let path = self.support_hull.add(Interval::new(-prefix, prefix)?)?;
+        let path = self.support_hull.add(cash)?.add(Interval::new(-prefix, prefix)?)?;
         let ceiling = match path.upper {
             Some(cap) => cap,
             None => {
@@ -494,7 +473,7 @@ impl ReleasedMoments {
                 let mean = first.moments.iter().flatten()
                     .map(|m| m.mean.upper).fold(0.0, f64::max);
                 Interval::point(duration).scale(self.moment_slopes[0])?
-                    .add(Interval::point(mean))?.add(Interval::point(prefix))?.upper
+                    .add(Interval::point(mean))?.add(cash)?.add(Interval::point(prefix))?.upper
             }
         };
         let path = Interval::new(path.lower.min(0.0), ceiling.max(0.0))?;
@@ -558,10 +537,6 @@ impl ReleasedTable {
         pieces.chain(disposal).collect()
     }
 
-    pub fn proposal_weights(&self) -> Option<&ProposalWeights> {
-        self.proposal_weights.as_ref()
-    }
-
     /// Why the decision exposure did not cover every legal plan at the
     /// release's cut, when it did not (for the run log and status).
     pub fn exposure_ended(&self) -> Option<&str> {
@@ -609,9 +584,6 @@ impl ReleasedTable {
         let channels = self.condition_partition.boxes.first().map_or(0, |leaf| leaf.lower.len());
         self.condition_partition.validate(channels)?;
         let n = self.rows.len();
-        if let Some(weights) = &self.proposal_weights {
-            weights.validate()?;
-        }
         if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
             || self.rows.iter().any(|state| *state != state.canonical())
             || self.pieces.first().map(|piece| piece.end_ns) != Some(self.operating_end_ns)
@@ -836,7 +808,8 @@ impl ReleasedReader<'_> {
         let mut ruined = false;
         let mut unknown: Option<String> = None;
         let mut least: Option<Interval> = None;
-        for Branch { state, wealth, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
+        let mut cash_range = Interval::point(0.0);
+        for Branch { state, wealth, cash, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
             let Some(wealth) = *wealth else {
                 unknown.get_or_insert_with(|| "Unknown: a decision state has no reconciled wealth".into());
                 continue;
@@ -850,7 +823,8 @@ impl ReleasedReader<'_> {
                 unknown.get_or_insert_with(|| format!("Unknown: value of row {row} is unavailable"));
                 continue;
             };
-            match moments.read(moment_row, wealth, self.remaining)? {
+            cash_range = cash_range.hull(*cash);
+            match moments.read_shifted(moment_row, wealth, self.remaining, *cash)? {
                 MomentRead::Value(_) if !self.piece.available[row] => {
                     unknown.get_or_insert_with(|| format!("Unknown: row {row} exceeded the publication budget"));
                 }
@@ -869,7 +843,7 @@ impl ReleasedReader<'_> {
         let midpoint = value.midpoint();
         let offset = value.sub(Interval::point(midpoint))?;
         let half = offset.upper.max(-offset.lower);
-        let span = moments.span(least.ok_or("value read needs a state")?)?;
+        let span = moments.shifted_span(least.ok_or("value read needs a state")?, cash_range)?;
         Ok((ValueRead { value: midpoint, weights, span_error: 0.0, span }, half))
     }
 
@@ -1889,17 +1863,6 @@ impl ErrorBudget {
     }
 }
 
-/// The errors a build actually reached, by `ErrorBudget` source: the
-/// disposal's reward enclosure carried into T, the largest node span error
-/// (tails, rounding and carried input) and the largest time interpolation
-/// error of the published pieces.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ErrorReading {
-    pub(crate) disposal: f64,
-    pub(crate) tail: f64,
-    pub(crate) interpolation: f64,
-}
-
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
     let budget = ErrorBudget::even(inputs.budget);
     budget.validate()?;
@@ -1930,21 +1893,11 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let disposal = disposal(inputs, &representatives, disposal_budget, work)?;
     let evaluated = ordinary_values(inputs, representatives, vec![band], &disposal,
         tail_budget, interpolation_budget, work)?;
-    let errors = ErrorReading {
-        disposal: disposal.reward.contribution,
-        tail: evaluated.pieces.iter().flat_map(|piece| piece.values.nodes.iter().map(|node| node.span_error))
-            .filter(|error| error.is_finite()).fold(0.0, f64::max),
-        interpolation: evaluated.pieces.iter().map(|piece| piece.interpolation_error)
-            .filter(|error| error.is_finite()).fold(0.0, f64::max),
-    };
     Ok(PublishedValue {
-        errors,
         representatives: evaluated.representatives,
         bands: evaluated.bands,
         pieces: evaluated.pieces,
         operating_end_ns: inputs.operating_end_ns,
-        improvements: 0,
-        proposal_weights: None,
         disposal_reward: Some(disposal.reward),
         exposure_ended: inputs.exposure_ended.map(str::to_owned),
     })
@@ -1966,6 +1919,16 @@ mod tests {
                 MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
             ],
         }
+    }
+
+    #[test]
+    fn small_domain_immediate_cash_uses_common_cut_wealth() {
+        let moments = one_row_moments(Interval::new(-2.0, 4.0).unwrap(), 0.0);
+        let MomentRead::Value(value) = moments.read_shifted(
+            0, Interval::point(100.0), 1.0, Interval::point(-1.0),
+        ).unwrap() else { panic!() };
+        // E[C-1]=0, E[(C-1)^2]=4-2+1=3. Omitting the cross term gives 5.
+        assert!(value.contains(-0.00015) && !value.contains(-0.00025));
     }
 
     /// A moment read classifies by the whole-path support at its own

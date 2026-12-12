@@ -174,20 +174,13 @@ def release_solve_summary(events):
         solve = diagnostic.get("release_solve")
         if not isinstance(solve, dict):
             continue
-        weights = diagnostic.get("release_proposal_weights")
-        key = json.dumps([solve, weights, diagnostic.get("release_enclosure")], sort_keys=True)
+        key = json.dumps([solve, diagnostic.get("release_enclosure")], sort_keys=True)
         if key in seen:
             continue
         seen.add(key)
         item = dict(solve)
-        # #752: the share of policy bands whose proposals fell back to the
-        # conditional point law; None when the weights were not computed.
-        item["proposal_weights"] = weights
         # A5: the reward terms behind the enclosure (largest piece, disposal).
         item["enclosure"] = diagnostic.get("release_enclosure")
-        bands = weights.get("bands") if isinstance(weights, dict) else None
-        item["proposal_fallback_share"] = (weights["fallback_bands"] / bands
-                                           if isinstance(bands, int) and bands > 0 else None)
         releases.append(item)
     spans = [item.get("node_span_error_max") for item in releases
              if isinstance(item.get("node_span_error_max"), (int, float))]

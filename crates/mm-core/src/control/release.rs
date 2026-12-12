@@ -225,18 +225,6 @@ impl Switch {
         Ok(())
     }
 
-    /// Per ordinary row: its successor law over disposal rows. A wealth
-    /// cell must cover the whole switched interval. Rows outside the
-    /// disposal strip have no successor.
-    pub(crate) fn successors(&self, disposal: &Representatives) -> Result<Vec<Vec<(usize, f64)>>> {
-        self.points.iter().map(|state| match state {
-            None => Ok(Vec::new()),
-            Some(state) => match disposal.index(state) {
-                Some(row) => Ok(vec![(row, 1.0)]),
-                None => Err("switched point has no disposal row".into()),
-            },
-        }).collect()
-    }
 
 }
 
@@ -278,18 +266,6 @@ pub(crate) fn physical_funding_successor(
     let mut next = calendar_successor(state, ordinal)?;
     next.core.collateral_cash(contract, cash)?;
     Ok((next, cash))
-}
-
-/// Per row: its successor law across the Funding settlement `ordinal`
-/// (the row of the same physical state at the next cursor), or none for a
-/// row at another cursor or whose successor has no row.
-pub(crate) fn funding_successors(representatives: &Representatives, ordinal: usize,
-    contract: &crate::contracts::Contract, rate: Interval) -> Vec<Vec<(usize, f64)>> {
-    representatives.nodes.iter().map(|node| {
-        physical_funding_successor(node.state, contract, rate, ordinal).ok().map(|pair| pair.0)
-            .and_then(|successor| representatives.funding_index(&successor))
-            .map_or_else(Vec::new, |target| vec![(target, 1.0)])
-    }).collect()
 }
 
 #[cfg(test)]

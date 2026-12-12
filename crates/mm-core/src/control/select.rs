@@ -1130,7 +1130,6 @@ pub(crate) fn optimize_live_quotes(
         let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
         let condition = table.condition_partition.project(&rates)?;
         let lattice = &boundary.inventory_lattice;
-        let venue_sizes = super::release::VenueSizes { contract: inputs.contract, tick_atoms: inputs.tick_atoms };
         let decision_law = super::decide::DecisionLaw {
             phases: &phases,
             condition,
@@ -1138,7 +1137,6 @@ pub(crate) fn optimize_live_quotes(
                 quote_sides: [inputs.bid_lots.is_some(), inputs.ask_lots.is_some()],
                 maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
                 depth: super::reference::Domain::depth_at_cut(inputs, model.execution.queue_removal.as_ref()),
-                sizes: &venue_sizes,
             },
         };
         // Executable here: the engine's quote gate, and resting orders and
@@ -1608,8 +1606,6 @@ mod tests {
         let table = ReleasedTable {
             tick_atoms: 1,
             operating_end_ns: END_NS,
-            improvements: 0,
-            proposal_weights: None,
             disposal_reward: None,
             reference: Vec::new(),
             condition_partition: ConditionPartition::coarse(0),
@@ -1690,7 +1686,7 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None },
         };
         let table = release(cut, &law, &laws, measure, threshold, value);
         let mut work = usize::MAX;
@@ -1730,14 +1726,14 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
         let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
         assert!(!exposure.points.is_empty());
         let branches: Vec<_> = exposure.points.iter().map(|&(state, mass)| crate::control::pipeline::Branch {
-            state, wealth: exposure.wealth, mass,
+            state, wealth: exposure.wealth, cash: crate::control::interval::Interval::point(0.0), mass,
         }).collect();
         let reader = table.reader(0).unwrap();
         assert!(reader.read(&branches).is_ok());
@@ -1782,7 +1778,7 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
         };
         let bid_lots: Measure = bid_remaining;
         let table = release(&cut, &law, &laws, bid_lots, 3.5, &|class, above| match (working(class), above) {
@@ -1814,7 +1810,7 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, false], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, false], maximum_inventory_lots: 6, depth: None },
         };
         let worth = |lots: u64| -> f64 { match lots { 1 => 0.00020, 2 => 0.00030, 3 => 0.00090, 4 => 0.00040, 5 => 0.00025, 6 => 0.00035, _ => 0.0 } };
         let table = release_rows(&cut, &[&law], &laws, &|state| {
@@ -1850,7 +1846,7 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
         };
         let bid_lots: Measure = bid_remaining;
         let table = release_bands(&cut, &law, &laws, bid_lots, &[2.5, 4.5], &|class, band| match (working(class), band) {
@@ -1877,7 +1873,7 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
         };
         let ask_lots: Measure = ask_remaining;
         let table = release_bands(&cut, &law, &laws, ask_lots, &[1.5, 5.5], &|class, band| match (working(class), band) {
@@ -1905,7 +1901,7 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
         };
         let bid_lots: Measure = bid_remaining;
         let table = release(&cut, &law, &laws, bid_lots, 3.5, &|class, above| match (working(class), above) {
@@ -2112,7 +2108,7 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let mut work = usize::MAX;
         let states = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap().points;
@@ -2142,7 +2138,7 @@ mod tests {
         let phases = CommandPhases { laws: laws.each_ref() };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
-            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         // The third check exhausts the resources: it spends the whole

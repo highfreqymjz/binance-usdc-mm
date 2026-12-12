@@ -90,7 +90,9 @@ pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
     let immediate = immediate_value(staged)
         .map_err(|reason| format!("Unknown: numerically unresolved: the plan's request reward: {reason}"))?;
     let q = immediate.midpoint() + read.value;
-    let truncation = staged.error * read.span;
+    // An exact staged law needs no bound on unrelated rows. In
+    // particular 0 * infinity must not turn a finite read into NaN.
+    let truncation = if staged.error == 0.0 { 0.0 } else { staged.error * read.span };
     if !(q.is_finite() && truncation.is_finite() && truncation >= 0.0) {
         return Err("Unknown: numerically unresolved: the plan's value is not finite".into());
     }
@@ -776,7 +778,7 @@ pub(crate) fn exposure(
             {
                 return Err("release exposure needs a nonnegative state law".into());
             }
-            for &super::pipeline::Branch { state, wealth: held, mass } in &stage.states {
+            for &super::pipeline::Branch { state, wealth: held, mass, .. } in &stage.states {
                 if mass > 0.0 {
                     if let Some(held) = held {
                         wealth = Some(wealth.map_or(held, |hull| hull.hull(held)));
@@ -849,6 +851,7 @@ impl Selector {
             return false;
         }
         for (stage, baseline) in stages.iter().zip(&self.baseline) {
+            if stage.states.iter().any(|branch| branch.cash != Interval::point(0.0)) { continue; }
             let Ok(immediate) = immediate_value(stage) else { continue };
             let Ok(continuation) = reader.score_upper(stage.states.len().saturating_mul(2)) else { continue };
             if !continuation.is_finite() {
@@ -1165,7 +1168,7 @@ mod tests {
         let mut immediate = ValueVector::zero();
         immediate.resources[REQUESTS] = Interval::point(requests);
         let staged = Staged {
-            states: vec![crate::control::pipeline::Branch { state: base(), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
+            states: vec![crate::control::pipeline::Branch { state: base(), cash: Interval::point(0.0), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
             immediate, error: 0.0,
         };
         (staged, ValueRead { value, weights: vec![(row, 1.0)], span_error, span: 0.01 })
@@ -1457,7 +1460,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         state.core.inventory = 1;
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
         for working_bid in [false, true] {
             if working_bid {
                 state.core.orders[0] = Some(joint_fill::Order {
@@ -1482,7 +1485,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
         let mut work = usize::MAX;
         let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
         let visit = |known: &[RelativeCommand]| {
@@ -1524,7 +1527,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
         let mut work = usize::MAX;
         let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
         let visit = |prior: &[&[RelativeCommand]]| {
@@ -1579,7 +1582,7 @@ mod tests {
     /// and without a working order, at several inventories.
     #[test]
     fn priority_search_matches_brute_force() {
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
         for inventory in [-2i64, 0, 1] {
             for working_bid in [false, true] {
                 let mut state = base();
@@ -1631,7 +1634,7 @@ mod tests {
         let mut state = base();
         state.core.economic_bbo_atoms = Some([100, 104]);
         let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None, sizes: &crate::control::reference::LotGrid };
+        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
         let mut work = usize::MAX;
         let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
         let mut budget = 8usize;
