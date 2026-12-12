@@ -3229,66 +3229,36 @@ impl State {
             }).collect();
         settlements.sort_by_key(|settlement| settlement.at_ns);
         let parameters = &model.market.parameters;
-        // One release of the model on a condition partition: the law, the
-        // decision exposure and the reference on those leaves, the value
-        // (one build at the action resolution, or refined to the finest
-        // span the resources reach). Only partition comparison needs a
-        // decision at this cut.
-        // The most atoms a deep installation's level law took in any solve
-        // of this pass (`ProductionLaw::level_law_atoms`), for the run log.
-        let level_law_atoms = std::sync::atomic::AtomicUsize::new(0);
-        let solve = |partition: &crate::control::condition::ConditionPartition, finest: bool,
-                     work: &mut dyn crate::control::inventory::SolverWork|
-            -> Result<(publication::ReleasedTable, Option<decide::Selection>, crate::control::condition::ConditionLeaves, publication::PublishedValue)>
-        {
-            let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
-            let events = law.as_law();
-            let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
-            let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
-            // The cut's depth domain under this law's depth queue.
-            let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
-            let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
-            // Coverage only: a plan the quote gate would refuse at the
-            // decision adds rows, never a value a decision reads for itself.
-            let (exposure, plans) = decide::release_exposure(&cut, &decision_law, &|_, _| Ok(()), !finest, work)?;
-            let inputs = publication::ReleaseInputs {
-                law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-                exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
-                funding: &settlements, budget: resolution,
-                domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
-            };
-            let published = if finest {
-                publication::refine(inputs, resolution, work)?
-            } else {
-                publication::build(&inputs, work)?
-            };
-            let table = published.table(tick, partition, law.phases.clone())?;
-            // The release's own-cut decision sends nothing: not bounded by
-            // the cut's momentary request quota (A3 #759).
-            let selection = plans.map(|plans| plans.score(&cut, &table, work)).transpose()?;
-            level_law_atoms.fetch_max(law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
-            Ok((table, selection, law.chain.0.clone(), published))
+        // Learner owns partition selection. Older snapshots and evidence
+        // without identifiable regimes project onto a single box.
+        let coarse;
+        let partition = match &model.market.conditional_exposure.partition {
+            Some(partition) => partition,
+            None => {
+                coarse = crate::control::condition::ConditionPartition::coarse(parameters.channels.len());
+                &coarse
+            }
         };
-        // A monetary refresh defect cannot certify changed wealth rows.
-        // Recompute directly without enumerating the cut for a refused reuse.
+        let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
+        let events = law.as_law();
+        let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
+        let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
+        // The cut's depth domain under this law's depth queue.
+        let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
+        let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
+        // Coverage only: a plan the quote gate would refuse at the
+        // decision adds rows, never a value a decision reads for itself.
+        let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
+        let inputs = publication::ReleaseInputs {
+            law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
+            exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
+            funding: &settlements, budget: resolution,
+            domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
+        };
+        let published = publication::build(&inputs, work)?;
+        let table = published.table(tick, partition, law.phases.clone())?;
         let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
-        // §4 step 3, residual refinement (`decide::refine_condition_partition`),
-        // each candidate's cost measured by wall time.
-        let started = std::time::Instant::now();
-        let (_, selection, leaves, _) = solve(&crate::control::condition::ConditionPartition::coarse(parameters.channels.len()), false, work)?;
-        let partition = decide::refine_condition_partition(
-            parameters, (selection.ok_or("condition comparison is missing its selection")?, leaves, started.elapsed()),
-            &mut |candidate, work| {
-                let began = std::time::Instant::now();
-                let solved = solve(candidate, false, work).and_then(|(_, selection, leaves, _)| {
-                    Ok((selection.ok_or("condition comparison is missing its selection")?, leaves))
-                });
-                (solved, began.elapsed())
-            },
-            work,
-        )?;
-        let (table, _, _, published) = solve(&partition, true, work)?;
-        let level_law_atoms = level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
+        let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let canonical_states = published.representatives.nodes.len();
         let physical_states = published.representatives.physical_states();
         let generator_nonzeros = published.bands.iter().map(|band| band.rows.column.len())

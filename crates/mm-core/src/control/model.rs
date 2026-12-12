@@ -231,6 +231,8 @@ pub struct ConditionExposurePoint {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConditionalExposureEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<super::condition::ConditionPartition>,
     pub parameters_sha256: String,
     pub through: Watermark,
     pub covered_seconds: f64,
@@ -242,10 +244,61 @@ pub struct ConditionalExposureEvidence {
 
 impl ConditionalExposureEvidence {
     pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
-        Self { parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Vec::new() }
+        Self { partition: None, parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Vec::new() }
+    }
+
+    /// On model publication only, compare each channel's low/high rate
+    /// regimes at its exposure-weighted mean. The Poisson likelihood gain
+    /// must pay for the extra fitted rate and the choice of channel.
+    pub fn fit_partition(&mut self, law: &Parameters) -> Result<()> {
+        use super::condition::{ConditionPartition, intensities};
+        let n = law.channels.len();
+        let mut partition = ConditionPartition::coarse(n);
+        if self.complete && self.points.len() > 1 && n > 0
+            && self.points.iter().all(|p| p.events.len() == n)
+        {
+            let mut mean = vec![0.0; n];
+            for p in &self.points {
+                let rates = intensities(law, &p.memory, &p.features)?;
+                for (m, r) in mean.iter_mut().zip(rates) {
+                    *m += r * (p.seconds / self.covered_seconds);
+                }
+            }
+            let mut bins = vec![[(0.0_f64, 0.0_f64); 2]; n];
+            for p in &self.points {
+                for (axis, r) in intensities(law, &p.memory, &p.features)?.into_iter().enumerate() {
+                    let bin = &mut bins[axis][usize::from(r >= mean[axis])];
+                    bin.0 += p.seconds;
+                    bin.1 += p.events[axis] as f64;
+                }
+            }
+            let log_fit = |t: f64, k: f64| if k == 0.0 { 0.0 } else { k * (k / t).ln() };
+            let mut best = (self.points.len() as f64).ln() + 2.0 * (n as f64).ln();
+            let mut split = None;
+            for (axis, [(t, k), (u, j)]) in bins.into_iter().enumerate() {
+                if t <= 0.0 || u <= 0.0 { continue; }
+                let gain = 2.0 * (log_fit(t, k) + log_fit(u, j) - log_fit(t + u, k + j));
+                if gain.is_finite() && gain > best {
+                    best = gain;
+                    split = Some(axis);
+                }
+            }
+            if let Some(axis) = split {
+                let mut high = partition.boxes[0].clone();
+                high.lower[axis] = Some(mean[axis]);
+                partition.boxes[0].upper[axis] = Some(mean[axis]);
+                partition.boxes.push(high);
+            }
+        }
+        partition.validate(n)?;
+        self.partition = Some(partition);
+        Ok(())
     }
 
     fn validate(&self, law: &MarketLaw) -> Result<()> {
+        if let Some(partition) = &self.partition {
+            partition.validate(law.parameters.channels.len())?;
+        }
         self.through.validate()?;
         if self.parameters_sha256 != law.parameters_sha256
             || !is_sha256(&self.parameters_sha256)
@@ -2015,6 +2068,7 @@ impl Model {
         model.market.parameters_sha256 = crate::joint::controller::fingerprint(&model.market.parameters)?;
         // 1000 covered seconds at the empty memory.
         model.market.conditional_exposure = ConditionalExposureEvidence {
+            partition: None,
             parameters_sha256: model.market.parameters_sha256.clone(),
             through: through.clone(),
             covered_seconds: 1000.0,

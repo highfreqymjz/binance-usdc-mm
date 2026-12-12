@@ -760,7 +760,6 @@ pub(crate) struct Exposure {
 /// enumeration the resources end keeps the states of the plans it visited
 /// and says so (`Exposure::ended`); one that visits no plan with a staged
 /// law is the release's error.
-#[cfg(test)]
 pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
