@@ -228,6 +228,9 @@ pub(crate) struct RewardEdge {
     pub second: Interval,
     pub support: Interval,
     pub magnitude: f64,
+    /// Source qX in money, evaluated from integer price and quantity
+    /// atoms. Present only when *every* mark is pure inventory repricing.
+    pub inventory_potential: Option<Interval>,
     pub release: f64,
     pub capital: Option<f64>,
 }
@@ -238,6 +241,7 @@ impl RewardEdge {
         Self {
             target, rate: 0.0, first: zero, second: zero,
             support: Interval { lower: f64::INFINITY, upper: f64::NEG_INFINITY },
+            inventory_potential: None,
             magnitude: 0.0, release: f64::NEG_INFINITY, capital: None,
         }
     }
@@ -386,7 +390,7 @@ pub(crate) fn uniformize(
 
 /// Rows that reach (or are) a row whose terminal is None: reverse
 /// reachability over the marked edges, O(rows + edges).
-fn uncertified(
+pub(crate) fn uncertified(
     rows: &[RewardRow],
     terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
@@ -461,21 +465,47 @@ pub(crate) fn uniformize_grid(
         return Err("invalid reward moment segment".into());
     }
     let unknown = uncertified(rows, terminal, work)?;
-    let zero = RewardMoments { mean: Interval::point(0.0), second: Interval::point(0.0) };
-    crate::control::inventory::reserve_solver_items::<RewardMoments>(work, terminal.len())?;
-    let filled: Vec<RewardMoments> = terminal.iter().map(|end| end.unwrap_or(zero)).collect();
-    let grid = uniformize_certified(rows, &filled, times, tolerance, inherited, work)?;
-    Ok(grid
-        .into_iter()
-        .map(|(moments, error)| {
-            let moments = moments
-                .into_iter()
-                .zip(&unknown)
-                .map(|(value, &unknown)| (!unknown).then_some(value))
-                .collect();
-            (moments, error)
-        })
-        .collect())
+    use crate::control::inventory::reserve_solver_items;
+    if !unknown.iter().any(|missing| *missing) {
+        reserve_solver_items::<RewardMoments>(work, terminal.len())?;
+        let ends = terminal.iter().copied().flatten().collect::<Vec<_>>();
+        return uniformize_certified(rows, &ends, times, tolerance, inherited, work)?
+            .into_iter().map(|(values, error)| Ok((values.into_iter().map(Some).collect(), error))).collect();
+    }
+    // The complement of reverse reachability is successor closed. Exclude
+    // unknown rows before computing even the uniformization rate.
+    reserve_solver_items::<usize>(work, rows.len())?;
+    let mut map = vec![usize::MAX; rows.len()];
+    let mut count = 0;
+    for (i, missing) in unknown.iter().enumerate() {
+        if !missing {
+            map[i] = count;
+            count += 1;
+        }
+    }
+    reserve_solver_items::<Option<RewardMoments>>(work, rows.len().saturating_mul(times.len()))?;
+    if count == 0 {
+        return Ok(times.iter().map(|_| (vec![None; rows.len()], inherited)).collect());
+    }
+    reserve_solver_items::<(RewardRow, RewardMoments)>(work, count)?;
+    let mut compact = Vec::with_capacity(count);
+    let mut ends = Vec::with_capacity(count);
+    for (i, row) in rows.iter().enumerate() {
+        if unknown[i] { continue; }
+        work.charge(1 + row.marks.len())?;
+        reserve_solver_items::<RewardEdge>(work, row.marks.len())?;
+        let mut kept = row.clone();
+        for edge in &mut kept.marks {
+            edge.target = map[edge.target];
+            if edge.target == usize::MAX { return Err("open certified reward graph".into()); }
+        }
+        compact.push(kept);
+        ends.push(terminal[i].ok_or("missing certified terminal")?);
+    }
+    let grid = uniformize_certified(&compact, &ends, times, tolerance, inherited, work)?;
+    Ok(grid.into_iter().map(|(values, error)| {
+        (map.iter().map(|&i| values.get(i).copied()).collect(), error)
+    }).collect())
 }
 
 fn uniformize_certified(
@@ -871,6 +901,7 @@ impl CashSupport {
     }
 
     /// The two-sided range, when the upper bound is certified.
+    #[cfg(test)]
     pub(crate) fn interval(self) -> Option<Interval> {
         self.upper.map(|upper| Interval { lower: self.lower, upper })
     }
@@ -914,14 +945,32 @@ fn potential(
     component: &[usize],
     id: usize,
     members: &[usize],
-    phi: &mut [Option<f64>],
+    phi: &mut [Option<Interval>],
     queue: &mut Vec<usize>,
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<bool> {
     let Some(&root) = members.first() else {
         return Err("empty strongly connected component".into());
     };
-    phi[root] = Some(0.0);
+    // The inventory coordinate is a state function, not a sum of
+    // floating point edge differences. Enclose it once at each endpoint.
+    // No tolerance may erase a fee, fill or other irreversible cash.
+    let mut structural = members.len() > 1;
+    for &row in members {
+        work.charge(rows[row].marks.len().saturating_add(1))?;
+        for edge in &rows[row].marks {
+            if component[edge.target] != id { continue; }
+            match edge.inventory_potential {
+                Some(value) if phi[row].is_none_or(|prior| prior == value) => phi[row] = Some(value),
+                _ => structural = false,
+            }
+        }
+    }
+    if structural && members.iter().all(|&row| phi[row].is_some()) {
+        return Ok(true);
+    }
+    for &row in members { phi[row] = None; }
+    phi[root] = Some(Interval::point(0.0));
     queue.clear();
     queue.push(root);
     let mut head = 0;
@@ -936,16 +985,16 @@ fn potential(
             if edge.support.lower != edge.support.upper {
                 return Ok(false);
             }
-            let sum = Interval::point(here).add(Interval::point(edge.support.lower))?;
+            let sum = here.add(Interval::point(edge.support.lower))?;
             if sum.lower != sum.upper {
                 return Ok(false);
             }
             match phi[edge.target] {
                 None => {
-                    phi[edge.target] = Some(sum.lower);
+                    phi[edge.target] = Some(sum);
                     queue.push(edge.target);
                 }
-                Some(there) if there == sum.lower => {}
+                Some(there) if there == sum => {}
                 Some(_) => return Ok(false),
             }
         }
@@ -1008,7 +1057,8 @@ pub(crate) fn cash_support(
     let order = resolution_order(rows, &component, count, work)?;
     let mut lower: Vec<Option<f64>> = vec![None; count];
     let mut upper: Vec<Option<f64>> = vec![None; count];
-    let mut phi: Vec<Option<f64>> = vec![None; n];
+    reserve_solver_items::<Option<Interval>>(work, n)?;
+    let mut phi: Vec<Option<Interval>> = vec![None; n];
     let mut exact = vec![false; starts.len() - 1];
     let mut queue = Vec::with_capacity(n);
     for &id in &order {
@@ -1020,13 +1070,13 @@ pub(crate) fn cash_support(
         let mut high: Option<f64> = Some(f64::NEG_INFINITY);
         for &row in group {
             work.charge(rows[row].marks.len().saturating_add(1))?;
-            let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { 0.0 };
+            let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { Interval::point(0.0) };
             let Some(cash) = terminal_cash[row] else {
                 low = None;
                 high = None;
                 break;
             };
-            let shifted = cash.add(Interval::point(shift))?;
+            let shifted = cash.add(shift)?;
             low = low.map(|held| held.min(shifted.lower));
             high = high.zip(shifted.upper).map(|(held, value)| held.max(value));
             for edge in &rows[row].marks {
@@ -1045,20 +1095,20 @@ pub(crate) fn cash_support(
                 // The target row's own range, recovered from its
                 // component's frame: L_j = L_B − φ(j), U_j = U_B − φ(j).
                 let back = if exact[target] {
-                    Interval::point(0.0).sub(Interval::point(phi[edge.target].ok_or("unlabelled target")?))?
+                    Interval::point(0.0).sub(phi[edge.target].ok_or("unlabelled target")?)?
                 } else {
                     Interval::point(0.0)
                 };
                 let reached_low = lower[target]
                     .map(|after| {
                         let own = Interval::point(after).add(back)?.lower;
-                        Interval::point(own).add(edge.support).and_then(|sum| sum.add(Interval::point(shift)))
+                        Interval::point(own).add(edge.support).and_then(|sum| sum.add(shift))
                     })
                     .transpose()?;
                 let reached_high = upper[target]
                     .map(|after| {
                         let own = Interval::point(after).add(back)?.upper;
-                        Interval::point(own).add(edge.support).and_then(|sum| sum.add(Interval::point(shift)))
+                        Interval::point(own).add(edge.support).and_then(|sum| sum.add(shift))
                     })
                     .transpose()?;
                 low = low.zip(reached_low).map(|(held, value)| held.min(value.lower));
@@ -1072,8 +1122,8 @@ pub(crate) fn cash_support(
         .map(|row| {
             let id = component[row];
             let Some(low) = lower[id] else { return Ok(None) };
-            let shift = if exact[id] { phi[row].ok_or("unlabelled member")? } else { 0.0 };
-            let back = Interval::point(0.0).sub(Interval::point(shift))?;
+            let shift = if exact[id] { phi[row].ok_or("unlabelled member")? } else { Interval::point(0.0) };
+            let back = Interval::point(0.0).sub(shift)?;
             let low = Interval::point(low).add(back)?.add(Interval::point(flow.lower))?.lower;
             let high = upper[id]
                 .map(|high| Interval::point(high).add(back)?.add(Interval::point(flow.upper)).map(|sum| sum.upper))
@@ -1134,7 +1184,8 @@ pub(crate) fn required_start_wealth(
     let count = starts.len() - 1;
     let order = resolution_order(rows, &component, count, work)?;
     let mut shared: Vec<Option<f64>> = vec![None; count];
-    let mut phi: Vec<Option<f64>> = vec![None; n];
+    reserve_solver_items::<Option<Interval>>(work, n)?;
+    let mut phi: Vec<Option<Interval>> = vec![None; n];
     let mut exact = vec![false; starts.len() - 1];
     let mut queue = Vec::with_capacity(n);
     for &id in &order {
@@ -1168,12 +1219,12 @@ pub(crate) fn required_start_wealth(
                     break 'members;
                 };
                 // The target row's own requirement: K_j = max(0, K_B + φ(j)).
-                let lift = if exact[target] { phi[edge.target].ok_or("unlabelled target")? } else { 0.0 };
-                let after = Interval::point(frame).add(Interval::point(lift))?.upper.max(0.0);
+                let lift = if exact[target] { phi[edge.target].ok_or("unlabelled target")? } else { Interval::point(0.0) };
+                let after = Interval::point(frame).add(lift)?.upper.max(0.0);
                 local = local.max(Interval::point(after).add(Interval::point(edge.release))?.upper);
             }
-            let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { 0.0 };
-            floor = floor.max(Interval::point(local).sub(Interval::point(shift))?.upper);
+            let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { Interval::point(0.0) };
+            floor = floor.max(Interval::point(local).sub(shift)?.upper);
         }
         shared[id] = certified.then_some(floor);
     }
@@ -1182,8 +1233,8 @@ pub(crate) fn required_start_wealth(
             let id = component[row];
             shared[id]
                 .map(|floor| {
-                    let shift = if exact[id] { phi[row].ok_or("unlabelled member")? } else { 0.0 };
-                    let own = Interval::point(floor).add(Interval::point(shift))?.upper.max(0.0);
+                    let shift = if exact[id] { phi[row].ok_or("unlabelled member")? } else { Interval::point(0.0) };
+                    let own = Interval::point(floor).add(shift)?.upper.max(0.0);
                     Ok(Interval::point(own).add(outflow)?.upper)
                 })
                 .transpose()

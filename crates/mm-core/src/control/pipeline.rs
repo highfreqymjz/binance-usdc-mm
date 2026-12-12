@@ -263,6 +263,8 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         touch_lots,
         own_level: [None; 2],
         official_mark_exact_atoms: Some(cut.official_mark.exact_atoms()?),
+        rounded_mark: false,
+        isolated_basis: cut.isolated_basis,
         time: cut.now_ns,
         orders,
         pending,
@@ -333,6 +335,12 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
             });
         }
         _ => return Err("Unknown: the cut holds more than one protective reduction".into()),
+    }
+    if initial.inventory != cut.inventory_lots && initial.inventory != 0 {
+        return Err("Unknown: an unbooked reduction requires an updated collateral cut".into());
+    }
+    if initial.inventory == 0 && initial.isolated_basis.is_some() {
+        initial.isolated_basis = Some([0; 2]);
     }
     track_own_levels(cut, &mut initial)?;
     Ok((initial, queue_orders))

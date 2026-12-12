@@ -1534,7 +1534,125 @@ fn normalize(marks: &mut [JointMark]) -> Result<()> {
     Ok(())
 }
 
+impl ProductionLaw<'_> {
+    /// First-exit envelope under the finite reference. The public chain
+    /// can jump arbitrarily often. Its inventory repricing telescopes,
+    /// while irreversible executions consume a finite number of atoms.
+    fn committed_boundary(
+        &self, state: &ModelState, release: &crate::control::publication::ReleaseInputs<'_>,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
+        use crate::control::value::reward_moments::{BoundaryCertificate, CashSupport, RewardMoments};
+        let contract = release.contract;
+        let core = &state.core;
+        let Some(clearance) = contract.liquidation_fee_18 else { return Ok(None) };
+        let Some(taker) = release.disposal_economics.pricing.taker_fee else { return Ok(None) };
+        let Some([bid, ask]) = core.economic_bbo_atoms else { return Ok(None) };
+        let cap = contract.limits.max_price;
+        if cap <= 0 || bid <= 0 || ask <= bid || ask > cap
+            || !contract.fee_schedule.as_ref().is_some_and(|s| s.usable_at(release.cutoff_ns / 1_000_000))
+        {
+            return Ok(None);
+        }
+        let Ok(mark_law) = &self.mark else { return Ok(None) };
+        work.charge(mark_law.bases.len().saturating_add(release.funding.len()).saturating_add(contract.maintenance.len()))?;
+        let scale = 10_i128.pow(crate::facts::MARK_EXACT_SCALE.into());
+        let basis = mark_law.bases.iter().map(|(basis, _)| *basis).max().unwrap_or(0).max(0);
+        let Some(current) = core.official_mark_exact_atoms else { return Ok(None) };
+        let ceiling = (i128::from(cap) * scale).checked_add(basis / 2 + basis % 2)
+            .ok_or("Unknown: Mark envelope overflow")?.max(current);
+        let max_mark = i64::try_from(ceiling / scale + i128::from(ceiling % scale != 0))
+            .map_err(|_| "Unknown: Mark outside price units")?;
+        let [buy, sell] = core.committed_lots()?;
+        let atoms = |lots: u64| release.economics.pricing.quantity_atoms(lots);
+        let purchases = atoms(buy)?;
+        let sales = atoms(sell)?;
+        let q = release.economics.pricing.quantity_atoms(core.inventory)?;
+        // A forced close may retire all of q before any delayed fills.
+        // Only same-direction inventory can enlarge the peak. Never net
+        // opposite inventory against commitments across a liquidation.
+        let long = q.max(0).checked_add(purchases).ok_or("Unknown: long commitment overflow")?;
+        let short = sales.checked_sub(q.min(0)).ok_or("Unknown: short commitment overflow")?;
+        let peak = long.max(short);
+        // A reduction only retires inventory. Across reversals every
+        // reduced atom was either present now or supplied by a committed fill.
+        let opening = i128::from(purchases) + i128::from(sales);
+        let reduced = i128::from(q).abs() + opening;
+        let money = Interval::from_integer(10_i128.pow(contract.money_decimals.into()));
+        let unit = Interval::from_integer(contract.notional(cap, 1)?).div_positive(money)?;
+        let maker = release.economics.pricing.maker_fee.absolute_fee_per_atom(cap, unit)?;
+        let taker = taker.absolute_fee_per_atom(cap, unit)?;
+        // Per-atom upward rounding covers partial liquidations, ordinary
+        // reductions and any split. No fee rebate finances collateral.
+        let liquidation = unit.mul(Interval::from_integer(clearance))?
+            .div_positive(Interval::from_integer(10_i128.pow(18)))?
+            .add(Interval::point(1.0).div_positive(money)?)?;
+        let fees = maker.mul(Interval::from_integer(opening))?
+            .add(taker.add(liquidation)?.mul(Interval::from_integer(reduced))?)?;
+        let notional = contract.notional(max_mark, peak)?;
+        let marked = Interval::from_integer(notional).div_positive(money)?;
+        let mut funding = Interval::point(0.0);
+        for settlement in release.funding.iter().skip(state.funding_cursor) {
+            if settlement.at_ns <= release.cutoff_ns {
+                funding = funding.add(marked.scale(settlement.rate.lower.abs().max(settlement.rate.upper.abs()))?)?;
+            }
+        }
+        let x = crate::control::reward::EconomicPrice::from_bbo_atoms(bid, ask)?;
+        let initial = x.inventory_value(contract, q)?;
+        // Terminal sales (or remaining inventory valued at X) cannot
+        // exceed initial long plus buys, and conversely for purchases.
+        let buy_atoms = i128::from(purchases) + i128::from(short);
+        let sell_atoms = i128::from(sales) + i128::from(long);
+        let friction = fees.add(funding)?.upper;
+        let change = unit.mul(Interval::new(-Interval::from_integer(buy_atoms).upper,
+            Interval::from_integer(sell_atoms).upper)?)?.sub(initial)?
+            .add(Interval::new(-friction, friction)?)?;
+        let support = change.hull(Interval::point(0.0));
+        let capital = if opening == 0 {
+            0.0
+        } else {
+            // Fund the maximum marked position, all still live orders
+            // and execution reserves, even at the worst cash prefix.
+            if contract.maintenance.last().is_none_or(|tier| tier.cap <= notional) {
+                return Ok(None);
+            }
+            let mut margin = contract.margin_requirement(notional)?;
+            for tier in &contract.maintenance {
+                if tier.floor > notional { break; }
+                margin = margin.max(crate::risk::maintenance(notional.min(tier.cap - 1), &contract.maintenance)?);
+            }
+            Interval::from_integer(margin).div_positive(money)?
+                .add(unit.mul(Interval::from_integer(opening))?)?.add(fees)?
+                .add(marked)?.sub(Interval::point(support.lower))?.upper
+        };
+        Ok(Some(BoundaryCertificate {
+            moments: RewardMoments { mean: change, second: change.square()? },
+            support: Some(CashSupport::two_sided(support)?),
+            required_wealth: Some(capital),
+        }))
+    }
+}
+
 impl EventLaw for ProductionLaw<'_> {
+    fn boundary_certificate(
+        &self, state: &ModelState, horizon: Interval,
+        release: &crate::control::publication::ReleaseInputs<'_>, work: &mut dyn SolverWork,
+    ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
+        use crate::control::value::reward_moments::{BoundaryCertificate, CashSupport, RewardMoments};
+        work.charge(1)?;
+        horizon.validate()?;
+        if horizon.lower < 0.0 { return Err("negative first exit horizon".into()); }
+        let zero = Interval::point(0.0);
+        if !crate::control::terminal::wealth_is_final(&state.core) {
+            return self.committed_boundary(state, release, work);
+        }
+        Ok(Some(BoundaryCertificate {
+            moments: RewardMoments::deterministic(zero)?,
+            support: Some(CashSupport::two_sided(zero)?),
+            required_wealth: Some(0.0),
+        }))
+    }
+
     fn disposal_depth(&self) -> Option<&crate::control::model::DisposalDepthLaw> {
         self.disposal
     }

@@ -99,7 +99,10 @@ fn apply(from: &ModelState, changes: &[Change], condition: usize, phase: Option<
                 next.economic_bbo_atoms = bbo;
                 ends = true;
             }
-            Change::OfficialMark { exact_atoms } => next.official_mark_exact_atoms = Some(exact_atoms),
+            Change::OfficialMark { exact_atoms } => {
+                next.official_mark_exact_atoms = Some(exact_atoms);
+                next.rounded_mark = true;
+            }
             change => {
                 if let Some(fill) = next.apply_change([0; 2], change)? {
                     let side = sides.get_mut(fill.side).ok_or("fill side out of range")?;
@@ -490,7 +493,8 @@ mod tests {
     const ASK: OrderKey = OrderKey { id: 2, generation: 1 };
 
     /// Prints at rate λ per working order (an own fill of one lot that moves
-    /// X by `jump`), touch shifts up one tick at rate μ.
+    /// X by `jump`), one independent upward touch shift at rate μ.
+    /// Record the shift in the condition so the analytic chain is finite.
     fn law(lambda: f64, mu: f64, jump: i64) -> Law {
         Law(Box::new(move |state: &ModelState| {
             let [bid, ask] = state.core.economic_bbo_atoms.ok_or("no BBO")?;
@@ -502,7 +506,14 @@ mod tests {
                     events.push(PredictedEvent { rate: lambda, marks: vec![mark(1.0, changes, true)] });
                 }
             }
-            events.push(PredictedEvent { rate: mu, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([bid + 1, ask + 1]))], true)] });
+            for event in &mut events {
+                event.marks[0].condition = state.core.market;
+            }
+            if state.core.market == 0 {
+                let mut shift = mark(1.0, vec![Change::EconomicBbo(Some([bid + 1, ask + 1]))], true);
+                shift.condition = 1;
+                events.push(PredictedEvent { rate: mu, marks: vec![shift] });
+            }
             Ok(events)
         }))
     }
@@ -511,7 +522,7 @@ mod tests {
     /// print, or a shift that leaves it unfilled), and X keeps drifting to
     /// the endpoint. With c = λ + μ:
     /// P(F > 0) = E[F] = E[F²] = (λ/c)(1 − e^{−cs}),
-    /// E[F·ΔX] = ∫₀ˢ λe^{−ct}(j + μ(s − t)) dt.
+    /// E[F·ΔX] = ∫₀ˢ λe^{−ct}(j + 1 − exp(−μ(s − t))) dt.
     #[test]
     fn the_count_freezes_and_x_runs_to_the_endpoint() {
         let (lambda, mu, jump, seconds) = (1.5, 0.7, -1, 0.9);
@@ -524,7 +535,7 @@ mod tests {
         let c = lambda + mu;
         let decay = (-c * seconds).exp();
         let p = lambda / c * (1.0 - decay);
-        let drift = mu * lambda * (seconds * (1.0 - decay) / c - (1.0 - decay * (1.0 + c * seconds)) / (c * c));
+        let drift = p - (-mu * seconds).exp() * (1.0 - (-lambda * seconds).exp());
         let order = forecast.orders[0].clone();
         for value in [order.probability, order.lots, order.lots_squared] {
             assert!((value - p).abs() < 1e-8, "{value} {p}");

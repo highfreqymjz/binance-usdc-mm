@@ -369,9 +369,8 @@ pub(crate) struct ReleasedMoments {
     /// Funding settlement-clock coupling: path prefix and mean cash.
     pub timing_path_cash: Interval,
     pub timing_mean_cash: Interval,
-    /// Largest total event rate and continuous cash flow magnitude.
-    pub departure: f64,
-    pub flow: f64,
+    /// Absolute time derivatives of the first and second cash moments.
+    pub moment_slopes: [f64; 2],
     /// Ascending remaining seconds, as `ReleasedPiece::nodes`.
     pub nodes: Vec<MomentNode>,
 }
@@ -403,7 +402,7 @@ impl ReleasedMoments {
             || self.nodes.is_empty()
             || self.nodes.iter().any(|node| node.moments.len() != n || !node.seconds.is_finite())
             || self.nodes.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds)
-            || !(self.departure.is_finite() && self.departure >= 0.0 && self.flow.is_finite() && self.flow >= 0.0)
+            || self.moment_slopes.iter().any(|x| !x.is_finite() || *x < 0.0)
             || self.required_wealth.iter().flatten().any(|floor| !floor.is_finite())
             || self.rows.iter().flatten().any(|&row| {
                 self.support[row].is_none() || self.required_wealth[row].is_none()
@@ -450,75 +449,85 @@ impl ReleasedMoments {
         Ok(Ok((path, terminal.lower)))
     }
 
-    /// The log value of moment row `row` at node `node` and wealth.
-    fn at_node(&self, node: &MomentNode, row: usize, wealth: Interval, floor: f64) -> Result<std::result::Result<Interval, String>> {
-        let (Some(support), Some(moments)) = (self.support[row], node.moments[row]) else {
-            return Ok(Err("Unknown: the row has no certified moments".into()));
-        };
-        let (floor_ratio, ceiling_ratio) = normalized(support, wealth)?;
-        let (log, _) = match moments.log_growth(wealth, floor_ratio, ceiling_ratio) {
-            Ok(value) => value,
-            Err(reason) if reason.starts_with("Unknown") => return Ok(Err(reason)),
-            Err(reason) => return Err(reason),
-        };
-        let timing = self.timing_mean_cash.div_positive(Interval::point(floor))?.upper;
-        Ok(Ok(log.add(Interval::new(-timing, timing)?)?))
-    }
-
-    /// A state's value at `remaining` seconds: each bracketing node's
-    /// interval widened by the slope bound at this wealth times the time
-    /// distance (and the node's own time rounding), intersected.
+    /// Intersect the time cones in cash coordinates before evaluating log.
+    /// No deterministic bound on gains is needed for either step.
     fn read(&self, row: usize, wealth: Interval, remaining: f64) -> Result<MomentRead> {
-        let (path, floor) = match self.path(row, wealth)? {
-            Ok(path) => path,
-            Err(read) => return Ok(read),
-        };
-        // The time slope bound reads the whole-path log range: without a
-        // certified upper side only an exact node time is read.
-        let slope = match path.interval() {
-            Some(range) => {
-                let log = range.div_positive(wealth)?.ln_1p()?;
-                let width = Interval::point(log.upper).sub(Interval::point(log.lower))?;
-                width.scale(self.departure)?
-                    .add(Interval::point(self.flow).div_positive(Interval::point(floor))?)?.upper
-            }
-            None => f64::INFINITY,
+        let path = self.path(row, wealth)?;
+        let Some(support) = self.support[row] else {
+            return Ok(MomentRead::Unknown("Unknown: missing cash support".into()));
         };
         let upper = self.nodes.partition_point(|node| node.seconds < remaining);
-        let candidates = [upper.checked_sub(1), Some(upper)];
-        let mut value: Option<Interval> = None;
-        for index in candidates.into_iter().flatten() {
+        let mut bounds: Option<[Interval; 2]> = None;
+        for index in [upper.checked_sub(1), Some(upper)].into_iter().flatten() {
             let Some(node) = self.nodes.get(index) else { continue };
-            let at = match self.at_node(node, row, wealth, floor)? {
-                Ok(at) => at,
-                Err(reason) => return Ok(MomentRead::Unknown(reason)),
+            let Some(moment) = node.moments[row] else {
+                return Ok(MomentRead::Unknown("Unknown: missing cash moments".into()));
             };
             let distance = Interval::point(remaining).sub(node.at)?;
             let far = distance.upper.abs().max(distance.lower.abs());
-            if far > 0.0 && !slope.is_finite() {
-                return Ok(MomentRead::Unknown(
-                    "Unknown: no certified cash ceiling bounds the value between moment nodes".into(),
-                ));
+            let mut next = [moment.mean, moment.second];
+            for (k, value) in next.iter_mut().enumerate() {
+                let reach = Interval::point(far).scale(self.moment_slopes[k])?.upper;
+                *value = value.add(Interval::new(-reach, reach)?)?;
+                if let Some(prior) = bounds {
+                    *value = Interval::new(value.lower.max(prior[k].lower), value.upper.min(prior[k].upper))
+                        .map_err(|_| "Unknown: disjoint time bounds on cash moments".to_string())?;
+                }
             }
-            let reach = if far == 0.0 { 0.0 } else { Interval::point(far).scale(slope)?.upper };
-            let widened = at.add(Interval::new(-reach, reach)?)?;
-            value = Some(match value {
-                None => widened,
-                Some(held) => Interval::new(held.lower.max(widened.lower), held.upper.min(widened.upper))
-                    .map_err(|_| "Unknown: moment nodes give disjoint value bounds".to_string())?,
-            });
+            bounds = Some(next);
         }
-        Ok(value.map_or_else(|| MomentRead::Unknown("Unknown: no moment node at this time".into()), MomentRead::Value))
+        let Some([mean, second]) = bounds else {
+            return Ok(MomentRead::Unknown("Unknown: no moment node at this time".into()));
+        };
+        // E[Y] <= 0 implies P(Y <= 0) > 0. With Y <= U, nonnegative
+        // Y would also have E[Y²] <= U E[Y]. Either contradiction is
+        // a ruin witness. Finite moments bound the positive log part.
+        // Preserve the Funding timing envelope in both tests.
+        let total_mean = mean.add(wealth)?.add(Interval::new(
+            -self.timing_mean_cash.upper, self.timing_mean_cash.upper,
+        )?)?;
+        if total_mean.upper <= 0.0 {
+            return Ok(MomentRead::Ruin);
+        }
+        if self.timing_path_cash.upper == 0.0 && let Some(cap) = support.upper {
+            let upper = wealth.add(Interval::point(cap))?.upper;
+            let total_second = second.add(mean.mul(wealth)?.scale(2.0)?)?.add(wealth.square()?)?;
+            if upper <= 0.0 || total_second.lower > total_mean.scale(upper)?.upper {
+                return Ok(MomentRead::Ruin);
+            }
+        }
+        let (_, floor) = match path {
+            Ok(path) => path,
+            Err(read) => return Ok(read),
+        };
+        let (lower, upper) = normalized(support, wealth)?;
+        let moments = super::value::reward_moments::RewardMoments { mean, second };
+        let (log, _) = match moments.log_growth(wealth, lower, upper) {
+            Ok(value) => value,
+            Err(reason) if reason.starts_with("Unknown") => return Ok(MomentRead::Unknown(reason)),
+            Err(reason) => return Err(reason),
+        };
+        let timing = self.timing_mean_cash.div_positive(Interval::point(floor))?.upper;
+        Ok(MomentRead::Value(log.add(Interval::new(-timing, timing)?)?))
     }
 
-    /// Span bound of every read at `wealth`: twice the largest |log| on
-    /// the hull of the whole-path supports (∞ if it reaches zero wealth).
+    /// Bound expected log across rows. Jensen only needs a mean ceiling.
     fn span(&self, wealth: Interval) -> Result<f64> {
         let prefix = self.timing_path_cash.upper;
         let path = self.support_hull.add(Interval::new(-prefix, prefix)?)?;
-        let Some(path) = path.interval() else {
-            return Ok(f64::INFINITY);
+        let ceiling = match path.upper {
+            Some(cap) => cap,
+            None => {
+                let first = self.nodes.first().ok_or("missing initial moment node")?;
+                let last = self.nodes.last().ok_or("missing final moment node")?;
+                let duration = last.at.sub(first.at)?.upper.max(0.0);
+                let mean = first.moments.iter().flatten()
+                    .map(|m| m.mean.upper).fold(0.0, f64::max);
+                Interval::point(duration).scale(self.moment_slopes[0])?
+                    .add(Interval::point(mean))?.add(Interval::point(prefix))?.upper
+            }
         };
+        let path = Interval::new(path.lower.min(0.0), ceiling.max(0.0))?;
         if wealth.add(path)?.lower <= 0.0 {
             return Ok(f64::INFINITY);
         }
@@ -867,11 +876,14 @@ impl ReleasedReader<'_> {
                 unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
                 continue;
             };
-            let Some(moment_row) = moments.rows[row].filter(|_| self.piece.available[row]) else {
+            let Some(moment_row) = moments.rows[row] else {
                 unknown.get_or_insert_with(|| format!("Unknown: value of row {row} is unavailable"));
                 continue;
             };
             match moments.read(moment_row, wealth, self.remaining)? {
+                MomentRead::Value(_) if !self.piece.available[row] => {
+                    unknown.get_or_insert_with(|| format!("Unknown: row {row} exceeded the publication budget"));
+                }
                 MomentRead::Value(read) => {
                     let share = mass / total;
                     value = value.add(read.mul(Interval::point(share))?)?;
@@ -881,7 +893,7 @@ impl ReleasedReader<'_> {
                 MomentRead::Unknown(reason) => { unknown.get_or_insert(reason); }
             }
         }
-        classify_successors(ruined, unknown, "every path of a branch ends at nonpositive wealth")?;
+        classify_successors(ruined, unknown, "positive probability of nonpositive settled wealth")?;
         let normalized: f64 = law.values().sum();
         let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
         let midpoint = value.midpoint();
@@ -1024,6 +1036,7 @@ struct Disposal {
 /// under the ordinary events and the settlements of the horizon.
 fn admit_funding_successors(
     representatives: &mut Representatives, funding: &[FundingSettlement], start_ns: u64, end_ns: u64,
+    contract: &crate::contracts::Contract,
     work: &mut dyn SolverWork,
 ) -> Result<()> {
     let present = representatives.len();
@@ -1035,7 +1048,7 @@ fn admit_funding_successors(
             continue;
         }
         work.charge(1)?;
-        let successor = super::release::calendar_successor(point, ordinal)?;
+        let (successor, _) = super::release::physical_funding_successor(point, contract, event.rate, ordinal)?;
         if representatives.funding_index(&successor).is_none() {
             representatives.admit(&successor, work)?;
         }
@@ -1122,8 +1135,12 @@ fn boundary_certificates(
     let mut out = Vec::with_capacity(rows.len());
     for (index, status) in rows.status.iter().enumerate() {
         work.charge(1)?;
+        let refused = work.refusals();
         let certificate = match (status, physical.nodes.get(index)) {
-            (RowStatus::Unbuilt, Some(node)) => inputs.law.boundary_certificate(&node.state, horizon, work)?,
+            (RowStatus::Unbuilt, Some(node)) => match inputs.law.boundary_certificate(&node.state, horizon, inputs, work) {
+                Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => None,
+                other => other?,
+            },
             _ => None,
         };
         if let Some(certificate) = &certificate {
@@ -1271,7 +1288,7 @@ fn moment_disposal(
             return Err("Funding mean rate outside its support".into());
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, &policy, inputs.disposal_economics, work,
+            &mut physical, inputs.law, &policy, inputs.disposal_economics, event.at_ns - piece_start, work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
         // a boundary certificate stays Unknown; no other row is rejected.
@@ -1303,7 +1320,7 @@ fn moment_disposal(
         physical = next;
     }
     let rows = super::kernel::generator::build_reward_rows(
-        &mut physical, inputs.law, &policy, inputs.disposal_economics, work,
+        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, work,
     )?;
     let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
     let certified = certified_rows(&rows, &boundary, work)?;
@@ -1381,11 +1398,14 @@ fn moment_disposal(
     // own; the ordinary rows reading it stay Unknown with it.
     for (row, wealth) in starts {
         let Some((log, diagnostics)) = physical.value(row, wealth)? else { continue };
-        valued += 1;
-        errors.merge(diagnostics);
         let midpoint = log.midpoint();
         let error = log.sub(Interval::point(midpoint))?;
         let span = Interval::point(error.upper.max(-error.lower)).scale(2.0)?.upper;
+        // The full enclosed moments, including wide ones, still cross
+        // the switch. Only qualified rows contribute to this diagnostic.
+        if span > budget { continue; }
+        valued += 1;
+        errors.merge(diagnostics);
         if span > enclosure {
             enclosure = span;
             largest = log;
@@ -1443,13 +1463,35 @@ fn band_rows(
     work: &mut dyn SolverWork,
 ) -> Result<Vec<JointRows>> {
     loop {
-        let nodes = representatives.len();
-        let rows = policies.iter()
-            .map(|policy| super::kernel::generator::build_reward_rows(representatives, inputs.law, *policy, inputs.economics, work))
+        let mut rows = policies.iter()
+            .map(|policy| super::kernel::generator::build_reward_rows(
+                representatives, inputs.law, *policy, inputs.economics, inputs.operating_end_ns - inputs.now_ns, work,
+            ))
             .collect::<Result<Vec<_>>>()?;
-        admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.operating_end_ns, work)?;
+        admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.operating_end_ns, inputs.contract, work)?;
         // Stable: no new canonical state reached by a band or a Funding jump.
-        if representatives.len() == nodes && rows.iter().all(|rows| rows.len() == nodes) {
+        if rows.iter().all(|rows| rows.len() == representatives.len()) {
+            return Ok(rows);
+        }
+        // A liquidation exit remains a boundary even with unlimited
+        // resources. It must not prevent another band from closing its
+        // newly discovered ordinary states.
+        let mut interrupted = false;
+        'bands: for band in &rows {
+            for (index, status) in band.status.iter().enumerate() {
+                if matches!(status, super::kernel::generator::RowStatus::Unbuilt)
+                    && !representatives.nodes.get(index).is_some_and(|node|
+                        matches!(node.state.core.liquidation(inputs.contract), Ok(true)))
+                {
+                    interrupted = true;
+                    break 'bands;
+                }
+            }
+        }
+        if interrupted {
+            for band in &mut rows {
+                band.extend_frontier(representatives.len(), work)?;
+            }
             return Ok(rows);
         }
     }
@@ -1606,16 +1648,40 @@ fn ordinary_moment_piece(
             starts[row] = Some((restricted, reference_wealth));
         }
     }
+    // Differentiate the moment equations once. The first derivative
+    // evolves by the stochastic semigroup, the second is forced by
+    // 2 D m1'. Sup-norm contraction gives a tighter bound than 2 Λ M.
     let mut departure = 0.0_f64;
-    let mut flow = 0.0_f64;
-    for row in marked {
+    let mut moment_slopes = [0.0_f64; 2];
+    let mut coupling = 0.0_f64;
+    let mag = |v: Interval| v.lower.abs().max(v.upper.abs());
+    let missing = super::value::reward_moments::uncertified(marked, &terminal_moments, work)?;
+    for (index, row) in marked.iter().enumerate() {
+        if missing[index] {
+            starts[kept[index]] = None;
+            continue;
+        }
         work.charge(row.marks.len().saturating_add(1))?;
-        let rate = row.marks.iter().try_fold(Interval::point(0.0), |sum, mark| {
-            sum.add(Interval::point(mark.rate))
-        })?;
+        let here = terminal_moments[index].ok_or("missing derivative terminal")?;
+        let mut first = row.flow;
+        let mut second = row.flow.mul(here.mean)?.scale(2.0)?;
+        let mut rate = Interval::point(0.0);
+        let mut d = Interval::point(mag(row.flow));
+        for mark in &row.marks {
+            let target = terminal_moments[mark.target].ok_or("missing derivative successor")?;
+            rate = rate.add(Interval::point(mark.rate))?;
+            d = d.add(Interval::point(mag(mark.first)))?;
+            first = first.add(target.mean.sub(here.mean)?.scale(mark.rate)?)?.add(mark.first)?;
+            second = second.add(target.second.sub(here.second)?.scale(mark.rate)?)?
+                .add(mark.first.mul(target.mean)?.scale(2.0)?)?.add(mark.second)?;
+        }
         departure = departure.max(rate.upper);
-        flow = flow.max(row.flow.lower.abs().max(row.flow.upper.abs()));
+        coupling = coupling.max(d.upper);
+        moment_slopes[0] = moment_slopes[0].max(mag(first));
+        moment_slopes[1] = moment_slopes[1].max(mag(second));
     }
+    moment_slopes[1] = Interval::point(moment_slopes[1])
+        .add(duration.scale(2.0)?.scale(coupling)?.scale(moment_slopes[0])?)?.upper;
     let mut timing_path_cash = after.timing_path_cash;
     let mut timing_mean_cash = after.timing_mean_cash;
     for (event, range) in settlements.iter().zip(settlement_ranges) {
@@ -1630,6 +1696,10 @@ fn ordinary_moment_piece(
     if starts.iter().all(Option::is_none) {
         return Ok(None);
     }
+    // Retain the mapping for ruin proofs even when the reference cut
+    // cannot publish a finite logarithm for this row.
+    reserve_solver_items::<Option<usize>>(work, starts.len())?;
+    let moment_rows = starts.iter().map(|entry| entry.map(|(row, _)| row)).collect();
     let mut slope = 0.0_f64;
     for entry in starts.iter_mut() {
         let Some((row, wealth)) = *entry else { continue };
@@ -1638,25 +1708,23 @@ fn ordinary_moment_piece(
         };
         let path = row_support.add(Interval::new(-timing_path_cash.upper, timing_path_cash.upper)?)?;
         let floor = path.add(wealth)?.lower;
-        // The time grid's slope bound reads the whole-path log range, so a
-        // gridded start needs the certified upper side too.
-        let Some(path) = path.interval() else {
-            *entry = None;
-            continue;
-        };
+        // Solvency needs only the lower side.
         if floor <= 0.0 || wealth.sub(timing_path_cash)?.lower < row_capital {
             // Not positive or not funded at the reference wealth: this row
             // is not published; the others are.
             *entry = None;
             continue;
         }
-        // Couple two remaining times by adjoining their difference at
-        // the start. On a real mark, use the whole path log range. With
-        // no mark, only the continuously accrued cash differs.
-        let log = path.div_positive(wealth)?.ln_1p()?;
-        let width = Interval::point(log.upper).sub(Interval::point(log.lower))?;
-        let cash_slope = Interval::point(flow).div_positive(Interval::point(floor))?;
-        slope = slope.max(width.scale(departure)?.add(cash_slope)?.upper);
+        // Propagate the moment widening through the Taylor enclosure.
+        // The lower remainder coefficient is loss/(3(1-loss)); the
+        // quadratic and upper remainder together cost at most one.
+        let (lo, _) = normalized(row_support, wealth)?;
+        let loss = Interval::point((-lo).max(0.0));
+        let penalty = loss.div_positive(Interval::point(1.0).sub(loss)?.scale(3.0)?)?;
+        let width = Interval::point(moment_slopes[0]).div_positive(wealth)?
+            .add(Interval::point(moment_slopes[1]).div_positive(wealth)?.div_positive(wealth)?
+                .mul(Interval::point(1.0).add(penalty)?)?)?;
+        slope = slope.max(width.upper);
     }
     if starts.iter().all(Option::is_none) {
         return Ok(None);
@@ -1698,7 +1766,7 @@ fn ordinary_moment_piece(
         let elapsed_seconds = if index == count { seconds } else { seconds * index as f64 / count as f64 };
         moment_nodes.push(MomentNode { seconds: elapsed_seconds, at, moments: moments.clone(), poisson });
         let mut values = vec![0.0; funded.len()];
-        for (value, entry) in values.iter_mut().zip(&starts) {
+        for (value, entry) in values.iter_mut().zip(&mut starts) {
             let Some((row, wealth)) = *entry else { continue };
             let (Some(row_support), Some(row_moments)) = (support[row], moments[row]) else {
                 return Err("published row lost its certified moments".into());
@@ -1715,11 +1783,14 @@ fn ordinary_moment_piece(
             });
             *value = log.midpoint();
             let offset = log.sub(Interval::point(*value))?;
-            enclosure = enclosure.max(Interval::point(offset.upper.max(-offset.lower)).scale(2.0)?.upper);
+            let width = Interval::point(offset.upper.max(-offset.lower)).scale(2.0)?.upper;
+            if width > tail_budget {
+                *entry = None;
+                continue;
+            }
+            enclosure = enclosure.max(width);
         }
-        if enclosure > tail_budget {
-            return Ok(None);
-        }
+        if starts.iter().all(Option::is_none) { return Ok(None); }
         let elapsed = if index == count { seconds } else { seconds * index as f64 / count as f64 };
         let offset = Interval::point(elapsed).sub(at)?;
         time_error = time_error.max(offset.upper.abs().max(offset.lower.abs()));
@@ -1741,9 +1812,9 @@ fn ordinary_moment_piece(
     let support_hull = starts.iter().flatten().filter_map(|&(row, _)| support[row])
         .reduce(CashSupport::hull).ok_or("missing ordinary cash support")?;
     let released = ReleasedMoments {
-        rows: starts.iter().map(|entry| entry.map(|(row, _)| row)).collect(),
+        rows: moment_rows,
         support: support.clone(), support_hull, required_wealth: capital.clone(),
-        timing_path_cash, timing_mean_cash, departure, flow, nodes: moment_nodes,
+        timing_path_cash, timing_mean_cash, moment_slopes, nodes: moment_nodes,
     };
     reserve_solver_items::<(ModelState, usize)>(work, physical.len())?;
     let start = OrdinaryMomentCut {
@@ -2065,7 +2136,7 @@ fn all_occupancy(inputs: &ReleaseInputs<'_>, evaluated: &Evaluated, work: &mut d
                 at = until;
             }
             if let Some(ordinal) = settlement {
-                let successors = funding_successors(&evaluated.representatives, ordinal);
+                let successors = funding_successors(&evaluated.representatives, ordinal, inputs.contract, inputs.funding[ordinal].rate);
                 let mut moved = vec![0.0; n];
                 for (row, mass) in law.iter().enumerate() {
                     match successors.get(row).filter(|list| !list.is_empty()) {
@@ -2621,7 +2692,7 @@ mod tests {
         ReleasedMoments {
             rows: vec![Some(0)], support: vec![Some(CashSupport::two_sided(support).unwrap())], support_hull: CashSupport::two_sided(support).unwrap(), required_wealth: vec![Some(required)],
             timing_path_cash: Interval::point(0.0), timing_mean_cash: Interval::point(0.0),
-            departure: 1.0, flow: 0.0,
+            moment_slopes: [1.0, 2.0],
             nodes: vec![
                 MomentNode { seconds: 0.0, at: Interval::point(0.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
                 MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
@@ -2645,6 +2716,12 @@ mod tests {
         // read still contains the node value.
         let MomentRead::Value(between) = moments.read(0, Interval::point(100.0), 0.5).unwrap() else { panic!() };
         assert!(between.contains(0.0098) && between.width() > at_node.width());
+        let mut one_sided = moments.clone();
+        one_sided.support[0].as_mut().unwrap().upper = None;
+        one_sided.support_hull.upper = None;
+        assert!(one_sided.span(Interval::point(100.0)).unwrap().is_finite());
+        assert!(matches!(one_sided.read(0, Interval::point(100.0), 0.5).unwrap(),
+            MomentRead::Value(value) if value.contains(0.0098)));
         assert!(matches!(moments.read(0, Interval::point(4.0), 0.5).unwrap(), MomentRead::Unknown(_)));
         assert!(matches!(moments.read(0, Interval::point(-7.0), 0.5).unwrap(), MomentRead::Ruin));
         let unfunded = one_row_moments(Interval::new(-5.0, 6.0).unwrap(), 200.0);
@@ -2670,8 +2747,9 @@ mod tests {
             assert!(matches!(moments.read(0, Interval::point(8.0), remaining).unwrap(), MomentRead::Unknown(_)));
             // −10 + (6 + 3) < 0 on every path: certified ruin.
             assert!(matches!(moments.read(0, Interval::point(-10.0), remaining).unwrap(), MomentRead::Ruin));
-            // −8 + 9 > 0 on some path: not ruin.
-            assert!(!matches!(moments.read(0, Interval::point(-8.0), remaining).unwrap(), MomentRead::Ruin));
+            // Even with some positive outcomes allowed by the support,
+            // the negative mean proves positive probability of ruin.
+            assert!(matches!(moments.read(0, Interval::point(-8.0), remaining).unwrap(), MomentRead::Ruin));
         }
         assert_eq!(moments.span(Interval::point(8.0)).unwrap(), f64::INFINITY);
     }

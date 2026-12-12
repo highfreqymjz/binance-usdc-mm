@@ -91,6 +91,17 @@ pub struct IsolatedAccountCut {
 }
 
 impl IsolatedAccountCut {
+    fn margin_basis(&self, contract: &crate::contracts::Contract, position: i64) -> Result<[i128; 2]> {
+        let equity = self.position_equity()?;
+        let quantity = position.checked_abs().ok_or("isolated quantity overflow")?;
+        let endpoint = |index: usize| -> Result<i128> {
+            let price = self.position_mark[if position > 0 { 1 - index } else { index }];
+            let value = contract.notional(price, quantity)? * i128::from(position.signum());
+            equity[index].checked_sub(value).ok_or_else(|| "isolated basis overflow".into())
+        };
+        Ok([endpoint(0)?, endpoint(1)?])
+    }
+
     pub fn position_equity(&self) -> Result<[i128; 2]> {
         for bounds in [self.wallet, self.unrealized, self.other_equity] {
             if bounds[0] > bounds[1] {
@@ -4195,6 +4206,9 @@ impl State {
         Ok(ControlInputs {
             now_ns,
             economic_wealth,
+            isolated_basis: account.funded_account.as_ref()
+                .and_then(|(health, _, _)| health.isolated_account)
+                .map(|cut| cut.margin_basis(contract, self.ledger.position)).transpose()?,
             official_mark: mark,
             mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,

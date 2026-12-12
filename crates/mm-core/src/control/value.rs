@@ -110,7 +110,8 @@ impl PoissonTail {
 /// truncated weights vanish, so with n = L − 1 − m:
 ///   S(m) = S(L − 1),  M1(m) = M1(L − 1) + n S(L − 1),
 ///   M2(m) = M2(L − 1) + 2n M1(L − 1) + n(n − 1) S(L − 1).
-/// Above R every tail is 0 and its error the right remainder at m = R.
+/// Above R the omitted tail contracts by at least the geometric
+/// majorant ratio per step, including the excess factorial moments.
 /// The error of a tail is its value times the normalization and rounding
 /// errors, plus the right remainder of that tail at m (D = R − m above),
 /// plus, below L − 1, the left mass (times (L − m) for M1 and (L − m)² for
@@ -317,7 +318,18 @@ impl TailTable {
         }
         if m >= self.right {
             let [s, m1, m2] = self.right_remainders(self.right);
-            return PoissonTail { survival: 0.0, survival_error: s, m1: 0.0, m1_error: m1, m2: 0.0, m2_error: m2 };
+            // p(k+d) <= p(k) r^d for k>R, d=m-R. A constant error
+            // beyond R can make a relative posterior tolerance unreachable.
+            let mut steps = m - self.right;
+            let mut ratio = self.right_ratio.next_up().min(1.0);
+            let mut factor = 1.0_f64;
+            while steps != 0 {
+                if steps & 1 != 0 { factor = (factor * ratio).next_up().min(1.0); }
+                ratio = (ratio * ratio).next_up().min(1.0);
+                steps >>= 1;
+            }
+            let bound = |tail: f64| if tail == 0.0 { 0.0 } else { (tail * factor).next_up() };
+            return PoissonTail { survival: 0.0, survival_error: bound(s), m1: 0.0, m1_error: bound(m1), m2: 0.0, m2_error: bound(m2) };
         }
         let (values, left_gap, extra) = if m >= self.first {
             (self.tails[(m - self.first) as usize], 0.0, 0.0)
@@ -600,6 +612,14 @@ pub(super) mod tests {
                 assert_eq!((a.survival, a.m1, a.m2), (b.survival, b.m1, b.m2));
             }
         }
+    }
+
+    #[test]
+    fn omitted_tail_keeps_contracting_after_the_table() {
+        let tails = PoissonTails::new(2.0).unwrap();
+        let right = tails.table.right;
+        assert!(tails.at(right + 1).survival_error < tails.at(right).survival_error);
+        assert!(tails.at(right + 100).survival_error < f64::EPSILON * (-2.0_f64).exp());
     }
 
     #[test]

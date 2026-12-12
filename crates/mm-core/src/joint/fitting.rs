@@ -447,7 +447,8 @@ fn fit_hawkes_observations(
         // stationary memory bound apply). A kernel near the boundary stays
         // admissible; what it costs is carried where it is read, through
         // 1/(1−ρ) in the stationary memory bound.
-        super::numeric::stability_certificate(&p.integrated()?, 0.0, 10_000)?;
+        // validate above already certifies this same integrated matrix
+        // with the same margin and term budget.
         Ok(p)
     };
     let nll = |p: &Parameters| -> Result<f64> {

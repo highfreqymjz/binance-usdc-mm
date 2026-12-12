@@ -17,6 +17,7 @@ pub struct ControlInputs<'a> {
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
     pub(crate) economic_wealth: Option<super::interval::Interval>,
+    pub(crate) isolated_basis: Option<[i128; 2]>,
     pub(crate) official_mark: &'a crate::facts::OfficialMark,
     /// Official Mark ticks the valuation prices (`State::valuation_mark_ticks`).
     pub mark_domain_ticks: Interval,
@@ -1520,6 +1521,7 @@ mod tests {
             now_ns: 1_000,
             // 10 000 USDC of reconciled wealth against lots of ~100 USDC.
             economic_wealth: Some(super::super::interval::Interval::point(TEST_WEALTH)),
+            isolated_basis: None,
             official_mark: &venue.mark,
             mark_domain_ticks: Interval::point(((bid + ask) / 2) as f64),
             inventory_lots,

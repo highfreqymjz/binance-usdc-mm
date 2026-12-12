@@ -163,6 +163,28 @@ pub(crate) fn materialize(observed: &Observable, plan: &[RelativeCommand], tick_
     }).collect()
 }
 
+/// An ordinary reference reaction can retire or reprice an existing
+/// generation, never create another commitment. The live candidate
+/// domain is independent of this restriction.
+fn committed_reaction(observed: &Observable, plan: &[RelativeCommand]) -> bool {
+    let mut used = [false; 2];
+    plan.iter().all(|&command| {
+        let side = command.side();
+        if side >= 2 || std::mem::replace(&mut used[side], true)
+            || observed.in_flight[side].is_some() || observed.waiting[side].is_some()
+        {
+            return false;
+        }
+        let Some(order) = observed.orders[side] else { return false };
+        match command {
+            RelativeCommand::Post { .. } => false,
+            RelativeCommand::Cancel { .. } => true,
+            RelativeCommand::Amend { lots, .. } => lots > 0 && lots <= order.remaining
+                && lots <= observed.own_remaining[side].unwrap_or(order.remaining),
+        }
+    })
+}
+
 /// π: decisions by observation; Keep where none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ReferencePolicy {
@@ -171,12 +193,19 @@ pub(crate) struct ReferencePolicy {
 }
 
 impl ReactivePolicy for ReferencePolicy {
+    fn finite_commitment(&self) -> bool { true }
+
+    fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
+        super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
+    }
 
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         if self.decisions.is_empty() || observed.economic_bbo_atoms.is_none() {
             return Ok(Vec::new());
         }
         match self.decisions.get(&DecisionKey::of(observed, self.tick_atoms)?) {
+            Some(plan) if !committed_reaction(observed, plan) =>
+                Err("Unknown: reference reaction exceeds current order commitments".into()),
             Some(plan) => materialize(observed, plan, self.tick_atoms),
             None => Ok(Vec::new()),
         }
@@ -690,7 +719,22 @@ pub(crate) fn for_each_candidate(
     observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, work: &mut dyn SolverWork,
     visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
 ) -> Result<()> {
-    CandidateDomain::of(observed, domain, tick_atoms, domain.sizes, work)?.for_each(work, visit)
+    let mut finite = *domain;
+    for side in 0..2 {
+        finite.quote_sides[side] &= observed.orders[side].is_some();
+    }
+    let mut candidates = CandidateDomain::of(observed, &finite, tick_atoms, domain.sizes, work)?;
+    for (side, choices) in candidates.sides.iter_mut().enumerate() {
+        let cap = observed.orders[side].map_or(0, |order|
+            order.remaining.min(observed.own_remaining[side].unwrap_or(order.remaining)));
+        for level in &mut choices.levels {
+            level.maximum = level.maximum.min(cap);
+        }
+        choices.levels.retain(|level| level.minimum <= level.maximum);
+    }
+    candidates.for_each(work, &mut |plan, work| {
+        if committed_reaction(observed, plan) { visit(plan, work) } else { Ok(()) }
+    })
 }
 
 #[cfg(test)]

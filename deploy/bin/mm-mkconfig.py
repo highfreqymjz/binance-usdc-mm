@@ -526,6 +526,13 @@ def prepare_live(args, directory):
     rules, multiplier, limits, band, market = binance(body, args.symbol)
     check_rules(rules)
     config = live_initial_config(policy, args, rules, multiplier, band, market, directory, market_identity(body, args.symbol))
+    symbol = one(body["symbols"], args.symbol, "symbol")
+    raw_fee = symbol.get("liquidationFee")
+    binance_decimal(raw_fee, "liquidationFee")
+    fee = atoms(raw_fee, 18, "liquidationFee", wide=True)
+    if not 0 <= fee <= 10**18:
+        raise Refused("invalid liquidationFee")
+    config["core"]["contract"]["liquidation_fee_18"] = fee
     limits.update(read_ws_limits(args.bin, args.venue, args.symbol, directory))
     rebuild_request_limits(config["core"]["requests"], limits)
     config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"]))

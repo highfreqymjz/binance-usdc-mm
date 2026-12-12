@@ -561,6 +561,7 @@ fn visit_staged(
     // reference plan at this observation: visited right after the
     // baseline (R4 A3, `CandidateDomain::for_each_from`).
     let previous = previous.and_then(|winner| previous_plan(&observed, filled, winner, tick));
+    let building_release = known.is_none();
     let known = match known {
         Some(table) => match super::reference::DecisionKey::of(&observed, tick) {
             Ok(key) => table.reference.binary_search_by(|(entry, _)| entry.cmp(&key)).ok()
@@ -593,6 +594,9 @@ fn visit_staged(
     let search_refused = work.refusals();
     let prior: [&[RelativeCommand]; 2] = [previous.as_deref().unwrap_or(&[]), known];
     let bounded_plans = std::cell::Cell::new(0_u64);
+    let enumeration_started = std::time::Instant::now();
+    let enumeration_work = work.remaining();
+    let mut exposed_branches = 0usize;
     let fixed_leg_dominated = |command: RelativeCommand| {
         if !pending_dominated.get()[command.side()] { return false; }
         let kind = match command {
@@ -606,6 +610,23 @@ fn visit_staged(
         &prior, work, &|| region_dominated.get(), &fixed_leg_dominated,
         &|count| bounded_plans.set(bounded_plans.get().saturating_add(u64::try_from(count).unwrap_or(u64::MAX))),
         &mut |plan, work| {
+        // Only release construction has no table. Reserve a measured
+        // visit per exposed branch for each of the ordinary and disposal
+        // graphs, certification, propagation and publication. Re-estimate
+        // with actual sparse costs once the generator is available.
+        if building_release && keep_visited {
+            let visits = coverage.visited.max(1) as u128;
+            let future = (exposed_branches as u128).saturating_mul(5).saturating_add(1);
+            let spent = enumeration_work.saturating_sub(work.remaining()) as u128;
+            if work.remaining() as u128 <= spent.saturating_mul(future).div_ceil(visits)
+                || work.time_left().is_some_and(|left| left.as_nanos() <=
+                    enumeration_started.elapsed().as_nanos().saturating_mul(future).div_ceil(visits))
+            {
+                let reason = "Unknown: reserved remaining work for release propagation".to_string();
+                ended = Some(reason.clone());
+                return Err(reason);
+            }
+        }
         coverage.visited = coverage.visited.saturating_add(1);
         if let Some(level) = tally.level(&domain, plan) {
             level.reached += 1;
@@ -679,6 +700,11 @@ fn visit_staged(
                 }
             }
         };
+        if let StagedPlan::Staged(_, stages) = &staged {
+            for stage in stages {
+                exposed_branches = exposed_branches.saturating_add(stage.states.len());
+            }
+        }
         let was_valued = visit(staged, &stage_cuts, work)?;
         keep_visited |= keep;
         if was_valued {
@@ -995,9 +1021,9 @@ impl Selector {
                 self.baseline = cuts.iter().flatten().cloned().collect();
             }
             self.baseline_cuts = cuts;
-            // The baseline's own entry: A = 0, ε = 0 (B = 0 never wins); at
-            // certified ruin everywhere its B is −∞ (ε = +∞), never ranked.
-            let error = if self.baseline_ruin { f64::INFINITY } else { 0.0 };
+            // Self-comparison is a zero placeholder. Baseline ruin is typed
+            // separately and excluded from ranking, never a nonfinite score.
+            let error = 0.0;
             reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
             self.selection.valued.push(Valued { candidate, advantage: 0.0, error });
             return Ok(!self.baseline_ruin);
@@ -1072,7 +1098,7 @@ impl Selector {
     fn finish(mut self, search_ended: Option<String>, coverage: Coverage) -> Selection {
         self.selection.choice = if self.baseline_ruin {
             // B = +∞ for every certified finite plan: the largest lower bound.
-            self.selection.valued.iter().enumerate()
+            self.selection.valued.iter().enumerate().skip(1)
                 .filter(|(_, valued)| valued.bound().is_finite())
                 .fold(None::<(usize, f64)>, |best, (index, valued)| match best {
                     Some((_, bound)) if bound >= valued.bound() => best,
@@ -1497,6 +1523,9 @@ mod tests {
         let selection = selector.finish(None, Coverage::default());
         assert!(selection.baseline_ruin);
         assert_eq!(selection.choice, Some(2));
+        for entry in &selection.valued {
+            advantage_interval(entry).unwrap();
+        }
     }
 
     /// A test size rule: the venue minimum grows to 2 lots at prices ≥ 102

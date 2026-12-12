@@ -41,6 +41,8 @@ pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
         touch_lots: [None; 2],
         own_level: [None; 2],
         official_mark_exact_atoms: None,
+        rounded_mark: false,
+        isolated_basis: None,
         time: 0,
         orders: [None; 2],
         pending: [None; 2],
