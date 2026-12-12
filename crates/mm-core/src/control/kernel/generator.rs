@@ -2157,15 +2157,24 @@ pub(crate) mod tests {
 
     #[test]
     fn small_domain_full_cut_ranking() {
-        for (seconds, q) in [(1.0, 0), (0.125, 1), (0.125, -1)] {
+        // Full-cut uniformization at bae226995809bd611571121720a93e4278711147.
+        // Mask bits are bid/ask. Instant cancel and touch liquidation at T.
+        for (seconds, q, ranking, bounds) in [
+            (1.0, 0, [3,0,1,2], [6.175071293793069e-5,0.0,-1.2642537602805275e-5,-1.3906918105258541e-5]),
+            (0.125, 1, [3,2,1,0], [3.1196086012659564e-5,2.3383351407864277e-5,9.165871225084044e-6,0.0]),
+            (0.125, -1, [3,1,2,0], [3.0403378214098522e-5,2.261826007569025e-5,8.165759596930942e-6,0.0]),
+        ] {
             let keep = full_cut_growth(0, seconds, q);
-            let mut scores = vec![(0, 0.0)];
+            let mut scores = vec![(0, Interval::point(0.0))];
             for mask in 1..=3 {
                 let value = full_cut_growth(mask, seconds, q);
-                scores.push((mask, value.sub(keep).unwrap().lower));
+                scores.push((mask, value.sub(keep).unwrap()));
             }
-            scores.sort_by(|a,b| b.1.total_cmp(&a.1));
-            println!("T={seconds} q={q} {scores:?}");
+            scores.sort_by(|a,b| b.1.lower.total_cmp(&a.1.lower));
+            for ((mask, score), (expected, bound)) in scores.into_iter().zip(ranking.into_iter().zip(bounds)) {
+                assert_eq!(mask, expected);
+                assert!((score.lower - bound).abs() <= score.upper - score.lower);
+            }
         }
     }
 
