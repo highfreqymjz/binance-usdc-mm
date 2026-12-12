@@ -243,20 +243,14 @@ impl ReleaseSolve {
     }
 }
 
-/// How the release in force was refreshed (§6.2), for the run log.
+/// How the release in force was refreshed (§6.2), for the run log. The
+/// release is always solved anew: no proof that a new law leaves every
+/// decision unchanged exists in this version, so reuse is never claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefreshOutcome {
-    /// The new law provably changes no decision: the table is reused.
-    Reused,
-    /// The decision may change under the new law: solved anew.
-    MayChange,
-    /// A state this cut's plans reach has no available row: solved anew.
-    CoverageMiss,
-    /// The change is not bounded on the published rows or candidates (or
-    /// the refresh was refused): solved anew.
+    /// The change is not bounded on the published rows or candidates:
+    /// solved anew.
     Unbounded,
-    /// The refresh would cost more than the solve it refreshes: solved anew.
-    Capped,
 }
 
 /// The release in force, offered to the next solve for reuse (§6.2): the

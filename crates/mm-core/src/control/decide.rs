@@ -218,6 +218,14 @@ pub(crate) struct Coverage {
 }
 
 /// Candidates not valued, with the reason.
+/// Passes of the release over each exposed branch after the enumeration
+/// (`publication::build`): the ordinary generator, the disposal
+/// generator, the boundary certification, the moment propagation and the
+/// publication of the row: one visit's measured cost each. A count of the
+/// pipeline's stages, not a tuning; the reservation is re-estimated from
+/// sparse costs once the generator exists.
+const RELEASE_PASSES_PER_BRANCH: u128 = 5;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Selection {
     /// The baseline first.
@@ -637,7 +645,7 @@ fn visit_staged(
         // with actual sparse costs once the generator is available.
         if building_release && keep_visited {
             let visits = coverage.visited.max(1) as u128;
-            let future = (exposed_branches as u128).saturating_mul(5).saturating_add(1);
+            let future = (exposed_branches as u128).saturating_mul(RELEASE_PASSES_PER_BRANCH).saturating_add(1);
             let spent = enumeration_work.saturating_sub(work.remaining()) as u128;
             if work.remaining() as u128 <= spent.saturating_mul(future).div_ceil(visits)
                 || work.time_left().is_some_and(|left| left.as_nanos() <=

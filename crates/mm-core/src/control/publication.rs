@@ -1783,7 +1783,12 @@ fn ordinary_moment_piece(
     reserve_solver_items::<f64>(work, node_count.checked_mul(funded.len())
         .ok_or("Unknown: ordinary reward grid too large")?)?;
     let scale = Interval::point(minimum);
-    let delta = Interval::point(tail_budget).scale(0.25)?;
+    // Moment tolerances for a log-utility target: log_growth reads
+    // m1/W − ½m2/W² plus a remainder whose m2 coefficient is at most ½
+    // (`RewardMoments::log_growth`), so errors e1 ≤ δW and e2 ≤ δW² move
+    // the bound by at most δ + (½ + ½)δ = 2δ: δ = target/2. A precision
+    // target only; the published enclosure is the actual one.
+    let delta = Interval::point(tail_budget).scale(0.5)?;
     let tolerance = RewardMoments {
         mean: Interval::point(delta.mul(scale)?.lower),
         second: Interval::point(delta.mul(scale)?.mul(scale)?.lower),
@@ -1979,9 +1984,14 @@ pub(crate) struct ErrorBudget {
 }
 
 impl ErrorBudget {
-    /// Shares of a first build: disposal ¼, tails ¼, interpolation ½.
-    pub(crate) fn even(total: f64) -> Self {
-        Self { disposal: total / 4.0, tail: total / 4.0, interpolation: total / 2.0 }
+    /// Precision targets of a build. No row is withheld for its error (the
+    /// actual enclosure is published and enters B with its size), so a
+    /// source's target sets only how far its series is expanded: every
+    /// source is expanded to the release resolution itself, with no
+    /// arbitrary split between them; their actual sum is what each read
+    /// carries (`exposure_resolution` compares candidate H on it).
+    pub(crate) fn targets(total: f64) -> Self {
+        Self { disposal: total, tail: total, interpolation: total }
     }
     fn validate(&self) -> Result<()> {
         if [self.disposal, self.tail, self.interpolation].iter().all(|share| share.is_finite() && *share > 0.0) {
@@ -2016,7 +2026,7 @@ impl ErrorBudget {
 /// stops at the first candidate that is not certified, does not fit, or
 /// does not resolve better.
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
-    let budget = ErrorBudget::even(inputs.budget);
+    let budget = ErrorBudget::targets(inputs.budget);
     budget.validate()?;
     if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns
         && inputs.operating_end_ns <= inputs.cutoff_ns)
