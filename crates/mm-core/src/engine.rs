@@ -3103,8 +3103,10 @@ impl State {
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
             };
+            // The release bridges to the cancel-and-reduce continuation at
+            // the end of its own validity: past it a new release replaces it.
             let (released, fee_schedule_until_ns, solve, refresh) = self.release_from_facts(
-                model, &mark, &funding_scope, &lattice, now_ns, end, incumbent, &mut work,
+                model, &mark, &funding_scope, &lattice, now_ns, end, valid_until_ns, incumbent, &mut work,
             )?;
             // The release's rows are priced on the official fee schedule
             // usable at this cut: it is not reused past that schedule's end
@@ -3179,7 +3181,7 @@ impl State {
     fn release_from_facts(
         &self, model: &Model, mark: &crate::control::mark_risk::OfficialMarkRiskEvidence,
         funding: &crate::control::snapshot::HorizonFundingEvidence,
-        lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64,
+        lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64, valid_until_ns: u64,
         incumbent: Option<IncumbentRelease<'_>>,
         work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>, ReleaseSolve, Option<RefreshOutcome>)> {
@@ -3214,6 +3216,14 @@ impl State {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // The finite-commitment reference holds through the release's own
+        // validity end, then the cancel-and-reduce continuation through
+        // T_g (`ReleaseInputs::bridge_ns`); the fee schedule bounds it too.
+        let bridge_ns = fee_schedule_until_ns.map_or(valid_until_ns, |until| valid_until_ns.min(until))
+            .min(operating_end_ns);
+        if bridge_ns <= now_ns {
+            return Err("Unknown: the release's validity ends at its cut".into());
+        }
         // Cursor zero is the committed cut. Its release calendar starts
         // after that cut and contains only boundaries through T_g.
         let mut settlements: Vec<publication::FundingSettlement> = funding.settlements.iter().chain(&funding.disposal)
@@ -3248,7 +3258,7 @@ impl State {
         let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-            exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
+            exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, budget: resolution,
             reference: self.previous_reference(model, tick, partition)?,
         };

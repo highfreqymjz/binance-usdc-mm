@@ -1052,12 +1052,21 @@ fn physical_successor(
         }
     }
     if policy.finite_commitment() {
+        // Conservation per side: fills plus what stays committed never
+        // exceed what was committed, except the inventory absorption
+        // budget on the side that reduces the inventory the event leaves
+        // (final plan §3.2, §4.2): up to |q| lots there, whose fills only
+        // retire inventory. |q| itself grows only through the other side's
+        // fills, which its finite commitment bounds: no unbounded cycle.
         let before = from.core.committed_lots()?;
         let after = next.committed_lots()?;
+        let q = next.inventory;
         for side in 0..2 {
             let filled = next.fills[side].checked_sub(from.core.fills[side])
                 .ok_or("joint event lost execution counts")?;
-            if after[side].checked_add(filled).is_none_or(|used| used > before[side]) {
+            let reduces = (side == 0 && q < 0) || (side == 1 && q > 0);
+            let allowed = if reduces { before[side].max(q.unsigned_abs()) } else { before[side] };
+            if after[side].checked_add(filled).is_none_or(|used| used > allowed) {
                 return Err("Unknown: reference transition increases committed exposure".into());
             }
         }

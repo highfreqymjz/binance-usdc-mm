@@ -163,11 +163,27 @@ pub(crate) fn materialize(observed: &Observable, plan: &[RelativeCommand], tick_
     }).collect()
 }
 
-/// An ordinary reference reaction can retire or reprice an existing
-/// generation, never create another commitment. The live candidate
-/// domain is independent of this restriction.
+/// The side whose fills reduce the inventory the Trader sees (bid for a
+/// short, ask for a long), and the inventory's size in lots; None when flat.
+pub(crate) fn absorbing_side(observed: &Observable) -> Option<(usize, u64)> {
+    match observed.inventory {
+        0 => None,
+        q if q < 0 => Some((0, q.unsigned_abs())),
+        q => Some((1, q.unsigned_abs())),
+    }
+}
+
+/// An ordinary reference reaction retires or reprices an existing
+/// generation and never opens new directional exposure (finite
+/// commitment, final plan §3.2). The one exception is the inventory
+/// absorption budget (§4.2): on the side that reduces the seen inventory,
+/// the reaction may Post or Amend up to |q| lots in all, so its fills only
+/// retire inventory, never reverse it, and every cycle of fills is bounded
+/// by the inventory and the other side's finite commitment. The live
+/// candidate domain is independent of this restriction.
 fn committed_reaction(observed: &Observable, plan: &[RelativeCommand]) -> bool {
     let mut used = [false; 2];
+    let absorbing = absorbing_side(observed);
     plan.iter().all(|&command| {
         let side = command.side();
         if side >= 2 || std::mem::replace(&mut used[side], true)
@@ -175,14 +191,35 @@ fn committed_reaction(observed: &Observable, plan: &[RelativeCommand]) -> bool {
         {
             return false;
         }
-        let Some(order) = observed.orders[side] else { return false };
-        match command {
-            RelativeCommand::Post { .. } => false,
-            RelativeCommand::Cancel { .. } => true,
-            RelativeCommand::Amend { lots, .. } => lots > 0 && lots <= order.remaining
-                && lots <= observed.own_remaining[side].unwrap_or(order.remaining),
+        let budget = absorbing.filter(|&(reducing, _)| reducing == side).map_or(0, |(_, lots)| lots);
+        match (command, observed.orders[side]) {
+            (RelativeCommand::Post { lots, .. }, None) => lots > 0 && lots <= budget,
+            (RelativeCommand::Post { .. }, Some(_)) => false,
+            (RelativeCommand::Cancel { .. }, order) => order.is_some(),
+            (RelativeCommand::Amend { .. }, None) => false,
+            (RelativeCommand::Amend { lots, .. }, Some(order)) => {
+                let seen = observed.own_remaining[side].unwrap_or(order.remaining).min(order.remaining);
+                lots > 0 && (lots <= seen || lots <= budget)
+            }
         }
     })
+}
+
+/// The declared inventory-absorbing reaction (final plan §4.2): where π has
+/// no decision for an observation holding inventory whose reducing side
+/// has no order and no command outstanding, a passive Maker Post at the
+/// own-side best for the whole seen inventory. It only reduces inventory
+/// (within the absorption budget of `committed_reaction`), opens no new
+/// directional risk and is no forced close: the cancel-and-reduce bridge
+/// remains the release's continuation (`ReleaseInputs::bridge_ns`).
+fn absorbing_reaction(observed: &Observable) -> Option<Vec<RelativeCommand>> {
+    let (side, lots) = absorbing_side(observed)?;
+    if observed.orders[side].is_some() || observed.in_flight[side].is_some()
+        || observed.waiting[side].is_some() || observed.reducing
+    {
+        return None;
+    }
+    Some(vec![RelativeCommand::Post { side, improve_ticks: 0, lots }])
 }
 
 /// π: decisions by observation; Keep where none.
@@ -200,14 +237,17 @@ impl ReactivePolicy for ReferencePolicy {
     }
 
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
-        if self.decisions.is_empty() || observed.economic_bbo_atoms.is_none() {
+        if observed.economic_bbo_atoms.is_none() {
             return Ok(Vec::new());
         }
         match self.decisions.get(&DecisionKey::of(observed, self.tick_atoms)?) {
             Some(plan) if !committed_reaction(observed, plan) =>
                 Err("Unknown: reference reaction exceeds current order commitments".into()),
             Some(plan) => materialize(observed, plan, self.tick_atoms),
-            None => Ok(Vec::new()),
+            None => match absorbing_reaction(observed) {
+                Some(plan) => materialize(observed, &plan, self.tick_atoms),
+                None => Ok(Vec::new()),
+            },
         }
     }
 }
