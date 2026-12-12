@@ -780,6 +780,72 @@ fn components(
     Ok((component, members, starts))
 }
 
+/// Process order of the condensed graph by a work queue: reverse
+/// adjacency between components and, per component, the count of its
+/// distinct-edge successors not yet resolved; a component enters the
+/// queue when that count reaches zero, and resolving it decrements its
+/// predecessors. Cycles are condensed first (`components`), so every
+/// count reaches zero: O(rows + edges), charged and reserved.
+fn resolution_order(
+    rows: &[RewardRow],
+    component: &[usize],
+    count: usize,
+    work: &mut dyn crate::control::inventory::SolverWork,
+) -> Result<Vec<usize>> {
+    use crate::control::inventory::reserve_solver_items;
+    let edges = rows
+        .iter()
+        .try_fold(0usize, |total, row| total.checked_add(row.marks.len()))
+        .ok_or("resolution work overflow")?;
+    work.charge(rows.len().checked_add(edges.checked_mul(2).ok_or("resolution work overflow")?).ok_or("resolution work overflow")?)?;
+    reserve_solver_items::<usize>(
+        work,
+        count.checked_mul(4).and_then(|items| items.checked_add(edges)).ok_or("resolution workspace overflow")?,
+    )?;
+    // Cross-component edges, CSR by target component (reverse adjacency).
+    let mut pending = vec![0usize; count];
+    let mut start = vec![0usize; count + 1];
+    for (row, marks) in rows.iter().enumerate() {
+        for edge in &marks.marks {
+            let (from, to) = (component[row], component[edge.target]);
+            if from != to {
+                pending[from] += 1;
+                start[to + 1] += 1;
+            }
+        }
+    }
+    for index in 0..count {
+        start[index + 1] += start[index];
+    }
+    let mut fill = start.clone();
+    let mut predecessors = vec![0usize; start[count]];
+    for (row, marks) in rows.iter().enumerate() {
+        for edge in &marks.marks {
+            let (from, to) = (component[row], component[edge.target]);
+            if from != to {
+                predecessors[fill[to]] = from;
+                fill[to] += 1;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..count).filter(|&id| pending[id] == 0).collect();
+    order.reserve(count.saturating_sub(order.len()));
+    let mut head = 0;
+    while let Some(&id) = order.get(head) {
+        head += 1;
+        for &from in &predecessors[start[id]..start[id + 1]] {
+            pending[from] -= 1;
+            if pending[from] == 0 {
+                order.push(from);
+            }
+        }
+    }
+    if order.len() != count {
+        return Err("condensed graph has a cycle".into());
+    }
+    Ok(order)
+}
+
 /// A row's certified cumulative cash range: an exact lower bound, and an
 /// upper bound when one is certified. The log value needs only the lower
 /// bound (a positive terminal wealth floor); the upper bound tightens the
@@ -938,13 +1004,15 @@ pub(crate) fn cash_support(
     // Shared (component) bounds per side, potentials, and the search queue.
     reserve_solver_items::<Option<f64>>(work, starts.len().saturating_mul(2).saturating_add(n.saturating_mul(2)))?;
     reserve_solver_items::<usize>(work, n)?;
-    let mut lower: Vec<Option<f64>> = Vec::with_capacity(starts.len() - 1);
-    let mut upper: Vec<Option<f64>> = Vec::with_capacity(starts.len() - 1);
+    let count = starts.len() - 1;
+    let order = resolution_order(rows, &component, count, work)?;
+    let mut lower: Vec<Option<f64>> = vec![None; count];
+    let mut upper: Vec<Option<f64>> = vec![None; count];
     let mut phi: Vec<Option<f64>> = vec![None; n];
     let mut exact = vec![false; starts.len() - 1];
     let mut queue = Vec::with_capacity(n);
-    for (id, span) in starts.windows(2).enumerate() {
-        let group = &members[span[0]..span[1]];
+    for &id in &order {
+        let group = &members[starts[id]..starts[id + 1]];
         let has_potential = potential(rows, &component, id, group, &mut phi, &mut queue, work)?;
         exact[id] = has_potential;
         // Each side in the potential frame (φ = 0 when one-signed).
@@ -974,18 +1042,31 @@ pub(crate) fn cash_support(
                     }
                     continue;
                 }
+                // The target row's own range, recovered from its
+                // component's frame: L_j = L_B − φ(j), U_j = U_B − φ(j).
+                let back = if exact[target] {
+                    Interval::point(0.0).sub(Interval::point(phi[edge.target].ok_or("unlabelled target")?))?
+                } else {
+                    Interval::point(0.0)
+                };
                 let reached_low = lower[target]
-                    .map(|after| Interval::point(after).add(edge.support).and_then(|sum| sum.add(Interval::point(shift))))
+                    .map(|after| {
+                        let own = Interval::point(after).add(back)?.lower;
+                        Interval::point(own).add(edge.support).and_then(|sum| sum.add(Interval::point(shift)))
+                    })
                     .transpose()?;
                 let reached_high = upper[target]
-                    .map(|after| Interval::point(after).add(edge.support).and_then(|sum| sum.add(Interval::point(shift))))
+                    .map(|after| {
+                        let own = Interval::point(after).add(back)?.upper;
+                        Interval::point(own).add(edge.support).and_then(|sum| sum.add(Interval::point(shift)))
+                    })
                     .transpose()?;
                 low = low.zip(reached_low).map(|(held, value)| held.min(value.lower));
                 high = high.zip(reached_high).map(|(held, value)| held.max(value.upper));
             }
         }
-        lower.push(low);
-        upper.push(high);
+        lower[id] = low;
+        upper[id] = high;
     }
     (0..n)
         .map(|row| {
@@ -1050,12 +1131,14 @@ pub(crate) fn required_start_wealth(
     let n = rows.len();
     reserve_solver_items::<Option<f64>>(work, starts.len().saturating_add(n.saturating_mul(2)))?;
     reserve_solver_items::<usize>(work, n)?;
-    let mut shared: Vec<Option<f64>> = Vec::with_capacity(starts.len() - 1);
+    let count = starts.len() - 1;
+    let order = resolution_order(rows, &component, count, work)?;
+    let mut shared: Vec<Option<f64>> = vec![None; count];
     let mut phi: Vec<Option<f64>> = vec![None; n];
     let mut exact = vec![false; starts.len() - 1];
     let mut queue = Vec::with_capacity(n);
-    for (id, span) in starts.windows(2).enumerate() {
-        let group = &members[span[0]..span[1]];
+    for &id in &order {
+        let group = &members[starts[id]..starts[id + 1]];
         let has_potential = potential(rows, &component, id, group, &mut phi, &mut queue, work)?;
         exact[id] = has_potential;
         // max_k(local(k) − φ(k)), φ = 0 without a potential.
@@ -1079,16 +1162,20 @@ pub(crate) fn required_start_wealth(
                     }
                     continue;
                 }
-                let Some(after) = shared[component[edge.target]] else {
+                let target = component[edge.target];
+                let Some(frame) = shared[target] else {
                     certified = false;
                     break 'members;
                 };
+                // The target row's own requirement: K_j = max(0, K_B + φ(j)).
+                let lift = if exact[target] { phi[edge.target].ok_or("unlabelled target")? } else { 0.0 };
+                let after = Interval::point(frame).add(Interval::point(lift))?.upper.max(0.0);
                 local = local.max(Interval::point(after).add(Interval::point(edge.release))?.upper);
             }
             let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { 0.0 };
             floor = floor.max(Interval::point(local).sub(Interval::point(shift))?.upper);
         }
-        shared.push(certified.then_some(floor));
+        shared[id] = certified.then_some(floor);
     }
     (0..n)
         .map(|row| {
@@ -1332,6 +1419,13 @@ mod tests {
         assert_eq!(component[0], component[1]);
         let mut short: usize = 5 + edges - 1;
         assert!(components(rewards, &mut short).is_err());
+        // The work queue resolves every component after all it reaches.
+        let mut exact: usize = 5 + 2 * edges;
+        let order = resolution_order(rewards, &component, 4, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+        let position = |id: usize| order.iter().position(|&held| held == id).unwrap();
+        assert!(position(component[2]) < position(component[0]));
+        assert!(position(component[4]) < position(component[3]));
         let mut bare = rewards.to_vec();
         for row in &mut bare {
             row.marks = Vec::with_capacity(0);
@@ -1339,6 +1433,25 @@ mod tests {
         let without = JointRows::from_csr(vec![0, 0, 0, 0, 0, 0], vec![], vec![], vec![p(0.0); 5]).unwrap().with_reward_rows(bare);
         let marks_bytes = rewards.iter().map(|row| row.marks.capacity() * std::mem::size_of::<RewardEdge>()).sum::<usize>() as u64;
         assert!(rows.heap_bytes() >= without.heap_bytes() + marks_bytes);
+    }
+
+    /// A cross-component edge reads the target row's own range, not its
+    /// component's frame: A → B₁ (cash 0) where B = {B₀, B₁} has the
+    /// potential φ(B₀) = 0, φ(B₁) = 10 (B₀ → B₁ gains 10, B₁ → B₀ loses
+    /// 10). From B₁ a path loses 10, so A's lower bound is −10, not 0;
+    /// funding: B₀ needs 0 and B₁ needs 10 more than the frame, so A
+    /// needs the release of B₁'s −10 edge: 10.
+    #[test]
+    fn cross_component_edges_recover_the_target_row() {
+        let p = Interval::point;
+        let c = |lower: f64, upper: f64| Some(CashSupport { lower, upper: Some(upper) });
+        let rows = marked(3, &[(0, 2, 1.0, p(0.0)), (1, 2, 1.0, p(10.0)), (2, 1, 1.0, p(-10.0))]);
+        let support = cash_support(&rows, &[c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0)], 0.0, &mut work()).unwrap();
+        assert_eq!(support[2], c(-10.0, 0.0));
+        assert_eq!(support[1], c(0.0, 10.0));
+        assert_eq!(support[0], c(-10.0, 0.0));
+        let floor = required_start_wealth(&rows, &[Some(0.0), Some(0.0), Some(0.0)], 0.0, &mut work()).unwrap();
+        assert_eq!(floor, vec![Some(10.0), Some(0.0), Some(10.0)]);
     }
 
 }
