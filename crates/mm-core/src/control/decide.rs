@@ -763,21 +763,10 @@ pub(crate) struct Exposure {
 pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
-    Ok(release_exposure(cut, law, legal, false, work)?.0)
-}
-
-/// Seed the release and optionally retain the same staged plans for
-/// comparing condition partitions after the value table is built.
-pub(crate) fn release_exposure(
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>,
-    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
-    compare: bool, work: &mut dyn SolverWork,
-) -> Result<(Exposure, Option<PartitionPlans>)> {
     let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
     let mut wealth: Option<Interval> = None;
-    let mut plans = Vec::new();
-    let (ended, coverage) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
-        let StagedPlan::Staged(candidate, staged) = plan else {
+    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, None, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
+        let StagedPlan::Staged(_, staged) = plan else {
             return Ok(false);
         };
         for stage in &staged {
@@ -799,73 +788,12 @@ pub(crate) fn release_exposure(
                 }
             }
         }
-        if compare {
-            // StageCut already admitted the state buffers and candidate
-            // construction admitted its command storage.
-            reserve_selection_entry(&mut plans, 0, work)?;
-            plans.push((candidate, staged));
-        }
         Ok(true)
     })?;
     if points.is_empty() {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    let retained = compare.then(|| PartitionPlans { plans, ended: ended.clone(), coverage });
-    Ok((Exposure { points: points.into_iter().collect(), wealth, ended }, retained))
-}
-
-/// Staged laws retained for the action-difference comparison only.
-pub(crate) struct PartitionPlans {
-    plans: Vec<(Candidate, Vec<Staged>)>,
-    ended: Option<String>,
-    coverage: Coverage,
-}
-
-impl PartitionPlans {
-    pub(crate) fn score(
-        self, cut: &ControlInputs<'_>, table: &ReleasedTable,
-        work: &mut dyn SolverWork,
-    ) -> Result<Selection> {
-        if cut.tick_atoms != table.tick_atoms {
-            return Err("Unknown: the released value table uses another tick".into());
-        }
-        let reader = table.reader(cut.now_ns)?;
-        let mut selector = Selector::new();
-        let mut coverage = self.coverage;
-        coverage.valued = 0;
-        coverage.pairs_valued = 0;
-        // Enumeration attests visitation. Per-price complete valuation
-        // requires every retained size to read successfully.
-        for side in &mut coverage.sides {
-            side.valued = 0;
-        }
-        for (index, (candidate, staged)) in self.plans.into_iter().enumerate() {
-            let pair = candidate.plan.commands.len() == 2;
-            let refused = work.refusals();
-            let scored = (|| {
-                work.charge(1)?;
-                let values = staged.iter()
-                    .map(|stage| score_published(stage, &reader))
-                    .collect::<Vec<_>>();
-                selector.push(candidate, values, work)
-            })();
-            match scored {
-                Ok(true) => {
-                    coverage.valued = coverage.valued.saturating_add(1);
-                    if pair {
-                        coverage.pairs_valued = coverage.pairs_valued.saturating_add(1);
-                    }
-                }
-                Ok(false) => {}
-                Err(reason) if index != 0 && (exhausted(work) || work.refused_since(refused)) => {
-                    work.recovered();
-                    return Ok(selector.finish(Some(reason), coverage));
-                }
-                Err(reason) => return Err(reason),
-            }
-        }
-        Ok(selector.finish(self.ended, coverage))
-    }
+    Ok(Exposure { points: points.into_iter().collect(), wealth, ended })
 }
 
 /// The least advantage interval over the inventories of an unbooked
@@ -1185,93 +1113,6 @@ pub(crate) fn decide_over_support(
         }
     })?;
     Ok(selector.finish(ended, coverage))
-}
-
-/// How far two valuations of the same cut on two condition partitions move
-/// the action differences (§4 step 3, "同一比较点估计动作差改善"): the
-/// largest |A' − A| over plans valued in both, less both numerical errors;
-/// 0 when no difference leaves its errors.
-pub(crate) fn action_difference_change(before: &Selection, after: &Selection) -> f64 {
-    after.valued.iter().filter_map(|refined| {
-        let coarse = before.valued.iter().find(|valued| valued.candidate == refined.candidate)?;
-        Some((refined.advantage - coarse.advantage).abs() - refined.error - coarse.error)
-    }).fold(0.0, f64::max)
-}
-
-/// One solve of the release at the cut on a condition partition: the
-/// decision on it, its leaves, and what it cost.
-pub(crate) type PartitionSolve = (Result<(Selection, crate::control::condition::ConditionLeaves)>, std::time::Duration);
-
-/// §4 step 3, residual refinement of the condition leaves from `coarse`
-/// (the decision, leaves and cost of the first solve). Each round solves
-/// every observed-quantile split of the current leaves with the same
-/// comparison point (the decision accepted so far) and keeps the split
-/// whose action differences move most beyond both numerical errors per
-/// second of compute (`action_difference_change` / cost); a round where
-/// none moves any ends the refinement. A candidate is solved only while
-/// both the time left and the work units left cover three times the last
-/// candidate's (it, another, and the final solve of the accepted
-/// partition); the first candidate is admitted on the coarse solve's time
-/// alone. A candidate whose law or value is Unknown informs nothing; a
-/// solve the resources stop ends the refinement: the best candidate this
-/// round solved before the stop is still accepted (it was solved in full),
-/// and no further round starts. Returns the accepted partition.
-pub(crate) fn refine_condition_partition(
-    parameters: &crate::joint::hawkes::Parameters,
-    coarse: (Selection, crate::control::condition::ConditionLeaves, std::time::Duration),
-    solve: &mut dyn FnMut(&crate::control::condition::ConditionPartition, &mut dyn SolverWork) -> PartitionSolve,
-    work: &mut dyn SolverWork,
-) -> Result<crate::control::condition::ConditionPartition> {
-    let (mut selection, mut leaves, mut cost) = coarse;
-    // Work units of the last candidate (the coarse solve's are not known
-    // here: the first candidate is admitted on time alone).
-    let mut units = 0usize;
-    let mut stopped = false;
-    loop {
-        let mut best: Option<(f64, Selection, crate::control::condition::ConditionLeaves)> = None;
-        let refused = work.refusals();
-        let candidates = match leaves.quantile_splits(parameters, work) {
-            Ok(candidates) => candidates,
-            Err(_) if work.refused_since(refused) => { work.recovered(); break },
-            Err(reason) => return Err(reason),
-        };
-        for (leaf, axis, threshold) in candidates {
-            let Some(left) = work.time_left() else { break };
-            // The time and the work units left must each cover three times
-            // the last candidate's: it, another, and the final solve.
-            if left < cost.saturating_mul(3) || work.remaining() < units.saturating_mul(3) {
-                break;
-            }
-            // The solve cuts the stays into the candidate's boxes once.
-            let partition = leaves.split_partition(leaf, axis, threshold)?;
-            let began = std::time::Instant::now();
-            let before = work.remaining();
-            let refused = work.refusals();
-            let (solved, _) = solve(&partition, work);
-            cost = began.elapsed();
-            units = before.saturating_sub(work.remaining());
-            let (refined, refined_leaves) = match solved {
-                Ok(solved) => solved,
-                Err(_) if work.refused_since(refused) => {
-                    work.recovered();
-                    stopped = true;
-                    break;
-                }
-                Err(_) => continue,
-            };
-            let gain = action_difference_change(&selection, &refined) / cost.as_secs_f64().max(f64::MIN_POSITIVE);
-            if gain > 0.0 && best.as_ref().is_none_or(|(best_gain, ..)| gain > *best_gain) {
-                best = Some((gain, refined, refined_leaves));
-            }
-        }
-        let Some((_, refined, refined_leaves)) = best else { break };
-        selection = refined;
-        leaves = refined_leaves;
-        if stopped {
-            break;
-        }
-    }
-    Ok(leaves.partition())
 }
 
 /// The advantage interval of a valued plan as the decision records it.
@@ -1812,89 +1653,5 @@ mod tests {
         // The one-sided plans of the domain outnumber the budget: the old
         // order (all one-sided first) would have reached no pair.
         assert!(candidates.sides[0].count() + candidates.sides[1].count() > 7);
-    }
-
-    /// A work budget with a deadline far away and unbounded units; a solve
-    /// that runs out of resources records it here (`refuse`).
-    struct Timed(super::super::inventory::Refusals);
-    impl SolverWork for Timed {
-        fn remaining(&self) -> usize { usize::MAX }
-        fn charge(&mut self, _: usize) -> Result<()> { Ok(()) }
-        fn reserve(&mut self, _: usize) -> Result<()> { Ok(()) }
-        fn time_left(&self) -> Option<std::time::Duration> { Some(std::time::Duration::from_secs(3600)) }
-        fn refusals(&self) -> super::super::inventory::Refusals { self.0 }
-        fn refuse(&mut self, refusal: super::super::inventory::ResourceRefusal) {
-            self.0.count += 1;
-            self.0.last = Some(refusal);
-        }
-        fn recovered(&mut self) { self.0.handled = self.0.count; }
-    }
-
-    /// A candidate solve the resources stop ends the refinement at once with
-    /// the partition accepted so far (no further candidate is solved); an
-    /// Unknown candidate only informs nothing and the next is tried.
-    #[test]
-    fn refinement_stops_when_a_candidate_solve_runs_out_of_resources() {
-        use crate::control::condition::{ConditionLeaves, ConditionStay, tests::law};
-        let law = law(0.5);
-        let stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 1.2, 1.6].into_iter()
-            .map(|h| ConditionStay { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds: 1e-3, events: Vec::new() })
-            .collect();
-        let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
-        let coarse = leaves.partition();
-        for (exhausted, solved_expected) in [(true, 1), (false, 4)] {
-            let mut calls = 0;
-            let partition = refine_condition_partition(
-                &law, (Selection::default(), leaves.clone(), std::time::Duration::ZERO),
-                &mut |_, work| {
-                    calls += 1;
-                    if calls == 1 && exhausted {
-                        work.refuse(super::super::inventory::ResourceRefusal::Work);
-                    }
-                    (Err("Unknown: no law here".to_string()), std::time::Duration::ZERO)
-                },
-                &mut Timed(Default::default()),
-            ).unwrap();
-            assert_eq!(partition, coarse);
-            assert_eq!(calls, solved_expected, "{exhausted}");
-        }
-    }
-
-    /// A first candidate that moves the action difference is solved in
-    /// full; the second runs out of resources: the refinement accepts the
-    /// first and stops, without another round (two solves in all).
-    #[test]
-    fn refinement_accepts_what_it_solved_then_stops_at_the_resource_limit() {
-        use crate::control::condition::{ConditionLeaves, ConditionStay, tests::law};
-        let law = law(0.5);
-        let stays: Vec<ConditionStay> = [0.1, 0.2, 0.3, 1.2, 1.6].into_iter()
-            .map(|h| ConditionStay { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds: 1e-3, events: Vec::new() })
-            .collect();
-        let leaves = ConditionLeaves::coarse(&law, stays).unwrap();
-        let candidate = Candidate {
-            label_style: CandidateLabelStyle::Wait, kind: CandidateKind::Keep, plan: Default::default(), risk_increasing: false,
-        };
-        let valued = |advantage: f64| Selection {
-            valued: vec![Valued { candidate: candidate.clone(), advantage, error: 0.0 }], ..Selection::default()
-        };
-        let first = leaves.quantile_splits(&law, &mut usize::MAX.clone()).unwrap()[0];
-        let accepted = leaves.split_partition(first.0, first.1, first.2).unwrap();
-        let mut calls = 0;
-        let partition = refine_condition_partition(
-            &law, (valued(0.0), leaves.clone(), std::time::Duration::ZERO),
-            &mut |partition, work| {
-                calls += 1;
-                if calls == 1 {
-                    let refined = leaves.with_partition(&law, partition, work);
-                    (refined.map(|refined| (valued(1.0), refined)), std::time::Duration::ZERO)
-                } else {
-                    work.refuse(super::super::inventory::ResourceRefusal::Work);
-                    (Err("solver resource exhausted: test".to_string()), std::time::Duration::ZERO)
-                }
-            },
-            &mut Timed(Default::default()),
-        ).unwrap();
-        assert_eq!(calls, 2);
-        assert_eq!(partition, accepted);
     }
 }

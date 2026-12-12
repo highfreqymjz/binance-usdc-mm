@@ -3253,7 +3253,7 @@ impl State {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, budget: resolution,
-            domain, depth_law: law.queue, reference: self.previous_reference(model, tick, partition)?,
+            reference: self.previous_reference(model, tick, partition)?,
         };
         let published = publication::build(&inputs, work)?;
         let table = published.table(tick, partition, law.phases.clone())?;
