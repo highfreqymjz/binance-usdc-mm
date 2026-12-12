@@ -717,7 +717,8 @@ impl StageCut {
             Ok(Some(merged.into_iter().map(|((ahead, fill), mass)| (ahead, fill, mass)).collect()))
         };
         let [bid_phases, ask_phases] = phase_laws;
-        let sides = [side_law(queue(0)?, bid_phases, work)?, side_law(queue(1)?, ask_phases, work)?];
+        let (bid_queue, ask_queue) = (queue(0)?, queue(1)?);
+        let sides = [side_law(bid_queue, bid_phases, work)?, side_law(ask_queue, ask_phases, work)?];
         probability_l1 += queue_l1[0] + queue_l1[1];
         let count = sides[0].len().checked_mul(sides[1].len()).ok_or("staged belief count overflow")?;
         work.charge(count)?;
