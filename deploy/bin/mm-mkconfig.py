@@ -400,8 +400,8 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     if not isinstance(policy, dict) or set(policy) != required:
         raise Refused("Live policy requires " + ", ".join(sorted(required)))
     # The ws-fapi command connection's key type, declared by the approver in
-    # the policy. Selection (final design R4
-    # closing line 12): an already authorized Ed25519 key of this account is
+    # the policy. Selection (final design, "Binance 连接"):
+    # an already authorized Ed25519 key of this account is
     # preferred (ed25519: one session.logon per connection; every command
     # still carries timestamp and recvWindow); hmac only when the account has
     # no authorized Ed25519 key. This tool never creates, changes or reads a

@@ -1,5 +1,5 @@
-//! Public market condition chain (final design §3, §4.2; #409 A6 input to
-//! the A1 joint generator).
+//! Public market condition chain (final design §3, §4.2; #409 the learner input to
+//! the generator joint generator).
 //!
 //! The Hawkes memory h (channel × decay basis, 1/s) and the baseline
 //! covariates of the installed market law form the public condition. It
@@ -178,7 +178,7 @@ impl ConditionLeaves {
     /// The leaves of `partition` holding real covered stay-time exposure:
     /// each point in the box of its intensities. A box without a point, or
     /// a point outside every box, is refused. An empty or
-    /// resource-truncated publication provides no A1 rows.
+    /// resource-truncated publication provides no the generator rows.
     pub(crate) fn from_evidence(
         law: &Parameters,
         evidence: &crate::control::model::ConditionalExposureEvidence,
@@ -579,7 +579,7 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
     Ok(rows)
 }
 
-/// Build the A6→A1 condition inputs from the model's parameter-bound
+/// Build the learner→the generator condition inputs from the model's parameter-bound
 /// stay-time evidence. Missing or truncated exposure remains unavailable.
 pub(crate) fn build_evidence_rows(
     law: &Parameters,

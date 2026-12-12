@@ -216,7 +216,7 @@ pub enum CandidateKind {
     Cancel {
         order_id: u64,
     },
-    /// A joint command plan: at most one leg per side (§2 A3 joint
+    /// A joint command plan: at most one leg per side (§2 the select joint
     /// enumeration over Post, Cancel and Amend on both sides).
     Joint {
         legs: Vec<JointLeg>,
@@ -1021,7 +1021,7 @@ pub(crate) fn optimize_live_quotes(
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
     // The last committed decision's winner (`Decision::chosen`): visited
-    // right after Keep/Wait where still compatible (R4 A3,
+    // right after Keep/Wait where still compatible (final design "联合报价搜索",
     // `decide::previous_plan`).
     previous_winner: Option<&Candidate>,
     // The engine's send-boundary checks of a plan at the review deadline,

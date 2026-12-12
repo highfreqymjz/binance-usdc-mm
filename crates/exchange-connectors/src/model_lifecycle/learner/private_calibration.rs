@@ -1,4 +1,4 @@
-//! Minimal private execution calibration (final design §6.3, #409 A6).
+//! Minimal private execution calibration (final design §6.3).
 //!
 //! Own orders teach only what public data cannot identify: the effective
 //! queue (`QueueRemovalCalibration` in the parent module, and the
@@ -538,7 +538,7 @@ impl OwnClock {
 /// operation is settled within s of its decision cut: answered by the
 /// venue within the request timeout T (the actual HTTP timeout of the
 /// order-entry client), or, past it, settled by a query of the order by
-/// its identity (final design §3 命令, R4 最终收尾 A0/A4: 已发未决命令先按
+/// its identity (final design §3 命令, final design "Binance 连接": 已发未决命令先按
 /// 身份查证). An abandoned observation keeps
 /// unresolved mass in R. The unknown obligation is carried until settled.
 ///
@@ -610,7 +610,7 @@ pub(super) struct CommandCalibration {
     /// Sent Posts the Core gave up without a definitive answer. The Core
     /// gives up only commands never sent (Waiting, Prepared): a sent one is
     /// carried as Unknown until a query settles it (final design §3 命令,
-    /// R4 最终收尾 A0/A4), so the answered Posts are every sent Post and their share is
+    /// final design "Binance 连接"), so the answered Posts are every sent Post and their share is
     /// the share of a new Post. One such record would break that, and the
     /// rejection share is then Unknown (its outcome is not observed).
     posts_unanswered_after_attempt: u64,
@@ -684,7 +684,7 @@ const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
     "and no decision is made until a query settles it; ends with the first refused Cancel observed",
 );
 /// What the window labels a step ended by an own command rest on (final
-/// design §1 A6 cancel censoring).
+/// design §1 the learner cancel censoring).
 const OWN_ACTION_CENSORING: &str = concat!(
     "a step whose exposure an own command ended before its endpoint is cut at that command's effect, not its ",
     "send (truncated_by_own_action; unordered_command_effect when the effect cannot be ordered against the step, ",
@@ -2212,7 +2212,7 @@ fn booked_fee(
 }
 
 impl DecisionLabels {
-    /// The fill forecast counts by cause and leaves, for the run log (A4).
+    /// The fill forecast counts by cause and leaves, for the run log.
     pub(super) fn forecast_counts(&self) -> ForecastCounts {
         self.counts.forecast.clone()
     }

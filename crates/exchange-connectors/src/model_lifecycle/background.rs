@@ -1,6 +1,6 @@
 //! Self-limiting of the Trader's background work (final design §6.2
 //! publication off the fast path, §7 resources: cgroup/RSS/peak, CPU/steal,
-//! backlog; #409 A4).
+//! backlog).
 //!
 //! Background work is everything the Trader can rebuild later: public
 //! parameter fits, control and inventory reference solves, routine

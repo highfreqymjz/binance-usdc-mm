@@ -192,7 +192,7 @@ pub(crate) fn disposal_available(
 }
 
 /// A committed record: its journal sequence and the bytes it appended to
-/// the WAL (frame and payload), for the release's WAL growth (A4).
+/// the WAL (frame and payload), for the release's WAL growth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalCommit {
     pub sequence: u64,
@@ -243,7 +243,7 @@ impl ReleaseSolve {
     }
 }
 
-/// How the release in force was refreshed (§6.2), for the run log (A4).
+/// How the release in force was refreshed (§6.2), for the run log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefreshOutcome {
     /// The new law provably changes no decision: the table is reused.
@@ -3167,7 +3167,7 @@ impl State {
         Ok((continuation, None, None))
     }
 
-    /// The one value release (#407 A2) at this cut: the frozen model's
+    /// The one value release at this cut: the frozen model's
     /// event law (`ProductionLaw::from_model`), the decision exposure of
     /// the visited legal plans at the cut (`decide::exposure`), the ordinary
     /// economics (official maker schedule) and the disposal's (official
@@ -3209,7 +3209,7 @@ impl State {
         // The official Maker schedule with the private booked-fee residual
         // measured under it (final design §12), and the disposal's taker
         // schedule (`RowEconomics::ordinary` / `disposal`). The schedule's
-        // usable-until instant bounds the release's validity (A0 wiring).
+        // usable-until instant bounds the release's validity (wiring).
         let (economics, ordinary_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, tick, now_ns)?;
         let (disposal_economics, disposal_until_ns) = kernel::generator::RowEconomics::disposal(contract, model, tick, now_ns)?;
         let fee_schedule_until_ns = match (ordinary_until_ns, disposal_until_ns) {
@@ -4236,7 +4236,7 @@ impl State {
                     amend,
                 }))
             }).collect::<std::result::Result<Vec<_>, _>>()?,
-            // Protective reductions the Core holds unresolved (A3 #PendingReduce):
+            // Protective reductions the Core holds unresolved (#PendingReduce):
             // unanswered Reduce commands and reduce-only orders still working.
             reductions: {
                 let mut ids: std::collections::BTreeSet<u64> = self.pending_commands()
@@ -4467,7 +4467,7 @@ impl State {
             let overlay = std::cell::RefCell::new((
                 Vec::new(), Vec::new(),
             ));
-            // The previous winner (R4 A3 "仍相容上一赢家"): the last
+            // The previous winner (final design "联合报价搜索" "仍相容上一赢家"): the last
             // committed decision's chosen plan, searched first where still
             // compatible.
             let previous_winner = self.last_decision.as_deref()

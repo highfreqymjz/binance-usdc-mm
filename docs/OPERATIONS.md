@@ -41,7 +41,7 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 范围：`crates/exchange-connectors` 中全部 Binance USDⓈ-M REST 调用（`rest.rs` 的 `Query`、`service.rs` 保护写、`execution.rs` 保护撤单/处置单、`stream.rs` 深度快照与 listenKey、`clock_check.rs`、`binance_history.rs`）。权重为官方文档值（REST 见 `binance_request_load.rs` 顶部所列 REST 页面；WS 见下列页面），均未经实盘核验；运行时以每个应答的 `X-MBX-USED-WEIGHT-*` / `rateLimits` 记账。频率在加载时推导（`daemon::derive_recovery_cadence`），不再配置：轻刷新周期 = `health_ttl_ms − 2×maximum_cycle_ms − ping − 2×maximum_admission_ms − 1`（生成配置下约 2009 ms）；完整核账在上次干净核账后 `full_valid_ms − health_ttl_ms` 到期，账户事件/差异/失败提前触发；完整核账最短间隔为使全部请求维度保留常备余量的最短周期（二分求得）；佣金费率按 `full_valid_ms` 证据有效期重读；时钟按每次往返校准的证据有效期重测（`clock_check::calibrate`）；listenKey 续期 30 分钟，deadman 续期按 `safety_policy.renewal_interval_ms`。
 
-规则（最终设计 R4 收尾第 12 行）：实时事实优先订阅流；有语义等价 WS API 方法的频繁查询优先 WS API；REST 只保留无等价 WS 的规则、历史账务、核账、初始化/恢复必要资源和独立保护；不为消灭 REST 牺牲证据、权限或可靠性。WS API 与 REST 的 IP 权重是两个池（REST 单/批下单、改单、撤单同时计入 WS 池），ORDERS 按 UID 共用。
+规则（最终设计“Binance 连接”节）：实时事实优先订阅流；有语义等价 WS API 方法的频繁查询优先 WS API；REST 只保留无等价 WS 的规则、历史账务、核账、初始化/恢复必要资源和独立保护；不为消灭 REST 牺牲证据、权限或可靠性。WS API 与 REST 的 IP 权重是两个池（REST 单/批下单、改单、撤单同时计入 WS 池），ORDERS 按 UID 共用。
 
 WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`order.place`/`order.modify`/`order.cancel`/`order.status`、`algoOrder.place`/`algoOrder.cancel`、`account.status`/`v2/account.status`、`account.balance`/`v2/account.balance`、`account.position`/`v2/account.position`、`depth`、`ticker.book`、`ticker.price`、`userDataStream.start/ping/stop`、`session.logon/status/logout`。文档没有 `time`、`ping`、`exchangeInfo`、`openOrders`、`accountConfig`、`symbolConfig`、`commissionRate`、`premiumIndex`、历史成交/订单/收入、`countdownCancelAll` 或批量撤单的 WS 方法。
 
@@ -83,9 +83,9 @@ Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`�
 
 ## 连续做市运行与放行
 
-按 [实施与验收](IMPLEMENTATION_STATUS.md) 先完成生产闭环；取消独立统计及容量前置任务。实际数据、经济与资源测量复用生产消费者和已授权事实；不启动额外 Real、探测写权限或恢复回测/Shadow。普通经营放行仍以第一阶段资格与明确批准为准，不以历史私有样本数作为发送门。
+放行按 [实施与验收](IMPLEMENTATION_STATUS.md)；不设独立统计或容量前置任务。实际数据、经济与资源测量复用生产消费者和已授权事实；不启动额外 Real、探测写权限或恢复回测/Shadow。普通经营放行仍以第一阶段资格与明确批准为准，不以历史私有样本数作为发送门。
 
-普通服务必须使用最新已批准的完整 R4 中心化增量均匀化价值表 release；源码/数学与现场验收分别记录。运行期间每个相关事件触发当前经济重估，已有订单与空侧补单优先，不等待后台中心化均匀化价值表求解或扩覆盖；部分成交重估余单而非自动撤销。参数/参考快照只在实际依赖适用时复用，不能靠延长 freshness 掩盖失效。前台权威事实、租约、保护和发送持久屏障不让位于学习/求解。
+普通服务必须使用最新已批准版本的累计现金矩价值发布；源码/数学与现场验收分别记录。运行期间每个相关事件触发当前经济重估，已有订单与空侧补单优先，不等待后台价值发布求解或扩覆盖；部分成交重估余单而非自动撤销。参数/参考快照只在实际依赖适用时复用，不能靠延长 freshness 掩盖失效。前台权威事实、租约、保护和发送持久屏障不让位于学习/求解。
 
 值班按 [数学及高频验收](IMPLEMENTATION_STATUS.md#第二阶段授权内真实经营研究) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
 
@@ -307,13 +307,13 @@ WAL 回收前核对关账、Trader、学习状态及 Watchdog 接管所需的最
 
 ## 新实例一次性部署清单（新实例、新 WAL）
 
-旧生产版本切换到 R4 按 SYSTEM_INVARIANTS §5 一次性执行。用原版本关账及保留旧 WAL、检查点、学习状态、控制快照和历史授权。新实例使用独立的配置身份、空目录和新 WAL。当前版本的 Trader 与 Watchdog 只恢复同版 WAL。启动前核对实际权限、资产、未结责任及经营范围。
+旧生产版本切换到 v1.0 按 SYSTEM_INVARIANTS §5 一次性执行。用原版本关账及保留旧 WAL、检查点、学习状态、控制快照和历史授权。新实例使用独立的配置身份、空目录和新 WAL。当前版本的 Trader 与 Watchdog 只恢复同版 WAL。启动前核对实际权限、资产、未结责任及经营范围。
 
 下文 `OLD` 为旧实例名（以现场只读状态核实，不使用历史实例名），`NEW` 为新实例名，`SHA` 为新发布摘要，`HOST` 为目标主机 SSH 名。
 
 ### 0. 放行前提（IMPLEMENTATION_STATUS 第一阶段资格）
 
-- [ ] main 上 M0–M5 与 #411 接管已合并，实施状态与 #485 对齐，无未验收的源码、数学及责任阻塞。#408 同版取证项已列明分母、时间窗和实际资源。
+- [ ] 待发布的 v1.0 标签源码已合并到 main，IMPLEMENTATION_STATUS 的“发布阻塞”全部关闭，无未验收的源码、数学及责任阻塞。#408 同版取证项已列明分母、时间窗和实际资源。
 - [ ] 维护者已收到部署前报告（源码提交、发布摘要、配置差异、经营开始时刻与 T/T_g、旧实例已用额度核账及责任延续方案、旧实例经营报告状态、`fundingInfo` 观测、已知 NotVerified 项）并明确同意。通过：同意记录在 #485 或 #mm-status。
 - [ ] 目标机 CPU 额度已恢复：`/proc/stat` 两次读数间 steal 接近 0，云控制台 CPU 积分余额足以覆盖预热。通过：记录读数与时间；额度不足就不启动（2026-12-03 的退出原因即额度耗尽）。
 

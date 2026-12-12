@@ -205,7 +205,7 @@ pub trait Io {
     ) -> Result<()>;
     fn now_ns(&mut self) -> Result<u64>;
     /// A light refresh's account (`Query::Account`) or position
-    /// (`Query::Positions`) read. Final design R4 closing line 12: a
+    /// (`Query::Positions`) read. final design "Binance 连接": a
     /// frequent query with a semantically equivalent WebSocket API method
     /// goes by the WebSocket API (`v2/account.status`,
     /// `v2/account.position`, docs/OPERATIONS.md REST audit). Without a

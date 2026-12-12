@@ -246,7 +246,7 @@ impl ResourceLimitedWork {
     }
 
     /// Bytes admitted through this budget so far: an upper bound of the
-    /// solve's peak reserved solver memory (A0 divides it by the published
+    /// solve's peak reserved solver memory (the host divides it by the published
     /// table's states for the measured b_state of §7, d_mem = ⌊B/b_state⌋).
     pub fn admitted_bytes(&self) -> u64 {
         self.admitted_bytes

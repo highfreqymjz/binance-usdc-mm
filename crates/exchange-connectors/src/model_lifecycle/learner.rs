@@ -5014,7 +5014,7 @@ pub(super) struct LearnerState {
 
 impl LearnerState {
     /// The fill forecast counts of the decision labels (by cause and exact
-    /// queue leaves), for the run log's per-window deltas (A4).
+    /// queue leaves), for the run log's per-window deltas.
     pub(super) fn forecast_counts(&self) -> ForecastCounts {
         self.execution.labels.forecast_counts()
     }
@@ -5483,7 +5483,7 @@ fn public_base<'a>(
 }
 
 /// Measure the queue filter's CPU time per entry with the Core's probe on
-/// this real cut (thread CPU time, A4), then the budget from the measured
+/// this real cut (thread CPU time), then the budget from the measured
 /// quantities (`resource_pressure::queue_filter_budget`). None while any is
 /// missing (cold start): the Core then rejects every expansion and the
 /// queue law is Unknown.
@@ -5587,7 +5587,7 @@ pub(super) struct ControlSolver {
     reconciliation_unapplied: bool,
     /// The funded domain's largest |q| the last solve needed tracked.
     exit_depth_required: Option<usize>,
-    /// The solve of the Value release this Learner last built (A0 #485,
+    /// The solve of the Value release this Learner last built (final design
     /// §6.2 evidence-driven refresh), keyed by its snapshot digest: offered
     /// to the next solve, which reuses the table unrecomputed when the new
     /// law provably changes no decision. Its rows stay resident while held.
@@ -5928,7 +5928,7 @@ impl ControlSolver {
                     // re-estimated when the counts since refute the ones in
                     // force (`TouchEvidence::refuted_by`).
                     // The Core's queue filter budget (#819), from what this
-                    // host measures now (A4): the probe's CPU time per entry
+                    // host measures now: the probe's CPU time per entry
                     // at this cut, the memory headroom and the rest of an
                     // event's application within the 5 ms SLO.
                     let queue_filter_budget = queue_filter_budget_at(
@@ -6145,8 +6145,7 @@ impl ControlSolver {
                             && previous.active_valid_until_ns() <= evidence_until_ns
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });
-                    // A new Value release of this model at this cut (A0
-                    // #485) when the one in force no longer applies or its
+                    // A new Value release of this model at this cut when the one in force no longer applies or its
                     // renewal is due (half its cover elapsed,
                     // `ControlSnapshot::renewal_due`): one compatible
                     // Model+Value whole from the continuation

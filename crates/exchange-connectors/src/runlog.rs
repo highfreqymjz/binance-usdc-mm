@@ -291,7 +291,7 @@ pub enum Reason {
     LatencyIngressToSend,
     LatencyLifecycleTick,
     /// The session's application of a record less its queue filter
-    /// expansion (A0 records it: total − filter units × measured ns/unit).
+    /// expansion (the session records it: total − filter units × measured ns/unit).
     LatencyApplyBesidesQueueFilter,
     /// Socket handoff → the response read (a receipt, not venue effect).
     LatencySendToAckWs,

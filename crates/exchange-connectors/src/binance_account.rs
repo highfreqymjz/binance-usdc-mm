@@ -780,8 +780,8 @@ mod protocol_counterexamples {
         Ok(())
     }
 
-    /// Protection never depends on the trading WebSocket (R4 closing line
-    /// 12): an economic cancel (one the decision made, with its certificate)
+    /// Protection never depends on the trading WebSocket (final design
+    /// "Binance 连接"): an economic cancel (one the decision made, with its certificate)
     /// goes by ws-fapi `order.cancel` and is billed as "ws_cancel"; the same
     /// cancel made by protection (no certificate) and a reduce-only disposal
     /// go by REST and are billed as "cancel" and "reduce"; a place and an

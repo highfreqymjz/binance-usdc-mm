@@ -1,5 +1,5 @@
 //! The live decision on the one published value (final design §2, §6.1;
-//! #407 A3): every legal joint plan at the cut — Keep, and per side Post,
+//! #407 the select): every legal joint plan at the cut — Keep, and per side Post,
 //! Cancel or Amend at every passive price with a law (inside the spread, at
 //! the best, behind it within the covered depth) with every legal size
 //! (`reference::CandidateDomain`, streamed direct enumeration) — is staged
@@ -34,7 +34,7 @@
 //! on its interval. No such proof exists for the canonical rows.
 //!
 //! `score`, `advantage` and `choose` are pure: the reference policy of the
-//! release (A2) scores its proposals with the same functions.
+//! release scores its proposals with the same functions.
 
 use super::interval::Interval;
 use super::inventory::SolverWork;
@@ -151,7 +151,7 @@ impl Valued {
 /// (`reference::CandidateDomain::for_each_from`): after the baseline, the
 /// live decision visits the previous winner first where it is still
 /// compatible (`previous_plan`), then the reference plan, so a tie keeps
-/// the previous winner (§2 "并列按稳定合法顺序/保留现任处理"; R4 A3
+/// the previous winner (§2 "并列按稳定合法顺序/保留现任处理"; final design "联合报价搜索"
 /// "仍相容上一赢家与参考计划优先"). The order is a proposal priority,
 /// never an economic threshold.
 pub(crate) fn choose_by_advantage(items: impl IntoIterator<Item = (f64, f64)>) -> Option<usize> {
@@ -488,7 +488,7 @@ impl LevelTally {
 }
 
 /// The previous decision's winner as a relative plan at this observation
-/// (R4 A3 "仍相容上一赢家"): each Post at the same absolute price and
+/// (final design "联合报价搜索" "仍相容上一赢家"): each Post at the same absolute price and
 /// lots on its side; each Cancel or Amend of the same Core order, still
 /// working here, an Amend at the same absolute price with the
 /// replacement's remaining lots (its total less what the order has
@@ -542,7 +542,7 @@ pub(crate) fn previous_plan(
 /// decision), so the cut's request windows bound them and must be
 /// readable (else the decision is Unknown). The release's exposure and
 /// its own-cut decision describe states later cuts
-/// read, whose windows are not this cut's: R4 §4.1 makes the quota a
+/// read, whose windows are not this cut's: final design §4.1 makes the quota a
 /// resource state, a coordinate the state does not carry yet, so they are
 /// neither bounded by this instant's quota nor need its windows readable.
 fn visit_staged(
@@ -561,7 +561,7 @@ fn visit_staged(
     let (observed, domain, filled) = cut_domain(cut, law, work)?;
     // The previous winner still compatible here, then the release's
     // reference plan at this observation: visited right after the
-    // baseline (R4 A3, `CandidateDomain::for_each_from`).
+    // baseline (final design "联合报价搜索", `CandidateDomain::for_each_from`).
     let previous = previous.and_then(|winner| previous_plan(&observed, filled, winner, tick));
     let building_release = known.is_none();
     let known = match known {
@@ -1517,7 +1517,7 @@ mod tests {
         assert_eq!(visit(&crossing), plain);
     }
 
-    /// R4 A3 "仍相容上一赢家与参考计划优先": the previous winner, still in
+    /// final design "联合报价搜索" "仍相容上一赢家与参考计划优先": the previous winner, still in
     /// the domain, is visited right after the baseline and before the
     /// reference plan, each once; the domain is unchanged. The Core winner
     /// maps back to its relative plan at this observation; an Amend in
@@ -1625,7 +1625,7 @@ mod tests {
         }
     }
 
-    /// R4 A3 "避免先遍历全单侧数量才开始双侧": a budget for a few plans
+    /// final design "联合报价搜索" "避免先遍历全单侧数量才开始双侧": a budget for a few plans
     /// reaches one-sided plans of both sides and two-sided plans, the
     /// first shell being the best's least sizes on each side and their
     /// pair; the plans reached before the budget ends are kept.

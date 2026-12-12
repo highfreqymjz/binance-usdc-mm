@@ -1069,7 +1069,7 @@ pub struct LearningStatus {
     pub last_release_refresh: Option<mm_core::engine::RefreshOutcome>,
     pub release_refreshes: BTreeMap<String, u64>,
     /// The most atoms a deep installation's level law took in the last
-    /// solved release, and the most since start (A2 deep reactions:
+    /// solved release, and the most since start (deep reactions:
     /// `market_events::untracked_level`, about 6√(α/κ)+1 atoms each).
     pub last_level_law_atoms: Option<usize>,
     pub largest_level_law_atoms: usize,

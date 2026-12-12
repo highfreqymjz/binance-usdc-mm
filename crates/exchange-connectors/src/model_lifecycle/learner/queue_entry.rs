@@ -72,7 +72,7 @@ pub(super) struct EntryFeedback {
 }
 
 /// The declared hypothesis of the release's deep reactions, scored on the
-/// real book (A2, `market_events::untracked_level`): a level d ticks behind
+/// real book (`market_events::untracked_level`): a level d ticks behind
 /// the best that the model state does not follow is taken at the invariant
 /// law Poisson(λ_d), λ_d = α_d/κ_d of its frozen-distance depth law
 /// (`QueueRemovalLaw::invariant_level_mean`), independent of the followed

@@ -103,8 +103,8 @@ impl ContinuationSolverSettings {
 #[serde(deny_unknown_fields)]
 pub enum ContinuationApproximation {
     ExactSettledFlat,
-    /// The one value release solved at the source cut (#407 A2,
-    /// `LocalContinuation::released`).
+    /// The one value release solved at the source cut
+    /// (`LocalContinuation::released`).
     Released,
 }
 
@@ -129,7 +129,7 @@ pub struct LocalContinuation {
     #[serde(deserialize_with = "Option::deserialize")]
     pub funding_evidence: Option<HorizonFundingEvidence>,
     pub inventory_boundary: InventoryBoundary,
-    /// The one released value table (#407 A2): every live decision reads
+    /// The one released value table: every live decision reads
     /// it (`decide`). Its last piece ends at the operating end and it
     /// covers the continuation's validity.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -408,8 +408,8 @@ pub enum RefusalUpdate {
     Set(String),
 }
 
-/// The Learner's Value-release decision at one operating cut (A0 #485,
-/// final design §6.2), apart from its solve: build a new release when the
+/// The Learner's Value-release decision at one operating cut (final
+/// design §6.2), apart from its solve: build a new release when the
 /// one in force no longer applies or its renewal is due
 /// (`ControlSnapshot::renewal_due`); a built release replaces it and clears
 /// the refusal; a refused construction keeps the incumbent only while it

@@ -735,7 +735,7 @@ impl ExecutionBelief {
         best
     }
 
-    /// The throughput probe of the published budget (A4 times it on the
+    /// The throughput probe of the published budget (the host times it on the
     /// Learner thread at a real cut): the entries the hot path's expansions
     /// form for every tracked order — serving its pending prints and
     /// settling its last window again — bounded like `queue_filter_probe`

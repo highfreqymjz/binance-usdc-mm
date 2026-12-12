@@ -402,7 +402,7 @@ struct Totals {
     /// the server clock proof: `send_to_effect_{lower,upper}`), and those
     /// that ended without such a proof (rejected, unknown, no effect time,
     /// or no clock proof covering it). ACK is not effect (final design
-    /// R4 最终收尾 A0/A4).
+    /// final design "Binance 连接").
     effects_proven: u64,
     effects_unproven: u64,
     economics: Economics,
@@ -1941,7 +1941,7 @@ impl OperatingMetrics {
                 .map(|table| table.solve_summary()),
             // How that release weighed its reference proposals (#752).
             // Its largest enclosure reward term over the pieces, and the
-            // disposal's (A5 diagnostic; the full list is in the status).
+            // disposal's (diagnostic; the full list is in the status).
             "release_enclosure": state.control.as_ref()
                 .and_then(|control| control.active_continuation().released.as_ref())
                 .map(|table| {

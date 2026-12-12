@@ -1,5 +1,5 @@
 //! The frozen reactive reference policy π of the value release (final
-//! design §5.3; #407 A2). π reads only what the Trader observes
+//! design §5.3). π reads only what the Trader observes
 //! (`Observable`: no latent queue position, command phase or unreported
 //! fill) and answers with command intents in relative terms: per side,
 //! Keep, Cancel, Amend or Post at the own-side best or a number of ticks
@@ -388,7 +388,7 @@ impl<'a> Domain<'a> {
         Some((queue, [bid_depth as u64, ask_depth as u64], DepthSource::Cut))
     }
 
-    /// The depth of a model reaction (the release's reference, A2): a
+    /// The depth of a model reaction (the release's reference): a
     /// model state carries no book behind the best but its own followed
     /// level, so every distance whose level the depth queue law gives an
     /// invariant law on a side is in its domain (`QueueRemovalLaw::
@@ -476,7 +476,7 @@ impl SideDomain {
     }
 
     /// The side's one-sided commands in search priority (final design,
-    /// R4 A3 "盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域"):
+    /// final design "联合报价搜索" "盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域"):
     /// the Cancel of the seen order; then each priced level's
     /// representatives, the two ends of its legal size interval (the least
     /// and the greatest legal quantity: the venue/mandate and inventory
@@ -705,7 +705,7 @@ impl CandidateDomain {
 
     /// Every joint plan of the domain streamed to `visit` once, without
     /// forming the product, in the search priority of the final design
-    /// (R4 A3 "基准 Keep/Wait，仍相容上一赢家与参考计划优先，盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域…避免先遍历全单侧数量才开始双侧"):
+    /// (final design "联合报价搜索" "基准 Keep/Wait，仍相容上一赢家与参考计划优先，盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域…避免先遍历全单侧数量才开始双侧"):
     ///
     /// 1. the baseline (Keep/Wait);
     /// 2. each plan of `prior` in its order (the decision passes the
@@ -850,7 +850,7 @@ mod tests {
         assert_ne!(bounded, unbounded);
     }
 
-    /// A2 reference reactions at depth: on a model state (no book behind
+    /// the publication reference reactions at depth: on a model state (no book behind
     /// the best), the domain holds every distance the depth law has
     /// exposure at — 1 tick behind, not 2 (never followed) — as Post and
     /// pair plans; without the law it holds no deep price.

@@ -1,10 +1,10 @@
 //! The ordinary command channel over the Binance USDⓈ-M WebSocket API
-//! (`ws-fapi`), transport layer only (final design, R4 最终收尾 row 12;
-//! #409 A4). Ordinary Post/Amend/Cancel leave the process only here: a
+//! (`ws-fapi`), transport layer only (final design "Binance 连接";
+//! #409 the execution). Ordinary Post/Amend/Cancel leave the process only here: a
 //! write that cannot be sent is `NotSent`, never retried over REST and never
 //! written twice. The order semantics of a write (GTX, client order ids,
 //! modify ids, what an error code means for the order) are the caller's
-//! (A0, `execution`/`broker`, `outcome`); this module correlates requests and
+//! (`execution`/`broker`, `outcome`); this module correlates requests and
 //! responses, signs, keeps the one sending connection and its successor, and
 //! classifies only what the transport sees.
 //!
@@ -39,7 +39,7 @@
 //! id, any number of requests may be in flight and answers may arrive in
 //! any order.
 //!
-//! The caller (A0) must call `poll` regularly: it reads answers, flushes
+//! The caller must call `poll` regularly: it reads answers, flushes
 //! frames the nonblocking socket buffered (tungstenite's automatic pongs
 //! included) and ends a connection found dead. A frame the socket took,
 //! even only into its write buffer, is sent: its write never reports
@@ -123,7 +123,7 @@ pub(crate) struct Handoff {
 /// A request the channel makes on its own: the WebSocket handshake (5
 /// weight) and `session.logon` (2 weight), both on the WS IP weight
 /// (general info). The caller's budget hook prices and admits them before
-/// they leave (A5: protection footprint, never IncreaseRisk).
+/// they leave (protection footprint, never IncreaseRisk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetupRequest {
     Handshake,
@@ -850,7 +850,7 @@ struct Shared {
     halted: Option<String>,
 }
 
-/// The ordinary command channel on an IO thread of its own (A0's request):
+/// The ordinary command channel on an IO thread of its own:
 /// the thread owns the connections, waits for frames without spinning
 /// (mio readiness, with a timeout at the channel's next deadline, pong
 /// deadline or rotation), delivers each request's first event to its

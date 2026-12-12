@@ -201,7 +201,7 @@ pub struct MarketLaw {
     pub parameters: Parameters,
     pub parameters_sha256: String,
     /// Conditional stay-time exposure observed under these exact parameters.
-    /// A1 builds rows only from these points and flux reached from them.
+    /// the generator builds rows only from these points and flux reached from them.
     pub conditional_exposure: ConditionalExposureEvidence,
     pub features: Vec<MarketFeature>,
     pub trained_through: Watermark,
@@ -237,7 +237,7 @@ pub struct ConditionalExposureEvidence {
     pub through: Watermark,
     pub covered_seconds: f64,
     /// False when the learner's resource budget truncated this exposure.
-    /// A1 must leave the affected conditional law unavailable.
+    /// the generator must leave the affected conditional law unavailable.
     pub complete: bool,
     pub points: Vec<ConditionExposurePoint>,
 }
@@ -1306,7 +1306,7 @@ pub enum ShareSource {
 ///
 /// A command is settled by the venue's answer within the request timeout
 /// or, past it, by a query of the order by its identity (final design §3
-/// 命令, R4 最终收尾 A0/A4), so R
+/// 命令, final design "Binance 连接"), so R
 /// tends to one. Its base law is the observed response clock of real
 /// requests on the same order-entry channel on [0, timeout], calibrated by
 /// proportional hazards on the operation's own matured commands, with the
@@ -1932,7 +1932,7 @@ impl Model {
 /// aggressor channels with no excitation and an intercept baseline, its
 /// execution law no evidence beyond the cut (every learned component
 /// Unknown), and its support every spread and Mark. Callers adjust the
-/// public fields they test. Kept in step with `Model` by its owner (A6).
+/// public fields they test. Kept in step with `Model` by its owner.
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Model {
     pub fn test_minimal(contract_sha256: String, instrument: &str, time_origin_ns: u64, expires_ns: u64, through: Watermark) -> Result<Self> {
