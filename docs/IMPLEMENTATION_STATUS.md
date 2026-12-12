@@ -10,7 +10,7 @@ STATE 221、MODEL 62、SNAPSHOT 127。旧实例保留原 WAL、快照和账务�
 
 真实 cut → `Engine::local_continuation_from_facts` → `release_from_facts`：冻结模型的条件分区随模型一次确定（无分区试解、无精度重建、无策略迭代）→ `ProductionLaw::from_model` → `decide::exposure` → `publication::build`：
 
-1. 普通段：有限承诺参考策略（`reference::adds_commitment`、`ReactivePolicy::finite_commitment`）下的稀疏生成元，按可达质量与边界现金宽度排序扩展，按实测单位成本为认证、矩传播和发布预留资源后停止；未展开行是首次退出边界，由 `ProductionLaw::boundary_certificate`（已承诺订单与库存的最坏现金包络、清算费、Funding、资金门槛）认证，否则 Unknown。
+1. 普通段：有限承诺参考策略（`reference::committed_reaction`、`ReactivePolicy::finite_commitment`，减仓侧 |q| 的库存吸收预算与声明的被动减仓反应 `absorbing_reaction`）下的稀疏生成元，按可达质量与边界现金宽度排序扩展，按实测单位成本为认证、矩传播和发布预留资源后停止；未展开行是首次退出边界，由 `ProductionLaw::boundary_certificate`（已承诺订单与库存的最坏现金包络、清算费、Funding、资金门槛）认证，否则 Unknown。
 2. 局部生命周期：普通段只到本次发布自身的有效期终点 `bridge_ns`（T、下一 Funding 窗口、时钟证明、费率表有效期中最早者），其后切换为撤单并减仓的有限授权续值（`DisposalPolicy`）直到 T_g，包括撤单竞争中的迟到成交与全部责任。这是声明的参考续值（最优值的下界），不撤真实订单。
 3. 累计现金一、二阶矩均匀化（`value::reward_moments`），强连通分量用精确势函数约化可抵消循环、跨分量按目标行恢复，分量以前驱计数工作队列 O(N+E) 解析；单侧现金下界；矩导数时间插值。
 4. 决策在 cut 的共同真实财富读取对数区间，即时成交现金按 m₂′=m₂+2c m₁+c² 并入；B=Q̂(a)−Q̂(a₀)−ε_a−ε_{a₀}，先 B>0 再最大化。
