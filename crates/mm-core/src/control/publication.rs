@@ -1,8 +1,8 @@
 //! The one value release (final design §5; #407 A2): the reference π, its
 //! ordinary rows from the cut to T, the switch to the authorized disposal
 //! at T, the disposal's own value G until settled, and Regular Funding
-//! calendar jumps, propagated by the one centered uniformization
-//! (`value::evaluate`) into one published table that every decision reads.
+//! calendar jumps, propagated by the one coupled cash moment uniformization
+//! (`value::reward_moments::uniformize_grid`) into one published table that every decision reads.
 //!
 //! Chain, built backward in time:
 //!
@@ -42,12 +42,12 @@ use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
     EventLaw, JointMark, JointRows, ModelState, Observable, ReactivePolicy, Representatives,
-    RowEconomics, RowStatus, build_rows, mark_successor,
+    RowEconomics, build_rows, mark_successor,
 };
 use super::kernel::joint_fill::Change;
 use super::reference::{DecisionKey, Domain, ReferencePolicy, RelativeCommand, for_each_candidate, materialize};
 use super::release::{DisposalPolicy, Switch, funding_jump_for_representatives};
-use super::value::{CenteredValues, NodeValue, improvement_residual};
+use super::value::{PieceValues, NodeValue};
 use crate::Result;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -103,18 +103,6 @@ pub(crate) struct ReleaseInputs<'a> {
     pub reference: ReferencePolicy,
 }
 
-/// The rows with every reward at its midpoint: the model the values solve.
-fn midpoint(rows: &JointRows) -> JointRows {
-    let mut mid = rows.clone();
-    mid.project_final_exit_frontier();
-    for reward in &mut mid.reward {
-        if reward.lower.is_finite() && reward.upper.is_finite() {
-            *reward = Interval::point(reward.midpoint());
-        }
-    }
-    mid
-}
-
 /// One ordinary piece between calendar boundaries: [start, end), its
 /// values at remaining seconds 0, h, 2h, …, (end − start) inside the
 /// piece, and the interpolation error between neighbouring nodes.
@@ -125,7 +113,7 @@ pub(crate) struct PublishedPiece {
     /// The physical cumulative cash moments the values came from, read at
     /// any wealth (`ReleasedMoments`).
     pub moments: Option<ReleasedMoments>,
-    pub values: CenteredValues,
+    pub values: PieceValues,
     pub interpolation_error: f64,
     /// Span bound of the reward enclosures' effect anywhere in the piece.
     pub enclosure: f64,
@@ -246,9 +234,7 @@ impl PublishedValue {
                 interpolation_error: piece.interpolation_error,
                 enclosure: piece.enclosure,
                 reward: piece.reward,
-                reduction: piece.values.reduction.clone(),
                 solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
-                mixing: piece.values.mixing,
             }).collect(),
         };
         table.validate()?;
@@ -326,14 +312,8 @@ pub(crate) struct ReleasedPiece {
     pub enclosure: f64,
     /// The piece's own reward term of `enclosure` (A5 diagnostic).
     pub reward: EnclosureTerm,
-    /// The verified fast–slow reduction of the piece's solve (§5.0): its
-    /// fast/slow rows, nonzeros before/after, structural bound and work
-    /// estimates, or why it was solved unreduced.
-    pub reduction: super::value::ReductionOutcome,
     /// Sparse work the piece's solve actually took (work units charged).
     pub solve_work: u64,
-    /// How its uniformization mixed: steps m against Λs (§5.1, #408).
-    pub mixing: super::value::Mixing,
 }
 
 /// Physical cumulative cash moments of one published piece (§ reward
@@ -498,43 +478,19 @@ pub(crate) struct ReleasedNode {
     pub span_error: f64,
 }
 
-/// The reduction readings of one release (§5.0; #408 pre-deployment
-/// measurement), summed over its ordinary pieces: how many were solved
-/// reduced, their rows and nonzeros before/after, the largest structural
-/// bound (USDC), the work estimates of the reduced pieces, the sparse work
-/// every piece's solve actually took, and why the others were not reduced.
+/// The solve readings of one release, summed over its ordinary pieces:
+/// how many pieces, the sparse work the pieces' cash moment propagation
+/// actually took, the largest value error of a released time node and the
+/// largest interpolation error between neighbouring nodes (USDC log units).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ReductionSummary {
+#[serde(deny_unknown_fields)]
+pub struct SolveSummary {
     pub pieces: usize,
-    pub reduced_pieces: usize,
-    pub fast_rows: usize,
-    pub slow_rows: usize,
-    pub nonzeros_before: usize,
-    pub nonzeros_after: usize,
-    pub structural_error_max: f64,
-    pub unreduced_work_estimate: f64,
-    pub reduced_work_estimate: f64,
     /// Work units charged to the release's `SolverWork` by the pieces'
     /// solves (sparse mat-vec entries and rows; not seconds).
     pub actual_solve_work: u64,
-    /// Unreduced pieces by refusal (`ReductionRefusal`, its variant name).
-    pub refusals: std::collections::BTreeMap<String, usize>,
-    /// The largest effective value error of a released time node (§5.1:
-    /// its span bound on C V − returned values, tail plus rounding plus
-    /// carried input; what ε_num is formed from), and the largest
-    /// interpolation error between neighbouring nodes of a piece (USDC).
-    /// Read-only (#408 有效尾误差).
     pub node_span_error_max: f64,
     pub interpolation_error_max: f64,
-    /// Mixing of the pieces' solves (`Mixing`, #408 慢混合): the most steps
-    /// m of one piece, the largest m / m₀ of a piece (one: no early stop),
-    /// and the pieces whose propagation alternated or stagnated, that the
-    /// lazy kernel solved, and that a deadline left partial.
-    pub mixing_steps_max: u64,
-    pub mixing_ratio_max: f64,
-    pub alternating_pieces: usize,
-    pub lazy_pieces: usize,
-    pub incomplete_pieces: usize,
 }
 
 impl ReleasedTable {
@@ -569,36 +525,15 @@ impl ReleasedTable {
         self.exposure_ended.as_deref()
     }
 
-    /// The release's reduction readings (`ReductionSummary`): for the run
-    /// log and status (A4).
-    pub fn reduction_summary(&self) -> ReductionSummary {
-        let mut out = ReductionSummary { pieces: self.pieces.len(), ..Default::default() };
+    /// The release's solve readings (`SolveSummary`): for the run log and
+    /// status (A4).
+    pub fn solve_summary(&self) -> SolveSummary {
+        let mut out = SolveSummary { pieces: self.pieces.len(), ..Default::default() };
         for piece in &self.pieces {
             out.actual_solve_work = out.actual_solve_work.saturating_add(piece.solve_work);
             out.interpolation_error_max = out.interpolation_error_max.max(piece.interpolation_error);
             for node in &piece.nodes {
                 out.node_span_error_max = out.node_span_error_max.max(node.span_error);
-            }
-            let mixing = &piece.mixing;
-            out.mixing_steps_max = out.mixing_steps_max.max(mixing.steps);
-            out.mixing_ratio_max = out.mixing_ratio_max.max(mixing.ratio().unwrap_or(0.0));
-            out.alternating_pieces += usize::from(mixing.alternating);
-            out.lazy_pieces += usize::from(mixing.lazy);
-            out.incomplete_pieces += usize::from(!mixing.complete);
-            match &piece.reduction {
-                super::value::ReductionOutcome::Used(report) => {
-                    out.reduced_pieces += 1;
-                    out.fast_rows += report.fast_rows;
-                    out.slow_rows += report.slow_rows;
-                    out.nonzeros_before += report.nonzeros_before;
-                    out.nonzeros_after += report.nonzeros_after;
-                    out.structural_error_max = out.structural_error_max.max(report.structural_error);
-                    out.unreduced_work_estimate += report.unreduced_work;
-                    out.reduced_work_estimate += report.reduced_work;
-                }
-                super::value::ReductionOutcome::Refused(refusal) => {
-                    *out.refusals.entry(format!("{refusal:?}")).or_insert(0) += 1;
-                }
             }
         }
         out
@@ -647,8 +582,6 @@ impl ReleasedTable {
             return Err("invalid released row index".into());
         }
         for piece in &self.pieces {
-            piece.reduction.validate()?;
-            piece.mixing.validate()?;
             let valid_ruin = |ruin: &[usize]| {
                 ruin.windows(2).all(|pair| pair[0] < pair[1])
                     && ruin.iter().all(|&row| piece.available.get(row) == Some(&false))
@@ -1631,10 +1564,9 @@ fn ordinary_moment_piece(
     };
     Ok(Some((PublishedPiece {
         start_ns: start_ns, end_ns: end_ns, moments: Some(released),
-        values: CenteredValues {
+        values: PieceValues {
             available: starts.iter().map(Option::is_some).collect(),
-            nodes, reduction: super::value::ReductionOutcome::Refused(super::value::ReductionRefusal::NotApplicable),
-            mixing: super::value::Mixing::EXACT,
+            nodes,
         },
         interpolation_error, enclosure,
         reward: EnclosureTerm { moment_errors: Some(errors), row: None, reward_lower: None, reward_upper: None,
@@ -2068,7 +2000,7 @@ enum Reaction {
 /// error of the read.
 #[allow(clippy::too_many_arguments)]
 fn score_reaction(
-    state: &ModelState, mark: &JointMark, changes: Vec<Change>, evaluated: &Evaluated, values: &CenteredValues,
+    state: &ModelState, mark: &JointMark, changes: Vec<Change>, evaluated: &Evaluated, values: &PieceValues,
     node: usize, span_error: f64, span: f64, enclosure: f64, economics: &RowEconomics<'_>,
 ) -> Result<Reaction> {
     let (successor, reward) = match mark_successor(state, mark, &Fixed(changes), economics) {
@@ -2101,99 +2033,22 @@ fn score_reaction(
     }
 }
 
-/// The proof of §5.3 for π' against π on one band (module doc): the
-/// residual at every node of the band's pieces. The improvement holds on
-/// [start, split) for the latest node time `split` before the earliest
-/// node that fails (or the band's end when none fails): there
-/// δV(split) = 0 (π is kept after it) and ρ ≥ 0 at every node before it.
-/// None when no node after the start is proved. On the same rows the
-/// calendar jumps and the switch read the same states, so they are equal.
-fn improvement_split(
-    current: &Evaluated, band: usize, proposed_representatives: &Representatives, proposed_rows: &JointRows,
-    funding: &[FundingSettlement], work: &mut dyn SolverWork,
-) -> Result<Option<u64>> {
-    if proposed_representatives.len() != current.representatives.len() || proposed_rows.len() != current.representatives.len() {
-        return Ok(None);
-    }
-    let range = &current.bands[band];
-    let current_rows = midpoint(&range.rows);
-    let mut nodes: Vec<(u64, bool)> = Vec::new();
-    for piece in current.pieces.iter().filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns) {
-        let available = &piece.values.available;
-        let n = available.len();
-        let boundary_matches = |i: usize| {
-            current_rows.boundary_value[i] == proposed_rows.boundary_value[i]
-                && current_rows.boundary_value[i].is_some()
-        };
-        let closed_both = (0..n).filter(|&i| available[i]).all(|i| {
-            (proposed_rows.status[i] == RowStatus::Built || boundary_matches(i))
-                && proposed_rows.column[proposed_rows.row_start[i]..proposed_rows.row_start[i + 1]].iter().all(|&j| available[j])
-        });
-        for node in &piece.values.nodes {
-            let offset = (node.seconds * 1e9).round() as u64;
-            let at_ns = piece.end_ns.saturating_sub(offset).max(piece.start_ns);
-            let proven = closed_both && {
-                work.charge(proposed_rows.column.len() + current_rows.column.len() + n)?;
-                improvement_residual(
-                    &current_rows, &proposed_rows, &node.values,
-                    node.span_error + piece.interpolation_error + piece.enclosure, available,
-                )?
-            };
-            nodes.push((at_ns, proven));
-        }
-    }
-    let first_failure = nodes.iter().filter(|(_, proven)| !proven).map(|(at, _)| *at).min();
-    let split = match first_failure {
-        None => Some(range.end_ns),
-        // A split inside a Funding clock window would cut the window the
-        // settlement's timing bound covers.
-        Some(failure) => nodes.iter().filter(|(at, proven)| {
-            *proven && *at < failure && !funding.iter().any(|event| {
-                event.at_ns.saturating_sub(event.window_ns) < *at && *at < event.at_ns
-            })
-        }).map(|(at, _)| *at).max(),
-    };
-    Ok(split.filter(|&split| split > range.start_ns))
-}
-
-/// A piece's values at `seconds` remaining inside it: its node there, or
-/// the linear interpolant between the neighbouring nodes, with the span
-/// error of the read.
-fn read_piece(piece: &PublishedPiece, seconds: f64) -> (Vec<f64>, f64) {
-    let nodes = &piece.values.nodes;
-    let upper = nodes.partition_point(|node| node.seconds < seconds).min(nodes.len() - 1);
-    let right = &nodes[upper];
-    if right.seconds == seconds || upper == 0 {
-        return (right.values.clone(), right.span_error);
-    }
-    let left = &nodes[upper - 1];
-    let fraction = (seconds - left.seconds) / (right.seconds - left.seconds);
-    let values: Vec<f64> = left.values.iter().zip(&right.values).map(|(a, b)| a + fraction * (b - a)).collect();
-    let rounding = 4.0 * EPS * values.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
-    (values, left.span_error.max(right.span_error) + piece.interpolation_error + rounding)
-}
-
 /// The full re-evaluation of §5.3 on one band: `proposed` differs from
-/// `current` only by the band's reference, on the same frozen points,
-/// calendar and terminal, so δV = V' − V vanishes at the band's end. The
-/// tables are centered; recentered on a common anchor a, Δ = CV' − CV =
-/// δV − δV(a)1 is read at every node of either table (both piecewise
-/// linear between them), and c = δV(a) solves
-///
-///   c' = (L'Δ)(a) + ρ(a),   ρ = b' − b + (L' − L)V,
-///
-/// (L'1 = 0, so only centered values enter), integrated exactly on the
-/// affine pieces with the read errors carried: |g − ĝ| ≤ dep'_a(E' + E) +
-/// (dep'_a + dep_a)E. A Funding jump is a normalized nonnegative law both
-/// tables share with the same reward, so δV(t⁻) lies in the range of
-/// δV(t⁺). The comparison is at one time, the band's start where π'
-/// takes over (§5.3 "同一时间"; a first leg that costs makes δV < 0 just
-/// before any switch, so later times are not the comparison): accepted
-/// when no available row can degrade beyond its error
-/// (δ̂ + c_lo + E' + E ≥ 0) and some row improves beyond it
-/// (δ̂ + c_lo − E' − E > 0). Earlier bands keep their policy and e^{sL} is
-/// positive, so the band start's bound carries to them. No coverage may be
-/// lost: every row available before stays available.
+/// `current` only by the band's reference, on the same physical rows,
+/// calendar and disposal. Each piece's values are the absolute log values
+/// its cash moments give at each row's reconciled wealth, with the reward
+/// in the moments themselves (no separate b, no fixed-wealth log reward),
+/// so the two policies are compared directly at one time, the band's
+/// start where π' takes over (§5.3 "同一时间"; a first leg that costs
+/// makes δV < 0 just before any switch, so later times are not the
+/// comparison). Per available row the read error is each table's node
+/// error plus its piece's whole log enclosure width. Accepted when no row
+/// can degrade beyond its error (δ + E' + E ≥ 0, a certified ruin of π
+/// that π' leaves only counts as a gain) and some row improves beyond it
+/// (δ − E' − E > 0). Earlier bands keep their policy, and their values
+/// are a positive expectation of the band start's, so the bound carries
+/// to them. No coverage may be lost: every row available before stays
+/// available.
 fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work: &mut dyn SolverWork) -> Result<bool> {
     let n = current.representatives.len();
     if proposed.representatives.len() != n || proposed.bands.len() != current.bands.len() {
@@ -2204,123 +2059,44 @@ fn full_improvement(current: &Evaluated, proposed: &Evaluated, band: usize, work
     if (other.start_ns, other.end_ns) != (range.start_ns, range.end_ns) {
         return Ok(false);
     }
-    let (old_rows, new_rows) = (midpoint(&range.rows), midpoint(&other.rows));
-    let pieces = |evaluated: &Evaluated| -> Vec<PublishedPiece> {
-        evaluated.pieces.iter().filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns).cloned().collect()
+    let first = |evaluated: &Evaluated| -> Option<PublishedPiece> {
+        evaluated.pieces.iter().filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns)
+            .min_by_key(|piece| piece.start_ns).cloned()
     };
-    let (old_pieces, new_pieces) = (pieces(current), pieces(proposed));
-    if old_pieces.len() != new_pieces.len() || old_pieces.is_empty()
-        || old_pieces.iter().zip(&new_pieces).any(|(a, b)| (a.start_ns, a.end_ns) != (b.start_ns, b.end_ns))
-    {
+    let (Some(old), Some(new)) = (first(current), first(proposed)) else { return Ok(false) };
+    if (old.start_ns, old.end_ns) != (new.start_ns, new.end_ns) || old.start_ns != range.start_ns {
         return Ok(false);
     }
-    let available: Vec<bool> = (0..n).map(|i| old_pieces.iter().all(|piece| piece.values.available[i])).collect();
-    let modeled_in_both = |i: usize| {
-        (new_rows.status[i] == RowStatus::Built && old_rows.status[i] == RowStatus::Built)
-            || (new_rows.boundary_value[i].is_some()
-                && new_rows.boundary_value[i] == old_rows.boundary_value[i])
-    };
-    if (0..n).any(|i| available[i] && new_pieces.iter().any(|piece| !piece.values.available[i]))
-        || (0..n).any(|i| available[i] && !modeled_in_both(i))
-    {
+    let in_band = |evaluated: &Evaluated, i: usize| evaluated.pieces.iter()
+        .filter(|piece| piece.start_ns >= range.start_ns && piece.end_ns <= range.end_ns)
+        .all(|piece| piece.values.available.get(i).copied().unwrap_or(false));
+    work.charge(n.saturating_mul(2))?;
+    let available: Vec<bool> = (0..n).map(|i| in_band(current, i)).collect();
+    if (0..n).any(|i| available[i] && !in_band(proposed, i)) {
         return Ok(false);
     }
-    // The anchor: an available row closed in both row sets with the least
-    // departure, so the read errors widen c's interval the least.
-    let closed = |rows: &JointRows, i: usize| rows.column[rows.row_start[i]..rows.row_start[i + 1]].iter().all(|&j| available[j]);
-    let Some(anchor) = (0..n).filter(|&i| available[i] && closed(&old_rows, i) && closed(&new_rows, i))
-        .min_by(|&a, &b| (old_rows.diagonal[b] + new_rows.diagonal[b]).total_cmp(&(old_rows.diagonal[a] + new_rows.diagonal[a])))
-    else {
+    let (Some(old_start), Some(new_start)) = (old.values.nodes.last(), new.values.nodes.last()) else { return Ok(false) };
+    if old_start.seconds != new_start.seconds {
         return Ok(false);
-    };
-    let departure = |rows: &JointRows| -rows.diagonal[anchor];
-    let (old_departure, new_departure) = (departure(&old_rows), departure(&new_rows));
-    let flow = |rows: &JointRows, values: &[f64]| -> (f64, f64) {
-        let mut sum = 0.0;
-        let mut magnitude = 0.0;
-        for entry in rows.row_start[anchor]..rows.row_start[anchor + 1] {
-            let term = rows.rate[entry] * (values[rows.column[entry]] - values[anchor]);
-            sum += term;
-            magnitude += term.abs();
-        }
-        (sum, magnitude)
-    };
-    let reward_gap = other.rows.reward[anchor].sub(range.rows.reward[anchor])?;
-    let reward_gap_mid = reward_gap.midpoint();
-    let reward_gap_error = reward_gap.sub(Interval::point(reward_gap_mid))?;
-    let reward_gap_error = reward_gap_error.upper.max(-reward_gap_error.lower);
-    let (mut c_low, mut c_high) = (0.0_f64, 0.0_f64);
-    let mut start: Option<(Vec<f64>, f64)> = None;
-    // δV just after the previous piece's start, per row (lower, upper).
-    let mut after: Option<(f64, f64)> = None;
-    for (old, new) in old_pieces.iter().zip(&new_pieces) {
-        if let Some((low, high)) = after.take() {
-            // A calendar jump between pieces: δV(t⁻) in the range of δV(t⁺).
-            (c_low, c_high) = (low, high);
-        }
-        let mut grid: Vec<f64> = old.values.nodes.iter().chain(&new.values.nodes).map(|node| node.seconds).collect();
-        grid.sort_by(f64::total_cmp);
-        grid.dedup();
-        work.charge(grid.len().saturating_mul(n + old_rows.column.len() / n.max(1) + 1))?;
-        let mut previous: Option<(f64, f64, f64)> = None;
-        let mut last = (0.0_f64, 0.0_f64);
-        for &seconds in &grid {
-            let (old_values, old_error) = read_piece(old, seconds);
-            let (new_values, new_error) = read_piece(new, seconds);
-            let old_error = old_error + old.enclosure;
-            let new_error = new_error + new.enclosure;
-            let delta: Vec<f64> = (0..n).map(|j| {
-                (new_values[j] - new_values[anchor]) - (old_values[j] - old_values[anchor])
-            }).collect();
-            let (new_flow, new_magnitude) = flow(&new_rows, &delta);
-            let (plus, plus_magnitude) = flow(&new_rows, &old_values);
-            let (minus, minus_magnitude) = flow(&old_rows, &old_values);
-            let g = new_flow + reward_gap_mid + plus - minus;
-            let g_error = reward_gap_error + new_departure * (old_error + new_error) + (new_departure + old_departure) * old_error
-                + gamma(old_rows.row_start[anchor + 1] - old_rows.row_start[anchor] + new_rows.row_start[anchor + 1] - new_rows.row_start[anchor] + 4)
-                    * (new_magnitude + plus_magnitude + minus_magnitude + reward_gap_mid.abs());
-            if let Some((before, before_g, before_error)) = previous {
-                let width = seconds - before;
-                let integral = width * (before_g + g) / 2.0;
-                // Between the grid points the true values leave the linear
-                // reads by at most each piece's interpolation error I (a
-                // read at a node carries none of it): |g − ĝ| gains
-                // dep'_a(I' + I) + (dep'_a + dep_a)·I.
-                let interpolation = new_departure * (new.interpolation_error + old.interpolation_error)
-                    + (new_departure + old_departure) * old.interpolation_error;
-                let slack = width * (before_error.max(g_error) + interpolation)
-                    + 4.0 * EPS * (integral.abs() + c_low.abs().max(c_high.abs()));
-                c_low += integral - slack;
-                c_high += integral + slack;
-            }
-            previous = Some((seconds, g, g_error));
-            let error = old_error + new_error;
-            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-            for j in (0..n).filter(|&j| available[j]) {
-                low = low.min(delta[j] + c_low - error);
-                high = high.max(delta[j] + c_high + error);
-            }
-            last = (low, high);
-            start = Some((delta, error));
-        }
-        after = Some(last);
     }
-    // The comparison point: the band's start, where π' takes over.
-    let Some((delta, error)) = start else { return Ok(false) };
+    let error = Interval::point(old_start.span_error).add(Interval::point(old.enclosure))?
+        .add(Interval::point(new_start.span_error))?.add(Interval::point(new.enclosure))?.upper;
     let mut improved_somewhere = false;
     for j in (0..n).filter(|&j| available[j]) {
-        // Conservative: c's whole interval counts against the row.
-        if delta[j] + c_low + error < 0.0 {
+        let (before, after) = (old_start.values[j], new_start.values[j]);
+        match (before == f64::NEG_INFINITY, after == f64::NEG_INFINITY) {
+            (true, true) => continue,
+            (false, true) => return Ok(false),
+            (true, false) => { improved_somewhere = true; continue }
+            (false, false) => {}
+        }
+        let delta = Interval::point(after).sub(Interval::point(before))?;
+        if delta.upper + error < 0.0 {
             return Ok(false);
         }
-        improved_somewhere |= delta[j] + c_low - error > 0.0;
+        improved_somewhere |= delta.lower - error > 0.0;
     }
     Ok(improved_somewhere)
-}
-
-fn gamma(terms: usize) -> f64 {
-    let k = terms as f64 * EPS;
-    k / (1.0 - k)
 }
 
 /// Build the release (module doc).
@@ -2570,29 +2346,16 @@ fn build_with(inputs: &ReleaseInputs<'_>, budget: ErrorBudget, work: &mut dyn So
         }
         // π' is compared on the same rows: every canonical state keeps its
         // row, so the rows differ only by the reactions.
-        let mut proposed_representatives = evaluated.representatives.clone();
+        let proposed_representatives = evaluated.representatives.clone();
         let refused = work.refusals();
         let step = (|| -> Result<Option<(Disposal, Evaluated, Vec<(u64, u64, ReferencePolicy)>)>> {
-            let proposed_rows = build_rows(&mut proposed_representatives, inputs.law, &proposal, inputs.economics, None, work)?;
-            let (start, end, policy) = ranges[band].clone();
-            let Some(split) = improvement_split(&evaluated, band, &proposed_representatives, &proposed_rows, inputs.funding, work)? else {
-                // The residual is not nonnegative on the whole domain: the
-                // proposal is kept only if the full re-evaluation of the
-                // band shows a meaningful improvement and no degradation
-                // beyond the numerical error (§5.3).
-                let mut next_ranges = ranges.clone();
-                next_ranges[band].2 = proposal.clone();
-                let (next_disposal, next) = evaluate_bands(proposed_representatives, &next_ranges, Some(&disposal), work)?;
-                return Ok(full_improvement(&evaluated, &next, band, work)?.then_some((next_disposal, next, next_ranges)));
-            };
+            // The proposal is kept only if the full re-evaluation of the
+            // band's cash moments shows a meaningful improvement and no
+            // degradation beyond the numerical error (§5.3).
             let mut next_ranges = ranges.clone();
-            let mut replacement = vec![(start, split, proposal.clone())];
-            if split < end {
-                replacement.push((split, end, policy));
-            }
-            next_ranges.splice(band..=band, replacement);
+            next_ranges[band].2 = proposal.clone();
             let (next_disposal, next) = evaluate_bands(proposed_representatives, &next_ranges, Some(&disposal), work)?;
-            Ok(Some((next_disposal, next, next_ranges)))
+            Ok(full_improvement(&evaluated, &next, band, work)?.then_some((next_disposal, next, next_ranges)))
         })();
         match step {
             Ok(Some((next_disposal, next, next_ranges))) => {
@@ -2706,57 +2469,57 @@ mod tests {
     }
 
 
-    use crate::control::value::evaluate;
     // The one JointRows test constructor (value::tests::chain).
     use crate::control::value::tests::chain;
 
-    /// One band [0, 10 s) on rows (row i holding i lots) with G = 0 at its
-    /// end, published on a 1 s node grid.
-    fn evaluated(rows: JointRows) -> Evaluated {
+    /// One band [0, 10 s) on rows (row i holding i lots) whose published
+    /// absolute log values at the band's start are `start` (the values a
+    /// piece's cash moments give at each row's wealth), on a 1 s node grid
+    /// with node error `error` and enclosure `enclosure`.
+    fn evaluated(rows: JointRows, start: &[f64], error: f64, enclosure: f64) -> Evaluated {
         let mut representatives = Representatives::default();
         for inventory in 0..rows.len() {
             let mut state = crate::control::kernel::generator::tests::base();
             state.core.inventory = inventory as i64;
             representatives.add_exposure(state, 1.0, &mut usize::MAX.clone()).unwrap();
         }
-        let terminal = vec![0.0; rows.len()];
-        let nodes: Vec<f64> = (0..=10).map(f64::from).collect();
-        use super::super::value::{Segment, interpolation_span_error};
-        let values = evaluate(&Segment {
-            rows: &rows, terminal: &terminal, terminal_span_error: 0.0, terminal_available: None, nodes: &nodes, budget: 1e-9,
-        }, &mut usize::MAX.clone()).unwrap();
-        let interpolation_error = interpolation_span_error(&rows, &terminal, 1.0, &vec![true; rows.len()]).unwrap();
+        let nodes = (0..=10).map(|seconds| NodeValue {
+            seconds: f64::from(seconds),
+            values: start.iter().map(|value| value * f64::from(seconds) / 10.0).collect(),
+            span_error: error,
+        }).collect();
+        let values = PieceValues { available: vec![true; rows.len()], nodes };
         let end_ns = 10_000_000_000;
         Evaluated {
             representatives,
             bands: vec![Band { start_ns: 0, end_ns, policy: ReferencePolicy::default(), rows }],
-            pieces: vec![PublishedPiece { start_ns: 0, end_ns, moments: None, values, interpolation_error, enclosure: 0.0, reward: EnclosureTerm { moment_errors: None, row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 }, solve_work: 0 }],
+            pieces: vec![PublishedPiece { start_ns: 0, end_ns, moments: None, values, interpolation_error: 0.0, enclosure, reward: EnclosureTerm { moment_errors: None, row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 }, solve_work: 0 }],
             weights: std::cell::OnceCell::new(),
         }
     }
 
-    /// §5.3/§8 "首腿为负、完整配对为正": the incumbent waits flat and exits
-    /// inventory at no gain. The pair posts from flat (a first leg costing
-    /// 0.1/s) and exits inventory earning 0.5/s. Its residual at the flat
-    /// row is ρ = −0.1 + 2(V₁ − V₀) = −0.1 under the incumbent's value, so
-    /// the residual proof fails; the full re-evaluation at the band's
-    /// start shows the improvement and accepts it. A pair whose complete
-    /// turnover loses is refused.
+    /// §5.3/§8 "首腿为负、完整配对为正": the full re-evaluation compares
+    /// the two policies' absolute log values at the band's start. A pair
+    /// whose complete turnover gains on every row beyond both errors is
+    /// accepted; one that loses on a row beyond them is refused; the same
+    /// values (no meaningful improvement) and a gain inside the errors are
+    /// refused; leaving a certified ruin is a gain and entering one a loss.
     #[test]
     fn paired_entry_and_exit_is_judged_by_the_full_re_evaluation() {
-        let incumbent = evaluated(chain(2, &[(1, 0, 1.0)], &[0.0, 0.0]));
-        let pair = evaluated(chain(2, &[(0, 1, 2.0), (1, 0, 1.0)], &[-0.1, 0.5]));
-        let residual_proof = improvement_residual(
-            &incumbent.bands[0].rows, &pair.bands[0].rows,
-            &incumbent.pieces[0].values.nodes[10].values, incumbent.pieces[0].values.nodes[10].span_error, &[true, true],
-        ).unwrap();
-        assert!(!residual_proof);
+        let rows = || chain(2, &[(1, 0, 1.0)], &[0.0, 0.0]);
+        let incumbent = evaluated(rows(), &[0.0, 0.0], 1e-6, 1e-6);
+        let pair = evaluated(chain(2, &[(0, 1, 2.0), (1, 0, 1.0)], &[0.0, 0.0]), &[0.2, 0.4], 1e-6, 1e-6);
         assert!(full_improvement(&incumbent, &pair, 0, &mut usize::MAX.clone()).unwrap());
-        let losing = evaluated(chain(2, &[(0, 1, 2.0), (1, 0, 1.0)], &[-1.0, 0.1]));
+        let losing = evaluated(rows(), &[0.3, -0.1], 1e-6, 1e-6);
         assert!(!full_improvement(&incumbent, &losing, 0, &mut usize::MAX.clone()).unwrap());
-        // The same policy is no meaningful improvement.
-        let same = evaluated(chain(2, &[(1, 0, 1.0)], &[0.0, 0.0]));
+        let same = evaluated(rows(), &[0.0, 0.0], 1e-6, 1e-6);
         assert!(!full_improvement(&incumbent, &same, 0, &mut usize::MAX.clone()).unwrap());
+        let within = evaluated(rows(), &[3e-6, 3e-6], 1e-6, 1e-6);
+        assert!(!full_improvement(&incumbent, &within, 0, &mut usize::MAX.clone()).unwrap());
+        let ruined = evaluated(rows(), &[f64::NEG_INFINITY, 0.0], 0.0, 0.0);
+        let rescued = evaluated(rows(), &[-1.0, 0.0], 0.0, 0.0);
+        assert!(full_improvement(&ruined, &rescued, 0, &mut usize::MAX.clone()).unwrap());
+        assert!(!full_improvement(&rescued, &ruined, 0, &mut usize::MAX.clone()).unwrap());
     }
 
     /// Maintainer 12-09: one common action per observation history. Two

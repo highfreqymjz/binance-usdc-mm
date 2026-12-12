@@ -925,7 +925,6 @@ pub(crate) struct JointRows {
     /// Marks whose destination could not be admitted to the CSR.
     pub frontier: Option<(usize, Vec<FrontierMark>)>,
     pub frontier_complete: bool,
-    final_exit_certificate: Option<(usize, Interval)>,
     /// The counted pair (bid, ask) of each absorbing stopped row, appended
     /// after the state rows (a counting extension with an absorbing stop).
     pub stopped: Vec<[u64; 2]>,
@@ -1740,7 +1739,6 @@ fn build_rows_inner(
         boundary_value: Vec::with_capacity(boundary_rows),
         frontier: None,
         frontier_complete: false,
-        final_exit_certificate: None,
         stopped: stopped.clone(),
         tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
             let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
@@ -1852,22 +1850,6 @@ impl JointRows {
         self.reward_rows.as_deref().ok_or_else(|| "generator has no marked monetary rows".into())
     }
 
-    /// Apply the absorbing boundary on the solver's copy of the CSR.
-    pub(crate) fn project_final_exit_frontier(&mut self) {
-        let Some((row, value)) = self.final_exit_certificate.take() else { return };
-        let start = self.row_start[row];
-        let end = self.row_start[row + 1];
-        self.column.drain(start..end);
-        self.rate.drain(start..end);
-        for offset in &mut self.row_start[row + 1..] {
-            *offset -= end - start;
-        }
-        self.diagonal[row] = 0.0;
-        self.boundary_value[row] = Some(value);
-        self.reward[row] = Interval::point(0.0);
-        self.components[row] = ValueVector::zero();
-    }
-
     /// Heap retained by the sparse value generator, including row metadata
     /// and optional price and tilt couplings.
     pub(crate) fn heap_bytes(&self) -> u64 {
@@ -1926,7 +1908,6 @@ impl JointRows {
             boundary_value: vec![None; n],
             frontier: None,
             frontier_complete: false,
-            final_exit_certificate: None,
             stopped: Vec::new(),
             tilt_response: None,
         };

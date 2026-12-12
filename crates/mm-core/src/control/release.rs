@@ -2,7 +2,7 @@
 //! §5.2; #407 A2, #410 A5): the authorized disposal after T and its value
 //! G_X at T, the switch at T, and Regular Funding calendar jumps. All of
 //! them use the same rows (`generator::build_rows`), projection and value
-//! propagation (`value::evaluate`, `value::calendar_jump`) as the ordinary
+//! propagation (`value::reward_moments::uniformize_grid`, `RewardMoments::calendar_jump`) as the ordinary
 //! segment: there is no second solver.
 //!
 //! Disposal (§5.2). At T ordinary new Post/Amend operation stops: every

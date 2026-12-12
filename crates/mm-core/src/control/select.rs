@@ -1617,9 +1617,7 @@ mod tests {
                 ruin_before_end: Vec::new(),
                 nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0,
                 reward: crate::control::EnclosureTerm { moment_errors: None, row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 },
-                reduction: crate::control::value::ReductionOutcome::Refused(crate::control::value::ReductionRefusal::NotApplicable),
                 solve_work: 0,
-                mixing: crate::control::value::Mixing::EXACT,
             }],
         };
         table.validate().unwrap();

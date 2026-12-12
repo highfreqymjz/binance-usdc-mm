@@ -882,16 +882,9 @@ mod tests {
         )).collect();
         assert!(readings.iter().any(|&(a, b, difference, error)| a != b && difference > error),
             "(row, row, |ΔV|, span errors): {readings:?}");
-        let summary = table.reduction_summary();
-        assert!(summary.nonzeros_after <= summary.nonzeros_before, "{summary:?}");
-        assert!(summary.structural_error_max.is_finite() && summary.structural_error_max >= 0.0, "{summary:?}");
-        assert!(summary.reduced_pieces == 0 || summary.fast_rows + summary.slow_rows > 0, "{summary:?}");
-        // This rig's rows are few (−3..=3 lots), so a piece may well be
-        // cheaper unreduced; but no piece is left unreduced for a failed
-        // check, an Unknown read or exhausted resources.
-        assert!(summary.refusals.keys().all(|refusal| matches!(refusal.as_str(),
-            "NotApplicable" | "CheaperUnreduced" | "NoTimeScaleEvidence" | "NoTransientBlock" | "NotEconomic")),
-            "{summary:?}");
+        let summary = table.solve_summary();
+        assert!(summary.pieces > 0 && summary.node_span_error_max.is_finite()
+            && summary.interpolation_error_max.is_finite(), "{summary:?}");
         Ok(())
     }
 

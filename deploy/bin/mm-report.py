@@ -160,29 +160,26 @@ def operating_quote_summary(events):
     return {**totals, "sides": sides, "live_status": status}
 
 
-def release_reduction_summary(events):
-    """The reduction readings (final design 5.0) and reference proposal
-    weights (#752) of each distinct installed value release, in the order the
-    operating windows first carried it, with the work the verified reductions
-    saved and the share of bands that fell back. Records only, not a pass."""
+def release_solve_summary(events):
+    """The solve readings of each distinct installed value release (the
+    pieces' cash moment propagation: pieces, work, largest node and
+    interpolation errors) and its reference proposal weights (#752), in the
+    order the operating windows first carried it, with the share of bands
+    that fell back. Records only, not a pass."""
     seen, releases = set(), []
     for event in events:
         diagnostic = event.get("diagnostic")
         if event.get("reason") != "operating_window" or not isinstance(diagnostic, dict):
             continue
-        reduction = diagnostic.get("release_reduction")
-        if not isinstance(reduction, dict):
+        solve = diagnostic.get("release_solve")
+        if not isinstance(solve, dict):
             continue
         weights = diagnostic.get("release_proposal_weights")
-        key = json.dumps([reduction, weights, diagnostic.get("release_enclosure")], sort_keys=True)
+        key = json.dumps([solve, weights, diagnostic.get("release_enclosure")], sort_keys=True)
         if key in seen:
             continue
         seen.add(key)
-        item = dict(reduction)
-        unreduced = item.get("unreduced_work_estimate")
-        reduced = item.get("reduced_work_estimate")
-        item["reduced_work_share"] = (reduced / unreduced if isinstance(unreduced, (int, float))
-                                      and isinstance(reduced, (int, float)) and unreduced > 0 else None)
+        item = dict(solve)
         # #752: the share of policy bands whose proposals fell back to the
         # conditional point law; None when the weights were not computed.
         item["proposal_weights"] = weights
@@ -199,39 +196,6 @@ def release_reduction_summary(events):
     return {"releases": len(releases), "readings": releases,
             "node_span_error_max": max(spans) if spans else None,
             "interpolation_error_max": max(interpolation) if interpolation else None}
-
-
-def release_mixing_summary(events):
-    """How the installed value releases' solves mixed (final design 5.1;
-    #408 slow mixing), from the reduction readings the operating windows
-    carry: per distinct release, the most steps m of one piece, the largest
-    m / m0 of a piece (m0: the steps the solve would need without stopping
-    early, the Poisson(Lambda s) drop tail with the first increment's span
-    meeting the budget; one: no early stop at all, slow mixing or a periodic
-    kernel; independent of Lambda s, so short pieces do not dominate it; m
-    counts both kernels' steps when they raced), and the pieces that alternated or stagnated, that the lazy
-    kernel solved, and that a deadline left partial; with the largest ratio
-    and the totals over the releases. Records only."""
-    seen, releases = set(), []
-    fields = ("mixing_steps_max", "mixing_ratio_max", "alternating_pieces", "lazy_pieces",
-              "incomplete_pieces", "pieces")
-    for event in events:
-        diagnostic = event.get("diagnostic")
-        if event.get("reason") != "operating_window" or not isinstance(diagnostic, dict):
-            continue
-        reduction = diagnostic.get("release_reduction")
-        if not isinstance(reduction, dict) or "mixing_ratio_max" not in reduction:
-            continue
-        key = json.dumps(reduction, sort_keys=True)
-        if key in seen:
-            continue
-        seen.add(key)
-        releases.append({name: reduction.get(name) for name in fields})
-    ratios = [item["mixing_ratio_max"] for item in releases if isinstance(item["mixing_ratio_max"], (int, float))]
-    total = lambda name: sum(item[name] for item in releases if isinstance(item[name], int))
-    return {"releases": releases, "mixing_ratio_max": max(ratios) if ratios else None,
-            "pieces": total("pieces"), "alternating_pieces": total("alternating_pieces"),
-            "lazy_pieces": total("lazy_pieces"), "incomplete_pieces": total("incomplete_pieces")}
 
 
 def control_renewal_summary(events):
@@ -770,7 +734,7 @@ def learning_summary(run):
             "installs", "control_installs", "publication_lag_records", "last_control_cut_to_install_ns",
             "queue_filter_states_binding", "queue_filter_ns_per_entry", "queue_filter_other_apply_p99_ns", "queue_filter_share_ns", "queue_filter_refusals", "queue_filter_refusing_orders", "queue_filter_evaluations", "queue_filter_refusal_rate",
             "operating_continuation_samples", "applicable_continuation_samples", "learning",
-            "retired_epochs", "last_retirement", "release_reduction",
+            "retired_epochs", "last_retirement", "release_solve",
         )},
         "sampled_continuation_availability": applicable_samples / operating_samples if (
             isinstance(operating_samples, int) and isinstance(applicable_samples, int)
@@ -800,8 +764,7 @@ def runtime_summary(run, status, last_report, events):
         "ingress_batch": ingress_batch_summary(events),
         "operating_quotes": operating_quote_summary(events),
         "forecast_windows": forecast_windows(events),
-        "release_reduction": release_reduction_summary(events),
-        "release_mixing": release_mixing_summary(events),
+        "release_solve": release_solve_summary(events),
         "control_renewals": control_renewal_summary(events),
         "connection_events": connection_event_summary(events),
         "retirements": retirement_summary(events),
