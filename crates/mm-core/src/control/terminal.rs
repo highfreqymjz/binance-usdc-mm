@@ -430,7 +430,11 @@ mod disposal_rule_tests {
         // without one, Unknown; so is a BBO off the tick grid.
         assert!(fill(1, 3, 100, Some([101, 103]), touch).unwrap_err().to_string().starts_with("Unknown"));
         assert!(fill(1, 3, 100, Some([100, 102]), [None, Some(5)]).unwrap_err().to_string().starts_with("Unknown"));
-        assert!(touch_limit_fill(1, 3, 100, Some([100, 102]), touch, 2, &no_law, work).unwrap_err().to_string().starts_with("Unknown"));
+        // Tick 2: a best at 101 atoms is off the grid.
+        assert!(touch_limit_fill(1, 3, 50, Some([101, 103]), touch, 2, &no_law, work).unwrap_err().to_string().starts_with("Unknown"));
+        // On the grid of tick 2, a sell limit of 51 ticks (102 atoms) lies
+        // above the 100-atom bid: nothing fills, all 3 lots expire.
+        assert_eq!(one(touch_limit_fill(1, 3, 51, Some([100, 102]), touch, 2, &no_law, work)), point(0, 3, 0.0));
         assert!(touch_limit_fill(1, 3, 100, None, touch, 1, &no_law, work).is_err());
     }
 
@@ -471,7 +475,9 @@ mod disposal_rule_tests {
     /// taker fee on 2.00 USDC of notional (0.002, rounded to the cent).
     #[test]
     fn the_touch_reduction_pays_the_taker_fee() {
-        let contract = test_contract();
+        // Prices in cents (price_decimals 2): X = 101 atoms is 1.01 USDC.
+        let mut contract = test_contract();
+        contract.limits.units.price_decimals = 2;
         let pricing = EventPricing {
             contract: &contract,
             maker_fee: MakerFee::new(&contract, 1_000_000).unwrap(),

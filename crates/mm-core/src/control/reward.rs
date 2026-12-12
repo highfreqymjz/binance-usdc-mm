@@ -591,7 +591,14 @@ mod tests {
     //! Test contract: tick = lot = 1 atom, money at 2 decimals, so a value of
     //! price atoms × quantity atoms is 1/100 USDC.
     use super::*;
-    use crate::control::kernel::joint_fill::tests::test_contract;
+    /// The shared test contract with prices in cents (price_decimals 2):
+    /// the economics these counterexamples state (a price of 100 atoms is
+    /// 1.00 USDC, 10 bp of it rounds up to one cent per lot).
+    fn test_contract() -> crate::contracts::Contract {
+        let mut contract = crate::control::kernel::joint_fill::tests::test_contract();
+        contract.limits.units.price_decimals = 2;
+        contract
+    }
 
     #[test]
     fn log_wealth_telescopes_across_joint_cash_moves() {

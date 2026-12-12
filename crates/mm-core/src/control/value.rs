@@ -46,9 +46,14 @@ pub fn ln_gamma(z: f64) -> (f64, f64) {
     (value, error)
 }
 
-/// Poisson(x) probability of k, x > 0, and an upper bound on its relative
+/// Poisson(x) probability of k, x ≥ 0, and an upper bound on its relative
 /// error.
 pub(crate) fn poisson_pmf(k: u64, x: f64) -> (f64, f64) {
+    // Poisson(0) is the point mass at 0, exactly (0·ln 0 is not 0 in
+    // floating point).
+    if x == 0.0 {
+        return (if k == 0 { 1.0 } else { 0.0 }, 0.0);
+    }
     let (ln_factorial, factorial_error) = ln_gamma(k as f64 + 1.0);
     let k_ln_x = k as f64 * x.ln();
     let exponent = k_ln_x - x - ln_factorial;

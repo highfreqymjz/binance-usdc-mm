@@ -1870,7 +1870,10 @@ pub(crate) mod tests {
     #[test]
     fn an_executed_reduction_pays_one_taker_fee_and_waits_for_its_report() {
         let contract = test_contract();
-        let economics = economics(&contract);
+        // The disposal's economics: the official taker schedule of the
+        // terminal segment (ordinary segments price no reduction).
+        let mut economics = economics(&contract);
+        economics.pricing.taker_fee = Some(crate::control::reward::MakerFee::taker(economics.pricing.contract, economics.segment_ns).unwrap());
         let (state, command) = selling(3, 5, 3, 100);
         let marks = reduction_marks(&state, None, None, 1, Some(&report()), &mut usize::MAX.clone()).unwrap();
         let later = marks.iter().find(|mark| !mark.changes.iter().any(|change| matches!(change, Change::Receipt { .. }))).unwrap();

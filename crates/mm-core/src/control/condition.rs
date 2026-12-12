@@ -680,7 +680,7 @@ pub(crate) mod tests {
         let rows = condition_rows(&leaves, &law, &mut usize::MAX.clone()).unwrap();
         let ConditionRow::Built { channel_rates, trades, .. } = &rows[0] else { panic!() };
         // The leaf's rate is the condition flow B/ω, just below λ⁰(start) = 0.8.
-        let mean = crate::joint::calibration::exposure_integral(&law, &[vec![0.6]], &[1.0], 1e-3).unwrap()[0] / 1e-3;
+        let mean = crate::joint::calibration::exposure_integral(&law, &[vec![0.6]], &crate::control::model::MarketFeature::test_values(), 1e-3).unwrap()[0] / 1e-3;
         assert!(mean < 0.8 && mean > 0.799);
         assert!((channel_rates[0] - mean).abs() < 1e-15);
         let total: f64 = trades.iter().map(|t| t.rate).sum();

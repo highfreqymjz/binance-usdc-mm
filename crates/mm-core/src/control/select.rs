@@ -1512,11 +1512,14 @@ mod tests {
         }
     }
 
+    const TEST_WEALTH: f64 = 10_000.0;
+
     fn cut(venue: &Venue, inventory_lots: i64, orders: Vec<OrderBelief>) -> ControlInputs<'_> {
         let (bid, ask) = (venue.ticker.bid, venue.ticker.ask);
         ControlInputs {
             now_ns: 1_000,
-            economic_wealth: Some(super::super::interval::Interval::point(1.0)),
+            // 10 000 USDC of reconciled wealth against lots of ~100 USDC.
+            economic_wealth: Some(super::super::interval::Interval::point(TEST_WEALTH)),
             official_mark: &venue.mark,
             mark_domain_ticks: Interval::point(((bid + ask) / 2) as f64),
             inventory_lots,
@@ -1710,9 +1713,10 @@ mod tests {
     }
 
     /// §8 positive opportunity, flat with no order: the continuation of a
-    /// bid alone .0019, an ask alone .00105, both .00395 (Q − Q(Wait) =
-    /// .0018, .00095, .00375 after the requests). Production chooses both
-    /// sides; ties among equal-valued prices go to the first legal one.
+    /// bid alone .0019, an ask alone .00105, both .00395 in E[log W] units
+    /// (a request has no monetary cost: Q − Q(Wait) is the continuation
+    /// itself). Production chooses both sides; ties among equal-valued
+    /// prices go to the first legal one.
     /// The refresh's coverage (`ReleasedTable::covers`): every state the
     /// cut's plans reach reads a row of a release built on them; a state
     /// holding 5 lots, outside its rows, does not.
@@ -1755,8 +1759,9 @@ mod tests {
         assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, .. })));
         assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: -1, .. })));
         let winner = &selection.valued[selection.choice.unwrap()];
-        assert!((winner.advantage - 0.00375).abs() < 1e-12);
-        assert!(winner.bound() > 0.0037);
+        assert!((winner.advantage - 0.00395).abs() < 1e-12);
+        // B = A − ε, ε the two reads' span errors.
+        assert!((winner.bound() - (0.00395 - winner.error)).abs() < 1e-15 && winner.error <= 0.00005 + 1e-15);
         // Every legal plan was reached: one-sided and the non-crossing pairs.
         assert!(selection.coverage.pairs_valued > 0);
     }
@@ -1928,14 +1933,14 @@ mod tests {
     }
 
     /// A negative opportunity waits: every quote's continuation is below
-    /// its request cost.
+    /// Wait's in E[log W] (the quotes' expected log growth is negative).
     #[test]
     fn negative_opportunity_waits() {
         let venue = venue(100, 103, &[(100, 4), (103, 4)]);
         let cut = cut(&venue, 0, Vec::new());
         let selection = decide_at(&cut, 1, flat, f64::MAX, &|class, _| match working(class) {
-            [true, true] => 0.00010,
-            [true, false] | [false, true] => 0.00005,
+            [true, true] => -0.00010,
+            [true, false] | [false, true] => -0.00005,
             [false, false] => 0.0,
         });
         assert_eq!(selection.choice, None);
@@ -1944,8 +1949,8 @@ mod tests {
 
     /// §8 Keep over re-queueing: a bid at the front of 101 (nothing ahead)
     /// continues at .0030; the same price re-queued behind the 3 external
-    /// lots continues at .0019 and pays a request: Keep is .0012 better,
-    /// and no other plan has a positive B.
+    /// lots continues at .0019: Keep is .0011 better (a request costs no
+    /// wealth), and no other plan has a positive B.
     #[test]
     fn good_queue_keeps() {
         let venue = venue(101, 103, &[(101, 4), (103, 4)]);
@@ -1961,14 +1966,17 @@ mod tests {
         let requeue = selection.valued.iter().find(|plan| matches!(&plan.candidate.kind,
             CandidateKind::Joint { legs } if legs == &[JointLeg::Amend { order_id: 5, price_ticks: 101, total_lots: 1 }]))
             .expect("the same-price amendment is valued");
-        assert!((requeue.advantage + 0.0012).abs() < 1e-12);
+        assert!((requeue.advantage + 0.0011).abs() < 1e-12);
     }
 
     /// After a real fill of the bid (inventory +1, the ask of 1 lot still
     /// at 103) the decision re-sizes and refills: with the ask's
     /// continuation higher at 2 lots or more and a bid working again, the
-    /// winner posts a new bid and amends the ask to 2 lots together, the
-    /// first such plan in the legal order.
+    /// winner posts a new bid and amends the ask to 2 lots together. The
+    /// bid at 102 inside the 100/103 spread moves the economic BBO the long
+    /// lot is valued at by one tick (+1 USDC, ln(1 + 1/w) at w = 10 000);
+    /// a release's own continuation carries its reversal when the bid
+    /// leaves, this synthetic table does not, so it decides the price.
     #[test]
     fn real_fill_refills_and_resizes() {
         let venue = venue(100, 103, &[(100, 5), (103, 3)]);
@@ -1984,8 +1992,12 @@ mod tests {
         let legs = legs(&selection);
         assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, lots: 1, .. })));
         assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Amend { order_id: 5, total_lots: 2, .. })));
+        // .0050 against Keep's .0010 (the ask of 1 lot alone), plus the
+        // revaluation of the long lot at the new economic BBO.
         let winner = &selection.valued[selection.choice.unwrap()];
-        assert!((winner.advantage - 0.0038).abs() < 1e-12);
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, price_ticks: 102, lots: 1 })));
+        let revaluation = (1.0 / TEST_WEALTH).ln_1p();
+        assert!((winner.advantage - (0.0040 + revaluation)).abs() < 1e-12, "{}", winner.advantage);
     }
 
     /// An Amend's sizes stop at the side's Post capacity added to what the
@@ -2013,10 +2025,10 @@ mod tests {
     /// it maximizes (max E[Q], not E[max Q]): a bid at 101 is at the front
     /// (nothing ahead, continuation .0040) or behind 20 lots (0) with
     /// probability ½ each. Re-pricing it to 102 puts it at the front
-    /// (.0040, one request). In the front state Keep is better, in the
-    /// back state the amendment; the one common action for the shared
-    /// observation is the amendment, with A = .0039 − E[Q(Keep)] = .0019,
-    /// not the per-state maxima's (.0040 + .0039)/2 − .0020 = .00195.
+    /// (.0040; a request costs no wealth). The one common action for the
+    /// shared observation is read on the integrated law: the amendment,
+    /// A = .0040 − E[Q(Keep)] = .0040 − .0020 = .0020 — neither the front
+    /// state's reading alone (A = 0, Keep) nor the back state's (.0040).
     #[test]
     fn one_common_action_after_conditional_integration() {
         let venue = venue(101, 104, &[(101, 25), (104, 4)]);
@@ -2030,7 +2042,7 @@ mod tests {
         });
         assert_eq!(legs(&selection), vec![JointLeg::Amend { order_id: 5, price_ticks: 102, total_lots: 1 }]);
         let winner = &selection.valued[selection.choice.unwrap()];
-        assert!((winner.advantage - 0.0019).abs() < 1e-12, "{}", winner.advantage);
+        assert!((winner.advantage - 0.0020).abs() < 1e-12, "{}", winner.advantage);
     }
 
     /// An effect without its report triggers nothing early: a bid Post sent
@@ -2131,11 +2143,19 @@ mod tests {
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None, sizes: &crate::control::reference::LotGrid },
         };
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
-        // The third check exhausts the resources.
+        // The third check exhausts the resources: it spends the whole
+        // budget and its next charge is refused (the decision reads the
+        // exhaustion from the budget, not from the message).
         let checks = std::cell::Cell::new(0);
-        let legal = |_: &Candidate, _: &mut dyn crate::control::inventory::SolverWork| -> Result<()> {
+        let legal = |_: &Candidate, work: &mut dyn crate::control::inventory::SolverWork| -> Result<()> {
             checks.set(checks.get() + 1);
-            if checks.get() == 3 { Err("solver resource exhausted: send-boundary check".into()) } else { Ok(()) }
+            if checks.get() == 3 {
+                let left = work.remaining();
+                work.charge(left).and_then(|()| work.charge(1))
+                    .map_err(|_| "solver resource exhausted: send-boundary check".to_string())
+            } else {
+                Ok(())
+            }
         };
         let mut work = usize::MAX;
         let selection = decide::decide(&cut, &law, &table, None, &legal, true, &mut work).unwrap();
