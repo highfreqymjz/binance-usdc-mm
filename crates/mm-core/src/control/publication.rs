@@ -1024,10 +1024,22 @@ fn operating_cutoff_switch(
     inputs: &ReleaseInputs<'_>, ordinary: &Representatives, work: &mut dyn SolverWork,
 ) -> Result<Switch> {
     let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.bridge_ns);
+    if absorbs(inputs) {
+        let policy = super::release::AbsorbingContinuation {
+            contract: inputs.contract, tick_atoms: inputs.economics.tick_atoms,
+        };
+        return Switch::new(ordinary, &policy, funding_cursor, work);
+    }
     Switch::new(
         ordinary, &DisposalPolicy { contract: inputs.contract },
         funding_cursor, work,
     )
+}
+
+/// The low-dimensional absorbing continuation runs on [H, T) when the
+/// ordinary band ends before T and the disposal has time after T.
+fn absorbs(inputs: &ReleaseInputs<'_>) -> bool {
+    inputs.bridge_ns < inputs.operating_end_ns && inputs.operating_end_ns < inputs.cutoff_ns
 }
 
 #[derive(Clone)]
@@ -1235,24 +1247,46 @@ fn moment_disposal(
         Ok((row, reference))
     }).collect::<Result<_>>()?;
     let policy = DisposalPolicy { contract: inputs.contract };
-    let segment_count = boundaries().count().checked_add(1).ok_or("disposal segment count overflow")?;
+    let absorbing = super::release::AbsorbingContinuation {
+        contract: inputs.contract, tick_atoms: inputs.economics.tick_atoms,
+    };
+    // Cuts of the continuation: each Funding settlement in (H, T_g], and
+    // the policy switch at T from the absorbing continuation to the
+    // disposal (final plan §4.3), merged with a settlement at T.
+    let switch_at = absorbs(inputs).then_some(inputs.operating_end_ns);
+    let mut cuts: Vec<(u64, Option<(usize, &FundingSettlement)>, bool)> = boundaries()
+        .map(|(ordinal, event)| (event.at_ns, Some((ordinal, event)), Some(event.at_ns) == switch_at))
+        .collect();
+    if let Some(at) = switch_at && !cuts.iter().any(|&(cut, _, _)| cut == at) {
+        let index = cuts.partition_point(|&(cut, _, _)| cut < at);
+        cuts.insert(index, (at, None, true));
+    }
+    let segment_count = cuts.len().checked_add(1).ok_or("disposal segment count overflow")?;
     reserve_solver_items::<DisposalRewardSegment>(work, segment_count)?;
     let mut segments = Vec::with_capacity(segment_count);
     let mut piece_start = inputs.bridge_ns;
     let mut timing_path_cash = Interval::point(0.0);
     let mut timing_mean_cash = Interval::point(0.0);
-    for (ordinal, event) in boundaries() {
-        let moving_cash = event.window_ns != 0 && event.rate != Interval::point(0.0);
-        let earliest = event.at_ns.checked_sub(event.window_ns)
-            .ok_or("invalid Funding clock window")?;
-        if moving_cash && earliest < piece_start {
-            return Ok(None);
-        }
-        if !event.rate.contains(event.point_rate) {
-            return Err("Funding mean rate outside its support".into());
+    for (at_ns, settlement, switches) in cuts {
+        let absorbing_segment = switch_at.is_some_and(|switch| at_ns <= switch);
+        let (segment_policy, economics): (&dyn super::kernel::generator::ReactivePolicy, _) = if absorbing_segment {
+            (&absorbing, inputs.economics)
+        } else {
+            (&policy, inputs.disposal_economics)
+        };
+        let moving_cash = settlement.is_some_and(|(_, event)| event.window_ns != 0 && event.rate != Interval::point(0.0));
+        if let Some((_, event)) = settlement {
+            let earliest = event.at_ns.checked_sub(event.window_ns)
+                .ok_or("invalid Funding clock window")?;
+            if moving_cash && earliest < piece_start {
+                return Ok(None);
+            }
+            if !event.rate.contains(event.point_rate) {
+                return Err("Funding mean rate outside its support".into());
+            }
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, &policy, inputs.disposal_economics, event.at_ns - piece_start,
+            &mut physical, inputs.law, segment_policy, economics, at_ns - piece_start,
             &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
@@ -1264,13 +1298,23 @@ fn moment_disposal(
         let mut funding = Vec::with_capacity(physical.len());
         for node in &physical.nodes {
             work.charge(1)?;
-            let (successor, cash) = super::release::physical_funding_successor(
-                node.state, inputs.contract, event.rate, ordinal,
-            )?;
+            let (mut successor, cash) = match settlement {
+                Some((ordinal, event)) => super::release::physical_funding_successor(
+                    node.state, inputs.contract, event.rate, ordinal,
+                )?,
+                None => (node.state, Interval::point(0.0)),
+            };
+            if switches {
+                // At T the disposal's reaction applies, as at the switch.
+                for change in policy.react(&super::kernel::generator::Observable::of(&successor))? {
+                    successor.core.apply_change([0; 2], change)?;
+                }
+                successor = policy.continuation_state(successor.without_transient());
+            }
             let row = next.add_exposure(successor, 1.0, work)?;
             funding.push((row, cash));
         }
-        if moving_cash {
+        if moving_cash && let Some((_, event)) = settlement {
             let range = funding.iter().map(|&(_, cash)| cash).reduce(Interval::hull)
                 .ok_or("missing Funding cash range")?;
             let fastest = certified_departure(&rows, &boundary, &certified, work)?;
@@ -1279,9 +1323,9 @@ fn moment_disposal(
             timing_mean_cash = timing_mean_cash.add(mean)?;
         }
         segments.push(DisposalRewardSegment {
-            rows, duration: disposal_duration(piece_start, event.at_ns)?, funding, boundary, certified,
+            rows, duration: disposal_duration(piece_start, at_ns)?, funding, boundary, certified,
         });
-        piece_start = event.at_ns;
+        piece_start = at_ns;
         physical = next;
     }
     let rows = super::kernel::generator::build_reward_rows(
@@ -1922,7 +1966,72 @@ impl ErrorBudget {
     }
 }
 
+/// Final plan §4.4: the ordinary band's end H. `inputs.bridge_ns` is the
+/// release's applicability bound (Funding, clock proof, fee schedule, T),
+/// not the economic horizon. Every H in (now, bridge] gives a valid lower
+/// bound on the optimal value (the finite-commitment reference to H, then
+/// the absorbing continuation to T, then the disposal), so the release
+/// keeps the H whose exposure-weighted certified lower value is largest.
+/// It builds at the bound first, then halves H while the work left covers
+/// another build of the measured cost and the shorter horizon still
+/// improves the bound; it stops at the first candidate that is not
+/// certified, costs more than is left, or does not improve.
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
+    let before = work.remaining();
+    let mut best = build_at(inputs, work)?;
+    let Some(mut best_score) = exposure_lower_value(&best) else { return Ok(best) };
+    let mut spent = before.saturating_sub(work.remaining());
+    let mut horizon = inputs.bridge_ns - inputs.now_ns;
+    loop {
+        horizon /= 2;
+        if horizon == 0 || work.remaining() <= spent
+            || work.time_left().is_some_and(|left| left.is_zero())
+        {
+            break;
+        }
+        let candidate_inputs = ReleaseInputs {
+            bridge_ns: inputs.now_ns + horizon, reference: inputs.reference.clone(), ..*inputs
+        };
+        let start = work.remaining();
+        let refused = work.refusals();
+        let candidate = match build_at(&candidate_inputs, work) {
+            Ok(candidate) => candidate,
+            Err(reason) if reason.starts_with("Unknown:") || work.refused_since(refused) => {
+                if work.refused_since(refused) { work.recovered(); }
+                break;
+            }
+            Err(reason) => return Err(reason),
+        };
+        spent = start.saturating_sub(work.remaining());
+        match exposure_lower_value(&candidate) {
+            Some(score) if score > best_score => {
+                best = candidate;
+                best_score = score;
+            }
+            _ => break,
+        }
+    }
+    Ok(best)
+}
+
+/// Σ_i w_i (V_i − E_i) over the exposure rows at the release's start: the
+/// certified lower value of the decisions it serves; None when an exposure
+/// row is not available.
+fn exposure_lower_value(value: &PublishedValue) -> Option<f64> {
+    let piece = value.pieces.last()?;
+    let node = piece.values.nodes.last()?;
+    let mut total = 0.0;
+    for (row, representative) in value.representatives.nodes.iter().enumerate() {
+        if representative.exposure <= 0.0 { continue; }
+        if !*piece.values.available.get(row)? { return None; }
+        let lower = node.values.get(row)? - node.span_error - piece.enclosure;
+        if !lower.is_finite() { return None; }
+        total += representative.exposure * lower;
+    }
+    Some(total)
+}
+
+fn build_at(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
     let budget = ErrorBudget::even(inputs.budget);
     budget.validate()?;
     if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns

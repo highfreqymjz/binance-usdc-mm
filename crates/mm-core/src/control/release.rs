@@ -151,6 +151,74 @@ impl ReactivePolicy for DisposalPolicy<'_> {
     }
 }
 
+/// The low-dimensional inventory-absorbing continuation between the
+/// ordinary band's end H and T (final plan §4.2–4.3): every waiting intent
+/// is abandoned, every order that does not reduce the seen inventory (or
+/// any order when flat) is cancelled, an order on the reducing side larger
+/// than the seen |q| is cancelled, and where the reducing side holds
+/// nothing a legal passive Maker Post for the safe |q| at the own best is
+/// sent (`reference::absorbing_reaction`). It never takes liquidity and
+/// never opens exposure: every fill reduces |q|, so |q| is non-increasing
+/// along every path and the reachable states stratify by |q| (flat first).
+/// Its state carries only inventory, market condition, the Funding cursor
+/// and the one absorbing order's responsibility (q, ξ, ℓ, f): the
+/// ordinary queue and command detail of H is retired by its cancels. It
+/// is propagated by the same generator and the same cumulative moment
+/// propagator, so E[C_H u₁(Y_H)] — the cross term — is carried by the
+/// chain itself. At T the disposal (`DisposalPolicy`) follows. It is a
+/// declared executable continuation, a lower bound on the optimal one,
+/// not a forced close at H.
+pub(crate) struct AbsorbingContinuation<'a> {
+    pub contract: &'a crate::contracts::Contract,
+    pub tick_atoms: i64,
+}
+
+impl ReactivePolicy for AbsorbingContinuation<'_> {
+    fn finite_commitment(&self) -> bool { true }
+
+    fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
+        super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
+    }
+
+    fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
+        let mut changes = Vec::new();
+        for side in 0..2 {
+            if let Some(waiting) = observed.waiting[side] {
+                changes.push(Change::Abandon { side, command: waiting.command.id });
+            }
+        }
+        let reducing = super::reference::absorbing_side(observed);
+        let mut cancelling = false;
+        for side in 0..2 {
+            if observed.in_flight[side].is_some() {
+                continue;
+            }
+            let Some(order) = observed.orders[side] else { continue };
+            let keep = reducing.is_some_and(|(reducing, lots)| reducing == side && order.remaining <= lots);
+            if !keep {
+                cancelling = true;
+                changes.push(Change::Send {
+                    side,
+                    command: PendingCommand {
+                        id: DISPOSAL_CANCEL_IDS[side], kind: CommandKind::Cancel, key: order.key, replacement: None,
+                    },
+                });
+            }
+        }
+        // Post only once nothing else is being retired: the absorbing
+        // order's size is the seen |q| with no other same-side obligation.
+        if !cancelling && observed.economic_bbo_atoms.is_some()
+            && (0..2).all(|side| observed.in_flight[side].is_none() && observed.waiting[side].is_none())
+        {
+            let legality = super::reference::AbsorptionLegality::of(self.contract);
+            if let Some(plan) = super::reference::absorbing_reaction(observed, self.tick_atoms, &legality)? {
+                changes.extend(super::reference::materialize(observed, &plan, self.tick_atoms)?);
+            }
+        }
+        Ok(changes)
+    }
+}
+
 /// The venue's legal sizes of a reference command at a model state
 /// (§6.1 legal domain): at least the venue's least order at the price
 /// (tick, lot, minimum quantity and notional, `Contract::minimum_post_lots`)
