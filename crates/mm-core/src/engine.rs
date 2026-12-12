@@ -243,20 +243,14 @@ impl ReleaseSolve {
     }
 }
 
-/// How the release in force was refreshed (§6.2), for the run log.
+/// How the release in force was refreshed (§6.2), for the run log. The
+/// release is always solved anew: no proof that a new law leaves every
+/// decision unchanged exists in this version, so reuse is never claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefreshOutcome {
-    /// The new law provably changes no decision: the table is reused.
-    Reused,
-    /// The decision may change under the new law: solved anew.
-    MayChange,
-    /// A state this cut's plans reach has no available row: solved anew.
-    CoverageMiss,
-    /// The change is not bounded on the published rows or candidates (or
-    /// the refresh was refused): solved anew.
+    /// The change is not bounded on the published rows or candidates:
+    /// solved anew.
     Unbounded,
-    /// The refresh would cost more than the solve it refreshes: solved anew.
-    Capped,
 }
 
 /// The release in force, offered to the next solve for reuse (§6.2): the
@@ -3115,6 +3109,14 @@ impl State {
             if valid_until_ns <= now_ns {
                 return Err("Unknown: the official fee schedule ends at the continuation's cut".into());
             }
+            // The release covers only to the H it selected
+            // (`publication::build`): the continuation, the snapshot's
+            // `active_valid_until_ns` and `renewal_due` end there too, so
+            // no reader or renewal schedule outlives the table.
+            let valid_until_ns = valid_until_ns.min(released.bridge_ns);
+            if valid_until_ns <= now_ns {
+                return Err("Unknown: the release's selected horizon ends at the continuation's cut".into());
+            }
             // The measured b_state (§7): bytes the solve admitted per
             // published state.
             let states = released.rows.len();
@@ -3248,14 +3250,21 @@ impl State {
         };
         let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
         let events = law.as_law();
-        let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
+        let phases = pipeline::CommandPhases {
+            laws: [&law.phases[0], &law.phases[1], &law.phases[2]],
+            fill_fee: crate::control::reward::MakerFee::new(cut.contract, cut.now_ns)
+                .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
+        };
         let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
         // The cut's depth domain under this law's depth queue.
         let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
         let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
         // Coverage only: a plan the quote gate would refuse at the
         // decision adds rows, never a value a decision reads for itself.
-        let exposure = decide::exposure(&cut, &decision_law, &|_, _| Ok(()), work)?;
+        let previous_winner = self.last_decision.as_deref()
+            .and_then(|record| record.decision.chosen())
+            .map(|chosen| &chosen.candidate);
+        let exposure = decide::exposure(&cut, &decision_law, previous_winner, &|_, _| Ok(()), work)?;
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,

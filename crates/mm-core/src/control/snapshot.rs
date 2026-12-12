@@ -539,6 +539,11 @@ impl ControlSnapshot {
     /// A solve bounded by half of the window it publishes with and started by
     /// then installs before this cover ends, so consecutive controls cover
     /// the operating time without gaps.
+    /// Renewal starts at the midpoint of the covered window: a solve may
+    /// spend at most half of its own validity window
+    /// (`ResourceLimitedWork::budget`), so a renewal begun with half the
+    /// window left completes, on that same contract, before the snapshot
+    /// in force expires. Derived from the solve budget, not a tuning.
     pub fn renewal_due(&self, now_ns: u64) -> bool {
         let covered_ns = self.active_valid_until_ns().saturating_sub(self.published_at_ns);
         now_ns >= self.published_at_ns.saturating_add(covered_ns / 2)

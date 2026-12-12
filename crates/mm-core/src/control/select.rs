@@ -716,6 +716,11 @@ pub struct Decision {
     pub evaluated: Vec<Evaluated>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub evaluated_count: Option<usize>,
+    /// The staged law the chosen plan (the baseline without one) was valued
+    /// on at the decision cut, for the decision's own consumers (fill
+    /// forecasts): runtime only, not part of the record.
+    #[serde(skip)]
+    pub(crate) chosen_states: Option<Vec<super::pipeline::Branch>>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub omission_count: Option<usize>,
     pub baseline: usize,
@@ -804,7 +809,7 @@ impl Decision {
         // The selected candidate owns the risk authorization and command
         // forecast. Counts feed telemetry.
         if self.evaluated.len() > 2 && self.baseline == 0 {
-            self.evaluated_count = Some(self.evaluated.len());
+            self.evaluated_count.get_or_insert(self.evaluated.len());
             if let Choice::Candidate(index) = self.choice
                 && index > 0
             {
@@ -980,7 +985,11 @@ pub(crate) fn fill_forecasts_of_decision(
     let law = super::kernel::market_events::ProductionLaw::from_model(
         model, mark, inputs.tick_atoms, &table.condition_partition, Some(condition_cache), work,
     )?;
-    let phases = super::pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
+    let phases = super::pipeline::CommandPhases {
+        laws: [&law.phases[0], &law.phases[1], &law.phases[2]],
+        fill_fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
+            .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
+    };
     let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;
     let (bbo, targets) = decision_fill_targets(inputs, decision)?;
     let Some(bbo) = bbo else {
@@ -991,8 +1000,13 @@ pub(crate) fn fill_forecasts_of_decision(
     };
     let chosen = match decision.choice { Choice::Candidate(index) => index, _ => decision.baseline };
     let plan = &decision.evaluated.get(chosen).ok_or("decision choice outside its plans")?.candidate.plan;
-    let staged = super::pipeline::stage(inputs, condition, (!plan.commands.is_empty()).then_some(plan), &phases, work)?;
-    let states: Vec<_> = staged.states.iter()
+    // The law the decision valued (`Decision::chosen_states`); staged
+    // here only for a decision that did not keep it.
+    let staged_states = match &decision.chosen_states {
+        Some(states) => states.clone(),
+        None => super::pipeline::stage(inputs, condition, (!plan.commands.is_empty()).then_some(plan), &phases, work)?.states,
+    };
+    let states: Vec<_> = staged_states.iter()
         .map(|branch| (super::kernel::generator::ModelState::normalized(branch.state.core, branch.state.phase, None), branch.mass))
         .collect();
     let corrected = law.as_law();
@@ -1074,6 +1088,7 @@ pub(crate) fn optimize_live_quotes(
         model_sha256: model.sha256()?,
         basis_sha256: control.sha256()?,
         evaluated_count: None,
+        chosen_states: None,
         omission_count: None,
         evaluated,
         baseline: 0,
@@ -1126,7 +1141,11 @@ pub(crate) fn optimize_live_quotes(
         };
         // Every legal joint plan at the cut, valued on the one release
         // (`decide::decide`: Q = j + wᵀV, B = A − ε_num, largest positive B).
-        let phases = super::pipeline::CommandPhases { laws: table.command_phases.each_ref() };
+        let phases = super::pipeline::CommandPhases {
+            laws: table.command_phases.each_ref(),
+            fill_fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
+                .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
+        };
         let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
         let condition = table.condition_partition.project(&rates)?;
         let lattice = &boundary.inventory_lattice;
@@ -1180,10 +1199,11 @@ pub(crate) fn optimize_live_quotes(
         if let Some(reason) = &selection.search_ended {
             decision.omissions.push(Omission::text(OmissionSubject::Search, OmissionCode::SearchBudgetEnded, reason.clone()));
         }
-        let mut model_unidentified = false;
+        let model_unidentified = selection.model_unidentified;
+        decision.evaluated_count = Some(selection.valued_count);
+        decision.omission_count = Some(selection.omitted_count);
         for (candidate, reason) in selection.omitted {
             let unknown = reason.starts_with("Unknown");
-            model_unidentified |= unknown;
             let code = if unknown { OmissionCode::UnvaluedModel } else { OmissionCode::CandidateRejected };
             decision.omissions.push(Omission::text(OmissionSubject::Candidate(candidate.kind), code, reason));
         }
@@ -1193,11 +1213,8 @@ pub(crate) fn optimize_live_quotes(
         super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
         decision.evaluated.try_reserve_exact(selection.valued.len())
             .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
-        let unresolved = |valued: &&super::decide::Valued| valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
-        let numerical_unresolved = selection.valued.iter().skip(1).any(|valued| unresolved(&valued));
-        let numerical_unresolved_posts = [-1i8, 1].map(|side| selection.valued.iter().skip(1).filter(unresolved)
-            .any(|valued| matches!(&valued.candidate.kind, CandidateKind::Joint { legs }
-                if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)))));
+        let numerical_unresolved = selection.numerical_unresolved;
+        let numerical_unresolved_posts = selection.numerical_unresolved_posts;
         for valued in &selection.valued {
             decision.evaluated.push(Evaluated {
                 candidate: valued.candidate.clone(),
@@ -1214,10 +1231,13 @@ pub(crate) fn optimize_live_quotes(
         let search_incomplete = search_ended;
         let ranking_unproven = selection.choice.is_some_and(|position| {
             let winner = selection.valued[position].bound();
-            search_incomplete || model_unidentified || decision.evaluated.iter().enumerate().any(|(index, candidate)| {
-                index != 0 && index != position && candidate.score.upper >= winner
-            })
+            search_incomplete || model_unidentified || selection.runner_up_upper >= winner
         });
+        decision.chosen_states = if selection.choice.is_some() {
+            selection.best_states.clone()
+        } else {
+            selection.baseline_states.clone()
+        };
         if let Some(position) = selection.choice {
             let valued = &selection.valued[position];
             decision.choice = Choice::Candidate(position);
@@ -1596,7 +1616,7 @@ mod tests {
         let mut states = std::collections::BTreeSet::<ModelState>::new();
         for law in exposed {
             let mut work = usize::MAX;
-            let exposure = decide::exposure(cut, law, &|_, _| Ok(()), &mut work).unwrap();
+            let exposure = decide::exposure(cut, law, None, &|_, _| Ok(()), &mut work).unwrap();
             states.extend(exposure.points.iter().map(|(state, _)| state.canonical()));
         }
         let rows: Vec<ModelState> = states.into_iter().collect();
@@ -1684,7 +1704,7 @@ mod tests {
         cut: &ControlInputs<'_>, laws: [crate::Result<PhaseLaw>; 3], maximum_inventory_lots: u64, measure: Measure,
         threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> Selection {
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None },
@@ -1724,14 +1744,14 @@ mod tests {
         let venue = venue(100, 103, &[(100, 4), (103, 4)]);
         let cut = cut(&venue, 0, Vec::new());
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
-        let exposure = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap();
+        let exposure = decide::exposure(&cut, &law, None, &|_, _| Ok(()), &mut work).unwrap();
         assert!(!exposure.points.is_empty());
         let branches: Vec<_> = exposure.points.iter().map(|&(state, mass)| crate::control::pipeline::Branch {
             state, wealth: exposure.wealth, cash: crate::control::interval::Interval::point(0.0), mass,
@@ -1776,7 +1796,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(6);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
@@ -1808,7 +1828,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(0);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, false], maximum_inventory_lots: 6, depth: None },
@@ -1844,7 +1864,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(6);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
@@ -1871,7 +1891,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(6);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
@@ -1899,7 +1919,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(6);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
@@ -2106,13 +2126,13 @@ mod tests {
         assert!(matches!(legs(&selection)[0], JointLeg::Post { side: 1, .. }));
         // The exposure keeps the pairs: their states are there for later cuts.
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let mut work = usize::MAX;
-        let states = decide::exposure(&cut, &law, &|_, _| Ok(()), &mut work).unwrap().points;
+        let states = decide::exposure(&cut, &law, None, &|_, _| Ok(()), &mut work).unwrap().points;
         assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
         // Unreadable windows: the live decision is Unknown.
         cut.request_windows = Err("no server-counter baseline".into());
@@ -2136,7 +2156,7 @@ mod tests {
         let venue = venue(100, 103, &[(100, 4), (103, 4)]);
         let cut = cut(&venue, 0, Vec::new());
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
