@@ -50,6 +50,18 @@ use super::release::{DisposalPolicy, Switch, funding_successors};
 use super::pipeline::Branch;
 use super::reward::ValueVector;
 use super::value::{PieceValues, NodeValue};
+use super::value::reward_moments::CashSupport;
+
+/// Cash range over wealth: the floor ratio (always certified) and the
+/// ceiling ratio when the upper side is, both rounded outwards.
+fn normalized(support: CashSupport, wealth: Interval) -> Result<(f64, Option<f64>)> {
+    let floor = Interval::point(support.lower).div_positive(wealth)?.lower;
+    let ceiling = support
+        .upper
+        .map(|upper| Interval::point(upper).div_positive(wealth).map(|ratio| ratio.upper))
+        .transpose()?;
+    Ok((floor, ceiling))
+}
 use crate::Result;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -333,9 +345,9 @@ pub(crate) struct ReleasedMoments {
     pub rows: Vec<Option<usize>>,
     /// Whole-path cumulative cash support per moment row (None: not
     /// certified; the row is not published).
-    pub support: Vec<Option<Interval>>,
+    pub support: Vec<Option<CashSupport>>,
     /// The hull of the published rows' `support` (the span bound of any read).
-    pub support_hull: Interval,
+    pub support_hull: CashSupport,
     /// A start wealth funding every reaction on every path (None: not
     /// certified).
     pub required_wealth: Vec<Option<f64>>,
@@ -386,6 +398,9 @@ impl ReleasedMoments {
             return Err("invalid released moments".into());
         }
         self.support_hull.validate()?;
+        for support in self.support.iter().flatten() {
+            support.validate()?;
+        }
         self.timing_path_cash.validate()?;
         self.timing_mean_cash.validate()
     }
@@ -400,14 +415,15 @@ impl ReleasedMoments {
 
     /// The whole-path cash interval of `row` with the settlement-clock
     /// prefix, its terminal wealth floor at `wealth`, and the classification.
-    fn path(&self, row: usize, wealth: Interval) -> Result<std::result::Result<(Interval, f64), MomentRead>> {
+    fn path(&self, row: usize, wealth: Interval) -> Result<std::result::Result<(CashSupport, f64), MomentRead>> {
         let prefix = self.timing_path_cash.upper;
         let (Some(support), Some(required)) = (self.support[row], self.required_wealth[row]) else {
-            return Ok(Err(MomentRead::Unknown("Unknown: the row has no certified cash support".into())));
+            return Ok(Err(MomentRead::Unknown("Unknown: the row has no certified cash floor".into())));
         };
         let path = support.add(Interval::new(-prefix, prefix)?)?;
-        let terminal = wealth.add(path)?;
-        if terminal.upper <= 0.0 {
+        let terminal = path.add(wealth)?;
+        // Ruin needs a certified upper side: every path at or below zero.
+        if terminal.upper.is_some_and(|upper| upper <= 0.0) {
             return Ok(Err(MomentRead::Ruin));
         }
         if terminal.lower <= 0.0 {
@@ -424,8 +440,8 @@ impl ReleasedMoments {
         let (Some(support), Some(moments)) = (self.support[row], node.moments[row]) else {
             return Ok(Err("Unknown: the row has no certified moments".into()));
         };
-        let normalized = support.div_positive(wealth)?;
-        let (log, _) = match moments.log_growth(wealth, normalized.lower, Some(normalized.upper)) {
+        let (floor_ratio, ceiling_ratio) = normalized(support, wealth)?;
+        let (log, _) = match moments.log_growth(wealth, floor_ratio, ceiling_ratio) {
             Ok(value) => value,
             Err(reason) if reason.starts_with("Unknown") => return Ok(Err(reason)),
             Err(reason) => return Err(reason),
@@ -442,10 +458,17 @@ impl ReleasedMoments {
             Ok(path) => path,
             Err(read) => return Ok(read),
         };
-        let log = path.div_positive(wealth)?.ln_1p()?;
-        let width = Interval::point(log.upper).sub(Interval::point(log.lower))?;
-        let slope = width.scale(self.departure)?
-            .add(Interval::point(self.flow).div_positive(Interval::point(floor))?)?.upper;
+        // The time slope bound reads the whole-path log range: without a
+        // certified upper side only an exact node time is read.
+        let slope = match path.interval() {
+            Some(range) => {
+                let log = range.div_positive(wealth)?.ln_1p()?;
+                let width = Interval::point(log.upper).sub(Interval::point(log.lower))?;
+                width.scale(self.departure)?
+                    .add(Interval::point(self.flow).div_positive(Interval::point(floor))?)?.upper
+            }
+            None => f64::INFINITY,
+        };
         let upper = self.nodes.partition_point(|node| node.seconds < remaining);
         let candidates = [upper.checked_sub(1), Some(upper)];
         let mut value: Option<Interval> = None;
@@ -456,7 +479,13 @@ impl ReleasedMoments {
                 Err(reason) => return Ok(MomentRead::Unknown(reason)),
             };
             let distance = Interval::point(remaining).sub(node.at)?;
-            let reach = Interval::point(distance.upper.abs().max(distance.lower.abs())).scale(slope)?.upper;
+            let far = distance.upper.abs().max(distance.lower.abs());
+            if far > 0.0 && !slope.is_finite() {
+                return Ok(MomentRead::Unknown(
+                    "Unknown: no certified cash ceiling bounds the value between moment nodes".into(),
+                ));
+            }
+            let reach = if far == 0.0 { 0.0 } else { Interval::point(far).scale(slope)?.upper };
             let widened = at.add(Interval::new(-reach, reach)?)?;
             value = Some(match value {
                 None => widened,
@@ -472,6 +501,9 @@ impl ReleasedMoments {
     fn span(&self, wealth: Interval) -> Result<f64> {
         let prefix = self.timing_path_cash.upper;
         let path = self.support_hull.add(Interval::new(-prefix, prefix)?)?;
+        let Some(path) = path.interval() else {
+            return Ok(f64::INFINITY);
+        };
         if wealth.add(path)?.lower <= 0.0 {
             return Ok(f64::INFINITY);
         }
@@ -1030,7 +1062,7 @@ struct DisposalMomentCut {
     destination: Vec<usize>,
     /// Per physical row; None: not certified (the row reaches a Missing
     /// row, an uncertified boundary or a divergent cash cycle).
-    support: Vec<Option<Interval>>,
+    support: Vec<Option<CashSupport>>,
     moments: Vec<Option<super::value::reward_moments::RewardMoments>>,
     required_wealth: Vec<Option<f64>>,
     poisson: super::value::reward_moments::PoissonMomentError,
@@ -1045,17 +1077,18 @@ impl DisposalMomentCut {
         else {
             return Ok(None);
         };
-        let normalized = support.div_positive(wealth)?;
+        let (floor_ratio, ceiling_ratio) = normalized(support, wealth)?;
         // Both the reference and all coupled settlement timings must have
-        // strictly positive wealth and preserve the funded reactions.
-        let wealth_floor = wealth.add(support)?.sub(self.timing_path_cash)?.lower;
-        if normalized.lower <= -1.0 || wealth_floor <= 0.0
+        // strictly positive wealth and preserve the funded reactions: only
+        // the lower side is needed.
+        let wealth_floor = Interval::point(support.lower).add(wealth)?.sub(self.timing_path_cash)?.lower;
+        if floor_ratio <= -1.0 || wealth_floor <= 0.0
             || wealth.sub(self.timing_path_cash)?.lower < required
         {
             return Ok(None);
         }
         let timing = self.timing_mean_cash.div_positive(Interval::point(wealth_floor))?.upper;
-        let (value, logarithm) = moments.log_growth(wealth, normalized.lower, Some(normalized.upper))?;
+        let (value, logarithm) = moments.log_growth(wealth, floor_ratio, ceiling_ratio)?;
         Ok(Some((value.add(Interval::new(-timing, timing)?)?, MomentErrorTerms {
             poisson: self.poisson.utility_span(wealth)?,
             logarithm,
@@ -1147,7 +1180,7 @@ fn certified_departure(
 fn apply_boundary(
     boundary: &[Option<super::value::reward_moments::BoundaryCertificate>],
     certified: &[bool],
-    support: &mut [Option<Interval>],
+    support: &mut [Option<CashSupport>],
     moments: &mut [Option<super::value::reward_moments::RewardMoments>],
     required_wealth: &mut [Option<f64>],
     work: &mut dyn SolverWork,
@@ -1157,14 +1190,13 @@ fn apply_boundary(
         return Err("boundary terminals do not match the rows".into());
     }
     work.charge(n)?;
-    let zero = Interval::point(0.0);
     for index in 0..n {
         if !certified[index] {
             support[index] = None;
             moments[index] = None;
             required_wealth[index] = None;
         } else if let Some(certificate) = boundary[index] {
-            support[index] = certificate.support.map(|cash| cash.hull(zero));
+            support[index] = certificate.support.map(CashSupport::with_zero);
             moments[index] = Some(certificate.moments);
             required_wealth[index] = certificate.required_wealth;
         }
@@ -1278,7 +1310,7 @@ fn moment_disposal(
     )?;
     let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
     let certified = certified_rows(&rows, &boundary, work)?;
-    reserve_solver_items::<(Option<Interval>, Option<RewardMoments>, Option<f64>)>(work, physical.len())?;
+    reserve_solver_items::<(Option<CashSupport>, Option<RewardMoments>, Option<f64>)>(work, physical.len())?;
     let mut support = Vec::with_capacity(physical.len());
     let mut moments = Vec::with_capacity(physical.len());
     let mut required_wealth = Vec::with_capacity(physical.len());
@@ -1297,7 +1329,7 @@ fn moment_disposal(
         };
         moments.push(cash.map(RewardMoments::deterministic).transpose()?);
         // Include the prefix before closeout in the positivity proof.
-        support.push(cash.map(|cash| cash.hull(zero)));
+        support.push(cash.map(|cash| CashSupport::two_sided(cash.hull(zero))).transpose()?);
         required_wealth.push(cash.map(|_| 0.0));
     }
     segments.push(DisposalRewardSegment {
@@ -1314,14 +1346,14 @@ fn moment_disposal(
     let mut poisson = super::value::reward_moments::PoissonMomentError::default();
     for segment in segments.into_iter().rev() {
         if !segment.funding.is_empty() {
-            reserve_solver_items::<(Option<Interval>, Option<RewardMoments>, Option<f64>)>(work, segment.funding.len())?;
+            reserve_solver_items::<(Option<CashSupport>, Option<RewardMoments>, Option<f64>)>(work, segment.funding.len())?;
             let mut jumped_support = Vec::with_capacity(segment.funding.len());
             let mut jumped_moments = Vec::with_capacity(segment.funding.len());
             let mut jumped_wealth = Vec::with_capacity(segment.funding.len());
             let mut cash_hull = zero;
             for (target, cash) in segment.funding {
                 work.charge(1)?;
-                jumped_support.push(support[target].map(|after: Interval| Ok::<_, String>(after.add(cash)?.hull(zero))).transpose()?);
+                jumped_support.push(support[target].map(|after: CashSupport| Ok::<_, String>(after.add(cash)?.with_zero())).transpose()?);
                 jumped_moments.push(moments[target].map(|after: RewardMoments| after.shifted(cash)).transpose()?);
                 cash_hull = cash_hull.hull(cash);
                 jumped_wealth.push(required_wealth[target].map(|after: f64| {
@@ -1506,7 +1538,7 @@ fn ordinary_moment_piece(
         }
     }
     let policy = DisposalPolicy { contract: inputs.contract };
-    reserve_solver_items::<(Option<Interval>, Option<RewardMoments>, Option<f64>)>(work, physical.len())?;
+    reserve_solver_items::<(Option<CashSupport>, Option<RewardMoments>, Option<f64>)>(work, physical.len())?;
     let mut terminal_support = Vec::with_capacity(physical.len());
     let mut terminal_moments = Vec::with_capacity(physical.len());
     let mut terminal_capital = Vec::with_capacity(physical.len());
@@ -1553,8 +1585,8 @@ fn ordinary_moment_piece(
             terminal_capital.push(None);
             continue;
         };
-        terminal_support.push(after.support[target].map(|cash: Interval| {
-            Ok::<_, String>(cash.add(funding_cash)?.hull(funding_support))
+        terminal_support.push(after.support[target].map(|cash: CashSupport| {
+            Ok::<_, String>(cash.add(funding_cash)?.hull(CashSupport::two_sided(funding_support)?))
         }).transpose()?);
         terminal_moments.push(after.moments[target].map(|moments: RewardMoments| moments.shifted(funding_cash)).transpose()?);
         terminal_capital.push(after.required_wealth[target].map(|floor: f64| {
@@ -1608,7 +1640,13 @@ fn ordinary_moment_piece(
             return Err("published row lost its certified support".into());
         };
         let path = row_support.add(Interval::new(-timing_path_cash.upper, timing_path_cash.upper)?)?;
-        let floor = wealth.add(path)?.lower;
+        let floor = path.add(wealth)?.lower;
+        // The time grid's slope bound reads the whole-path log range, so a
+        // gridded start needs the certified upper side too.
+        let Some(path) = path.interval() else {
+            *entry = None;
+            continue;
+        };
         if floor <= 0.0 || wealth.sub(timing_path_cash)?.lower < row_capital {
             // Not positive or not funded at the reference wealth: this row
             // is not published; the others are.
@@ -1668,10 +1706,10 @@ fn ordinary_moment_piece(
             let (Some(row_support), Some(row_moments)) = (support[row], moments[row]) else {
                 return Err("published row lost its certified moments".into());
             };
-            let normalized = row_support.div_positive(wealth)?;
-            let floor = wealth.add(row_support)?.sub(timing_path_cash)?.lower;
+            let (floor_ratio, ceiling_ratio) = normalized(row_support, wealth)?;
+            let floor = Interval::point(row_support.lower).add(wealth)?.sub(timing_path_cash)?.lower;
             let timing = timing_mean_cash.div_positive(Interval::point(floor))?.upper;
-            let (log, logarithm) = row_moments.log_growth(wealth, normalized.lower, Some(normalized.upper))?;
+            let (log, logarithm) = row_moments.log_growth(wealth, floor_ratio, ceiling_ratio)?;
             let log = log.add(Interval::new(-timing, timing)?)?;
             errors.merge(MomentErrorTerms {
                 poisson: poisson.utility_span(wealth)?,
@@ -1704,7 +1742,7 @@ fn ordinary_moment_piece(
         return Ok(None);
     }
     let support_hull = starts.iter().flatten().filter_map(|&(row, _)| support[row])
-        .reduce(Interval::hull).ok_or("missing ordinary cash support")?;
+        .reduce(CashSupport::hull).ok_or("missing ordinary cash support")?;
     let released = ReleasedMoments {
         rows: starts.iter().map(|entry| entry.map(|(row, _)| row)).collect(),
         support: support.clone(), support_hull, required_wealth: capital.clone(),
@@ -2584,7 +2622,7 @@ mod tests {
         use super::super::value::reward_moments::{PoissonMomentError, RewardMoments};
         let moments = RewardMoments { mean: Interval::point(1.0), second: Interval::point(4.0) };
         ReleasedMoments {
-            rows: vec![Some(0)], support: vec![Some(support)], support_hull: support, required_wealth: vec![Some(required)],
+            rows: vec![Some(0)], support: vec![Some(CashSupport::two_sided(support).unwrap())], support_hull: CashSupport::two_sided(support).unwrap(), required_wealth: vec![Some(required)],
             timing_path_cash: Interval::point(0.0), timing_mean_cash: Interval::point(0.0),
             departure: 1.0, flow: 0.0,
             nodes: vec![
