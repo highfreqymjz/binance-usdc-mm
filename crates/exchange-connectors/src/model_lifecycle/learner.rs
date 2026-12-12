@@ -6405,8 +6405,29 @@ mod operating_window_tests {
         state.position_confirmed = true;
         state.clock_ns = clock_ns;
         state.model_epoch = model_epoch;
+        // The committed book at the state's clock (the ticker `tick` sends)
+        // on one live connection of one ingress epoch, the same quote each
+        // time: a window values its quotes at the economic BBO of a current,
+        // continuous stream, and without one its quote history is
+        // incomplete and it closes at once.
+        let Event::Ticker(ticker) = tick(clock_ns) else { unreachable!() };
+        state.last_ticker = Some(ticker);
+        let stream = mm_core::input::PublicStream::BookTicker;
+        let observation = mm_core::input::PublicObservation {
+            stream, epoch: 1, connection: Some(1), sampled_receive_ns: None, environment: None, historical: false,
+            event_id: format!("book-{clock_ns}"), native_sequence: Some(clock_ns), native_parent: None,
+            first_sequence: None, event_ms: Some(clock_ns / 1_000_000), transaction_ms: Some(clock_ns / 1_000_000),
+            payload_sha256: "ab".repeat(32),
+        };
+        state.public_sources.insert(
+            stream.source().to_string(),
+            mm_core::input::PublicCursor { epoch: 1, last_receive_ns: clock_ns, last: Some(observation), ..Default::default() },
+        );
         state
     }
+
+    /// A step of the book stream, inside its health TTL (1 s on the rig).
+    const STEP: u64 = 400_000_000;
 
     fn tick(receive_ns: u64) -> Event {
         Event::Ticker(mm_core::facts::Ticker { bid: 100, bid_quantity: 1, ask: 101, ask_quantity: 1, receive_ns })
@@ -6423,20 +6444,20 @@ mod operating_window_tests {
     #[test]
     fn a_window_closes_at_the_release_boundary_and_accumulates_by_definition() {
         let mut windows = OperatingWindows::default();
-        let (opening, inside, install) = (state_at(SECOND, 1), state_at(5 * SECOND, 1), state_at(9 * SECOND, 2));
+        let (opening, inside, install) = (state_at(SECOND, 1), state_at(SECOND + STEP, 1), state_at(SECOND + 2 * STEP, 2));
         windows.observe(&opening, &opening, &tick(SECOND), 1.0).unwrap();
         assert_eq!(windows.window_start_ns, Some(SECOND));
-        windows.observe(&opening, &inside, &tick(5 * SECOND), 1.0).unwrap();
+        windows.observe(&opening, &inside, &tick(SECOND + STEP), 1.0).unwrap();
         assert_eq!(windows.completed_count, 0, "the same release: the window stays open");
-        windows.observe(&inside, &install, &tick(9 * SECOND), 1.0).unwrap();
+        windows.observe(&inside, &install, &tick(SECOND + 2 * STEP), 1.0).unwrap();
         assert_eq!(windows.completed_count, 1);
         let completed = windows.latest_completed.as_ref().unwrap();
-        assert_eq!((completed.start_ns, completed.end_ns, completed.fills), (SECOND, 9 * SECOND, 0));
+        assert_eq!((completed.start_ns, completed.end_ns, completed.fills), (SECOND, SECOND + 2 * STEP, 0));
         assert_eq!((completed.maker_rate, completed.request_rate), (0.0, 0.0));
         assert_eq!(completed.capital_mean, Some(Interval::point(0.0)));
         assert_eq!(completed.profit_rate_x, Some(Interval::point(0.0)));
         // The next window opens at the boundary under the new release.
-        assert_eq!(windows.window_start_ns, Some(9 * SECOND));
+        assert_eq!(windows.window_start_ns, Some(SECOND + 2 * STEP));
     }
 
     /// A window that holds inventory across one BBO jump (#410): its

@@ -373,12 +373,22 @@ pub(crate) fn quoting_rig(name: &str) -> RigResult<(Rig, std::sync::Arc<mm_core:
 pub(crate) fn quoting_rig_with(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate),
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
+    quoting_rig_configured(name, edit, |_| {})
+}
+
+/// `quoting_rig_with` under an adjusted Core configuration as well (its
+/// request costs, …), applied after the mandate.
+pub(crate) fn quoting_rig_configured(
+    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), configure: impl FnOnce(&mut Config),
+) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
     mandate.expires_ns = Some(600_000_000_000);
     mandate.disposal_cutoff_ns = Some(900_000_000_000);
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
     edit(&mut mandate);
-    let mut rig = Rig::with_mandate(name, mandate)?;
+    let mut config = config_with(mandate)?;
+    configure(&mut config);
+    let mut rig = Rig::with_config(name, config)?;
     let now = rig.standard_market()?;
     // Where this chain can turn Unknown, by the code (not run):
     // - `funding_horizon_from_facts` needs the settled Funding history
@@ -567,12 +577,13 @@ mod tests {
     /// public sources, the Mark stream commits the Official Mark and the
     /// Funding forecast, and the exchangeInfo reply and a measured server
     /// time commit the rules' rate limits and the venue clock proof.
-    /// An account read then commits on that cut.
+    /// An account read then commits on that cut, after a complete account
+    /// reconciliation (health never bypasses one).
     #[test]
     fn venue_messages_through_the_session_form_a_valid_book() -> RigResult {
         let mut rig = Rig::new("book")?;
         assert!(rig.engine.state().book.invalid.is_some());
-        rig.standard_market()?;
+        let now = rig.standard_market()?;
         let state = rig.engine.state();
         assert_eq!(state.book.invalid, None);
         assert_eq!(state.book.bids.get(&100), Some(&6));
@@ -586,7 +597,14 @@ mod tests {
         assert!(clock.accounting_time_policy.is_some());
         assert!(state.last_public_trade.is_some());
         assert!(state.last_ticker.as_ref().is_some_and(|ticker| ticker.bid == 100 && ticker.ask == 102));
-        rig.account_health(MARKET_READY_NS + 1_000_000, 1_000_000_000, 101, 50, 50, None)?;
+        let refused = rig.account_health(now + 1_000_000, 1_000_000_000, 101, 50, 50, None)
+            .err().ok_or("health committed without a reconciliation")?;
+        assert!(refused.to_string().contains("reconciliation"), "{refused}");
+        // A deposit opens the private source the reconciliation overlaps.
+        rig.cash(MARKET_MS + 50, "DEPOSIT", "50", "50", now + 1_500_000)?;
+        let cash = rig.engine.state().ledger.cash_product_atoms;
+        rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, cash)?;
+        rig.account_health(now + 4_000_000, 1_000_000_000, 101, 50, 50, None)?;
         let health = rig.engine.state().health.as_ref().ok_or("no account fact")?;
         assert_eq!((health.equity, health.reconciled_position, health.facts_version), (50, 0, 1));
         Ok(())
@@ -615,15 +633,27 @@ mod tests {
     }
 
     fn flat_release_rig_with(name: &str, adjust: impl FnOnce(&mut Config)) -> RigResult<(Rig, u64)> {
+        account_rig_with(name, 0, adjust)
+    }
+
+    /// The flat account holding `deposit` USDC of reconciled wealth. A
+    /// cashless account (`flat_release_rig`) has no funded inventory beyond
+    /// 0 (the exact settled flat policy) and log wealth −∞: its decisions
+    /// are certified ruin. A decision read past that classification needs
+    /// positive wealth, and then a funded lattice whose release needs the
+    /// Official Mark and Funding evidence (`quoting_rig`).
+    fn account_rig_with(name: &str, deposit: i128, adjust: impl FnOnce(&mut Config)) -> RigResult<(Rig, u64)> {
         let mut mandate = mandate();
         mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
         let mut config = config_with(mandate)?;
         adjust(&mut config);
         let mut rig = Rig::with_config(name, config)?;
         let now = rig.standard_market()?;
-        rig.cash(MARKET_MS + 50, "DEPOSIT", "0", "0", now + 1_000_000)?;
-        rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, 0)?;
-        rig.account_health(now + 4_000_000, 10_000_000_000, 101, 0, 0, None)?;
+        let text = deposit.to_string();
+        rig.cash(MARKET_MS + 50, "DEPOSIT", &text, &text, now + 1_000_000)?;
+        let cash = rig.engine.state().ledger.cash_product_atoms;
+        rig.reconcile_private(now + 2_000_000, now + 3_000_000, 0, cash)?;
+        rig.account_health(now + 4_000_000, 10_000_000_000, 101, deposit, deposit, None)?;
         Ok((rig, now + 4_000_000))
     }
 
@@ -739,7 +769,7 @@ mod tests {
     /// `until`.
     #[test]
     fn market_applicability_ends_at_the_earliest_source_validity() -> RigResult {
-        let (mut rig, now) = flat_release_rig("freshness")?;
+        let (mut rig, now) = account_rig_with("freshness", 10_000, |_| {})?;
         install_test_model(&mut rig, now)?;
         let state = rig.engine.state();
         let mark = state.current_mark_until_ns(now).ok_or("no current Mark deadline")?;
@@ -757,12 +787,11 @@ mod tests {
     /// never a decision that ignores them.
     #[test]
     fn unreadable_request_windows_make_the_decision_unknown() -> RigResult {
-        let (mut rig, now) = flat_release_rig_with("windows", |config| {
+        // A funded account (a cashless one is certified ruin before any
+        // window is read) with the quoting chain's release installed.
+        let (rig, _, _) = quoting_rig_configured("windows", |_| {}, |config| {
             config.requests.command_costs.insert("place".into(), [("requests".to_string(), 1u64)].into());
         })?;
-        let model = install_test_model(&mut rig, now)?;
-        let (_, snapshot) = release_at(&rig, &model)?;
-        rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, now)?;
         let (state, cut) = rig.engine.shared_cut()?;
         // The search's first memory admission fails: were the window check
         // after the search, this decision would end there instead.
