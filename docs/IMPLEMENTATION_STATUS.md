@@ -30,7 +30,7 @@ Binance 私有流的 `CALCULATED` 独立触发强平保护和账务复核。该�
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)。权威：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。现行状态以上述「当前收敛状态」为准。以下历史段落保留当时事实，不再作为执行合同。「本轮源码更新」「基线调用链」「基线缺口」三段为历史取证，其中被后续 PR 关闭的条目以「当前交接」为准。
 
 ## 配置合同收敛（工作树，基于 `6f260e9c`）
-本工作树的版本为 STATE 221、MODEL 62、SNAPSHOT 122。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
+本工作树的版本为 STATE 221、MODEL 62、SNAPSHOT 123。Core State 更新覆盖模型字段删除及账户库存域的重放语义变化。旧实例保留原 WAL、快照和账务材料，由对应版本读取。新实例用新目录、新 WAL 和新授权。
 
 
 | 已删除 | 生产消费者与来源 |

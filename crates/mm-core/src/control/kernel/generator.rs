@@ -449,6 +449,15 @@ pub(crate) trait EventLaw {
     fn fill_tilt(&self) -> Option<FillTilt> {
         None
     }
+    /// The ETFSP boundary certificate of an unbuilt physical state over
+    /// every remaining time in [0, `horizon`] seconds
+    /// (`reward_moments::BoundaryCertificate`). None: the state has no
+    /// certified continuation, and every row reaching it stays Unknown.
+    fn boundary_certificate(
+        &self, _state: &ModelState, _horizon: Interval, _work: &mut dyn SolverWork,
+    ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
+        Ok(None)
+    }
 }
 
 /// A law's private fill price tilt θ⁰ (own bids, own asks; 1/(lot·tick))
@@ -1543,25 +1552,43 @@ fn build_rows_inner(
             }
         }
     }
+    // ETFSP: a row that is not Built stops propagation inside the finite
+    // projection. Its partial (truncated) marks are dropped, so its whole
+    // future is its boundary responsibility: a certified envelope supplied
+    // by the consumer, or no value at all. Absorbing never means zero.
+    if let Some(rewards) = &mut rows.reward_rows {
+        for (reward, status) in rewards.iter_mut().zip(&rows.status) {
+            if *status != RowStatus::Built {
+                *reward = crate::control::value::reward_moments::RewardRow {
+                    flow: Interval::point(0.0),
+                    marks: Vec::new(),
+                };
+            }
+        }
+    }
     rows.validate()?;
     Ok(rows)
 }
 
 impl JointRows {
+    /// The marked monetary rows of every row. A row that is not Built has
+    /// no marks: consumers give it its ETFSP boundary terminal or None
+    /// (`certified`), never a zero continuation.
     pub(crate) fn reward_rows(&self) -> Result<&[crate::control::value::reward_moments::RewardRow]> {
-        if self.status.iter().any(|status| *status != RowStatus::Built) {
-            return Err("Unknown: incomplete physical reward projection".into());
-        }
         self.reward_rows.as_deref().ok_or_else(|| "generator has no marked monetary rows".into())
     }
 
-    /// Per row: whether every row it reaches is built (a closed set). A
-    /// row reaching an unbuilt or missing row has no certified future: its
-    /// absorbing placeholder carries no events, and treating it as a
-    /// boundary with zero further cash would certify a value it does not
-    /// have. Reverse reachability, O(rows + entries).
-    pub(crate) fn certified(&self, work: &mut dyn SolverWork) -> Result<Vec<bool>> {
+    /// Per row: whether every row it reaches is Built or a certified
+    /// boundary (`boundary[i]`: an Unbuilt row whose continuation has a
+    /// certificate). A Missing row (its law could not be read) is never a
+    /// boundary: no finite continuation is attributed to it. A row
+    /// reaching an uncertified row stays Unknown without rejecting any
+    /// other row. Reverse reachability, O(rows + entries).
+    pub(crate) fn certified(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
         let n = self.len();
+        if boundary.len() != n {
+            return Err("boundary certificate mask does not match the rows".into());
+        }
         work.charge(n.saturating_add(self.column.len()))?;
         reserve_solver_items::<usize>(work, n.saturating_mul(2).saturating_add(self.column.len()))?;
         let mut incoming = vec![0usize; n + 1];
@@ -1581,13 +1608,20 @@ impl JointRows {
             }
         }
         let mut certified = vec![true; n];
-        let mut stack: Vec<usize> = (0..n).filter(|&i| self.status[i] != RowStatus::Built).collect();
+        let mut stack: Vec<usize> = (0..n).filter(|&i| match self.status[i] {
+            RowStatus::Built => false,
+            RowStatus::Unbuilt => !boundary[i],
+            RowStatus::Missing(_) => true,
+        }).collect();
         for &i in &stack {
             certified[i] = false;
         }
+        // A certified boundary is a leaf: its (truncated) entries are
+        // covered by its certificate, not read.
+        let leaf = |i: usize| self.status[i] == RowStatus::Unbuilt && boundary[i];
         while let Some(j) = stack.pop() {
             for &i in &source[incoming[j]..incoming[j + 1]] {
-                if certified[i] {
+                if certified[i] && !leaf(i) {
                     certified[i] = false;
                     stack.push(i);
                 }
@@ -1633,13 +1667,19 @@ impl JointRows {
         };
         out.row_start.push(0);
         for &row in keep {
-            for entry in self.row_start[row]..self.row_start[row + 1] {
-                let target = position[self.column[entry]].ok_or("generator restriction is not closed")?;
-                out.column.push(target);
-                out.rate.push(self.rate[entry]);
+            // A kept row that is not Built is an ETFSP boundary leaf: its
+            // (truncated) entries stop at the projection's edge and its
+            // continuation is the consumer's certified envelope.
+            let built = self.status[row] == RowStatus::Built;
+            if built {
+                for entry in self.row_start[row]..self.row_start[row + 1] {
+                    let target = position[self.column[entry]].ok_or("generator restriction is not closed")?;
+                    out.column.push(target);
+                    out.rate.push(self.rate[entry]);
+                }
             }
             out.row_start.push(out.column.len());
-            out.diagonal.push(self.diagonal[row]);
+            out.diagonal.push(if built { self.diagonal[row] } else { 0.0 });
             out.reward.push(self.reward[row]);
             out.components.push(self.components[row].clone());
             out.status.push(self.status[row].clone());
@@ -1724,6 +1764,14 @@ impl JointRows {
         Ok(rows)
     }
 
+    /// Attach marked monetary rows to a CSR fixture (tests of the moment
+    /// and support recursions).
+    #[cfg(test)]
+    pub(crate) fn with_reward_rows(mut self, rewards: Vec<crate::control::value::reward_moments::RewardRow>) -> Self {
+        self.reward_rows = Some(rewards);
+        self
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.diagonal.len()
     }
@@ -1792,6 +1840,35 @@ impl JointRows {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// ETFSP per-row certification: an unbuilt row certifies the rows
+    /// reaching it only with a boundary certificate; a Missing row never
+    /// does; rows not reaching either are certified regardless. A kept
+    /// boundary row is an empty leaf of the restriction (its truncated
+    /// entries stop at the projection's edge).
+    #[test]
+    fn certification_is_per_row_and_boundaries_are_leaves() {
+        // 0 → 1 → 2 (unbuilt, truncated entry to 4); 3 → 4 (missing); 5 alone.
+        let mut rows = JointRows::from_csr(
+            vec![0, 1, 2, 3, 4, 4, 4], vec![1, 2, 4, 4], vec![1.0, 2.0, 0.5, 1.0],
+            vec![Interval::point(0.0); 6],
+        ).unwrap();
+        rows.status[2] = RowStatus::Unbuilt;
+        rows.status[4] = RowStatus::Missing("law".into());
+        let mut work = usize::MAX;
+        let none = rows.certified(&[false; 6], &mut work).unwrap();
+        assert_eq!(none, vec![false, false, false, false, false, true]);
+        let mut mask = [false; 6];
+        mask[2] = true;
+        // A mask on the Missing row is ignored: no finite continuation.
+        mask[4] = true;
+        let some = rows.certified(&mask, &mut work).unwrap();
+        assert_eq!(some, vec![true, true, true, false, false, true]);
+        let kept = rows.restrict(&[0, 1, 2], &mut work).unwrap();
+        assert_eq!(kept.row_start, vec![0, 1, 2, 2]);
+        assert_eq!(kept.diagonal[2], 0.0);
+        assert_eq!(kept.status[2], RowStatus::Unbuilt);
+    }
 
     /// The aggregated reward rows are part of the generator's heap.
     #[test]
