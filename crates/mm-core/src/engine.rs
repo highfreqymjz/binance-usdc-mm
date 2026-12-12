@@ -3256,7 +3256,11 @@ impl State {
         };
         let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
         let events = law.as_law();
-        let phases = pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
+        let phases = pipeline::CommandPhases {
+            laws: [&law.phases[0], &law.phases[1], &law.phases[2]],
+            fill_fee: crate::control::reward::MakerFee::new(cut.contract, cut.now_ns)
+                .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
+        };
         let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
         // The cut's depth domain under this law's depth queue.
         let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };

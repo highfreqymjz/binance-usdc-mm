@@ -357,14 +357,19 @@ impl ExecutionBelief {
                 queue_track = None;
             } else if reached {
                 // Price-time priority: the order was reached, so no external
-                // lot is ahead of it, and later arrivals join behind.
-                queue_ahead = Some(QueueBelief::point(0));
+                // lot is ahead of it, and later arrivals join behind. The
+                // service past the front the filter carried (U given A = 0)
+                // loses the lots this report states; what is left is still
+                // matched and unreported.
+                let reported = filled_lots - prior.map_or(0, |prior| prior.filled_lots);
+                let held = QueueBelief::reached_after_report(prior.and_then(|prior| prior.queue_ahead.as_ref()), reported);
+                queue_ahead = Some(held.clone());
                 queue_entry = None;
                 let track = queue_track.get_or_insert_with(|| QueueTrack::reached(self.depth_ms));
                 track.reached = true;
                 track.others_level_lots = others;
                 track.depth_ms = self.depth_ms;
-                track.settled = QueueBelief::point(0);
+                track.settled = held;
                 track.pending_prints.clear();
                 track.last_window = None;
             } else if self.depth_rebased || level.is_none() {
@@ -976,9 +981,9 @@ impl QueueEntry {
         }
         // No path can serve these totals: zero likelihood, not a refusal.
         if entry_atoms.is_empty() { return Some(None); }
-        let mut entry = QueueBelief { atoms: entry_atoms };
+        let mut entry = QueueBelief { atoms: entry_atoms, beyond: Vec::new() };
         entry.settle();
-        let mut settled = QueueBelief { atoms: settled_atoms };
+        let mut settled = QueueBelief { atoms: settled_atoms, beyond: Vec::new() };
         settled.settle();
         Some(Some((entry, settled)))
     }
@@ -1030,7 +1035,7 @@ impl QueueEntry {
             return Ok(QueueRest::Unknown);
         }
         let (mut atoms, mut removals) = (Vec::new(), AheadRemovals::default());
-        let mut entry = QueueBelief { atoms: Vec::new() };
+        let mut entry = QueueBelief { atoms: Vec::new(), beyond: Vec::new() };
         for &(early_served, early_mass) in &early_totals {
             for &(late_served, late_mass) in &late_totals {
                 let pair = early_mass * late_mass;
@@ -1080,7 +1085,7 @@ impl QueueEntry {
             return Ok(QueueRest::Unknown);
         }
         entry.settle();
-        let mut settled = QueueBelief { atoms };
+        let mut settled = QueueBelief { atoms, beyond: Vec::new() };
         settled.settle();
         settled.cap(after_level);
         let mut track = QueueTrack {
@@ -1180,7 +1185,7 @@ impl QueueWindow {
                 (ms - previous) as f64 / (self.to_ms - previous) as f64
             };
             // (state, queue ahead, mass) of every successor atom.
-            let mut next: Vec<((i64, i64, i64), i64, f64)> = Vec::new();
+            let mut next: Vec<((i64, i64, i64), i64, i64, f64)> = Vec::new();
             for ((remaining, service_left, population), (mass, belief)) in states {
                 let draws = if last { vec![(0, 1.0)] } else { service.conditional(index, service_left) };
                 for (count, probability) in binomial(remaining, fraction) {
@@ -1201,14 +1206,21 @@ impl QueueWindow {
                     }
                     let mut after = belief.clone();
                     exposure = exposure.plus(remove(&mut after, count, population)?.scaled(branch));
+                    // The joint (A, U) support: a service of others past
+                    // the lots ahead reached lots behind the order, so the
+                    // order was wholly served (U saturates at REACHED_PAST).
+                    let joint = after.joint();
                     // Admit the memory of these successors before forming them.
-                    let Some(additional) = after.atoms.len().checked_mul(draws.len()) else { return Ok(None) };
+                    let Some(additional) = joint.len().checked_mul(draws.len()) else { return Ok(None) };
                     if work.admit(additional).is_none() || next.try_reserve(additional).is_err() {
                         return Ok(None);
                     }
                     for &(served, weight) in &draws {
                         let key = (remaining - count, service_left - served, population - count - served);
-                        next.extend(after.atoms.iter().map(|&(ahead, w)| (key, (ahead - served).max(0), branch * weight * w)));
+                        next.extend(joint.iter().map(|&(ahead, u, w)| {
+                            let u = if served > ahead { REACHED_PAST } else { u };
+                            (key, (ahead - served).max(0), u, branch * weight * w)
+                        }));
                     }
                 }
             }
@@ -1219,9 +1231,8 @@ impl QueueWindow {
             }
             states = BTreeMap::new();
             for group in next.chunk_by(|a, b| a.0 == b.0) {
-                let mass = group.iter().map(|entry| entry.2).sum::<f64>();
-                let mut belief = QueueBelief { atoms: group.iter().map(|entry| (entry.1, entry.2)).collect() };
-                belief.settle();
+                let mass = group.iter().map(|entry| entry.3).sum::<f64>();
+                let belief = QueueBelief::from_joint(group.iter().map(|entry| (entry.1, entry.2, entry.3)))?;
                 states.insert(group[0].0, (mass, belief));
             }
             previous = ms;
@@ -1229,16 +1240,14 @@ impl QueueWindow {
         if work.admit(states.values().map(|(_, belief)| belief.atoms.len()).sum()).is_none() {
             return Ok(None);
         }
-        let atoms: Vec<(i64, f64)> = states.into_iter()
+        let joint: Vec<(i64, i64, f64)> = states.into_iter()
             .filter(|((remaining, service_left, _), _)| *remaining == 0 && *service_left == 0)
-            .flat_map(|(_, (mass, belief))| belief.atoms.into_iter().map(move |(ahead, w)| (ahead, mass * w)))
+            .flat_map(|(_, (mass, belief))| belief.joint().into_iter().map(move |(ahead, u, w)| (ahead, u, mass * w)))
             .collect();
-        if atoms.is_empty() {
+        if joint.is_empty() {
             return Err("queue window lost its conditional mass".into());
         }
-        let mut belief = QueueBelief { atoms };
-        belief.settle();
-        Ok(Some((belief, exposure)))
+        Ok(Some((QueueBelief::from_joint(joint)?, exposure)))
     }
 }
 
@@ -1247,10 +1256,11 @@ fn merge_state(states: &mut BTreeMap<(i64, i64, i64), (f64, QueueBelief)>, key: 
     match states.get_mut(&key) {
         Some((held, existing)) => {
             let total = *held + mass;
-            let mut atoms: Vec<(i64, f64)> = existing.atoms.iter().map(|&(a, w)| (a, w * *held / total)).collect();
-            atoms.extend(belief.atoms.iter().map(|&(a, w)| (a, w * mass / total)));
-            *existing = QueueBelief { atoms };
-            existing.settle();
+            let mut joint: Vec<(i64, i64, f64)> = existing.joint().into_iter().map(|(a, u, w)| (a, u, w * *held / total)).collect();
+            joint.extend(belief.joint().into_iter().map(|(a, u, w)| (a, u, w * mass / total)));
+            if let Ok(mixed) = QueueBelief::from_joint(joint) {
+                *existing = mixed;
+            }
             *held = total;
         }
         None => {
@@ -1323,11 +1333,140 @@ impl AheadRemovals {
 pub struct QueueBelief {
     /// (lots, probability), lots strictly increasing, probabilities summing to 1.
     atoms: Vec<(i64, f64)>,
+    /// The joint coordinate of own fills matched but not yet reported
+    /// (final design "信念与可估覆盖"). Under FIFO an order with external
+    /// lots ahead (A > 0) cannot have been reached, so its unreported fill
+    /// is 0; only at A = 0 can service have run past the front. This is
+    /// the conditional law, given A = 0, of the lots served past the front
+    /// since the last private report, U = Σ max(S − A, 0): (lots,
+    /// probability), lots strictly increasing, summing to 1. Empty: the
+    /// point U = 0 (no service past the front). The own fill is min(Q, U),
+    /// Q the order's remaining lots, applied where it is read
+    /// (`pipeline::StageCut`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    beyond: Vec<(i64, f64)>,
 }
+
+/// U at which the order is wholly filled whatever its size: a window's
+/// service of others behind the order (`QueueWindow::settle`) consumed it.
+pub const REACHED_PAST: i64 = i64::MAX / 4;
 
 impl QueueBelief {
     pub fn point(lots: i64) -> Self {
-        Self { atoms: vec![(lots.max(0), 1.0)] }
+        Self { atoms: vec![(lots.max(0), 1.0)], beyond: Vec::new() }
+    }
+
+    /// The conditional law of the lots served past the front given A = 0
+    /// (`beyond`), with the point 0 written out.
+    pub fn beyond(&self) -> Vec<(i64, f64)> {
+        if self.beyond.is_empty() { vec![(0, 1.0)] } else { self.beyond.clone() }
+    }
+
+    /// The joint (A, U, mass) support: U only at A = 0.
+    pub fn joint(&self) -> Vec<(i64, i64, f64)> {
+        let beyond = self.beyond();
+        let mut joint = Vec::with_capacity(self.atoms.len() + beyond.len());
+        for &(ahead, mass) in &self.atoms {
+            if ahead == 0 {
+                joint.extend(beyond.iter().map(|&(u, m)| (0, u, mass * m)));
+            } else {
+                joint.push((ahead, 0, mass));
+            }
+        }
+        joint
+    }
+
+    /// The belief of a joint (A, U, mass) support, normalized; U at A > 0
+    /// must be 0 (FIFO: an order not reached has no fill).
+    pub fn from_joint(joint: impl IntoIterator<Item = (i64, i64, f64)>) -> Result<Self> {
+        let mut atoms: BTreeMap<i64, f64> = BTreeMap::new();
+        let mut past: BTreeMap<i64, f64> = BTreeMap::new();
+        for (ahead, u, mass) in joint {
+            if ahead < 0 || u < 0 || (ahead > 0 && u != 0) || !(mass.is_finite() && mass >= 0.0) {
+                return Err("invalid joint queue atom".into());
+            }
+            if mass == 0.0 { continue; }
+            *atoms.entry(ahead).or_insert(0.0) += mass;
+            if ahead == 0 {
+                *past.entry(u).or_insert(0.0) += mass;
+            }
+        }
+        if atoms.is_empty() {
+            return Err("joint queue belief has no mass".into());
+        }
+        let mut belief = Self { atoms: atoms.into_iter().collect(), beyond: past.into_iter().collect() };
+        belief.settle();
+        belief.normalize_beyond();
+        Ok(belief)
+    }
+
+    fn zero_mass(&self) -> f64 {
+        self.atoms.first().filter(|atom| atom.0 == 0).map_or(0.0, |atom| atom.1)
+    }
+
+    /// After a change of the queue atoms that serves nothing past the front
+    /// (a removal ahead, a cap), the mass that newly reached A = 0 carries
+    /// U = 0: mix it into the conditional law in proportion.
+    fn rebalance_beyond(&mut self, zero_before: f64) {
+        let zero_after = self.zero_mass();
+        if self.beyond.is_empty() {
+            return;
+        }
+        if !(zero_after > 0.0) {
+            self.beyond.clear();
+            return;
+        }
+        if zero_after > zero_before {
+            let kept = zero_before / zero_after;
+            for atom in &mut self.beyond {
+                atom.1 *= kept;
+            }
+            match self.beyond.first_mut() {
+                Some(first) if first.0 == 0 => first.1 += 1.0 - kept,
+                _ => self.beyond.insert(0, (0, 1.0 - kept)),
+            }
+        }
+        self.normalize_beyond();
+    }
+
+    fn normalize_beyond(&mut self) {
+        self.beyond.retain(|atom| atom.1 > 0.0);
+        let total: f64 = self.beyond.iter().map(|atom| atom.1).sum();
+        if !(total > 0.0) || (self.beyond.len() == 1 && self.beyond[0].0 == 0) {
+            self.beyond.clear();
+            return;
+        }
+        for atom in &mut self.beyond {
+            atom.1 /= total;
+        }
+    }
+
+    /// A = 0 after a private report of `reported` more own lots, with the
+    /// unreported service carried from the belief before the report
+    /// conditioned on A = 0 (the point U = 0 without one).
+    pub fn reached_after_report(prior: Option<&QueueBelief>, reported: i64) -> Self {
+        let mut held = Self::point(0);
+        if let Some(prior) = prior.filter(|prior| prior.zero_mass() > 0.0) {
+            held.beyond = prior.beyond.clone();
+        }
+        held.after_report(reported);
+        held
+    }
+
+    /// A private report of `reported` more own lots: the unreported lots
+    /// are conditioned on U ≥ reported and lose them (U' = U − reported).
+    /// A report beyond every supported U leaves U' = 0 (the report itself
+    /// is the authority; the filter's service then under-counted).
+    pub fn after_report(&mut self, reported: i64) {
+        if reported <= 0 || self.beyond.is_empty() {
+            return;
+        }
+        let kept: Vec<(i64, f64)> = self.beyond.iter()
+            .filter(|atom| atom.0 >= reported)
+            .map(|&(lots, mass)| (lots - reported, mass))
+            .collect();
+        self.beyond = kept;
+        self.normalize_beyond();
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1338,6 +1477,16 @@ impl QueueBelief {
             || (mass - 1.0).abs() > self.atoms.len() as f64 * f64::EPSILON
         {
             return Err("invalid queue belief".into());
+        }
+        if !self.beyond.is_empty() {
+            let total: f64 = self.beyond.iter().map(|atom| atom.1).sum();
+            if self.zero_mass() <= 0.0
+                || self.beyond.iter().any(|&(lots, mass)| lots < 0 || !(mass.is_finite() && mass > 0.0))
+                || self.beyond.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                || (total - 1.0).abs() > self.beyond.len() as f64 * f64::EPSILON
+            {
+                return Err("invalid unreported fill belief".into());
+            }
         }
         Ok(())
     }
@@ -1361,7 +1510,7 @@ impl QueueBelief {
         for &(lots, weight) in &self.atoms {
             atoms.extend(binomial(lots, survival(lots).clamp(0.0, 1.0)).into_iter().map(|(kept, mass)| (kept, weight * mass)));
         }
-        let mut belief = Self { atoms };
+        let mut belief = Self { atoms, beyond: Vec::new() };
         belief.settle();
         belief
     }
@@ -1394,17 +1543,25 @@ impl QueueBelief {
             return Some(());
         }
         let law = binomial(lots, allocation);
-        let branches = self.atoms.len().checked_mul(law.len())?;
+        // The joint (A, U) support: U only at A = 0. A print of S lots
+        // reaching the queue moves (a, u) to (a − S, u) while S ≤ a, else
+        // to (0, u + S − a): the service past the front is the own order's
+        // (unreported until its private report).
+        let joint = self.joint();
+        let branches = joint.len().checked_mul(law.len())?;
         work.admit(branches)?;
-        let mut atoms = Vec::new();
-        atoms.try_reserve_exact(branches).ok()?;
-        for &(ahead, weight) in &self.atoms {
+        let mut next = Vec::new();
+        next.try_reserve_exact(branches).ok()?;
+        for &(ahead, u, mass) in &joint {
             for &(served, probability) in &law {
-                atoms.push(((ahead - served).max(0), weight * probability));
+                next.push(if served <= ahead {
+                    (ahead - served, u, mass * probability)
+                } else {
+                    (0, u.saturating_add(served - ahead).min(REACHED_PAST), mass * probability)
+                });
             }
         }
-        self.atoms = atoms;
-        self.settle();
+        *self = Self::from_joint(next).ok()?;
         Some(())
     }
 
@@ -1413,10 +1570,12 @@ impl QueueBelief {
     pub fn cap(&mut self, level: i64) {
         let level = level.max(0);
         if self.atoms.last().is_some_and(|atom| atom.0 > level) {
+            let zero_before = self.zero_mass();
             for atom in &mut self.atoms {
                 atom.0 = atom.0.min(level);
             }
             self.settle();
+            self.rebalance_beyond(zero_before);
         }
     }
 
@@ -1484,9 +1643,11 @@ impl QueueBelief {
                 mass[(ahead - k - lowest) as usize] += weight * value / total;
             }
         }
+        let zero_before = self.zero_mass();
         self.atoms = mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
             .map(|(offset, mass)| (lowest + offset as i64, mass)).collect();
         self.settle();
+        self.rebalance_beyond(zero_before);
         Ok((expected, variance))
     }
 
@@ -1545,7 +1706,7 @@ impl QueueBelief {
         let mut out = Vec::with_capacity(filled.len() + 1);
         let unfilled_mass: f64 = unfilled.iter().map(|entry: &(i64, f64)| entry.1).sum();
         if unfilled_mass > 0.0 {
-            let mut belief = Self { atoms: unfilled };
+            let mut belief = Self { atoms: unfilled, beyond: Vec::new() };
             belief.settle();
             out.push((0, unfilled_mass, belief));
         }
@@ -1580,7 +1741,7 @@ impl QueueBelief {
         if !(likelihood > 0.0) {
             return Err("the private fill has zero probability under the queue belief".into());
         }
-        let mut belief = Self { atoms };
+        let mut belief = Self { atoms, beyond: Vec::new() };
         belief.settle();
         Ok((belief, likelihood))
     }
@@ -1802,7 +1963,7 @@ mod tests {
     /// ½(1 − e⁻⁵) + ½P(V ≥ 21) ≈ .4966; the mean queue 10 gives .0137.
     #[test]
     fn mixed_queue_first_lot_is_not_the_mean_queue() {
-        let belief = QueueBelief { atoms: vec![(0, 0.5), (20, 0.5)] };
+        let belief = QueueBelief { atoms: vec![(0, 0.5), (20, 0.5)], beyond: Vec::new() };
         let mixed = belief.lot_probability(1, |a, k| poisson_at_least(5.0, a + k)).unwrap();
         assert!((mixed - 0.49663).abs() < 5e-6, "{mixed}");
         let mean = QueueBelief::point(belief.mean() as i64)
@@ -1815,7 +1976,7 @@ mod tests {
     /// (nothing behind) loses all 5, so the posterior is {0: ½, 15: ½}.
     #[test]
     fn removal_takes_the_others_behind_per_atom() {
-        let mut belief = QueueBelief { atoms: vec![(0, 0.5), (20, 0.5)] };
+        let mut belief = QueueBelief { atoms: vec![(0, 0.5), (20, 0.5)], beyond: Vec::new() };
         let (expected, variance) = belief.remove(5, 20, 1.0).unwrap();
         assert_eq!(belief.atoms(), &[(0, 0.5), (15, 0.5)]);
         assert!((expected - 2.5).abs() < 1e-15 && variance == 0.0);
@@ -1856,7 +2017,7 @@ mod tests {
             path.serve(served, 1.0, &mut FilterWork::unlimited()).unwrap();
             atoms.extend(path.atoms.iter().map(|&(ahead, w)| (ahead, mass * w)));
         }
-        let mut expected = QueueBelief { atoms };
+        let mut expected = QueueBelief { atoms, beyond: Vec::new() };
         expected.settle();
         assert_eq!(belief.atoms().len(), expected.atoms().len());
         for (got, want) in belief.atoms().iter().zip(expected.atoms()) {
@@ -1913,7 +2074,7 @@ mod tests {
                 }
             }
         }
-        let mut expected = QueueBelief { atoms };
+        let mut expected = QueueBelief { atoms, beyond: Vec::new() };
         expected.settle();
         assert_eq!(belief.atoms().len(), expected.atoms().len());
         for (got, want) in belief.atoms().iter().zip(expected.atoms()) {
@@ -2026,7 +2187,7 @@ mod tests {
 
     #[test]
     fn service_outcomes_split_fill_and_queue() {
-        let belief = QueueBelief { atoms: vec![(1, 0.5), (3, 0.5)] };
+        let belief = QueueBelief { atoms: vec![(1, 0.5), (3, 0.5)], beyond: Vec::new() };
         let out = belief.serve_outcomes(&[(2, 1.0)], 2).unwrap();
         assert_eq!(out[0].0, 0);
         assert_eq!(out[0].2.atoms(), &[(1, 1.0)]);
@@ -2039,7 +2200,7 @@ mod tests {
     /// and A = 0 has posterior 2/3 at the match time.
     #[test]
     fn a_late_fill_conditions_at_its_match_time() {
-        let belief = QueueBelief { atoms: vec![(0, 0.5), (4, 0.5)] };
+        let belief = QueueBelief { atoms: vec![(0, 0.5), (4, 0.5)], beyond: Vec::new() };
         let (posterior, likelihood) = belief.condition_on_fill(&[(1, 0.5), (5, 0.5)], 1, 1).unwrap();
         assert!((likelihood - 0.75).abs() < 1e-15);
         assert!((posterior.atoms()[0].1 - 2.0 / 3.0).abs() < 1e-15);

@@ -980,7 +980,11 @@ pub(crate) fn fill_forecasts_of_decision(
     let law = super::kernel::market_events::ProductionLaw::from_model(
         model, mark, inputs.tick_atoms, &table.condition_partition, Some(condition_cache), work,
     )?;
-    let phases = super::pipeline::CommandPhases { laws: [&law.phases[0], &law.phases[1], &law.phases[2]] };
+    let phases = super::pipeline::CommandPhases {
+        laws: [&law.phases[0], &law.phases[1], &law.phases[2]],
+        fill_fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
+            .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
+    };
     let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;
     let (bbo, targets) = decision_fill_targets(inputs, decision)?;
     let Some(bbo) = bbo else {
@@ -1126,7 +1130,11 @@ pub(crate) fn optimize_live_quotes(
         };
         // Every legal joint plan at the cut, valued on the one release
         // (`decide::decide`: Q = j + wᵀV, B = A − ε_num, largest positive B).
-        let phases = super::pipeline::CommandPhases { laws: table.command_phases.each_ref() };
+        let phases = super::pipeline::CommandPhases {
+            laws: table.command_phases.each_ref(),
+            fill_fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
+                .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
+        };
         let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
         let condition = table.condition_partition.project(&rates)?;
         let lattice = &boundary.inventory_lattice;
@@ -1684,7 +1692,7 @@ mod tests {
         cut: &ControlInputs<'_>, laws: [crate::Result<PhaseLaw>; 3], maximum_inventory_lots: u64, measure: Measure,
         threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
     ) -> Selection {
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots, depth: None },
@@ -1724,7 +1732,7 @@ mod tests {
         let venue = venue(100, 103, &[(100, 4), (103, 4)]);
         let cut = cut(&venue, 0, Vec::new());
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
@@ -1776,7 +1784,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(6);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
@@ -1808,7 +1816,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(0);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, false], maximum_inventory_lots: 6, depth: None },
@@ -1844,7 +1852,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(6);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
@@ -1871,7 +1879,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(6);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
@@ -1899,7 +1907,7 @@ mod tests {
         cut.bid_lots = Some(6);
         cut.ask_lots = Some(6);
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 6, depth: None },
@@ -2106,7 +2114,7 @@ mod tests {
         assert!(matches!(legs(&selection)[0], JointLeg::Post { side: 1, .. }));
         // The exposure keeps the pairs: their states are there for later cuts.
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
@@ -2136,7 +2144,7 @@ mod tests {
         let venue = venue(100, 103, &[(100, 4), (103, 4)]);
         let cut = cut(&venue, 0, Vec::new());
         let laws = answered();
-        let phases = CommandPhases { laws: laws.each_ref() };
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },

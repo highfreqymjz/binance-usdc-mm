@@ -470,6 +470,11 @@ pub(crate) fn plan_intents(cut: &ControlInputs<'_>, plan: &crate::joint::control
 /// The phase laws of Post, Cancel and Amend (Unknown laws carried as such).
 pub(crate) struct CommandPhases<'a> {
     pub laws: [&'a std::result::Result<PhaseLaw, String>; 3],
+    /// The Maker fee law (official schedule with the measured residual,
+    /// as `RowEconomics::ordinary`) pricing the own fills matched before
+    /// the cut and not yet reported (`StageCut`). None: Unknown wherever
+    /// the belief holds such a fill.
+    pub fill_fee: Option<super::reward::MakerFee>,
 }
 
 impl CommandPhases<'_> {
@@ -581,10 +586,16 @@ pub(crate) fn stage(
 ///   no cross-side joint belief, so the two sides' laws are combined as a
 ///   product (declared approximation: a common connection delay of two
 ///   requests sent together is not modelled).
-/// - Own fills already matched but not yet reported are not in the Core's
-///   belief (`QueueBelief` is over the lots ahead only), so the support
-///   holds none at the cut (gap: a joint (ahead, unreported fill) belief
-///  from the learner replaces this once the Core keeps one).
+/// - Own fills matched but not yet reported are one coordinate of the
+///   side's queue law (`QueueBelief::joint`): (A, U) with U the service
+///   past the front since the last private report, U > 0 only at A = 0
+///   (FIFO). The side's hidden fill is f = min(Q, U), Q the remaining lots
+///   the Trader sees; each atom with f > 0 is staged as that service
+///   applied before the plan's sends (`Change::Serve` at A = 0: inventory,
+///   booked cash at the Maker fee, the unreported record and the netting
+///   of an Amend in flight). Within the side (A, U) and the command phase
+///   are combined as a product: the phase posterior is conditioned on the
+///   command's age only (declared conditional independence, as above).
 pub(crate) struct StageCut {
     /// Obligations: the Core's orders, commands in flight, deferred intents,
     /// inventory (lots) and BBO (atoms) as one model state; its `market` is
@@ -593,10 +604,11 @@ pub(crate) struct StageCut {
     obligations: joint_fill::State,
     /// The joint belief over the latent coordinates: per atom, the lots
     /// ahead of each side's working order (None: no working order), the
+    /// own lots matched and unreported on each side (0 without them), the
     /// hidden answer phase of each side's command in flight (0 without
     /// one), and its probability. Atoms are distinct and their masses sum
     /// to one up to rounding.
-    belief: Vec<([Option<u64>; 2], [u8; 2], f64)>,
+    belief: Vec<([Option<u64>; 2], [u64; 2], [u8; 2], f64)>,
     /// Probability error of the belief, as a total-variation distance (½ of
     /// the L1 distance between the support and the conditional law it
     /// stands for; probability units, no money): the phase posteriors'
@@ -609,21 +621,22 @@ pub(crate) struct StageCut {
     reduce_phase: Vec<(u8, f64)>,
 }
 
-/// One side's conditional law at the cut: (lots ahead, phase, mass).
+/// One side's conditional law at the cut: (lots ahead, unreported own
+/// fill, phase, mass).
 fn side_law(
-    queue: Option<Vec<(u64, f64)>>, phases: Option<Vec<(u8, f64)>>, work: &mut dyn super::inventory::SolverWork,
-) -> Result<Vec<(Option<u64>, u8, f64)>> {
-    let queue = queue.map_or_else(|| vec![(None, 1.0)], |atoms| atoms.into_iter().map(|(ahead, mass)| (Some(ahead), mass)).collect());
+    queue: Option<Vec<(u64, u64, f64)>>, phases: Option<Vec<(u8, f64)>>, work: &mut dyn super::inventory::SolverWork,
+) -> Result<Vec<(Option<u64>, u64, u8, f64)>> {
+    let queue = queue.map_or_else(|| vec![(None, 0, 1.0)], |atoms| atoms.into_iter().map(|(ahead, fill, mass)| (Some(ahead), fill, mass)).collect());
     let phases = phases.unwrap_or_else(|| vec![(0, 1.0)]);
     let count = queue.len().checked_mul(phases.len()).ok_or("side belief count overflow")?;
     work.charge(count)?;
-    super::inventory::reserve_solver_items::<(Option<u64>, u8, f64)>(work, count)?;
+    super::inventory::reserve_solver_items::<(Option<u64>, u64, u8, f64)>(work, count)?;
     let mut law = Vec::with_capacity(count);
-    for &(ahead, queue_mass) in &queue {
+    for &(ahead, fill, queue_mass) in &queue {
         for &(phase, phase_mass) in &phases {
             let mass = queue_mass * phase_mass;
             if mass > 0.0 {
-                law.push((ahead, phase, mass));
+                law.push((ahead, fill, phase, mass));
             }
         }
     }
@@ -635,7 +648,7 @@ impl StageCut {
     /// Immediate answers can install or remove orders and move the BBO,
     /// but they cannot fill. At most four branches are made per side.
     pub(crate) fn zero_reward_support(&self) -> Option<(usize, f64)> {
-        (self.obligations.inventory == 0).then(|| (
+        (self.obligations.inventory == 0 && self.belief.iter().all(|atom| atom.1 == [0, 0])).then(|| (
             self.belief.len().saturating_mul(self.reduce_phase.len()).saturating_mul(16),
             self.probability_tv,
         ))
@@ -681,32 +694,40 @@ impl StageCut {
         // atoms' sum from one is the L1 mass the normalization at the end
         // of `stage` moves, counted in the probability error.
         let mut queue_l1 = [0.0_f64; 2];
-        let mut queue = |side: usize| -> Result<Option<Vec<(u64, f64)>>> {
+        let mut queue = |side: usize| -> Result<Option<Vec<(u64, u64, f64)>>> {
             let Some(order) = queue_orders[side] else { return Ok(None) };
             let belief = order.queue_ahead.as_ref()
                 .ok_or("Unknown: a working order has no FIFO belief at the cut")?;
-            let atoms = belief.atoms();
-            let total: f64 = atoms.iter().map(|(_, mass)| mass).sum();
-            if !(total.is_finite() && (total - 1.0).abs() <= 64.0 * f64::EPSILON * atoms.len().max(1) as f64) {
+            // The joint (A, U) law; the hidden fill is min(Q, U).
+            let joint = belief.joint();
+            work.charge(joint.len())?;
+            super::inventory::reserve_solver_items::<(u64, u64, f64)>(work, joint.len())?;
+            let total: f64 = joint.iter().map(|atom| atom.2).sum();
+            if !(total.is_finite() && (total - 1.0).abs() <= 64.0 * f64::EPSILON * joint.len().max(1) as f64) {
                 return Err("Core FIFO belief is not normalized".into());
             }
             queue_l1[side] = (total - 1.0).abs();
-            atoms.iter().map(|&(ahead, mass)| {
-                Ok((u64::try_from(ahead).map_err(|_| "negative Core FIFO belief")?, mass))
-            }).collect::<Result<Vec<_>>>().map(Some)
+            let remaining = u64::try_from(order.remaining_lots).map_err(|_| "negative remaining lots")?;
+            let mut merged: std::collections::BTreeMap<(u64, u64), f64> = std::collections::BTreeMap::new();
+            for (ahead, unreported, mass) in joint {
+                let ahead = u64::try_from(ahead).map_err(|_| "negative Core FIFO belief")?;
+                let fill = u64::try_from(unreported).map_err(|_| "negative unreported fill")?.min(remaining);
+                *merged.entry((ahead, fill)).or_insert(0.0) += mass;
+            }
+            Ok(Some(merged.into_iter().map(|((ahead, fill), mass)| (ahead, fill, mass)).collect()))
         };
         let [bid_phases, ask_phases] = phase_laws;
         let sides = [side_law(queue(0)?, bid_phases, work)?, side_law(queue(1)?, ask_phases, work)?];
         probability_l1 += queue_l1[0] + queue_l1[1];
         let count = sides[0].len().checked_mul(sides[1].len()).ok_or("staged belief count overflow")?;
         work.charge(count)?;
-        super::inventory::reserve_solver_items::<([Option<u64>; 2], [u8; 2], f64)>(work, count)?;
+        super::inventory::reserve_solver_items::<([Option<u64>; 2], [u64; 2], [u8; 2], f64)>(work, count)?;
         let mut belief = Vec::with_capacity(count);
-        for &(bid_ahead, bid_phase, bid_mass) in &sides[0] {
-            for &(ask_ahead, ask_phase, ask_mass) in &sides[1] {
+        for &(bid_ahead, bid_fill, bid_phase, bid_mass) in &sides[0] {
+            for &(ask_ahead, ask_fill, ask_phase, ask_mass) in &sides[1] {
                 let mass = bid_mass * ask_mass;
                 if mass > 0.0 {
-                    belief.push(([bid_ahead, ask_ahead], [bid_phase, ask_phase], mass));
+                    belief.push(([bid_ahead, ask_ahead], [bid_fill, ask_fill], [bid_phase, ask_phase], mass));
                 }
             }
         }
@@ -720,7 +741,6 @@ impl StageCut {
         &self, cut: &ControlInputs<'_>, plan: Option<&crate::joint::control::Plan>,
         phases: &CommandPhases<'_>, work: &mut dyn super::inventory::SolverWork,
     ) -> Result<Staged> {
-        let mut base = self.obligations;
         // The plan: waiting intents, then model Send events, each request once.
         let mut immediate = ValueVector::zero();
         let mut sends = Vec::new();
@@ -730,35 +750,78 @@ impl StageCut {
                 sends.push((side, command));
             }
         }
-        let send_ns = [cut.now_ns; 2];
-        for &(side, command) in &sends {
-            if base.apply_change(send_ns, joint_fill::Change::Send { side, command })?.is_some() {
-                return Err("a model Send produced a fill".into());
-            }
+        for _ in &sends {
             immediate.resources[super::reward::REQUESTS] =
                 immediate.resources[super::reward::REQUESTS].add(Interval::point(1.0))?;
         }
-        // A plan's order behind the best starts behind the displayed level at
-        // its price in the cut's book.
-        track_own_levels(cut, &mut base)?;
+        let send_ns = [cut.now_ns; 2];
+        // The plan's sends on a cut state whose hidden fills are applied:
+        // a Send never fills; a plan's order behind the best starts behind
+        // the displayed level at its price in the cut's book.
+        let submit = |core: &mut joint_fill::State| -> Result<()> {
+            for &(side, command) in &sends {
+                if core.apply_change(send_ns, joint_fill::Change::Send { side, command })?.is_some() {
+                    return Err("a model Send produced a fill".into());
+                }
+            }
+            track_own_levels(cut, core)
+        };
+        let mut base = self.obligations;
+        submit(&mut base)?;
         // A command sent now starts its answer law at age 0: its age-0 atom is
         // answered on sending.
         let mut sent_now: [Option<joint_fill::PendingCommand>; 2] = [None; 2];
         for &(side, command) in &sends {
             sent_now[side] = Some(command);
         }
+        // The hidden fills' pricing: the Maker law of the ordinary rows.
+        let pricing = phases.fill_fee.map(|maker_fee| joint_fill::EventPricing { contract: cut.contract, maker_fee, taker_fee: None });
         // The shared belief on this plan's state.
         let count = self.belief.len().checked_mul(self.reduce_phase.len()).ok_or("staged state count overflow")?;
-        work.charge(count)?;
+        work.charge(count.saturating_mul(sends.len().saturating_add(1)))?;
         super::inventory::reserve_solver_items::<(ModelState, f64)>(work, count)?;
         let mut states = Vec::with_capacity(count);
         for &(reduce_phase, reduce_mass) in &self.reduce_phase {
-        for &(ahead, phase, mass) in &self.belief {
+        for &(ahead, fill, phase, mass) in &self.belief {
             let mass = mass * reduce_mass;
-            let mut core = base;
+            let mut cash = Interval::point(0.0);
+            let mut core = if fill == [0, 0] {
+                base
+            } else {
+                // Service matched before the cut, applied before the plan.
+                let mut hidden = self.obligations;
+                for side in 0..2 {
+                    if fill[side] == 0 {
+                        continue;
+                    }
+                    let pricing = pricing.as_ref()
+                        .ok_or("Unknown: an unreported own fill has no Maker fee law at the cut")?;
+                    let price_ticks = hidden.orders[side].as_mut()
+                        .map(|order| { order.ahead = 0; order.price_ticks })
+                        .ok_or("an unreported fill on a side without a working order")?;
+                    let prior = hidden.inventory;
+                    let price = hidden.economic_bbo_atoms
+                        .map(|[bid, ask]| super::reward::EconomicPrice::from_bbo_atoms(bid, ask)).transpose()?;
+                    let Some(executed) = hidden.apply_change(send_ns, joint_fill::Change::Serve { side, price_ticks, lots: fill[side] })? else {
+                        return Err("an unreported fill did not execute".into());
+                    };
+                    let (_, net_cash) = pricing.maker_execution(price, executed)?;
+                    if hidden.isolated_basis.is_some() {
+                        let limit = executed.price_ticks.checked_mul(cut.contract.units().tick).ok_or("fill price overflow")?;
+                        let fee = pricing.maker_fee.split_lot(executed.price_ticks)
+                            .ok_or("Unknown: isolated fill fee unavailable")?.mul(Interval::from_integer(executed.lots.into()))?;
+                        hidden.collateral_fill(cut.contract, prior, limit, fee)?;
+                    }
+                    cash = cash.add(net_cash)?;
+                }
+                submit(&mut hidden)?;
+                hidden
+            };
             for side in 0..2 {
                 match (&mut core.orders[side], ahead[side]) {
                     (Some(order), Some(lots)) => order.ahead = lots,
+                    // A hidden fill of the whole remaining order removed it.
+                    (None, Some(_)) if fill[side] > 0 => {}
                     (None, None) => {}
                     // The plan never installs or removes an order at stage:
                     // a Send changes orders only at its effect.
@@ -768,7 +831,7 @@ impl StageCut {
             if let Some(reduce) = &mut core.reduce {
                 reduce.phase = reduce_phase;
             }
-            states.push((ModelState { core, phase, funding_cursor: 0 }, Interval::point(0.0), mass));
+            states.push((ModelState { core, phase, funding_cursor: 0 }, cash, mass));
         }
         }
         let states = immediate_answers(states, sent_now, phases, cut.contract, send_ns, work)?;
@@ -883,16 +946,17 @@ mod tests {
     #[test]
     fn side_law_expands_only_the_coordinates_the_side_holds() {
         let work = &mut usize::MAX.clone();
-        assert_eq!(side_law(None, None, work).unwrap(), vec![(None, 0, 1.0)]);
-        let queue = vec![(0, 0.5), (20, 0.5)];
-        assert_eq!(side_law(Some(queue.clone()), None, work).unwrap(), vec![(Some(0), 0, 0.5), (Some(20), 0, 0.5)]);
+        assert_eq!(side_law(None, None, work).unwrap(), vec![(None, 0, 0, 1.0)]);
+        let queue = vec![(0, 0, 0.25), (0, 3, 0.25), (20, 0, 0.5)];
+        assert_eq!(side_law(Some(queue.clone()), None, work).unwrap(),
+            vec![(Some(0), 0, 0, 0.25), (Some(0), 3, 0, 0.25), (Some(20), 0, 0, 0.5)]);
         let law = side_law(Some(queue), Some(vec![(0, 0.25), (1, 0.75), (2, 0.0)]), work).unwrap();
-        assert_eq!(law.len(), 4);
-        assert!((law.iter().map(|atom| atom.2).sum::<f64>() - 1.0).abs() < 1e-15);
-        assert!(law.contains(&(Some(20), 1, 0.375)) && law.iter().all(|atom| atom.1 != 2));
+        assert_eq!(law.len(), 6);
+        assert!((law.iter().map(|atom| atom.3).sum::<f64>() - 1.0).abs() < 1e-15);
+        assert!(law.contains(&(Some(20), 0, 1, 0.375)) && law.contains(&(Some(0), 3, 1, 0.1875)) && law.iter().all(|atom| atom.2 != 2));
         // A command in flight without a working order (a Post): phase only.
-        assert_eq!(side_law(None, Some(vec![(0, 1.0)]), work).unwrap(), vec![(None, 0, 1.0)]);
+        assert_eq!(side_law(None, Some(vec![(0, 1.0)]), work).unwrap(), vec![(None, 0, 0, 1.0)]);
         // The work it reserves is charged against the budget.
-        assert!(side_law(Some(vec![(0, 0.5), (1, 0.5)]), Some(vec![(0, 0.5), (1, 0.5)]), &mut crate::control::inventory::WorkUnits::new(3)).is_err());
+        assert!(side_law(Some(vec![(0, 0, 0.5), (1, 0, 0.5)]), Some(vec![(0, 0.5), (1, 0.5)]), &mut crate::control::inventory::WorkUnits::new(3)).is_err());
     }
 }
