@@ -45,6 +45,12 @@ pub(crate) struct State {
     /// `touch_lots`), better than it, or not tracked.
     pub own_level: [Option<OwnLevel>; 2],
     pub official_mark_exact_atoms: Option<i128>,
+    /// Forecast updates round upward to a half atom. Account cuts do not.
+    pub rounded_mark: bool,
+    /// Isolated position equity minus q times the Official Mark, in
+    /// settlement atoms. Price changes therefore never compound rounding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_basis: Option<[i128; 2]>,
     /// Absolute nanoseconds. For economic cells this is the upper endpoint;
     /// the frontier carries the full support separately.
     pub time: u64,
@@ -330,6 +336,139 @@ impl State {
 
 
 
+    pub(crate) fn committed_lots(&self) -> Result<[u64; 2]> {
+        let mut result = [0u64; 2];
+        for (side, total) in result.iter_mut().enumerate() {
+            // Each identity can execute only its remaining quantity.
+            // An amend races the old generation, whose fills are deducted
+            // from the replacement in Serve. Distinct posts can overlap.
+            let mut legs = [None; 3];
+            legs[0] = self.orders[side].map(|order| (order.key, order.remaining));
+            let pending = self.pending[side].filter(|_| self.awaiting_receipt[side].is_none());
+            let waiting = self.deferred[side].map(|intent| intent.command);
+            for (index, command) in [pending, waiting].into_iter().enumerate() {
+                let Some(command) = command else { continue };
+                let target = match command.kind {
+                    CommandKind::Post => command.key,
+                    CommandKind::Amend { previous_generation } =>
+                        OrderKey { id: command.key.id, generation: previous_generation },
+                    CommandKind::Cancel | CommandKind::Reduce => continue,
+                };
+                let lots = command.replacement.ok_or("missing committed order quantity")?.lots;
+                if let Some((_, held)) = legs.iter_mut().flatten().find(|(key, _)| *key == target) {
+                    *held = (*held).max(lots);
+                } else if command.kind == CommandKind::Post {
+                    legs[index + 1] = Some((target, lots));
+                }
+            }
+            for (_, lots) in legs.into_iter().flatten() {
+                *total = total.checked_add(lots).ok_or("committed lots overflow")?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Cash charged to the account may come from the free wallet or
+    /// isolated collateral. This envelope affects the trigger only. The
+    /// self-financing reward always books the actual cash exactly once.
+    pub(crate) fn collateral_cash(&mut self, contract: &crate::contracts::Contract, cash: Interval) -> Result<()> {
+        if self.inventory == 0 { return Ok(()); }
+        let Some(mut basis) = self.isolated_basis else { return Ok(()) };
+        let atoms = cash.mul(Interval::from_integer(10_i128.pow(contract.money_decimals.into())))?;
+        if atoms.lower <= i128::MIN as f64 || atoms.upper >= i128::MAX as f64 {
+            return Err("isolated cash overflow".into());
+        }
+        basis[0] = basis[0].checked_add(atoms.lower.floor().min(0.0) as i128).ok_or("isolated debit overflow")?;
+        basis[1] = basis[1].checked_add(atoms.upper.ceil().max(0.0) as i128).ok_or("isolated credit overflow")?;
+        self.isolated_basis = Some(basis);
+        Ok(())
+    }
+
+    /// Move the isolated margin coordinate on a venue fill. An increase
+    /// posts initial margin at the account leverage; principal paid for
+    /// the position is subtracted from the basis, not from total wealth.
+    /// A reduction releases the corresponding fraction of the position.
+    pub(crate) fn collateral_fill(
+        &mut self, contract: &crate::contracts::Contract, old: i64, price: i64, fee: Interval,
+    ) -> Result<()> {
+        let Some(mut basis) = self.isolated_basis else { return Ok(()) };
+        let new = self.inventory;
+        if new == 0 {
+            self.isolated_basis = Some([0; 2]);
+            return Ok(());
+        }
+        let retained = if old.signum() == new.signum() {
+            new.unsigned_abs().min(old.unsigned_abs())
+        } else { 0 };
+        if retained == 0 {
+            basis = [0; 2];
+        } else if retained < old.unsigned_abs() {
+            for (i, endpoint) in basis.iter_mut().enumerate() {
+                let product = endpoint.checked_mul(i128::from(retained)).ok_or("partial isolated basis overflow")?;
+                let divisor = i128::from(old.unsigned_abs());
+                *endpoint = product.div_euclid(divisor) + i128::from(i == 1 && product.rem_euclid(divisor) != 0);
+            }
+        }
+        let opened = new.unsigned_abs() - retained;
+        if opened > 0 {
+            let atoms = i64::try_from(opened).ok().and_then(|lots| lots.checked_mul(contract.units().lot))
+                .ok_or("isolated opening quantity overflow")?;
+            let principal = contract.notional(price, atoms)?;
+            let leverage = i128::from(contract.account_policy.leverage);
+            if leverage <= 0 { return Err("invalid isolated leverage".into()); }
+            for (i, endpoint) in basis.iter_mut().enumerate() {
+                let margin = principal / leverage + i128::from(i == 1 && principal % leverage != 0);
+                *endpoint = endpoint.checked_sub(principal * i128::from(new.signum()))
+                    .and_then(|v| v.checked_add(margin)).ok_or("isolated opening basis overflow")?;
+            }
+        }
+        self.isolated_basis = Some(basis);
+        self.collateral_cash(contract, Interval::point(0.0).sub(fee)?)
+    }
+
+    /// The trigger depends on the isolated position, not on the free
+    /// wallet. Keep the Mark's native precision through the notional
+    /// conversion. A straddled tier is not assigned to either side.
+    pub(crate) fn liquidation(&self, contract: &crate::contracts::Contract) -> Result<bool> {
+        if self.inventory == 0 { return Ok(false); }
+        let Some([low, high]) = self.isolated_basis else {
+            return if contract.liquidation_fee_18.is_some() {
+                Err("Unknown: position has no reconciled isolated basis".into())
+            } else { Ok(false) };
+        };
+        let mark = self.official_mark_exact_atoms.filter(|&mark| mark > 0)
+            .ok_or("Unknown: liquidation requires an Official Mark")?;
+        let scale = 10_i128.pow(crate::facts::MARK_EXACT_SCALE.into());
+        let units = i128::from(self.inventory).abs().checked_mul(contract.units().lot.into())
+            .and_then(|q| q.checked_mul(contract.notional_multiplier().ok()?))
+            .ok_or("Unknown: liquidation quantity overflow")?;
+        let remainder = (mark % scale).checked_mul(units).ok_or("Unknown: fractional notional overflow")?;
+        let floor = (mark / scale).checked_mul(units).and_then(|v| v.checked_add(remainder / scale))
+            .ok_or("Unknown: liquidation notional overflow")?;
+        let ceil = floor.checked_add(i128::from(remainder % scale != 0)).ok_or("Unknown: liquidation rounding overflow")?;
+        let floor = if self.rounded_mark {
+            let below = mark.checked_sub(scale / 2).filter(|&v| v > 0)
+                .ok_or("Unknown: projected Mark has no positive floor")?;
+            (below / scale).checked_mul(units)
+                .and_then(|v| v.checked_add((below % scale).checked_mul(units)? / scale))
+                .ok_or("Unknown: projected Mark notional overflow")?
+        } else { floor };
+        let tier = contract.maintenance.iter().find(|tier| tier.floor <= floor && ceil < tier.cap)
+            .ok_or("Unknown: Mark interval crosses a maintenance tier")?;
+        let lower = crate::risk::maintenance(floor, &contract.maintenance)
+            .map_err(|e| format!("Unknown: {e}"))?;
+        let upper = crate::risk::maintenance(ceil, &contract.maintenance)
+            .map_err(|e| format!("Unknown: {e}"))?;
+        let (lo, hi) = if self.inventory > 0 { (floor, ceil) } else { (-ceil, -floor) };
+        let equity_lo = low.checked_add(lo).ok_or("Unknown: isolated equity overflow")?;
+        let equity_hi = high.checked_add(hi).ok_or("Unknown: isolated equity overflow")?;
+        if equity_lo > upper { return Ok(false); }
+        let rounded = floor.checked_mul(tier.rate_numerator).ok_or("Unknown: tier overflow")?
+            % tier.rate_denominator != 0;
+        if equity_hi <= lower - i128::from(rounded) { return Ok(true); }
+        Err("Unknown: isolated collateral straddles the liquidation trigger".into())
+    }
+
     pub(crate) fn settled(&self) -> bool {
         self.orders == [None; 2]
             && self.unreported == [None; 2]
@@ -512,7 +651,7 @@ impl State {
             | Change::LevelAdd { .. } | Change::LevelRemove { .. } | Change::OwnLevelSet { .. }
             | Change::OwnLevelAdd { .. } | Change::OwnLevelRemove { .. } => unreachable!(),
             Change::Reduction { .. } | Change::ReducePhase { .. } => unreachable!("handled by the reduction slot"),
-            Change::Send { command, .. } => {
+            Change::Send { mut command, .. } => {
                 let deferred = self.deferred[side]
                     .filter(|deferred| deferred.command.id == command.id);
                 if self.pending[side].is_some()
@@ -530,6 +669,21 @@ impl State {
                 }
                 if deferred.is_some() {
                     self.deferred[side] = None;
+                }
+                // Amend quantities include executions the sender has yet
+                // to see. Held intents already paid these fills at Serve.
+                if let Some(hidden) = &mut self.unreported[side]
+                    && hidden.view.key.id == command.key.id
+                    && matches!(command.kind, CommandKind::Amend { previous_generation }
+                        if previous_generation == hidden.view.key.generation)
+                    && let Some(requested) = &mut command.replacement
+                {
+                    if deferred.is_some() {
+                        hidden.netted[0] = std::mem::take(&mut hidden.netted[1]);
+                    } else {
+                        hidden.netted[0] = requested.lots.min(hidden.lots);
+                        requested.lots -= hidden.netted[0];
+                    }
                 }
                 self.pending[side] = Some(command);
                 self.sent_ns[side] = Some(time_support);
@@ -885,6 +1039,8 @@ pub(crate) mod tests {
             touch_lots: [None; 2],
             own_level: [None; 2],
             official_mark_exact_atoms: None,
+            rounded_mark: false,
+            isolated_basis: None,
             time: 0,
             orders: [Some(Order {
                 key: OrderKey { id: 1, generation: 1 },
@@ -936,6 +1092,7 @@ pub(crate) mod tests {
             maintenance: vec![crate::risk::Bracket {
                 floor: 0, cap: i128::MAX, rate_numerator: 0, rate_denominator: 1, cumulative: 0,
             }],
+            liquidation_fee_18: None,
             price_band: None,
             fee_schedule: Some(FeeSchedule {
                 venue: "venue".into(), instrument: "pair".into(), account: "account".into(),

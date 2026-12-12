@@ -331,6 +331,25 @@ impl StabilityWorkspace {
     /// Certify the stored matrix; `witness` holds the witness on acceptance.
     pub fn certify(&mut self, margin: f64, terms: usize) -> Result<f64> {
         let threshold = self.threshold(margin, terms)?;
+        // For a two-channel fit, (tI-B)^(-1) 1 is proportional to
+        // [t-d+b, t-a+c]. Check the actual witness with outward rounding.
+        // Reject only a proven nonpositive principal minor. Ambiguous
+        // rounding falls through to the original certificate search.
+        if let [a, b, c, d] = self.matrix[..] {
+            if a >= threshold || d >= threshold
+                || (b * c).next_down() >= ((threshold - a).next_up() * (threshold - d).next_up()).next_up()
+            {
+                return Err("common kernel stability not certified within budget".into());
+            }
+            let witness = [threshold - d + b, threshold - a + c];
+            if witness.iter().all(|&w| w.is_finite() && w > 0.0) {
+                self.witness.clear();
+                self.witness.extend(witness);
+                if let Ok(bound) = self.enclose() && bound < threshold {
+                    return Ok(bound);
+                }
+            }
+        }
         match self.sequential(threshold, terms) {
             Ok(bound) => Ok(bound),
             Err(reason) => self.binary(threshold, terms).map_err(|_| reason),

@@ -1,12 +1,10 @@
 //! Shared numerical primitives of the value layer: Fox–Glynn Poisson
-//! weights and tails (`PoissonTails`), the forward occupancy dual
-//! (`occupancy`), the improvement residual of §5.3, and the published
+//! weights and tails (`PoissonTails`) and the published
 //! per-node values a piece's physical cash moments are read into
 //! (`PieceValues`). The one production value solve is the coupled cash
 //! moment propagation of `reward_moments::uniformize_grid`.
 
-use super::inventory::{SolverWork, reserve_solver_items};
-use super::kernel::generator::{JointRows, RowStatus};
+use super::inventory::SolverWork;
 use crate::Result;
 
 pub(crate) mod reward_moments;
@@ -110,7 +108,8 @@ impl PoissonTail {
 /// truncated weights vanish, so with n = L − 1 − m:
 ///   S(m) = S(L − 1),  M1(m) = M1(L − 1) + n S(L − 1),
 ///   M2(m) = M2(L − 1) + 2n M1(L − 1) + n(n − 1) S(L − 1).
-/// Above R every tail is 0 and its error the right remainder at m = R.
+/// Above R the omitted tail contracts by at least the geometric
+/// majorant ratio per step, including the excess factorial moments.
 /// The error of a tail is its value times the normalization and rounding
 /// errors, plus the right remainder of that tail at m (D = R − m above),
 /// plus, below L − 1, the left mass (times (L − m) for M1 and (L − m)² for
@@ -317,7 +316,18 @@ impl TailTable {
         }
         if m >= self.right {
             let [s, m1, m2] = self.right_remainders(self.right);
-            return PoissonTail { survival: 0.0, survival_error: s, m1: 0.0, m1_error: m1, m2: 0.0, m2_error: m2 };
+            // p(k+d) <= p(k) r^d for k>R, d=m-R. A constant error
+            // beyond R can make a relative posterior tolerance unreachable.
+            let mut steps = m - self.right;
+            let mut ratio = self.right_ratio.next_up().min(1.0);
+            let mut factor = 1.0_f64;
+            while steps != 0 {
+                if steps & 1 != 0 { factor = (factor * ratio).next_up().min(1.0); }
+                ratio = (ratio * ratio).next_up().min(1.0);
+                steps >>= 1;
+            }
+            let bound = |tail: f64| if tail == 0.0 { 0.0 } else { (tail * factor).next_up() };
+            return PoissonTail { survival: 0.0, survival_error: bound(s), m1: 0.0, m1_error: bound(m1), m2: 0.0, m2_error: bound(m2) };
         }
         let (values, left_gap, extra) = if m >= self.first {
             (self.tails[(m - self.first) as usize], 0.0, 0.0)
@@ -397,171 +407,12 @@ pub(crate) fn action_difference_error(
     Ok((l1 * span_error / 2.0 + other) * (1.0 + 4.0 * EPS))
 }
 
-/// span over the available rows (0 when none).
-pub(crate) fn span_of(values: &[f64], available: &[bool]) -> f64 {
-    let (low, high) = values.iter().zip(available).filter(|(_, a)| **a)
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (v, _)| (low.min(*v), high.max(*v)));
-    if low <= high { high - low } else { 0.0 }
-}
-
-/// The smallest representable Λ > max departure whose rounded holding
-/// probability 1 − departure/Λ is positive on every row (§5.1).
-pub(super) fn minimal_safe_rate(departure: f64) -> Result<f64> {
-    let mut uniform = departure.next_up();
-    while uniform.is_finite() && 1.0 - departure / uniform <= 0.0 {
-        uniform = uniform.next_up();
-    }
-    if !uniform.is_finite() {
-        return Err("no finite uniformization rate with positive holding".into());
-    }
-    Ok(uniform)
-}
-
-/// The forward law of one frozen segment (the dual of the value
-/// propagation, same uniformization): from a nonnegative law μ₀ over the
-/// rows, the expected occupancy O = ∫₀ˢ μ₀e^{tL}dt = Σ_k Pr(N > k)/Λ · μ₀P^k
-/// (seconds per row) and the law at the end μ(s) = Σ_k Pr(N = k) μ₀P^k. A
-/// row that is not built keeps its mass (no transition is known from it).
-///
-/// Tails as in §5.1, on the law: with μ_k = μ₀P^k, ‖μ_{k+1} − μ_k‖₁ is
-/// non-increasing (P is an L1 contraction), so holding μ_{k+1} for every
-/// later term leaves an L1 occupancy error of at most
-/// M2(k+1)/(2Λ)·‖μ_{k+1} − μ_k‖₁ and a law error of at most
-/// M1(k+1)·‖μ_{k+1} − μ_k‖₁; dropping the rest leaves M1(k+1)/Λ·Σμ₀ and
-/// Pr(N > k)·Σμ₀. A tail is taken only when both its occupancy error is
-/// below ε·s·Σμ₀ and its law error below ε·Σμ₀ (the rounding of the
-/// sums). The work is charged to `work` (whose deadline and memory
-/// admission apply) and also counted against `limit`, the caller's cap:
-/// incomplete when either ends first, with the errors of the drop tail.
-#[derive(Clone, Debug)]
-pub(crate) struct Occupancy {
-    pub occupancy: Vec<f64>,
-    pub law: Vec<f64>,
-    /// Whether the tails met the rounding level within `limit`.
-    pub complete: bool,
-    /// L1 bounds of what is left out: occupancy (seconds × probability)
-    /// and law (probability), apart from any value error.
-    pub occupancy_error: f64,
-    pub law_error: f64,
-    /// Sparse work spent (counted against `limit`).
-    pub used: usize,
-}
-
-pub(crate) fn occupancy(
-    rows: &JointRows, initial: &[f64], seconds: f64, limit: usize, work: &mut dyn SolverWork,
-) -> Result<Occupancy> {
-    rows.validate()?;
-    let n = rows.len();
-    let total: f64 = initial.iter().sum();
-    if initial.len() != n || initial.iter().any(|mass| !(mass.is_finite() && *mass >= 0.0)) || !(seconds.is_finite() && seconds >= 0.0) {
-        return Err("invalid forward law".into());
-    }
-    let built = |i: usize| rows.status[i] == RowStatus::Built;
-    let diagonal = |i: usize| rows.diagonal[i];
-    let departure = (0..n).filter(|&i| built(i)).map(|i| -diagonal(i)).fold(0.0_f64, f64::max);
-    if departure == 0.0 || seconds == 0.0 || total == 0.0 {
-        return Ok(Occupancy {
-            occupancy: initial.iter().map(|mass| mass * seconds).collect(), law: initial.to_vec(), complete: true,
-            occupancy_error: 0.0, law_error: 0.0, used: 0,
-        });
-    }
-    let step = rows.column.len().saturating_add(n.saturating_mul(2));
-    reserve_solver_items::<f64>(work, n.saturating_mul(4))?;
-    let uniform = minimal_safe_rate(departure)?;
-    let x = uniform * seconds;
-    let tolerance = EPS * seconds * total;
-    let mut tails = PoissonTails::new(x)?;
-    let mut current = initial.to_vec();
-    current.resize(n, 0.0);
-    let mut next = vec![0.0; n];
-    let mut occupied = vec![0.0; n];
-    let mut law = vec![0.0; n];
-    let mut used = 0usize;
-    let mut k = 0u64;
-    let finish = |occupancy: Vec<f64>, law: Vec<f64>, complete, occupancy_error, law_error, used| {
-        Occupancy { occupancy, law, complete, occupancy_error, law_error, used }
-    };
-    loop {
-        let tail = tails.advance()?;
-        let (pmf, _) = tails.pmf(k);
-        for i in 0..n {
-            occupied[i] += tail.survival / uniform * current[i];
-            law[i] += pmf * current[i];
-        }
-        let left = (tail.survival + tail.survival_error) * total;
-        if left <= EPS * total {
-            return Ok(finish(occupied, law, true, tail.m1_upper() / uniform * total, left, used));
-        }
-        let refused = work.refusals();
-        let stop = used.saturating_add(step) > limit || match work.charge(step) {
-            Ok(()) => false,
-            Err(_) if work.refused_since(refused) => { work.recovered(); true },
-            Err(reason) => return Err(reason),
-        };
-        if stop {
-            return Ok(finish(occupied, law, false, tail.m1_upper() / uniform * total, left, used));
-        }
-        used += step;
-        for value in next.iter_mut() {
-            *value = 0.0;
-        }
-        for i in 0..n {
-            if !built(i) {
-                next[i] += current[i];
-                continue;
-            }
-            next[i] += (1.0 + diagonal(i) / uniform) * current[i];
-            for entry in rows.row_start[i]..rows.row_start[i + 1] {
-                next[rows.column[entry]] += rows.rate[entry] / uniform * current[i];
-            }
-        }
-        let change: f64 = next.iter().zip(&current).map(|(a, b)| (a - b).abs()).sum();
-        let ahead = tails.clone().advance()?;
-        let law_tolerance = EPS * total;
-        let drop = (ahead.m1_upper() / uniform * total, (tail.survival + tail.survival_error) * total);
-        let hold = (ahead.m2_upper() / (2.0 * uniform) * change, ahead.m1_upper() * change);
-        let fits = |(occupancy, law): (f64, f64)| occupancy <= tolerance && law <= law_tolerance;
-        if fits(hold) || fits(drop) {
-            let (scale, weight, error) = if fits(hold) && hold.0 + hold.1 < drop.0 + drop.1 {
-                (ahead.m1 / uniform, tail.survival, hold)
-            } else if fits(drop) {
-                (0.0, 0.0, drop)
-            } else {
-                (ahead.m1 / uniform, tail.survival, hold)
-            };
-            for i in 0..n {
-                occupied[i] += scale * next[i];
-                law[i] += weight * next[i];
-            }
-            return Ok(finish(occupied, law, true, error.0, error.1, used));
-        }
-        std::mem::swap(&mut current, &mut next);
-        k += 1;
-    }
-}
-
 #[cfg(test)]
 
 pub(super) mod tests {
     //! §8 numerical acceptance of the one propagation: independent analytic
     //! small chains or an independent RK4 integration of V' = b + LV.
     use super::*;
-    use crate::control::interval::Interval;
-
-    pub(crate) fn chain(n: usize, edges: &[(usize, usize, f64)], reward: &[f64]) -> JointRows {
-        let (mut row_start, mut column, mut rate) = (vec![0], Vec::new(), Vec::new());
-        for i in 0..n {
-            let mut out: Vec<(usize, f64)> = edges.iter().filter(|edge| edge.0 == i).map(|edge| (edge.1, edge.2)).collect();
-            out.sort_by_key(|edge| edge.0);
-            for (j, value) in out {
-                column.push(j);
-                rate.push(value);
-            }
-            row_start.push(column.len());
-        }
-        JointRows::from_csr(row_start, column, rate, reward.iter().map(|&value| Interval::point(value)).collect()).unwrap()
-    }
-
     /// Stable tails: against direct summation at a small mean, and without
     /// underflow at a huge mean (E[(N − x)₊] ≈ √(x/2π)).
     /// Fox–Glynn tails against direct summation of the exact law (each
@@ -603,6 +454,14 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn omitted_tail_keeps_contracting_after_the_table() {
+        let tails = PoissonTails::new(2.0).unwrap();
+        let right = tails.table.right;
+        assert!(tails.at(right + 1).survival_error < tails.at(right).survival_error);
+        assert!(tails.at(right + 100).survival_error < f64::EPSILON * (-2.0_f64).exp());
+    }
+
+    #[test]
     fn poisson_tails_are_stable_at_small_and_huge_means() {
         let x: f64 = 3.5;
         let mut pmf = vec![(-x).exp()];
@@ -639,38 +498,5 @@ pub(super) mod tests {
         assert!(p > 0.0 && p.is_finite());
     }
 
-    /// The forward dual: from row 0 of L = [−λ, λ; 0, 0], the occupancy is
-    /// ((1 − e^{−λs})/λ, s − (1 − e^{−λs})/λ) and the law at s is
-    /// (e^{−λs}, 1 − e^{−λs}).
-    #[test]
-    fn forward_occupancy_matches_its_closed_form() {
-        let (lambda, seconds) = (3.0, 2.0);
-        let rows = chain(2, &[(0, 1, lambda)], &[0.0, 0.0]);
-        let forward = occupancy(&rows, &[1.0, 0.0], seconds, usize::MAX, &mut usize::MAX.clone()).unwrap();
-        assert!(forward.complete);
-        let stay = (1.0 - (-lambda * seconds).exp()) / lambda;
-        assert!((forward.occupancy[0] - stay).abs() < 1e-12 && (forward.occupancy[1] - (seconds - stay)).abs() < 1e-12);
-        assert!((forward.law[0] - (-lambda * seconds).exp()).abs() < 1e-12);
-    }
-
-    /// The forward law's work cap: a 2-cycle swapping at 10⁴/s alternates
-    /// under the minimal Λ (‖μ_{k+1} − μ_k‖₁ does not shrink), so with a cap
-    /// far below Λs steps it reports incomplete within the cap instead of
-    /// spending the whole budget. A mixing chain completes by its hold tail
-    /// long before Λs steps, its occupancies summing to s.
-    #[test]
-    fn forward_occupancy_stops_at_its_cap() {
-        let rows = chain(2, &[(0, 1, 1e4), (1, 0, 1e4)], &[0.0, 0.0]);
-        let mut work = usize::MAX;
-        let forward = occupancy(&rows, &[1.0, 0.0], 10.0, 1000, &mut work).unwrap();
-        assert!(!forward.complete);
-        assert!(usize::MAX - work <= 1000);
-        // A mixing chain (three states, unequal rates) completes by its hold tail.
-        let rows = chain(3, &[(0, 1, 2.0), (1, 2, 3.0), (2, 0, 5.0), (0, 2, 1.0)], &[0.0; 3]);
-        let forward = occupancy(&rows, &[1.0, 0.0, 0.0], 1e4, usize::MAX, &mut usize::MAX.clone()).unwrap();
-        assert!(forward.complete);
-        let total: f64 = forward.occupancy.iter().sum();
-        assert!((total - 1e4).abs() <= 1e-6 * 1e4);
-    }
 
 }

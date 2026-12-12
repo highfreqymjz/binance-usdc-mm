@@ -317,6 +317,7 @@ impl ConditionExposureStatistics {
             return mm_core::control::model::ConditionalExposureEvidence::empty(parameters_sha256.into(), through);
         }
         mm_core::control::model::ConditionalExposureEvidence {
+            partition: None,
             parameters_sha256: parameters_sha256.into(),
             through,
             // Recomputed from the retained points: the published total is
@@ -5787,6 +5788,7 @@ impl ControlSolver {
                         current.statistics.condition_exposure.publication(
                             &candidate.parameters_sha256, exposure_through,
                         ));
+                    market.conditional_exposure.fit_partition(&market.parameters)?;
                     let residual_from_ns = if let Some(installed) = &state.model {
                         if market.shares_memory_basis(&installed.market) {
                             let formed_ns = state.model_since_ns

@@ -263,6 +263,7 @@ impl ConditionLeaves {
     }
 
     /// The published boxes of these leaves.
+    #[cfg(test)]
     pub(crate) fn partition(&self) -> ConditionPartition {
         let bound = |value: f64| value.is_finite().then_some(value);
         ConditionPartition { boxes: self.leaves.iter().map(|leaf| ConditionBox {
@@ -284,6 +285,7 @@ impl ConditionLeaves {
     /// leaf's balanced split comes before a small leaf's (a relative balance
     /// |below/total − ½| alone would put a balanced split of a tiny leaf
     /// first). (leaf, axis, threshold).
+    #[cfg(test)]
     pub(crate) fn quantile_splits(&self, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<(usize, usize, f64)>> {
         // Per (leaf, axis): its candidates (threshold, key), best first.
         let mut groups: Vec<Vec<(usize, usize, f64, f64)>> = Vec::new();
@@ -336,6 +338,7 @@ impl ConditionLeaves {
     /// the boxes, for a caller whose solve cuts the stays itself (each
     /// candidate is cut once, by the solve). The new boundary must lie
     /// strictly inside the leaf's box.
+    #[cfg(test)]
     pub(crate) fn split_partition(&self, leaf: usize, axis: usize, threshold: f64) -> Result<ConditionPartition> {
         let parent = self.leaves.get(leaf).ok_or("unknown condition leaf")?;
         if axis >= parent.lower.len() || !threshold.is_finite()
@@ -349,23 +352,6 @@ impl ConditionLeaves {
         upper.lower[axis] = Some(threshold);
         partition.boxes.push(upper);
         Ok(partition)
-    }
-
-    /// The same stays cut into another partition's boxes (test support: a
-    /// solve stand-in that refines without the evidence).
-    #[cfg(test)]
-    pub(crate) fn with_partition(&self, law: &Parameters, partition: &ConditionPartition, work: &mut dyn SolverWork) -> Result<Self> {
-        partition.validate(law.channels.len())?;
-        let mut leaves = Self {
-            leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
-                lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
-                upper: leaf.upper.iter().map(|bound| bound.unwrap_or(f64::INFINITY)).collect(),
-                points: Vec::new(),
-            }).collect(),
-            stays: self.stays.clone(),
-        };
-        leaves.segment(law, work)?;
-        Ok(leaves)
     }
 
     /// One coarse leaf covering every intensity.

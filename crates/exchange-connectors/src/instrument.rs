@@ -35,6 +35,14 @@ pub fn validate(binding: &Binding, raw: &Value) -> Result<Option<u64>> {
     let c = &binding.contract;
     let spec =
         crate::protocol::metadata::compile(raw, &c.identity.instrument, c.identity.rules_version)?;
+    let symbol = raw["symbols"].as_array().and_then(|symbols| symbols.iter().find(|row|
+        row["symbol"].as_str() == Some(c.identity.instrument.as_str())))
+        .ok_or("missing bound symbol")?;
+    let clearance = crate::wide_atoms(symbol["liquidationFee"].as_str()
+        .ok_or("missing Binance liquidationFee")?, 18)?;
+    if c.liquidation_fee_18 != Some(clearance) {
+        return Err("Binance liquidationFee differs from bound contract".into());
+    }
     if spec.status != "TRADING"
         || spec.margin_asset != c.identity.settlement_currency
         || mm_core::joint::controller::fingerprint(&spec.rules)?

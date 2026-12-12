@@ -115,10 +115,6 @@ pub struct Status {
     /// release (final design §5.0; #408 measurement): taken once per
     /// installed snapshot, by its identity.
     pub release_solve: Option<mm_core::control::SolveSummary>,
-    /// How the installed release weighed its reference proposals (#752):
-    /// bands, bands that fell back to the conditional point law, largest
-    /// occupancy error (seconds × probability). None: not computed.
-    pub release_proposal_weights: Option<mm_core::control::ProposalWeights>,
     /// Queue filter budget evaluations at which the memory bound the work
     /// of one event (states < work; work clamped to states, #828).
     pub queue_filter_states_binding: u64,
@@ -385,7 +381,6 @@ impl Lifecycle {
                 installation_history_refusals: 0,
                 timings: Timings::default(),
                 release_solve: None,
-                release_proposal_weights: None,
                 queue_filter_states_binding: 0,
                 queue_filter_ns_per_entry: None,
                 queue_filter_other_apply_p99_ns: None,
@@ -1080,7 +1075,6 @@ impl Lifecycle {
         if installed != self.reduction_of {
             let table = state.control.as_ref().and_then(|control| control.active_continuation().released.as_ref());
             self.status.release_solve = table.map(|table| table.solve_summary());
-            self.status.release_proposal_weights = table.and_then(|table| table.proposal_weights().copied());
             self.status.release_enclosure = table.map(|table| table.enclosure_sources()).unwrap_or_default();
             self.reduction_of = installed;
         }

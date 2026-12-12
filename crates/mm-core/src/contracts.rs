@@ -65,6 +65,10 @@ pub struct Contract {
     /// (`Contract::initial_margin_rate`), never configured separately.
     pub account_policy: AccountPolicy,
     pub maintenance: Vec<crate::risk::Bracket>,
+    /// Venue liquidation clearance rate in 10^-18 units. Never substitute
+    /// the commission schedule for a missing liquidation rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquidation_fee_18: Option<i128>,
     /// 版本化费率表，绑定产品/账户、来源、有效期与费用舍入。
     pub fee_schedule: Option<FeeSchedule>,
     /// The venue's price band around the official mark (Binance
@@ -93,6 +97,9 @@ impl Contract {
             return Err("invalid exact linear-contract/account rules".into());
         }
         self.account_policy.validate()?;
+        if self.liquidation_fee_18.is_some_and(|fee| !(0..=10_i128.pow(18)).contains(&fee)) {
+            return Err("invalid liquidation clearance rate".into());
+        }
         if let Some(rules) = &self.market_limits {
             rules.validate()?;
             if rules.symbol != self.limits.symbol

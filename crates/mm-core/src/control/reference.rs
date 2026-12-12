@@ -163,6 +163,28 @@ pub(crate) fn materialize(observed: &Observable, plan: &[RelativeCommand], tick_
     }).collect()
 }
 
+/// An ordinary reference reaction can retire or reprice an existing
+/// generation, never create another commitment. The live candidate
+/// domain is independent of this restriction.
+fn committed_reaction(observed: &Observable, plan: &[RelativeCommand]) -> bool {
+    let mut used = [false; 2];
+    plan.iter().all(|&command| {
+        let side = command.side();
+        if side >= 2 || std::mem::replace(&mut used[side], true)
+            || observed.in_flight[side].is_some() || observed.waiting[side].is_some()
+        {
+            return false;
+        }
+        let Some(order) = observed.orders[side] else { return false };
+        match command {
+            RelativeCommand::Post { .. } => false,
+            RelativeCommand::Cancel { .. } => true,
+            RelativeCommand::Amend { lots, .. } => lots > 0 && lots <= order.remaining
+                && lots <= observed.own_remaining[side].unwrap_or(order.remaining),
+        }
+    })
+}
+
 /// π: decisions by observation; Keep where none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ReferencePolicy {
@@ -171,12 +193,19 @@ pub(crate) struct ReferencePolicy {
 }
 
 impl ReactivePolicy for ReferencePolicy {
+    fn finite_commitment(&self) -> bool { true }
+
+    fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
+        super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
+    }
 
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         if self.decisions.is_empty() || observed.economic_bbo_atoms.is_none() {
             return Ok(Vec::new());
         }
         match self.decisions.get(&DecisionKey::of(observed, self.tick_atoms)?) {
+            Some(plan) if !committed_reaction(observed, plan) =>
+                Err("Unknown: reference reaction exceeds current order commitments".into()),
             Some(plan) => materialize(observed, plan, self.tick_atoms),
             None => Ok(Vec::new()),
         }
@@ -197,11 +226,7 @@ pub(crate) struct Domain<'a> {
     /// (`depth_at_cut`); for a model reaction, every distance the law
     /// supports (`depth_in_model`). The source says which.
     pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)>,
-    /// The legal sizes of the reference policy's commands
-    /// (`for_each_candidate`): the venue rule of the release
-    /// (`release::VenueSizes`), so reference reactions and live decisions
-    /// share one legal domain; `LotGrid` only in tests.
-    pub sizes: &'a dyn SizeRule,
+
 }
 
 impl std::fmt::Debug for Domain<'_> {
@@ -228,6 +253,7 @@ pub(crate) enum DepthSource {
     /// decision may still quote on the covered book while a model reaction
     /// never does: a deliberate, conservative difference (no level law is
     /// made up for the reaction; the live level is the book's).
+    #[cfg(test)]
     Model,
 }
 
@@ -252,6 +278,7 @@ impl<'a> Domain<'a> {
     /// untracked_level` itself: exposure, and lots that leave where lots
     /// join); the level a reaction's order joins there is that law at its
     /// effect, never a level the state does not hold. None without the law.
+    #[cfg(test)]
     pub(crate) fn depth_in_model(
         queue: Option<&'a super::model::QueueRemovalLaw>,
     ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)> {
@@ -536,6 +563,7 @@ impl CandidateDomain {
 
     /// Every joint plan streamed to `visit` without forming the product,
     /// in the search priority of `for_each_from` with no prior plan.
+    #[cfg(test)]
     pub(crate) fn for_each(
         &self, work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
@@ -582,6 +610,7 @@ impl CandidateDomain {
     /// of crossing pairs is charged one unit of `work`, so
     /// the search ends where the resources do (the error of the charge,
     /// with every plan visited before it valid).
+    #[cfg(test)]
     pub(crate) fn for_each_from(
         &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
@@ -683,16 +712,6 @@ impl CandidateDomain {
     }
 }
 
-/// Every legal joint relative plan at an observation under the domain's
-/// size rule (`CandidateDomain::for_each`, `Domain::sizes`: the venue's,
-/// `release::VenueSizes`): the enumeration of a model reaction.
-pub(crate) fn for_each_candidate(
-    observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, work: &mut dyn SolverWork,
-    visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
-) -> Result<()> {
-    CandidateDomain::of(observed, domain, tick_atoms, domain.sizes, work)?.for_each(work, visit)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,7 +747,7 @@ mod tests {
             domain.sides[side].levels.iter().map(|level| level.improve_ticks).filter(|&inside| inside < 0).collect()
         };
         let domain = Domain {
-            quote_sides: [true, true], maximum_inventory_lots: 1, depth: Domain::depth_in_model(Some(&queue)), sizes: &LotGrid,
+            quote_sides: [true, true], maximum_inventory_lots: 1, depth: Domain::depth_in_model(Some(&queue)),
         };
         let candidates = CandidateDomain::of(&observed, &domain, 1, &LotGrid, work).unwrap();
         assert_eq!(deep(&candidates, 0), vec![-1]);

@@ -263,6 +263,8 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         touch_lots,
         own_level: [None; 2],
         official_mark_exact_atoms: Some(cut.official_mark.exact_atoms()?),
+        rounded_mark: false,
+        isolated_basis: cut.isolated_basis,
         time: cut.now_ns,
         orders,
         pending,
@@ -333,6 +335,12 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
             });
         }
         _ => return Err("Unknown: the cut holds more than one protective reduction".into()),
+    }
+    if initial.inventory != cut.inventory_lots && initial.inventory != 0 {
+        return Err("Unknown: an unbooked reduction requires an updated collateral cut".into());
+    }
+    if initial.inventory == 0 && initial.isolated_basis.is_some() {
+        initial.isolated_basis = Some([0; 2]);
     }
     track_own_levels(cut, &mut initial)?;
     Ok((initial, queue_orders))
@@ -482,14 +490,12 @@ impl CommandPhases<'_> {
     }
 }
 
-/// One branch of a staged plan: its physical post-submission state, the
-/// reconciled wealth enclosure it holds (the cut's plus the cash its
-/// immediate answers booked; None without reconciled wealth), and its
-/// probability.
+/// Physical successor, common reconciled cut wealth and conditional cash.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Branch {
     pub state: ModelState,
     pub wealth: Option<Interval>,
+    pub cash: Interval,
     pub mass: f64,
 }
 
@@ -778,23 +784,8 @@ impl StageCut {
             return Err("staged state law has no mass".into());
         }
         let mut states = Vec::with_capacity(merged.len());
-        if let Some(opening) = cut.economic_wealth {
-            // j_a in log units: Σ p ln((w + cash)/w) of the booked cash; the
-            // continuation is read at each branch's own wealth w + cash.
-            immediate = ValueVector::zero();
-            for ((state, _), (cash, mass)) in merged {
-                let probability = mass / total;
-                let wealth = super::reward::positive_wealth(opening.add(cash)?)?;
-                if cash != Interval::point(0.0) {
-                    let growth = wealth.ln_positive()?.sub(opening.ln_positive()?)?;
-                    immediate.profit = immediate.profit.add(growth.scale(probability)?)?;
-                }
-                states.push(Branch { state, wealth: Some(wealth), mass: probability });
-            }
-        } else {
-            for ((state, _), (_, mass)) in merged {
-                states.push(Branch { state, wealth: None, mass: mass / total });
-            }
+        for ((state, _), (cash, mass)) in merged {
+            states.push(Branch { state, wealth: cut.economic_wealth, cash, mass: mass / total });
         }
         Ok(Staged { states, immediate, error: self.probability_tv })
     }

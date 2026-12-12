@@ -454,7 +454,8 @@ pub(crate) trait EventLaw {
     /// (`reward_moments::BoundaryCertificate`). None: the state has no
     /// certified continuation, and every row reaching it stays Unknown.
     fn boundary_certificate(
-        &self, _state: &ModelState, _horizon: Interval, _work: &mut dyn SolverWork,
+        &self, _state: &ModelState, _horizon: Interval,
+        _release: &crate::control::publication::ReleaseInputs<'_>, _work: &mut dyn SolverWork,
     ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
         Ok(None)
     }
@@ -472,6 +473,8 @@ pub(crate) struct FillTilt {
 /// intents it sends from the observable belief alone.
 pub(crate) trait ReactivePolicy {
     fn react(&self, observed: &Observable) -> Result<Vec<Change>>;
+
+    fn finite_commitment(&self) -> bool { false }
 
     fn wealth_is_final(&self, _state: &State) -> bool {
         false
@@ -939,6 +942,7 @@ struct Successor {
 #[derive(Clone)]
 struct PhysicalSuccessor {
     state: PhysicalState,
+    pure_repricing: bool,
     reward: ValueVector,
     x_increment: f64,
     reaction_capital: Option<Result<ReactionCapital>>,
@@ -978,20 +982,44 @@ fn physical_successor(
             Change::OfficialMark { exact_atoms } => {
                 crate::control::reward::AccountingMark::from_exact_atoms(exact_atoms)?;
                 next.official_mark_exact_atoms = Some(exact_atoms);
+                next.rounded_mark = true;
             }
             Change::Reduction { side, filled_lots, cost_ticks, .. } => {
                 // Priced against X before the position moves.
                 let x = price(next)?;
+                let prior = next.inventory;
                 next.apply_change([0; 2], change)?;
                 let (_, net_cash) = economics.pricing.taker_reduction(x, side, filled_lots, cost_ticks)?;
+                if next.isolated_basis.is_some() && filled_lots > 0 {
+                    // A reduce-only execution cannot open a new lot. Its
+                    // fee is bounded at the largest execution notional.
+                    let contract = economics.pricing.contract;
+                    let quantity = economics.pricing.quantity_atoms(filled_lots)?;
+                    let fee = if next.inventory == 0 { 0 } else {
+                        if contract.limits.max_price <= 0 {
+                            return Err("Unknown: partial reduction lacks an execution price bound".into());
+                        }
+                        contract.execution_fee_reserve(contract.limits.max_price, quantity, true, economics.segment_ns)?
+                    };
+                    next.collateral_fill(contract, prior, 0, Interval::from_integer(fee)
+                        .div_positive(Interval::from_integer(10_i128.pow(contract.money_decimals.into())))?)?;
+                }
                 cash = cash.add(net_cash)?;
             }
             change => {
                 if matches!(change, Change::Send { .. }) {
                     reward.resources[REQUESTS] = reward.resources[REQUESTS].add(Interval::point(1.0))?;
                 }
+                let prior = next.inventory;
                 if let Some(fill) = next.apply_change([0; 2], change)? {
                     let (_, net_cash) = economics.pricing.maker_execution(price(next)?, fill)?;
+                    if next.isolated_basis.is_some() {
+                        let contract = economics.pricing.contract;
+                        let limit = fill.price_ticks.checked_mul(contract.units().tick).ok_or("fill price overflow")?;
+                        let fee = economics.pricing.maker_fee.split_lot(fill.price_ticks)
+                            .ok_or("Unknown: isolated fill fee unavailable")?.mul(Interval::from_integer(fill.lots.into()))?;
+                        next.collateral_fill(contract, prior, limit, fee)?;
+                    }
                     cash = cash.add(net_cash)?;
                     if let (Some(counting), Some(counts)) = (counting, counted.as_mut())
                         && !frozen
@@ -1011,7 +1039,7 @@ fn physical_successor(
     let phase = mark.phase.unwrap_or(from.phase);
     next.market = mark.condition;
     let mut opens_order = false;
-    if mark.observed {
+    if mark.observed && !next.liquidation(economics.pricing.contract)? {
         Observable::observe(&from.core, &mut next, economics.tick_atoms);
         let view = Observable::of(&ModelState::normalized(next, phase, None));
         for change in policy.react(&view)? {
@@ -1021,6 +1049,17 @@ fn physical_successor(
             opens_order |= matches!(change, Change::Send { command, .. }
                 if matches!(command.kind, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }));
             apply(&mut next, change, &mut reward, &mut counted)?;
+        }
+    }
+    if policy.finite_commitment() {
+        let before = from.core.committed_lots()?;
+        let after = next.committed_lots()?;
+        for side in 0..2 {
+            let filled = next.fills[side].checked_sub(from.core.fills[side])
+                .ok_or("joint event lost execution counts")?;
+            if after[side].checked_add(filled).is_none_or(|used| used > before[side]) {
+                return Err("Unknown: reference transition increases committed exposure".into());
+            }
         }
     }
     // Price the combined event once from self-financing cash and the
@@ -1055,9 +1094,11 @@ fn physical_successor(
     let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
     let reaction_capital = opens_order
         .then(|| reaction_capital(&state.core, economics));
-    Ok(PhysicalSuccessor { state, reward, x_increment, reaction_capital })
+    let pure_repricing = cash == Interval::point(0.0) && from.core.inventory == next.inventory;
+    Ok(PhysicalSuccessor { state, reward, x_increment, reaction_capital, pure_repricing })
 }
 
+#[cfg(test)]
 fn apply_mark(
     from: &ModelState,
     mark: &JointMark,
@@ -1073,7 +1114,7 @@ fn value_successor(
     from: &ModelState,
     // The reaction's capital is certified against the decision's own
     // wealth by the published whole-path floor (`required_start_wealth`).
-    PhysicalSuccessor { state: physical, reward, x_increment, reaction_capital: _ }: PhysicalSuccessor,
+    PhysicalSuccessor { state: physical, reward, x_increment, .. }: PhysicalSuccessor,
 ) -> Result<Successor> {
     let state = ModelState { core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
     Ok(Successor { state, reward, x_increment })
@@ -1095,6 +1136,7 @@ fn reaction_capital(state: &State, economics: &RowEconomics<'_>) -> Result<React
 /// The successor of one mark under a reaction policy and its reward, as
 /// the rows apply it (no counting extension): what a policy improvement
 /// scores per candidate reaction.
+#[cfg(test)]
 pub(crate) fn mark_successor(
     from: &ModelState, mark: &JointMark, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
 ) -> Result<(ModelState, ValueVector)> {
@@ -1178,6 +1220,16 @@ fn node_row(
     if counting.is_none() && retain_rewards && policy.wealth_is_final(&state.core) {
         return Ok(row);
     }
+    if state.core.liquidation(economics.pricing.contract)? {
+        if !retain_rewards {
+            return Err("Unknown: liquidation stops the ordinary fill law".into());
+        }
+        // First entry into liquidation is an exit from the ordinary law.
+        // Its incoming rate and cash stay on the predecessor. The venue
+        // settlement certificate is evaluated by boundary_certificates.
+        row.truncated = true;
+        return Ok(row);
+    }
     // The law reads the physical state alone (the Funding cursor moves
     // only at calendar boundaries): one prediction serves every cursor.
     let physical = PhysicalState::of(state);
@@ -1257,6 +1309,7 @@ fn node_row(
             } else {
                 None
             };
+            let pure_repricing = physical.pure_repricing;
             let mut successor = value_successor(state, physical)?;
             successor.reward.validate()?;
             let scored = successor.reward.profit;
@@ -1298,8 +1351,21 @@ fn node_row(
                     // One aggregate per successor, entry and node counted.
                     work.reserve_memory(std::mem::size_of::<(usize, RewardEdge)>().saturating_mul(2))?;
                 }
-                row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target))
-                    .absorb(flux, successor.reward.profit, required_wealth_after)?;
+                let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
+                if !pure_repricing || actual_target.core.inventory != successor.state.core.inventory
+                    || actual_target.core.economic_bbo_atoms != successor.state.core.economic_bbo_atoms
+                {
+                    edge.inventory_potential = None;
+                } else if edge.rate == 0.0 {
+                    edge.inventory_potential = if state.core.inventory == 0 {
+                        Some(Interval::point(0.0))
+                    } else {
+                        price(&state.core)?.map(|x| x.inventory_value(
+                            economics.pricing.contract, economics.pricing.quantity_atoms(state.core.inventory)?,
+                        )).transpose()?
+                    };
+                }
+                edge.absorb(flux, successor.reward.profit, required_wealth_after)?;
             }
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
@@ -1344,7 +1410,7 @@ pub(crate) fn build_rows(
     counting: Option<Counting>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    build_rows_inner(representatives, law, policy, economics, counting, false, work)
+    build_rows_inner(representatives, law, policy, economics, counting, None, work)
 }
 
 /// Build cash moments from the same marked production law on physical rows.
@@ -1355,9 +1421,10 @@ pub(crate) fn build_reward_rows(
     law: &dyn EventLaw,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
+    horizon_ns: u64,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    build_rows_inner(representatives, law, policy, economics, None, true, work)
+    build_rows_inner(representatives, law, policy, economics, None, Some(horizon_ns), work)
 }
 
 fn build_rows_inner(
@@ -1366,9 +1433,11 @@ fn build_rows_inner(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-    retain_rewards: bool,
+    reward_horizon_ns: Option<u64>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
+    let retain_rewards = reward_horizon_ns.is_some();
+    let horizon = reward_horizon_ns.unwrap_or_default() as f64 / 1e9;
     if representatives.nodes.iter().all(|node| node.exposure == 0.0) {
         return Err("generator build needs conditional exposure points".into());
     }
@@ -1404,9 +1473,50 @@ fn build_rows_inner(
             Err(error) => return Err(error),
         }
     }
+    // Work for the reverse graph, SCC bounds, sparse propagation and
+    // publication must still fit after each expansion. Measure the cost
+    // of the actual rows here, not a machine-specific state limit.
+    let started = std::time::Instant::now();
+    let initial_work = work.remaining();
+    let mut fastest = 0.0_f64;
+    let mut edges = 0usize;
     let mut next = 0;
+    let mut priority = std::collections::BTreeSet::new();
+    let mut reach: Vec<(f64, f64)> = Vec::new();
+    if retain_rewards {
+        reserve_solver_items::<(f64, f64)>(work, seeds)?;
+        reach.extend(representatives.nodes.iter().map(|node| (node.exposure, 0.0)));
+    }
     while next < representatives.nodes.len() {
-        let index = order.get(next).copied().unwrap_or(next);
+        if retain_rewards && next > 0 {
+            let size = representatives.nodes.len();
+            let sparse = size.saturating_add(edges);
+            let certification = sparse.saturating_mul(2).saturating_mul(2);
+            // One sparse advance and at least one dense accumulation
+            // per Poisson step. The actual tail proof and memory
+            // reservations remain mandatory after this cost estimate.
+            let steps = (fastest * horizon).ceil() as usize;
+            let propagation = sparse.saturating_add(size).saturating_mul(steps.max(1));
+            let publication = size.saturating_mul(2);
+            let finish = certification.saturating_add(propagation).saturating_add(publication);
+            let spent = initial_work.saturating_sub(work.remaining());
+            let next_row = spent.div_ceil(next).max(1);
+            let required = finish.saturating_add(next_row);
+            if work.remaining() <= required || work.time_left().is_some_and(|left| {
+                let elapsed = started.elapsed().as_nanos();
+                let projected = elapsed.saturating_mul(required as u128) / spent.max(1) as u128;
+                // Leave another pass for the switched disposal graph.
+                left.as_nanos() <= projected.saturating_add(elapsed.saturating_mul(size as u128) / next as u128)
+            }) {
+                break;
+            }
+        }
+        let index = if let Some(&seed) = order.get(next) {
+            seed
+        } else if retain_rewards {
+            let Some((_, std::cmp::Reverse(index))) = priority.pop_last() else { break };
+            index
+        } else { next };
         let refused = work.refusals();
         let state = representatives.nodes[index].state;
         let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut scratch, &mut final_slot, retain_rewards) {
@@ -1418,7 +1528,35 @@ fn build_rows_inner(
             Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
             Err(error) => return Err(error),
         };
-        let truncated = row.as_ref().is_ok_and(|row| row.truncated);
+        let truncated = row.as_ref().is_ok_and(|row| row.truncated)
+            && !state.core.liquidation(economics.pricing.contract)?;
+        if retain_rewards {
+            let added = representatives.nodes.len() - reach.len();
+            if added > 0 {
+                reserve_solver_items::<((f64, f64), (u64, usize), std::result::Result<NodeRow, RowStatus>)>(work, added)?;
+                reach.resize(representatives.nodes.len(), (0.0, 0.0));
+                built.resize_with(reach.len(), || Err(RowStatus::Unbuilt));
+            }
+            let mass = reach[index].0;
+            reach[index].0 = -1.0;
+            if let Ok(source) = &row {
+                edges = edges.saturating_add(source.reward_marks.len());
+                fastest = fastest.max(source.reward_marks.values().map(|edge| edge.rate).sum());
+                let total: f64 = source.entries.values().map(|entry| entry.0).sum();
+                let arrival = -(-total * horizon).exp_m1();
+                for (&target, &(rate, _)) in &source.entries {
+                    if target < seeds || reach[target].0 < 0.0 || !(total > 0.0) { continue; }
+                    let (weight, error) = &mut reach[target];
+                    let key = |mass: f64, width: f64| ((mass * (1.0 + width)).to_bits(), std::cmp::Reverse(target));
+                    priority.remove(&key(*weight, *error));
+                    *weight += mass * arrival * (rate / total);
+                    if let Some(mark) = source.reward_marks.get(&target) {
+                        *error = error.max(mark.support.width());
+                    }
+                    priority.insert(key(*weight, *error));
+                }
+            }
+        }
         if index < built.len() {
             built[index] = row;
         } else {
@@ -1571,6 +1709,24 @@ fn build_rows_inner(
 }
 
 impl JointRows {
+    /// Extend an earlier band's CSR on the common set without restarting
+    /// expansion. Appended states carry their own first-exit obligation.
+    pub(crate) fn extend_frontier(&mut self, count: usize, work: &mut dyn SolverWork) -> Result<()> {
+        use crate::control::value::reward_moments::RewardRow;
+        let more = count.checked_sub(self.len()).ok_or("shrinking reward projection")?;
+        reserve_solver_items::<(RewardRow, usize, f64, Interval, ValueVector, RowStatus, Option<Interval>)>(work, more)?;
+        let rewards = self.reward_rows.as_mut().ok_or("missing monetary projection")?;
+        for _ in 0..more {
+            self.row_start.push(self.column.len());
+            self.diagonal.push(0.0);
+            self.reward.push(Interval::point(0.0));
+            self.components.push(ValueVector::zero());
+            self.status.push(RowStatus::Unbuilt);
+            self.boundary_value.push(None);
+            rewards.push(RewardRow { flow: Interval::point(0.0), marks: Vec::new() });
+        }
+        self.validate()
+    }
     /// The marked monetary rows of every row. A row that is not Built has
     /// no marks: consumers give it its ETFSP boundary terminal or None
     /// (`certified`), never a zero continuation.
@@ -1894,6 +2050,8 @@ pub(crate) mod tests {
             touch_lots: [None; 2],
             own_level: [None; 2],
             official_mark_exact_atoms: Some(mark.exact_atoms().unwrap()),
+            rounded_mark: false,
+            isolated_basis: None,
             time: 0,
             orders: [None; 2],
             pending: [None; 2],
@@ -1985,6 +2143,81 @@ pub(crate) mod tests {
             tick_atoms: 1,
             segment_ns: 1_000_000,
         }
+    }
+
+    /// Two committed one-lot orders, independent prints at 1/s, one
+    /// second. No refill. Cancel leftovers at the cut and cross one tick
+    /// from mid to flatten any inventory, paying the taker fee as well.
+    #[test]
+    fn finite_commitment_preserves_a_profitable_round_trip() {
+        let growth = full_cut_growth(3, 1.0, 0);
+        let p = 1.0 - (-1.0_f64).exp();
+        let worst = p*p * (1.79_f64 / 10_000.0).ln_1p()
+            + 2.0*p*(1.0-p) * (-0.22_f64 / 10_000.0).ln_1p();
+        assert!(worst > 0.0 && growth.lower > 0.0 && growth.upper >= worst);
+    }
+
+    #[test]
+    fn small_domain_full_cut_ranking() {
+        // Full-cut uniformization at bae226995809bd611571121720a93e4278711147.
+        // Mask bits are bid/ask. Instant cancel and touch liquidation at T.
+        for (seconds, q, ranking, bounds) in [
+            (1.0, 0, [3,0,1,2], [6.175071293793069e-5,0.0,-1.2642537602805275e-5,-1.3906918105258541e-5]),
+            (0.125, 1, [3,2,1,0], [3.1196086012659564e-5,2.3383351407864277e-5,9.165871225084044e-6,0.0]),
+            (0.125, -1, [3,1,2,0], [3.0403378214098522e-5,2.261826007569025e-5,8.165759596930942e-6,0.0]),
+        ] {
+            let keep = full_cut_growth(0, seconds, q);
+            let mut scores = vec![(0, Interval::point(0.0))];
+            for mask in 1..=3 {
+                let value = full_cut_growth(mask, seconds, q);
+                scores.push((mask, value.sub(keep).unwrap()));
+            }
+            scores.sort_by(|a,b| b.1.lower.total_cmp(&a.1.lower));
+            for ((mask, score), (expected, bound)) in scores.into_iter().zip(ranking.into_iter().zip(bounds)) {
+                assert_eq!(mask, expected);
+                assert!((score.lower - bound).abs() <= score.upper - score.lower);
+            }
+        }
+    }
+
+    fn full_cut_growth(mask: u8, seconds: f64, inventory: i64) -> Interval {
+        use crate::control::value::reward_moments::{RewardMoments, uniformize, cash_support, CashSupport};
+        let contract = joint_fill::tests::test_contract();
+        let mut economics = economics(&contract);
+        economics.pricing.taker_fee = Some(crate::control::reward::MakerFee::taker(&contract, 1_000_000).unwrap());
+        let policy = crate::control::reference::ReferencePolicy { tick_atoms: 1, ..Default::default() };
+        let mut point = base();
+        point.core.economic_bbo_atoms = Some([100, 102]);
+        point.core.inventory = inventory;
+        point.core.orders = [(mask & 1 != 0).then(|| order(1, 100, 1)),
+            (mask & 2 != 0).then(|| order(2, 102, 1))];
+        let law = Law(Box::new(|state| Ok(state.core.orders.iter().enumerate()
+            .filter_map(|(side, order)| order.map(|order| PredictedEvent {
+                rate: 1.0, marks: vec![mark(1.0, execution(side, order.price_ticks, 1).to_vec(), true)],
+            })).collect())));
+        let mut work = usize::MAX;
+        let mut states = Representatives::default();
+        let start = states.add_exposure(point, 1.0, &mut work).unwrap();
+        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, &mut work).unwrap();
+        let mut terminal = Vec::new();
+        let mut support = Vec::new();
+        for node in &states.nodes {
+            let q = node.state.core.inventory;
+            let exit = if q == 0 { Interval::point(0.0) } else {
+                economics.pricing.taker_reduction(price(&node.state.core).unwrap(),
+                    usize::from(q > 0), q.unsigned_abs(), Interval::point(1.0)).unwrap().0
+            };
+            terminal.push(Some(RewardMoments::deterministic(exit).unwrap()));
+            support.push(Some(CashSupport::two_sided(exit).unwrap()));
+        }
+        let tolerance = RewardMoments { mean: Interval::point(1e-10), second: Interval::point(1e-10) };
+        let (moments, _) = uniformize(&rows, &terminal, Interval::point(seconds), tolerance,
+            Default::default(), &mut work).unwrap();
+        let cash = cash_support(&rows, &support, seconds, &mut work).unwrap()[start].unwrap();
+        let wealth = Interval::point(10_000.0);
+        let range = cash.interval().unwrap().div_positive(wealth).unwrap();
+        let (growth, _) = moments[start].unwrap().log_growth(wealth, range.lower, Some(range.upper)).unwrap();
+        growth
     }
 
     pub(crate) fn successor_mass(rows: &JointRows, from: usize, to: usize) -> f64 {
@@ -2449,6 +2682,24 @@ pub(crate) mod tests {
     /// physically at once, but the Trader learns it only from the report:
     /// until then its view is unchanged (the requested size it sent, the
     /// position before), and after the report it sees the netted size.
+    #[test]
+    fn an_amend_sent_after_a_hidden_fill_cannot_reopen_the_filled_lot() {
+        let mut state = base();
+        let key = OrderKey { id: 1, generation: 1 };
+        state.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 3 });
+        state.core.apply_change([0; 2], Change::Serve { side: 0, price_ticks: 100, lots: 1 }).unwrap();
+        let command = joint_fill::PendingCommand {
+            id: 7, kind: joint_fill::CommandKind::Amend { previous_generation: 1 },
+            key: OrderKey { generation: 2, ..key },
+            replacement: Some(joint_fill::RequestedOrder { price_ticks: 99, lots: 3 }),
+        };
+        state.core.apply_change([0; 2], Change::Send { side: 0, command }).unwrap();
+        assert_eq!(state.core.committed_lots().unwrap()[0], 2);
+        assert_eq!(Observable::of(&state).in_flight[0].unwrap().replacement.unwrap().lots, 3);
+        state.core.apply_change([0; 2], Change::Report { side: 0 }).unwrap();
+        assert_eq!(Observable::of(&state).in_flight[0].unwrap().replacement.unwrap().lots, 2);
+    }
+
     #[test]
     fn a_fill_under_an_amend_in_flight_is_unseen_until_its_report() {
         let mut state = base();

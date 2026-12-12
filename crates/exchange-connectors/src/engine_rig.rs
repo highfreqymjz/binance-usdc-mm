@@ -57,6 +57,7 @@ pub(crate) fn config_with(mandate: mm_core::risk::RiskMandate) -> RigResult<Conf
                 "reduce_only_limit": true, "reduce_only_market": false
             },
             "account_policy": { "leverage": 1, "margin_mode": "isolated", "position_mode": "one_way", "auto_add_margin": false },
+            "liquidation_fee_18": 10_000_000_000_000_000_i64,
             "maintenance": [{ "floor": 0, "cap": 1_000_000_000, "rate_numerator": 0, "rate_denominator": 1, "cumulative": 0 }],
             "fee_schedule": {
                 "venue": "binance", "instrument": SYMBOL, "account": "rig", "source": "test",
@@ -235,9 +236,14 @@ impl Rig {
     ) -> RigResult<u64> {
         let state = self.engine.state();
         let valid_until_ns = observed_ns.checked_add(valid_ns).ok_or("account validity overflow")?;
+        let flat = state.ledger.position == 0 && position_equity.is_none();
+        let isolated_account = flat.then_some(mm_core::engine::IsolatedAccountCut {
+            wallet: [0; 2], unrealized: [0; 2], other_equity: [equity; 2], position_mark: [mark_price; 2],
+        });
         let health = mm_core::engine::AccountHealth {
-            observed_ns, valid_until_ns, mark_price, equity, free_margin, position_equity,
-            isolated_account: None,
+            observed_ns, valid_until_ns, mark_price, equity, free_margin,
+            position_equity: if flat { Some(0) } else { position_equity },
+            isolated_account,
             reconciled_position: state.ledger.position,
             facts_version: state.health.as_ref().map_or(1, |health| health.facts_version + 1),
             public_valid_until_ns: valid_until_ns,

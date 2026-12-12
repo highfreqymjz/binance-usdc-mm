@@ -465,6 +465,12 @@ pub struct MakerFee {
 }
 
 impl MakerFee {
+    pub(crate) fn absolute_fee_per_atom(self, maximum_price: i64, notional: Interval) -> Result<Interval> {
+        let official = self.official_execution(maximum_price, 1).ok_or("Unknown: uncovered execution fee")?;
+        let residual = self.fee_residual_rate;
+        Interval::point(official.lower.abs().max(official.upper.abs()))
+            .add(notional.scale(residual.lower.abs().max(residual.upper.abs()))?)
+    }
     /// The fee law of the account's schedule usable at `now_ns`.
     pub fn new(contract: &crate::contracts::Contract, now_ns: u64) -> Result<Self> {
         let fees = contract.fee_schedule.as_ref()
