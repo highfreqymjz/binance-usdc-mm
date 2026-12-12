@@ -575,6 +575,7 @@ impl ReleasedTable {
         super::reference::ReferencePolicy {
             tick_atoms: self.tick_atoms,
             decisions: self.reference.iter().cloned().collect(),
+            absorption: None,
         }
     }
 
@@ -1901,6 +1902,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     }
     let mut reference = inputs.reference.clone();
     reference.tick_atoms = tick;
+    reference.absorption = Some(super::reference::AbsorptionLegality::of(inputs.contract));
     let mut rows = band_rows(inputs, &mut representatives, &[&reference], work)?;
     let band = Band {
         start_ns: inputs.now_ns, end_ns: inputs.bridge_ns, policy: reference,
