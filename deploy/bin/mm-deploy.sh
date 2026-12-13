@@ -71,7 +71,12 @@ handback_verify() {
 import json, sys
 report = json.load(sys.stdin)
 head = report["head_sequence"]
-if type(head) is not int or head <= 0 or report.get("gap") or report.get("torn_tail"):
+# "gap" is retention: segments before first_retained_segment were pruned
+# behind a checkpoint. The chain is complete when a checkpoint verifies.
+checkpoints = report.get("checkpoints") or []
+retained = not report.get("gap") or any(isinstance(result, dict) and "Ok" in result
+                                        for _, result in checkpoints)
+if type(head) is not int or head <= 0 or report.get("torn_tail") or not retained:
     sys.exit("ledger is not a complete verified chain")
 print(head)'
 }
