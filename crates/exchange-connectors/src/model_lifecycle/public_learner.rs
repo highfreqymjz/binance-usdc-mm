@@ -9,7 +9,7 @@
 //! fitted rates). The prospective log-likelihood ratio of the two decides
 //! by its sign alone (final closeout §6, Gneiting–Raftery): while the
 //! reduction scores better the reduction is published in place of the
-//! fitted law and the observations held by then are fitted again; once the
+//! fitted law, while the recursive trainer keeps scoring and updating; once the
 //! fitted law scores better the comparison ends and the window is released.
 //! The law in force learns incrementally; the estimate is published again
 //! when its Wald distance from that law, in the estimator's information
@@ -188,22 +188,30 @@ impl MarkBins {
             if !before.is_empty() && !after.is_empty() {
                 let earlier = fitting::mark_edges_family(&before.iter().map(|trade| trade.2).collect::<Vec<_>>())?;
                 let incumbent = in_force.clamp(1, earlier.len()) - 1;
-                let laws = earlier.iter().map(|edges| {
-                    (0..2).map(|channel| {
-                        let channel_quantities: Vec<i64> = before.iter().filter(|trade| trade.1 == channel).map(|trade| trade.2).collect();
-                        fitting::mark_law(&channel_quantities, edges)
-                    }).collect::<Result<Vec<_>>>()
-                }).collect::<Result<Vec<_>>>()?;
+                // Fit each competing partition only on the pre-score
+                // trades. Reuse the split and keep only one competitor at
+                // a time instead of a second quadratic table of mark laws.
+                let mut quantities = [Vec::new(), Vec::new()];
+                for trade in before {
+                    quantities[trade.1].push(trade.2);
+                }
+                let laws = |edges: &[i64]| -> Result<_> {
+                    Ok([fitting::mark_law(&quantities[0], edges)?, fitting::mark_law(&quantities[1], edges)?])
+                };
+                let current = laws(&earlier[incumbent])?;
                 let score = |law: &mm_core::joint::hawkes::MarkLaw, quantity: i64| {
                     law.log_probability(&mm_core::joint::hawkes::Mark { quantity, offset: 0 })
                 };
-                for (index, channel_laws) in laws.iter().enumerate().filter(|(index, _)| *index != incumbent) {
-                    let differences: Vec<(u64, f64)> = after.iter()
-                        .map(|trade| (trade.0, score(&channel_laws[trade.1], trade.2) - score(&laws[incumbent][trade.1], trade.2)))
-                        .collect();
+                let reference: Vec<_> = after.iter().map(|trade| score(&current[trade.1], trade.2)).collect();
+                let mut differences = Vec::with_capacity(after.len());
+                for (index, edges) in earlier.iter().enumerate().filter(|(index, _)| *index != incumbent) {
+                    let channel_laws = laws(edges)?;
+                    differences.clear();
+                    differences.extend(after.iter().zip(&reference)
+                        .map(|(trade, baseline)| (trade.0, score(&channel_laws[trade.1], trade.2) - baseline)));
                     if differences.iter().all(|(_, difference)| difference.is_finite()) {
                         let gain = next.gains.entry(index + 1).or_default();
-                        for (at_ns, difference) in differences {
+                        for &(at_ns, difference) in &differences {
                             gain.add(at_ns, difference, per_second);
                         }
                     }
@@ -217,7 +225,7 @@ impl MarkBins {
             }
         }
         next.edges = family[in_force.clamp(1, family.len()) - 1].clone();
-        next.scored_through_ns = trades.iter().map(|trade| trade.0).max().or(self.scored_through_ns);
+        next.scored_through_ns = trades.iter().map(|trade| trade.0).max().max(self.scored_through_ns);
         Ok(next)
     }
 }
@@ -373,7 +381,7 @@ mod evidence_tests {
 
     #[test]
     fn reads_fractional_fields_from_tagged_checkpoint() -> serde_json::Result<()> {
-        let input = r#"{"method":"Warmup","window_sha256":"window","window_records":42,"window_evicted_records":3,"plan_sha256":"plan","time_resolution":1e-9,"train_events":35,"poisson_rates":[0.20497412345678934,0.125],"note":"fixture","mark_bins":{"edges":[2,3,5],"gains":{},"scored_through_ns":null},"fit_evaluations":17,"fit_cpu_ns":null,"fit_termination":"Converged"}"#;
+        let input = r#"{"method":"Warmup","window_sha256":"window","window_records":42,"window_ns":100,"window_evicted_records":3,"plan_sha256":"plan","time_resolution":1e-9,"train_events":35,"poisson_rates":[0.20497412345678934,0.125],"note":"fixture","mark_bins":{"edges":[2,3,5],"gains":{},"scored_through_ns":null},"fit_evaluations":17,"fit_cpu_ns":null,"fit_termination":"Converged"}"#;
         let evidence: CandidateEvidence = serde_json::from_reader(input.as_bytes())?;
         let CandidateEvidence::Warmup(payload) = &evidence else {
             panic!("expected warmup evidence");
@@ -608,18 +616,28 @@ pub(super) struct PublicState {
     /// `collected` when the last fit was started: a fit reads the window, so
     /// the next one waits for a record it did not see.
     fitted_at: u64,
+    /// After a refused fit: the `collected` count before which no refit
+    /// starts, the refused fit's start plus the records its window held.
+    /// Each refit then reads at least twice the records the refused one
+    /// read, so the full fits a window takes before one is adopted cost at
+    /// most twice the last one (a geometric series) and their share of a
+    /// core falls as the window grows, instead of a refit over one more
+    /// record starting as soon as a refusal returns. No record is dropped:
+    /// the window keeps collecting meanwhile. 0: none.
+    #[serde(default)]
+    refit_at: u64,
+    /// The records the window held when the running fit started.
+    #[serde(default)]
+    fit_read: u64,
     incumbent: Option<Incumbent>,
     /// The warmup law fixes the observation basis for the adaptive trainer.
     trainer: Option<(Scored, Parameters)>,
     /// The prospective trial of the fitted law reached its upper bound: the
     /// window is released and no refit follows.
     qualified: bool,
-    /// While a warmup fit runs in the background: the same observations
-    /// taken as the adopted trainer will take them from the fit's cut on
-    /// (the reference covariate admitted, no window), with the trainer's
-    /// own operations deferred until its law exists. A failed fit drops it.
-    #[serde(skip)]
-    adoption: Option<Box<PublicState>>,
+    /// A fit and its catch-up read one immutable cut. Only the trainer
+    /// depends on the result. The gate, service and Mark statistics advance
+    /// once, on this state, independent of whether that fit succeeds.
     #[serde(skip)]
     deferred: Vec<DeferredScore>,
     #[serde(skip)]
@@ -632,6 +650,10 @@ pub(super) struct PublicState {
     /// The mark bins in force and their accumulated evidence (`MarkBins`),
     /// as the last adopted fit left them.
     mark_bins: MarkBins,
+    /// Last learned discount for the next mark-bin comparison. A warmup
+    /// fit starts only after its preceding trainer has been retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark_discount: Option<f64>,
     /// The depth imbalance's level count and its evidence.
     depth_levels: depth_levels::DepthLevels,
 }
@@ -677,12 +699,6 @@ pub(super) struct FitJob {
 }
 
 impl FitJob {
-    /// The fit's time budget: the smaller of the background solves' one
-    /// rule (`ResourceLimitedWork::budget`: half of the time the law it
-    /// forms is used, from the cut at `now_ns` to the authorization end
-    /// `until_ns`) and the window's own span. The law in force keeps taking
-    /// new data through the online trainer, so a batch fit slower than the
-    /// collection of its window would be stale when published.
     /// A fit may take at most as long as the window it reads spans: a law
     /// whose fit outlasts its evidence would be older than that evidence.
     pub(super) fn with_budget(mut self) -> Self {
@@ -843,7 +859,7 @@ impl PublicState {
         }
         // The Core journal holds no original wire bytes: canonical identity.
         // The window is held until a law is published.
-        let windowing = !self.qualified && !self.adopting;
+        let windowing = !self.qualified;
         let piece = gate.push_public(state, batch, core_trade_clock_rejected)?;
         let coverage_open = gate.has_open_run();
         if let Some(piece) = piece {
@@ -864,13 +880,25 @@ impl PublicState {
                     });
                 }
             }
+            // A qualified trainer released its window. Loss of support
+            // can restart collection inside a still continuous market run.
+            // The first new receipt is the left boundary, never exposure
+            // from the discarded prefix.
+            if windowing && self.runs.is_empty() {
+                self.runs.push_back(PublicRun {
+                    start: piece.event.end,
+                    start_covariates: None,
+                    start_sampled_trade_ns: None,
+                    events: Default::default(),
+                });
+            }
             // The level count's prospective evidence, on the Learner's
             // thread, before the trainer takes the record
             // (`depth_levels::DepthLevels`).
             if !piece.continues {
                 self.depth_levels.interrupt();
             }
-            if !self.adopting && let Some((trainer, _)) = &self.trainer {
+            if let Some((trainer, _)) = &self.trainer {
                 let parameters = &trainer.candidate.parameters;
                 let channel = piece.event.trade.map(|trade| trade.hawkes_kind()).transpose()?
                     .and_then(|kind| parameters.channels.iter().position(|channel| channel.kind == kind));
@@ -887,9 +915,11 @@ impl PublicState {
                     let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
                     gate.set_levels(levels)?;
                     gate.end("depth_levels_changed");
+                    self.mark_discount = Some(forgetting);
                     self.trainer = None;
                     self.qualified = false;
                     self.runs.clear();
+                    self.refit_at = 0;
                     self.held = 0;
                     self.aggressors = [0; 2];
                     self.last_decision = Some(format!(
@@ -1028,7 +1058,7 @@ impl PublicState {
     /// One committed record, in WAL order, with the states around it.
     pub(super) fn observe(
         &mut self,
-        policy: &PublicLearning,
+        _policy: &PublicLearning,
         spec: &crate::learning_window::Spec,
         sequence: u64,
         hash: [u8; 32],
@@ -1036,9 +1066,6 @@ impl PublicState {
         event: &Event,
         after: &Arc<State>,
     ) -> Result<()> {
-        if let Some(adoption) = &mut self.adoption {
-            adoption.observe(policy, spec, sequence, hash, before, event, after)?;
-        }
         self.position = Some((sequence, hash));
         let coverage_break = match event {
             Event::Restart => Some("canonical_restart"),
@@ -1120,14 +1147,15 @@ impl PublicState {
     }
 
     pub(super) fn fit_running(&self) -> bool {
-        self.adoption.is_some()
+        self.adopting
     }
 
     /// A copy bound to its Core cut, without background work in flight,
     /// for the checkpoint written with the Core checkpoint at that cut.
     pub(super) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
         let mut committed = self.clone();
-        committed.adoption = None;
+        committed.adopting = false;
+        committed.deferred.clear();
         committed.official_mark = self.official_mark.committed_at(cut)?;
         Ok(committed)
     }
@@ -1141,8 +1169,9 @@ impl PublicState {
         let [buys, sells] = self.aggressors;
         if self.qualified
             || self.trainer.is_some()
-            || self.adoption.is_some()
+            || self.adopting
             || self.collected == self.fitted_at
+            || self.collected < self.refit_at
             || buys < 2
             || sells < 2
         {
@@ -1162,18 +1191,10 @@ impl PublicState {
         let window_ns = receipts().max().zip(receipts().min()).map_or(0, |(last, first)| last.saturating_sub(first));
         // The window the fit reads: the next fit waits for a later record.
         self.fitted_at = self.collected;
+        self.fit_read = runs.iter().map(|run| run.events.len() as u64).sum();
         self.fits_started += 1;
-        // The adoption state holds no window: the window is set aside while
-        // the rest is copied, rather than copied whole and dropped, on the
-        // event thread (the fit's own copy is `runs` above).
-        let window = std::mem::take(&mut self.runs);
-        let mut adoption = self.clone();
-        self.runs = window;
-        adoption.adopting = true;
-        adoption.held = 0;
-        adoption.aggressors = [0; 2];
-        adoption.deferred = Vec::new();
-        self.adoption = Some(Box::new(adoption));
+        self.adopting = true;
+        self.deferred.clear();
         Some(FitJob {
             policy: policy.clone(),
             contract: contract.into(),
@@ -1185,9 +1206,7 @@ impl PublicState {
             mark_bins: self.mark_bins.clone(),
             // The mark law's forgetting rate the online estimator learned,
             // the rate the bins' evidence ages at (0 before one exists).
-            mark_forgetting_per_second: self.trainer.as_ref()
-                .and_then(|(trainer, _)| trainer.score.filter.stats.estimator.as_ref())
-                .map_or(0.0, |estimator| estimator.forgetting.rate),
+            mark_forgetting_per_second: self.mark_discount.unwrap_or(0.0),
             imbalance_levels: self.gate.as_ref().map_or(self.depth_levels.in_force, crate::learning_window::Assembler::levels),
             window_ns,
             deadline: None,
@@ -1202,13 +1221,17 @@ impl PublicState {
     pub(super) fn catch_up(&mut self, outcome: Result<Scored>) -> Result<Option<CatchUp>> {
         match outcome {
             Ok(mut trainer) => {
-                let adoption = self.adoption.as_mut().ok_or("public fit result lacks its adoption state")?;
+                if !self.adopting {
+                    return Err("public fit result lacks its adoption state".into());
+                }
                 let learned = trainer.candidate.parameters.clone();
                 trainer.score.filter.enable_learning(&learned);
-                Ok(Some(CatchUp { trainer, learned, operations: std::mem::take(&mut adoption.deferred) }))
+                Ok(Some(CatchUp { trainer, learned, operations: std::mem::take(&mut self.deferred) }))
             }
             Err(reason) => {
-                self.adoption = None;
+                self.adopting = false;
+                self.deferred.clear();
+                self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
                 self.fits_refused += 1;
                 self.last_refusal = Some(reason);
                 Ok(None)
@@ -1221,33 +1244,25 @@ impl PublicState {
     /// published and goes on prospective trial (`publish`); the window stays
     /// until the trial ends.
     pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>) -> Result<()> {
-        let adoption = self.adoption.take();
+        if !std::mem::take(&mut self.adopting) {
+            return Err("public fit result lacks its adoption state".into());
+        }
+        let deferred = std::mem::take(&mut self.deferred);
         let (mut trainer, mut learned) = caught_up?;
-        let mut next = *adoption.ok_or("public fit result lacks its adoption state")?;
         let candidate = trainer.candidate.clone();
-        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, std::mem::take(&mut next.deferred))?;
-        next.adopting = false;
-        next.last_decision = Some(format!(
+        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred)?;
+        self.last_decision = Some(format!(
             "published warmup law {} fitted through record {}; its prospective trial runs",
             candidate.parameters_sha256, candidate.trained_through.sequence
         ));
         if let CandidateEvidence::Warmup(warmup) = &candidate.evidence {
-            next.mark_bins = warmup.mark_bins.clone();
+            self.mark_bins = warmup.mark_bins.clone();
         }
-        next.incumbent = Some(Incumbent { candidate, reduction_receipt_ns: None, reduction_exposure_seconds: None });
-        next.trainer = Some((trainer, learned));
-        // This state's gate refuses whatever the observing state's refused,
-        // so its open run continues the window's.
-        next.runs = std::mem::take(&mut self.runs);
-        next.held = self.held;
-        next.aggressors = self.aggressors;
-        next.window_evicted = self.window_evicted;
-        next.fits_started = self.fits_started;
-        next.fits_refused = self.fits_refused;
-        next.fitted_at = self.fitted_at;
-        next.parameter_publications = self.parameter_publications + 1;
-        next.last_refusal = None;
-        *self = next;
+        self.incumbent = Some(Incumbent { candidate, reduction_receipt_ns: None, reduction_exposure_seconds: None });
+        self.trainer = Some((trainer, learned));
+        self.parameter_publications += 1;
+        self.last_refusal = None;
+        self.refit_at = 0;
         Ok(())
     }
 
@@ -1282,12 +1297,10 @@ impl PublicState {
     /// Trial (until it ends): the log-likelihood ratio of the trainer's
     /// predictions against the Poisson reduction of its fit, on every
     /// observation after the fit's cut, each predicted before it is
-    /// observed and scored once on the same batch likelihood. Its sign
-    /// decides: negative (the reduction predicted better), or an
-    /// observation the trainer gives no likelihood, replaces the fitted law
-    /// by its Poisson reduction (`refute_trial`); positive (the fitted law
-    /// predicted better) ends the trial and releases the window; zero, no
-    /// evidence either way, keeps the law in force.
+    /// observed and scored once on the same batch likelihood. While the
+    /// reduction leads it serves, but the trainer still learns. Only a
+    /// support failure or evidence against the reduced rates calls for
+    /// another fit. A winning trainer releases the window.
     ///
     /// Learning: the learned estimate replaces the law in force when its
     /// Wald distance from it in the estimator's information metric exceeds
@@ -1303,6 +1316,7 @@ impl PublicState {
         if self.qualified && seed.score.filter.stats.unsupported_events != 0 {
             // This cumulative score cannot recover by appending events.
             // Start a new fit from subsequent covered public observations.
+            self.mark_discount = seed.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
             self.trainer = None;
             self.incumbent = None;
             self.qualified = false;
@@ -1316,12 +1330,51 @@ impl PublicState {
         let prospective = self.prospective_evidence(&cut)?;
         if !self.qualified && let Some(evidence) = &prospective {
             let ratio = evidence.log_likelihood - evidence.poisson_log_likelihood;
+            let reduced = self.incumbent.as_ref().is_some_and(|law| law.reduction_exposure_seconds.is_some());
             if ratio < 0.0 {
-                let reason = format!(
-                    "warmup law {} predicted later observations worse than its Poisson reduction (prospective log-likelihood ratio {ratio:e})",
-                    seed.candidate.parameters_sha256,
-                );
-                return self.refute_trial(reason).map(|()| true);
+                let stats = &seed.score.filter.stats;
+                let CandidateEvidence::Warmup(warmup) = &seed.candidate.evidence else {
+                    return Err("public trial lacks warmup evidence".into());
+                };
+                // Two-sample Poisson homogeneity score per channel.
+                // N0=r*E0, E0 = total fitted events / sum of fitted rates.
+                // Under the common-rate null the variance of N1-E1*N0/E0
+                // is r*E1*(1+E1/E0); estimate r from the pooled counts.
+                // The sum is compared to its degrees of freedom as a
+                // dispersion heuristic, not a sequential significance test.
+                let training = warmup.train_events as f64 / warmup.poisson_rates.iter().sum::<f64>();
+                let exposure = stats.exposure_seconds;
+                let mut score = 0.0;
+                for (channel, rate) in stats.channels.iter().zip(&warmup.poisson_rates) {
+                    let observed = channel.events as f64;
+                    let expected = rate * exposure;
+                    score += (observed - expected).powi(2) / (expected + observed * (exposure / training));
+                }
+                if !(training.is_finite() && training > 0.0 && score.is_finite()) {
+                    return Err("invalid reduced public rate comparison".into());
+                }
+                if departure_identified(score, stats.channels.len()) {
+                    let reason = format!("prospective rate departure from the leading Poisson reduction ({score:e}); refitting");
+                    return self.refute_trial(reason).map(|()| true);
+                }
+                if reduced {
+                    return Ok(false);
+                }
+                let mut candidate = poisson_reduction(&seed.candidate)?;
+                candidate.trained_through = cut;
+                self.last_decision = Some(format!(
+                    "Poisson reduction leads ({ratio:e}); retaining recursive trainer and prospective scores",
+                ));
+                self.incumbent = Some(Incumbent {
+                    candidate,
+                    reduction_exposure_seconds: Some(exposure),
+                    reduction_receipt_ns: self.runs.back().and_then(|run| run.events.back()).map(|e| e.receive_ns),
+                });
+                self.parameter_publications += 1;
+                return Ok(true);
+            }
+            if ratio == 0.0 && reduced {
+                return Ok(false);
             }
             if ratio > 0.0 {
                 self.qualified = true;
@@ -1332,6 +1385,19 @@ impl PublicState {
                     "warmup law {} predicted later observations better than its Poisson reduction (prospective log-likelihood ratio {ratio:e}); window released",
                     seed.candidate.parameters_sha256,
                 ));
+                if reduced {
+                    // The reduction has a different cap. Restore the
+                    // trainer basis before any Wald comparison, binding
+                    // model selection to the later scoring cut.
+                    let mut candidate = seed.candidate.clone();
+                    candidate.trained_through = cut;
+                    candidate.prospective = prospective;
+                    self.incumbent = Some(Incumbent {
+                        candidate, reduction_receipt_ns: None, reduction_exposure_seconds: None,
+                    });
+                    self.parameter_publications += 1;
+                    return Ok(true);
+                }
             }
         }
         let (Some((seed, learned)), Some(incumbent)) = (&self.trainer, &self.incumbent) else {
@@ -1380,6 +1446,7 @@ impl PublicState {
     /// window held by then and seeds a new online estimator.
     fn refute_trial(&mut self, reason: String) -> Result<()> {
         let (seed, _) = self.trainer.take().ok_or("public trial without a trainer")?;
+        self.mark_discount = seed.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
         let mut reduced = poisson_reduction(&seed.candidate)?;
         // Selection used the trial observations, not just the original fit.
         let (sequence, hash) = self.position.ok_or("Poisson selection lacks a committed cut")?;
@@ -1418,6 +1485,9 @@ impl PublicState {
         let current = &mut self;
         let (sequence, position_hash) = cut;
         current.official_mark.check_restored(sequence)?;
+        if current.mark_discount.is_some_and(|rate| !(rate.is_finite() && rate >= 0.0)) {
+            return Err("invalid mark-bin forgetting rate".into());
+        }
         current.position = Some((sequence, position_hash));
         if let Some(gate) = &mut current.gate {
             gate.restore_public_gate()?;

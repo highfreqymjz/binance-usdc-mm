@@ -1576,6 +1576,7 @@ impl Journal {
     /// Durable append of `event` as its JSON text: returns only after this
     /// record and every record appended before it are written and fsynced.
     pub fn append<T: Serialize>(&mut self, event: &T) -> Result<u64> {
+        crate::finite::check(event)?;
         let payload = serde_json::to_string(event).map_err(err)?;
         self.append_pieces(&[&payload], Class::Routine, Durability::Synced)
     }

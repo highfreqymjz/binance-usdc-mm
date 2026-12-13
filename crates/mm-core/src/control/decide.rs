@@ -100,7 +100,7 @@ pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
 }
 
 fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<'_>) -> Result<PlanValue> {
-    let (read, enclosure) = match reader.read_with_wealth(&staged.states) {
+    let (read, enclosure) = match reader.read_with_wealth(&staged.states, staged.error != 0.0) {
         // −∞ needs every other branch bounded above: mass the staged law
         // left unresolved has no certified upper bound.
         Err(reason) if reason.starts_with(super::economic_value::RUIN) && staged.error > 0.0 => {
@@ -445,8 +445,10 @@ fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn Sol
     let (mut core, _) = core_cut_state(cut)?;
     core.market = law.condition;
     let observed = Observable::of(&ModelState::normalized(core, [0; 2], None));
+    // The protective reduction has its own slot in core_cut_state. Its
+    // remaining or filled lots never authorize an ordinary amendment.
     let working = [1i8, -1].map(|side| cut.orders.iter()
-        .find(|order| order.side == side && order.resting && order.remaining_lots > 0));
+        .find(|order| order.side == side && !order.reduce_only && order.resting && order.remaining_lots > 0));
     let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
     let remaining = working.map(|order| order.map_or(0, |order| u64::try_from(order.remaining_lots.max(0)).unwrap_or(0)));
     let domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, &CutSizes { cut, filled, remaining }, work)?;
@@ -485,7 +487,7 @@ impl LevelTally {
             RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => (side, improve_ticks),
             RelativeCommand::Cancel { .. } => return None,
         };
-        let index = domain.sides[side].levels.iter().position(|level| level.improve_ticks == improve)?;
+        let index = domain.sides[side].level_index(improve)?;
         self.counts[side].get_mut(index)
     }
 
@@ -604,9 +606,11 @@ fn visit_staged(
     let others = cuts[1..].iter()
         .map(|other| cut_domain(other, law, work).map(|(_, domain, _)| domain))
         .collect::<Result<Vec<_>>>()?;
+    let plans = domain.count();
     let mut coverage = Coverage {
-        plans: u64::try_from(domain.count()).unwrap_or(u64::MAX),
-        pairs: u64::try_from(domain.count() - 1 - domain.sides[0].count() - domain.sides[1].count()).unwrap_or(u64::MAX),
+        plans: u64::try_from(plans).unwrap_or(u64::MAX),
+        pairs: u64::try_from(plans.saturating_sub(1).saturating_sub(domain.sides[0].count())
+            .saturating_sub(domain.sides[1].count())).unwrap_or(u64::MAX),
         ..Coverage::default()
     };
     let mut tally = LevelTally::new(&domain, work)?;
@@ -771,7 +775,7 @@ fn visit_staged(
 /// enumeration covered the whole domain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Exposure {
-    /// The visited plans' staged physical states, each plan's law with
+    /// The visited plans' staged physical states, each plan/cut law with
     /// weight one.
     pub points: Vec<(ModelState, f64)>,
     pub baseline: Vec<ModelState>,
@@ -787,7 +791,7 @@ pub(crate) struct Exposure {
 }
 
 /// The decision exposure a release serves: the post-submission states of
-/// every legal plan at the cut, each plan's law with weight one. An
+/// every legal plan at each inventory, each conditional law with weight one. An
 /// enumeration the resources end keeps the states of the plans it visited
 /// and says so (`Exposure::ended`); one that visits no plan with a staged
 /// law is the release's error.
@@ -805,7 +809,11 @@ pub(crate) fn exposure(
     let mut candidates = Vec::new();
     let mut wealth: Option<Interval> = None;
     let mut unstaged = None;
-    let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, previous, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
+    // Each authoritative cut contributes its complete conditional law
+    // to scheduling, never a probability of that inventory. Live reads
+    // compare each to Keep at that same cut and take the least bound.
+    let (_, cuts) = super::select::inventory_cuts(cut, work)?;
+    let (ended, _) = visit_staged(&cuts, law, None, previous, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
         let (candidate, staged) = match plan {
             StagedPlan::Staged(candidate, staged) => (candidate, staged),
             StagedPlan::Unvalued(_, reason) => {
@@ -814,7 +822,22 @@ pub(crate) fn exposure(
             }
             _ => return Ok(false),
         };
-        let mut support = Vec::new();
+        // Admit the whole plan before changing the shared exposure. A
+        // late refusal must not leave orphan states, partial branch mass
+        // or a wider wealth interval behind for the following solve.
+        let keep = candidate.plan.commands.is_empty();
+        let count = staged.iter().flat_map(|stage| &stage.states)
+            .filter(|branch| branch.mass > 0.0).count();
+        if !keep {
+            super::inventory::reserve_solver_items::<Vec<ModelState>>(work, 1)?;
+        }
+        super::inventory::reserve_solver_items::<ModelState>(work, count)?;
+        for branch in staged.iter().flat_map(|stage| &stage.states) {
+            if branch.mass > 0.0 && !points.contains_key(&branch.state) {
+                super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
+            }
+        }
+        let mut support = Vec::with_capacity(count);
         for stage in &staged {
             let total: f64 = stage.states.iter().map(|branch| branch.mass).sum();
             if !(total.is_finite() && total > 0.0)
@@ -827,22 +850,14 @@ pub(crate) fn exposure(
                     if let Some(held) = held {
                         wealth = Some(wealth.map_or(held, |hull| hull.hull(held)));
                     }
-                    if candidate.plan.commands.is_empty() {
-                        super::inventory::reserve_solver_items::<ModelState>(work, 1)?;
-                        baseline.push(state);
-                    } else {
-                        super::inventory::reserve_solver_items::<ModelState>(work, 1)?;
-                        support.push(state);
-                    }
-                    if !points.contains_key(&state) {
-                        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
-                    }
+                    support.push(state);
                     *points.entry(state).or_insert(0.0) += mass / total;
                 }
             }
         }
-        if !support.is_empty() {
-            super::inventory::reserve_solver_items::<Vec<ModelState>>(work, 1)?;
+        if keep {
+            baseline = support;
+        } else if !support.is_empty() {
             candidates.push(support);
         }
         Ok(true)
@@ -943,12 +958,17 @@ impl Selector {
         let upper = |plan: &Valued| plan.advantage + plan.error;
         self.replaced = better;
         if better {
-            if self.selection.valued.len() > 1 {
-                let displaced = self.selection.valued.pop().ok_or("missing retained best")?;
+            // A refusal here ends the scan but preserves the previous
+            // winner and the exact staged states recorded alongside it.
+            let bytes = candidate_heap_bytes(&valued.candidate);
+            if let Some(best) = self.selection.valued.get_mut(1) {
+                work.reserve(bytes)?;
+                let displaced = std::mem::replace(best, valued);
                 self.selection.runner_up_upper = self.selection.runner_up_upper.max(upper(&displaced));
+            } else {
+                reserve_selection_entry(&mut self.selection.valued, bytes, work)?;
+                self.selection.valued.push(valued);
             }
-            reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&valued.candidate), work)?;
-            self.selection.valued.push(valued);
         } else {
             self.selection.runner_up_upper = self.selection.runner_up_upper.max(upper(&valued));
         }
@@ -1134,8 +1154,8 @@ impl Selector {
                 }
             }
         };
-        self.selection.valued_count = self.selection.valued_count.saturating_add(1);
         self.retain_valued(Valued { candidate, advantage, error }, work)?;
+        self.selection.valued_count = self.selection.valued_count.saturating_add(1);
         if !self.baseline_ruin {
             self.incumbent = self.incumbent.max(advantage - error);
         }

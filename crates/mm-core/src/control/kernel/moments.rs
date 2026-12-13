@@ -247,7 +247,7 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     }
     let x = lambda * s;
     let c = c_norm / lambda;
-    let mut tails = PoissonTails::new(x)?;
+    let mut tails = PoissonTails::admitted(x, work)?;
     let mut value = vec![vec![0.0; n]; columns];
     let mut companion = vec![vec![0.0; n]; columns];
     if block.trace.is_some() && block.forcing.is_some() {
@@ -460,7 +460,7 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
     let x = lambda * s;
     let (c, d, e): (f64, Vec<f64>, Vec<f64>) = (c / lambda, d.iter().map(|v| v / lambda).collect(), e.iter().map(|v| v / lambda).collect());
     let row_len = (0..n).map(|i| rows.row_start[i + 1] - rows.row_start[i]).max().unwrap_or(0) as f64;
-    let mut tails = PoissonTails::new(x)?;
+    let mut tails = PoissonTails::admitted(x, work)?;
     let mut trace = chain.trace.map(|request| Trace { rate: lambda, steps: vec![Vec::new(); request.columns.len()] });
     let mut u = masked;
     let mut w = zero();

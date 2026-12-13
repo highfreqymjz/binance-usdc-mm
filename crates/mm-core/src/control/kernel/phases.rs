@@ -102,35 +102,45 @@ impl PhaseLaw {
         let mut immediate = [0.0; 3];
         let mut phases = Vec::new();
         let mut kept_breakpoints = Vec::new();
-        let mut start = 0.0;
+        let mut start: f64 = 0.0;
         let mut resolved = 0.0;
         let mut cursor = 0;
         for &end in &chosen {
             // Merge every retained point in (start, end] (or the atom at 0).
-            let (mut mass, mut mean_mass) = (0.0, 0.0);
+            let mut offset_mass = 0.0;
             while cursor < points.len() && points[cursor].seconds <= end {
                 let point = &points[cursor];
                 let previous = if cursor == 0 { 0.0 } else { points[cursor - 1].point };
                 let added = point.point - previous;
-                mass += added;
-                mean_mass += added * point.mean_seconds;
+                // Centre before summing. Dividing an absolute first moment
+                // and subtracting start can manufacture a one-ulp residence.
+                offset_mass = added.mul_add(point.mean_seconds - start, offset_mass);
                 cursor += 1;
             }
+            // Use the CDF directly, avoiding a spurious surviving tail
+            // when summing successive differences across merged groups.
+            let through = points[cursor - 1].point;
+            let mass = through - resolved;
             let survival = 1.0 - resolved;
             if end == 0.0 {
                 for (target, share) in immediate.iter_mut().zip(shares) {
                     *target = mass * share;
                 }
-                resolved += mass;
+                resolved = through;
                 continue;
             }
             if survival <= 0.0 {
                 break;
             }
-            let after = (survival - mass).max(0.0);
+            let after = 1.0 - through;
             let width = end - start;
-            let mean_added = if mass > 0.0 { mean_mass / mass } else { end };
-            let stay = (mass * (mean_added - start).max(0.0) + after * width) / survival;
+            // A conditional mean indistinguishable from the left endpoint
+            // cannot identify the rate of a positive final phase. Do not
+            // convert roundoff to an enormous uniformization intensity.
+            if after == 0.0 && offset_mass <= mass * (start.next_up() - start) {
+                return Err("Unknown: command phase residence unresolved at clock precision".into());
+            }
+            let stay = after.mul_add(width, offset_mass.max(0.0)) / survival;
             if !(stay.is_finite() && stay > 0.0) {
                 return Err("command phase has no positive mean stay".into());
             }
@@ -140,7 +150,7 @@ impl PhaseLaw {
                 advance: (1.0 - answered) / stay,
             });
             kept_breakpoints.push(end);
-            resolved += mass;
+            resolved = through;
             start = end;
         }
         let remaining = 1.0 - resolved;
@@ -198,8 +208,9 @@ impl PhaseLaw {
             return Ok(Posterior { phases: current, survival: 1.0, error: 0.0 });
         }
         let mean = rate * seconds;
-        let mut tails = crate::control::value::PoissonTails::new(mean)?;
+        let mut tails = crate::control::value::PoissonTails::admitted(mean, work)?;
         let mut accumulated = vec![0.0; k];
+        let mut next = vec![0.0; k];
         let mut n: u64 = 0;
         loop {
             work.charge(k)?;
@@ -229,14 +240,14 @@ impl PhaseLaw {
                 });
             }
             // current ← current P.
-            let mut next = vec![0.0; k];
+            next.fill(0.0);
             for phase in 0..k {
                 next[phase] += current[phase] * (1.0 - totals[phase] / rate);
                 if phase + 1 < k {
                     next[phase + 1] += current[phase] * self.phases[phase].advance / rate;
                 }
             }
-            current = next;
+            std::mem::swap(&mut current, &mut next);
             n = n.checked_add(1).ok_or("uniformization step overflow")?;
         }
     }

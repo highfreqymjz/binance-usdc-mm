@@ -2745,7 +2745,7 @@ impl State {
             self.orders.get(id).is_none_or(|managed| {
                 let report = &self.terminal_reports[id];
                 report.order.generation != managed.generation
-                    || report.filled.saturating_sub(managed.order.filled) > managed.order.remaining_bound()
+                    || report.filled < managed.order.filled || report.filled > report.total
             })
         }) {
             return Err("Unknown: inventory lattice requires confirmed inventory and bounded execution obligations".into());
@@ -2963,7 +2963,9 @@ impl State {
         let (lattice, maximum_gross_lots) = self.funded_continuation_domain(now_ns)?;
         let settled_flat = lattice == (0..=0) && self.confirmed_flat_disposal(now_ns);
         let end = if settled_flat {
-            model.expires_ns
+            // No position, commands or transitions. Recheck the exact
+            // zero domain at use; a statistical review cannot end it.
+            model.economic_valid_until(now_ns).ok_or("Unknown: no economic horizon for flat policy")?
         } else {
             let end = inputs.funding.as_ref().map_err(Clone::clone)?.operating_end_ns;
             if end <= now_ns || end > self.valuation_end(model, now_ns)? {
@@ -3283,12 +3285,12 @@ impl State {
             funding: &settlements, budget: resolution,
             reference: self.previous_reference(model, tick, partition)?,
         };
-        let published = publication::build(&inputs, work)?;
+        let mut published = publication::build(&inputs, work)?;
         let (baseline_valued, candidates_valued) = publication::candidate_coverage(&published, &inputs);
         let candidates_total = exposure.candidates.len();
         let exposure_complete = exposure.ended.is_none();
         let table_started = std::time::Instant::now();
-        let table = published.table(tick, partition, law.phases.clone())?;
+        let table = published.take_table(tick, partition, law.phases.clone(), work)?;
         let stages = crate::control::publication::ReleaseStages {
             exposure_ns,
             table_ns: u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -3778,7 +3780,7 @@ impl State {
             return Err("control snapshot belongs to another authorization".into());
         }
         if snapshot.expires_ns != model.expires_ns {
-            return Err("control snapshot anchors another authorization end".into());
+            return Err("control snapshot carries a different model review watermark".into());
         }
         if !model.evidence_covered_by(snapshot.active_evidence_through()) {
             return Err("control snapshot does not cover the model evidence cut".into());
@@ -4283,7 +4285,8 @@ impl State {
                     let booked = self.orders.get(&command_id).map_or(0, |managed| managed.order.filled);
                     let unbooked = self.unsettled_terminal_ids().contains(&command_id)
                         .then(|| self.terminal_reports.get(&command_id)).flatten()
-                        .map(|report| whole(report.filled - booked)).transpose()?;
+                        .map(|report| whole(report.filled.checked_sub(booked)
+                            .filter(|&qty| qty >= 0).ok_or("terminal reduction below booked fills")?)).transpose()?;
                     Ok(crate::control::select::PendingReduce {
                         command_id, side, lots, limit_ticks: limit,
                         attempted_ns: intent.attempted_ns, sent_ns: intent.sent_ns,
@@ -4775,17 +4778,8 @@ impl State {
         ))
     }
 
-    /// The end of the valuation (final design §10: "生产决策的目标是现行授权
-    /// 期限的净价值"; §4: Funding and the authorization end are real
-    /// calendar boundaries, no pseudo TTL): the authorized operating end T
-    /// and the model's own economic end, which is that same mandate end
-    /// (the model expires with the authorization). Neither the clock
-    /// proof's validity nor the authorized review step ends the valuation:
-    /// the proof only gates sending and the freshness of the decision cut
-    /// (the continuation's `valid_until_ns`), and the review step is the
-    /// length of one decision's review, not the horizon of the value. The
-    /// account and the Funding forecast must be valid at this cut; their
-    /// refresh deadlines are input freshness, rechecked at every use.
+    /// Evidence ceiling before resolving individual Funding windows.
+    /// Reconciliation and current Funding are required at this cut.
     pub fn valuation_end(&self, model: &Model, now: u64) -> Result<u64> {
         self.reconciled(now)?;
         self.current_inventory_funding(now)?;
@@ -4846,8 +4840,10 @@ impl State {
         // cancel-and-reduce continuation runs to T and the measured disposal
         // flattens by T_g; a longer T values nothing a decision reads before
         // the successor replaces this release, so T = t + 2·lead. Before the
-        // first solve is measured (lead 0) only the evidence bounds T, and
-        // that solve's measurement sets the next.
+        // first installation the caller proposes an observed command
+        // cycle plus setup/delivery allowance, or leaves only the evidence
+        // ceiling when no such cycle has been measured. A missed proposal
+        // may raise the time requested, never the evidence ceiling.
         if renewal_lead_ns > 0 {
             operating_end_ns = operating_end_ns.min(now_ns.saturating_add(renewal_lead_ns.saturating_mul(2)));
         }
@@ -6325,31 +6321,51 @@ impl State {
     pub(crate) fn unallocated_inventory_lots(&self) -> Result<[i64; 2]> {
         let lot = self.config.contract.units().lot;
         let lots = |atoms: i64| -> Result<i64> {
-            (atoms % lot == 0).then_some(atoms / lot).ok_or_else(|| "unallocated quantity is not a lot multiple".into())
+            if lot <= 0 || atoms < 0 || atoms % lot != 0 {
+                return Err("Unknown: unallocated quantity outside the lot lattice".into());
+            }
+            Ok(atoms / lot)
         };
         let mut support = [0_i64; 2];
-        let mut widen = |side: i64, low: i64, high: i64| {
+        let mut widen = |side: i64, low: i64, high: i64| -> Result<()> {
+            if !matches!(side, -1 | 1) || low < 0 || low > high {
+                return Err("Unknown: invalid unallocated execution support".into());
+            }
             let (a, b) = (side * low, side * high);
-            support[0] += a.min(b);
-            support[1] += a.max(b);
+            support[0] = support[0].checked_add(a.min(b)).ok_or("inventory lower bound overflow")?;
+            support[1] = support[1].checked_add(a.max(b)).ok_or("inventory upper bound overflow")?;
+            Ok(())
         };
+        let terminal = self.unsettled_terminal_ids();
         for (id, report) in self.unsettled_terminal_reports() {
             let managed = self.orders.get(&id).filter(|managed| managed.generation == report.order.generation)
                 .ok_or("Unknown: an unsettled terminal report names no order generation of the Core")?;
-            let unbooked = lots(report.filled.checked_sub(managed.order.filled).filter(|atoms| *atoms >= 0)
-                .ok_or("Unknown: an unsettled terminal report is behind the booked fills")?)?;
-            widen(managed.order.side, unbooked, unbooked);
+            let unbooked = lots(report.filled.checked_sub(managed.order.filled)
+                .filter(|atoms| *atoms >= 0 && report.filled <= report.total)
+                .ok_or("Unknown: terminal quantity inconsistent with booked and outstanding fills")?)?;
+            widen(managed.order.side, unbooked, unbooked)?;
         }
-        let mut reduce_orders = std::collections::BTreeSet::new();
+        // A terminal cumulative fill fixes the quantity even when the
+        // order and the command still await local settlement. Account for
+        // that identity once, then live orders, then command-only bounds.
         for (&id, managed) in self.active_orders().filter(|(_, managed)| managed.reduce_only) {
-            reduce_orders.insert(id);
-            widen(managed.order.side, 0, lots(managed.order.remaining_bound())?);
+            if !terminal.contains(&id) {
+                widen(managed.order.side, 0, lots(managed.order.remaining_bound())?)?;
+            }
         }
         for (id, intent) in self.pending_commands() {
             if let Action::Reduce { side, lots: requested, .. } = intent.command.action
-                && !reduce_orders.contains(&id)
+                && !terminal.contains(&id)
             {
-                widen(i64::from(side), 0, requested);
+                let booked = if let Some(managed) = self.orders.get(&id) {
+                    if !managed.reduce_only || managed.order.side != i64::from(side) {
+                        return Err("Unknown: pending reduction disagrees with its order".into());
+                    }
+                    if self.active_order_ids().contains(&id) { continue; }
+                    lots(managed.order.filled)?
+                } else { 0 };
+                let left = requested.checked_sub(booked).ok_or("reduction quantity overflow")?;
+                widen(i64::from(side), 0, left)?;
             }
         }
         Ok(support)
@@ -9242,6 +9258,7 @@ impl<T: ?Sized> Clone for Encoded<T> {
 }
 impl<T: Serialize + ?Sized> Encoded<T> {
     pub fn of(value: Arc<T>) -> Result<Self> {
+        crate::finite::check(&*value)?;
         let json = serde_json::to_string(&*value).map_err(|e| e.to_string())?.into();
         Ok(Self { value, json })
     }
@@ -11225,6 +11242,10 @@ impl Engine {
             }
         }
         self.authenticate_publication_cuts(publication_cuts(&event))?;
+        // A non-finite number would be journaled as `null` and leave a
+        // durable record that recovery and the Watchdog cannot read: the
+        // event is refused here, before any state changes, naming the field.
+        crate::finite::check(&event)?;
         match &mut event {
             Event::InstallModel { cuts_verified, .. }
             | Event::InstallControl { cuts_verified, .. }

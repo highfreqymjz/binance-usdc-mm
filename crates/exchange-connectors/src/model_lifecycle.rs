@@ -862,8 +862,8 @@ impl Lifecycle {
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
                             if let Some((encoded, _)) = &control {
-                                if let Some(host) = &self.learning {
-                                    host.note_publication_delivery(publication.encoding_ns.saturating_add(elapsed_ns(publication.encoded_at)));
+                                if published_snapshot.is_some() && let Some(host) = &self.learning {
+                                    host.note_publication_delivery(publication);
                                 }
                                 self.note_control_bytes(encoded);
                                 self.status.last_control_cut_to_install_ns = now_ns.checked_sub(encoded.value().active_published_at_ns());
@@ -894,14 +894,16 @@ impl Lifecycle {
                     return Ok(());
                 }
                 // A different observation basis requires a new epoch.
-                // Keep a serving release and let its existing memory collect
-                // the first response samples before another cold switch.
+                // Preserve a serving bundle. Without one, a replacement
+                // must bring its own complete observed stays. Waiting for
+                // a snapshot that itself requires the new basis deadlocks.
                 if engine.state().model_cuts_verified()
                     && engine.state().model_unavailable.is_none()
                     && engine.state().model_fault.is_none()
-                    && now_ns < installed.expires_ns
                     && (engine.state().applicable_installed_control(now_ns).is_ok()
-                        || snapshot.is_none() && engine.state().control.is_none())
+                        || snapshot.is_none() && engine.state().control.is_none()
+                            && (!model.market.conditional_exposure.complete
+                                || model.market.conditional_exposure.points.is_empty()))
                 {
                     self.status.refusal = Some("retaining live market memory until renewal".into());
                     return Ok(());
@@ -985,7 +987,7 @@ impl Lifecycle {
                 Ok(commit) => {
                     let install_ns = elapsed_ns(install_started);
                     if let Some(host) = &self.learning {
-                        host.note_publication_delivery(publication.encoding_ns.saturating_add(elapsed_ns(publication.encoded_at)));
+                        host.note_publication_delivery(publication);
                     }
                     self.note_control_bytes(encoded);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));

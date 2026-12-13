@@ -1884,6 +1884,13 @@ impl Learning {
 }
 
 impl Learning {
+    /// What the mean price jumps' effective events are made of: the
+    /// attributed nodes per side and the basis restarts of the sums.
+    pub(in crate::model_lifecycle) fn impact_evidence(&self) -> ([u64; 2], u64) {
+        let counts = &self.trade_impacts.attribution;
+        (counts.nodes_attributed, counts.basis_resets)
+    }
+
     pub(in crate::model_lifecycle) fn receipt_sequence(&self) -> Option<u64> {
         self.last_observation_sequence
     }
