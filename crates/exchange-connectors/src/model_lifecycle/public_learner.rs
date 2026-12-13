@@ -40,14 +40,6 @@ const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const CANDIDATE_VERSION: u32 = 32;
-/// Candidate versions whose parameters, evidence and likelihood mean what
-/// version `CANDIDATE_VERSION` means: 31 → 32 changed only the incumbent's
-/// bookkeeping of a Poisson reduction (its receipt and exposure, kept
-/// outside the candidate) and the watermark a new reduction is stamped
-/// with, not the Hawkes parameters, their evidence or their scoring. Such a
-/// candidate is carried forward as it is; any other version is not read
-/// (the public candidates alone are dropped and refitted, see `resume_at`).
-const CANDIDATE_VERSIONS_READ: [u32; 2] = [31, CANDIDATE_VERSION];
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -638,10 +630,8 @@ pub(super) struct PublicState {
     /// unless its prospective trial rejects it or the depth level count
     /// changes. No record is dropped: the window keeps collecting
     /// meanwhile. 0: none.
-    #[serde(default)]
     refit_at: u64,
     /// The records the window held when the running fit started.
-    #[serde(default)]
     fit_read: u64,
     incumbent: Option<Incumbent>,
     /// The warmup law fixes the observation basis for the adaptive trainer.
@@ -666,8 +656,7 @@ pub(super) struct PublicState {
     mark_bins: MarkBins,
     /// Last learned discount for the next mark-bin comparison. A warmup
     /// fit starts only after its preceding trainer has been retired.
-    // Earlier states omitted it while None: read absence as None.
-    #[serde(default, deserialize_with = "serde::Deserialize::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     mark_discount: Option<f64>,
     /// The depth imbalance's level count and its evidence.
     depth_levels: depth_levels::DepthLevels,
@@ -1507,12 +1496,12 @@ impl PublicState {
         if let Some(gate) = &mut current.gate {
             gate.restore_public_gate()?;
         }
-        // A candidate of a version whose meaning this build does not read
-        // invalidates the public candidates only: the window, the gate, the
-        // Official Mark and price-response statistics and every private
-        // statistic are of other schemas and stay. The window refits.
+        // A candidate of any other version is not this build's candidate:
+        // the public candidates are dropped and refitted from the retained
+        // window; the window, gate and other statistics have their own
+        // schemas.
         let unreadable = current.checkpoint_candidates().find_map(|(candidate, _)| {
-            (!CANDIDATE_VERSIONS_READ.contains(&candidate.version)
+            (candidate.version != CANDIDATE_VERSION
                 || candidate.parameters.channels.iter().any(|channel| channel.weights.len() != 3))
                 .then_some(candidate.version)
         });
@@ -1525,11 +1514,6 @@ impl PublicState {
                 "public candidate version {version} is not read by version {CANDIDATE_VERSION}: \
                  the candidates are refitted from the retained window"
             ));
-        }
-        for candidate in current.incumbent.iter_mut().map(|incumbent| &mut incumbent.candidate)
-            .chain(current.trainer.iter_mut().map(|(trainer, _)| &mut trainer.candidate))
-        {
-            candidate.version = CANDIDATE_VERSION;
         }
         if current.qualified {
             current.runs = Default::default();

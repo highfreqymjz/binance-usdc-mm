@@ -301,7 +301,6 @@ pub struct ReleasedTable {
     /// later cut reads it at that cut's table time, the full remaining
     /// economic time of its single piece. Where a later cut may read it
     /// is the continuation's applicability (`LocalContinuation`), never H.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) rolling: bool,
     /// The disposal's reward term of the enclosure carried from T_g.
     pub(crate) disposal_reward: Option<EnclosureTerm>,

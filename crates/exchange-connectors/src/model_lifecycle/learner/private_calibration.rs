@@ -641,7 +641,6 @@ pub(super) struct CommandCalibration {
     cancel_abandoned: u64,
     /// Posts the venue refused for a reason other than crossing: the
     /// evidence against `ShareSource::StructuralNoPostRefusal`.
-    #[serde(default)]
     post_refusals: u64,
     hazard_forward: [HazardForward; 3],
     /// η of the answer clocks of the three operations (the hazard ratios

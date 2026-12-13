@@ -67,7 +67,6 @@ struct Statistics {
     side_count: [Discounted; 2],
     /// Σρ z²: with I it bounds Σρ|d_j||z| (Cauchy–Schwarz), the magnitude
     /// h's rounding is relative to (`Statistics::raw_rounding`).
-    #[serde(default)]
     pseudo_square: Discounted,
     meat: [f64; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]

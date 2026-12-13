@@ -100,7 +100,6 @@ struct MarketStatistics {
     /// while another parameter set is installed, formed on the same
     /// records in the background so a new fit can be published without
     /// waiting for the installed model to lapse.
-    #[serde(default)]
     candidate_exposure: CandidateExposure,
     touch_shifts: [u64; 2],
     touch_shift_up: [u64; 2],

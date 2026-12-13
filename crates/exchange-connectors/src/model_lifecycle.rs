@@ -137,9 +137,8 @@ pub struct Status {
     /// Filter evaluations of orders since this process started (the same
     /// accounting), and refusals per evaluation: the FIFO resource refusal
     /// rate the closeout §9 decision reads. None before any evaluation.
-    #[serde(default)]
     pub queue_filter_evaluations: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub queue_filter_refusal_rate: Option<f64>,
     /// The reward terms of the installed release's enclosures (reward
     /// diagnostic): each piece's own row of largest reward half-width, and

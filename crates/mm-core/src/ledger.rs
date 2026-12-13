@@ -19,7 +19,7 @@ pub struct Trade {
     /// Local order generation when private fill evidence identifies it.
     /// The trade identity and booked cash remain authoritative before this
     /// optional attribution arrives, and a later report can complete it.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub managed_order_generation: Option<u64>,
     pub forced_close_reason: Option<String>,
     pub side: i64,
@@ -129,9 +129,7 @@ struct LedgerWire {
     cash_product_atoms: i128,
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
-    #[serde(default)]
     archived_trades: Index<u64, Trade>,
-    #[serde(default)]
     archived_cash: Index<String, (i128, i128, bool)>,
     cash_events: OrdMap<String, i128>,
     cash_residuals: OrdMap<String, i128>,

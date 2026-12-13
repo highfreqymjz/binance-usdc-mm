@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 62;
+pub const MODEL_SCHEMA_VERSION: u32 = 63;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -709,9 +709,7 @@ pub struct QueueRemovalEvidence {
     /// External lots added at the best bid and ask net of removals inside
     /// one depth window (a lower estimate), and the seconds each best level
     /// was followed: the addition rate of the visible level, lots/s.
-    #[serde(default)]
     pub added_lots: [f64; 2],
-    #[serde(default)]
     pub level_seconds: [f64; 2],
     /// The displayed levels behind the best, by distance: entry d − 1 is
     /// the level d ticks behind the best bid (0) and ask (1), with the
@@ -768,9 +766,7 @@ pub struct EntryCohort {
     /// is paired with its own exchange effect evidence before accumulation.
     /// Unobserved accepted paths have no structural estimate.
     pub bridge_mass: std::collections::BTreeMap<i64, f64>,
-    #[serde(default)]
     pub reached: u64,
-    #[serde(default)]
     pub censored: u64,
 }
 
