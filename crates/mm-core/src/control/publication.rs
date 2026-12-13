@@ -2058,7 +2058,14 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // utility at its own wealth.
     reference_wealth(inputs)?;
     let rows_started = std::time::Instant::now();
-    let shared = SharedOrdinary::build(inputs, work)?;
+    // A refusal while the shared rows are built names its stage and cost
+    // too: a failed solve keeps what it spent, not only a successful one.
+    let shared = SharedOrdinary::build(inputs, work).map_err(|reason| format!(
+        "{reason} (stage ordinary rows after {} ns of a {} ns applicability, {} exposure points, {} candidates, \
+         delivery reserve {} ns)",
+        elapsed_ns(rows_started), inputs.bridge_ns - inputs.now_ns, inputs.exposure.len(), inputs.candidates.len(),
+        inputs.publication_reserve_ns,
+    ))?;
     let mut stages = ReleaseStages { ordinary_rows_ns: elapsed_ns(rows_started), ..ReleaseStages::default() };
     let limit = inputs.bridge_ns - inputs.now_ns;
     // Keep the time already spent on the cut inside H. A shorter
