@@ -1675,8 +1675,17 @@ mod tests {
     /// domain visited, and every one of them valued or refused (no lots is
     /// passed over).
     fn decide_every_lots(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, table: &ReleasedTable) -> Selection {
+        decide_every_lots_sending(cut, law, table, true)
+    }
+
+    /// `decide_every_lots` as a release's own-cut decision (`send_now`
+    /// false): every valued plan is retained in `valued`. The live decision
+    /// streams (only the baseline and the best stay, and plans its release
+    /// region dominates are not valued, `decide::Selector`), so a test
+    /// that reads the plans one by one decides this way.
+    fn decide_every_lots_sending(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, table: &ReleasedTable, send_now: bool) -> Selection {
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, law, table, None, &|_, _| Ok(()), true, &mut work).unwrap();
+        let selection = decide::decide(cut, law, table, None, &|_, _| Ok(()), send_now, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         assert_eq!(selection.coverage.valued + selection.coverage.refused, selection.coverage.plans);
@@ -1696,9 +1705,24 @@ mod tests {
         decide_with(cut, answered(), maximum_inventory_lots, measure, threshold, value)
     }
 
+    /// `decide_at` retaining every valued plan (`decide_every_lots_sending`).
+    fn decide_at_retaining(
+        cut: &ControlInputs<'_>, maximum_inventory_lots: u64, measure: Measure, threshold: f64,
+        value: &dyn Fn(&ClassKey, bool) -> f64,
+    ) -> Selection {
+        decide_with_sending(cut, answered(), maximum_inventory_lots, measure, threshold, value, false)
+    }
+
     fn decide_with(
         cut: &ControlInputs<'_>, laws: [crate::Result<PhaseLaw>; 3], maximum_inventory_lots: u64, measure: Measure,
         threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64,
+    ) -> Selection {
+        decide_with_sending(cut, laws, maximum_inventory_lots, measure, threshold, value, true)
+    }
+
+    fn decide_with_sending(
+        cut: &ControlInputs<'_>, laws: [crate::Result<PhaseLaw>; 3], maximum_inventory_lots: u64, measure: Measure,
+        threshold: f64, value: &dyn Fn(&ClassKey, bool) -> f64, send_now: bool,
     ) -> Selection {
         let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
         let law = DecisionLaw {
@@ -1707,7 +1731,7 @@ mod tests {
         };
         let table = release(cut, &law, &laws, measure, threshold, value);
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, &law, &table, None, &|_, _| Ok(()), true, &mut work).unwrap();
+        let selection = decide::decide(cut, &law, &table, None, &|_, _| Ok(()), send_now, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         if let Some(index) = selection.choice {
@@ -1834,7 +1858,7 @@ mod tests {
             state.core.orders[0].map_or(0.0, |order| worth(order.remaining))
                 .max(state.core.pending[0].and_then(|command| command.replacement).map_or(0.0, |requested| worth(requested.lots)))
         });
-        let selection = decide_every_lots(&cut, &law, &table);
+        let selection = decide_every_lots_sending(&cut, &law, &table, false);
         let legs = legs(&selection);
         assert!(matches!(legs.as_slice(), [JointLeg::Post { side: 1, lots: 3, .. }]), "{legs:?}");
         // Each legal bid lots at the chosen price was valued as its own plan.
@@ -1971,7 +1995,7 @@ mod tests {
         let venue = venue(101, 103, &[(101, 4), (103, 4)]);
         let cut = cut(&venue, 0, vec![resting(5, 1, 101, 1, 0)]);
         // Feature 6: the bid's lots ahead.
-        let selection = decide_at(&cut, 1, bid_ahead, 0.5, &|class, behind| match (working(class), behind) {
+        let selection = decide_at_retaining(&cut, 1, bid_ahead, 0.5, &|class, behind| match (working(class), behind) {
             ([true, _], false) => 0.0030,
             ([true, _], true) => 0.0019,
             ([false, _], _) => 0.0,
@@ -2010,7 +2034,7 @@ mod tests {
         // .0050 against Keep's .0010 (the ask of 1 lot alone), plus the
         // revaluation of the long lot at the new economic BBO.
         let winner = &selection.valued[selection.choice.unwrap()];
-        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, price_ticks: 102, lots: 1 })));
+        assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, price_ticks: 102, lots: 1 })), "{legs:?} {}", winner.advantage);
         let revaluation = (1.0 / TEST_WEALTH).ln_1p();
         assert!((winner.advantage - (0.0040 + revaluation)).abs() < 1e-12, "{}", winner.advantage);
     }
@@ -2022,7 +2046,7 @@ mod tests {
     fn amend_sizes_stop_at_the_capacity() {
         let venue = venue(100, 103, &[(100, 5), (103, 3)]);
         let cut = cut(&venue, 0, vec![resting(5, -1, 103, 1, 0)]);
-        let selection = decide_at(&cut, 3, ask_remaining, 1.5, &|_, _| 0.0);
+        let selection = decide_at_retaining(&cut, 3, ask_remaining, 1.5, &|_, _| 0.0);
         assert!(selection.omitted.is_empty());
         let largest = selection.valued.iter()
             .filter_map(|plan| match &plan.candidate.kind {
@@ -2176,7 +2200,9 @@ mod tests {
         let selection = decide::decide(&cut, &law, &table, None, &legal, true, &mut work).unwrap();
         assert!(selection.search_ended.as_deref().is_some_and(|reason| reason.contains("send-boundary")));
         assert_eq!(selection.coverage.refused, 0);
-        assert_eq!(selection.valued.len(), 3);
+        // The live decision streams: `valued` keeps the baseline and the
+        // best, `valued_count` every plan valued before the exhaustion.
+        assert_eq!(selection.valued_count, 3);
     }
 
 
