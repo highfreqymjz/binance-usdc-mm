@@ -2759,64 +2759,68 @@ impl State {
         let (margin, price) = account.margin()
             .ok_or("Unknown: inventory lattice requires a reconciled private account")?;
         let outstanding = high.checked_sub(low).ok_or("inventory obligation overflow")? / lot;
-        let net_extension = self.ledger.position.checked_sub(low)
-            .zip(high.checked_sub(self.ledger.position))
-            .map(|(sell, buy)| sell.max(buy) / lot)
-            .ok_or("inventory extension overflow")?;
+        // Existing reachable extension from the position in each direction:
+        // resting bids extend long, resting asks extend short.
+        let position = self.ledger.position;
+        let long_extension = high.checked_sub(position).ok_or("inventory extension overflow")? / lot;
+        let short_extension = position.checked_sub(low).ok_or("inventory extension overflow")? / lot;
         // Arithmetic ceiling only. The search admits size through the
         // account's money and venue margin checks below.
         let capacity = i64::MAX / lot - outstanding;
-        // The exit liability of a reachable inventory of `net` atoms in
-        // every direction the inventory can take: long where buying is
-        // authorized or a long is held, short likewise. Uncertifiable
-        // liability funds nothing new.
-        let position = self.ledger.position;
-        let directions: Vec<i64> = [1_i64, -1].into_iter()
-            .filter(|&direction| mandate.allows_side(direction) || position.signum() == direction)
-            .collect();
         let held_exit = self.exit_liability(position, price, price, now_ns).and_then(ExitLiability::total);
-        let exit = |net: i64| -> Result<[i128; 2]> {
-            let mut reachable = 0_i128;
-            for &direction in &directions {
-                let signed = net.checked_mul(direction).ok_or("exit quantity overflow")?;
-                reachable = reachable.max(self.exit_liability(signed, price, price, now_ns)?.total()?);
-            }
-            Ok([reachable, *held_exit.as_ref().map_err(|reason| reason.to_string())?])
-        };
-        let can_fund = |lots: i64| {
+        // Each direction is funded on its own exit liability: an inventory
+        // reached long is closed by selling into the bid book, one reached
+        // short by buying into the ask book, and the account never holds
+        // both at once. Taking the worse direction for both would let thin
+        // depth on one side shrink the other side's funded domain without
+        // any liability the account could incur there. The gross venue
+        // obligations (every resting order plus the new lots) are kept
+        // joint, as the venue margins them. Uncertifiable liability funds
+        // nothing new in its own direction.
+        let can_fund = |direction: i64, extension: i64, lots: i64| -> bool {
             let gross = (lots + outstanding) * lot;
-            let net = (lots + net_extension) * lot;
+            let net = (lots + extension) * lot;
+            let Some(signed) = net.checked_mul(direction) else { return false };
+            let Ok(held) = held_exit.as_ref() else { return false };
             contract.notional(price, net)
                 .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
-                .and_then(|_| exit(net))
-                .and_then(|exit| margin.check_obligations(contract, price, gross, exit))
+                .and_then(|_| self.exit_liability(signed, price, price, now_ns)?.total())
+                .and_then(|exit| margin.check_obligations(contract, price, gross, [exit, *held]))
                 .is_ok()
         };
         // Bracket the capacity near the account's actual funded size before
         // bisecting. The arithmetic ceiling can be many orders of magnitude
         // above the position this cut can carry.
-        let mut funded = 0;
-        let mut upper = capacity.min(1);
-        while upper > funded {
-            if !can_fund(upper) {
-                upper -= 1;
-                break;
+        let funded_in = |direction: i64, extension: i64| -> i64 {
+            if !(mandate.allows_side(direction) || position.signum() == direction) {
+                return 0;
             }
-            funded = upper;
-            upper = upper.saturating_mul(2).min(capacity);
-        }
-        while funded < upper {
-            let middle = upper - (upper - funded) / 2;
-            if can_fund(middle) {
-                funded = middle;
-            } else {
-                upper = middle - 1;
+            let mut funded = 0;
+            let mut upper = capacity.min(1);
+            while upper > funded {
+                if !can_fund(direction, extension, upper) {
+                    upper -= 1;
+                    break;
+                }
+                funded = upper;
+                upper = upper.saturating_mul(2).min(capacity);
             }
-        }
+            while funded < upper {
+                let middle = upper - (upper - funded) / 2;
+                if can_fund(direction, extension, middle) {
+                    funded = middle;
+                } else {
+                    upper = middle - 1;
+                }
+            }
+            funded
+        };
+        let funded_long = funded_in(1, long_extension);
+        let funded_short = funded_in(-1, short_extension);
         // Retain actual and still executable obligations even after funding
         // shrinks, including the interval between the position and flat.
-        let minimum = (low / lot).min(if mandate.allows_side(-1) { -funded } else { 0 });
-        let maximum = (high / lot).max(if mandate.allows_side(1) { funded } else { 0 });
+        let minimum = (low / lot).min(if mandate.allows_side(-1) { -funded_short } else { 0 });
+        let maximum = (high / lot).max(if mandate.allows_side(1) { funded_long } else { 0 });
         Ok(minimum..=maximum)
     }
 
