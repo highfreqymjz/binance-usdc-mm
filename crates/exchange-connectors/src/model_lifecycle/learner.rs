@@ -4293,6 +4293,7 @@ impl ControlSolver {
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
         let mut last_publication = self.last_publication.take();
+        let snapshot_before = last_publication.as_ref().and_then(|publication| publication.snapshot_sha256.clone());
         // Statistics formed since the last reconciliation (restored, continued
         // across unobserved records, rebuilt or started empty) take the
         // outcome counts of every command the Core state retains before any
@@ -4638,7 +4639,7 @@ impl ControlSolver {
                             state.clock_ns,
                             match state.control.as_ref() {
                                 Some(control) => control.active_valid_until_ns().saturating_sub(publication_reserve_ns),
-                                None if renewal_lead_ns > 0 => state.clock_ns.saturating_add(renewal_lead_ns),
+                                None if self.last_solve_ns > 0 => state.clock_ns.saturating_add(renewal_lead_ns),
                                 // No time rule: a span no clock reaches and an
                                 // Instant can still add (u64::MAX would overflow
                                 // `ResourceLimitedWork::new`'s deadline).
@@ -5023,7 +5024,17 @@ impl ControlSolver {
                 last_publication = Some(Arc::new(publication));
             }
         }
-        self.last_solve_ns = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        // The measured solve is the duration of a pass that delivered a new
+        // control snapshot. A pass stopped at its budget, refused, or one
+        // that only republished a model measures nothing: taking its length
+        // made the next budget that length again (Tokyo cc58fd1f,
+        // 2026-12-13: every first-release solve stopped at "publication
+        // deadline" after about 10 ms, 4957 times). Until a solve completes,
+        // the first solve is bounded by evidence only (final design §6.2).
+        let snapshot_after = last_publication.as_ref().and_then(|publication| publication.snapshot_sha256.as_ref());
+        if snapshot_after.is_some() && snapshot_after != snapshot_before.as_ref() {
+            self.last_solve_ns = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        }
         // A release the solve outlived is not withdrawn by its model's review
         // time: its own H decides, at installation.
         let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
@@ -5094,6 +5105,12 @@ impl ControlSolver {
     }
 
     /// What the last solve's refusal waits for, if no later cut can change it.
+    /// The measured duration of the last pass that delivered a new control
+    /// snapshot; 0 before the first.
+    pub(super) fn last_solve_ns(&self) -> u64 {
+        self.last_solve_ns
+    }
+
     pub(super) fn awaits(&self) -> Option<Awaits> {
         self.awaits
     }

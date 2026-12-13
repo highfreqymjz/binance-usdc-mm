@@ -998,7 +998,7 @@ fn work(
                     memory_continuity_interrupted, started, &status_path,
                     flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
-                flow.last_solve_ns.store(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                flow.last_solve_ns.store(solver.last_solve_ns(), Ordering::Relaxed);
                 let measured = unit.end();
                 Outcome::Solved {
                     generation,
