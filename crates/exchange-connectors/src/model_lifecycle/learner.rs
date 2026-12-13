@@ -4179,6 +4179,10 @@ pub(super) enum Awaits {
 /// built and the observations its operator status reports.
 #[derive(Default)]
 pub(super) struct ControlSolver {
+    /// Measured wall time of the last completed solve (ns): with the
+    /// measured publication delivery it is how long before an installed
+    /// model's review end its successor must start (`renewal_lead_ns`).
+    last_solve_ns: u64,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -4379,6 +4383,15 @@ impl ControlSolver {
             )?);
             Ok(())
         };
+        // Separate clocks (final design §6.2): the forgetting rate and the
+        // discounted exposure are statistics of the evidence; the review end
+        // `expires_ns` is when that evidence must be re-read, not a proof the
+        // forecast holds until then; each release's H is its own
+        // applicability; the solve budget is the measured time to deliver a
+        // release. A model is renewed when its successor would otherwise
+        // arrive after the review end: the last solve's measured duration
+        // plus the measured encoding, queueing and installation.
+        let renewal_lead_ns = self.last_solve_ns.saturating_add(publication_reserve_ns);
         if let Some(candidate) = candidate {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
                 m.market.parameters_sha256 != candidate.parameters_sha256
@@ -4386,10 +4399,8 @@ impl ControlSolver {
                     || m.market.features != MarketFeature::law(candidate.imbalance_levels).to_vec()
                     || replay_state.is_some_and(|state| state.clock_ns >= m.expires_ns
                         || (expires_ns.is_some_and(|end| end > m.expires_ns)
-                            && state.control.as_ref().map_or_else(
-                                || expires_ns.is_some_and(|end|
-                                    end.saturating_sub(m.expires_ns) >= m.expires_ns.saturating_sub(state.clock_ns)),
-                                |control| control.renewal_due(state.clock_ns))))
+                            && (m.expires_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
+                                || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns)))))
                     || m.market.qualification.is_some() != candidate.prospective.is_some()
                     || current.position.as_ref().is_some_and(|(sequence, _, state)| {
                         if let Some(installed) = &state.model {
@@ -4544,7 +4555,14 @@ impl ControlSolver {
                         usize::MAX,
                         super::resource_pressure::check_solver_memory,
                         solve_started,
-                        mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, expires_ns),
+                        // The command phases are refreshed for the next
+                        // release: they may take what is left before that
+                        // release must be handed over, never the review end.
+                        mm_core::control::inventory::ResourceLimitedWork::budget(
+                            state.clock_ns,
+                            state.control.as_ref().map_or(expires_ns, |control| control.active_valid_until_ns().min(expires_ns))
+                                .saturating_sub(publication_reserve_ns),
+                        ),
                     )?;
                     let unscored = current.execution.select_command_phases(&mut law, installed_law, &mut work);
                     if !unscored.is_empty() {
@@ -4920,6 +4938,7 @@ impl ControlSolver {
                 last_publication = Some(Arc::new(publication));
             }
         }
+        self.last_solve_ns = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if let Some((_, _, state)) = current.position.as_ref() {
             let age = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             if last_publication.as_ref().is_some_and(|p| state.clock_ns.saturating_add(age) >= p.model.expires_ns) {

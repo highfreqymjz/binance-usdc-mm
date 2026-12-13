@@ -1074,9 +1074,12 @@ impl PublicState {
         self.incumbent.as_ref().map(|incumbent| &incumbent.candidate)
     }
 
-    /// Statistical review deadline from the most recent *scored* public
-    /// observation. A fresh WAL/account cut cannot roll the deadline.
-    /// Discounted exposure integrates exp(-k age) over the observed span.
+    /// Review end of the public law: the most recent *scored* public
+    /// observation plus the discounted exposure ∫exp(−k·age) over the
+    /// observed span. It is an amount-of-evidence proxy that says when the
+    /// law must be re-read, not a proven period over which its forecast
+    /// holds; it is not the release applicability H nor any solve budget
+    /// (`ControlSolver::solve`). A fresh WAL/account cut cannot roll it.
     pub(super) fn review_until_ns(&self, now_ns: u64) -> Option<u64> {
         let candidate = self.incumbent()?;
         let (at, span) = match &self.trainer {
