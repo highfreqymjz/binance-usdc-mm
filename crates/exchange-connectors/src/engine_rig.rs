@@ -480,7 +480,7 @@ pub(crate) fn solve_quoting_release(
         )?),
         price_response_unavailable: None,
     };
-    let funding = state.funding_horizon_from_facts(model, &through, &[]);
+    let funding = state.funding_horizon_from_facts(model, &through, &[], 0);
     let inputs = mm_core::control::snapshot::ContinuationInputs {
         publication_reserve_ns: 0,
         official_mark: Ok(mark_evidence),

@@ -302,6 +302,9 @@ enum Control {
 #[derive(Default)]
 struct Flow {
     publication_reserve_ns: AtomicU64,
+    /// Measured duration of the last control solve, the solve part of the
+    /// renewal lead (`ControlSnapshot::renewal_due`).
+    last_solve_ns: AtomicU64,
     /// The observation thread, to wake it.
     observer: OnceLock<std::thread::Thread>,
     /// The last committed record and the Core clock there.
@@ -833,8 +836,8 @@ impl Reference {
         }
     }
 
-    fn of(control: &ControlSnapshot, state: &State) -> Self {
-        if control.renewal_due(state.clock_ns) {
+    fn of(control: &ControlSnapshot, state: &State, lead_ns: u64) -> Self {
+        if control.renewal_due(state.clock_ns, lead_ns) {
             Self::RenewalDue
         } else {
             Self::Serving
@@ -844,8 +847,8 @@ impl Reference {
     /// The installed control, or else a release that is in publication
     /// order, applies at the current facts and only waits for the lifecycle
     /// to install it: solving again would not install it sooner.
-    fn at(state: &State, installed: &Result<&ControlSnapshot>, release: Option<&Publication>) -> Self {
-        let installed = installed.as_ref().map_or(Self::Unserved, |control| Self::of(control, state));
+    fn at(state: &State, installed: &Result<&ControlSnapshot>, release: Option<&Publication>, lead_ns: u64) -> Self {
+        let installed = installed.as_ref().map_or(Self::Unserved, |control| Self::of(control, state, lead_ns));
         if installed == Self::Serving {
             return installed;
         }
@@ -856,7 +859,7 @@ impl Reference {
                     && state.check_control_publication_order(snapshot, now_ns).is_ok()
                     && state.check_control_applicability(snapshot, now_ns).is_ok()
             })
-            .map_or(installed, |(_, snapshot)| Self::of(snapshot, state))
+            .map_or(installed, |(_, snapshot)| Self::of(snapshot, state, lead_ns))
     }
 }
 
@@ -995,6 +998,7 @@ fn work(
                     memory_continuity_interrupted, started, &status_path,
                     flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
+                flow.last_solve_ns.store(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
                 let measured = unit.end();
                 Outcome::Solved {
                     generation,
@@ -1669,16 +1673,16 @@ impl Driver {
         {
             let judging = Instant::now();
             let now_ns = state.clock_ns;
-            if self.latest.as_ref().is_some_and(|p| now_ns >= p.model.expires_ns) {
-                self.latest = None;
-                self.awaiting = None;
-                self.status.solve_awaits = None;
-            }
+            // A held release is not dropped at its model's review time: the
+            // review bounds no use, and the release's own H is checked at
+            // installation.
             let dependencies = Dependencies::at(
                 &state, &self.learning, self.touch_evaluated, self.latest.as_deref(),
             )?;
             let installed = state.applicable_installed_control(now_ns);
-            let reference = Reference::at(&state, &installed, self.latest.as_deref());
+            let lead_ns = self.flow.last_solve_ns.load(Ordering::Relaxed)
+                .saturating_add(self.flow.publication_reserve_ns.load(Ordering::Relaxed));
+            let reference = Reference::at(&state, &installed, self.latest.as_deref(), lead_ns);
             Self::watch(
                 &mut self.status.reference, &mut self.watched_control, &mut self.requests.notes, self.solving,
                 &state, &installed, reference,

@@ -243,6 +243,14 @@ pub struct ConditionalExposureEvidence {
 }
 
 impl ConditionalExposureEvidence {
+    /// The same observed stays under another parameter identity on the same
+    /// memory basis. The partition is fitted per parameters, so it is left
+    /// for that fit (`fit_partition`).
+    pub fn reidentified(mut self, parameters_sha256: &str) -> Self {
+        self.parameters_sha256 = parameters_sha256.into();
+        self.partition = None;
+        self
+    }
     pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
         Self { partition: None, parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Vec::new() }
     }
@@ -1793,10 +1801,17 @@ impl PartialEq for Model {
     }
 }
 impl Model {
-    /// Outer lifetime of the structural economic model. Consumers check the
-    /// lifetime of any private evidence they actually use.
-    pub fn economic_valid_until(&self, now_ns: u64) -> Option<u64> {
-        (now_ns < self.expires_ns).then_some(self.expires_ns)
+    /// The structural model's own economic domain. Its review time
+    /// `expires_ns` says when the Learner must re-read the evidence (an
+    /// amount-of-evidence proxy), not that the forecast fails then, so it
+    /// bounds nothing here. What does bound a use is real evidence: a
+    /// valuation ends before the first Funding settlement without cash
+    /// evidence (`State::funding_horizon_from_facts`), a release applies for
+    /// its own H, market memory covers the public stream, and protection
+    /// keeps its own authority. Consumers check the lifetime of any private
+    /// evidence they actually use.
+    pub fn economic_valid_until(&self, _now_ns: u64) -> Option<u64> {
+        Some(u64::MAX)
     }
 
     /// A validated model bounds its component evidence by its publication cut.
@@ -1820,7 +1835,8 @@ impl Model {
     pub fn same_economic_law(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version
             && self.contract_sha256 == other.contract_sha256
-            && self.expires_ns == other.expires_ns
+            // The review time is not part of the law: a later re-read of
+            // the same evidence changes nothing a decision reads.
             && self.support == other.support
             && self.market.parameters_sha256 == other.market.parameters_sha256
             && self.market.shares_memory_basis(&other.market)

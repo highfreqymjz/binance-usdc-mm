@@ -223,6 +223,9 @@ pub struct ReleaseMetrics {
     pub candidates_total: usize,
     /// False when the exposure enumeration ended before every legal plan.
     pub exposure_complete: bool,
+    /// Measured time of each solve stage (`publication::ReleaseStages`).
+    #[serde(default)]
+    pub stages: crate::control::publication::ReleaseStages,
 }
 
 #[derive(Clone)]
@@ -238,6 +241,7 @@ pub struct ReleaseSolve {
     pub(crate) representation_bytes: u64,
     pub(crate) table_bytes: u64,
     pub(crate) currently_covered_states: usize,
+    pub(crate) stages: crate::control::publication::ReleaseStages,
     pub(crate) baseline_valued: bool,
     pub(crate) candidates_valued: usize,
     pub(crate) candidates_total: usize,
@@ -257,6 +261,7 @@ impl ReleaseSolve {
             candidates_valued: self.candidates_valued,
             candidates_total: self.candidates_total,
             exposure_complete: self.exposure_complete,
+            stages: self.stages,
             level_law_atoms: self.level_law_atoms,
         }
     }
@@ -2988,10 +2993,14 @@ impl State {
             };
             solver.validate()?;
             let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(now_ns)?;
-            // Structural ends only: the next official settlement window and
-            // the clock proof that maps it. Forecast age is rechecked at use.
-            let valid_until_ns = valid_until_ns
-                .min(earliest_ns).min(clock.valid_until_ns.unwrap_or(now_ns));
+            // Structural end only: the next official settlement window. The
+            // clock proof's freshness does not end the valuation: the proof
+            // is renewed, and each use maps the settlement again with the
+            // current proof and requires its window inside the priced one
+            // (`check_inventory_funding_at`), refusing only when it is not.
+            // Forecast age is rechecked at use.
+            let _ = &clock;
+            let valid_until_ns = valid_until_ns.min(earliest_ns);
             let model_sha = model.sha256()?;
             let cut_sha = self.working_transition_cut()?;
             let authorization_sha = self.authorization_identity()?.to_owned();
@@ -3261,7 +3270,9 @@ impl State {
         let previous_winner = self.last_decision.as_deref()
             .and_then(|record| record.decision.chosen())
             .map(|chosen| &chosen.candidate);
+        let exposure_started = std::time::Instant::now();
         let exposure = decide::exposure(&cut, &decision_law, previous_winner, &|_, _| Ok(()), work)?;
+        let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             baseline: &exposure.baseline,
@@ -3276,7 +3287,13 @@ impl State {
         let (baseline_valued, candidates_valued) = publication::candidate_coverage(&published, &inputs);
         let candidates_total = exposure.candidates.len();
         let exposure_complete = exposure.ended.is_none();
+        let table_started = std::time::Instant::now();
         let table = published.table(tick, partition, law.phases.clone())?;
+        let stages = crate::control::publication::ReleaseStages {
+            exposure_ns,
+            table_ns: u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            ..published.stages
+        };
         let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let canonical_states = published.representatives.nodes.len();
@@ -3291,7 +3308,7 @@ impl State {
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
-            baseline_valued, candidates_valued, candidates_total, exposure_complete,
+            baseline_valued, candidates_valued, candidates_total, exposure_complete, stages,
         }, refresh))
     }
 
@@ -3697,9 +3714,6 @@ impl State {
         &self, model: &Model, continuation: Arc<crate::control::snapshot::LocalContinuation>,
         evidence_through: crate::control::model::Watermark,
     ) -> Result<ControlSnapshot> {
-        if continuation.operating_end_ns > model.expires_ns {
-            return Err("Unknown: continuation exceeds model validity".into());
-        }
         // A value release is published at the cut it was solved at
         // (`ControlSnapshot::validate`). The exact settled flat policy has
         // no release and its continuation may be reused from an earlier
@@ -3711,7 +3725,7 @@ impl State {
         } else {
             self.clock_ns.max(continuation.valid_from_ns)
         };
-        let valid_until_ns = continuation.valid_until_ns.min(model.expires_ns);
+        let valid_until_ns = continuation.valid_until_ns;
         let snapshot = ControlSnapshot {
             sha256_cache: Default::default(),
             schema_version: crate::control::snapshot::SNAPSHOT_SCHEMA_VERSION,
@@ -4497,7 +4511,7 @@ impl State {
             (decision, working_cut)
         };
         decision.retain_execution_evidence();
-        let review_ns = decision.review_ns.min(model.expires_ns);
+        let review_ns = decision.review_ns;
         let mut plan = Plan::default();
         let mut certificate = None;
         if let Choice::Candidate(index) = decision.choice {
@@ -4596,8 +4610,8 @@ impl State {
     }
 
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
-        control.active_valid_until_ns().min(model.expires_ns)
-            .min(funding_limit_ns.saturating_sub(1))
+        let _ = model;
+        control.active_valid_until_ns().min(funding_limit_ns.saturating_sub(1))
     }
 
     /// Ordinary quoting is ready when the installed model is current, so its
@@ -4684,7 +4698,7 @@ impl State {
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
             .ok_or("Unknown: installed continuation lacks covered market memory")?;
         let control = self.current_publication(now_ns)?;
-        if model.expires_ns <= now_ns || control.active_model_sha256() != market.model_sha256.as_str() {
+        if control.active_model_sha256() != market.model_sha256.as_str() || model.sha256()? != control.active_model_sha256() {
             return Err("installed continuation does not cover the current model".into());
         }
         Ok(control)
@@ -4796,6 +4810,7 @@ impl State {
     pub fn funding_horizon_from_facts(
         &self, model: &Model, through: &crate::control::model::Watermark,
         predictions: &[crate::facts::LocalFundingPrediction],
+        renewal_lead_ns: u64,
     ) -> Result<crate::control::snapshot::HorizonFundingEvidence> {
         let now_ns = self.clock_ns;
         let mut operating_end_ns = self.valuation_end(model, now_ns)?;
@@ -4826,6 +4841,18 @@ impl State {
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(policy.timeout_ms as f64 / 1000.0);
         let disposal_ns = ((command_seconds(1) + rounds * command_seconds(0)) * 1e9).ceil() as u64;
+        // t < H ≤ T ≤ T_g ≤ T_evidence. Funding evidence is the upper bound,
+        // not the horizon. A release must stay applicable while it is
+        // produced and while its successor is: H − t ≥ 2·lead, with lead the
+        // measured solve plus delivery (`renewal_lead_ns`). Past H the
+        // cancel-and-reduce continuation runs to T and the measured disposal
+        // flattens by T_g; a longer T values nothing a decision reads before
+        // the successor replaces this release, so T = t + 2·lead. Before the
+        // first solve is measured (lead 0) only the evidence bounds T, and
+        // that solve's measurement sets the next.
+        if renewal_lead_ns > 0 {
+            operating_end_ns = operating_end_ns.min(now_ns.saturating_add(renewal_lead_ns.saturating_mul(2)));
+        }
         let target = operating_end_ns.saturating_add(disposal_ns);
         let cadence = history.following_regular_settlement_ms(forecast.next_funding_ms)
             .map(|following| following - forecast.next_funding_ms);
@@ -4898,6 +4925,32 @@ impl State {
             }
             unreachable!("the Funding calendar ends at the first settlement without evidence")
         };
+        // The model's own domain does not end the valuation
+        // (`Model::economic_valid_until`): the Funding evidence does. When it
+        // ended the calendar, T sits a measured disposal before T_g so the
+        // disposal propagates over [T, T_g] inside priced evidence, and never
+        // inside a settlement whose order against T is unresolved. The
+        // settlements are then split again at that T.
+        let mut first_excluded = first_excluded;
+        if cutoff_ns.saturating_sub(operating_end_ns) < disposal_ns {
+            operating_end_ns = cutoff_ns.saturating_sub(disposal_ns);
+            while let Some(straddling) = settlements.iter().chain(disposal.iter())
+                .find(|settlement| settlement.earliest_ns <= operating_end_ns && settlement.latest_ns > operating_end_ns)
+            {
+                operating_end_ns = straddling.earliest_ns.saturating_sub(1);
+            }
+            let mut all: Vec<_> = settlements.drain(..).chain(disposal.drain(..)).collect();
+            // Latest first, as built.
+            all.sort_by(|a, b| b.latest_ns.cmp(&a.latest_ns));
+            for settlement in all {
+                if settlement.latest_ns <= operating_end_ns {
+                    settlements.push(settlement);
+                } else {
+                    disposal.push(settlement);
+                }
+            }
+            first_excluded = disposal.iter().map(|settlement| settlement.earliest_ns).min();
+        }
         if operating_end_ns <= now_ns || cutoff_ns < operating_end_ns {
             return Err("Unknown: Funding evidence does not reach the valuation end".into());
         }
@@ -5174,7 +5227,7 @@ impl State {
             Some("model")
         } else if record.review_ns <= now_ns {
             Some("review elapsed")
-        } else if record.review_ns != record.decision.review_ns.min(model.expires_ns) {
+        } else if record.review_ns != record.decision.review_ns {
             Some("review")
         } else if record.reevaluate_ns > record.review_ns || record.reevaluate_ns <= evaluated_ns {
             Some("reevaluation")
@@ -6233,12 +6286,13 @@ impl State {
             _ => false,
         }
     }
-    /// Exclusive send deadline for new risk: the end of the installed
-    /// model's economic domain (the send's applicability, not an operating
-    /// end). Protection requests retain their own authorization and deadlines.
+    /// Exclusive send deadline for new risk from the installed model: none
+    /// beyond its economic domain (`Model::economic_valid_until`); each send
+    /// is bounded by its decision's review and the release it was certified
+    /// on. Protection requests retain their own authorization and deadlines.
     pub fn risk_send_deadline_ns(&self) -> Result<u64> {
         let model = self.model.as_ref().ok_or("no installed model for new risk")?;
-        Ok(model.expires_ns)
+        model.economic_valid_until(self.clock_ns).ok_or_else(|| "installed model has no economic domain".into())
     }
     fn terminal_report_unsettled(&self, id: u64, report: &TerminalReport) -> bool {
         self.orders.get(&id).is_none_or(|managed| {
