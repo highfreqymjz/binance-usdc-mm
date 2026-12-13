@@ -4226,6 +4226,16 @@ pub(super) struct ControlSolver {
     /// measured publication delivery it is how long before an installed
     /// model's review end its successor must start (`renewal_lead_ns`).
     last_solve_ns: u64,
+    /// Before any solve has delivered a control: a lower bound on the
+    /// renewal lead the solves so far have shown, doubled by each pass that
+    /// delivered none (`funding_horizon_from_facts`'s T = t + 2·lead). The
+    /// solve cost grows with T, so the T = 2·(cost + delivery) iteration is
+    /// started from below and rises to its fixed point, rather than the
+    /// first pass propagating to the end of the Funding evidence (hours) on
+    /// an unbounded budget before any release exists. Doubling reaches the
+    /// evidence end, the previous first horizon, in logarithmically many
+    /// passes if shorter horizons never deliver. 0 once a solve is measured.
+    unmeasured_lead_ns: u64,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -4850,7 +4860,16 @@ impl ControlSolver {
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving && !needs_stays).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
-                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions, renewal_lead_ns);
+                // Unmeasured lead: what this pass has already spent is a
+                // lower bound on its own cost, together with the doubled
+                // bound of the passes before it.
+                let horizon_lead_ns = if self.last_solve_ns == 0 {
+                    let spent = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    renewal_lead_ns.max(self.unmeasured_lead_ns).max(spent.saturating_add(publication_reserve_ns))
+                } else {
+                    renewal_lead_ns
+                };
+                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions, horizon_lead_ns);
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
@@ -5039,6 +5058,10 @@ impl ControlSolver {
         let snapshot_after = last_publication.as_ref().and_then(|publication| publication.snapshot_sha256.as_ref());
         if snapshot_after.is_some() && snapshot_after != snapshot_before.as_ref() {
             self.last_solve_ns = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.unmeasured_lead_ns = 0;
+        } else if self.last_solve_ns == 0 {
+            let spent = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.unmeasured_lead_ns = self.unmeasured_lead_ns.saturating_mul(2).max(spent);
         }
         // A release the solve outlived is not withdrawn by its model's review
         // time: its own H decides, at installation.

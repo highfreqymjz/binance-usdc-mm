@@ -9242,6 +9242,7 @@ impl<T: ?Sized> Clone for Encoded<T> {
 }
 impl<T: Serialize + ?Sized> Encoded<T> {
     pub fn of(value: Arc<T>) -> Result<Self> {
+        crate::finite::check(&*value)?;
         let json = serde_json::to_string(&*value).map_err(|e| e.to_string())?.into();
         Ok(Self { value, json })
     }
@@ -11225,6 +11226,10 @@ impl Engine {
             }
         }
         self.authenticate_publication_cuts(publication_cuts(&event))?;
+        // A non-finite number would be journaled as `null` and leave a
+        // durable record that recovery and the Watchdog cannot read: the
+        // event is refused here, before any state changes, naming the field.
+        crate::finite::check(&event)?;
         match &mut event {
             Event::InstallModel { cuts_verified, .. }
             | Event::InstallControl { cuts_verified, .. }
