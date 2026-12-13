@@ -13,6 +13,8 @@
 
 - [数学与算法规范](docs/FINAL_SYSTEM_DESIGN.md) · [基础设施不变量](docs/SYSTEM_INVARIANTS.md) · [实施现状、发布阻塞与 v1.x 后续优化](docs/IMPLEMENTATION_STATUS.md)
 - [部署](deploy/README.md) · [运行和恢复](docs/OPERATIONS.md) · [Agent 规则](AGENTS.md)
-- 上线资格 [#408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408)
+- [当前交接与总任务 #406](https://github.com/highfreqymjz/binance-usdc-mm/issues/406) · [实盘生产验收 #408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408) · [工程与 RSI #409](https://github.com/highfreqymjz/binance-usdc-mm/issues/409)
+
+维护顺序：真实启动和吞吐 → 首份及连续价值发布 → 合法正机会的实际订单链 → 成交后补单与反馈 → 证据驱动的递归改进（[RSI 合同](docs/FINAL_SYSTEM_DESIGN.md#64-recursive-self-improvementrsi--持续经营与可检验改进)，见 §6.4）。同一模型持续递归更新参数，适用 Model+Value 原子交付；不重新引入固定策略阈值或模型 TTL，不添加独立 Learner、回测或研究前置门。当前完整实盘资格和经营效果尚未验证，见实施现状。
 
 历史设计通过 Git 追溯，不作为生产备选实现。真实账务、授权及未决责任保留。
