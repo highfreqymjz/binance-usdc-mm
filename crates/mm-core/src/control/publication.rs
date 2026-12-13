@@ -158,7 +158,27 @@ pub(crate) struct PublishedValue {
     pub disposal_reward: Option<EnclosureTerm>,
     /// `ReleaseInputs::exposure_ended`.
     exposure_ended: Option<String>,
+    /// Measured duration of each stage of this release's solve.
+    pub stages: ReleaseStages,
+}
 
+/// Wall time of each stage of one release solve, nanoseconds: what a
+/// first release that fails to arrive spent where. `ordinary_rows_ns` is
+/// the shared ordinary generator; `disposal_ns` and `propagation_ns` sum
+/// over every candidate H tried (`horizons`), the selected one included.
+/// Exposure and table encoding are measured by the caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReleaseStages {
+    pub exposure_ns: u64,
+    pub ordinary_rows_ns: u64,
+    pub disposal_ns: u64,
+    pub propagation_ns: u64,
+    pub horizons: u32,
+    pub table_ns: u64,
+}
+
+fn elapsed_ns(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 use super::inventory::{string_heap, vec_heap};
@@ -2012,13 +2032,18 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // enters only when a read converts the published cash moments to log
     // utility at its own wealth.
     reference_wealth(inputs)?;
+    let rows_started = std::time::Instant::now();
     let shared = SharedOrdinary::build(inputs, work)?;
+    let mut stages = ReleaseStages { ordinary_rows_ns: elapsed_ns(rows_started), ..ReleaseStages::default() };
     let limit = inputs.bridge_ns - inputs.now_ns;
     // Keep the time already spent on the cut inside H. A shorter
     // horizon would expire before the shared rows even reach the solver.
     let delivery_ns = u128::from(inputs.publication_reserve_ns);
     let spent_ns = u64::try_from(work.elapsed().as_nanos().saturating_add(delivery_ns)).unwrap_or(u64::MAX);
-    if spent_ns >= limit { return Err("Unknown: applicability elapsed building ordinary rows".into()); }
+    if spent_ns >= limit {
+        return Err(format!("Unknown: applicability elapsed building ordinary rows (ordinary rows {} ns, delivery reserve {} ns, applicability {} ns)",
+            stages.ordinary_rows_ns, inputs.publication_reserve_ns, limit));
+    }
     let mut horizon = spent_ns + (limit - spent_ns).div_ceil(2);
     let mut best = None;
     let mut score = (0.0, f64::INFINITY, 0);
@@ -2027,8 +2052,10 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let before = work.remaining();
         let remaining = work.time_left();
         let refused = work.refusals();
-        match shared.finish(inputs, inputs.now_ns + horizon, budget, work) {
-            Ok(candidate) => {
+        stages.horizons = stages.horizons.saturating_add(1);
+        match shared.finish(inputs, inputs.now_ns + horizon, budget, work, &mut stages) {
+            Ok(mut candidate) => {
+                candidate.stages = stages;
                 let (mass, error, complete) = exposure_resolution(&candidate, inputs);
                 let serves_candidate = mass > 1.0;
                 if inputs.first_release && (serves_candidate || complete)
@@ -2065,11 +2092,15 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 })
         }) || best.is_some() && work.remaining() <= spent { break; }
     }
+    // A release that does not arrive names where its time went.
+    let spent = |reason: String| format!(
+        "{reason} (stages ns: ordinary rows {}, disposal {}, propagation {} over {} horizons, delivery reserve {})",
+        stages.ordinary_rows_ns, stages.disposal_ns, stages.propagation_ns, stages.horizons, inputs.publication_reserve_ns);
     if best.is_some() && work.elapsed().as_nanos().saturating_add(delivery_ns) >= u128::from(score.2) {
-        return Err("Unknown: selected release expired during propagation".into());
+        return Err(spent("Unknown: selected release expired during propagation".into()));
     }
-    best.ok_or_else(|| refusal.unwrap_or_else(||
-        "Unknown: release lacks a certified baseline at its start".into()))
+    best.map(|mut best: PublishedValue| { best.stages = stages; best }).ok_or_else(|| spent(refusal.unwrap_or_else(||
+        "Unknown: release lacks a certified baseline at its start".into())))
 }
 
 /// What a published value covers at its start, over the exposure it was
@@ -2128,6 +2159,7 @@ impl SharedOrdinary {
     /// absorbing continuation and the disposal from H, and the moments.
     fn finish(
         &self, inputs: &ReleaseInputs<'_>, bridge_ns: u64, budget: ErrorBudget, work: &mut dyn SolverWork,
+        stages: &mut ReleaseStages,
     ) -> Result<PublishedValue> {
         if !(inputs.now_ns < bridge_ns && bridge_ns <= inputs.bridge_ns) {
             return Err("candidate H outside the release's applicability".into());
@@ -2140,9 +2172,15 @@ impl SharedOrdinary {
         let band = Band {
             start_ns: candidate.now_ns, end_ns: bridge_ns, policy: self.reference.clone(), rows: self.rows.clone(),
         };
-        let disposal = disposal(&candidate, &representatives, disposal_budget, work)?;
+        let disposal_started = std::time::Instant::now();
+        let disposal = disposal(&candidate, &representatives, disposal_budget, work);
+        stages.disposal_ns = stages.disposal_ns.saturating_add(elapsed_ns(disposal_started));
+        let disposal = disposal?;
+        let propagation_started = std::time::Instant::now();
         let evaluated = ordinary_values(&candidate, representatives, vec![band], &disposal,
-            tail_budget, interpolation_budget, work)?;
+            tail_budget, interpolation_budget, work);
+        stages.propagation_ns = stages.propagation_ns.saturating_add(elapsed_ns(propagation_started));
+        let evaluated = evaluated?;
         Ok(PublishedValue {
             representatives: evaluated.representatives,
             bands: evaluated.bands,
@@ -2151,6 +2189,7 @@ impl SharedOrdinary {
             bridge_ns,
             disposal_reward: Some(disposal.reward),
             exposure_ended: candidate.exposure_ended.map(str::to_owned),
+            stages: *stages,
         })
     }
 }

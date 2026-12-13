@@ -223,6 +223,9 @@ pub struct ReleaseMetrics {
     pub candidates_total: usize,
     /// False when the exposure enumeration ended before every legal plan.
     pub exposure_complete: bool,
+    /// Measured time of each solve stage (`publication::ReleaseStages`).
+    #[serde(default)]
+    pub stages: crate::control::publication::ReleaseStages,
 }
 
 #[derive(Clone)]
@@ -238,6 +241,7 @@ pub struct ReleaseSolve {
     pub(crate) representation_bytes: u64,
     pub(crate) table_bytes: u64,
     pub(crate) currently_covered_states: usize,
+    pub(crate) stages: crate::control::publication::ReleaseStages,
     pub(crate) baseline_valued: bool,
     pub(crate) candidates_valued: usize,
     pub(crate) candidates_total: usize,
@@ -257,6 +261,7 @@ impl ReleaseSolve {
             candidates_valued: self.candidates_valued,
             candidates_total: self.candidates_total,
             exposure_complete: self.exposure_complete,
+            stages: self.stages,
             level_law_atoms: self.level_law_atoms,
         }
     }
@@ -3265,7 +3270,9 @@ impl State {
         let previous_winner = self.last_decision.as_deref()
             .and_then(|record| record.decision.chosen())
             .map(|chosen| &chosen.candidate);
+        let exposure_started = std::time::Instant::now();
         let exposure = decide::exposure(&cut, &decision_law, previous_winner, &|_, _| Ok(()), work)?;
+        let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             baseline: &exposure.baseline,
@@ -3280,7 +3287,13 @@ impl State {
         let (baseline_valued, candidates_valued) = publication::candidate_coverage(&published, &inputs);
         let candidates_total = exposure.candidates.len();
         let exposure_complete = exposure.ended.is_none();
+        let table_started = std::time::Instant::now();
         let table = published.table(tick, partition, law.phases.clone())?;
+        let stages = crate::control::publication::ReleaseStages {
+            exposure_ns,
+            table_ns: u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            ..published.stages
+        };
         let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let canonical_states = published.representatives.nodes.len();
@@ -3295,7 +3308,7 @@ impl State {
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
-            baseline_valued, candidates_valued, candidates_total, exposure_complete,
+            baseline_valued, candidates_valued, candidates_total, exposure_complete, stages,
         }, refresh))
     }
 
