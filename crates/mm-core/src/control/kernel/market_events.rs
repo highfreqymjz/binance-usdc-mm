@@ -1617,70 +1617,13 @@ impl ProductionLaw<'_> {
         let change = unit.mul(Interval::new(-Interval::from_integer(buy_atoms).upper,
             Interval::from_integer(sell_atoms).upper)?)?.sub(initial)?
             .add(Interval::new(-friction, friction)?)?;
-        // A triggered isolated liquidation is a certified interval
-        // successor, not total ruin, under these venue rules and this proof:
-        //
-        // 1. Scope. Only where the account policy is isolated margin with
-        //    automatic margin addition off (checked here): the position's
-        //    loss can then draw only on its own isolated collateral, never
-        //    on the rest of the wallet. Otherwise the full envelope above
-        //    stands unchanged.
-        // 2. The liquidated position. The venue cancels the position's open
-        //    orders and closes it, in full or in part, between the
-        //    bankruptcy price and the Mark; the clearance fee is charged
-        //    from the remaining isolated margin, never beyond it. A partial
-        //    liquidation leaves a remainder on the same collateral: its
-        //    later Mark moves, Funding and closeout draw on that collateral
-        //    too. Whatever of the collateral is left is the account's; a
-        //    deficit beyond it is the venue's (insurance fund, then ADL of
-        //    counterparties), not a debt of this account. So the
-        //    liquidated position, remainder included, changes the X-valued
-        //    wealth by at least −E_X, with E_X = basis + q·X its isolated
-        //    equity at X (upper end taken: the most there is to lose).
-        // 3. Funding. Funding on the remainder is debited from the same
-        //    isolated margin and so is inside E_X; Funding the envelope
-        //    charges on positions the commitments can open is inside the
-        //    flat envelope of 4. The Funding bound of the whole envelope is
-        //    still subtracted once more, so no settlement order between
-        //    liquidation and Funding can leave it uncovered.
-        // 4. Outstanding commitments. Orders resting or in flight can fill
-        //    before their cancel takes effect (late fills). Every such fill
-        //    opens or reduces exposure funded by margin reserved for that
-        //    order, and its cash, fees, Funding and worst-price valuation
-        //    are bounded by the same envelope taken with q = 0 (the flat
-        //    state's commitments, P_b and P_a), which charges every fill at
-        //    the worst price of the Mark support and never nets it against
-        //    the liquidated inventory.
-        // 5. Combination. The cash of the path is the liquidated position's
-        //    part plus the commitments' part, so its lower bound is
-        //    (flat envelope lower) − E_X − Funding bound. It only tightens
-        //    the lower end of the full envelope (the max of the two is
-        //    kept); the upper end and the moments' envelope are unchanged.
-        //    No liquidation price law is assumed and the account's other
-        //    wealth is never assumed to go to zero.
-        let isolated = contract.account_policy.margin_mode == crate::contracts::MarginMode::Isolated
-            && !contract.account_policy.auto_add_margin;
-        let change = if isolated && core.liquidation(contract).unwrap_or(false) {
-            let [_, basis_high] = core.isolated_basis.ok_or("Unknown: liquidation without an isolated basis")?;
-            let equity = Interval::from_integer(basis_high).div_positive(money)?.add(initial)?.upper.max(0.0);
-            let mut flat = *state;
-            flat.core.inventory = 0;
-            flat.core.isolated_basis = None;
-            let remaining = self.committed_boundary(&flat, release, work)?
-                .and_then(|certificate| certificate.support)
-                .map(|support| support.lower);
-            match remaining {
-                Some(remaining) => {
-                    let floor = Interval::point(remaining).sub(Interval::point(equity))?
-                        .sub(Interval::point(funding.upper))?.lower;
-                    if floor > change.upper {
-                        return Err("Unknown: liquidation floor exceeds its envelope".into());
-                    }
-                    Interval::new(change.lower.max(floor), change.upper)?
-                }
-                None => change,
-            }
-        } else { change };
+        // Liquidation remains an exit with the full conditional cash envelope.
+        // Isolated margin and disabled auto-add do not by themselves certify
+        // that all deficits are absorbed by the venue. Do not tighten this
+        // floor using isolated collateral or presumed insurance compensation.
+        // A tighter state-dependent bound needs an independently supported
+        // settlement/price/fee/remaining-obligation certificate (design §4.4,
+        // #410). The strict wealth read still rejects an uncertified floor.
         let support = change.hull(Interval::point(0.0));
         let capital = if opening == 0 {
             0.0
