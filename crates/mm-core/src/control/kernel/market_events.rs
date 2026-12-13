@@ -123,6 +123,50 @@ impl MarkUpdateLaw {
     }
 }
 
+/// An inductive price bound for the first-exit continuation only. Ordinary
+/// events always retain their actual absolute successors. A finite number
+/// of observed upward moves does not bound their number in continuous time.
+#[derive(Clone, Copy)]
+struct PriceEnvelope {
+    basis: i128,
+    sweep_atoms: i64,
+}
+
+impl PriceEnvelope {
+    fn of(shift: &ShiftLaw, mark: &MarkUpdateLaw, response: &PriceResponse,
+        depth: Option<&crate::control::model::DisposalDepthLaw>, tick: i64,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<Self>> {
+        work.charge(shift.marks.len().saturating_add(mark.bases.len()))?;
+        // A legal bid is strictly below the ask. Neither the shift clock
+        // (including level depletion) nor any print may raise the ask.
+        if shift.marks.iter().any(|(delta, p)| *p > 0.0 && delta[1] > 0) { return Ok(None); }
+        for class in response.joint_classes.iter().flatten() {
+            work.charge(class.aligned_marks.len().saturating_add(1))?;
+            if class.aligned_marks.iter().any(|(m, w)| *w > 0.0 && m.ask_change_ticks > 0) {
+                return Ok(None);
+            }
+        }
+        let basis = mark.bases.iter().map(|(basis, _)| *basis).max().unwrap_or(0).max(0);
+        // Costs are total lot-ticks. Even assigning the entire adverse
+        // cost to one filled lot bounds its execution above the mid.
+        let mut worst = 0.0_f64;
+        if let Some(depth) = depth {
+            if depth.tick_atoms != tick { return Ok(None); }
+            for side in depth.sides.iter().flatten() {
+                let law = &side.cost_support;
+                work.charge(law.covered.len().saturating_add(law.partial.len()))?;
+                for cost in law.covered.iter().chain(&law.partial).flatten() {
+                    cost.validate()?;
+                    worst = worst.max(cost.lower.abs()).max(cost.upper.abs());
+                }
+            }
+        }
+        if worst.ceil() >= i64::MAX as f64 { return Ok(None); }
+        Ok((worst.ceil() as i64).checked_mul(tick).map(|sweep_atoms| Self { basis, sweep_atoms }))
+    }
+}
+
 pub(crate) struct ProductionLaw<'a> {
     pub condition: &'a [ConditionRow],
     pub response: &'a PriceResponse,
@@ -130,6 +174,7 @@ pub(crate) struct ProductionLaw<'a> {
     pub market: &'a crate::joint::hawkes::Parameters,
     /// The aggressor side of each market law channel (+1 buyer, −1 seller).
     pub aggressor: &'a [i8],
+    envelope: Option<PriceEnvelope>,
     pub shift: std::result::Result<ShiftLaw, String>,
     pub mark: std::result::Result<MarkUpdateLaw, String>,
     /// Price atoms per tick: the BBO is in atoms, order prices in ticks.
@@ -205,6 +250,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub response: &'a PriceResponse,
     pub market: &'a crate::joint::hawkes::Parameters,
     pub aggressor: Vec<i8>,
+    envelope: Option<PriceEnvelope>,
     pub shift: std::result::Result<ShiftLaw, String>,
     pub mark: std::result::Result<MarkUpdateLaw, String>,
     pub tick_atoms: i64,
@@ -227,6 +273,7 @@ impl OwnedProductionLaw<'_> {
             response: self.response,
             market: self.market,
             aggressor: &self.aggressor,
+            envelope: self.envelope,
             shift: self.shift.clone(),
             mark: self.mark.clone(),
             tick_atoms: self.tick_atoms,
@@ -293,7 +340,13 @@ impl<'a> ProductionLaw<'a> {
         });
         let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
         let mark = MarkUpdateLaw::of(mark.mark_updates.as_ref()).map_err(|reason| unknown(&reason));
+        let envelope = match (&shift, &mark) {
+            (Ok(shifts), Ok(marks)) => PriceEnvelope::of(shifts, marks, response,
+                model.execution.disposal_depth.as_ref(), tick_atoms, work)?,
+            _ => None,
+        };
         Ok(OwnedProductionLaw {
+            envelope,
             chain,
             response,
             market: &model.market.parameters,
@@ -713,8 +766,8 @@ impl ProductionLaw<'_> {
                     if probability.width() > 64.0 * f64::EPSILON {
                         return Err("aligned trade share is not a point".into());
                     }
-                    let print_ticks = bbo[resting] + mark.price_offset_ticks;
-                    let next = [bbo[0] + mark.bid_change_ticks, bbo[1] + mark.ask_change_ticks];
+                    let print_ticks = bbo[resting].checked_add(mark.price_offset_ticks).ok_or("Unknown: print price overflow")?;
+                    let next = shifted_ticks(bbo, [mark.bid_change_ticks, mark.ask_change_ticks])?;
                     let ordinary = u64::try_from(mark.ordinary_lots.ok_or("Unknown: no ordinary lots of a print")?)
                         .map_err(|_| "negative ordinary lots")?;
                     let service = if ordinary == 0 {
@@ -807,7 +860,7 @@ impl ProductionLaw<'_> {
                             changes.push(Change::LevelRemove { side: resting, lots: external });
                         }
                     }
-                    changes.push(Change::EconomicBbo(Some(next.map(|ticks| ticks * self.tick_atoms))));
+                    changes.push(Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?)));
                     marks.push(JointMark {
                         probability: probability.midpoint() * service_probability,
                         changes,
@@ -847,7 +900,7 @@ impl ProductionLaw<'_> {
             if (at_touch[0] && bid < 0) || (at_touch[1] && ask > 0) {
                 continue;
             }
-            let next = [bbo[0] + bid, bbo[1] + ask];
+            let next = shifted_ticks(bbo, [bid, ask])?;
             if (0..2).any(|side| held[side].is_some_and(|price| beyond(side, next[side], price))) {
                 continue;
             }
@@ -861,7 +914,7 @@ impl ProductionLaw<'_> {
             kept += share;
             marks.push(JointMark {
                 probability: share,
-                changes: vec![Change::EconomicBbo(Some(next.map(|ticks| ticks * self.tick_atoms)))],
+                changes: vec![Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?))],
                 condition: state.core.market, phase: None, observed: true,
             });
         }
@@ -1071,7 +1124,7 @@ pub(crate) fn installation(
         let mut next = best;
         next[side] = price;
         Ok(vec![(vec![
-            Change::EconomicBbo(Some(next.map(|ticks| ticks * tick_atoms))),
+            Change::EconomicBbo(Some(bbo_atoms(next, tick_atoms)?)),
             Change::LevelSet { side, lots: 0 },
             resolve(0),
         ], 1.0)])
@@ -1459,7 +1512,7 @@ impl Levels<'_> {
                 let away: Vec<(i64, f64)> = shift.marks.iter().filter_map(|&([bid, ask], share)| {
                     let (own, other) = if side == 0 { (bid, ask) } else { (ask, bid) };
                     let moves_away = if side == 0 { own < 0 } else { own > 0 };
-                    let passes = held.is_some_and(|price| beyond(side, after[side] + own, price));
+                    let passes = held.is_some_and(|price| beyond(side, after[side].saturating_add(own), price));
                     (moves_away && other == 0 && !passes).then_some((own, share))
                 }).collect();
                 let total: f64 = away.iter().map(|(_, share)| share).sum();
@@ -1468,13 +1521,13 @@ impl Levels<'_> {
                 }
                 for (step, share) in away {
                     let mut moved = after;
-                    moved[side] += step;
+                    moved[side] = moved[side].checked_add(step).ok_or("Unknown: depleted touch overflow")?;
                     if moved[0] <= 0 || moved[1] <= moved[0] {
                         return Err("Unknown: a vacated level's move crosses the book".into());
                     }
                     let mut expanded = mark.clone();
                     expanded.probability *= share / total;
-                    expanded.changes.push(Change::EconomicBbo(Some(moved.map(|ticks| ticks * self.tick_atoms))));
+                    expanded.changes.push(Change::EconomicBbo(Some(bbo_atoms(moved, self.tick_atoms)?)));
                     self.complete(state, expanded, out, depth + 1)?;
                 }
                 return Ok(());
@@ -1500,7 +1553,16 @@ fn beyond(side: usize, price: i64, limit: i64) -> bool {
     if side == 0 { price < limit } else { price > limit }
 }
 
-/// The BBO of a state in ticks.
+fn shifted_ticks(bbo: [i64; 2], delta: [i64; 2]) -> Result<[i64; 2]> {
+    Ok([bbo[0].checked_add(delta[0]).ok_or("Unknown: bid shift overflow")?,
+        bbo[1].checked_add(delta[1]).ok_or("Unknown: ask shift overflow")?])
+}
+
+fn bbo_atoms(ticks: [i64; 2], tick: i64) -> Result<[i64; 2]> {
+    Ok([ticks[0].checked_mul(tick).ok_or("Unknown: bid price overflow")?,
+        ticks[1].checked_mul(tick).ok_or("Unknown: ask price overflow")?])
+}
+
 fn bbo_ticks(state: &ModelState, tick_atoms: i64, what: &str) -> Result<[i64; 2]> {
     let bbo = state.core.economic_bbo_atoms.ok_or_else(|| format!("Unknown: no identified BBO for {what}"))?;
     if tick_atoms <= 0 || bbo.iter().any(|atoms| atoms % tick_atoms != 0) {
@@ -1513,18 +1575,45 @@ fn bbo_ticks(state: &ModelState, tick_atoms: i64, what: &str) -> Result<[i64; 2]
 /// changes in the same order, condition leaf, phases and observation):
 /// their probabilities add, no mass is dropped (§4.2 "相同物理后继合并概率").
 fn merge_identical(marks: &mut Vec<JointMark>, work: &mut dyn SolverWork) -> Result<()> {
-    let mut merged: Vec<JointMark> = Vec::with_capacity(marks.len());
-    for mark in marks.drain(..) {
-        work.charge(merged.len().max(1))?;
-        match merged.iter_mut().find(|kept| {
-            kept.changes == mark.changes && kept.condition == mark.condition && kept.phase == mark.phase
-                && kept.observed == mark.observed
-        }) {
-            Some(kept) => kept.probability += mark.probability,
-            None => merged.push(mark),
+    let n = marks.len();
+    if n < 2 { return Ok(()) }
+    // Sort indices only. Finite interval endpoints make the derived order
+    // total here, including equality of signed zeros. Original index breaks
+    // ties so additions and output both retain their original order.
+    crate::control::inventory::reserve_solver_items::<usize>(work, n)?;
+    let mut order = Vec::new();
+    order.try_reserve_exact(n).map_err(|_| crate::control::inventory::allocation_refused(work, "event mark index"))?;
+    let levels = (n - 1).ilog2() as usize + 1;
+    for (i, mark) in marks.iter().enumerate() {
+        work.charge(levels.saturating_mul(mark.changes.len().saturating_add(2)))?;
+        for change in &mark.changes {
+            if let Change::Reduction { cost_ticks, .. } = change { cost_ticks.validate()?; }
         }
+        order.push(i);
     }
-    *marks = merged;
+    let key = |i: usize| {
+        let mark = &marks[i];
+        (mark.condition, mark.phase, mark.observed, &mark.changes)
+    };
+    order.sort_unstable_by(|&a, &b| key(a).partial_cmp(&key(b)).expect("finite event marks").then(a.cmp(&b)));
+    let mut kept = 0;
+    for i in 0..n {
+        let next = order[i];
+        if kept > 0 {
+            let first = order[kept - 1];
+            let (a, b) = (&marks[first], &marks[next]);
+            if a.condition == b.condition && a.phase == b.phase && a.observed == b.observed && a.changes == b.changes {
+                let mass = b.probability;
+                marks[first].probability += mass;
+                continue;
+            }
+        }
+        order[kept] = next;
+        kept += 1;
+    }
+    order[..kept].sort_unstable();
+    for (to, &from) in order[..kept].iter().enumerate() { marks.swap(to, from); }
+    marks.truncate(kept);
     Ok(())
 }
 
@@ -1550,21 +1639,40 @@ impl ProductionLaw<'_> {
         let Some(clearance) = contract.liquidation_fee_18 else { return Ok(None) };
         let Some(taker) = release.disposal_economics.pricing.taker_fee else { return Ok(None) };
         let Some([bid, ask]) = core.economic_bbo_atoms else { return Ok(None) };
-        let cap = contract.limits.max_price;
-        if cap <= 0 || bid <= 0 || ask <= bid || ask > cap
+        let Some(envelope) = self.envelope else { return Ok(None) };
+        if bid <= 0 || ask <= bid
             || !contract.fee_schedule.as_ref().is_some_and(|s| s.usable_at(release.cutoff_ns / 1_000_000))
+        { return Ok(None); }
+        // An existing or pending limit can be above today's ask. New
+        // absorption quotes are at the touch. PRICE_FILTER only constrains
+        // order submission and never supplies a future market maximum.
+        // A reference sell behind the ask can acquire a higher price
+        // repeatedly. This certificate only covers nonexpanding policies.
+        use crate::control::reference::RelativeCommand;
+        if release.reference.decisions.values().flatten().any(|command| matches!(command,
+            RelativeCommand::Post { side: 1, improve_ticks, .. }
+            | RelativeCommand::Amend { side: 1, improve_ticks, .. } if *improve_ticks < 0
+        )) { return Ok(None); }
+        let mut top = ask;
+        let commands = core.pending.iter().flatten()
+            .chain(core.deferred.iter().flatten().map(|intent| &intent.command))
+            .chain(core.reduce.iter().map(|reduce| &reduce.command));
+        for ticks in core.orders.iter().flatten().map(|order| order.price_ticks)
+            .chain(commands.filter_map(|command| command.replacement.map(|order| order.price_ticks)))
+            .chain(core.own_level.iter().flatten().map(|level| level.price_ticks))
         {
-            return Ok(None);
+            let Some(price) = ticks.checked_mul(self.tick_atoms) else { return Ok(None) };
+            top = top.max(price);
         }
-        let Ok(mark_law) = &self.mark else { return Ok(None) };
-        work.charge(mark_law.bases.len().saturating_add(release.funding.len()).saturating_add(contract.maintenance.len()))?;
+        work.charge(release.funding.len().saturating_add(contract.maintenance.len()))?;
         let scale = 10_i128.pow(crate::facts::MARK_EXACT_SCALE.into());
-        let basis = mark_law.bases.iter().map(|(basis, _)| *basis).max().unwrap_or(0).max(0);
+        let basis = envelope.basis;
         let Some(current) = core.official_mark_exact_atoms else { return Ok(None) };
-        let ceiling = (i128::from(cap) * scale).checked_add(basis / 2 + basis % 2)
+        let ceiling = (i128::from(top) * scale).checked_add(basis / 2 + basis % 2)
             .ok_or("Unknown: Mark envelope overflow")?.max(current);
         let max_mark = i64::try_from(ceiling / scale + i128::from(ceiling % scale != 0))
             .map_err(|_| "Unknown: Mark outside price units")?;
+        let Some(cap) = top.checked_add(envelope.sweep_atoms).map(|p| p.max(max_mark)) else { return Ok(None) };
         // Ordinary reference fills are bounded by the two-sided commitment
         // potential (final plan §3.2): P_b, P_a bound the cumulative Maker
         // buys and sells, the declared inventory absorption included, so

@@ -480,9 +480,10 @@ pub(crate) fn solve_quoting_release(
         )?),
         price_response_unavailable: None,
     };
-    let funding = state.funding_horizon_from_facts(model, &through, &[], 0);
+    let funding = state.funding_horizon_from_facts(model, &through, &[]);
     let inputs = mm_core::control::snapshot::ContinuationInputs {
         publication_reserve_ns: 0,
+        memory_headroom: None,
         official_mark: Ok(mark_evidence),
         funding,
         solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
@@ -694,6 +695,7 @@ mod tests {
         let state = rig.engine.state();
         let inputs = mm_core::control::snapshot::ContinuationInputs {
             publication_reserve_ns: 0,
+        memory_headroom: None,
             official_mark: Err("flat: not read".into()),
             funding: Err("flat: not read".into()),
             solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,

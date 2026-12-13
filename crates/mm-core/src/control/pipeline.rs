@@ -600,6 +600,7 @@ pub(crate) fn stage(
 ///   are combined as a product: the phase posterior is conditioned on the
 ///   command's age only (declared conditional independence, as above).
 pub(crate) struct StageCut {
+    wealth: Option<Interval>,
     /// Obligations: the Core's orders, commands in flight, deferred intents,
     /// inventory (lots) and BBO (atoms) as one model state; its `market` is
     /// the MarketCondition, the condition leaf of the cut
@@ -650,11 +651,9 @@ impl StageCut {
     /// A flat cut has zero log reward from submitting ordinary orders.
     /// Immediate answers can install or remove orders and move the BBO,
     /// but they cannot fill. At most four branches are made per side.
-    pub(crate) fn zero_reward_support(&self) -> Option<(usize, f64)> {
-        (self.obligations.inventory == 0 && self.belief.iter().all(|atom| atom.1 == [0, 0])).then(|| (
-            self.belief.len().saturating_mul(self.reduce_phase.len()).saturating_mul(16),
-            self.probability_tv,
-        ))
+    pub(crate) fn zero_reward_support(&self) -> Option<(Interval, f64)> {
+        (self.obligations.inventory == 0 && self.belief.iter().all(|atom| atom.1 == [0, 0]))
+            .then_some((self.wealth?, self.probability_tv))
     }
 
     pub(crate) fn new(
@@ -738,7 +737,7 @@ impl StageCut {
         if belief.is_empty() {
             return Err("staged belief has no mass".into());
         }
-        Ok(Self { obligations, belief, probability_tv: (probability_l1 / 2.0).min(1.0), reduce_phase })
+        Ok(Self { wealth: cut.economic_wealth, obligations, belief, probability_tv: (probability_l1 / 2.0).min(1.0), reduce_phase })
     }
 
     pub(crate) fn stage(

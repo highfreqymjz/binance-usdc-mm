@@ -627,10 +627,6 @@ impl Representatives {
         self.by_physical.get(&physical)?.get(&value).copied()
     }
 
-    pub(crate) fn funding_index(&self, state: &ModelState) -> Option<usize> {
-        self.index(state)
-    }
-
     /// The row of `state`, a new one when it is none yet, admitted against
     /// the resources first: past them the refusal is the error (the build
     /// keeps the rows not expanded as unbuilt responsibilities, their
@@ -870,7 +866,8 @@ pub(crate) enum RowStatus {
 /// separate.
 #[derive(Clone, Debug)]
 pub(crate) struct JointRows {
-    /// Unmerged monetary marks for a physical-state reward build.
+    cash_graph: std::sync::OnceLock<crate::control::value::reward_moments::CashGraph>,
+    /// Monetary marks aggregated by physical successor.
     reward_rows: Option<Vec<crate::control::value::reward_moments::RewardRow>>,
     pub row_start: Vec<usize>,
     pub column: Vec<usize>,
@@ -1416,7 +1413,9 @@ pub(crate) fn build_rows(
     counting: Option<Counting>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    build_rows_inner(representatives, law, policy, economics, counting, None, work)
+    let mut rows = RowAssembly::default();
+    rows.expand(representatives, law, policy, economics, counting, None, work)?;
+    rows.finish(representatives, policy, work)
 }
 
 /// Build cash moments from the same marked production law on physical rows.
@@ -1433,7 +1432,10 @@ pub(crate) fn build_reward_rows(
     boundary_width: BoundaryWidth<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    build_rows_inner(representatives, law, policy, economics, None, Some((horizon_ns, disposal_horizon_ns, support_ends, boundary_width)), work)
+    let mut rows = RowAssembly::default();
+    rows.expand_reward(representatives, law, policy, economics, horizon_ns, disposal_horizon_ns,
+        support_ends, boundary_width, work)?;
+    rows.finish(representatives, policy, work)
 }
 
 /// The remaining cash width ΔV of an unbuilt state's own first-exit
@@ -1441,347 +1443,440 @@ pub(crate) fn build_reward_rows(
 /// certified: the economic uncertainty that leaving it unbuilt costs.
 pub(crate) type BoundaryWidth<'a> = &'a mut dyn FnMut(&ModelState, &mut dyn SolverWork) -> Result<f64>;
 
-fn build_rows_inner(
-    representatives: &mut Representatives,
-    law: &dyn EventLaw,
-    policy: &dyn ReactivePolicy,
-    economics: &RowEconomics<'_>,
+/// One frozen policy on an append-only representation. Canonical row
+/// numbers never change, so new Funding cursors and other policies only
+/// extend the suffix. Pack CSR once after closure or interruption.
+#[derive(Default)]
+pub(crate) struct RowAssembly {
+    built: Vec<std::result::Result<NodeRow, RowStatus>>,
     counting: Option<Counting>,
-    reward: Option<(u64, Option<u64>, &[usize], BoundaryWidth<'_>)>,
-    work: &mut dyn SolverWork,
-) -> Result<JointRows> {
-    let retain_rewards = reward.is_some();
-    let horizon = reward.as_ref().map_or(0, |(ns, _, _, _)| *ns) as f64 / 1e9;
-    let disposal_horizon = reward.as_ref().and_then(|(_, ns, _, _)| *ns).map(|ns| ns as f64 / 1e9);
-    let support_ends: &[usize] = reward.as_ref().map_or(&[], |(_, _, ends, _)| *ends);
-    let mut boundary_width = reward.map(|(_, _, _, width)| width);
-    if representatives.nodes.iter().all(|node| node.exposure == 0.0) {
-        return Err("generator build needs conditional exposure points".into());
+    retain_rewards: bool,
+    fastest: f64,
+    edges: usize,
+    final_slot: bool,
+    interrupted: bool,
+}
+
+impl RowAssembly {
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupted
     }
-    if counting.is_none() && representatives.nodes.iter().any(|node| node.exposure > 0.0 && node.state.core.fills != [0; 2]) {
-        return Err("generator exposure carries cumulative fills without a counting extension".into());
+
+    pub(crate) fn covers(&self, count: usize) -> bool {
+        self.built.len() == count
     }
-    if representatives.anchors != identity_anchors(counting) {
-        return Err("generator rows are built with the anchors of their representation".into());
+
+    pub(crate) fn expand_reward(
+        &mut self, representatives: &mut Representatives, law: &dyn EventLaw,
+        policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>, horizon_ns: u64,
+        disposal_horizon_ns: Option<u64>, support_ends: &[usize],
+        boundary_width: BoundaryWidth<'_>, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        self.expand(representatives, law, policy, economics, None,
+            Some((horizon_ns, disposal_horizon_ns, support_ends, boundary_width)), work)
     }
-    let seeds = representatives.nodes.len();
-    reserve_solver_items::<usize>(work, seeds)?;
-    reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, seeds)?;
-    let mut order: Vec<_> = (0..seeds).collect();
-    // Ordinary exposure rows already form contiguous groups in first
-    // use order (Keep, compatible previous plan, then domain order).
-    // Do not interleave rare branches of one action with the likely
-    // branches of another. Outside those groups keep weight priority.
-    let grouped = support_ends.last().copied().unwrap_or(0);
-    if grouped > seeds || support_ends.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err("invalid generator support partition".into());
-    }
-    if counting.is_none() {
-        order[grouped..].sort_unstable_by(|&a, &b| {
-            representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
-                .then_with(|| a.cmp(&b))
-        });
-    }
-    let mut group = 0;
-    let mut built = Vec::with_capacity(seeds);
-    built.resize_with(seeds, || Err(RowStatus::Unbuilt));
-    let mut events = Vec::new();
-    let mut predicted_at = None;
-    let mut scratch = crate::control::forecast::TiltScratch::default();
-    let mut final_slot = false;
-    if counting.is_none() && retain_rewards {
-        let refused = work.refusals();
-        match Representatives::reserve_final_destination(work) {
-            Ok(()) => final_slot = true,
-            Err(_) if work.refused_since(refused) => work.recovered(),
-            Err(error) => return Err(error),
+
+    fn expand(
+        &mut self,
+        representatives: &mut Representatives,
+        law: &dyn EventLaw,
+        policy: &dyn ReactivePolicy,
+        economics: &RowEconomics<'_>,
+        counting: Option<Counting>,
+        reward: Option<(u64, Option<u64>, &[usize], BoundaryWidth<'_>)>,
+        work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        let retain_rewards = reward.is_some();
+        let horizon = reward.as_ref().map_or(0, |(ns, _, _, _)| *ns) as f64 / 1e9;
+        let disposal_horizon = reward.as_ref().and_then(|(_, ns, _, _)| *ns).map(|ns| ns as f64 / 1e9);
+        let support_ends: &[usize] = reward.as_ref().map_or(&[], |(_, _, ends, _)| *ends);
+        let mut boundary_width = reward.map(|(_, _, _, width)| width);
+        let first = self.built.len();
+        let seeds = representatives.nodes.len();
+        if first != 0 && first == seeds {
+            return Ok(());
         }
-    }
-    // Work for the reverse graph, SCC bounds, sparse propagation and
-    // publication must still fit after each expansion. Measure the cost
-    // of the actual rows here, not a machine-specific state limit.
-    let started = std::time::Instant::now();
-    let initial_work = work.remaining();
-    let mut fastest = 0.0_f64;
-    let mut edges = 0usize;
-    let mut next = 0;
-    let mut priority = std::collections::BTreeSet::new();
-    // Per state: reach mass, own boundary width ΔV (negative: not yet
-    // certified), and the estimated cost ĉ of building its row.
-    let mut reach: Vec<(f64, f64, f64)> = Vec::new();
-    if retain_rewards {
-        reserve_solver_items::<(f64, f64, f64)>(work, seeds)?;
-        reach.extend(representatives.nodes.iter().map(|node| (node.exposure, 0.0, 1.0)));
-    }
-    while next < representatives.nodes.len() {
-        if retain_rewards && next > 0 {
-            let size = representatives.nodes.len();
-            let sparse = size.saturating_add(edges);
-            let certification = sparse.saturating_mul(2).saturating_mul(2);
-            // One sparse advance and at least one dense accumulation
-            // per Poisson step. The actual tail proof and memory
-            // reservations remain mandatory after this cost estimate.
-            let steps = (fastest * horizon).ceil() as usize;
-            let propagation = sparse.saturating_add(size).saturating_mul(steps.max(1));
-            let publication = size.saturating_mul(2);
-            let finish = certification.saturating_add(propagation).saturating_add(publication);
-            let spent = initial_work.saturating_sub(work.remaining());
-            let next_row = spent.div_ceil(next).max(1);
-            let disposal = disposal_horizon.map_or(0, |duration| {
-                let steps = ((fastest * duration).ceil() as usize).max(1);
-                next_row.saturating_mul(size)
-                    .saturating_add(certification)
-                    .saturating_add(sparse.saturating_add(size).saturating_mul(steps))
+        let added_seeds = seeds.checked_sub(first).ok_or("generator representation shrank")?;
+        if first == 0 && representatives.nodes.iter().all(|node| node.exposure == 0.0) {
+            return Err("generator build needs conditional exposure points".into());
+        }
+        if counting.is_none() && representatives.nodes[first..].iter().any(|node| node.exposure > 0.0 && node.state.core.fills != [0; 2]) {
+            return Err("generator exposure carries cumulative fills without a counting extension".into());
+        }
+        if representatives.anchors != identity_anchors(counting) {
+            return Err("generator rows are built with the anchors of their representation".into());
+        }
+        self.counting = counting;
+        self.retain_rewards = retain_rewards;
+        reserve_solver_items::<usize>(work, added_seeds)?;
+        reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, added_seeds)?;
+        let mut order: Vec<_> = (first..seeds).collect();
+        // Ordinary exposure rows already form contiguous groups in first
+        // use order (Keep, compatible previous plan, then domain order).
+        // Do not interleave rare branches of one action with the likely
+        // branches of another. Outside those groups keep weight priority.
+        // All later seeds were appended by a different policy or Funding.
+        // The original action partition has already been consumed.
+        let support_ends = if first == 0 { support_ends } else { &[] };
+        let grouped = support_ends.last().copied().unwrap_or(0);
+        if grouped > seeds || support_ends.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("invalid generator support partition".into());
+        }
+        if counting.is_none() {
+            order[grouped..].sort_unstable_by(|&a, &b| {
+                representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
+                    .then_with(|| a.cmp(&b))
             });
-            // Project the outstanding rows of the *whole* next support,
-            // not just its most likely branch. The estimate only orders
-            // work. Each row still faces real resource admission and any
-            // interruption still needs the usual boundary certificate.
-            while support_ends.get(group).is_some_and(|&end| end <= next) {
-                group += 1;
-            }
-            let pending = support_ends.get(group).map_or(1, |end| *end - next);
-            let required = finish.saturating_add(next_row.saturating_mul(pending)).saturating_add(disposal);
-            if work.remaining() <= required || work.time_left().is_some_and(|left| {
-                let elapsed = started.elapsed().as_nanos();
-                let projected = elapsed.saturating_mul(required as u128) / spent.max(1) as u128;
-                left.as_nanos() <= projected
-            }) {
-                break;
+        }
+        let mut group = 0;
+        let built = &mut self.built;
+        built.resize_with(seeds, || Err(RowStatus::Unbuilt));
+        let mut events = Vec::new();
+        let mut predicted_at = None;
+        let mut scratch = crate::control::forecast::TiltScratch::default();
+        let mut final_slot = self.final_slot;
+        if first == 0 && counting.is_none() && retain_rewards {
+            let refused = work.refusals();
+            match Representatives::reserve_final_destination(work) {
+                Ok(()) => final_slot = true,
+                Err(_) if work.refused_since(refused) => work.recovered(),
+                Err(error) => return Err(error),
             }
         }
-        let index = if let Some(&seed) = order.get(next) {
-            seed
-        } else if retain_rewards {
-            let Some((_, std::cmp::Reverse(index))) = priority.pop_last() else { break };
-            index
-        } else { next };
-        let refused = work.refusals();
-        let state = representatives.nodes[index].state;
-        let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut scratch, &mut final_slot, retain_rewards) {
-            Ok(row) => Ok(row),
-            Err(_) if work.refused_since(refused) => {
-                work.recovered();
-                break;
-            }
-            Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
-            Err(error) => return Err(error),
-        };
-        let truncated = row.as_ref().is_ok_and(|row| row.truncated)
-            && !state.core.liquidation(economics.pricing.contract)?;
+        // Work for the reverse graph, SCC bounds, sparse propagation and
+        // publication must still fit after each expansion. Measure the cost
+        // of the actual rows here, not a machine-specific state limit.
+        let started = std::time::Instant::now();
+        let initial_work = work.remaining();
+        let initial_bytes = work.admitted();
+        let mut fastest = self.fastest;
+        let mut edges = self.edges;
+        let mut next = 0;
+        let mut priority = std::collections::BTreeSet::new();
+        // Per state: reach mass, own boundary width ΔV (negative: not yet
+        // certified), and the estimated cost ĉ of building its row.
+        let mut reach: Vec<(f64, f64, f64)> = Vec::new();
         if retain_rewards {
-            let added = representatives.nodes.len() - reach.len();
-            if added > 0 {
-                reserve_solver_items::<((f64, f64, f64), (u64, usize), std::result::Result<NodeRow, RowStatus>)>(work, added)?;
-                reach.resize(representatives.nodes.len(), (0.0, -1.0, 1.0));
-                built.resize_with(reach.len(), || Err(RowStatus::Unbuilt));
-            }
-            let mass = reach[index].0;
-            reach[index].0 = -1.0;
-            if let Ok(source) = &row {
-                edges = edges.saturating_add(source.reward_marks.len());
-                fastest = fastest.max(source.reward_marks.values().map(|edge| edge.rate).sum());
-                let total: f64 = source.entries.values().map(|entry| entry.0).sum();
-                let arrival = -(-total * horizon).exp_m1();
-                // Final plan §5.2: Priority = h·ΔV/ĉ. h is the reach mass
-                // (a first-arrival heuristic, not a certified first-exit
-                // probability: it orders work and proves nothing), ΔV the
-                // state's own boundary certificate width, ĉ the nonzeros
-                // of the row that discovered it plus one.
-                let cost = (source.entries.len() + 1) as f64;
-                let key = |target: usize, (mass, width, cost): (f64, f64, f64)| {
-                    let score = if mass > 0.0 && width > 0.0 { mass * width / cost } else { 0.0 };
-                    (score.to_bits(), std::cmp::Reverse(target))
-                };
-                for (&target, &(rate, _)) in &source.entries {
-                    if target < seeds || reach[target].0 < 0.0 || !(total > 0.0) { continue; }
-                    if reach[target].1 < 0.0 {
-                        let width = match boundary_width.as_mut() {
-                            Some(width) => width(&representatives.nodes[target].state, work)?,
-                            None => f64::INFINITY,
-                        };
-                        if !(width >= 0.0) { return Err("boundary width is not a width".into()); }
-                        reach[target].1 = width;
-                        reach[target].2 = cost;
-                    } else {
-                        priority.remove(&key(target, reach[target]));
-                    }
-                    reach[target].0 += mass * arrival * (rate / total);
-                    reach[target].2 = reach[target].2.min(cost);
-                    priority.insert(key(target, reach[target]));
+            reserve_solver_items::<(f64, f64, f64)>(work, added_seeds)?;
+            reach.extend(representatives.nodes[first..].iter().map(|node| (node.exposure, 0.0, 1.0)));
+        }
+        while first + next < representatives.nodes.len() {
+            if retain_rewards && next > 0 {
+                let size = representatives.nodes.len();
+                let sparse = size.saturating_add(edges);
+                let certification = sparse.saturating_mul(2).saturating_mul(2);
+                // One sparse advance and at least one dense accumulation
+                // per Poisson step. The actual tail proof and memory
+                // reservations remain mandatory after this cost estimate.
+                let steps = (fastest * horizon).ceil() as usize;
+                let propagation = sparse.saturating_add(size).saturating_mul(steps.max(1));
+                let publication = size.saturating_mul(2);
+                let finish = certification.saturating_add(propagation).saturating_add(publication);
+                let spent = initial_work.saturating_sub(work.remaining());
+                let next_row = spent.div_ceil(next).max(1);
+                let disposal = disposal_horizon.map_or(0, |duration| {
+                    let steps = ((fastest * duration).ceil() as usize).max(1);
+                    next_row.saturating_mul(size)
+                        .saturating_add(certification)
+                        .saturating_add(sparse.saturating_add(size).saturating_mul(steps))
+                });
+                // Project the outstanding rows of the *whole* next support,
+                // not just its most likely branch. The estimate only orders
+                // work. Each row still faces real resource admission and any
+                // interruption still needs the usual boundary certificate.
+                while support_ends.get(group).is_some_and(|&end| end <= next) {
+                    group += 1;
+                }
+                let pending = support_ends.get(group).map_or(1, |end| *end - next);
+                let required = finish.saturating_add(next_row.saturating_mul(pending)).saturating_add(disposal);
+                // Memory, like time, must remain for what follows the rows:
+                // the reverse graph, certificates, the disposal rows and
+                // the propagation vectors are all sized by the rows and
+                // edges built here. Expansion stops while the host's
+                // measured unreserved headroom still holds as much again as
+                // these rows were admitted. The projection only orders
+                // work; every later buffer still faces real admission, and
+                // a refusal there is Unknown, never an overrun.
+                let expansion_bytes = work.admitted().saturating_sub(initial_bytes);
+                if work.remaining() <= required || work.time_left().is_some_and(|left| {
+                    let elapsed = started.elapsed().as_nanos();
+                    let projected = elapsed.saturating_mul(required as u128) / spent.max(1) as u128;
+                    left.as_nanos() <= projected
+                }) || work.memory_left().is_some_and(|left| left <= expansion_bytes) {
+                    break;
                 }
             }
-        }
-        if index < built.len() {
-            built[index] = row;
-        } else {
-            built.push(row);
-        }
-        next += 1;
-        if truncated {
-            break;
-        }
-    }
-    let nodes = representatives.nodes.len();
-    built.resize_with(nodes, || Err(RowStatus::Unbuilt));
-    // Absorbing stopped rows, by counted value.
-    let codes: Vec<usize> = built.iter().flatten()
-        .flat_map(|row| row.entries.keys().copied().filter(|&target| target >= STOPPED))
-        .collect::<std::collections::BTreeSet<usize>>().into_iter().collect();
-    let stopped: Vec<[u64; 2]> = match &counting {
-        Some(counting) => codes.iter().map(|&code| stopped_counts(code, counting)).collect(),
-        None => Vec::new(),
-    };
-    let place = |target: usize| -> usize {
-        if target >= STOPPED {
-            nodes + codes.binary_search(&target).expect("collected above")
-        } else {
-            target
-        }
-    };
-    let boundary_rows = nodes.checked_add(stopped.len()).ok_or("generator boundary row count overflow")?;
-    if retain_rewards {
-        reserve_solver_items::<crate::control::value::reward_moments::RewardRow>(work, boundary_rows)?;
-    }
-    let mut rows = JointRows {
-        reward_rows: retain_rewards.then(|| Vec::with_capacity(boundary_rows)),
-        row_start: vec![0],
-        column: Vec::new(),
-        rate: Vec::new(),
-        diagonal: Vec::new(),
-        reward: Vec::new(),
-        components: Vec::new(),
-        price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
-        status: Vec::new(),
-        boundary_value: Vec::with_capacity(boundary_rows),
-        stopped: stopped.clone(),
-        tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
-            let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
-            TiltCoupling { rate: empty(), increment: empty() }
-        })),
-    };
-    let absorbing = (0..stopped.len()).map(|_| Ok(NodeRow::empty()));
-    for row in built.into_iter().chain(absorbing) {
-        let (row, status) = match row {
-            Ok(row) if row.truncated => (row, RowStatus::Unbuilt),
-            Ok(row) => (row, RowStatus::Built),
-            Err(status) => (NodeRow::empty(), status),
-        };
-        let mut entries: Vec<(usize, (f64, f64))> = row.entries.iter().map(|(&target, &value)| (place(target), value)).collect();
-        entries.sort_unstable_by_key(|(target, _)| *target);
-        let mut departure = 0.0;
-        // The tilt response on L's pattern (a mark reaching a target with
-        // zero mass has no response): by placed target, per side.
-        let tilt_entries: BTreeMap<usize, [(f64, f64); 2]> = row.tilt.as_ref()
-            .map(|tilt| tilt.entries.iter().map(|(&target, &value)| (place(target), value)).collect())
-            .unwrap_or_default();
-        let mut tilt_departure = [0.0_f64; 2];
-        for (target, (rate, increment)) in entries {
-            if !(rate.is_finite() && rate >= 0.0 && increment.is_finite()) {
-                return Err("generator row entry is not finite".into());
+            let index = if let Some(&seed) = order.get(next) {
+                seed
+            } else if retain_rewards {
+                let Some((_, std::cmp::Reverse(index))) = priority.pop_last() else { break };
+                index
+            } else { next };
+            let refused = work.refusals();
+            let state = representatives.nodes[index].state;
+            let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut scratch, &mut final_slot, retain_rewards) {
+                Ok(row) => Ok(row),
+                Err(_) if work.refused_since(refused) => {
+                    work.recovered();
+                    break;
+                }
+                Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
+                Err(error) => return Err(error),
+            };
+            let truncated = row.as_ref().is_ok_and(|row| row.truncated)
+                && !state.core.liquidation(economics.pricing.contract)?;
+            if retain_rewards {
+                let added = representatives.nodes.len() - first - reach.len();
+                if added > 0 {
+                    reserve_solver_items::<((f64, f64, f64), (u64, usize), std::result::Result<NodeRow, RowStatus>)>(work, added)?;
+                    reach.resize(representatives.nodes.len() - first, (0.0, -1.0, 1.0));
+                    built.resize_with(representatives.nodes.len(), || Err(RowStatus::Unbuilt));
+                }
+                let mass = reach[index - first].0;
+                reach[index - first].0 = -1.0;
+                if let Ok(source) = &row {
+                    edges = edges.saturating_add(source.reward_marks.len());
+                    // Only physical departures enter L. Reward-only events
+                    // still contribute to sparse work and both cash moments.
+                    let total: f64 = source.entries.values().map(|entry| entry.0).sum();
+                    fastest = fastest.max(total);
+                    let arrival = -(-total * horizon).exp_m1();
+                    // Final plan §5.2: Priority = h·ΔV/ĉ. h is the reach mass
+                    // (a first-arrival heuristic, not a certified first-exit
+                    // probability: it orders work and proves nothing), ΔV the
+                    // state's own boundary certificate width, ĉ the nonzeros
+                    // of the row that discovered it plus one.
+                    let cost = (source.entries.len() + 1) as f64;
+                    let key = |target: usize, (mass, width, cost): (f64, f64, f64)| {
+                        let score = if mass > 0.0 && width > 0.0 { mass * width / cost } else { 0.0 };
+                        (score.to_bits(), std::cmp::Reverse(target))
+                    };
+                    for (&target, &(rate, _)) in &source.entries {
+                        if target < seeds || reach[target - first].0 < 0.0 || !(total > 0.0) { continue; }
+                        if reach[target - first].1 < 0.0 {
+                            // A settled successor already has its exact terminal
+                            // row. Preserve the incoming cash and arrival time,
+                            // without asking for a frontier bound or scheduling it.
+                            if counting.is_none() && policy.wealth_is_final(&representatives.nodes[target].state.core) {
+                                reach[target - first].0 = -1.0;
+                                built[target] = Ok(NodeRow::empty());
+                                continue;
+                            }
+                            let width = match boundary_width.as_mut() {
+                                Some(width) => width(&representatives.nodes[target].state, work)?,
+                                None => f64::INFINITY,
+                            };
+                            if !(width >= 0.0) { return Err("boundary width is not a width".into()); }
+                            reach[target - first].1 = width;
+                            reach[target - first].2 = cost;
+                        } else {
+                            priority.remove(&key(target, reach[target - first]));
+                        }
+                        reach[target - first].0 += mass * arrival * (rate / total);
+                        reach[target - first].2 = reach[target - first].2.min(cost);
+                        priority.insert(key(target, reach[target - first]));
+                    }
+                }
             }
-            rows.column.push(target);
-            rows.rate.push(rate);
-            departure += rate;
+            if index < built.len() {
+                built[index] = row;
+            } else {
+                built.push(row);
+            }
+            next += 1;
+            if truncated {
+                break;
+            }
+        }
+        let nodes = representatives.nodes.len();
+        if retain_rewards && nodes > built.len() {
+            reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, nodes - built.len())?;
+        }
+        built.resize_with(nodes, || Err(RowStatus::Unbuilt));
+        self.fastest = fastest;
+        self.edges = edges;
+        self.final_slot = final_slot;
+        // Liquidation is a real first exit. It must not stop other policies
+        // from closing newly admitted states on this same representation.
+        if retain_rewards {
+            self.interrupted = built[first..].iter().zip(&representatives.nodes[first..]).any(|(row, node)| {
+                let unfinished = match row {
+                    Ok(row) => row.truncated,
+                    Err(status) => matches!(status, RowStatus::Unbuilt),
+                };
+                unfinished && !policy.wealth_is_final(&node.state.core)
+                    && !matches!(node.state.core.liquidation(economics.pricing.contract), Ok(true))
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        self, representatives: &Representatives, policy: &dyn ReactivePolicy, work: &mut dyn SolverWork,
+    ) -> Result<JointRows> {
+        let Self { mut built, counting, retain_rewards, .. } = self;
+        let nodes = representatives.nodes.len();
+        if nodes > built.len() {
+            // Another policy or the calendar appended rows just as the work
+            // limit stopped expansion. Preserve their ETFSP obligations.
+            reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, nodes - built.len())?;
+        }
+        built.resize_with(nodes, || Err(RowStatus::Unbuilt));
+        // Absorbing stopped rows, by counted value.
+        let codes: Vec<usize> = if counting.is_some_and(|c| c.stop == StopRule::FirstPrintOrShift) {
+            built.iter().flatten()
+                .flat_map(|row| row.entries.range(STOPPED..).map(|(&target, _)| target))
+                .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let stopped: Vec<[u64; 2]> = match &counting {
+            Some(counting) => codes.iter().map(|&code| stopped_counts(code, counting)).collect(),
+            None => Vec::new(),
+        };
+        let place = |target: usize| -> usize {
+            if target >= STOPPED {
+                nodes + codes.binary_search(&target).expect("collected above")
+            } else {
+                target
+            }
+        };
+        let boundary_rows = nodes.checked_add(stopped.len()).ok_or("generator boundary row count overflow")?;
+        if retain_rewards {
+            reserve_solver_items::<crate::control::value::reward_moments::RewardRow>(work, boundary_rows)?;
+        }
+        let mut rows = JointRows {
+            cash_graph: Default::default(),
+            reward_rows: retain_rewards.then(|| Vec::with_capacity(boundary_rows)),
+            row_start: vec![0],
+            column: Vec::new(),
+            rate: Vec::new(),
+            diagonal: Vec::new(),
+            reward: Vec::new(),
+            components: Vec::new(),
+            price_increment: counting.map(|_| Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() }),
+            status: Vec::new(),
+            boundary_value: Vec::with_capacity(boundary_rows),
+            stopped,
+            tilt_response: counting.filter(|counting| counting.tilt_response).map(|_| [(); 2].map(|_| {
+                let empty = || Coupling { row_start: vec![0], column: Vec::new(), value: Vec::new(), diagonal: Vec::new() };
+                TiltCoupling { rate: empty(), increment: empty() }
+            })),
+        };
+        let absorbing = (0..rows.stopped.len()).map(|_| Ok(NodeRow::empty()));
+        for row in built.into_iter().chain(absorbing) {
+            let (row, status) = match row {
+                Ok(row) if row.truncated => (row, RowStatus::Unbuilt),
+                Ok(row) => (row, RowStatus::Built),
+                Err(status) => (NodeRow::empty(), status),
+            };
+            let mut departure = 0.0;
+            let mut tilt_departure = [0.0_f64; 2];
+            // BTreeMap emits increasing targets. Placement preserves that
+            // order: ordinary indices are unchanged and stopped codes are
+            // ranked in ascending order after all ordinary indices.
+            for (&code, &(rate, increment)) in &row.entries {
+                let target = place(code);
+                if !(rate.is_finite() && rate >= 0.0 && increment.is_finite()) {
+                    return Err("generator row entry is not finite".into());
+                }
+                rows.column.push(target);
+                rows.rate.push(rate);
+                departure += rate;
+                if let Some(coupling) = &mut rows.price_increment {
+                    coupling.column.push(target);
+                    coupling.value.push(increment);
+                }
+                if let Some(response) = &mut rows.tilt_response {
+                    let by_side = row.tilt.as_ref().and_then(|tilt| tilt.entries.get(&code))
+                        .copied().unwrap_or_default();
+                    for side in 0..2 {
+                        let (rate, increment) = by_side[side];
+                        if !(rate.is_finite() && increment.is_finite()) {
+                            return Err(response_error("generator tilt response is not finite"));
+                        }
+                        response[side].rate.column.push(target);
+                        response[side].rate.value.push(rate);
+                        response[side].increment.column.push(target);
+                        response[side].increment.value.push(increment);
+                        tilt_departure[side] += rate;
+                    }
+                }
+            }
+            if row.tilt.as_ref().is_some_and(|tilt| tilt.entries.keys().any(|code| !row.entries.contains_key(code))) {
+                return Err(response_error("a tilt response reaches a target the row does not"));
+            }
+            rows.row_start.push(rows.column.len());
+            rows.diagonal.push(-departure);
             if let Some(coupling) = &mut rows.price_increment {
-                coupling.column.push(target);
-                coupling.value.push(increment);
+                coupling.row_start.push(coupling.column.len());
+                coupling.diagonal.push(row.self_increment);
             }
             if let Some(response) = &mut rows.tilt_response {
-                let by_side = tilt_entries.get(&target).copied().unwrap_or_default();
+                let self_increment = row.tilt.as_ref().map_or([0.0; 2], |tilt| tilt.self_increment);
                 for side in 0..2 {
-                    let (rate, increment) = by_side[side];
-                    if !(rate.is_finite() && increment.is_finite()) {
-                        return Err(response_error("generator tilt response is not finite"));
+                    response[side].rate.row_start.push(response[side].rate.column.len());
+                    response[side].rate.diagonal.push(-tilt_departure[side]);
+                    response[side].increment.row_start.push(response[side].increment.column.len());
+                    response[side].increment.diagonal.push(self_increment[side]);
+                }
+            }
+            if let Some(rewards) = &mut rows.reward_rows {
+                rewards.push(crate::control::value::reward_moments::RewardRow {
+                    flow: row.cash_flow,
+                    marks: row.reward_marks.into_values().collect(),
+                });
+            }
+            rows.reward.push(row.reward);
+            rows.components.push(row.components);
+            rows.status.push(status);
+            rows.boundary_value.push(None);
+        }
+        if counting.is_none() {
+            for (index, node) in representatives.nodes.iter().enumerate() {
+                if matches!(rows.status[index], RowStatus::Unbuilt) && policy.wealth_is_final(&node.state.core) {
+                    if retain_rewards && rows.row_start[index] == rows.row_start[index + 1]
+                        && rows.reward_rows.as_ref().is_some_and(|reward| reward[index].marks.is_empty())
+                    {
+                        // There is no future monetary exposure under this same
+                        // reference. Keep the incoming marked probability and
+                        // cash on its source row; only the terminal row absorbs.
+                        rows.status[index] = RowStatus::Built;
                     }
-                    response[side].rate.column.push(target);
-                    response[side].rate.value.push(rate);
-                    response[side].increment.column.push(target);
-                    response[side].increment.value.push(increment);
-                    tilt_departure[side] += rate;
                 }
             }
         }
-        if tilt_entries.keys().any(|target| rows.column[rows.row_start[rows.row_start.len() - 1]..].binary_search(target).is_err()) {
-            return Err(response_error("a tilt response reaches a target the row does not"));
-        }
-        rows.row_start.push(rows.column.len());
-        rows.diagonal.push(-departure);
-        if let Some(coupling) = &mut rows.price_increment {
-            coupling.row_start.push(coupling.column.len());
-            coupling.diagonal.push(row.self_increment);
-        }
-        if let Some(response) = &mut rows.tilt_response {
-            let self_increment = row.tilt.as_ref().map_or([0.0; 2], |tilt| tilt.self_increment);
-            for side in 0..2 {
-                response[side].rate.row_start.push(response[side].rate.column.len());
-                response[side].rate.diagonal.push(-tilt_departure[side]);
-                response[side].increment.row_start.push(response[side].increment.column.len());
-                response[side].increment.diagonal.push(self_increment[side]);
-            }
-        }
+        // ETFSP: a row that is not Built stops propagation inside the finite
+        // projection. Its partial (truncated) marks are dropped, so its whole
+        // future is its boundary responsibility: a certified envelope supplied
+        // by the consumer, or no value at all. Absorbing never means zero.
         if let Some(rewards) = &mut rows.reward_rows {
-            rewards.push(crate::control::value::reward_moments::RewardRow {
-                flow: row.cash_flow,
-                marks: row.reward_marks.into_values().collect(),
-            });
-        }
-        rows.reward.push(row.reward);
-        rows.components.push(row.components);
-        rows.status.push(status);
-        rows.boundary_value.push(None);
-    }
-    if counting.is_none() {
-        for (index, node) in representatives.nodes.iter().enumerate() {
-            if matches!(rows.status[index], RowStatus::Unbuilt) && policy.wealth_is_final(&node.state.core) {
-                if retain_rewards && rows.row_start[index] == rows.row_start[index + 1]
-                    && rows.reward_rows.as_ref().is_some_and(|reward| reward[index].marks.is_empty())
-                {
-                    // There is no future monetary exposure under this same
-                    // reference. Keep the incoming marked probability and
-                    // cash on its source row; only the terminal row absorbs.
-                    rows.status[index] = RowStatus::Built;
+            for (reward, status) in rewards.iter_mut().zip(&rows.status) {
+                if *status != RowStatus::Built {
+                    *reward = crate::control::value::reward_moments::RewardRow {
+                        flow: Interval::point(0.0),
+                        marks: Vec::new(),
+                    };
                 }
             }
         }
+        rows.validate()?;
+        Ok(rows)
     }
-    // ETFSP: a row that is not Built stops propagation inside the finite
-    // projection. Its partial (truncated) marks are dropped, so its whole
-    // future is its boundary responsibility: a certified envelope supplied
-    // by the consumer, or no value at all. Absorbing never means zero.
-    if let Some(rewards) = &mut rows.reward_rows {
-        for (reward, status) in rewards.iter_mut().zip(&rows.status) {
-            if *status != RowStatus::Built {
-                *reward = crate::control::value::reward_moments::RewardRow {
-                    flow: Interval::point(0.0),
-                    marks: Vec::new(),
-                };
-            }
-        }
-    }
-    rows.validate()?;
-    Ok(rows)
 }
 
 impl JointRows {
-    /// Extend an earlier band's CSR on the common set without restarting
-    /// expansion. Appended states carry their own first-exit obligation.
-    pub(crate) fn extend_frontier(&mut self, count: usize, work: &mut dyn SolverWork) -> Result<()> {
-        use crate::control::value::reward_moments::RewardRow;
-        let more = count.checked_sub(self.len()).ok_or("shrinking reward projection")?;
-        reserve_solver_items::<(RewardRow, usize, f64, Interval, ValueVector, RowStatus, Option<Interval>)>(work, more)?;
-        let rewards = self.reward_rows.as_mut().ok_or("missing monetary projection")?;
-        for _ in 0..more {
-            self.row_start.push(self.column.len());
-            self.diagonal.push(0.0);
-            self.reward.push(Interval::point(0.0));
-            self.components.push(ValueVector::zero());
-            self.status.push(RowStatus::Unbuilt);
-            self.boundary_value.push(None);
-            rewards.push(RewardRow { flow: Interval::point(0.0), marks: Vec::new() });
+    /// Only graph structure is reusable. Terminal bounds and time
+    /// horizons remain local to each backward pass. A budget refusal
+    /// leaves the cell empty for a later attempt.
+    pub(crate) fn cash_graph(&self, work: &mut dyn SolverWork) -> Result<&crate::control::value::reward_moments::CashGraph> {
+        if let Some(graph) = self.cash_graph.get() {
+            return Ok(graph);
         }
-        self.validate()
+        let graph = crate::control::value::reward_moments::CashGraph::build(self.reward_rows()?, work)?;
+        Ok(self.cash_graph.get_or_init(|| graph))
     }
+
     /// The marked monetary rows of every row. A row that is not Built has
     /// no marks: consumers give it its ETFSP boundary terminal or None
     /// (`certified`), never a zero continuation.
@@ -1863,6 +1958,7 @@ impl JointRows {
         reserve_solver_items::<(usize, f64)>(work, entries)?;
         reserve_solver_items::<(f64, Interval, ValueVector, RowStatus, Option<Interval>)>(work, keep.len())?;
         let mut out = JointRows {
+            cash_graph: Default::default(),
             reward_rows: None,
             row_start: Vec::with_capacity(keep.len() + 1),
             column: Vec::with_capacity(entries),
@@ -1925,6 +2021,9 @@ impl JointRows {
             .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
             .saturating_add(vec_heap(&self.boundary_value))
             .saturating_add(vec_heap(&self.stopped));
+        if let Some(graph) = self.cash_graph.get() {
+            bytes = bytes.saturating_add(graph.heap_bytes());
+        }
         if let Some(rewards) = &self.reward_rows {
             bytes = bytes.saturating_add(vec_heap(rewards));
             for row in rewards {
@@ -1962,6 +2061,7 @@ impl JointRows {
         }
         let diagonal = (0..n).map(|i| -rate[row_start[i]..row_start[i + 1]].iter().sum::<f64>()).collect();
         let rows = Self {
+            cash_graph: Default::default(),
             reward_rows: None,
             row_start, column, rate, diagonal, reward,
             components: vec![ValueVector::zero(); n],
@@ -1979,6 +2079,7 @@ impl JointRows {
     /// and support recursions).
     #[cfg(test)]
     pub(crate) fn with_reward_rows(mut self, rewards: Vec<crate::control::value::reward_moments::RewardRow>) -> Self {
+        self.cash_graph.take();
         self.reward_rows = Some(rewards);
         self
     }

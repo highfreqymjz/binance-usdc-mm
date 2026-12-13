@@ -174,7 +174,7 @@ pub struct MarkBins {
     /// The edges in force (empty before the first fit).
     pub edges: Vec<i64>,
     pub gains: std::collections::BTreeMap<usize, mm_core::control::model::ScoreGain>,
-    #[serde(deserialize_with = "Option::deserialize")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub scored_through_ns: Option<u64>,
 }
 
@@ -666,7 +666,8 @@ pub(super) struct PublicState {
     mark_bins: MarkBins,
     /// Last learned discount for the next mark-bin comparison. A warmup
     /// fit starts only after its preceding trainer has been retired.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Earlier states omitted it while None: read absence as None.
+    #[serde(default, deserialize_with = "serde::Deserialize::deserialize")]
     mark_discount: Option<f64>,
     /// The depth imbalance's level count and its evidence.
     depth_levels: depth_levels::DepthLevels,

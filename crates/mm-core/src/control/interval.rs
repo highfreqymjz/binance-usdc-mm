@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Endpoints denote exact binary floating-point numbers. All operations below
 /// round outwards; nonfinite endpoints and arithmetic overflow are errors.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Interval {
     pub lower: f64,

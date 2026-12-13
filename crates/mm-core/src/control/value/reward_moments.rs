@@ -31,70 +31,13 @@ impl RewardMoments {
         })
     }
 
-    /// Integrate cash and continuation jointly over one calendar jump.
-    /// Each probability is an enclosure of its branch's normalized weight.
-    #[allow(dead_code, reason = "moment primitive kept for the joint calendar and ODE paths")]
-    pub(crate) fn calendar_jump(
-        marks: impl IntoIterator<Item = (Interval, Interval, Self)>,
-    ) -> Result<Self> {
-        let zero = Interval::point(0.0);
-        let mut total = zero;
-        let mut mean = zero;
-        let mut second = zero;
-        for (probability, change, successor) in marks {
-            probability.validate()?;
-            if probability.lower < 0.0 || probability.upper > 1.0 {
-                return Err("invalid calendar reward probability".into());
-            }
-            total = total.add(probability)?;
-            if probability.upper == 0.0 {
-                continue;
-            }
-            let shifted = successor.shifted(change)?;
-            mean = mean.add(probability.mul(shifted.mean)?)?;
-            second = second.add(probability.mul(shifted.second)?)?;
-        }
-        if !total.contains(1.0) || second.upper < 0.0 {
-            return Err("invalid calendar reward law".into());
-        }
-        Ok(Self {
-            mean,
-            second: second.max(zero),
-        })
-    }
-
-    /// Backward generator action on the two moment columns. A real mark
-    /// returning to the source can still earn cash and must be included.
-    #[allow(dead_code, reason = "moment primitive kept for the joint calendar and ODE paths")]
-    pub(crate) fn derivative(
-        self,
-        flow: Interval,
-        marks: impl IntoIterator<Item = (f64, Interval, Self)>,
-    ) -> Result<Self> {
-        let mut mean = flow;
-        let mut second = Interval::point(2.0).mul(flow)?.mul(self.mean)?;
-        for (rate, change, successor) in marks {
-            if !rate.is_finite() || rate < 0.0 {
-                return Err("invalid reward mark rate".into());
-            }
-            let shifted = successor.shifted(change)?;
-            let rate = Interval::point(rate);
-            mean = mean.add(rate.mul(shifted.mean.sub(self.mean)?)?)?;
-            second = second.add(rate.mul(shifted.second.sub(self.second)?)?)?;
-        }
-        Ok(Self { mean, second })
-    }
-
     /// Enclose E[log(1 + C/w)] from the cumulative moments and a certified
     /// terminal floor: every path ends with C/w ≥ `floor` > −1, so
     /// Y = 1 + C/w ≥ δ = 1 + floor > 0. No finite gain bound is needed.
     ///
-    /// Lower: log Y ≥ log δ pathwise, and with t = C/w the exact
-    /// remainder of log(1+t) − (t − t²/2) is the integral of s²/(1+s) from
-    /// 0 to t; on t ∈ [floor, 0] its magnitude is at most
-    /// loss·t²/(3(1 − loss)) with loss = −floor, and on t ≥ 0 it is
-    /// nonnegative. Hence E log Y ≥ max(log δ, m − s/2 − loss·s/(3δ)),
-    /// tighter than m − s/(2 min(1, δ)) and implied by the same floor.
+    /// Lower: use log δ and the quadratic minorant on the support.
+    /// Its excess over the second-order Taylor coefficient bounds
+    /// the negative remainder without subtracting nearly equal terms.
     ///
     /// Upper: Jensen, log(1 + m), always (Y > 0 a.s.). With a certified
     /// gain ceiling g also the pathwise log(1 + g) and the Taylor upper
@@ -124,10 +67,12 @@ impl RewardMoments {
         let three = Interval::point(3.0);
         let one = Interval::point(1.0);
         let moment_upper = Interval::point(normalized_second.upper);
-        let negative = loss
-            .mul(moment_upper)?
-            .div_positive(three.mul(one.sub(loss)?)?)?
-            .upper;
+        // (x − ln(1+x))/x² decreases on (−1, ∞). At x = −ρ the
+        // coefficient is Σ_{k≥2} ρ^{k−2}/k. Bound the tail k≥4 by
+        // ρ²/(4(1−ρ)) and keep the quadratic term separate.
+        let negative_factor = loss.div_positive(three)?
+            .add(loss.square()?.div_positive(Interval::point(4.0).mul(one.sub(loss)?)?)?)?;
+        let negative = negative_factor.mul(moment_upper)?.upper;
         let positive_factor = match ceiling {
             Some(gain) => Interval::point(gain.max(0.0)).div_positive(three)?.upper.min(0.5),
             None => 0.5,
@@ -136,22 +81,37 @@ impl RewardMoments {
         let quadratic = normalized_mean.sub(Interval::point(0.5).mul(normalized_second)?)?;
         let taylor = quadratic.add(Interval::new(-negative, positive)?)?;
         let floor_log = Interval::point(floor).ln_1p()?;
-        // Quadratic envelope on the certified support x ≥ −ρ (0 ≤ ρ < 1):
-        // (x − ln(1+x))/x² decreases on (−1, ∞), so ln(1+x) ≥ x − κ(ρ)x²
-        // with κ(ρ) = (−ρ − ln(1−ρ))/ρ² = Σ_{k≥2} ρ^{k−2}/k
-        // ≤ 1/2 + ρ/3 + ρ²/(4(1−ρ)) (no cancellation at small ρ), hence
-        // E ln(1+x) ≥ μ − κ(ρ)·s₂. Tighter than the Taylor remainder's
-        // 1/2 + ρ/(3(1−ρ)); both are kept and the larger lower bound wins.
-        let kappa = Interval::point(0.5)
-            .add(loss.div_positive(three)?)?
-            .add(loss.mul(loss)?.div_positive(Interval::point(4.0).mul(one.sub(loss)?)?)?)?
-            .upper;
-        let envelope = normalized_mean.sub(Interval::point(kappa).mul(moment_upper)?)?.lower;
         let mut upper = taylor.upper.min(self.jensen_upper(wealth)?);
         if let Some(gain) = ceiling {
             upper = upper.min(Interval::point(gain).ln_1p()?.upper);
         }
-        let lower = taylor.lower.max(envelope).max(floor_log.lower);
+        let mut lower = taylor.lower.max(floor_log.lower);
+        // A quadratic tangent to log(1+x) at z and interpolating it at h
+        // has residual f'''(ξ)(x-z)^2(x-h)/6. Thus h=floor gives a lower
+        // bound, h=ceiling an upper. A two-point law on {h,z} matches
+        // the first two moments for z=(s-hm)/(m-h). Only the choice of
+        // tangent uses midpoints. Any finite z>-1 proves the same sign.
+        let contact = |h: f64| -> Result<Option<Interval>> {
+            let m = normalized_mean.midpoint();
+            if m == h { return Ok(None); }
+            let z = (normalized_second.midpoint() - h * m) / (m - h);
+            if !z.is_finite() || z <= -1.0 || z == h { return Ok(None); }
+            let z = Interval::point(z);
+            let h = Interval::point(h);
+            let base = z.ln_1p()?;
+            let scale = one.add(z)?;
+            let gap = h.sub(z)?;
+            let denom = gap.square()?;
+            if denom.lower <= 0.0 { return Ok(None); }
+            let curvature = h.ln_1p()?.sub(base)?.sub(gap.div_positive(scale)?)?.div_positive(denom)?;
+            let variance = normalized_second.sub(z.mul(normalized_mean)?.scale(2.0)?)?
+                .add(z.square()?)?.max(Interval::point(0.0));
+            Ok(Some(base.add(normalized_mean.sub(z)?.div_positive(scale)?)?.add(curvature.mul(variance)?)?))
+        };
+        // Optional intersections cannot invalidate an already certified
+        // enclosure when a nearly coincident contact overflows.
+        if let Ok(Some(bound)) = contact(floor) { lower = lower.max(bound.lower); }
+        if let Some(h) = ceiling && let Ok(Some(bound)) = contact(h) { upper = upper.min(bound.upper); }
         if lower > upper {
             return Err(
                 "Unknown: cumulative moments and the terminal floor have incompatible value bounds"
@@ -223,7 +183,6 @@ impl BoundaryCertificate {
 /// - `second` ⊇ Σ λ_e d_e² (b₂), each square enclosed before summing;
 /// - `support` = hull d_e (cumulative cash support: hull(d_e + c_j) =
 ///   hull d_e + c_j);
-/// - `magnitude` = max |d_e| (the Poisson tail growth);
 /// - `release` = max(−d_e.lower) and `capital` = max(K_e.upper − d_e.lower)
 ///   over marks with an opening requirement K_e (the funded-reaction
 ///   floor: max_e(max(c_j, K_e) − d_e.lower) = max(c_j + release, capital)).
@@ -238,7 +197,6 @@ pub(crate) struct RewardEdge {
     pub first: Interval,
     pub second: Interval,
     pub support: Interval,
-    pub magnitude: f64,
     /// Source qX in money, evaluated from integer price and quantity
     /// atoms. Present only when *every* mark is pure inventory repricing.
     pub inventory_potential: Option<Interval>,
@@ -253,7 +211,7 @@ impl RewardEdge {
             target, rate: 0.0, first: zero, second: zero,
             support: Interval { lower: f64::INFINITY, upper: f64::NEG_INFINITY },
             inventory_potential: None,
-            magnitude: 0.0, release: f64::NEG_INFINITY, capital: None,
+            release: f64::NEG_INFINITY, capital: None,
         }
     }
 
@@ -271,7 +229,6 @@ impl RewardEdge {
             lower: self.support.lower.min(change.lower),
             upper: self.support.upper.max(change.upper),
         };
-        self.magnitude = self.magnitude.max(magnitude(change));
         self.release = self.release.max(Interval::point(0.0).sub(Interval::point(change.lower))?.upper);
         if let Some(capital) = required_after {
             capital.validate()?;
@@ -283,7 +240,7 @@ impl RewardEdge {
 
     fn validate(&self, count: usize) -> Result<()> {
         if self.target >= count || !(self.rate.is_finite() && self.rate > 0.0)
-            || self.support.validate().is_err() || !self.magnitude.is_finite() || !self.release.is_finite()
+            || self.support.validate().is_err() || !self.release.is_finite()
             || self.capital.is_some_and(|capital| !capital.is_finite())
         {
             return Err("invalid marked reward successor or rate".into());
@@ -304,37 +261,76 @@ fn magnitude(value: Interval) -> f64 {
     value.lower.abs().max(value.upper.abs())
 }
 
-/// Apply I+A/Λ to the augmented reward-moment generator. The virtual
-/// self-loop carries no jump reward. Real marks, including real self-loops,
-/// retain their own reward and destination.
-fn uniform_step(
-    row: &RewardRow,
+/// L excludes self transitions. D and S include every real mark.
+/// The diagonal of B = D + diag(flow) multiplies the source mean.
+#[derive(Clone, Copy)]
+struct RewardRates {
     exit: Interval,
-    source: RewardMoments,
+    diagonal: Interval,
+    first: Interval,
+    second: Interval,
+}
+
+impl RewardRates {
+    fn collect(index: usize, row: &RewardRow, count: usize) -> Result<(Self, f64)> {
+        row.flow.validate()?;
+        let zero = Interval::point(0.0);
+        let mut rates = Self { exit: zero, diagonal: row.flow, first: row.flow, second: zero };
+        let mut off_diagonal = zero;
+        for edge in &row.marks {
+            edge.validate(count)?;
+            if edge.target == index {
+                rates.diagonal = rates.diagonal.add(edge.first)?;
+            } else {
+                rates.exit = rates.exit.add(Interval::point(edge.rate))?;
+                off_diagonal = off_diagonal.add(Interval::point(magnitude(edge.first)))?;
+            }
+            rates.first = rates.first.add(edge.first)?;
+            rates.second = rates.second.add(edge.second)?;
+        }
+        let norm = off_diagonal.add(Interval::point(magnitude(rates.diagonal)))?.upper;
+        Ok((rates, norm))
+    }
+
+    /// With L = 0 the augmented generator is nilpotent of order three.
+    /// The compound Poisson variance adds t S1 even for zero net drift.
+    fn stationary(self, end: RewardMoments, seconds: Interval) -> Result<RewardMoments> {
+        if seconds.upper == 0.0 { return Ok(end); }
+        let mut result = end.shifted(self.first.mul(seconds)?)?;
+        result.second = result.second.add(self.second.mul(seconds)?)?.max(Interval::point(0.0));
+        Ok(result)
+    }
+}
+
+/// P = I + L/Λ, u' = Pu + B1/Λ, v' = Pv + (S1 + 2Bu)/Λ.
+fn uniform_step(
+    index: usize,
+    row: &RewardRow,
+    rates: RewardRates,
     current: &[RewardMoments],
     uniform: Interval,
+    mut indicator: Option<(&[Interval], &mut Interval)>,
 ) -> Result<RewardMoments> {
     let idle = Interval::point(1.0)
-        .sub(exit.div_positive(uniform)?)?
+        .sub(rates.exit.div_positive(uniform)?)?
         .max(Interval::point(0.0));
-    let flow = row.flow.div_positive(uniform)?;
-    let mut mean = source.mean.mul(idle)?.add(flow)?;
-    let mut second = source
-        .second
-        .mul(idle)?
-        .add(Interval::point(2.0).mul(flow)?.mul(source.mean)?)?;
+    if let Some((from, to)) = &mut indicator { **to = from[index].mul(idle)?; }
+    let source = current[index];
+    let mut mean = source.mean.mul(idle)?.add(rates.first.div_positive(uniform)?)?;
+    let mut second = source.second.mul(idle)?;
+    let mut cross = rates.diagonal.mul(source.mean)?;
     for edge in &row.marks {
-        // Σ_e p_e (c + d_e) and Σ_e p_e (s + d_e² + 2 d_e c) over the marks
-        // into one successor (c, s its moments): (R c + D)/Λ and
-        // (R s + Q + 2 D c)/Λ.
+        if edge.target == index { continue; }
         let successor = current[edge.target];
         let probability = Interval::point(edge.rate).div_positive(uniform)?;
-        let first = edge.first.div_positive(uniform)?;
-        mean = mean.add(successor.mean.mul(probability)?)?.add(first)?;
-        second = second.add(successor.second.mul(probability)?)?
-            .add(edge.second.div_positive(uniform)?)?
-            .add(Interval::point(2.0).mul(first)?.mul(successor.mean)?)?;
+        if let Some((from, to)) = &mut indicator {
+            **to = (**to).add(from[edge.target].mul(probability)?)?;
+        }
+        mean = mean.add(successor.mean.mul(probability)?)?;
+        second = second.add(successor.second.mul(probability)?)?;
+        cross = cross.add(edge.first.mul(successor.mean)?)?;
     }
+    second = second.add(rates.second.add(cross.scale(2.0)?)?.div_positive(uniform)?)?;
     Ok(RewardMoments { mean, second })
 }
 
@@ -550,6 +546,80 @@ pub(crate) fn uniformize_grid_with(
     Ok((grid, probability))
 }
 
+/// A price quotient of the *evaluated* generator. Absolute states, their
+/// solvency cuts, calendar jumps and policy observations remain distinct.
+/// If each real edge is pure inventory repricing into the identical
+/// absolute destination j, its cash is qX_j-qX_i. For a representative r
+/// the difference o=qX_r-qX_i is constant over all such marks. The same
+/// terminal translation is required for the no-jump path. Virtual jumps
+/// retain o and equal continuous flows preserve the translation.
+///
+/// The five coefficients in this money coordinate are (u,1,v,2u,1):
+/// m1=u+o, m2=v+2ou+o². This is a restricted affine family. No equality
+/// of observed prices or comparison of endpoints certifies a general
+/// translation of fees, liquidation, isolated collateral or rate laws.
+#[derive(Clone, Copy)]
+struct PriceLift {
+    source: usize,
+    offset: Interval,
+}
+
+fn price_lifts(
+    rows: &[RewardRow], terminal: &[RewardMoments], indicator: Option<&[f64]>,
+    work: &mut dyn crate::control::inventory::SolverWork,
+) -> Result<Vec<(usize, PriceLift)>> {
+    use crate::control::inventory::{allocation_refused, reserve_solver_items};
+    use std::hash::{Hash, Hasher};
+    let mut by_law = std::collections::HashMap::<u64, usize>::new();
+    let mut lifts = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let Some(anchor) = row.marks.first().and_then(|edge| edge.inventory_potential) else { continue };
+        work.charge(row.marks.len().saturating_add(1))?;
+        if row.marks.iter().any(|edge| edge.target == i || edge.inventory_potential != Some(anchor)) {
+            continue;
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for edge in &row.marks {
+            edge.target.hash(&mut hash);
+            edge.rate.to_bits().hash(&mut hash);
+        }
+        let key = hash.finish();
+        let Some(&source) = by_law.get(&key) else {
+            if by_law.len() == by_law.capacity() {
+                let more = by_law.len().max(1);
+                reserve_solver_items::<(u64, usize)>(work, more.saturating_mul(2))?;
+                by_law.try_reserve(more).map_err(|_| allocation_refused(work, "price quotient index"))?;
+            }
+            by_law.insert(key, i);
+            continue;
+        };
+        // Hashes only propose a class. Check every target and rate. A
+        // common target has the same inventory, so q is the same as well.
+        let reference = &rows[source];
+        if reference.flow != row.flow || indicator.is_some_and(|g| g[source] != g[i])
+            || reference.marks.len() != row.marks.len()
+            || !reference.marks.iter().zip(&row.marks).all(|(a, b)| a.target == b.target && a.rate == b.rate)
+        { continue; }
+        let Some(base) = reference.marks[0].inventory_potential else { continue };
+        let Ok(offset) = base.sub(anchor) else { continue };
+        // A translated terminal must be contained in the representative
+        // enclosure; overlap alone is insufficient. No widening of the
+        // representative or inference from the wealth interval is allowed.
+        let Ok(end) = terminal[i].shifted(Interval::point(0.0).sub(offset)?) else { continue };
+        let contains = |a: Interval, b: Interval| a.lower <= b.lower && b.upper <= a.upper;
+        if !contains(terminal[source].mean, end.mean) || !contains(terminal[source].second, end.second) {
+            continue;
+        }
+        if lifts.len() == lifts.capacity() {
+            let more = lifts.len().max(1);
+            reserve_solver_items::<(usize, PriceLift)>(work, more)?;
+            lifts.try_reserve_exact(more).map_err(|_| allocation_refused(work, "price quotient offsets"))?;
+        }
+        lifts.push((i, PriceLift { source, offset }));
+    }
+    Ok(lifts)
+}
+
 fn uniformize_certified(
     rows: &[RewardRow],
     terminal: &[RewardMoments],
@@ -582,52 +652,53 @@ fn uniformize_certified(
         .ok_or("reward moment workspace overflow")?;
     reserve_solver_items::<RewardMoments>(work, workspace)?;
     reserve_solver_items::<(GridPoint, Vec<RewardMoments>, PoissonMomentError)>(work, times.len())?;
-    let mut exits = Vec::with_capacity(count);
-    let mut largest_flow = 0.0_f64;
-    let mut largest_change = 0.0_f64;
+    reserve_solver_items::<RewardRates>(work, count)?;
+    let mut rates = Vec::with_capacity(count);
+    let mut coupling = 0.0_f64;
+    let mut variance = 0.0_f64;
     let mut cost = count;
-    for (row, end) in rows.iter().zip(terminal) {
-        row.flow.validate()?;
+    for (index, (row, end)) in rows.iter().zip(terminal).enumerate() {
         end.mean.validate()?;
         end.second.validate()?;
         if end.second.upper < 0.0 {
             return Err("negative terminal second moment".into());
         }
-        largest_flow = largest_flow.max(magnitude(row.flow));
-        let mut exit = Interval::point(0.0);
-        for edge in &row.marks {
-            edge.validate(count)?;
-            largest_change = largest_change.max(edge.magnitude);
-            exit = exit.add(Interval::point(edge.rate))?;
-        }
-        exits.push(exit);
+        let (summary, norm) = RewardRates::collect(index, row, count)?;
+        coupling = coupling.max(norm);
+        variance = variance.max(magnitude(summary.second));
+        rates.push(summary);
         cost = cost
             .checked_add(row.marks.len())
             .ok_or("reward moment work overflow")?;
     }
     work.charge(cost)?;
-    let rate = exits.iter().map(|exit| exit.upper).fold(0.0, f64::max);
+    let rate = rates.iter().map(|row| row.exit.upper).fold(0.0, f64::max);
     if rate == 0.0 || times.iter().all(|time| time.upper == 0.0) {
         return times
             .iter()
             .map(|&seconds| {
                 work.charge(count)?;
-                let moments = rows
+                let moments = rates
                     .iter()
                     .zip(terminal)
-                    .map(|(row, end)| end.shifted(row.flow.mul(seconds)?))
+                    .map(|(row, end)| row.stationary(*end, seconds))
                     .collect::<Result<_>>()?;
-                let flow = Interval::point(largest_flow).mul(seconds)?;
+                let flow = Interval::point(coupling).mul(seconds)?;
                 Ok((moments, inherited.shifted(flow)?))
             })
             .collect::<Result<Vec<_>>>()
             .map(|grid| (grid, indicator.map(|g| g.iter().map(|&v| Interval::point(v)).collect())));
     }
 
+    // Keep the absolute graph norm for Poisson tails. The quotient only
+    // removes repeated sparse products; cash support is never projected.
+    let lifts = price_lifts(rows, terminal, indicator, work)?;
+    for &(row, _) in &lifts { cost -= rows[row].marks.len(); }
     let uniform = Interval::point(rate);
-    let flow_step = Interval::point(largest_flow).div_positive(uniform)?;
-    let jump = Interval::point(largest_change);
-    let growth = flow_step.add(jump)?;
+    // P is stochastic. Each step grows ||u|| by at most ||B||/Λ
+    // and ||v|| by (||S1|| + 2||B||·||u||)/Λ. No assumption that
+    // real marks are dominated by the physical departure clock.
+    let growth = Interval::point(coupling).div_positive(uniform)?;
     let mean_start = Interval::point(
         terminal
             .iter()
@@ -640,7 +711,7 @@ fn uniformize_certified(
             .map(|end| magnitude(end.second))
             .fold(0.0, f64::max),
     );
-    let linear_second = jump.square()?.add(growth.mul(mean_start)?.scale(2.0)?)?;
+    let linear_second = Interval::point(variance).div_positive(uniform)?.add(growth.mul(mean_start)?.scale(2.0)?)?;
     let quadratic_second = growth.square()?;
     let zero = RewardMoments {
         mean: Interval::point(0.0),
@@ -755,12 +826,9 @@ fn uniformize_certified(
                         .add(Interval::new(-second_tail, second_tail)?)?
                         .max(Interval::point(0.0));
                 }
-                // Terminal uncertainty in m1 couples to the segment's accrued
-                // cash in m2. Bound the expected absolute cash by flow plus
-                // jump magnitude times the expected dominating Poisson count.
-                let cash = Interval::point(largest_flow)
-                    .mul(*seconds)?
-                    .add(Interval::point(largest_change).mul(*time)?)?;
+                // The terminal mean error contracts under P. Each
+                // step transfers at most 2||B||/Λ times it to v.
+                let cash = Interval::point(coupling).mul(*seconds)?;
                 let previous = inherited.shifted(cash)?;
                 *error = Some(PoissonMomentError {
                     mean: Interval::point(previous.mean)
@@ -778,20 +846,18 @@ fn uniformize_certified(
         }
         work.charge(cost)?;
 
-        for ((result, source), (row, &exit)) in
-            next.iter_mut().zip(&current).zip(rows.iter().zip(&exits))
-        {
-            *result = uniform_step(row, exit, *source, &current, uniform)?;
-        }
-        if let (Some(from), Some(to)) = (probability_current.as_ref(), probability_next.as_mut()) {
-            for ((result, &here), (row, &exit)) in to.iter_mut().zip(from).zip(rows.iter().zip(&exits)) {
-                let idle = Interval::point(1.0).sub(exit.div_positive(uniform)?)?.max(Interval::point(0.0));
-                let mut value = here.mul(idle)?;
-                for edge in &row.marks {
-                    value = value.add(from[edge.target].mul(Interval::point(edge.rate).div_positive(uniform)?)?)?;
-                }
-                *result = value;
+        let mut aliases = lifts.iter().peekable();
+        for (index, (row, &summary)) in rows.iter().zip(&rates).enumerate() {
+            if let Some(&&(_, lift)) = aliases.peek().filter(|entry| entry.0 == index) {
+                // Representatives were inserted earlier in this same pass.
+                next[index] = next[lift.source].shifted(lift.offset)?;
+                if let Some(to) = &mut probability_next { to[index] = to[lift.source]; }
+                aliases.next();
+                continue;
             }
+            let indicator = probability_current.as_deref().zip(probability_next.as_mut())
+                .map(|(from, to)| (from, &mut to[index]));
+            next[index] = uniform_step(index, row, summary, &current, uniform, indicator)?;
         }
         if let (Some(from), Some(to)) = (probability_current.as_mut(), probability_next.as_mut()) {
             std::mem::swap(from, to);
@@ -830,8 +896,9 @@ fn components(
     // index, low, component, stack, frames (row, next edge), order, starts.
     reserve_solver_items::<usize>(
         work,
-        n.checked_mul(8).ok_or("component workspace overflow")?,
+        n.checked_mul(8).and_then(|size| size.checked_add(1)).ok_or("component workspace overflow")?,
     )?;
+    reserve_solver_items::<bool>(work, n)?;
     const UNSEEN: usize = usize::MAX;
     let mut index = vec![UNSEEN; n];
     let mut low = vec![0usize; n];
@@ -840,7 +907,8 @@ fn components(
     let mut stack = Vec::with_capacity(n);
     let mut frames: Vec<(usize, usize)> = Vec::with_capacity(n);
     let mut members = Vec::with_capacity(n);
-    let mut starts = vec![0usize];
+    let mut starts = Vec::with_capacity(n + 1);
+    starts.push(0usize);
     let mut counter = 0usize;
     for root in 0..n {
         if index[root] != UNSEEN {
@@ -895,70 +963,67 @@ fn components(
     Ok((component, members, starts))
 }
 
-/// Process order of the condensed graph by a work queue: reverse
-/// adjacency between components and, per component, the count of its
-/// distinct-edge successors not yet resolved; a component enters the
-/// queue when that count reaches zero, and resolving it decrements its
-/// predecessors. Cycles are condensed first (`components`), so every
-/// count reaches zero: O(rows + edges), charged and reserved.
-fn resolution_order(
-    rows: &[RewardRow],
-    component: &[usize],
-    count: usize,
-    work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<Vec<usize>> {
-    use crate::control::inventory::reserve_solver_items;
-    let edges = rows
-        .iter()
-        .try_fold(0usize, |total, row| total.checked_add(row.marks.len()))
-        .ok_or("resolution work overflow")?;
-    work.charge(rows.len().checked_add(edges.checked_mul(2).ok_or("resolution work overflow")?).ok_or("resolution work overflow")?)?;
-    reserve_solver_items::<usize>(
-        work,
-        count.checked_mul(4).and_then(|items| items.checked_add(edges)).ok_or("resolution workspace overflow")?,
-    )?;
-    // Cross-component edges, CSR by target component (reverse adjacency).
-    let mut pending = vec![0usize; count];
-    let mut start = vec![0usize; count + 1];
-    for (row, marks) in rows.iter().enumerate() {
-        for edge in &marks.marks {
-            let (from, to) = (component[row], component[edge.target]);
-            if from != to {
-                pending[from] += 1;
-                start[to + 1] += 1;
-            }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CashFrame {
+    Exact,
+    Lower,
+    Uncertified,
+}
+
+/// Tarjan numbers each SCC when it pops. Every cross-component edge
+/// therefore points to a smaller id. Cash support and funding share this
+/// order and the same certified potential, independent of terminal data.
+#[derive(Clone, Debug)]
+pub(crate) struct CashGraph {
+    component: Vec<usize>,
+    members: Vec<usize>,
+    starts: Vec<usize>,
+    phi: Vec<Option<Interval>>,
+    frames: Vec<CashFrame>,
+    flows: Vec<Interval>,
+}
+
+impl CashGraph {
+    pub(crate) fn build(rows: &[RewardRow], work: &mut dyn crate::control::inventory::SolverWork) -> Result<Self> {
+        use crate::control::inventory::reserve_solver_items;
+        let (component, members, starts) = components(rows, work)?;
+        let count = starts.len() - 1;
+        reserve_solver_items::<Option<Interval>>(work, rows.len())?;
+        reserve_solver_items::<CashFrame>(work, count)?;
+        reserve_solver_items::<usize>(work, rows.len())?;
+        let mut phi = vec![None; rows.len()];
+        let mut frames = Vec::with_capacity(count);
+        reserve_solver_items::<Interval>(work, count)?;
+        let mut flows = vec![Interval::point(0.0); count];
+        let mut queue = std::collections::VecDeque::with_capacity(rows.len());
+        let mut queued = Vec::new();
+        for id in 0..count {
+            let group = &members[starts[id]..starts[id + 1]];
+            let frame = if let Some(frame) = potential(
+                rows, &component, id, group, &mut phi, &mut queue, &mut flows, &frames, work,
+            )? {
+                frame
+            } else {
+                if queued.is_empty() {
+                    reserve_solver_items::<bool>(work, rows.len())?;
+                    queued.resize(rows.len(), false);
+                }
+                lower_frame(rows, &component, id, group, &mut phi, &mut queue, &mut queued, work)?
+            };
+            frames.push(frame);
         }
+        Ok(Self { component, members, starts, phi, frames, flows })
     }
-    for index in 0..count {
-        start[index + 1] += start[index];
+
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        use crate::control::inventory::vec_heap;
+        vec_heap(&self.component)
+            .saturating_add(vec_heap(&self.members))
+            .saturating_add(vec_heap(&self.starts))
+            .saturating_add(vec_heap(&self.phi))
+            .saturating_add(vec_heap(&self.frames))
+            .saturating_add(vec_heap(&self.flows))
     }
-    let mut fill = start.clone();
-    let mut predecessors = vec![0usize; start[count]];
-    for (row, marks) in rows.iter().enumerate() {
-        for edge in &marks.marks {
-            let (from, to) = (component[row], component[edge.target]);
-            if from != to {
-                predecessors[fill[to]] = from;
-                fill[to] += 1;
-            }
-        }
-    }
-    let mut order: Vec<usize> = (0..count).filter(|&id| pending[id] == 0).collect();
-    order.reserve(count.saturating_sub(order.len()));
-    let mut head = 0;
-    while let Some(&id) = order.get(head) {
-        head += 1;
-        for &from in &predecessors[start[id]..start[id + 1]] {
-            pending[from] -= 1;
-            if pending[from] == 0 {
-                order.push(from);
-            }
-        }
-    }
-    if order.len() != count {
-        return Err("condensed graph has a cycle".into());
-    }
-    Ok(order)
 }
 
 /// A row's certified cumulative cash range: an exact lower bound, and an
@@ -1023,43 +1088,71 @@ impl CashSupport {
 /// sums (a sum with a rounding residual is not certified, so the
 /// telescoping identity holds exactly). Spanning search plus one check
 /// per internal edge: O(members + internal edges). Writes φ for the
-/// members into `phi` and returns whether the potential exists.
+/// members into `phi`. None requests the local inequality solve.
 fn potential(
     rows: &[RewardRow],
     component: &[usize],
     id: usize,
     members: &[usize],
     phi: &mut [Option<Interval>],
-    queue: &mut Vec<usize>,
+    queue: &mut std::collections::VecDeque<usize>,
+    flows: &mut [Interval],
+    frames: &[CashFrame],
     work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<bool> {
+) -> Result<Option<CashFrame>> {
     let Some(&root) = members.first() else {
         return Err("empty strongly connected component".into());
     };
     // The inventory coordinate is a state function, not a sum of
     // floating point edge differences. Enclose it once at each endpoint.
     // No tolerance may erase a fee, fill or other irreversible cash.
+    // In the same edge scan, bound the flow only over reachable
+    // components. Include zero for paths ending before the horizon.
     let mut structural = members.len() > 1;
+    let mut blocked = false;
+    let mut losing_self = false;
+    let mut gains = false;
+    let mut losses = false;
     for &row in members {
+        rows[row].flow.validate()?;
+        flows[id] = flows[id].hull(rows[row].flow);
         work.charge(rows[row].marks.len().saturating_add(1))?;
         for edge in &rows[row].marks {
-            if component[edge.target] != id { continue; }
+            let target = component[edge.target];
+            if target != id {
+                blocked |= frames[target] == CashFrame::Uncertified;
+                flows[id] = flows[id].hull(flows[target]);
+                continue;
+            }
+            gains |= edge.support.lower > 0.0;
+            losses |= edge.support.lower < 0.0;
+            losing_self |= row == edge.target && edge.support.lower < 0.0;
             match edge.inventory_potential {
                 Some(value) if phi[row].is_none_or(|prior| prior == value) => phi[row] = Some(value),
                 _ => structural = false,
             }
         }
     }
+    if blocked { return Ok(Some(CashFrame::Uncertified)); }
     if structural && members.iter().all(|&row| phi[row].is_some()) {
-        return Ok(true);
+        return Ok(Some(CashFrame::Exact));
+    }
+    // In an SCC every edge belongs to a cycle. If no other edge can
+    // compensate a loss, the lower-endpoint inequalities are infeasible.
+    if losing_self || (losses && !gains) {
+        return Ok(Some(CashFrame::Uncertified));
+    }
+    if !losses && gains {
+        for &row in members { phi[row] = Some(Interval::point(0.0)); }
+        return Ok(Some(CashFrame::Lower));
     }
     for &row in members { phi[row] = None; }
     phi[root] = Some(Interval::point(0.0));
     queue.clear();
-    queue.push(root);
-    let mut head = 0;
-    while let Some(&row) = queue.get(head) {
-        head += 1;
+    queue.push_back(root);
+    let mut visited = 0;
+    while let Some(row) = queue.pop_front() {
+        visited += 1;
         work.charge(rows[row].marks.len().saturating_add(1))?;
         let here = phi[row].ok_or("potential search reached an unlabelled row")?;
         for edge in &rows[row].marks {
@@ -1067,31 +1160,79 @@ fn potential(
                 continue;
             }
             if edge.support.lower != edge.support.upper {
-                return Ok(false);
+                return Ok(None);
             }
             let sum = here.add(Interval::point(edge.support.lower))?;
             if sum.lower != sum.upper {
-                return Ok(false);
+                return Ok(None);
             }
             match phi[edge.target] {
                 None => {
                     phi[edge.target] = Some(sum);
-                    queue.push(edge.target);
+                    queue.push_back(edge.target);
                 }
                 Some(there) if there == sum => {}
-                Some(_) => return Ok(false),
+                Some(_) => return Ok(None),
             }
         }
     }
-    if queue.len() != members.len() {
+    if visited != members.len() {
         return Err("strongly connected component is not connected".into());
     }
-    Ok(true)
+    Ok(Some(CashFrame::Exact))
+}
+
+/// Find a subpotential π(j) ≤ π(i) + inf d_ij. Summing along a
+/// path gives cash ≥ π(end) − π(start), including every intermediate
+/// capital obligation. Start from a zero-cost super-source and relax
+/// only changed rows of this SCC. A drained queue certifies every edge:
+/// each final source label was scanned, and destination labels only fell.
+/// Downward rounding strengthens the inequality. An unresolved nth
+/// wave is not a proof of loss. Leave this SCC and predecessors
+/// uncertified. Worst case O(|V|·|E|) within this component.
+fn lower_frame(
+    rows: &[RewardRow],
+    component: &[usize],
+    id: usize,
+    members: &[usize],
+    phi: &mut [Option<Interval>],
+    queue: &mut std::collections::VecDeque<usize>,
+    queued: &mut [bool],
+    work: &mut dyn crate::control::inventory::SolverWork,
+) -> Result<CashFrame> {
+    queue.clear();
+    for &row in members {
+        phi[row] = Some(Interval::point(0.0));
+        queued[row] = true;
+        queue.push_back(row);
+    }
+    for _ in 0..members.len() {
+        for _ in 0..queue.len() {
+            let row = queue.pop_front().ok_or("empty cash relaxation queue")?;
+            queued[row] = false;
+            work.charge(rows[row].marks.len().saturating_add(1))?;
+            let here = phi[row].ok_or("missing cash source label")?;
+            for edge in &rows[row].marks {
+                let target = edge.target;
+                if component[target] != id { continue; }
+                let prior = phi[target].ok_or("missing cash destination label")?.lower;
+                let candidate = here.add(Interval::point(edge.support.lower))?.lower;
+                if candidate >= prior { continue; }
+                phi[target] = Some(Interval::point(candidate));
+                if !queued[target] {
+                    queued[target] = true;
+                    queue.push_back(target);
+                }
+            }
+        }
+        if queue.is_empty() { return Ok(CashFrame::Lower); }
+    }
+    Ok(CashFrame::Uncertified)
 }
 
 /// Certify each row's cumulative cash range from its terminal range and
 /// the marked edges, side by side, in one pass in reverse topological
-/// order over the strongly connected components: O(rows + edges).
+/// order after the shared graph is built: O(rows + edges).
 ///
 /// Inside a component a path may cycle an unbounded number of times
 /// (the Poisson event count is unbounded), so its cash is bounded only
@@ -1101,13 +1242,10 @@ fn potential(
 ///   −φ(i) + hull_k(φ(k) + terminal(k), φ(k) + d_e + after(e)) over k's
 ///   terminal and k's edges e leaving the component. This covers
 ///   inventory marks that move back and forth and cancel.
-/// - otherwise, a side is still certified when every internal change is
-///   one-signed toward it (all d.lower ≥ 0 bounds the lower side by the
-///   members' terminals and exits; all d.upper ≤ 0 the upper side), and
-///   the members share that bound.
-/// - a genuinely drifting cycle on a side leaves that side uncertified,
-///   and so does every row reaching it; real ruin from a losing cycle is
-///  the capital policy's to bound, never assumed away here.
+/// - a subpotential certifies the same lower formula by inequality,
+///   including mixed-sign cycles. It makes no claim about the ceiling.
+/// - without a lower certificate the component and its predecessors
+///   stay unknown. No edge or cycle is discarded.
 /// A row without a certified lower side is None. Continuous flow adds
 /// H·[min flow, max flow].
 pub(crate) fn cash_support(
@@ -1124,37 +1262,21 @@ pub(crate) fn cash_support(
     for cash in terminal_cash.iter().flatten() {
         cash.validate()?;
     }
-    let zero = Interval::point(0.0);
-    let flow = rows
-        .iter()
-        .try_fold(zero, |range, row| {
-            row.flow.validate()?;
-            Ok::<_, String>(range.hull(row.flow))
-        })?
-        .scale(seconds)?;
-    let (component, members, starts) = components(rows, work)?;
+    let CashGraph { component, members, starts, phi, frames, flows } = generator.cash_graph(work)?;
     let n = rows.len();
-    // Shared (component) bounds per side, potentials, and the search queue.
-    reserve_solver_items::<Option<f64>>(work, starts.len().saturating_mul(2).saturating_add(n.saturating_mul(2)))?;
-    reserve_solver_items::<usize>(work, n)?;
-    let count = starts.len() - 1;
-    let order = resolution_order(rows, &component, count, work)?;
+    let count = frames.len();
+    reserve_solver_items::<Option<f64>>(work, count.saturating_mul(2))?;
+    reserve_solver_items::<Option<CashSupport>>(work, n)?;
     let mut lower: Vec<Option<f64>> = vec![None; count];
     let mut upper: Vec<Option<f64>> = vec![None; count];
-    reserve_solver_items::<Option<Interval>>(work, n)?;
-    let mut phi: Vec<Option<Interval>> = vec![None; n];
-    let mut exact = vec![false; starts.len() - 1];
-    let mut queue = Vec::with_capacity(n);
-    for &id in &order {
+    for id in 0..count {
         let group = &members[starts[id]..starts[id + 1]];
-        let has_potential = potential(rows, &component, id, group, &mut phi, &mut queue, work)?;
-        exact[id] = has_potential;
-        // Each side in the potential frame (φ = 0 when one-signed).
+        if frames[id] == CashFrame::Uncertified { continue; }
         let mut low: Option<f64> = Some(f64::INFINITY);
-        let mut high: Option<f64> = Some(f64::NEG_INFINITY);
-        for &row in group {
+        let mut high = (frames[id] == CashFrame::Exact).then_some(f64::NEG_INFINITY);
+        'members: for &row in group {
             work.charge(rows[row].marks.len().saturating_add(1))?;
-            let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { Interval::point(0.0) };
+            let shift = phi[row].ok_or("unlabelled member")?;
             let Some(cash) = terminal_cash[row] else {
                 low = None;
                 high = None;
@@ -1165,24 +1287,15 @@ pub(crate) fn cash_support(
             high = high.zip(shifted.upper).map(|(held, value)| held.max(value));
             for edge in &rows[row].marks {
                 let target = component[edge.target];
-                if target == id {
-                    if !has_potential {
-                        if edge.support.lower < 0.0 {
-                            low = None;
-                        }
-                        if edge.support.upper > 0.0 {
-                            high = None;
-                        }
-                    }
-                    continue;
+                if target == id { continue; }
+                if lower[target].is_none() {
+                    low = None;
+                    high = None;
+                    break 'members;
                 }
                 // The target row's own range, recovered from its
                 // component's frame: L_j = L_B − φ(j), U_j = U_B − φ(j).
-                let back = if exact[target] {
-                    Interval::point(0.0).sub(phi[edge.target].ok_or("unlabelled target")?)?
-                } else {
-                    Interval::point(0.0)
-                };
+                let back = Interval::point(0.0).sub(phi[edge.target].ok_or("unlabelled target")?)?;
                 let reached_low = lower[target]
                     .map(|after| {
                         let own = Interval::point(after).add(back)?.lower;
@@ -1206,8 +1319,9 @@ pub(crate) fn cash_support(
         .map(|row| {
             let id = component[row];
             let Some(low) = lower[id] else { return Ok(None) };
-            let shift = if exact[id] { phi[row].ok_or("unlabelled member")? } else { Interval::point(0.0) };
+            let shift = phi[row].ok_or("unlabelled member")?;
             let back = Interval::point(0.0).sub(shift)?;
+            let flow = flows[id].scale(seconds)?;
             let low = Interval::point(low).add(back)?.add(Interval::point(flow.lower))?.lower;
             let high = upper[id]
                 .map(|high| Interval::point(high).add(back)?.add(Interval::point(flow.upper)).map(|sum| sum.upper))
@@ -1222,21 +1336,14 @@ pub(crate) fn cash_support(
 /// Per row, a start wealth that funds every opening reaction on every
 /// supported path and meets the requirement at the next calendar
 /// boundary, or None. One pass in reverse topological order over the
-/// strongly connected components: O(rows + edges). A member k's local
+/// shared components after graph construction: O(rows + edges). A member k's local
 /// requirement is the maximum of its boundary, its marks' opening
 /// requirements, and its edges e leaving the component, after(e) +
 /// release(e).
-/// - with an exact potential φ, wealth at member k reached from member i
-///   is w + φ(k) − φ(i) however the path cycles, so row i needs
-///   φ(i) + max_k(local(k) − φ(k)) (at least 0).
-/// - otherwise, when every internal mark only gains (release ≤ 0), the
-///   members share the maximum of their local requirements, which is
-///   sufficient for each (a member reaching it only through a gain needs
-///   at most that).
-/// - a cycle that can release cash without a potential repeats an
-///   outflow an unbounded number of times: no finite wealth funds it,
-///   so it and every row reaching it stay None, as does a row whose
-///   boundary requirement is None.
+/// Wealth at any member k reached from i is at least w + π(k) − π(i).
+/// Thus K(i) = π(i) + max_k(local(k) − π(k)) covers every local
+/// obligation and satisfies K(i) + d_ij ≥ K(j) on each internal edge.
+/// A missing subpotential or boundary propagates only to predecessors.
 pub(crate) fn required_start_wealth(
     generator: &crate::control::kernel::generator::JointRows,
     boundary: &[Option<f64>],
@@ -1255,28 +1362,15 @@ pub(crate) fn required_start_wealth(
     {
         return Err("invalid funding requirement horizon".into());
     }
-    let mut maximum_outflow = 0.0_f64;
-    for row in rows {
-        row.flow.validate()?;
-        maximum_outflow = maximum_outflow.max(-row.flow.lower);
-    }
-    let outflow = Interval::point(maximum_outflow).scale(seconds)?;
-    let (component, members, starts) = components(rows, work)?;
+    let CashGraph { component, members, starts, phi, frames, flows } = generator.cash_graph(work)?;
     let n = rows.len();
-    reserve_solver_items::<Option<f64>>(work, starts.len().saturating_add(n.saturating_mul(2)))?;
-    reserve_solver_items::<usize>(work, n)?;
-    let count = starts.len() - 1;
-    let order = resolution_order(rows, &component, count, work)?;
+    let count = frames.len();
+    reserve_solver_items::<Option<f64>>(work, count)?;
+    reserve_solver_items::<Option<f64>>(work, n)?;
     let mut shared: Vec<Option<f64>> = vec![None; count];
-    reserve_solver_items::<Option<Interval>>(work, n)?;
-    let mut phi: Vec<Option<Interval>> = vec![None; n];
-    let mut exact = vec![false; starts.len() - 1];
-    let mut queue = Vec::with_capacity(n);
-    for &id in &order {
+    for id in 0..count {
         let group = &members[starts[id]..starts[id + 1]];
-        let has_potential = potential(rows, &component, id, group, &mut phi, &mut queue, work)?;
-        exact[id] = has_potential;
-        // max_k(local(k) − φ(k)), φ = 0 without a potential.
+        if frames[id] == CashFrame::Uncertified { continue; }
         let mut floor = f64::NEG_INFINITY;
         let mut certified = true;
         'members: for &row in group {
@@ -1290,24 +1384,18 @@ pub(crate) fn required_start_wealth(
                 if let Some(capital) = edge.capital {
                     local = local.max(capital);
                 }
-                if component[edge.target] == id {
-                    if !has_potential && edge.release > 0.0 {
-                        certified = false;
-                        break 'members;
-                    }
-                    continue;
-                }
+                if component[edge.target] == id { continue; }
                 let target = component[edge.target];
                 let Some(frame) = shared[target] else {
                     certified = false;
                     break 'members;
                 };
                 // The target row's own requirement: K_j = max(0, K_B + φ(j)).
-                let lift = if exact[target] { phi[edge.target].ok_or("unlabelled target")? } else { Interval::point(0.0) };
+                let lift = phi[edge.target].ok_or("unlabelled target")?;
                 let after = Interval::point(frame).add(lift)?.upper.max(0.0);
                 local = local.max(Interval::point(after).add(Interval::point(edge.release))?.upper);
             }
-            let shift = if has_potential { phi[row].ok_or("unlabelled member")? } else { Interval::point(0.0) };
+            let shift = phi[row].ok_or("unlabelled member")?;
             floor = floor.max(Interval::point(local).sub(shift)?.upper);
         }
         shared[id] = certified.then_some(floor);
@@ -1317,8 +1405,9 @@ pub(crate) fn required_start_wealth(
             let id = component[row];
             shared[id]
                 .map(|floor| {
-                    let shift = if exact[id] { phi[row].ok_or("unlabelled member")? } else { Interval::point(0.0) };
+                    let shift = phi[row].ok_or("unlabelled member")?;
                     let own = Interval::point(floor).add(shift)?.upper.max(0.0);
+                    let outflow = Interval::point(-flows[id].lower).scale(seconds)?;
                     Ok(Interval::point(own).add(outflow)?.upper)
                 })
                 .transpose()
@@ -1342,8 +1431,8 @@ mod tests {
         let successor = RewardMoments { mean: Interval::point(1.5), second: Interval::point(4.0) };
         let row = RewardRow { flow: Interval::point(0.0), marks: vec![edge] };
         let uniform = Interval::point(4.0);
-        let exit = Interval::point(2.0);
-        let step = uniform_step(&row, exit, successor, &[successor], uniform).unwrap();
+        let (rates, _) = RewardRates::collect(0, &row, 1).unwrap();
+        let step = uniform_step(0, &row, rates, &[successor], uniform, None).unwrap();
         let idle = 1.0 - 2.0 / 4.0;
         let (mut mean, mut second) = (idle * 1.5, idle * 4.0);
         for &(rate, change) in &marks {
@@ -1354,7 +1443,6 @@ mod tests {
         assert!(step.mean.contains(mean) && step.mean.width() < 1e-12);
         assert!(step.second.contains(second) && step.second.width() < 1e-12);
         assert_eq!(edge.support, Interval::new(-2.0, 3.0).unwrap());
-        assert_eq!(edge.magnitude, 3.0);
         // Funding floor: max_e(max(c, K) − d_e) with K = 10: 10 − (−2).
         assert_eq!(edge.capital, Some(12.0));
         assert_eq!(edge.release, 2.0);
@@ -1450,10 +1538,13 @@ mod tests {
         assert_eq!(support[4], support[3]);
         // Losing cycle: no floor, so not certified at all.
         assert_eq!((support[5], support[6]), (None, None));
-        // An inconsistent cycle (+2 then −1) has no potential and drifts.
+        // The +2, −1 cycle gains each lap. Only the lower side is finite.
         let drift = marked(2, &[(0, 1, 1.0, p(2.0)), (1, 0, 1.0, p(-1.0))]);
         let support = cash_support(&drift, &[c(0.0, 0.0), c(0.0, 0.0)], 0.0, &mut work()).unwrap();
-        assert_eq!(support, vec![None, None]);
+        assert_eq!(support, vec![
+            Some(CashSupport { lower: 0.0, upper: None }),
+            Some(CashSupport { lower: -1.0, upper: None }),
+        ]);
     }
 
     /// With the potential φ = (0, −3) a releasing round trip (−3 out, +3
@@ -1583,13 +1674,8 @@ mod tests {
         assert_eq!(component[0], component[1]);
         let mut short: usize = 5 + edges - 1;
         assert!(components(rewards, &mut short).is_err());
-        // The work queue resolves every component after all it reaches.
-        let mut exact: usize = 5 + 2 * edges;
-        let order = resolution_order(rewards, &component, 4, &mut exact).unwrap();
-        assert_eq!(exact, 0);
-        let position = |id: usize| order.iter().position(|&held| held == id).unwrap();
-        assert!(position(component[2]) < position(component[0]));
-        assert!(position(component[4]) < position(component[3]));
+        assert!(component[2] < component[0]);
+        assert!(component[4] < component[3]);
         let mut bare = rewards.to_vec();
         for row in &mut bare {
             row.marks = Vec::with_capacity(0);

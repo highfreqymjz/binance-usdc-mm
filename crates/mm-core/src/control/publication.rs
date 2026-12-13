@@ -8,7 +8,7 @@
 //!
 //!   1. ordinary rows under π from the decision exposure (`build_rows`);
 //!   2. switch at T: every ordinary row's canonical state takes the
-//!      disposal reaction (`release::Switch`), whose states are the
+//!      disposal reaction (`moment_disposal`), whose states are the
 //!      disposal rows' exposure; disposal rows under `DisposalPolicy`;
 //!   3. G at T_g: log-wealth closeout certificates (`terminal::covered_closeout`);
 //!   4. disposal from T_g back to T with the Funding settlements in
@@ -30,9 +30,8 @@ use super::kernel::generator::{
 #[cfg(test)]
 use super::reference::DecisionKey;
 use super::reference::ReferencePolicy;
-use super::release::{DisposalPolicy, Switch};
-use super::pipeline::Branch;
-use super::value::{PieceValues, NodeValue};
+use super::release::DisposalPolicy;
+use super::pipeline::{Branch, Staged};
 use super::value::reward_moments::CashSupport;
 
 /// Decide a read only after every positive-mass successor is classified:
@@ -62,9 +61,7 @@ fn normalized(support: CashSupport, wealth: Interval) -> Result<(f64, Option<f64
 }
 use crate::Result;
 
-use std::collections::BTreeMap;
 
-const EPS: f64 = f64::EPSILON;
 
 /// A Regular Funding settlement inside the release horizon: the latest
 /// Core time of its official window, the window's width, and the rate
@@ -92,8 +89,8 @@ pub(crate) struct ReleaseInputs<'a> {
     /// The decision exposure: the post-submission states of the decisions
     /// this release serves, with their weights.
     pub exposure: &'a [(ModelState, f64)],
-    pub baseline: &'a [ModelState],
-    pub candidates: &'a [Vec<ModelState>],
+    pub baseline: &'a [Staged],
+    pub candidates: &'a [Vec<Staged>],
     pub publication_reserve_ns: u64,
     pub first_release: bool,
     /// The hull of the exposure's reconciled wealth (`decide::Exposure::wealth`).
@@ -118,6 +115,13 @@ pub(crate) struct ReleaseInputs<'a> {
     pub funding: &'a [FundingSettlement],
     /// Span budget of the published value.
     pub budget: f64,
+    /// No Funding settlement or other calendar boundary lies in
+    /// (now, T_g]: the rows, rewards and terminal are time-homogeneous, so
+    /// the values depend only on the remaining economic time and the
+    /// release serves every later cut with the same look-ahead
+    /// (`ReleasedTable::rolling`). Computation time is then not part of
+    /// H: the solve propagates over remaining economic time only.
+    pub rolling: bool,
     /// The reference to start from (the previous release's, or Keep).
     pub reference: ReferencePolicy,
 }
@@ -131,8 +135,8 @@ pub(crate) struct PublishedPiece {
     pub end_ns: u64,
     /// The physical cumulative cash moments the values came from, read at
     /// any wealth (`ReleasedMoments`).
-    pub moments: Option<ReleasedMoments>,
-    pub values: PieceValues,
+    pub moments: ReleasedMoments,
+    pub reference_wealth: Interval,
     pub interpolation_error: f64,
     /// Span bound of the reward enclosures' effect anywhere in the piece.
     pub enclosure: f64,
@@ -154,6 +158,8 @@ pub(crate) struct PublishedValue {
     pub operating_end_ns: u64,
     /// `ReleaseInputs::bridge_ns`.
     pub bridge_ns: u64,
+    /// `ReleaseInputs::rolling`.
+    pub rolling: bool,
     /// The disposal's reward term of the enclosure the ordinary terminal
     /// carries from T_g.
     pub disposal_reward: Option<EnclosureTerm>,
@@ -161,6 +167,7 @@ pub(crate) struct PublishedValue {
     exposure_ended: Option<String>,
     /// Measured duration of each stage of this release's solve.
     pub stages: ReleaseStages,
+    pub coverage: (bool, usize),
 }
 
 /// Wall time of each stage of one release solve, nanoseconds: what a
@@ -172,6 +179,18 @@ pub(crate) struct PublishedValue {
 pub struct ReleaseStages {
     pub exposure_ns: u64,
     pub ordinary_rows_ns: u64,
+    pub ordinary_states: usize,
+    pub ordinary_edges: usize,
+    pub maximum_exit_per_second: f64,
+    pub disposal_seeds: usize,
+    pub disposal_states: usize,
+    pub disposal_edges: usize,
+    pub time_nodes: usize,
+    pub structural_candidates: usize,
+    pub positive_candidates: usize,
+    pub unresolved_candidates: usize,
+    pub best_lower_bound: Option<f64>,
+    pub coverage_ns: u64,
     pub disposal_ns: u64,
     pub propagation_ns: u64,
     pub horizons: u32,
@@ -214,9 +233,6 @@ impl PublishedValue {
         reserve_solver_items::<(super::reference::DecisionKey, Vec<super::reference::RelativeCommand>)>(work, reference_count)?;
         reserve_solver_items::<(ModelState, usize)>(work, self.representatives.len())?;
         reserve_solver_items::<ReleasedPiece>(work, self.pieces.len())?;
-        for piece in &self.pieces {
-            reserve_solver_items::<ReleasedNode>(work, piece.values.nodes.len())?;
-        }
         let rows: Vec<ModelState> = self.representatives.nodes.iter().map(|node| node.state).collect();
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
@@ -224,37 +240,29 @@ impl PublishedValue {
             tick_atoms,
             operating_end_ns: self.operating_end_ns,
             bridge_ns: self.bridge_ns,
+            rolling: self.rolling,
             disposal_reward: self.disposal_reward,
             condition_partition: condition_partition.clone(),
             command_phases,
             reference: self.bands.first_mut()
                 .map(|band| std::mem::take(&mut band.policy.decisions).into_iter().collect())
                 .unwrap_or_default(),
-            rows,
             rows_by_state,
             exposure_ended: self.exposure_ended.take(),
             pieces: std::mem::take(&mut self.pieces).into_iter().map(|piece| {
-                let PieceValues { available, nodes } = piece.values;
-                let nodes = nodes.into_iter().map(|mut node| {
-                    // Preserve the canonical wire representation of an
-                    // unavailable row. Its mask still forbids a finite read.
-                    for (value, &present) in node.values.iter_mut().zip(&available) {
-                        if !present { *value = 0.0; }
-                    }
-                    ReleasedNode { seconds: node.seconds, values: node.values, span_error: node.span_error }
-                }).collect();
                 ReleasedPiece {
                     start_ns: piece.start_ns,
                     end_ns: piece.end_ns,
-                    available,
+                    reference_wealth: piece.reference_wealth,
+                    pending_upper: piece.moments.pending_bounds(&rows),
                     moments: piece.moments,
-                    nodes,
                     interpolation_error: piece.interpolation_error,
                     enclosure: piece.enclosure,
                     reward: piece.reward,
                     solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
                 }
             }).collect(),
+            rows,
         };
         table.validate()?;
         Ok(table)
@@ -288,6 +296,13 @@ pub struct ReleasedTable {
     /// The bridge to the cancel-and-reduce continuation (≤ T): the first
     /// piece ends here (`ReleaseInputs::bridge_ns`).
     pub(crate) bridge_ns: u64,
+    /// Time-homogeneous release (`ReleaseInputs::rolling`): its absolute
+    /// times are those of the evidence cut it was solved at, and every
+    /// later cut reads it at that cut's table time, the full remaining
+    /// economic time of its single piece. Where a later cut may read it
+    /// is the continuation's applicability (`LocalContinuation`), never H.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) rolling: bool,
     /// The disposal's reward term of the enclosure carried from T_g.
     pub(crate) disposal_reward: Option<EnclosureTerm>,
     /// The proved reference policy in force from the release's start (its
@@ -317,13 +332,9 @@ pub struct ReleasedTable {
 pub(crate) struct ReleasedPiece {
     pub start_ns: u64,
     pub end_ns: u64,
-    pub available: Vec<bool>,
-    /// The piece's physical cash moments: every decision read evaluates
-    /// log utility at its own wealth from them (`ReleasedReader`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub moments: Option<ReleasedMoments>,
-    /// Ascending remaining seconds inside the piece, from 0 to its length.
-    pub nodes: Vec<ReleasedNode>,
+    pub reference_wealth: Interval,
+    pub pending_upper: [Option<f64>; 2],
+    pub moments: ReleasedMoments,
     pub interpolation_error: f64,
     pub enclosure: f64,
     /// The piece's own reward term of `enclosure` (diagnostic).
@@ -384,12 +395,89 @@ enum MomentRead {
 }
 
 impl ReleasedMoments {
+    pub(crate) fn pending_bounds(&self, states: &[ModelState]) -> [Option<f64>; 2] {
+        std::array::from_fn(|side| {
+            let mut upper: Option<f64> = None;
+            for (state, row) in states.iter().zip(&self.rows) {
+                if state.core.pending[side].is_none() { continue; }
+                let Some(index) = *row else { continue };
+                let gain = self.support[index]?.upper?;
+                upper = Some(upper.map_or(gain, |old| old.max(gain)));
+            }
+            upper
+        })
+    }
+
+    /// A read on physical cash moments: each positive-mass state is read
+    /// at its own wealth (`ReleasedMoments::read`) and classified before
+    /// the read decides (ruined, finite, Unknown, as `read_wealth`). The
+    /// interval is independent per read: its half-width is returned as the
+    /// read's enclosure (charged to the plan's own rounding), with no span
+    /// error shared across plans; `span` bounds every row at the least
+    /// wealth read, for the staged law's unresolved mass.
+    fn read_law(&self, states: &[Branch], needs_span: bool, remaining: f64,
+        project: impl Fn(&ModelState) -> Option<usize>) -> Result<(ValueRead, f64)> {
+        let mut total = Interval::point(0.0);
+        if states.iter().any(|branch| !branch.mass.is_finite() || branch.mass < 0.0) {
+            return Err("invalid staged probability".into());
+        }
+        let mut value = Interval::point(0.0);
+        let mut ruined = false;
+        let mut unknown: Option<String> = None;
+        let mut least: Option<Interval> = None;
+        let mut cash_range = Interval::point(0.0);
+        for Branch { state, wealth, cash, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
+            let Some(wealth) = *wealth else {
+                unknown.get_or_insert_with(|| "Unknown: a decision state has no reconciled wealth".into());
+                continue;
+            };
+            least = Some(least.map_or(wealth, |held| if wealth.lower < held.lower { wealth } else { held }));
+            let Some(row) = project(state) else {
+                unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
+                continue;
+            };
+            let Some(moment_row) = self.rows[row] else {
+                unknown.get_or_insert_with(|| format!("Unknown: value of row {row} is unavailable"));
+                continue;
+            };
+            cash_range = cash_range.hull(*cash);
+            match self.read_shifted(moment_row, wealth, remaining, *cash)? {
+                MomentRead::Value(read) => {
+                    total = total.add(Interval::point(*mass))?;
+                    value = value.add(read.scale(*mass)?)?;
+                }
+                MomentRead::Ruin => ruined = true,
+                MomentRead::Unknown(reason) => { unknown.get_or_insert(reason); }
+            }
+        }
+        classify_successors(ruined, unknown, "positive probability of nonpositive settled wealth")?;
+        // Divide once, with the normalization error enclosed. Moment
+        // errors are independent, so there is no shared row error to
+        // cancel and no need to construct a second projection histogram.
+        let value = value.div_positive(total)?;
+        let midpoint = value.midpoint();
+        let offset = value.sub(Interval::point(midpoint))?;
+        let half = offset.upper.max(-offset.lower);
+        // Only a positive unresolved probability needs a cross-row span.
+        // An exact staged law depends on its own support alone. Keep an
+        // uncomputed bound infinite so it cannot justify any later truncation.
+        let span = if needs_span {
+            self.shifted_span(least.ok_or("value read needs a state")?, cash_range)?
+        } else {
+            f64::INFINITY
+        };
+        Ok((ValueRead { value: midpoint, weights: Vec::new(), span_error: 0.0, span }, half))
+    }
+
     fn validate(&self, rows: usize) -> Result<()> {
         let n = self.support.len();
-        if self.rows.len() != rows || self.required_wealth.len() != n
+        if self.rows.len() != rows || self.required_wealth.len() != n || self.unresolved.len() != n
             || self.rows.iter().flatten().any(|&row| row >= n)
             || self.nodes.is_empty()
-            || self.nodes.iter().any(|node| node.moments.len() != n || !node.seconds.is_finite())
+            || self.nodes.iter().any(|node| node.moments.len() != n || !node.seconds.is_finite()
+                || node.at.validate().is_err() || node.at.lower < 0.0
+                || node.moments.iter().flatten().any(|m| m.mean.validate().is_err()
+                    || m.second.validate().is_err() || m.second.upper < 0.0))
             || self.nodes.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds)
             || self.moment_slopes.iter().any(|x| !x.is_finite() || *x < 0.0)
             || self.required_wealth.iter().flatten().any(|floor| !floor.is_finite())
@@ -401,6 +489,8 @@ impl ReleasedMoments {
             return Err("invalid released moments".into());
         }
         self.support_hull.validate()?;
+        if self.rows.iter().flatten().filter_map(|&row| self.support[row]).reduce(CashSupport::hull)
+            != Some(self.support_hull) { return Err("invalid released support hull".into()); }
         for support in self.support.iter().flatten() {
             support.validate()?;
         }
@@ -410,7 +500,7 @@ impl ReleasedMoments {
 
     fn heap_bytes(&self) -> u64 {
         self.nodes.iter().fold(
-            vec_heap(&self.rows).saturating_add(vec_heap(&self.support))
+            vec_heap(&self.rows).saturating_add(vec_heap(&self.unresolved)).saturating_add(vec_heap(&self.support))
                 .saturating_add(vec_heap(&self.required_wealth)).saturating_add(vec_heap(&self.nodes)),
             |bytes, node| bytes.saturating_add(vec_heap(&node.moments)),
         )
@@ -539,14 +629,6 @@ impl ReleasedMoments {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ReleasedNode {
-    pub seconds: f64,
-    pub values: Vec<f64>,
-    pub span_error: f64,
-}
-
 /// The solve readings of one release, summed over its ordinary pieces:
 /// how many pieces, the sparse work the pieces' cash moment propagation
 /// actually took, the largest value error of a released time node and the
@@ -597,9 +679,7 @@ impl ReleasedTable {
         for piece in &self.pieces {
             out.actual_solve_work = out.actual_solve_work.saturating_add(piece.solve_work);
             out.interpolation_error_max = out.interpolation_error_max.max(piece.interpolation_error);
-            for node in &piece.nodes {
-                out.node_span_error_max = out.node_span_error_max.max(node.span_error);
-            }
+            out.node_span_error_max = out.node_span_error_max.max(piece.enclosure);
         }
         out
     }
@@ -637,6 +717,9 @@ impl ReleasedTable {
             || self.bridge_ns > self.operating_end_ns
             || self.pieces.first().map(|piece| piece.end_ns) != Some(self.bridge_ns)
             || self.pieces.windows(2).any(|pair| pair[1].end_ns != pair[0].start_ns)
+            // A calendar boundary splits pieces: such a table is not
+            // time-homogeneous and is read only at absolute times.
+            || (self.rolling && self.pieces.len() != 1)
         {
             return Err("invalid released value table".into());
         }
@@ -646,16 +729,16 @@ impl ReleasedTable {
             return Err("invalid released row index".into());
         }
         for piece in &self.pieces {
-            if piece.start_ns >= piece.end_ns || piece.available.len() != n || piece.nodes.len() < 2
-                || piece.moments.as_ref().is_some_and(|moments| moments.validate(n).is_err())
+            let nodes = &piece.moments.nodes;
+            if piece.start_ns >= piece.end_ns || nodes.len() < 2
+                || piece.moments.validate(n).is_err()
+                || piece.reference_wealth.validate().is_err() || piece.reference_wealth.lower <= 0.0
+                || piece.pending_upper != piece.moments.pending_bounds(&self.rows)
                 || piece.reward.moment_errors.is_some_and(|errors| !errors.valid())
-                || piece.nodes.first().map(|node| node.seconds) != Some(0.0)
-                || piece.nodes.windows(2).any(|pair| !(pair[0].seconds < pair[1].seconds))
-                || ((piece.nodes.last().map_or(0.0, |node| node.seconds) * 1e9).round() as u64) != piece.end_ns - piece.start_ns
+                || nodes.first().map(|node| node.seconds) != Some(0.0)
+                || nodes.last().map(|node| node.seconds) != Some((piece.end_ns - piece.start_ns) as f64 / 1e9)
                 || !(piece.interpolation_error.is_finite() && piece.interpolation_error >= 0.0)
                 || !(piece.enclosure.is_finite() && piece.enclosure >= 0.0)
-                || piece.nodes.iter().any(|node| node.values.len() != n || node.values.iter().any(|v| !v.is_finite())
-                    || !(node.span_error.is_finite() && node.span_error >= 0.0))
             {
                 return Err("invalid released value piece".into());
             }
@@ -691,275 +774,81 @@ impl ReleasedTable {
             });
         }
         for piece in &self.pieces {
-            bytes = bytes.saturating_add(vec_heap(&piece.available)).saturating_add(vec_heap(&piece.nodes));
-            if let Some(moments) = &piece.moments {
-                bytes = bytes.saturating_add(moments.heap_bytes());
-            }
-            for node in &piece.nodes {
-                bytes = bytes.saturating_add(vec_heap(&node.values));
-            }
+            bytes = bytes.saturating_add(piece.moments.heap_bytes());
         }
         bytes
     }
 
-    pub(crate) fn covered_rows_at(&self, at_ns: u64) -> usize {
-        self.pieces.iter().find(|piece| piece.start_ns <= at_ns && at_ns < piece.end_ns)
-            .map_or(0, |piece| piece.available.iter().filter(|available| **available).count())
+    /// The table time a cut at `at_ns` reads: itself, or for a rolling
+    /// table its solve cut, where its single piece holds the full
+    /// remaining economic time (`rolling`).
+    pub(crate) fn table_ns(&self, at_ns: u64) -> u64 {
+        match self.pieces.last() {
+            Some(piece) if self.rolling => piece.start_ns,
+            _ => at_ns,
+        }
     }
 
-    /// Every available row of the release at `at_ns` with its class and
-    /// value (the piece's node or the linear interpolant between its nodes,
-    /// as decisions read it; centered USDC, comparable within one call)
-    /// and the span error of the read: for rig assertions and diagnostics,
-    /// e.g. that two responsibility classes under one market
-    /// condition carry different values and each reads its own row.
+    pub(crate) fn covered_rows_at(&self, at_ns: u64) -> usize {
+        let at_ns = self.table_ns(at_ns);
+        self.pieces.iter().find(|piece| piece.start_ns <= at_ns && at_ns < piece.end_ns)
+            .map_or(0, |piece| piece.moments.rows.iter().flatten().count())
+    }
+
+    /// Diagnostics use the same cash law as the live reader. Reference
+    /// wealth is a reporting coordinate, never an action eligibility gate.
     pub fn row_values(&self, at_ns: u64) -> Result<Vec<ReleasedRowValue>> {
         let reader = self.reader(at_ns)?;
-        let (left, right) = (reader.left, reader.right);
-        let between = !(right.seconds == reader.remaining || left.seconds == right.seconds);
-        let fraction = if between { (reader.remaining - left.seconds) / (right.seconds - left.seconds) } else { 1.0 };
-        let span_error = if between {
-            left.span_error.max(right.span_error) + reader.piece.interpolation_error
-        } else {
-            right.span_error
-        };
-        Ok((0..self.rows.len()).filter(|&row| reader.piece.available[row]).map(|row| {
-            let class = &super::kernel::generator::ClassKey::of(&self.rows[row]);
-            let value = if between {
-                left.values[row] + fraction * (right.values[row] - left.values[row])
-            } else {
-                right.values[row]
-            };
-            ReleasedRowValue {
-                row,
-                condition: class.condition,
-                inventory: class.inventory,
+        let piece = reader.piece;
+        let mut result = Vec::new();
+        for (row, index) in piece.moments.rows.iter().enumerate() {
+            let Some(index) = *index else { continue };
+            let MomentRead::Value(log) = piece.moments.read_shifted(
+                index, piece.reference_wealth, reader.remaining, Interval::point(0.0),
+            )? else { continue };
+            let class = super::kernel::generator::ClassKey::of(&self.rows[row]);
+            result.push(ReleasedRowValue {
+                row, condition: class.condition, inventory: class.inventory,
                 working: [class.duties[0].working, class.duties[1].working],
                 in_flight: [class.duties[0].in_flight.is_some(), class.duties[1].in_flight.is_some()],
-                value,
-                span_error,
-            }
-        }).collect())
+                value: log.midpoint(), span_error: log.width(),
+            });
+        }
+        Ok(result)
     }
 
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
+        let at_ns = self.table_ns(at_ns);
         let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
         let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
             .ok_or("Unknown: the release does not cover this time")?;
-        let remaining = (piece.end_ns - at_ns) as f64 / 1e9;
-        let upper = piece.nodes.partition_point(|node| node.seconds < remaining);
-        let right = piece.nodes.get(upper).ok_or("release node grid does not reach this time")?;
-        let left = &piece.nodes[upper.saturating_sub(1)];
-        if piece.moments.is_some() {
-            // Cumulative cash moments are read at each state's own wealth
-            // (`read_moments`), whose span comes from the moments: the
-            // reference-wealth row extrema bound no read and prune nothing
-            // (`score_upper_from` is infinite), so no O(rows) scan here.
-            return Ok(ReleasedReader {
-                table: self, piece, left, right, remaining,
-                span: f64::INFINITY, maximum: f64::INFINITY, magnitude: f64::INFINITY,
-                pending_maximum: [None; 2],
-            });
-        }
-        let mut pending_maximum = [None::<f64>; 2];
-        let mut extrema = |node: &ReleasedNode| {
-            let mut low = f64::INFINITY;
-            let mut high = f64::NEG_INFINITY;
-            for (row, state) in self.rows.iter().enumerate().filter(|(row, _)| piece.available[*row]) {
-                let value = node.values[row];
-                low = low.min(value);
-                high = high.max(value);
-                for (side, maximum) in pending_maximum.iter_mut().enumerate() {
-                    if state.core.pending[side].is_some() {
-                        *maximum = Some(maximum.map_or(value, |old| old.max(value)));
-                    }
-                }
-            }
-            if low <= high { (high - low, high, low.abs().max(high.abs())) } else { (0.0, 0.0, 0.0) }
-        };
-        let (left_span, left_max, left_abs) = extrema(left);
-        let (right_span, right_max, right_abs) = extrema(right);
-        Ok(ReleasedReader {
-            table: self, piece, left, right, remaining,
-            span: left_span.max(right_span), maximum: left_max.max(right_max), magnitude: left_abs.max(right_abs),
-            pending_maximum,
-        })
+        Ok(ReleasedReader { table: self, piece, remaining: (piece.end_ns - at_ns) as f64 / 1e9 })
     }
 }
 
 pub(crate) struct ReleasedReader<'a> {
     table: &'a ReleasedTable,
     piece: &'a ReleasedPiece,
-    left: &'a ReleasedNode,
-    right: &'a ReleasedNode,
     remaining: f64,
-    span: f64,
-    maximum: f64,
-    magnitude: f64,
-    pending_maximum: [Option<f64>; 2],
 }
 
 impl ReleasedReader<'_> {
-    /// Upper bound for the continuation component of a staged score.
-    /// Both wealth and time projections are convex. Allow for the two
-    /// probability normalizations, accumulation and time interpolation.
-    pub(crate) fn score_upper(&self, support: usize) -> Result<f64> {
-        self.score_upper_from(self.maximum, support)
-    }
-
-    pub(crate) fn pending_score_upper(&self, side: usize, support: usize) -> Option<f64> {
-        self.score_upper_from(self.pending_maximum[side]?, support).ok()
-    }
-
-    fn score_upper_from(&self, maximum: f64, support: usize) -> Result<f64> {
-        if self.piece.moments.is_some() {
-            // Reads evaluate the moments at each state's own wealth: the
-            // reference-wealth row values bound none of them.
-            return Ok(f64::INFINITY);
-        }
-        let operations = 16.0 * (support as f64 + 1.0) * EPS;
-        if operations >= 0.5 {
-            return Ok(f64::INFINITY);
-        }
-        let rounding = Interval::point(self.magnitude).scale(operations * 2.0)?;
-        let numerical = Interval::point(self.left.span_error.max(self.right.span_error))
-            .add(Interval::point(self.piece.interpolation_error))?
-            .add(Interval::point(self.piece.enclosure))?
-            .add(rounding)?;
-        Ok(Interval::point(maximum).add(numerical)?.upper)
-    }
-
-    pub(crate) fn value_span_upper(&self) -> Result<f64> {
-        Interval::point(self.span)
-            .add(Interval::point(self.piece.enclosure).scale(2.0)?)?
-            .add(Interval::point(self.left.span_error.max(self.right.span_error)).scale(2.0)?)?
-            .add(Interval::point(self.piece.interpolation_error).scale(2.0)?)
-            .map(|span| span.upper)
+    pub(crate) fn score_upper(&self, side: Option<usize>, wealth: Interval) -> Option<f64> {
+        let gain = match side {
+            Some(side) => self.piece.pending_upper[side]?,
+            None => self.piece.moments.support_hull.upper?,
+        };
+        let cap = Interval::point(gain.max(0.0)).add(self.piece.moments.timing_path_cash).ok()?;
+        Some(cap.div_positive(wealth).ok()?.ln_1p().ok()?.upper)
     }
 
     #[cfg(test)]
     pub(crate) fn read(&self, states: &[Branch]) -> Result<ValueRead> {
-        self.read_wealth(states, false, true).map(|(read, _)| read)
+        self.read_with_wealth(states, true).map(|(read, _)| read)
     }
 
-    /// Read a staged law, each branch at its own reconciled wealth; the
-    /// read's independent enclosure half-width is returned beside it.
     pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<(ValueRead, f64)> {
-        self.read_wealth(states, true, needs_span)
-    }
-
-    /// A read on physical cash moments: each positive-mass state is read
-    /// at its own wealth (`ReleasedMoments::read`) and classified before
-    /// the read decides (ruined, finite, Unknown, as `read_wealth`). The
-    /// interval is independent per read: its half-width is returned as the
-    /// read's enclosure (charged to the plan's own rounding), with no span
-    /// error shared across plans; `span` bounds every row at the least
-    /// wealth read, for the staged law's unresolved mass.
-    fn read_moments(&self, moments: &ReleasedMoments, states: &[Branch], total: f64, needs_span: bool) -> Result<(ValueRead, f64)> {
-        let mut law: BTreeMap<usize, f64> = BTreeMap::new();
-        let mut value = Interval::point(0.0);
-        let mut ruined = false;
-        let mut unknown: Option<String> = None;
-        let mut least: Option<Interval> = None;
-        let mut cash_range = Interval::point(0.0);
-        for Branch { state, wealth, cash, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
-            let Some(wealth) = *wealth else {
-                unknown.get_or_insert_with(|| "Unknown: a decision state has no reconciled wealth".into());
-                continue;
-            };
-            least = Some(least.map_or(wealth, |held| if wealth.lower < held.lower { wealth } else { held }));
-            let Some(row) = self.table.project(state) else {
-                unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
-                continue;
-            };
-            let Some(moment_row) = moments.rows[row] else {
-                unknown.get_or_insert_with(|| format!("Unknown: value of row {row} is unavailable"));
-                continue;
-            };
-            cash_range = cash_range.hull(*cash);
-            match moments.read_shifted(moment_row, wealth, self.remaining, *cash)? {
-                MomentRead::Value(_) if !self.piece.available[row] => {
-                    unknown.get_or_insert_with(|| format!("Unknown: row {row} exceeded the publication budget"));
-                }
-                MomentRead::Value(read) => {
-                    let share = mass / total;
-                    value = value.add(read.mul(Interval::point(share))?)?;
-                    *law.entry(row).or_insert(0.0) += share;
-                }
-                MomentRead::Ruin => ruined = true,
-                MomentRead::Unknown(reason) => { unknown.get_or_insert(reason); }
-            }
-        }
-        classify_successors(ruined, unknown, "positive probability of nonpositive settled wealth")?;
-        let normalized: f64 = law.values().sum();
-        let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
-        let midpoint = value.midpoint();
-        let offset = value.sub(Interval::point(midpoint))?;
-        let half = offset.upper.max(-offset.lower);
-        // Only a positive unresolved probability needs a cross-row span.
-        // An exact staged law depends on its own support alone. Keep an
-        // uncomputed bound infinite so it cannot justify any later truncation.
-        let span = if needs_span {
-            moments.shifted_span(least.ok_or("value read needs a state")?, cash_range)?
-        } else {
-            f64::INFINITY
-        };
-        Ok((ValueRead { value: midpoint, weights, span_error: 0.0, span }, half))
-    }
-
-    fn read_wealth(&self, states: &[Branch], allow_enclosure: bool, needs_span: bool) -> Result<(ValueRead, f64)> {
-        let total: f64 = states.iter().map(|branch| branch.mass).sum();
-        if !(total.is_finite() && total > 0.0) || states.iter().any(|branch| !branch.mass.is_finite() || branch.mass < 0.0) {
-            return Err("value read needs a nonnegative normalized state law".into());
-        }
-        if let Some(moments) = &self.piece.moments {
-            return self.read_moments(moments, states, total, needs_span);
-        }
-        let mut law: BTreeMap<usize, f64> = BTreeMap::new();
-        // A table without cash moments holds finite node values only
-        // (`validate`): ruin is certified on the moment path alone, where
-        // each row's whole-path cash law (every successor, Funding jump and
-        // time node) is its own witness (`ReleasedMoments::read_shifted`),
-        // so no graph closure of ruined rows exists to read here. Every
-        // positive-mass state is still classified before the read decides.
-        let ruined = false;
-        let mut unknown: Option<String> = None;
-        for Branch { state, mass, .. } in states.iter().filter(|branch| branch.mass > 0.0) {
-            let exact = self.table.project(state);
-            let row = match exact {
-                Some(row) => row,
-                None => {
-                    unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
-                    continue;
-                }
-            };
-            if !self.piece.available[row] {
-                unknown.get_or_insert_with(|| format!("Unknown: value of row {row} is unavailable"));
-                continue;
-            }
-            *law.entry(row).or_insert(0.0) += mass / total;
-        }
-        classify_successors(ruined, unknown, "certified ruin, successor log wealth is negative infinity")?;
-        let normalized: f64 = law.values().sum();
-        let weights: Vec<(usize, f64)> = law.into_iter().map(|(row, w)| (row, w / normalized)).collect();
-        let at = |node: &ReleasedNode| weights.iter().map(|&(row, w)| w * node.values[row]).sum::<f64>();
-        let rounding = |value: f64| 4.0 * EPS * (weights.len() as f64 + 1.0) * value.abs();
-        let (value, span_error) = if self.right.seconds == self.remaining || self.left.seconds == self.right.seconds {
-            let value = at(self.right);
-            (value, self.right.span_error + rounding(value))
-        } else {
-            let fraction = (self.remaining - self.left.seconds) / (self.right.seconds - self.left.seconds);
-            let (a, b) = (at(self.left), at(self.right));
-            let value = a + fraction * (b - a);
-            let error = self.left.span_error.max(self.right.span_error) + self.piece.interpolation_error
-                + rounding(a) + rounding(b);
-            (value, error)
-        };
-        let enclosure = if allow_enclosure {
-            self.piece.enclosure
-        } else { 0.0 };
-        let span = Interval::point(self.span).add(Interval::point(enclosure).scale(2.0)?)?.upper;
-        Ok((ValueRead { value, weights, span_error, span }, enclosure))
+        self.piece.moments.read_law(states, needs_span, self.remaining, |state| self.table.project(state))
     }
 }
 
@@ -1021,11 +910,11 @@ pub struct EnclosureSource {
 /// bridge_ns`): its rows, representation and value at the bridge.
 #[derive(Clone)]
 struct Disposal {
-    representatives: Representatives,
-    /// The physical continuation before conversion to log utility.
-    physical: Option<DisposalMomentCut>,
+    // Ordinary row after any settlement at H -> physical continuation index.
+    destinations: Vec<Option<usize>>,
+    physical: DisposalMomentCut,
     /// The disposal rows' reward term of its enclosure.
-    reward: EnclosureTerm,
+    reward: Option<EnclosureTerm>,
 }
 
 /// Admit, once, the Funding successor (the next cursor) of every row
@@ -1033,11 +922,11 @@ struct Disposal {
 /// under the ordinary events and the settlements of the horizon.
 fn admit_funding_successors(
     representatives: &mut Representatives, funding: &[FundingSettlement], start_ns: u64, end_ns: u64,
-    contract: &crate::contracts::Contract,
+    contract: &crate::contracts::Contract, first: usize,
     work: &mut dyn SolverWork,
-) -> Result<()> {
+) -> Result<usize> {
     let present = representatives.len();
-    for row in 0..present {
+    for row in first..present {
         let point = representatives.nodes[row].state;
         let ordinal = point.funding_cursor;
         let Some(event) = funding.get(ordinal) else { continue };
@@ -1046,24 +935,12 @@ fn admit_funding_successors(
         }
         work.charge(1)?;
         let (successor, _) = super::release::physical_funding_successor(point, contract, event.rate, ordinal)?;
-        if representatives.funding_index(&successor).is_none() {
-            representatives.admit(&successor, work)?;
-        }
+        representatives.admit(&successor, work)?;
     }
-    Ok(())
+    Ok(present)
 }
 
-fn operating_cutoff_switch(
-    inputs: &ReleaseInputs<'_>, ordinary: &Representatives, work: &mut dyn SolverWork,
-) -> Result<Switch> {
-    let funding_cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.bridge_ns);
-    Switch::new(ordinary, switch_policy(inputs).as_ref(), funding_cursor, work)
-}
-
-/// The one policy of the switch at H: it registers the continuation's
-/// seeds (`operating_cutoff_switch`) and reads the ordinary rows'
-/// terminal successors (`ordinary_moment_piece`), so the state registered
-/// and the state read are the same.
+/// React once per eligible ordinary state at H.
 fn switch_policy<'a>(inputs: &'a ReleaseInputs<'a>) -> Box<dyn super::kernel::generator::ReactivePolicy + 'a> {
     if absorbs(inputs) {
         Box::new(super::release::AbsorbingContinuation {
@@ -1082,8 +959,6 @@ fn absorbs(inputs: &ReleaseInputs<'_>) -> bool {
 
 #[derive(Clone)]
 struct DisposalMomentCut {
-    /// Map each switch destination to its shared physical continuation.
-    destination: Vec<usize>,
     /// Per physical row; None: not certified (the row reaches a Missing
     /// row, an uncertified boundary or a divergent cash cycle).
     support: Vec<Option<CashSupport>>,
@@ -1257,33 +1132,43 @@ fn moment_funding_timing(
 /// Use physical reward moments when the fixed disposal policy has
 /// complete terminal coverage and a certified cash domain.
 fn moment_disposal(
-    inputs: &ReleaseInputs<'_>, switch: &Switch, budget: f64, work: &mut dyn SolverWork,
+    inputs: &ReleaseInputs<'_>, ordinary: &Representatives, ordinary_rows: &JointRows, budget: f64,
+    work: &mut dyn SolverWork, stages: &mut ReleaseStages,
 ) -> Result<Option<Disposal>> {
     use super::value::reward_moments::{RewardMoments, cash_support, required_start_wealth, uniformize};
     let boundaries = || inputs.funding.iter().enumerate().filter(|(_, event)| {
         event.at_ns > inputs.bridge_ns && event.at_ns <= inputs.cutoff_ns
     });
 
-    let mut funded = Representatives::default();
-    switch.add_points(&mut funded, work)?;
-    if funded.nodes.is_empty() {
-        return Ok(None);
-    }
-    // The seeds are physical; their values are stated at the reference
-    // wealth (`reference_wealth`), the moments carried on for any wealth.
-    let reference = reference_wealth(inputs)?;
+    let cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.bridge_ns);
+    let at_settlement = cursor > 0 && inputs.funding[cursor - 1].at_ns == inputs.bridge_ns;
+    let switch = switch_policy(inputs);
     let mut physical = Representatives::default();
-    let minimum_wealth = reference.lower;
-    for node in &funded.nodes {
-        let state = node.state;
-        physical.add_exposure(state, 1.0, work)?;
+    reserve_solver_items::<Option<usize>>(work, ordinary.len())?;
+    let mut destinations = vec![None; ordinary.len()];
+    for (i, node) in ordinary.nodes.iter().enumerate() {
+        work.charge(1)?;
+        let mut state = node.state;
+        // At a simultaneous settlement the post-jump state does not need
+        // an ordinary event row. Otherwise only built rows can reach H:
+        // frontier certificates already include their entire continuation.
+        if state.funding_cursor != cursor || (!at_settlement
+            && ordinary_rows.status[i] != super::kernel::generator::RowStatus::Built) { continue; }
+        for change in switch.react(&Observable::of(&state))? {
+            state.core.apply_change([0; 2], change)?;
+        }
+        let next = switch.continuation_state(state.without_transient());
+        if let Some(row) = physical.index(&next) {
+            destinations[i] = Some(row);
+        } else {
+            destinations[i] = Some(physical.add_exposure(next, 1.0, work)?);
+        }
     }
-    reserve_solver_items::<(usize, Interval, f64, bool)>(work, funded.len())?;
-    let starts: Vec<_> = funded.nodes.iter().map(|node| {
-        let state = node.state;
-        let row = physical.index(&state).ok_or("missing physical disposal seed")?;
-        Ok((row, reference))
-    }).collect::<Result<_>>()?;
+    let seeds = physical.len();
+    if seeds == 0 { return Ok(None); }
+    stages.disposal_seeds = stages.disposal_seeds.max(seeds);
+    let reference = reference_wealth(inputs)?;
+    let minimum_wealth = reference.lower;
     let policy = DisposalPolicy { contract: inputs.contract };
     let absorbing = super::release::AbsorbingContinuation {
         contract: inputs.contract, tick_atoms: inputs.economics.tick_atoms,
@@ -1398,6 +1283,12 @@ fn moment_disposal(
         rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(),
         boundary, certified,
     });
+    for segment in &segments {
+        stages.disposal_states = stages.disposal_states.saturating_add(segment.rows.status.len());
+        stages.disposal_edges = stages.disposal_edges.saturating_add(segment.rows.column.len());
+        stages.maximum_exit_per_second = stages.maximum_exit_per_second.max(
+            -segment.rows.diagonal.iter().copied().fold(0.0, f64::min));
+    }
     let wealth = Interval::point(minimum_wealth);
     let delta = Interval::point(budget).scale(0.25)?
         .div_positive(Interval::from_integer(segment_count as i128))?;
@@ -1435,7 +1326,6 @@ fn moment_disposal(
         (moments, poisson) = uniformize(&segment.rows, &moments, segment.duration, tolerance, poisson, work)?;
     }
     let physical = DisposalMomentCut {
-        destination: starts.iter().map(|&(row, _)| row).collect(),
         support, moments, required_wealth, poisson, timing_path_cash, timing_mean_cash,
     };
     let mut largest = Interval::point(0.0);
@@ -1444,8 +1334,8 @@ fn moment_disposal(
     let mut valued = 0usize;
     // A switch destination without a certified value stays Unknown on its
     // own; the ordinary rows reading it stay Unknown with it.
-    for (row, wealth) in starts {
-        let Some((log, diagnostics)) = physical.value(row, wealth)? else { continue };
+    for row in 0..seeds {
+        let Some((log, diagnostics)) = physical.value(row, reference)? else { continue };
         let midpoint = log.midpoint();
         let error = log.sub(Interval::point(midpoint))?;
         let span = Interval::point(error.upper.max(-error.lower)).scale(2.0)?.upper;
@@ -1459,27 +1349,15 @@ fn moment_disposal(
             largest = log;
         }
     }
-    if valued == 0 {
-        return Ok(None);
-    }
+    // Reference-wealth diagnostics do not decide physical solvency.
     Ok(Some(Disposal {
-        representatives: funded,
-        physical: Some(physical),
-        reward: EnclosureTerm {
+        destinations, physical,
+        reward: (valued > 0).then_some(EnclosureTerm {
             moment_errors: Some(errors),
             row: None, reward_lower: Some(largest.lower), reward_upper: Some(largest.upper),
             half_width: enclosure / 2.0, multiplier: 1.0, contribution: enclosure,
-        },
+        }),
     }))
-}
-
-/// Steps 2–4: the disposal rows from the switched states of `ordinary`,
-/// G at T_g, then back to T.
-fn disposal(inputs: &ReleaseInputs<'_>, ordinary: &Representatives, budget: f64, work: &mut dyn SolverWork) -> Result<Disposal> {
-    // The disposal's value is its physical reward moments or Unknown.
-    let switch = operating_cutoff_switch(inputs, ordinary, work)?;
-    moment_disposal(inputs, &switch, budget, work)?
-        .ok_or_else(|| "Unknown: the disposal's reward moments are not certified".into())
 }
 
 /// One policy band of the ordinary horizon: [start, end) under one
@@ -1492,19 +1370,6 @@ pub(crate) struct Band {
     pub rows: Arc<JointRows>,
 }
 
-/// The ordinary representation, its bands (ascending in time) and their
-/// pieces (descending in time: the first ends at T).
-struct Evaluated {
-    representatives: Arc<Representatives>,
-    bands: Vec<Band>,
-    pieces: Vec<PublishedPiece>,
-
-}
-
-/// Rows of every band on one representation. A band's build may reach
-/// canonical states no row had (its reference reacts differently): every
-/// band is then rebuilt on the extended representation, until a pass
-/// reaches no new state, so all bands read the same rows.
 /// Final plan §5.2: the width of an unbuilt state's own first-exit
 /// boundary certificate over `horizon`, the ΔV of the expansion priority
 /// (infinite where none is certified: such a state is expanded first).
@@ -1527,41 +1392,31 @@ fn band_rows(
     inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policies: &[&ReferencePolicy],
     support_ends: &[usize], work: &mut dyn SolverWork,
 ) -> Result<Vec<JointRows>> {
+    use super::kernel::generator::RowAssembly;
+    let mut bands: Vec<_> = policies.iter().map(|_| RowAssembly::default()).collect();
+    let mut width = boundary_width(inputs, disposal_duration(inputs.now_ns, inputs.cutoff_ns)?);
+    let mut funding_from = 0;
     loop {
-        let mut rows = policies.iter()
-            .map(|policy| super::kernel::generator::build_reward_rows(
-                representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
-                Some(inputs.cutoff_ns - inputs.now_ns), support_ends,
-                &mut boundary_width(inputs, disposal_duration(inputs.now_ns, inputs.cutoff_ns)?), work,
-            ))
-            .collect::<Result<Vec<_>>>()?;
-        admit_funding_successors(representatives, inputs.funding, inputs.now_ns, inputs.bridge_ns, inputs.contract, work)?;
-        // Stable: no new canonical state reached by a band or a Funding jump.
-        if rows.iter().all(|rows| rows.len() == representatives.len()) {
-            return Ok(rows);
+        for (band, &policy) in bands.iter_mut().zip(policies) {
+            band.expand_reward(
+                representatives, inputs.law, policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
+                Some(inputs.cutoff_ns - inputs.now_ns), support_ends, &mut width, work,
+            )?;
         }
-        // A liquidation exit remains a boundary even with unlimited
-        // resources. It must not prevent another band from closing its
-        // newly discovered ordinary states.
-        let mut interrupted = false;
-        'bands: for band in &rows {
-            for (index, status) in band.status.iter().enumerate() {
-                if matches!(status, super::kernel::generator::RowStatus::Unbuilt)
-                    && !representatives.nodes.get(index).is_some_and(|node|
-                        matches!(node.state.core.liquidation(inputs.contract), Ok(true)))
-                {
-                    interrupted = true;
-                    break 'bands;
-                }
-            }
-        }
-        if interrupted {
-            for band in &mut rows {
-                band.extend_frontier(representatives.len(), work)?;
-            }
-            return Ok(rows);
+        // Each calendar pass visits the prefix added since the last one.
+        // Newly funded states first receive their ordinary policy rows.
+        funding_from = admit_funding_successors(
+            representatives, inputs.funding, inputs.now_ns, inputs.bridge_ns, inputs.contract, funding_from, work,
+        )?;
+        if bands.iter().any(RowAssembly::interrupted)
+            || bands.iter().all(|band| band.covers(representatives.len()))
+        {
+            break;
         }
     }
+    bands.into_iter().zip(policies)
+        .map(|(band, &policy)| band.finish(representatives, policy, work))
+        .collect()
 }
 
 struct OrdinaryMomentCut {
@@ -1578,14 +1433,23 @@ fn reference_wealth(inputs: &ReleaseInputs<'_>) -> Result<Interval> {
     super::reward::positive_wealth(inputs.wealth)
 }
 
+/// Local to one frozen release attempt. Only the sparse operator is
+/// cached. The row map must match exactly after recertifying the frontier
+/// at the new horizon. Cash, capital, terminal data and time never carry
+/// over. A single slot bounds retention when the Funding cursor changes.
+struct Projection {
+    kept: Vec<usize>,
+    rows: JointRows,
+}
+
 /// Carry cash moments through consecutive ordinary policies. Convert to
 /// log only for the published time grid at the reference wealth; the
 /// moments themselves are published for reads at any wealth.
 fn ordinary_moment_piece(
-    inputs: &ReleaseInputs<'_>, funded: &Representatives, band_rows: &JointRows,
+    inputs: &ReleaseInputs<'_>, funded: &Representatives, band_rows: &JointRows, projection: &mut Option<Projection>,
     start_ns: u64, end_ns: u64, disposal: &Disposal, later: Option<&OrdinaryMomentCut>, tail_budget: f64,
-    interpolation_budget: f64, work: &mut dyn SolverWork,
-) -> Result<Option<(PublishedPiece, OrdinaryMomentCut)>> {
+    work: &mut dyn SolverWork,
+) -> Result<Option<(PublishedPiece, Option<OrdinaryMomentCut>)>> {
     use super::value::reward_moments::{RewardMoments, cash_support, required_start_wealth};
     if start_ns >= end_ns {
         return Ok(None);
@@ -1605,10 +1469,7 @@ fn ordinary_moment_piece(
     }
     let after = match later {
         Some(later) => &later.physical,
-        None if end_ns == inputs.bridge_ns => {
-            let Some(cut) = &disposal.physical else { return Ok(None) };
-            cut
-        }
+        None if end_ns == inputs.bridge_ns => &disposal.physical,
         None => return Ok(None),
     };
     let before = work.remaining();
@@ -1631,19 +1492,21 @@ fn ordinary_moment_piece(
         return Ok(None);
     }
     let physical: Vec<ModelState> = kept.iter().map(|&row| funded.nodes[row].state).collect();
-    let rows = band_rows.restrict(&kept, work)?;
+    let rows = if kept.len() == band_rows.len()
+        && band_rows.status.iter().all(|status| *status == super::kernel::generator::RowStatus::Built)
+    {
+        band_rows
+    } else {
+        if projection.as_ref().is_none_or(|prior| prior.kept != kept) {
+            *projection = None;
+            reserve_solver_items::<usize>(work, kept.len())?;
+            *projection = Some(Projection { kept: kept.clone(), rows: band_rows.restrict(&kept, work)? });
+        }
+        &projection.as_ref().ok_or("missing ordinary projection")?.rows
+    };
     reserve_solver_items::<Option<super::value::reward_moments::BoundaryCertificate>>(work, kept.len())?;
     let boundary: Vec<_> = kept.iter().map(|&row| band_boundary[row]).collect();
     let marked = rows.reward_rows()?;
-    let mut disposal_destinations = std::collections::BTreeMap::new();
-    if later.is_none() {
-        reserve_solver_items::<(ModelState, usize)>(work, disposal.representatives.len())?;
-        for (i, node) in disposal.representatives.nodes.iter().enumerate() {
-            let state = node.state;
-            disposal_destinations.insert(state.canonical(), after.destination[i]);
-        }
-    }
-    let policy = switch_policy(inputs);
     reserve_solver_items::<(Option<CashSupport>, Option<RewardMoments>, Option<f64>)>(work, physical.len())?;
     let mut terminal_support = Vec::with_capacity(physical.len());
     let mut terminal_moments = Vec::with_capacity(physical.len());
@@ -1676,11 +1539,8 @@ fn ordinary_moment_piece(
         let target = if let Some(later) = later {
             later.rows.get(&state.canonical())
         } else {
-            for change in policy.react(&Observable::of(&state))? {
-                state.core.apply_change([0; 2], change)?;
-            }
-            let state = policy.continuation_state(state.without_transient()).canonical();
-            disposal_destinations.get(&state)
+            let ordinary = if settlements.is_empty() { Some(kept[index]) } else { funded.index(&state) };
+            ordinary.and_then(|row| disposal.destinations[row].as_ref())
         };
         terminal_cash_hull = terminal_cash_hull.hull(funding_cash);
         // A continuation that is not represented or not certified leaves
@@ -1703,8 +1563,8 @@ fn ordinary_moment_piece(
     let all_certified = vec![true; physical.len()];
     apply_boundary(&boundary, &all_certified, &mut terminal_support, &mut terminal_moments, &mut terminal_capital, work)?;
     let duration = disposal_duration(start_ns, end_ns)?;
-    let support = cash_support(&rows, &terminal_support, duration.upper, work)?;
-    let capital = required_start_wealth(&rows, &terminal_capital, duration.upper, work)?;
+    let support = cash_support(rows, &terminal_support, duration.upper, work)?;
+    let capital = required_start_wealth(rows, &terminal_capital, duration.upper, work)?;
     // Published rows: Built rows with a certified support and funding
     // floor. A boundary row is never read as a start: its own event rate
     // (the time-interpolation coupling) is not read inside the projection.
@@ -1736,11 +1596,15 @@ fn ordinary_moment_piece(
         let mut d = Interval::point(mag(row.flow));
         for mark in &row.marks {
             let target = terminal_moments[mark.target].ok_or("missing derivative successor")?;
+            // Funding clock uncertainty couples all events, even cash-only jumps.
             rate = rate.add(Interval::point(mark.rate))?;
             d = d.add(Interval::point(mag(mark.first)))?;
-            first = first.add(target.mean.sub(here.mean)?.scale(mark.rate)?)?.add(mark.first)?;
-            second = second.add(target.second.sub(here.second)?.scale(mark.rate)?)?
-                .add(mark.first.mul(target.mean)?.scale(2.0)?)?.add(mark.second)?;
+            if mark.target != index {
+                first = first.add(target.mean.sub(here.mean)?.scale(mark.rate)?)?;
+                second = second.add(target.second.sub(here.second)?.scale(mark.rate)?)?;
+            }
+            first = first.add(mark.first)?;
+            second = second.add(mark.first.mul(target.mean)?.scale(2.0)?)?.add(mark.second)?;
         }
         departure = departure.max(rate.upper);
         coupling = coupling.max(d.upper);
@@ -1766,7 +1630,7 @@ fn ordinary_moment_piece(
     // Retain the mapping for ruin proofs even when the reference cut
     // cannot publish a finite logarithm for this row.
     reserve_solver_items::<Option<usize>>(work, starts.len())?;
-    let moment_rows = starts.iter().map(|entry| entry.map(|(row, _)| row)).collect();
+    let moment_rows: Vec<_> = starts.iter().map(|entry| entry.map(|(row, _)| row)).collect();
     let mut slope = 0.0_f64;
     for entry in starts.iter_mut() {
         let Some((row, wealth)) = *entry else { continue };
@@ -1777,8 +1641,8 @@ fn ordinary_moment_piece(
         let floor = path.add(wealth)?.lower;
         // Solvency needs only the lower side.
         if floor <= 0.0 || wealth.sub(timing_path_cash)?.lower < row_capital {
-            // Not positive or not funded at the reference wealth: this row
-            // is not published; the others are.
+            // Omit only the reference-wealth diagnostic. The physical row
+            // remains readable with its own prefix and capital certificate.
             *entry = None;
             continue;
         }
@@ -1793,18 +1657,19 @@ fn ordinary_moment_piece(
                 .mul(Interval::point(1.0).add(penalty)?)?)?;
         slope = slope.max(width.upper);
     }
-    if starts.iter().all(Option::is_none) {
-        return Ok(None);
-    }
     let seconds = (end_ns - start_ns) as f64 / 1e9;
     let span_slope = Interval::point(slope).scale(2.0)?.upper;
-    let count = (Interval::point(span_slope).mul(duration)?
-        .div_positive(Interval::point(interpolation_budget))?.upper.ceil() as usize).max(1);
-    let node_count = count.checked_add(1).ok_or("Unknown: ordinary reward grid too large")?;
+    // The endpoints certify the full strip through the derivative cones.
+    // A renewal may also need a tighter cut near its predicted delivery.
+    // This scheduling estimate never changes the economic end or the law.
+    let delivery = inputs.now_ns.saturating_add(inputs.publication_reserve_ns)
+        .saturating_add(u64::try_from(work.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    let refine = !inputs.first_release && start_ns < delivery && delivery < end_ns
+        && (end_ns - delivery) as f64 / 1e9 < seconds
+        && (delivery - start_ns).min(end_ns - delivery) as f64 / 1e9 * span_slope > inputs.budget;
+    let count = 1 + usize::from(refine);
+    let node_count = count + 1;
     work.charge(node_count.saturating_mul(physical.len()))?;
-    reserve_solver_items::<NodeValue>(work, node_count)?;
-    reserve_solver_items::<f64>(work, node_count.checked_mul(funded.len())
-        .ok_or("Unknown: ordinary reward grid too large")?)?;
     let scale = Interval::point(minimum);
     // Moment tolerances for a log-utility target: log_growth reads
     // m1/W − ½m2/W² plus a remainder whose m2 coefficient is at most ½
@@ -1816,7 +1681,6 @@ fn ordinary_moment_piece(
         mean: Interval::point(delta.mul(scale)?.lower),
         second: Interval::point(delta.mul(scale)?.mul(scale)?.lower),
     };
-    let mut nodes = Vec::with_capacity(node_count);
     let mut enclosure = 0.0_f64;
     let mut time_error = 0.0_f64;
     let mut start_moments = Vec::new();
@@ -1824,11 +1688,10 @@ fn ordinary_moment_piece(
     let mut start_poisson = inherited;
     let mut errors = MomentErrorTerms::default();
     reserve_solver_items::<Interval>(work, node_count)?;
-    let times = (0..=count).map(|index| {
-        let fraction = Interval::from_integer(index as i128)
-            .div_positive(Interval::from_integer(count as i128))?;
-        Ok(duration.mul(fraction)?.max(Interval::point(0.0)))
-    }).collect::<Result<Vec<_>>>()?;
+    let mut times = Vec::with_capacity(node_count);
+    times.push(Interval::point(0.0));
+    if refine { times.push(disposal_duration(delivery, end_ns)?); }
+    times.push(duration);
     // r_H = e^{HL}g, g the indicator of an unresolved order or command
     // responsibility, in the same sparse propagation as the moments: one
     // more column sharing the Poisson weights and the CSR sweep (dr/ds =
@@ -1840,18 +1703,17 @@ fn ordinary_moment_piece(
     let indicator: Vec<f64> = (0..terminal_moments.len())
         .map(|row| if physical.get(row).is_some_and(open) { 1.0 } else { 0.0 }).collect();
     let (grid, unresolved) = super::value::reward_moments::uniformize_grid_with(
-        &rows, &terminal_moments, &times, tolerance, inherited, Some(&indicator), work,
+        rows, &terminal_moments, &times, tolerance, inherited, Some(&indicator), work,
     )?;
     let unresolved = unresolved.ok_or("missing unresolved column")?;
     reserve_solver_items::<MomentNode>(work, node_count)?;
     // Move each grid column into the release. Only the interface at the
     // start of the band is also required by the preceding calendar piece.
-    reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
     let mut moment_nodes = Vec::with_capacity(node_count);
     for (index, (at, (moments, poisson))) in times.into_iter().zip(grid).enumerate() {
-        let elapsed_seconds = if index == count { seconds } else { seconds * index as f64 / count as f64 };
-        let mut values = vec![0.0; funded.len()];
-        for (funded_row, (value, entry)) in values.iter_mut().zip(&mut starts).enumerate() {
+        let elapsed = if index == count { seconds } else if index == 0 { 0.0 } else { (end_ns - delivery) as f64 / 1e9 };
+        for (funded_row, entry) in starts.iter_mut().enumerate() {
+            if funded.nodes[funded_row].exposure == 0.0 { continue; }
             let Some((row, wealth)) = *entry else { continue };
             let (Some(row_support), Some(row_moments)) = (support[row], moments[row]) else {
                 return Err("published row lost its certified moments".into());
@@ -1866,8 +1728,7 @@ fn ordinary_moment_piece(
                 logarithm,
                 funding_clock: Interval::point(timing).scale(2.0)?.upper,
             });
-            *value = log.midpoint();
-            let offset = log.sub(Interval::point(*value))?;
+            let offset = log.sub(Interval::point(log.midpoint()))?;
             let width = Interval::point(offset.upper.max(-offset.lower)).scale(2.0)?.upper;
             // The computation budget sets the propagation's accuracy and
             // work, never whether a value exists: a valid interval of any
@@ -1886,56 +1747,45 @@ fn ordinary_moment_piece(
                 enclosure = enclosure.max(width);
             }
         }
-        if starts.iter().all(Option::is_none) { return Ok(None); }
-        let elapsed = if index == count { seconds } else { seconds * index as f64 / count as f64 };
         let offset = Interval::point(elapsed).sub(at)?;
         time_error = time_error.max(offset.upper.abs().max(offset.lower.abs()));
-        nodes.push(NodeValue { seconds: elapsed, values, span_error: 0.0 });
-        if index == count {
+        if index == count && start_ns > inputs.now_ns {
+            reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
             start_moments = moments.clone();
             start_poisson = poisson;
         }
-        moment_nodes.push(MomentNode { seconds: elapsed_seconds, at, moments, poisson });
+        moment_nodes.push(MomentNode { seconds: elapsed, at, moments, poisson });
     }
-    if nodes.windows(2).any(|pair| pair[1].seconds <= pair[0].seconds) {
+    if moment_nodes.windows(2).any(|pair| pair[1].seconds <= pair[0].seconds) {
         return Ok(None);
     }
-    let spacing = nodes.windows(2).map(|pair| pair[1].seconds - pair[0].seconds).fold(0.0, f64::max);
+    let spacing = moment_nodes.windows(2).map(|pair| pair[1].seconds - pair[0].seconds).fold(0.0, f64::max);
     let interpolation_error = Interval::point(spacing.next_up())
         .add(Interval::point(time_error))?.scale(span_slope)?.upper;
-    // The node count was chosen from `interpolation_budget`; the error that
-    // results is carried, not a gate: moment reads bound their own time
+    // Moment reads bound their own time
     // interpolation at the reader's wealth (`moment_slopes`). Only a
     // non-finite error publishes nothing.
     if !interpolation_error.is_finite() {
         return Ok(None);
     }
-    let support_hull = starts.iter().flatten().filter_map(|&(row, _)| support[row])
+    let support_hull = moment_rows.iter().flatten().filter_map(|&row| support[row])
         .reduce(CashSupport::hull).ok_or("missing ordinary cash support")?;
+    let start = if start_ns > inputs.now_ns {
+        reserve_solver_items::<(ModelState, usize, Option<CashSupport>, Option<f64>)>(work, physical.len())?;
+        Some(OrdinaryMomentCut {
+            rows: physical.iter().enumerate().map(|(row, state)| (state.canonical(), row)).collect(),
+            physical: DisposalMomentCut {
+                support: support.clone(), moments: start_moments, required_wealth: capital.clone(),
+                poisson: start_poisson, timing_path_cash, timing_mean_cash,
+            },
+        })
+    } else { None };
     let released = ReleasedMoments {
-        rows: moment_rows,
-        support: support.clone(), support_hull, required_wealth: capital.clone(),
+        rows: moment_rows, support, support_hull, required_wealth: capital,
         timing_path_cash, timing_mean_cash, moment_slopes, nodes: moment_nodes, unresolved,
     };
-    reserve_solver_items::<(ModelState, usize)>(work, physical.len())?;
-    let start = OrdinaryMomentCut {
-        rows: physical.iter().enumerate().map(|(row, state)| (state.canonical(), row)).collect(),
-        physical: DisposalMomentCut {
-            destination: Vec::new(),
-            support,
-            moments: start_moments,
-            required_wealth: capital,
-            poisson: start_poisson,
-            timing_path_cash,
-            timing_mean_cash,
-        },
-    };
     Ok(Some((PublishedPiece {
-        start_ns: start_ns, end_ns: end_ns, moments: Some(released),
-        values: PieceValues {
-            available: starts.iter().map(Option::is_some).collect(),
-            nodes,
-        },
+        start_ns, end_ns, moments: released, reference_wealth,
         interpolation_error, enclosure,
         reward: EnclosureTerm { moment_errors: Some(errors), row: None, reward_lower: None, reward_upper: None,
             half_width: enclosure / 2.0, multiplier: 1.0, contribution: enclosure },
@@ -1944,13 +1794,12 @@ fn ordinary_moment_piece(
 }
 
 /// One all-or-nothing moment attempt for the band's calendar pieces.
-/// A failed piece leaves the original log terminal available for fallback.
 fn ordinary_moment_band(
-    inputs: &ReleaseInputs<'_>, funded: &Representatives, band: &Band,
-    disposal: &Disposal, later: Option<&OrdinaryMomentCut>, tail_budget: f64,
-    interpolation_budget: f64, work: &mut dyn SolverWork,
-) -> Result<Option<(Vec<PublishedPiece>, OrdinaryMomentCut)>> {
-    if later.is_none() && band.end_ns != inputs.bridge_ns {
+    inputs: &ReleaseInputs<'_>, funded: &Representatives, band: &Band, projection: &mut Option<Projection>,
+    disposal: &Disposal, tail_budget: f64,
+    work: &mut dyn SolverWork,
+) -> Result<Option<Vec<PublishedPiece>>> {
+    if band.end_ns != inputs.bridge_ns {
         return Ok(None);
     }
     let cursor = inputs.funding.partition_point(|event| event.at_ns <= band.start_ns);
@@ -1967,63 +1816,14 @@ fn ordinary_moment_band(
             continue;
         }
         let Some((piece, cut)) = ordinary_moment_piece(
-            inputs, funded, &band.rows, start_ns, end_ns, disposal,
-            next.as_ref().or(later), tail_budget, interpolation_budget, work,
+            inputs, funded, &band.rows, projection, start_ns, end_ns, disposal,
+            next.as_ref(), tail_budget, work,
         )? else { return Ok(None) };
         end_ns = start_ns;
         pieces.push(piece);
-        next = Some(cut);
+        next = cut;
     }
-    Ok(next.map(|cut| (pieces, cut)))
-}
-
-fn ordinary_values(
-    inputs: &ReleaseInputs<'_>, representatives: Arc<Representatives>, bands: Vec<Band>, disposal: &Disposal,
-    tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
-) -> Result<Evaluated> {
-    let total = (inputs.bridge_ns - inputs.now_ns) as f64;
-    let mut pieces = Vec::new();
-    let mut later = None;
-    for band in bands.iter().rev() {
-        let share = tail_budget * (band.end_ns - band.start_ns) as f64 / total;
-        // The band's value is its physical reward moments or Unknown: no
-        // wealth-coordinate continuation stands in for an uncertified band.
-        let (moment_pieces, start) = ordinary_moment_band(
-            inputs, &representatives, band, disposal, later.as_ref(), share, interpolation_budget, work,
-        )?.ok_or("Unknown: an ordinary band's reward moments are not certified")?;
-        later = Some(start);
-        pieces.extend(moment_pieces);
-    }
-    Ok(Evaluated { representatives, bands, pieces })
-}
-
-/// The release's numerical error budget by source: the disposal solve,
-/// the ordinary Poisson tails, and the time and wealth-domain
-/// interpolation. Each is a span bound in log-utility units.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ErrorBudget {
-    pub(crate) disposal: f64,
-    pub(crate) tail: f64,
-    pub(crate) interpolation: f64,
-}
-
-impl ErrorBudget {
-    /// Precision targets of a build. No row is withheld for its error (the
-    /// actual enclosure is published and enters B with its size), so a
-    /// source's target sets only how far its series is expanded: every
-    /// source is expanded to the release resolution itself, with no
-    /// arbitrary split between them; their actual sum is what each read
-    /// carries (`exposure_resolution` compares candidate H on it).
-    pub(crate) fn targets(total: f64) -> Self {
-        Self { disposal: total, tail: total, interpolation: total }
-    }
-    fn validate(&self) -> Result<()> {
-        if [self.disposal, self.tail, self.interpolation].iter().all(|share| share.is_finite() && *share > 0.0) {
-            Ok(())
-        } else {
-            Err("invalid release error budget".into())
-        }
-    }
+    Ok((end_ns == band.start_ns).then_some(pieces))
 }
 
 /// The ordinary band's end H (final design "参考策略、局部生命周期与库存续值").
@@ -2044,8 +1844,6 @@ impl ErrorBudget {
 /// then smaller error, then longer service. Never turn an unknown row into
 /// a value. All attempts share one work counter and one deadline.
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
-    let budget = ErrorBudget::targets(inputs.budget);
-    budget.validate()?;
     if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns
         && inputs.operating_end_ns <= inputs.cutoff_ns)
         || !(inputs.budget.is_finite() && inputs.budget > 0.0) || inputs.exposure.is_empty()
@@ -2060,18 +1858,32 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let rows_started = std::time::Instant::now();
     // A refusal while the shared rows are built names its stage and cost
     // too: a failed solve keeps what it spent, not only a successful one.
-    let shared = SharedOrdinary::build(inputs, work).map_err(|reason| format!(
+    let mut shared = SharedOrdinary::build(inputs, work).map_err(|reason| format!(
         "{reason} (stage ordinary rows after {} ns of a {} ns applicability, {} exposure points, {} candidates, \
          delivery reserve {} ns)",
         elapsed_ns(rows_started), inputs.bridge_ns - inputs.now_ns, inputs.exposure.len(), inputs.candidates.len(),
         inputs.publication_reserve_ns,
     ))?;
-    let mut stages = ReleaseStages { ordinary_rows_ns: elapsed_ns(rows_started), ..ReleaseStages::default() };
+    let mut stages = ReleaseStages {
+        ordinary_rows_ns: elapsed_ns(rows_started),
+        ordinary_states: shared.rows.status.len(),
+        ordinary_edges: shared.rows.column.len(),
+        maximum_exit_per_second: -shared.rows.diagonal.iter().copied().fold(0.0, f64::min),
+        ..ReleaseStages::default()
+    };
     let limit = inputs.bridge_ns - inputs.now_ns;
-    // Keep the time already spent on the cut inside H. A shorter
-    // horizon would expire before the shared rows even reach the solver.
+    // An absolute (calendar-conditioned) table is read at absolute times:
+    // the time already spent on the cut, and the delivery, must fit inside
+    // H, or the release expires before it serves. A rolling table is read
+    // at its own cut's table time by every later cut: computation and
+    // delivery take nothing from H, which is chosen on economic grounds
+    // only (A0: compute deadline separate from T and H).
     let delivery_ns = u128::from(inputs.publication_reserve_ns);
-    let spent_ns = u64::try_from(work.elapsed().as_nanos().saturating_add(delivery_ns)).unwrap_or(u64::MAX);
+    let rolling = inputs.rolling;
+    let used = |work: &dyn SolverWork| -> u128 {
+        if rolling { 0 } else { work.elapsed().as_nanos().saturating_add(delivery_ns) }
+    };
+    let spent_ns = u64::try_from(used(&*work)).unwrap_or(u64::MAX);
     if spent_ns >= limit {
         return Err(format!("Unknown: applicability elapsed building ordinary rows (ordinary rows {} ns, delivery reserve {} ns, applicability {} ns)",
             stages.ordinary_rows_ns, inputs.publication_reserve_ns, limit));
@@ -2085,18 +1897,22 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let remaining = work.time_left();
         let refused = work.refusals();
         stages.horizons = stages.horizons.saturating_add(1);
-        match shared.finish(inputs, inputs.now_ns + horizon, budget, work, &mut stages) {
+        match shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages) {
             Ok(mut candidate) => {
+                let started = std::time::Instant::now();
+                let coverage = candidate_coverage(&candidate, inputs, work, &mut stages);
+                stages.coverage_ns = stages.coverage_ns.saturating_add(elapsed_ns(started));
                 candidate.stages = stages;
+                candidate.coverage = coverage;
                 let (mass, error, complete) = exposure_resolution(&candidate, inputs);
                 let serves_candidate = mass > 1.0;
-                if inputs.first_release && (serves_candidate || complete)
+                if (serves_candidate || complete)
                     && mass > 0.0 && error.is_finite()
-                    && work.elapsed().as_nanos().saturating_add(delivery_ns) < u128::from(horizon)
+                    && used(&*work) < u128::from(horizon)
                 {
                     return Ok(candidate);
                 }
-                if work.elapsed().as_nanos().saturating_add(delivery_ns) < u128::from(horizon)
+                if used(&*work) < u128::from(horizon)
                     && mass > 0.0 && error.is_finite() &&
                     (mass > score.0 || (mass == score.0 && (error < score.1 ||
                         (error == score.1 && horizon > score.2))))
@@ -2112,7 +1928,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             }
             Err(reason) => return Err(reason),
         }
-        let elapsed = work.elapsed().as_nanos().saturating_add(delivery_ns);
+        let elapsed = used(&*work);
         if u128::from(horizon) <= elapsed + 1 { break; }
         horizon = elapsed as u64 + (horizon - elapsed as u64) / 2;
         let spent = before.saturating_sub(work.remaining());
@@ -2120,18 +1936,19 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             left.is_zero() || u128::from(horizon) <= elapsed ||
                 best.is_some() && remaining.is_some_and(|prior| {
                     let estimate = prior.saturating_sub(left);
-                    left <= estimate || u128::from(score.2) <= elapsed + estimate.as_nanos()
+                    // Another attempt must fit the compute deadline; for an
+                    // absolute table the best one found must also outlive it.
+                    left <= estimate || (!rolling && u128::from(score.2) <= elapsed + estimate.as_nanos())
                 })
         }) || best.is_some() && work.remaining() <= spent { break; }
     }
     // A release that does not arrive names where its time went.
     let spent = |reason: String| format!(
-        "{reason} (stages ns: ordinary rows {}, disposal {}, propagation {} over {} horizons, delivery reserve {})",
-        stages.ordinary_rows_ns, stages.disposal_ns, stages.propagation_ns, stages.horizons, inputs.publication_reserve_ns);
-    if best.is_some() && work.elapsed().as_nanos().saturating_add(delivery_ns) >= u128::from(score.2) {
+        "{reason} ({stages:?}, delivery reserve {} ns)", inputs.publication_reserve_ns);
+    if best.is_some() && used(&*work) >= u128::from(score.2) {
         return Err(spent("Unknown: selected release expired during propagation".into()));
     }
-    best.map(|mut best: PublishedValue| { best.stages = stages; best }).ok_or_else(|| spent(refusal.unwrap_or_else(||
+    best.ok_or_else(|| spent(refusal.unwrap_or_else(||
         "Unknown: release lacks a certified baseline at its start".into())))
 }
 
@@ -2139,34 +1956,74 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 /// built for: whether every baseline state is valued, and how many of the
 /// legal candidates have their whole staged support valued (a candidate
 /// is estimable only on its joint support, never on state mass alone).
-pub(crate) fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>) -> (bool, usize) {
+fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork,
+    metrics: &mut ReleaseStages) -> (bool, usize)
+{
+    use super::decide::{advantage, least, score_read};
     let Some(piece) = value.pieces.last() else { return (false, 0) };
-    let Some(node) = piece.values.nodes.last() else { return (false, 0) };
-    let available = |row| piece.values.available.get(row) == Some(&true)
-        && node.values.get(row).is_some_and(|v: &f64| v.is_finite());
-    let covered = |states: &[ModelState]| !states.is_empty() && states.iter().all(|state|
-        value.representatives.index(state).is_some_and(available));
-    (covered(inputs.baseline), inputs.candidates.iter().filter(|states| covered(states)).count())
+    let moments = &piece.moments;
+    let remaining = (piece.end_ns - piece.start_ns) as f64 / 1e9;
+    let score = |stage: &Staged| score_read(stage, moments.read_law(&stage.states, stage.error != 0.0,
+        remaining, |state| value.representatives.index(state)));
+    metrics.structural_candidates = 0;
+    metrics.positive_candidates = 0;
+    metrics.unresolved_candidates = 0;
+    metrics.best_lower_bound = None;
+    // A certified ruined baseline is distinct from missing evidence.
+    let mut baseline = Vec::with_capacity(inputs.baseline.len());
+    for stage in inputs.baseline {
+        match score(stage) {
+            Ok(keep) => baseline.push(Some(keep)),
+            Err(reason) if reason.starts_with(super::economic_value::RUIN) => baseline.push(None),
+            Err(_) => return (false, 0),
+        }
+    }
+    if baseline.is_empty() { return (false, 0); }
+    let mut priced = 0;
+    let mut bounds = Vec::with_capacity(baseline.len());
+    for stages in inputs.candidates {
+        if work.time_left().is_some_and(|left| left.is_zero()) { break; }
+        if stages.len() != baseline.len() || !stages.iter().flat_map(|stage| &stage.states)
+            .filter(|branch| branch.mass > 0.0).all(|branch| value.representatives.index(&branch.state)
+                .is_some_and(|row| moments.rows[row].is_some())) { continue; }
+        metrics.structural_candidates += 1;
+        bounds.clear();
+        let finite = stages.iter().zip(&baseline).all(|(stage, keep)| {
+            let Ok(plan) = score(stage) else { return false };
+            if let Some(keep) = keep {
+                let Ok(bound) = advantage(&plan, keep) else { return false };
+                bounds.push(bound);
+            }
+            true
+        });
+        if !finite { continue; }
+        priced += 1;
+        if bounds.is_empty() {
+            metrics.positive_candidates += 1;
+        } else if let Ok((a, e)) = least(&bounds) {
+            let lower = a - e;
+            if lower.is_finite() {
+                metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
+                if lower > 0.0 { metrics.positive_candidates += 1; }
+                else if a + e > 0.0 { metrics.unresolved_candidates += 1; }
+            }
+        }
+    }
+    (true, priced)
 }
 
 fn exposure_resolution(value: &PublishedValue, inputs: &ReleaseInputs<'_>) -> (f64, f64, bool) {
     let Some(piece) = value.pieces.last() else { return (0.0, f64::INFINITY, false) };
-    let Some(node) = piece.values.nodes.last() else { return (0.0, f64::INFINITY, false) };
-    let available = |row| piece.values.available.get(row) == Some(&true)
-        && node.values.get(row).is_some_and(|v: &f64| v.is_finite());
-    let covered = |states: &[ModelState]| !states.is_empty() && states.iter().all(|state|
-        value.representatives.index(state).is_some_and(available));
-    if !covered(inputs.baseline) {
-        return (0.0, f64::INFINITY, false);
-    }
-    let candidates = inputs.candidates.iter().filter(|states| covered(states)).count();
+    let (baseline, candidates) = value.coverage;
+    if !baseline { return (0.0, f64::INFINITY, false); }
     let complete = inputs.exposure_ended.is_none() && candidates == inputs.candidates.len();
-    (1.0 + candidates as f64, node.span_error + piece.enclosure, complete)
+    (1.0 + candidates as f64, piece.enclosure, complete)
 }
 
 /// The ordinary generator shared by every candidate H: the representation
 /// and the finite-commitment reference's rows, built once at the bound.
 struct SharedOrdinary {
+    projection: Option<Projection>,
     representatives: Arc<Representatives>,
     reference: ReferencePolicy,
     rows: Arc<JointRows>,
@@ -2185,8 +2042,11 @@ impl SharedOrdinary {
         for support in std::iter::once(inputs.baseline).chain(inputs.candidates.iter().map(Vec::as_slice)) {
             work.charge(support.len())?;
             let before = representatives.len();
-            for state in support {
-                representatives.admit(state, work)?;
+            for stage in support {
+                work.charge(stage.states.len())?;
+                for branch in stage.states.iter().filter(|branch| branch.mass > 0.0) {
+                    representatives.admit(&branch.state, work)?;
+                }
             }
             if representatives.len() > before {
                 support_ends.push(representatives.len());
@@ -2200,21 +2060,20 @@ impl SharedOrdinary {
         reference.absorption = Some(super::reference::AbsorptionLegality::of(inputs.contract));
         let mut rows = band_rows(inputs, &mut representatives, &[&reference], &support_ends, work)?;
         let rows = rows.pop().ok_or("missing ordinary generator")?;
-        Ok(Self { representatives: Arc::new(representatives), reference, rows: Arc::new(rows) })
+        Ok(Self { projection: None, representatives: Arc::new(representatives), reference, rows: Arc::new(rows) })
     }
 
     /// The release with the ordinary band ending at `bridge_ns`, sharing
     /// the same immutable rows and canonical indices: the switch at H, the
     /// absorbing continuation and the disposal from H, and the moments.
     fn finish(
-        &self, inputs: &ReleaseInputs<'_>, bridge_ns: u64, budget: ErrorBudget, work: &mut dyn SolverWork,
+        &mut self, inputs: &ReleaseInputs<'_>, bridge_ns: u64, work: &mut dyn SolverWork,
         stages: &mut ReleaseStages,
     ) -> Result<PublishedValue> {
         if !(inputs.now_ns < bridge_ns && bridge_ns <= inputs.bridge_ns) {
             return Err("candidate H outside the release's applicability".into());
         }
         let candidate = ReleaseInputs { bridge_ns, reference: self.reference.clone(), ..*inputs };
-        let ErrorBudget { disposal: disposal_budget, tail: tail_budget, interpolation: interpolation_budget } = budget;
         // H changes the switch and calendar, never the already admitted
         // graph. Retaining an earlier solution must not duplicate that graph.
         work.charge(1)?;
@@ -2223,23 +2082,27 @@ impl SharedOrdinary {
             start_ns: candidate.now_ns, end_ns: bridge_ns, policy: self.reference.clone(), rows: Arc::clone(&self.rows),
         };
         let disposal_started = std::time::Instant::now();
-        let disposal = disposal(&candidate, &representatives, disposal_budget, work);
+        let disposal = moment_disposal(&candidate, &representatives, &self.rows, inputs.budget, work, stages);
         stages.disposal_ns = stages.disposal_ns.saturating_add(elapsed_ns(disposal_started));
-        let disposal = disposal?;
+        let disposal = disposal.map_err(|reason| format!("{reason} (disposal)"))?
+            .ok_or("Unknown: the disposal's reward moments are not certified")?;
         let propagation_started = std::time::Instant::now();
-        let evaluated = ordinary_values(&candidate, representatives, vec![band], &disposal,
-            tail_budget, interpolation_budget, work);
+        let evaluated = ordinary_moment_band(&candidate, &representatives, &band, &mut self.projection,
+            &disposal, inputs.budget, work);
         stages.propagation_ns = stages.propagation_ns.saturating_add(elapsed_ns(propagation_started));
-        let evaluated = evaluated?;
+        let pieces = evaluated.map_err(|reason| format!("{reason} (ordinary propagation)"))?
+            .ok_or("Unknown: ordinary reward moments not certified")?;
+        for piece in &pieces {
+            stages.time_nodes = stages.time_nodes.saturating_add(piece.moments.nodes.len());
+        }
         Ok(PublishedValue {
-            representatives: evaluated.representatives,
-            bands: evaluated.bands,
-            pieces: evaluated.pieces,
+            representatives, bands: vec![band], pieces,
             operating_end_ns: candidate.operating_end_ns,
             bridge_ns,
-            disposal_reward: Some(disposal.reward),
+            rolling: candidate.rolling,
+            disposal_reward: disposal.reward,
             exposure_ended: candidate.exposure_ended.map(str::to_owned),
-            stages: *stages,
+            stages: *stages, coverage: (false, 0),
         })
     }
 }

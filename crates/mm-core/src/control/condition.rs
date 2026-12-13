@@ -546,6 +546,11 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
         }
         let mut channel_rates = vec![0.0; channels];
         let mut trades: Vec<TradeTransition> = Vec::new();
+        // Exact keyed aggregation: each key's flux is summed in the same
+        // point order as a linear scan would, and the vector keeps first
+        // insertion order, so the rows (after the same stable sort) are
+        // bitwise those of the scan without its O(M^2) search.
+        let mut slot = std::collections::HashMap::<(usize, i64, i64, Option<i64>, usize), usize>::new();
         let mut decay = std::collections::BTreeMap::<usize, f64>::new();
         for point in &leaf.points {
             let share = point.weight / total;
@@ -563,9 +568,12 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
                 for (offset, lower, upper, successor) in trade_pieces(leaves, law, point, channel, work)? {
                     let mass = law.channels[channel].marks.quantity_interval_mass(offset, lower, upper)?;
                     let flux = share * rate * mass;
-                    match trades.iter_mut().find(|t| t.channel == channel && t.offset == offset && t.quantity == (lower, upper) && t.successor == successor) {
-                        Some(existing) => existing.rate += flux,
-                        None => trades.push(TradeTransition { channel, offset, quantity: (lower, upper), rate: flux, successor }),
+                    match slot.entry((channel, offset, lower, upper, successor)) {
+                        std::collections::hash_map::Entry::Occupied(at) => trades[*at.get()].rate += flux,
+                        std::collections::hash_map::Entry::Vacant(at) => {
+                            at.insert(trades.len());
+                            trades.push(TradeTransition { channel, offset, quantity: (lower, upper), rate: flux, successor });
+                        }
                     }
                 }
             }

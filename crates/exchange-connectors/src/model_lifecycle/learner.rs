@@ -4210,9 +4210,6 @@ pub(super) enum Awaits {
 #[derive(Default)]
 pub(super) struct ControlSolver {
     pub(super) pending_status: Option<Vec<u8>>,
-    /// A censored attempt proves only that this much cover did not
-    /// suffice. It never becomes the measured renewal cost.
-    insufficient_cover_ns: u64,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -4784,8 +4781,8 @@ impl ControlSolver {
             // continuation can hold (#407 K4/K6), not the model's support.
             // This solve runs on a copy: the host applies the requirement to
             // the observing statistics (`take_exit_depth_required`).
-            if let Some((_, _, state)) = solve_cut.as_ref()
-                && let Ok((lattice, _)) = state.funded_continuation_domain(state.clock_ns)
+            let funded = solve_cut.as_ref().and_then(|(_, _, state)| state.funded_continuation_domain(state.clock_ns).ok());
+            if let Some((lattice, _)) = funded.as_ref()
                 && let Ok(lots) = usize::try_from(lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()))
             {
                 self.exit_depth_required = Some(lots);
@@ -4811,6 +4808,11 @@ impl ControlSolver {
                         && !reference.renewal_due(now_ns, renewal_lead_ns)
                         && reference.covers(now_ns)
                         && state.check_control_applicability(reference, now_ns).is_ok()
+                        // Expansion requests a successor without retiring the applicable release.
+                        && funded.as_ref().is_none_or(|(lattice, gross)| {
+                            *gross <= reference.continuation.maximum_gross_lots
+                                && reference.continuation.inventory_boundary.require_lattice_coverage(lattice).is_ok()
+                        })
                 });
             if serving { current.last_refusal = None; }
             // The release in force, offered for reuse (§6.2): its table, the
@@ -4834,23 +4836,8 @@ impl ControlSolver {
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving && !needs_stays).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
-                // Before any installation use a real observed command
-                // cycle as a scheduling scale, not the Funding calendar.
-                // Include setup already paid on this cut. Never fabricate
-                // a clock for a command with no evidence. A missed window
-                // expands the next proposal, subject to the same calendar.
-                let cycle = m.execution.confirmation_latency.as_ref().and_then(|law| {
-                    let post = law.answered[0].last()?.seconds;
-                    let cancel = law.answered[1].last()?.seconds;
-                    let ns = (post + cancel) * 1e9;
-                    (ns.is_finite() && ns > 0.0).then(|| ns.ceil() as u64)
-                });
                 let elapsed_ns = || u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                let proposal = if renewal_lead_ns == 0 {
-                    cycle.map_or(0, |ns| ns.max(elapsed_ns()).saturating_add(publication_reserve_ns))
-                } else { renewal_lead_ns };
-                let proposal = proposal.max(self.insufficient_cover_ns);
-                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions, proposal);
+                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions);
                 let cover = funding.as_ref().ok().and_then(|scope| scope.operating_end_ns.checked_sub(state.clock_ns));
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
@@ -4859,33 +4846,17 @@ impl ControlSolver {
                     funding,
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                     publication_reserve_ns,
+                    memory_headroom: Some(super::resource_pressure::unreserved_memory_headroom),
                 };
                 let result = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
                     incumbent,
                 );
-                // The solver fills the time it is given (rows are expanded
-                // while the projected finish still fits), so a failed
-                // attempt's cost is its cover, not a measurement of what a
-                // release needs: only an attempt its own cover's deadline
-                // stopped says that cover did not suffice. Any other refusal
-                // (an input Unknown, a certificate) says nothing about time.
-                let deadline = |reason: &str| reason.contains("publication deadline")
-                    || reason.contains("applicability elapsed") || reason.contains("expired during propagation");
                 let result = result.map_err(|reason| match cover {
-                    Some(span) => format!("{reason} [cover {} ms, attempt {} ms]",
+                    Some(span) => format!("{reason} [economic horizon {} ms, attempt {} ms]",
                         span / 1_000_000, elapsed_ns().saturating_add(publication_reserve_ns) / 1_000_000),
                     None => reason,
                 });
-                if let Some(span) = cover
-                    && span == proposal.saturating_mul(2)
-                    && elapsed_ns().saturating_add(publication_reserve_ns) >= span
-                    && result.as_ref().err().is_some_and(|reason| deadline(reason))
-                {
-                    // The proposal itself bound this attempt, not an
-                    // earlier settlement. Never shrink on a failure.
-                    self.insufficient_cover_ns = self.insufficient_cover_ns.max(span);
-                }
                 let (continuation, solve, refresh) = result?;
 
                 Ok((Arc::new(continuation), solve, refresh))
@@ -4937,8 +4908,13 @@ impl ControlSolver {
                     chain_sha256: mm_core::journal::hex(hash),
                 };
                 {
-                    let evidence_until_ns = continuation.valid_until_ns
-                        .min(continuation.operating_end_ns);
+                    // A rolling release serves past its table's T (it is read
+                    // at its table time); an absolute one ends there.
+                    let evidence_until_ns = if continuation.rolling() {
+                        continuation.valid_until_ns
+                    } else {
+                        continuation.valid_until_ns.min(continuation.operating_end_ns)
+                    };
                     let incumbent_usable = last_snapshot.is_some_and(|previous| {
                         previous.active_model_sha256() == sha.as_str()
                             && previous.authorization_sha256 == authorization_sha256
@@ -4973,9 +4949,6 @@ impl ControlSolver {
                             // Keep the solve of the release just built for
                             // the next pass's refresh.
                             priced = fresh_solve.is_some();
-                            if priced {
-                                self.insufficient_cover_ns = 0;
-                            }
                             self.release_solve = match (snapshot.as_ref(), fresh_solve) {
                                 (Some(fresh), Some(solve)) => Some((fresh.sha256()?, solve)),
                                 _ => None,
@@ -4984,12 +4957,7 @@ impl ControlSolver {
                         mm_core::control::snapshot::RefusalUpdate::Set(reason) => current.last_refusal = Some(reason),
                     }
                     if let Some(candidate) = snapshot.as_ref() {
-                        let coverage = state.funded_continuation_domain(now_ns).and_then(|(lattice, gross)| {
-                            if gross > candidate.continuation.maximum_gross_lots {
-                                return Err("funded gross domain exceeds the priced continuation".into());
-                            }
-                            candidate.continuation.inventory_boundary.require_lattice_coverage(&lattice)
-                        });
+                        let coverage = state.check_continuation_obligations(&candidate.continuation, now_ns);
                         if let Err(reason) = coverage {
                             snapshot = None;
                             current.last_refusal = Some(format!("inventory lattice: {reason}"));

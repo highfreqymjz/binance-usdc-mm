@@ -476,61 +476,50 @@ pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
-/// Byte admission of the two ingress queues (review on #882: no uniform slot
-/// cost, no fixed frame count). Each record is charged its actual retained
-/// bytes (`stream::Record::retained_bytes`) when queued and credited when the
-/// service takes it. The public and private streams hold separate shares,
-/// so a public burst never takes the private stream's memory: each may hold
-/// half of the memory the queues may use, read at every admission — the
-/// live measured headroom on Linux
-/// (`resource_pressure::measured_memory_headroom`: solver reservations are
-/// not deducted, the foreground does not yield to solving; the queues' own
-/// bytes are already outside it and are added back). Real memory pressure
-/// grants no new bytes; a stale reading keeps the last measured entitlement, and before any measurement there is none. A record over its share is refused (an
-/// identified gap: public resubscribes, private stops), never blocks a
-/// stream. Backlog bytes are the measure of arrival rate against service
-/// capacity: a consumer keeping up holds few.
+/// Public and private queues each have half of one measured budget.
+/// Freeze the budget once per observation. Adding the current backlog
+/// back at every admission would repeatedly grant the same free bytes.
 pub struct IngressBytes {
-    used: [std::sync::atomic::AtomicU64; 2],
-    /// The queues' total entitlement at the last current measurement
-    /// (headroom plus the queue bytes then held). While the observer's
-    /// reading is only stale (the observer did not run, e.g. under CPU
-    /// contention), this measured entitlement stands: a stale reading is no
-    /// shortage, and granting nothing refused every private record and
-    /// stopped the service. Real memory pressure still grants nothing.
-    last_total: std::sync::atomic::AtomicU64,
+    budget: std::sync::Mutex<IngressBudget>,
 }
+
+#[derive(Default)]
+struct IngressBudget {
+    used: [u64; 2],
+    generation: u64,
+    total: u64,
+}
+
 impl IngressBytes {
     pub fn new() -> Result<Self> {
         crate::model_lifecycle::resource_pressure::start_observer();
-        Ok(Self { used: Default::default(), last_total: Default::default() })
+        Ok(Self { budget: Default::default() })
     }
-    fn share(&self) -> u64 {
-        use std::sync::atomic::Ordering::Relaxed;
-        use crate::model_lifecycle::resource_pressure::{measured_memory_headroom, memory_pressured};
-        match measured_memory_headroom() {
-            Some(headroom) => {
-                let total = headroom
-                    .saturating_add(self.used[0].load(Relaxed))
-                    .saturating_add(self.used[1].load(Relaxed));
-                self.last_total.store(total, Relaxed);
-                total / 2
-            }
-            None if !memory_pressured() => self.last_total.load(Relaxed) / 2,
-            None => 0,
-        }
-    }
-    /// Charges `bytes` to `side` (0 public, 1 private) if they fit its share.
+
+    /// A stale reading leaves the last entitlement unchanged. A measured
+    /// shortage grants no bytes. Also enforce the combined cap when a
+    /// queue still holds more than its newly reduced share.
     pub fn admit(&self, side: usize, bytes: u64) -> bool {
-        use std::sync::atomic::Ordering::AcqRel;
-        let share = self.share();
-        self.used[side].try_update(AcqRel, std::sync::atomic::Ordering::Acquire, |used| {
-            used.checked_add(bytes).filter(|total| *total <= share)
-        }).is_ok()
+        let mut budget = self.budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = budget.used[0].saturating_add(budget.used[1]);
+        if let Some((generation, room)) = crate::model_lifecycle::resource_pressure::ingress_memory()
+            && (generation == 0 || budget.generation != generation)
+        {
+            budget.generation = generation;
+            budget.total = if room == 0 { 0 } else { held.saturating_add(room) };
+        }
+        if bytes > budget.total.saturating_sub(held)
+            || bytes > (budget.total / 2).saturating_sub(budget.used[side])
+        {
+            return false;
+        }
+        budget.used[side] += bytes;
+        true
     }
+
     pub fn release(&self, side: usize, bytes: u64) {
-        let _ = self.used[side].try_update(std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire, |used| Some(used.saturating_sub(bytes)));
+        let mut budget = self.budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        budget.used[side] = budget.used[side].saturating_sub(bytes);
     }
 }
 /// Capacity of the broker's request queue: every permit sends at most an

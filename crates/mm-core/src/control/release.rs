@@ -2,7 +2,7 @@
 //! §5.2; #407 the publication): the authorized disposal after T and its value
 //! G_X at T, the switch at T, and Regular Funding calendar jumps. All of
 //! them use the same rows (`generator::build_rows`), projection and value
-//! propagation (`value::reward_moments::uniformize_grid`, `RewardMoments::calendar_jump`) as the ordinary
+//! propagation (`value::reward_moments::uniformize_grid`, `RewardMoments::shifted`) as the ordinary
 //! segment: there is no second solver.
 //!
 //! Disposal (§5.2). At T ordinary new Post/Amend operation stops: every
@@ -20,9 +20,8 @@
 //! growth. Uncertified obligations keep their value unavailable.
 
 use super::interval::Interval;
-use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
-    ModelState, Observable, ReactivePolicy, Representatives,
+    ModelState, Observable, ReactivePolicy,
 };
 use super::kernel::joint_fill::{Change, CommandKind, PendingCommand, RequestedOrder};
 use crate::Result;
@@ -190,6 +189,13 @@ impl ReactivePolicy for AbsorbingContinuation<'_> {
         super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
     }
 
+    fn continuation_state(&self, state: ModelState) -> ModelState {
+        // The fill reward was booked on entry. Until reports settle the
+        // observable policy can still react to a different inventory.
+        if self.wealth_is_final(&state.core) { super::terminal::disposal_continuation(state) }
+        else { state }
+    }
+
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         let mut changes = Vec::new();
         for side in 0..2 {
@@ -254,58 +260,6 @@ impl super::reference::SizeRule for VenueSizes<'_> {
     }
 }
 
-/// The switch at T: every ordinary row's canonical state takes the
-/// disposal reaction and lands on the disposal row of the continuation state it
-/// reaches. A wealth state that has not crossed every ordinary Funding
-/// boundary (`funding_cursor`) cannot enter the disposal strip: its row has
-/// no successor (it is unavailable at the jump). `add_points` first
-/// registers the switched states as the disposal rows' exposure;
-/// `successors` reads their rows once the disposal rows are built.
-pub(crate) struct Switch {
-    /// Per ordinary row: the disposal state its reaction reaches, if it
-    /// enters the strip.
-    points: Vec<Option<ModelState>>,
-}
-
-impl Switch {
-    pub(crate) fn new(
-        ordinary: &Representatives, policy: &dyn ReactivePolicy,
-        funding_cursor: usize, work: &mut dyn SolverWork,
-    ) -> Result<Self> {
-        reserve_solver_items::<Option<ModelState>>(work, ordinary.len())?;
-        let mut points = Vec::with_capacity(ordinary.len());
-        for node in &ordinary.nodes {
-            work.charge(1)?;
-            // Physical rows (no wealth coordinate) switch as they are: the
-            // disposal's cash moments carry wealth-free continuations.
-            let state = node.state;
-            if state.funding_cursor != funding_cursor {
-                points.push(None);
-                continue;
-            }
-            let mut next = state;
-            for change in policy.react(&Observable::of(&state))? {
-                next.core.apply_change([0; 2], change)?;
-            }
-            points.push(Some(policy.continuation_state(next.without_transient())));
-        }
-        Ok(Self { points })
-    }
-
-    /// Register the switched states as conditional exposure of the
-    /// disposal rows. With a wealth-independent law, group switched
-    /// points on the same physical state and calendar phase within the
-    /// supplied logarithmic width.
-    pub(crate) fn add_points(&self, disposal: &mut Representatives, work: &mut dyn SolverWork) -> Result<()> {
-        for state in self.points.iter().flatten() {
-            disposal.add_exposure(*state, 1.0, work)?;
-        }
-        Ok(())
-    }
-
-
-}
-
 /// Regular Funding cash −u·q·M·f at a canonical state.
 /// A model state's Mark may be the
 /// forward law's half-atom ceiling of the true one
@@ -320,9 +274,11 @@ pub(crate) fn funding_cash(
     let mark = state.core.official_mark_exact_atoms.ok_or("Unknown: Funding needs an Official Mark")?;
     let atoms = state.core.inventory.checked_mul(contract.units().lot).ok_or("Funding position overflow")?;
     let half_atom = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE)) / 2;
-    let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
     let money = |value| super::reward::AccountingMark::from_exact_atoms(value)?.funding_cash(contract, atoms, rate);
-    Ok(money(mark)?.hull(money(below)?))
+    let exact = money(mark)?;
+    if !state.core.rounded_mark { return Ok(exact); }
+    let below = mark.checked_sub(half_atom).filter(|below| *below > 0).ok_or("Funding Mark below one half atom")?;
+    Ok(exact.hull(money(below)?))
 }
 
 /// The state after the Funding settlement `ordinal`: the same physical

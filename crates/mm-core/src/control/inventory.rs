@@ -60,6 +60,12 @@ pub trait SolverWork {
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.reserve(additional_bytes) }
     /// Wall time left before the deadline, when the budget has one.
     fn time_left(&self) -> Option<std::time::Duration> { None }
+    /// Measured memory the host can still admit to solvers now
+    /// (headroom less admissions not yet observed), when the budget reads
+    /// one; None: no reading, no memory projection.
+    fn memory_left(&self) -> Option<u64> { None }
+    /// Bytes admitted through this budget so far.
+    fn admitted(&self) -> u64 { 0 }
     fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
     /// The refusals this budget has given.
     fn refusals(&self) -> Refusals;
@@ -179,6 +185,8 @@ pub struct ResourceLimitedWork {
     largest_admission: u64,
     /// The refusals given (`SolverWork::refusals`).
     refused: Refusals,
+    /// The host's current unreserved solver headroom (`memory_left`).
+    headroom: Option<fn() -> Option<u64>>,
 }
 
 impl ResourceLimitedWork {
@@ -192,8 +200,14 @@ impl ResourceLimitedWork {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
             remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            admitted_bytes: 0, largest_admission: 0, refused: Refusals::default(),
+            admitted_bytes: 0, largest_admission: 0, refused: Refusals::default(), headroom: None,
         })
+    }
+
+    /// Read the host's unreserved solver headroom (`SolverWork::memory_left`).
+    pub fn with_headroom(mut self, headroom: fn() -> Option<u64>) -> Self {
+        self.headroom = Some(headroom);
+        self
     }
 
     /// Count `units` of work and read the deadline when it is due.
@@ -264,6 +278,8 @@ impl ResourceLimitedWork {
 
 impl SolverWork for ResourceLimitedWork {
     fn elapsed(&self) -> std::time::Duration { self.started.elapsed() }
+    fn memory_left(&self) -> Option<u64> { self.headroom.and_then(|headroom| headroom()) }
+    fn admitted(&self) -> u64 { self.admitted_bytes }
     fn time_left(&self) -> Option<std::time::Duration> {
         Some(self.deadline.saturating_duration_since(std::time::Instant::now()))
     }
