@@ -1436,6 +1436,25 @@ impl TradeImpacts {
                     if let Some(class) = self.joint_sum(trade)
                         && class.sums[WEIGHT] > 0.0
                     {
+                        // The joint class's touch and jump sums count the
+                        // same prints as its aligned marks, each with the
+                        // change it owns (the prints' changes add up to the
+                        // node's): an aligned mark is a touched trade
+                        // (`JointQuantityImpact`: aligned weight ≤ touch
+                        // weight = jump weight). Counting only one-print
+                        // nodes there left every multi-level sweep's marks
+                        // outside the touch weight (Tokyo 2026-12-13:
+                        // "channel 1 joint class from 5590 lots: aligned mark
+                        // weight above touch weight").
+                        let jump = (bid_change_ticks + ask_change_ticks) as f64 * 0.5;
+                        let sum = &mut class.sums;
+                        sum[JUMP_WEIGHT] += weight;
+                        sum[JUMP] += weight * jump;
+                        sum[JUMP_SQUARED] += weight * jump * jump;
+                        sum[TOUCHED] += weight;
+                        if bid_change_ticks != 0 || ask_change_ticks != 0 {
+                            sum[CHANGED] += weight;
+                        }
                         class.observe_aligned(mm_core::joint::response::AlignedTradeMark {
                             total_lots, ordinary_lots,
                             price_offset_ticks, bid_change_ticks, ask_change_ticks,
@@ -1455,7 +1474,9 @@ impl TradeImpacts {
                 self.record_identified_service(trade, before, at);
                 let weight = trade.joint_weight;
                 let jump = Self::mid_jump(before, at);
-                if let Some(class) = self.joint_sum(*trade)
+                // An alignable print was counted with its mark above.
+                if !alignable
+                    && let Some(class) = self.joint_sum(*trade)
                     && class.sums[WEIGHT] > 0.0
                 {
                     let sum = &mut class.sums;
