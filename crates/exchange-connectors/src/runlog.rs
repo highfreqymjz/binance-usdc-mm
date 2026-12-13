@@ -1714,11 +1714,7 @@ fn gate_of(state: &mm_core::engine::State, now_ns: u64) -> (Reason, Option<&str>
     if state.health.is_none() {
         return (Reason::GateBlockedAccount, None);
     }
-    if state
-        .model
-        .as_ref()
-        .is_none_or(|m| m.expires_ns <= now_ns)
-        || state.control.is_none()
+    if state.model.is_none() || state.control.is_none()
     {
         return (Reason::GateBlockedNoStrategy, None);
     }

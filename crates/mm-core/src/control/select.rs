@@ -64,7 +64,6 @@ pub struct ControlInputs<'a> {
     /// Next official Funding settlement on the decision clock.
     pub funding_review_limit_ns: u64,
     pub funding_time_support_ns: [u64; 2],
-    pub seconds_to_expiry: f64,
     pub next_order_id: u64,
     pub next_command_id: u64,
 }
@@ -1572,7 +1571,6 @@ mod tests {
             request_windows: Ok(Vec::new()),
             funding_review_limit_ns: END_NS,
             funding_time_support_ns: [END_NS; 2],
-            seconds_to_expiry: 10.0,
             next_order_id: 100,
             next_command_id: 200,
         }

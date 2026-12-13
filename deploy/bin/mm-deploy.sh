@@ -87,6 +87,18 @@ handback_fail() {
   exit 3
 }
 
+# The stopped watchdog's writer lease (authority.json, CLOCK_MONOTONIC)
+# must have provably expired before the Trader acquires it; otherwise the
+# Trader refuses to start and the watchdog takes over again. Every branch
+# that ends a handback passes here.
+handback_lease_expired() {
+  python3 -I -c '
+import json, sys, time
+lease = json.load(open(sys.argv[1]))["lease"]
+while time.clock_gettime_ns(time.CLOCK_MONOTONIC) <= lease["valid_until_ns"]:
+    time.sleep(0.2)' "$dir/authority.json"
+}
+
 handback() {
   local stamp archive head promoted marker=$dir/handback.pending
   if systemctl is-active --quiet "$real"; then
@@ -101,21 +113,24 @@ handback() {
     archive=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"])' "$marker")
     mv -- "$marker" "$archive/handback.pending"
     sync -f -- "$dir"
+    handback_lease_expired
     return 0
   fi
+  # The head is read from the emergency ledger itself on every attempt: a
+  # failed attempt restarts the watchdog, which may append to it before
+  # the resume, so a head kept in the marker could be stale.
+  head=$(handback_verify "$dir/emergency/core.wal") || handback_fail "the emergency ledger does not verify"
   if [[ -f $marker ]]; then
     archive=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"])' "$marker")
-    head=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["head"])' "$marker")
   else
-    head=$(handback_verify "$dir/emergency/core.wal") || handback_fail "the emergency ledger does not verify"
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     archive=$dir/archive/handback-$stamp
-    printf '{"archive":"%s","head":%s}\n' "$archive" "$head" >"$marker.new"
-    chown mm:mm "$marker.new"
-    sync -- "$marker.new"
-    mv -f -- "$marker.new" "$marker"
-    sync -f -- "$dir"
   fi
+  printf '{"archive":"%s","head":%s}\n' "$archive" "$head" >"$marker.new"
+  chown mm:mm "$marker.new"
+  sync -- "$marker.new"
+  mv -f -- "$marker.new" "$marker"
+  sync -f -- "$dir"
   install -d -o mm -g mm -m 0750 "$dir/archive" "$archive" "$archive/primary"
   # Primary segments leave for the archive (resumable: what is left moves).
   # Copies carry the .promoted suffix or sit in promoting/ until the whole
@@ -151,14 +166,7 @@ handback() {
   mv -- "$dir/emergency" "$archive/emergency"
   mv -- "$marker" "$archive/handback.pending"
   sync -f -- "$dir"
-  # The stopped watchdog's writer lease (authority.json, CLOCK_MONOTONIC)
-  # must have provably expired before the Trader acquires it; otherwise the
-  # Trader refuses to start and the watchdog takes over again.
-  python3 -I -c '
-import json, sys, time
-lease = json.load(open(sys.argv[1]))["lease"]
-while time.clock_gettime_ns(time.CLOCK_MONOTONIC) <= lease["valid_until_ns"]:
-    time.sleep(0.2)' "$dir/authority.json"
+  handback_lease_expired
   echo "watchdog takeover handed back at record $head; primary segments archived in $archive"
 }
 

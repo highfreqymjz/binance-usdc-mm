@@ -2063,11 +2063,11 @@ impl DecisionWorker {
                     // Yield time for durable application before the cut
                     // expires. Queueing already spent counts against it.
                     let now_ns = clock.and_then(DecisionClock::now_ns).unwrap_or(cut_ns).max(cut_ns);
-                    let budget = state.model.as_ref().map_or(0, |model| {
-                        state.market_applicable_until_ns(cut_ns)
-                            .min(model.expires_ns)
-                            .saturating_sub(now_ns) / 2
-                    });
+                    let budget = if state.model.is_some() {
+                        state.market_applicable_until_ns(cut_ns).saturating_sub(now_ns) / 2
+                    } else {
+                        0
+                    };
                     mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

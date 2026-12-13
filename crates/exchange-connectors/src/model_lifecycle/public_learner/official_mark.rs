@@ -2381,8 +2381,7 @@ pub(super) fn coordinates(state: &State, receive_ns: u64) -> Result<(String, [f6
 fn coordinates_for_market(
     state: &State, law: &MarketLaw, receive_ns: u64, basis: &str,
 ) -> Result<[f64; COORDINATES]> {
-    let installed = state.model.as_ref().filter(|model| receive_ns < model.expires_ns
-        && state.model_fault.is_none() && state.model_unavailable.is_none())
+    let installed = state.model.as_ref().filter(|_| state.model_fault.is_none() && state.model_unavailable.is_none())
         .ok_or("Official Mark awaits an available installed model")?;
     let market = state.market.as_ref().filter(|market| market.degraded.is_none())
         .ok_or("Official Mark current market coordinates unavailable")?;

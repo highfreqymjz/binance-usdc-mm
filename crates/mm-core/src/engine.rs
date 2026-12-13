@@ -4197,7 +4197,6 @@ impl State {
         let (_, funding_clock, (earliest_funding_ns, latest_funding_ns)) =
             self.current_inventory_funding(now_ns)?;
         let funding_review_limit_ns = earliest_funding_ns.min(funding_clock.valid_until_ns.unwrap_or(now_ns));
-        let seconds_to_expiry = model.expires_ns.saturating_sub(now_ns) as f64 / 1e9;
         let next_command_id = self.next_command_id()?;
         let next_order_id = self.next_order_id()?;
         let economic_bbo = self.economic_bbo_at(now_ns)?;
@@ -4318,7 +4317,6 @@ impl State {
             },
             funding_review_limit_ns,
             funding_time_support_ns: [earliest_funding_ns, latest_funding_ns],
-            seconds_to_expiry,
             next_order_id,
             next_command_id,
         })

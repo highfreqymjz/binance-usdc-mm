@@ -1504,7 +1504,7 @@ impl OperatingMetrics {
         }
         if state.model_fault.is_some()
             || state.model_unavailable.is_some()
-            || state.model.as_ref().is_none_or(|model| model.expires_ns <= now_ns)
+            || state.model.is_none()
         {
             gates |= bit(Gap::ModelUnavailable);
         }

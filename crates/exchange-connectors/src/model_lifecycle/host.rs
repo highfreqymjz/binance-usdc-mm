@@ -783,7 +783,7 @@ impl Dependencies {
             }),
             mark_receipt: learning.public.official_mark().receipt_sequence(),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
-                && state.model.as_ref().is_some_and(|model| state.clock_ns < model.expires_ns),
+                && state.model.is_some(),
             execution: learning.control.execution_inputs(state),
             touch_due,
             queue_filter_budget_due: (state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
@@ -1369,9 +1369,8 @@ impl Driver {
     fn awaiting_holds(&self, awaits: Awaits, state: &State) -> bool {
         match awaits {
             Awaits::MarketLaw => true,
-            Awaits::MarketStays => state.model.as_ref().is_some_and(|model|
-                state.clock_ns < model.expires_ns && state.model_cuts_verified()
-                    && !self.learning.control.has_stays(state)),
+            Awaits::MarketStays => state.model.is_some() && state.model_cuts_verified()
+                && !self.learning.control.has_stays(state),
             Awaits::PriceResponse => {
                 let installed = state.market.as_ref().map(|market| market.model_sha256.as_str());
                 installed.is_some()
