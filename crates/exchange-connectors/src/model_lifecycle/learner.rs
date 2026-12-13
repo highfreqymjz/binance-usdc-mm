@@ -4351,7 +4351,6 @@ impl ControlSolver {
             && state.model_cuts_verified()
             && let Some(installed) = state.model.as_ref()
             && installed.contract_sha256 == contract_sha256
-            && state.clock_ns < installed.expires_ns
             && mm_core::control::model::MarketSupport::of_limits(&config.core.contract.limits).is_ok_and(|support| installed.support == support)
             && last_publication.as_ref().is_none_or(|release| installed.covers_model_evidence(&release.model))
         {
@@ -4368,7 +4367,6 @@ impl ControlSolver {
             if let Some(state) = replay_state
                 && let Some(installed) = state.model.as_deref()
                 && state.model_cuts_verified() && state.model_fault.is_none() && state.model_unavailable.is_none()
-                && state.clock_ns < installed.expires_ns
                 && installed.market.parameters_sha256 != candidate.parameters_sha256
                 && !(current.statistics.condition_exposure_for(candidate, Some(&installed.market), through.clone())
                     .covered_seconds > 0.0)
@@ -4516,7 +4514,6 @@ impl ControlSolver {
             && let Some((sequence, hash, state)) = current.position.as_ref()
             && state.model.is_none()
             && state.model_fault.is_none()
-            && state.clock_ns < pending.expires_ns
             && (pending.market.prehistory_cut.is_none() || pending_memory_cut.is_some()
                 || replacement.is_some())
             && cold_start_needs_memory(&pending.market, *sequence, state)
@@ -4560,7 +4557,6 @@ impl ControlSolver {
         if revised_market.is_none()
             && let Some((held, held_sha)) = &model
             && let Some(state) = replay_state
-            && state.clock_ns < held.expires_ns
             && let Some(through) = exposure_through
         {
             let stats = &current.statistics.condition_exposure;
@@ -4703,7 +4699,7 @@ impl ControlSolver {
                             // The budget is kept until the measurements since
                             // its publication refute it (`queue_filter_budget`):
                             // only a refuted or first budget rebuilds.
-                            previous.expires_ns > state.clock_ns && previous.queue_filter_budget == queue_filter_budget &&
+                            previous.queue_filter_budget == queue_filter_budget &&
                             // Publish the observation watermark even when the
                             // new observations leave the mean rate unchanged.
                             previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
@@ -4776,7 +4772,6 @@ impl ControlSolver {
                 };
                 let sha = control.active_model_sha256();
                 (sha != candidate_sha.as_str()
-                    && model.expires_ns > state.clock_ns
                     && model.sha256().is_ok_and(|model_sha| model_sha == sha)
                     && model.market.shares_memory_basis(&candidate.market))
                     .then(|| (model, sha.to_owned(), control.renewal_due(state.clock_ns, renewal_lead_ns)
@@ -4912,8 +4907,7 @@ impl ControlSolver {
                     chain_sha256: mm_core::journal::hex(hash),
                 };
                 {
-                    let evidence_until_ns = m.expires_ns
-                        .min(continuation.valid_until_ns)
+                    let evidence_until_ns = continuation.valid_until_ns
                         .min(continuation.operating_end_ns);
                     let incumbent_usable = last_snapshot.is_some_and(|previous| {
                         previous.active_model_sha256() == sha.as_str()
