@@ -176,6 +176,12 @@ impl ClockCheck {
             .ok_or("clock deadline overflow")?;
         let ticket = match admit(engine) {
             Ok(ticket) => ticket,
+            Err(reason) if crate::driver::budget_refused(&reason) => {
+                // No measurement was attempted. Keep the previous proof
+                // until its actual expiry and retry at the next admission.
+                self.next_due = now.checked_add(self.admission).ok_or("clock retry overflow")?;
+                return Ok(None);
+            }
             Err(reason) => {
                 return self
                     .fail(engine, format!("clock check not admitted: {reason}"))

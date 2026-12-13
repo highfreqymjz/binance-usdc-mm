@@ -1,6 +1,5 @@
-//! Conservative rate-budget startup. Never fabricates a zero server counter.
-//! Exclusive request scopes are an explicit deployment requirement. The full
-//! current windows are charged and drained before normal service requests.
+//! Bind the exclusive writer to persisted usage. Only unknown overlapping
+//! windows start exhausted. Each dimension reopens at its own boundary.
 use crate::Result;
 use mm_core::{
     engine::{Engine, Event},
@@ -12,12 +11,21 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub exclusive_scopes: Vec<String>,
+    // A restart can have no provisioning reads. Missing evidence grants no credit.
+    #[serde(default)]
+    pub readings: Vec<Reading>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reading {
+    pub requested_ms: u64,
+    pub received_ms: u64,
+    pub counts: std::collections::BTreeMap<String, u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proof {
     pub version: u64,
     pub started: TimeRange,
-    pub not_before_ms: u64,
     pub exclusive_since_ms: u64,
     pub upper_counters: Vec<CounterSnapshot>,
 }
@@ -25,10 +33,9 @@ pub fn prepare(
     engine: &Engine,
     policy: &Policy,
     time: TimeRange,
-    transport_timeout_ms: u64,
 ) -> Result<Proof> {
     let budget = &engine.state().requests.budget;
-    if time.lower_ms > time.upper_ms || transport_timeout_ms == 0 {
+    if time.lower_ms > time.upper_ms {
         return Err("invalid bootstrap time/drain bound".into());
     }
     let scopes: BTreeSet<_> = policy.exclusive_scopes.iter().cloned().collect();
@@ -37,51 +44,51 @@ pub fn prepare(
     {
         return Err("bootstrap requires exclusive ownership of every request scope".into());
     }
+    // Ownership spans clean restarts. All requests by this deployment
+    // were charged to every possible window before dispatch. An earlier
+    // WAL cut proves exclusivity for windows beginning after its entire
+    // accounting range, even if the process slept through a reset.
+    let mut exclusive_since_ms = time.upper_ms.saturating_add(1);
+    if budget.latest_server_lower_ms != 0 && budget.last_serial != 0 {
+        exclusive_since_ms = exclusive_since_ms.min(budget.latest_server_lower_ms
+            .saturating_add(mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS).saturating_add(1));
+    }
+    if let Some(last) = policy.readings.iter().map(|r| r.received_ms).max()
+        && last <= time.upper_ms
+    {
+        exclusive_since_ms = exclusive_since_ms.min(last.saturating_add(crate::rest::BINANCE_RECV_WINDOW_MS).saturating_add(1));
+    }
     let mut counters = Vec::new();
-    let mut until = time.upper_ms;
     for (dimension, limit) in &budget.limits {
         for start in budget.window_starts(dimension, time)? {
-            let end = start
-                .checked_add(limit.window_ms)
-                .ok_or("bootstrap window overflow")?;
-            until = until.max(end);
-            counters.push(CounterSnapshot {
-                dimension: dimension.clone(),
-                window_start_ms: start,
-                used: limit.capacity,
-            });
+            // Existing WAL buckets include reservations and actual debits.
+            // Reassert only their observed component. Provisioning counts
+            // already include the GETs, handshake and session.status.
+            let persisted = budget.usage.get(dimension).and_then(|windows| windows.get(&start));
+            let mut observed = persisted.map(|usage| usage.observed);
+            if persisted.is_none() {
+                for reading in &policy.readings {
+                    let Some(&used) = reading.counts.get(dimension) else { continue };
+                    let uncertainty = crate::rest::BINANCE_RECV_WINDOW_MS;
+                    if reading.requested_ms <= reading.received_ms
+                        && reading.received_ms <= time.upper_ms
+                        && reading.requested_ms.saturating_sub(uncertainty) >= start
+                        && reading.received_ms.saturating_add(uncertainty) < start.saturating_add(limit.window_ms)
+                        && crate::rest::counter_window_ms(dimension) == Some(limit.window_ms)
+                    {
+                        observed = Some(observed.map_or(used, |prior| prior.max(used)));
+                    }
+                }
+            }
+            if let Some(used) = observed {
+                counters.push(CounterSnapshot { dimension: dimension.clone(), window_start_ms: start, used });
+            }
         }
-    }
-    for rule in budget.token_buckets.values() {
-        if rule.refill_tokens == 0 || rule.refill_period_ms == 0 {
-            return Err("invalid replenishing request budget".into());
-        }
-        let numerator = u128::from(rule.capacity) * u128::from(rule.refill_period_ms);
-        let refill = (numerator / u128::from(rule.refill_tokens))
-            + u128::from(numerator % u128::from(rule.refill_tokens) != 0);
-        let refill = u64::try_from(refill).map_err(|_| "token refill horizon overflow")?;
-        until = until.max(
-            time.upper_ms
-                .checked_add(refill)
-                .ok_or("token quiet horizon overflow")?,
-        );
-    }
-    until = until
-        .checked_add(transport_timeout_ms)
-        .ok_or("bootstrap drain overflow")?;
-    let exclusive_since_ms = until;
-    for limit in budget.limits.values() {
-        let next = exclusive_since_ms
-            .checked_add(limit.window_ms - 1)
-            .map(|v| v / limit.window_ms)
-            .and_then(|v| v.checked_mul(limit.window_ms))
-            .ok_or("bootstrap alignment overflow")?;
-        until = until.max(next);
     }
     Ok(Proof {
         version: budget.version,
         started: time,
-        not_before_ms: until,
+        // AccountingTimePolicy already includes admission and transport.
         exclusive_since_ms,
         upper_counters: counters,
     })
@@ -95,7 +102,4 @@ pub fn commit(engine: &mut Engine, proof: &Proof) -> Result<()> {
         counters: proof.upper_counters.clone(),
     })?;
     Ok(())
-}
-pub fn ready(proof: &Proof, time: TimeRange) -> bool {
-    time.lower_ms >= proof.not_before_ms
 }

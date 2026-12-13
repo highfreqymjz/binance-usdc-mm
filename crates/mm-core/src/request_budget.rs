@@ -465,19 +465,14 @@ impl RequestBudget {
                     return Err("duplicate counter evidence".into());
                 }
             }
-            for dimension in next.limits.keys() {
-                for start in next.window_starts(dimension, time)? {
-                    let count = *received
-                        .get(&(dimension.clone(), start))
-                        .ok_or("incomplete current-window evidence")?;
-                    let usage = next
-                        .usage
-                        .entry(dimension.clone())
-                        .or_default()
-                        .entry(start)
-                        .or_default();
-                    usage.observed = usage.observed.max(count);
+            // Unknown windows remain absent. Only requests whose cost
+            // touches such a window need to wait for its reset.
+            for ((dimension, start), count) in received {
+                if !next.window_starts(&dimension, time)?.any(|window| window == start) {
+                    return Err("counter evidence outside its accounting time".into());
                 }
+                let usage = next.usage.entry(dimension).or_default().entry(start).or_default();
+                usage.observed = usage.observed.max(count);
             }
             next.ready = true;
             Ok(())
@@ -493,21 +488,20 @@ impl RequestBudget {
     ) -> Result<()> {
         self.transact(|next| {
             if !next.ready {
-                return Err("exclusive baseline requires completed conservative bootstrap".into());
+                return Err("exclusive scope proof missing".into());
             }
             let time = next.advance(time)?;
-            for (key, rule) in &next.token_buckets {
+            for key in next.token_buckets.keys() {
+                // No historical credit can be inferred from ownership.
                 next.token_states.entry(key.clone()).or_insert(TokenState {
-                    credit_units: u128::from(rule.capacity) * u128::from(rule.refill_period_ms),
-                    updated_ms: time.upper_ms,
+                    credit_units: 0,
+                    updated_ms: exclusive_since_ms,
                 });
             }
             let dimensions: Vec<_> = next.limits.keys().cloned().collect();
             for dimension in dimensions {
                 for start in next.window_starts(&dimension, time)? {
-                    if start < exclusive_since_ms {
-                        return Err("exclusive window predates quiet boundary".into());
-                    }
+                    if start < exclusive_since_ms { continue; }
                     next.usage
                         .entry(dimension.clone())
                         .or_default()
@@ -529,7 +523,7 @@ impl RequestBudget {
         exclusive_since_ms: u64,
     ) -> Result<bool> {
         if !self.ready {
-            return Err("exclusive baseline requires completed conservative bootstrap".into());
+            return Err("exclusive scope proof missing".into());
         }
         time.validate()?;
         let admitted = TimeRange {
@@ -548,9 +542,7 @@ impl RequestBudget {
                 return Ok(true);
             }
             for start in self.window_starts(dimension, admitted)? {
-                if start < exclusive_since_ms {
-                    return Err("exclusive window predates quiet boundary".into());
-                }
+                if start < exclusive_since_ms { continue; }
                 if !self.usage.get(dimension).is_some_and(|windows| windows.contains_key(&start)) {
                     return Ok(true);
                 }
@@ -574,8 +566,16 @@ impl RequestBudget {
                 return Err("invalid request window duration".into());
             }
             let start = now / limit.window_ms * limit.window_ms;
-            let usage = self.usage.get(dimension).and_then(|windows| windows.get(&start))
-                .ok_or("Unknown: no server-counter baseline for the current request window")?;
+            let Some(usage) = self.usage.get(dimension).and_then(|windows| windows.get(&start)) else {
+                // No spendable headroom in this dimension. Unrelated
+                // actions, in particular Keep, can still be valued.
+                states.push(WindowState {
+                    dimension: dimension.clone(), window_ms: limit.window_ms,
+                    capacity: limit.capacity, remaining: 0, in_flight: 0,
+                    to_reset_ms: start.checked_add(limit.window_ms).ok_or("window end overflow")? - now,
+                });
+                continue;
+            };
             let protected = self.protected.get(dimension).copied().unwrap_or(0);
             let used = usage.upper_bound()?.checked_add(protected).ok_or("request usage overflow")?;
             states.push(WindowState {
@@ -938,7 +938,12 @@ impl RequestBudget {
                     .get(dimension)
                     .ok_or("unknown counter dimension")?
                     .window_ms;
-                for start in next.window_starts(dimension, time)? {
+                let mut starts = next.window_starts(dimension, time)?;
+                let unique = starts.clone().nth(1).is_none();
+                for start in &mut starts {
+                    if !unique && !next.usage.get(dimension).is_some_and(|windows| windows.contains_key(&start)) {
+                        continue;
+                    }
                     if start
                         .checked_add(width)
                         .is_some_and(|end| end <= next.latest_server_lower_ms)
@@ -973,6 +978,7 @@ impl RequestBudget {
                     continue;
                 };
                 if reservation.reflected.contains(dimension)
+                    || used[dimension] < *cost
                     || !next.window_starts(dimension, time)?.eq([*start])
                 {
                     continue;

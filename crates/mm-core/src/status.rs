@@ -77,38 +77,34 @@ fn decision_current(state: &State, record: &DecisionRecord, now_ns: u64) -> Resu
         && record.execution_signature == state.execution_signature_like(&record.execution_signature)?)
 }
 
+fn feed_blocker(state: &State, now_ns: u64) -> Option<&'static str> {
+    if now_ns < state.clock_ns { return Some("clock_regression"); }
+    if state.halted.contains(crate::engine::SHUTDOWN_HALT) { return Some("shutdown"); }
+    let Some(health) = &state.system_health else { return Some("system_health_missing") };
+    for (name, feed) in [("book", &health.book), ("trade", &health.trade), ("reference", &health.reference)] {
+        if !fresh_feed(feed, now_ns) { return Some(name); }
+    }
+    for source in ["public/depth", "public/aggTrade", "public/bookTicker", "public/markPrice"] {
+        if !state.public_sources.get(source).is_some_and(|cursor|
+            cursor.last_receive_ns <= now_ns && !cursor.identified_gap())
+        {
+            return Some(source);
+        }
+    }
+    if state.book.invalid.is_some() { return Some("book_invalid"); }
+    if state.public_sources.get("public/depth").is_some_and(|cursor| cursor.gap.is_some()) {
+        return Some("depth_bridge");
+    }
+    (!fresh_authority(state, "/fapi/v1/time", now_ns)).then_some("/fapi/v1/time")
+}
+
 fn evaluate_semantic_at(
     state: &State,
     now_ns: u64,
     safety: &crate::safety::Safety,
     last_decision_current: bool,
 ) -> StatusSemantic {
-    if now_ns < state.clock_ns || state.halted.contains(crate::engine::SHUTDOWN_HALT) {
-        return StatusSemantic::ProcessAlive;
-    }
-    let feeds_ok = state.system_health.as_ref().is_some_and(|health| {
-        [&health.book, &health.trade, &health.reference]
-            .into_iter()
-            .all(|feed| fresh_feed(feed, now_ns))
-    }) && [
-        "public/depth",
-        "public/aggTrade",
-        "public/bookTicker",
-        "public/markPrice",
-    ]
-    .into_iter()
-    .all(|source| {
-        state
-            .public_sources
-            .get(source)
-            .is_some_and(|cursor| cursor.last_receive_ns <= now_ns && !cursor.identified_gap())
-    }) && state.book.invalid.is_none()
-        && state
-            .public_sources
-            .get("public/depth")
-            .is_some_and(|cursor| cursor.gap.is_none())
-        && fresh_authority(state, "/fapi/v1/time", now_ns);
-    if !feeds_ok {
+    if feed_blocker(state, now_ns).is_some() {
         return StatusSemantic::ProcessAlive;
     }
     let Some(record) = &state.last_decision else {
@@ -247,6 +243,7 @@ pub struct Status {
     /// 运行语义分级：ProcessAlive ≠ FeedsHealthy ≠ ModelSupported ≠
     /// ExecutionAuthorized ≠ SafeToAddRisk。
     pub semantic: StatusSemantic,
+    pub feed_blocker: Option<String>,
     /// 快照发布时的单调时间（ns），用于判断数据是否过期。
     pub snapshot_ns: u64,
     /// 快照相对于 now_ns 的延迟（ms），None 表示无法计算。
@@ -379,6 +376,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         halt_reasons: state.halted.iter().cloned().collect(),
         last_decision,
         semantic,
+        feed_blocker: feed_blocker(state, now_ns).map(str::to_owned),
         snapshot_ns: now_ns,
         stale_ms: None,
     })

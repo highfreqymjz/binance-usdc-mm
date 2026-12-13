@@ -2942,7 +2942,7 @@ impl State {
             model.expires_ns
         } else {
             let end = inputs.funding.as_ref().map_err(Clone::clone)?.operating_end_ns;
-            if end <= now_ns || end != self.valuation_end(model, now_ns)? {
+            if end <= now_ns || end > self.valuation_end(model, now_ns)? {
                 return Err("Unknown: Funding evidence does not reach the authorized operating end".into());
             }
             end
@@ -2998,11 +2998,7 @@ impl State {
             if valid_until_ns <= now_ns {
                 return Err("Unknown: continuation order or Funding evidence has expired".into());
             }
-            // The control is used only between its installation and its
-            // validity end, which both count from this cut. A solve that
-            // spends the whole window installs an expired control; spend at
-            // most half of it, so the published control is usable for at
-            // least as long as it took to solve.
+            // Installation checks the achieved H against the live clock.
             let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, valid_until_ns))?;
             let funding = if end < earliest_ns {
                 let expected = Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), end)?;
@@ -3247,6 +3243,7 @@ impl State {
         let exposure = decide::exposure(&cut, &decision_law, previous_winner, &|_, _| Ok(()), work)?;
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
+            baseline: &exposure.baseline,
             exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, budget: resolution,
             reference: self.previous_reference(model, tick, partition)?,
@@ -3672,8 +3669,8 @@ impl State {
         &self, model: &Model, continuation: Arc<crate::control::snapshot::LocalContinuation>,
         evidence_through: crate::control::model::Watermark,
     ) -> Result<ControlSnapshot> {
-        if continuation.operating_end_ns != model.expires_ns {
-            return Err("Unknown: the continuation values another authorized end than its model".into());
+        if continuation.operating_end_ns > model.expires_ns {
+            return Err("Unknown: continuation exceeds model validity".into());
         }
         // A value release is published at the cut it was solved at
         // (`ControlSnapshot::validate`). The exact settled flat policy has
@@ -3748,7 +3745,7 @@ impl State {
             .ok_or("control snapshot without operating authorization")?;
         if !continuation.applies(
                 &model.market.parameters_sha256,
-                model.expires_ns,
+                continuation.operating_end_ns,
                 continuation.valid_from_ns,
             )
         {
@@ -4773,7 +4770,7 @@ impl State {
         predictions: &[crate::facts::LocalFundingPrediction],
     ) -> Result<crate::control::snapshot::HorizonFundingEvidence> {
         let now_ns = self.clock_ns;
-        let operating_end_ns = self.valuation_end(model, now_ns)?;
+        let mut operating_end_ns = self.valuation_end(model, now_ns)?;
         if operating_end_ns <= now_ns || !model.evidence_covered_by(through) {
             return Err("Funding valuation on a live horizon at a committed model evidence cut".into());
         }
@@ -4781,11 +4778,29 @@ impl State {
             .ok_or("complete Funding settlement history")?;
         let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(now_ns)
             .map_err(|reason| reason.strip_prefix("Unknown: ").unwrap_or(&reason).to_owned())?;
-        // Each release's internal disposal end is bounded by evidence: the
-        // calendar runs through every regular settlement with signed cash
-        // evidence and stops before the first without one (or after the
-        // last known window when the cadence is unverified), so T_g never
-        // crosses a settlement it cannot price. No authorized date bounds it.
+        // Size a finite disposal interval from the exposed inventory and
+        // outstanding obligations. The measured sweep law sizes the work;
+        // residual inventory still needs the terminal cash certificate.
+        let account = self.control_account_cut(now_ns)?;
+        let lot = self.config.contract.units().lot;
+        if lot <= 0 { return Err("invalid disposal lot".into()); }
+        let lots = account.reachable.0.unsigned_abs().max(account.reachable.1.unsigned_abs())
+            .div_ceil(lot as u64).max(1);
+        let rounds = model.execution.disposal_depth.as_ref().into_iter()
+            .flat_map(|depth| depth.sides.iter().flatten())
+            .map(|side| side.probability.iter().enumerate()
+                .map(|(n, p)| (n as u64).min(lots) as f64 * p).sum::<f64>())
+            .filter(|amount| amount.is_finite() && *amount > 0.0)
+            .map(|amount| (lots as f64 / amount).ceil())
+            .fold(1.0_f64, f64::max);
+        let policy = clock.accounting_time_policy.ok_or("Unknown: disposal lacks a request clock")?;
+        let command_seconds = |op: usize| model.execution.confirmation_latency.as_ref()
+            .and_then(|law| law.answered[op].last().map(|last|
+                last.seconds + (1.0 - last.point).max(0.0) * law.answered_tail_seconds[op].unwrap_or(0.0)))
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(policy.timeout_ms as f64 / 1000.0);
+        let disposal_ns = ((command_seconds(1) + rounds * command_seconds(0)) * 1e9).ceil() as u64;
+        let target = operating_end_ns.saturating_add(disposal_ns);
         let cadence = history.following_regular_settlement_ms(forecast.next_funding_ms)
             .map(|following| following - forecast.next_funding_ms);
         let mut settlements = Vec::new();
@@ -4800,6 +4815,7 @@ impl State {
                         // The next settlement's time is unproven: the
                         // disposal ends with the last known window.
                         let last = previous_latest.ok_or("Funding calendar without a first settlement")?;
+                        operating_end_ns = operating_end_ns.min(last);
                         break 'calendar (last, last.checked_add(1).ok_or("Funding calendar overflow")?);
                     };
                     let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence).ok_or("Funding calendar overflow")?)
@@ -4809,11 +4825,15 @@ impl State {
                             .map_or(0, |previous: &crate::control::snapshot::HorizonFundingSettlement| previous.latest_ns))
                         .ok_or("following Funding settlement clock is unbounded or overlapping")?;
                 }
+                if window.0 > operating_end_ns && window.1 > target {
+                    break 'calendar (target.min(window.0.saturating_sub(1)), window.0);
+                }
                 if window.0 > operating_end_ns && first_excluded.is_none() {
                     first_excluded = Some(window.0);
                 }
                 if window.0 <= operating_end_ns && window.1 > operating_end_ns {
-                    return Err("Unknown: Funding settlement order at the valuation end is unresolved".into());
+                    operating_end_ns = window.0.saturating_sub(1);
+                    break 'calendar (operating_end_ns, window.0);
                 }
                 let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence.unwrap_or(0)).ok_or("Funding calendar overflow")?)
                     .ok_or("Funding calendar overflow")?;
@@ -4823,6 +4843,7 @@ impl State {
                     // The first settlement without cash evidence: the
                     // valuation ends strictly before it can occur.
                     let cutoff = window.0.checked_sub(1).ok_or("Funding calendar underflow")?;
+                    operating_end_ns = operating_end_ns.min(cutoff);
                     break 'calendar (cutoff, window.0);
                 };
                 prediction.rate.validate()?;
@@ -4851,7 +4872,7 @@ impl State {
             }
             unreachable!("the Funding calendar ends at the first settlement without evidence")
         };
-        if cutoff_ns < operating_end_ns {
+        if operating_end_ns <= now_ns || cutoff_ns < operating_end_ns {
             return Err("Unknown: Funding evidence does not reach the valuation end".into());
         }
         let first_excluded = first_excluded.unwrap_or(after_disposal);

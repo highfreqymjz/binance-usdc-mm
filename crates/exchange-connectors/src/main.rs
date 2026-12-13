@@ -446,6 +446,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                     "schema": "mm-ws-limits-v1",
                     "venue": cli.venue, "environment": cli.environment,
                     "status": answer["status"], "rate_limits": answer["rateLimits"],
+                    "counters": exchange_connectors::binance_request_load::parse_ws_rate_limits(&answer["rateLimits"])?
+                        .into_iter().map(|(dimension, (_, used))| (dimension, used))
+                        .collect::<std::collections::BTreeMap<_, _>>(),
                     // This read's own cost in the WebSocket API weight pool.
                     "weight_spent": {"handshake": 5, "session.status": 2},
                     "requested_at_ms": requested_ms, "received_at_ms": now_ms()?,

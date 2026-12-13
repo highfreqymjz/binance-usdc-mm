@@ -44,6 +44,7 @@ pub struct PublishedSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct RuntimeStatus {
+    pub request_waits: Vec<serde_json::Value>,
     pub ingress_records: u64,
     pub retained_wal_bytes: u64,
     pub shed_records: u64,
@@ -246,6 +247,7 @@ pub(crate) fn publish(
                 halt_reasons: vec!["status_computation_failed".into()],
                 last_decision: None,
                 semantic: status::StatusSemantic::ProcessAlive,
+                feed_blocker: None,
                 snapshot_ns: now_ns,
                 stale_ms: None,
             };

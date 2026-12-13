@@ -105,6 +105,8 @@ pub struct Permit {
     complete: bool,
 }
 impl Permit {
+    pub(crate) fn id(&self) -> u64 { self.ticket.id }
+
     pub fn check(&self) -> Result<()> {
         if Instant::now() >= self.ticket.expires {
             Err("stream request ticket expired before socket write".into())

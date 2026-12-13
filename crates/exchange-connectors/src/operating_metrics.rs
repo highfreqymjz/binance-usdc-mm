@@ -1145,7 +1145,8 @@ impl OperatingMetrics {
             .limits
             .iter()
             .map(|(dimension, limit)| {
-                let latest = budget.usage.get(dimension).and_then(|windows| windows.get_max());
+                let start = budget.latest_server_lower_ms / limit.window_ms * limit.window_ms;
+                let latest = budget.usage.get(dimension).and_then(|windows| windows.get_key_value(&start));
                 let last = latest.and_then(|(_, usage)| usage.upper_bound().ok());
                 let last_observed = latest.map(|(_, usage)| usage.observed);
                 (

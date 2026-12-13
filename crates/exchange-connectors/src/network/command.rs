@@ -131,7 +131,7 @@ pub(crate) enum SetupRequest {
 }
 
 /// Admits a setup request before it leaves; Err refuses it.
-pub(crate) type SetupBudget = std::sync::Arc<dyn Fn(SetupRequest) -> std::result::Result<(), String> + Send + Sync>;
+pub(crate) type SetupBudget = std::sync::Arc<dyn Fn(SetupRequest) -> std::result::Result<crate::broker::Permit, String> + Send + Sync>;
 
 /// Why a write was not sent. Nothing left the process for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +194,7 @@ pub(crate) enum CommandEvent {
     EpochStarted { epoch: u64, receive_ns: u64, setup_ns: u64 },
     /// The answer to the channel's own `session.logon`, with the rate
     /// limits the venue reported, for the caller's budget reconciliation.
-    SessionAnswered { receive_ns: u64, status: u16, rate_limits: Vec<RateLimit> },
+    SessionAnswered { receive_ns: u64, status: u16, rate_limits: Vec<RateLimit>, services: [Option<u64>; 2] },
     /// A setup request the budget hook refused: nothing left for it.
     SetupRefused { request: SetupRequest, reason: String },
     /// A connection ended; its unanswered requests were reported Unknown.
@@ -394,6 +394,8 @@ struct Connection<T> {
     ready_ns: Option<u64>,
     /// The id of the logon request awaiting its answer.
     logon: Option<String>,
+    logon_permit: Option<crate::broker::Permit>,
+    handshake_id: Option<u64>,
     /// Why its logon was refused, if it was.
     refused: Option<String>,
     /// The last ping the venue sent, or the handshake start before the
@@ -417,6 +419,7 @@ pub(crate) struct CommandChannel<T> {
     orders_limit: Option<u64>,
     /// Admits the channel's own setup requests (`SetupRequest`).
     setup_budget: Option<SetupBudget>,
+    handshake_id: Option<u64>,
     /// The sending connection.
     current: Option<Connection<T>>,
     /// A successor between its handshake and its readiness (logon).
@@ -446,6 +449,7 @@ impl<T: Transport> CommandChannel<T> {
             run: run.to_owned(),
             orders_limit: None,
             setup_budget: None,
+            handshake_id: None,
             current: None,
             pending: None,
             draining: Vec::new(),
@@ -469,9 +473,9 @@ impl<T: Transport> CommandChannel<T> {
     }
 
     /// Admit one setup request through the budget hook.
-    fn admit(&mut self, request: SetupRequest) -> std::result::Result<(), NotSent> {
-        let Some(budget) = &self.setup_budget else { return Ok(()) };
-        budget(request).map_err(|reason| {
+    fn admit(&mut self, request: SetupRequest) -> std::result::Result<Option<crate::broker::Permit>, NotSent> {
+        let Some(budget) = &self.setup_budget else { return Ok(None) };
+        budget(request).map(Some).map_err(|reason| {
             self.events.push_back(CommandEvent::SetupRefused { request, reason: reason.clone() });
             NotSent::Budget(reason)
         })
@@ -496,12 +500,9 @@ impl<T: Transport> CommandChannel<T> {
         if let Some(mut earlier) = self.pending.take() {
             earlier.transport.close();
         }
-        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
-        if self.signing.session()
-            && let Err(refused) = self.admit(SetupRequest::SessionLogon)
-        {
-            connection.transport.close();
-            return Err(refused);
+        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, logon_permit: None, handshake_id: self.handshake_id.take(), refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
+        if self.signing.session() {
+            connection.logon_permit = self.admit(SetupRequest::SessionLogon)?;
         }
         match &self.signing {
             Signing::Ed25519 { api_key, signer } => {
@@ -515,6 +516,9 @@ impl<T: Transport> CommandChannel<T> {
                 let id = format!("{}-logon-{}", self.run, self.logons);
                 self.logons += 1;
                 let frame = frame(&id, "session.logon", &params);
+                if let Some(permit) = &connection.logon_permit {
+                    permit.check().map_err(NotSent::Budget)?;
+                }
                 match connection.transport.send_text(&frame) {
                     Ok(_) => {}
                     Err(WriteError::NotTaken(error) | WriteError::MaybeWritten(error)) => {
@@ -732,7 +736,10 @@ impl<T: Transport> CommandChannel<T> {
         let Some(id) = response.get("id").and_then(Value::as_str).map(str::to_owned) else { return };
         if connection.logon.as_deref() == Some(id.as_str()) {
             connection.logon = None;
-            self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, rate_limits: rate_limits.clone() });
+            let permit = connection.logon_permit.take();
+            let services = [connection.handshake_id.take(), permit.as_ref().map(crate::broker::Permit::id)];
+            crate::broker::finish(permit, status == 200, Some(status), None);
+            self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, rate_limits: rate_limits.clone(), services });
             if status != 200 {
                 // A refused logon leaves nothing to send on: `poll` ends it.
                 connection.refused = Some(format!("logon refused: {code:?} {msg}"));
@@ -1091,12 +1098,16 @@ fn io_loop(
                         lock().halted.get_or_insert(reason);
                     }
                 }
-                Ok(()) => {
+                Ok(permit) => {
+                    lock().channel.handshake_id = Some(permit.id());
                     let (sender, receiver) = std::sync::mpsc::channel();
                     let wake = std::sync::Arc::clone(&interrupt);
                     let spawned = std::thread::Builder::new().name("ws-fapi-connect".into()).spawn(move || {
                         crate::model_lifecycle::placement::leave_event_core();
-                        let _ = sender.send(connect_feed(policy));
+                        let result = permit.check().map_err(ConnectError::Transport).and_then(|_| connect_feed(policy));
+                        let throttle = result.as_ref().err().and_then(ConnectError::throttle);
+                        permit.finish(result.is_ok(), throttle.map(|t| t.0), throttle.and_then(|t| t.1));
+                        let _ = sender.send(result);
                         let _ = wake.wake();
                     });
                     match spawned {

@@ -235,18 +235,19 @@ pub struct OnlineEvidence {
 }
 
 impl MarketCandidate {
-    /// The time the candidate's evidence covers (ns): the warmup window's
-    /// receipt span, or the online estimator's exposure since its seed. A
-    /// model built from it forecasts at most this far past its build cut
-    /// (its economic domain T), never by an authorized date.
-    pub fn evidence_span_ns(&self) -> u64 {
-        match &self.evidence {
+    /// Fit coverage and prospective scoring can overlap. Use the longer
+    /// observed interval, never the sum of two overlapping windows.
+    pub fn support_ns(&self) -> u64 {
+        let fitted = match &self.evidence {
             CandidateEvidence::Warmup(warmup) => warmup.window_ns,
             CandidateEvidence::Online(online) => {
                 let seconds = online.exposure_seconds;
                 if seconds.is_finite() && seconds > 0.0 { (seconds * 1e9).min(u64::MAX as f64) as u64 } else { 0 }
             }
-        }
+        };
+        self.prospective.as_ref().filter(|score| score.events > 0
+            && score.exposure_seconds.is_finite() && score.exposure_seconds > 0.0)
+            .map_or(fitted, |score| fitted.max((score.exposure_seconds * 1e9) as u64))
     }
 }
 
@@ -1086,6 +1087,33 @@ impl PublicState {
 
     pub(super) fn incumbent(&self) -> Option<&MarketCandidate> {
         self.incumbent.as_ref().map(|incumbent| &incumbent.candidate)
+    }
+
+    /// Statistical review deadline from the most recent *scored* public
+    /// observation. A fresh WAL/account cut cannot roll the deadline.
+    /// Discounted exposure integrates exp(-k age) over the observed span.
+    pub(super) fn review_until_ns(&self, now_ns: u64) -> Option<u64> {
+        let candidate = self.incumbent()?;
+        let (at, span) = match &self.trainer {
+            Some((seed, _)) => {
+                let stats = &seed.score.filter.stats;
+                if seed.score.failure.is_some() || stats.unsupported_events > 0 ||
+                    !stats.log_likelihood().is_finite() { return None; }
+                let observed = stats.time.filter(|time| time.is_finite() && *time >= 0.0)?;
+                let at = candidate.time_origin_ns.checked_add((observed * 1e9).round() as u64)?;
+                let exposure = seed.score.filter.completed_learning_exposure().unwrap_or(0.0);
+                let span = (candidate.support_ns() as f64 / 1e9).max(exposure);
+                let rate = stats.estimator.as_ref().map_or(0.0, |e| e.forgetting.rate);
+                let effective = if rate > 0.0 { -(-rate * span).exp_m1() / rate } else { span };
+                (at, effective)
+            }
+            // The Poisson reduction has no online trainer. Its own
+            // retained public window supplies the last observed instant.
+            None => (self.runs.iter().filter_map(|run| run.events.back().map(|event| event.receive_ns)).max()?,
+                candidate.support_ns() as f64 / 1e9),
+        };
+        let end = at.min(now_ns).checked_add((span * 1e9) as u64)?;
+        (end > now_ns).then_some(end)
     }
 
     /// The published public layer of the own-service allocation.

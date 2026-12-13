@@ -489,6 +489,7 @@ impl ControlSnapshot {
             || !is_sha256(&self.authorization_sha256)
             || !is_sha256(&self.valuation_cut_sha256)
             || self.valid_until_ns <= self.published_at_ns
+            || self.continuation.operating_end_ns > self.expires_ns
             || self.valid_until_ns > self.expires_ns
         {
             return Err("invalid control snapshot identity or validity".into());
@@ -507,7 +508,7 @@ impl ControlSnapshot {
             return Err("Unknown: Funding evidence belongs to another model, authorization or evidence cut".into());
         }
         if !self.continuation.applies(
-            &self.continuation.market_parameters_sha256, self.expires_ns, self.published_at_ns,
+            &self.continuation.market_parameters_sha256, self.continuation.operating_end_ns, self.published_at_ns,
         ) || self.valid_until_ns > self.continuation.valid_until_ns
         {
             return Err("control snapshot exceeds its local continuation evidence".into());
@@ -536,14 +537,7 @@ impl ControlSnapshot {
     /// Whether half of the time this reference covers has passed since the
     /// cut its values were solved at. The cover ends at `active_valid_until_ns`
     /// (validity and the continuation's validity).
-    /// A solve bounded by half of the window it publishes with and started by
-    /// then installs before this cover ends, so consecutive controls cover
-    /// the operating time without gaps.
-    /// Renewal starts at the midpoint of the covered window: a solve may
-    /// spend at most half of its own validity window
-    /// (`ResourceLimitedWork::budget`), so a renewal begun with half the
-    /// window left completes, on that same contract, before the snapshot
-    /// in force expires. Derived from the solve budget, not a tuning.
+    /// This is a scheduling trigger. Installation must still check H.
     pub fn renewal_due(&self, now_ns: u64) -> bool {
         let covered_ns = self.active_valid_until_ns().saturating_sub(self.published_at_ns);
         now_ns >= self.published_at_ns.saturating_add(covered_ns / 2)

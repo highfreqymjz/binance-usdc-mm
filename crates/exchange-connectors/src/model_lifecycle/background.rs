@@ -12,8 +12,6 @@
 //! - `ingress_backlog`: the event thread ended its last turn with a record
 //!   still queued, or was behind for a share of the last observation
 //!   interval that leaves the unit too little time.
-//! - `observation_backlog`: the observation thread ended its last pass short
-//!   of the records committed when it began.
 //! - `foreground_cpu`: the Trader's other threads occupy the cores the host
 //!   delivers.
 //! - `steal`: the hypervisor withheld CPU (`/proc/stat` steal: exhausted
@@ -46,11 +44,8 @@
 //! Completed runs supply measured CPU needs. Interrupted runs provide
 //! lower bounds and wait for sufficient host capacity before retrying.
 //!
-//! A decision or the event thread never waits for a core the learning
-//! thread holds: that thread runs in the kernel's idle scheduling class, so
-//! any runnable foreground thread preempts it. The rules above cover what
-//! the scheduler cannot see: CPU the host no longer supplies, results that
-//! would arrive after their validity, and memory.
+//! Learning runs at reduced normal priority. Observation lag is telemetry;
+//! the event queue, CPU and memory measurements govern admission.
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
@@ -68,7 +63,6 @@ use super::resource_pressure;
 #[serde(rename_all = "snake_case")]
 pub enum Shortage {
     IngressBacklog,
-    ObservationBacklog,
     ForegroundCpu,
     Steal,
     CpuQuota,
@@ -77,18 +71,17 @@ pub enum Shortage {
     Unobserved,
 }
 
-const CAUSES: usize = 8;
+const CAUSES: usize = 7;
 
 impl Shortage {
     const ALL: [Self; CAUSES] = [
-        Self::IngressBacklog, Self::ObservationBacklog, Self::ForegroundCpu, Self::Steal, Self::CpuQuota, Self::Memory, Self::Deadline,
+        Self::IngressBacklog, Self::ForegroundCpu, Self::Steal, Self::CpuQuota, Self::Memory, Self::Deadline,
         Self::Unobserved,
     ];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::IngressBacklog => "ingress_backlog",
-            Self::ObservationBacklog => "observation_backlog",
             Self::ForegroundCpu => "foreground_cpu",
             Self::Steal => "steal",
             Self::CpuQuota => "cpu_quota",
@@ -105,7 +98,7 @@ impl Shortage {
     /// The host delivered too little CPU to the unit: more of it, not a
     /// different unit, is what a new attempt needs.
     pub(crate) fn is_cpu(self) -> bool {
-        matches!(self, Self::IngressBacklog | Self::ObservationBacklog | Self::ForegroundCpu | Self::Steal | Self::CpuQuota)
+        matches!(self, Self::IngressBacklog | Self::ForegroundCpu | Self::Steal | Self::CpuQuota)
     }
 }
 
@@ -221,9 +214,7 @@ thread_local! {
     /// and the time this thread stood still for the foreground.
     static STOPS: Cell<u64> = const { Cell::new(0) };
     static LAST_STOP: Cell<Option<Shortage>> = const { Cell::new(None) };
-    static THREAD_PAUSED_NS: Cell<u64> = const { Cell::new(0) };
-    /// Of that, the time stood still for the observation thread alone.
-    static THREAD_OBSERVATION_PAUSED_NS: Cell<u64> = const { Cell::new(0) };
+
 }
 
 /// Nanoseconds since this process first measured anything here: the one
@@ -266,13 +257,9 @@ pub(crate) fn event_turn(queued_age_ns: Option<u64>) {
 /// them or has nothing to take until the commit path goes on.
 pub(crate) fn observation_turn(lag_ns: Option<u64>) {
     let lag = lag_ns.map_or(0, |lag| lag.max(1));
-    if OBSERVATION_LAG_NS.swap(lag, SeqCst) != 0 && lag == 0 {
-        wake_learner();
-    }
+    OBSERVATION_LAG_NS.store(lag, SeqCst);
 }
 
-/// A lock and a system call only on the turn that ends a backlog; a learning
-/// thread still standing still for the other backlog parks again.
 fn wake_learner() {
     if let Some(learner) = lock(&LEARNER).as_ref() {
         learner.unpark();
@@ -315,10 +302,6 @@ pub(super) fn observe_interval(behind_before_ns: u64, interval_ns: u64) -> u64 {
     total
 }
 
-/// The learning thread: every unit it runs is background work. It enters
-/// the idle scheduling class, below every other thread of the Trader
-/// (the decision worker and the writers run at nice 19 in the normal
-/// class), and registers for the per-thread CPU reading.
 pub(crate) fn enter_learning_thread() {
     BACKGROUND_THREAD.with(|flag| flag.set(true));
     super::placement::leave_event_core();
@@ -327,17 +310,7 @@ pub(crate) fn enter_learning_thread() {
         earlier.unpark();
     }
     #[cfg(target_os = "linux")]
-    {
-        // SAFETY: both calls act on the calling thread with plain values.
-        let idle = unsafe {
-            let parameters: libc::sched_param = std::mem::zeroed();
-            libc::sched_setscheduler(0, libc::SCHED_IDLE, &parameters) == 0
-        };
-        IDLE_CLASS.store(if idle { 2 } else { 1 }, SeqCst);
-        if !idle {
-            super::lower_priority();
-        }
-    }
+    super::lower_priority();
     resource_pressure::register_learning_thread();
 }
 
@@ -354,43 +327,15 @@ fn registered_learner() -> bool {
     lock(&LEARNER).as_ref().is_some_and(|learner| learner.id() == std::thread::current().id())
 }
 
-/// Whether the learning thread entered the idle scheduling class: 0 not
-/// attempted (off Linux, or no learning thread yet), 1 refused, 2 entered.
-static IDLE_CLASS: AtomicU64 = AtomicU64::new(0);
-
-/// Called inside background work wherever it can stand still: where a
-/// solver asks for a buffer and between the objective evaluations of a fit.
-/// On the learning thread it stands still while the event thread or the
-/// observation thread has a backlog, until its host is gone; the caller
-/// reads its own deadline again when this returns. Any other thread passes
-/// straight on.
+/// A bounded yield lets a running solver return to its deadline check.
 pub(crate) fn yield_to_foreground() {
-    if !BACKGROUND_THREAD.with(Cell::get) || (backlog_age_ns().is_none() && observation_lag_ns().is_none()) {
-        return;
+    if BACKGROUND_THREAD.with(Cell::get) && backlog_age_ns().is_some() && registered_learner() {
+        let started = Instant::now();
+        PAUSES.fetch_add(1, SeqCst);
+        std::thread::park_timeout(std::time::Duration::from_millis(1));
+        PAUSED_NS.fetch_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX), SeqCst);
     }
-    let started = Instant::now();
-    let mut observation_only_ns = 0u64;
-    PAUSES.fetch_add(1, SeqCst);
-    loop {
-        let ingress = backlog_age_ns().is_some();
-        if (!ingress && observation_lag_ns().is_none()) || !registered_learner() {
-            break;
-        }
-        let parked = Instant::now();
-        // `event_turn` and `observation_turn` unpark when a backlog ends;
-        // a token set between this check and the park returns at once.
-        std::thread::park();
-        if !ingress {
-            observation_only_ns = observation_only_ns
-                .saturating_add(u64::try_from(parked.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        }
-    }
-    let paused = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    PAUSED_NS.fetch_add(paused, SeqCst);
-    THREAD_PAUSED_NS.with(|total| total.set(total.get().saturating_add(paused)));
-    THREAD_OBSERVATION_PAUSED_NS.with(|total| total.set(total.get().saturating_add(observation_only_ns.min(paused))));
 }
-
 
 /// The rate (millionths of a core) one background thread can obtain now,
 /// with the measurements it came from; `None` when the host is not measured.
@@ -443,9 +388,6 @@ pub(crate) fn shortage(need: Option<Need>) -> Option<Shortage> {
     }
     if backlog_age_ns().is_some() {
         return Some(Shortage::IngressBacklog);
-    }
-    if observation_lag_ns().is_some() {
-        return Some(Shortage::ObservationBacklog);
     }
     rate_shortage(&background_rate()?, need)
 }
@@ -664,7 +606,6 @@ impl Drop for Unit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Causes {
     pub ingress_backlog: u64,
-    pub observation_backlog: u64,
     pub foreground_cpu: u64,
     pub steal: u64,
     pub cpu_quota: u64,
@@ -678,7 +619,6 @@ impl Causes {
         let count = |cause: Shortage| counters[cause as usize].load(SeqCst);
         Self {
             ingress_backlog: count(Shortage::IngressBacklog),
-            observation_backlog: count(Shortage::ObservationBacklog),
             foreground_cpu: count(Shortage::ForegroundCpu),
             steal: count(Shortage::Steal),
             cpu_quota: count(Shortage::CpuQuota),
@@ -774,9 +714,6 @@ pub struct BackgroundStatus {
     pub background_rate_cores: Option<f64>,
     /// CPU time the learning thread has consumed since it started.
     pub background_cpu_ns: Option<u64>,
-    /// Whether the learning thread entered the idle scheduling class;
-    /// `None` where that was not attempted.
-    pub idle_scheduling_class: Option<bool>,
     pub memory_headroom_bytes: Option<u64>,
     pub memory_pressured: bool,
     pub cgroup_cpu_throttled: bool,
@@ -858,10 +795,6 @@ pub(crate) fn status() -> BackgroundStatus {
         ingress_behind_share: cpu.map(|_| cores(BEHIND_PPM.load(SeqCst))),
         background_rate_cores: rate.as_ref().map(|rate| cores(rate.obtainable)),
         background_cpu_ns: resource_pressure::learning_thread_cpu_ns(),
-        idle_scheduling_class: match IDLE_CLASS.load(SeqCst) {
-            0 => None,
-            entered => Some(entered == 2),
-        },
         memory_headroom_bytes: host.memory_headroom_bytes,
         memory_pressured: host.memory_pressured,
         cgroup_cpu_throttled: host.cpu_throttled,

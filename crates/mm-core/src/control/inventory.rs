@@ -60,6 +60,7 @@ pub trait SolverWork {
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> { self.reserve(additional_bytes) }
     /// Wall time left before the deadline, when the budget has one.
     fn time_left(&self) -> Option<std::time::Duration> { None }
+    fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
     /// The refusals this budget has given.
     fn refusals(&self) -> Refusals;
     /// Record a refusal given outside the budget's own admissions (an
@@ -181,14 +182,10 @@ pub struct ResourceLimitedWork {
 }
 
 impl ResourceLimitedWork {
-    /// Wall time a background solve may spend on a result that is used from
-    /// its installation until `until_ns`, both counted from the cut at
-    /// `from_ns`: half of that window, so the published result stays usable
-    /// at least as long as it took. The one budget of the continuation and
-    /// reference solves and of the admission that decides whether to start
-    /// them.
+    /// Absolute applicability deadline. Candidate search accounts for its
+    /// measured cost and installation rechecks the actual cut.
     pub fn budget(from_ns: u64, until_ns: u64) -> std::time::Duration {
-        std::time::Duration::from_nanos(until_ns.saturating_sub(from_ns) / 2)
+        std::time::Duration::from_nanos(until_ns.saturating_sub(from_ns))
     }
 
     pub fn new(maximum: usize, check: fn(usize) -> Result<()>, started: std::time::Instant, duration: std::time::Duration) -> Result<Self> {
@@ -266,6 +263,7 @@ impl ResourceLimitedWork {
 }
 
 impl SolverWork for ResourceLimitedWork {
+    fn elapsed(&self) -> std::time::Duration { self.started.elapsed() }
     fn time_left(&self) -> Option<std::time::Duration> {
         Some(self.deadline.saturating_duration_since(std::time::Instant::now()))
     }

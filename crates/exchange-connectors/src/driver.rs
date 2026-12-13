@@ -7,7 +7,7 @@ use crate::{
     session::Session,
 };
 use mm_core::{
-    engine::{Engine, Work},
+    engine::{Engine, Event, Work},
     fencing::{Authority, ClockSample},
     handoff::MonotonicClock,
     request_budget::TimeRange,
@@ -73,7 +73,6 @@ impl MonotonicClock for Clock {
 }
 pub struct Driver {
     bootstrap_proof: Option<crate::bootstrap::Proof>,
-    bootstrapped: bool,
     recovery: Option<crate::auto_recovery::Recovery>,
     /// The light refresh in progress (`recovery.light`).
     refresh: Option<crate::auto_recovery::Refresh>,
@@ -143,7 +142,7 @@ pub struct Driver {
     /// The counts the command connection's own answers reported (its
     /// `session.logon`), booked on the next turn that has its accounting
     /// time, as every command answer is (`execution::record_usage`).
-    session_counters: Vec<std::collections::BTreeMap<String, u64>>,
+    session_counters: Vec<([Option<u64>; 2], std::collections::BTreeMap<String, u64>)>,
     /// Why there is no ordinary command connection (its key or its start
     /// failed): ordinary commands are not admitted, protection runs as ever.
     command_unavailable: Option<String>,
@@ -325,7 +324,6 @@ impl Driver {
         config.recovery.validate()?;
         Ok(Self {
             bootstrap_proof: None,
-            bootstrapped: false,
             recovery: None,
             refresh: None,
             full_required: true,
@@ -393,12 +391,21 @@ impl Driver {
         use crate::network::command::{CommandWrite, WsMethod};
         let mut stepped = false;
         // The session answers' counts, by the path every answer takes.
-        for counters in std::mem::take(&mut self.session_counters) {
-            let response = crate::rest::Response {
-                complete: true, status: 200, body: Vec::new(), retry_after_seconds: None, counters, derived: None,
-            };
-            crate::execution::record_usage(engine, &response, time, Some("ws/session".into()))?;
-            stepped = true;
+        for (services, counters) in std::mem::take(&mut self.session_counters) {
+            let used: std::collections::BTreeMap<_, _> = counters.into_iter()
+                .filter(|(name, _)| engine.state().requests.budget.limits.contains_key(name)).collect();
+            // The same inclusive session counter can cover both setup
+            // requests. Reconcile by exact durable id, never by a pseudo-id.
+            for id in services.into_iter().flatten() {
+                let request = format!("service/{id}");
+                let Some(reservation) = engine.state().requests.budget.reservations.get(&request) else { continue };
+                let range = TimeRange { lower_ms: reservation.interval.lower_ms, upper_ms: time.upper_ms };
+                if range.upper_ms < range.lower_ms || range.upper_ms - range.lower_ms > mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS {
+                    continue;
+                }
+                engine.apply(Event::RequestObserved { time: range, used: used.clone(), request: Some(request) })?;
+                stepped = true;
+            }
         }
         // Answers first.
         let mut index = 0;
@@ -566,9 +573,9 @@ impl Driver {
                     Reason::CommandAuthRevoked
                 }
                 CommandEvent::SetupRefused { .. } => Reason::CommandSetupRefused,
-                CommandEvent::SessionAnswered { rate_limits, .. } => {
+                CommandEvent::SessionAnswered { rate_limits, services, .. } => {
                     match crate::command_link::counters_of(rate_limits) {
-                        Ok(counters) => self.session_counters.push(counters),
+                        Ok(counters) => self.session_counters.push((*services, counters)),
                         Err(reason) => self.runlog.emit(Event::new(Category::Connection, Reason::CommandSessionAnswered)
                             .detail(&format!("unreadable rateLimits: {reason}"))),
                     }
@@ -646,10 +653,11 @@ impl Driver {
         engine: &mut Engine,
         kind: mm_core::service::Kind,
     ) -> Result<crate::broker::Ticket> {
-        if !self.bootstrapped {
+        if self.bootstrap_proof.is_none() {
             return Err("request budget bootstrap not complete".into());
         }
-        if !self.initial_clock_verified && kind != mm_core::service::Kind::PublicRead {
+        if !self.initial_clock_verified && !matches!(kind, Kind::PublicRead | Kind::WsConnect |
+            Kind::WsMessage | Kind::WsCommandHandshake | Kind::QueryWeighted { weight: 1 }) {
             return Err("initial server clock authority unavailable".into());
         }
         let io = RecoveryTransport {
@@ -676,11 +684,12 @@ impl Driver {
             .bootstrap_proof
             .as_ref()
             .ok_or("bootstrap proof absent")?;
-        engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-            time,
-            exclusive_since_ms: proof.exclusive_since_ms,
-            proof_hash: mm_core::joint::controller::fingerprint(proof)?,
-        })?;
+        if engine.state().requests.budget.needs_exclusive_windows(time, proof.exclusive_since_ms)? {
+            engine.apply(Event::RequestExclusiveWindows {
+                time, exclusive_since_ms: proof.exclusive_since_ms,
+                proof_hash: mm_core::joint::controller::fingerprint(proof)?,
+            })?;
+        }
         let now = self.clock.now_ns()?;
         let sample = self.clock.fencing_sample()?;
         let _guard = self.authority.guard(
@@ -706,6 +715,9 @@ impl Driver {
                 accounting_time: time,
             },
         ))?;
+        // The broker ticket authorizes a socket operation. Persist its
+        // service attempt before making that ticket visible to any worker.
+        engine.commit_pending()?;
         let remaining = now
             .checked_sub(self.clock.base_ns)
             .ok_or("clock regression")?;
@@ -787,7 +799,7 @@ impl Driver {
                     engine,
                     now,
                     wall_ms,
-                    |engine| self.admit_stream(engine, mm_core::service::Kind::PublicRead),
+                    |engine| self.admit_stream(engine, Kind::QueryWeighted { weight: 1 }),
                     move || {
                         let request_started_ns = request_clock.now_ns()?;
                         let (response, sent_ms, received_ms) =
@@ -895,7 +907,6 @@ impl Driver {
     pub fn reset_clock_epoch(&mut self, engine: &mut Engine) -> Result<()> {
         self.reset_recovery(engine)?;
         self.initial_clock_verified = false;
-        self.bootstrapped = false;
         self.bootstrap_proof = None;
         Ok(())
     }
@@ -1248,8 +1259,65 @@ impl Driver {
     pub fn mutation_inflight(&self) -> bool {
         self.dispatch.is_some() || self.protection.write_pending()
     }
-    pub fn bootstrapped(&self) -> bool {
-        self.bootstrapped && self.initial_clock_verified
+    /// Read-only diagnostics for the same possible windows as admission.
+    /// A reset estimate is a server timestamp, never a grant of credit.
+    pub(crate) fn request_waits(&self, state: &mm_core::engine::State) -> Result<Vec<serde_json::Value>> {
+        let budget = &state.requests.budget;
+        let policy = mm_core::input::AccountingTimePolicy {
+            uncertainty_ms: crate::clock_check::uncertainty_ms(state),
+            admission_ms: self.config.maximum_admission_ms,
+            timeout_ms: u64::try_from(self.client.timeout().as_millis()).map_err(|_| "timeout overflow")?,
+        };
+        let time = policy.range(crate::rest::system_wall_ms()?)?;
+        let mut waits = Vec::new();
+        if time.lower_ms < budget.blocked_until_ms {
+            waits.push(serde_json::json!({"pool": "venue", "reason": "429/418 cooldown",
+                "until_server_ms": budget.blocked_until_ms, "remaining_ms": budget.blocked_until_ms - time.lower_ms}));
+        }
+        for (pool, limit) in &budget.limits {
+            let windows = budget.usage.get(pool);
+            for start in budget.window_starts(pool, time)? {
+                let usage = windows.and_then(|windows| windows.get(&start));
+                let used = usage.map(|usage| usage.upper_bound()).transpose()?;
+                let reserve = budget.protected.get(pool).copied().unwrap_or(0);
+                let blocked: Vec<_> = state.requests.command_costs.iter().filter_map(|(name, costs)| {
+                    let cost = *costs.get(pool)?;
+                    let protected = if matches!(name.as_str(), "place" | "amend") { reserve } else { 0 };
+                    used.is_none_or(|n| n.saturating_add(cost).saturating_add(protected) > limit.capacity)
+                        .then_some(name)
+                }).collect();
+                if blocked.is_empty() { continue; }
+                let reset = start.saturating_add(limit.window_ms);
+                waits.push(serde_json::json!({
+                    "pool": pool, "operations": blocked, "window_start_ms": start,
+                    "reason": if used.is_some() { "insufficient capacity" } else { "missing counter evidence" },
+                    "used": used, "protected": reserve, "capacity": limit.capacity,
+                    "until_server_ms": reset, "remaining_ms": reset.saturating_sub(time.lower_ms),
+                }));
+            }
+            if let Some(rule) = budget.token_buckets.get(pool) {
+                let token = budget.token_states.get(pool);
+                let from = token.map_or(time.upper_ms, |t| t.updated_ms);
+                let credit = token.map_or(0, |t| t.credit_units).saturating_add(
+                    u128::from(time.lower_ms.saturating_sub(from)) * u128::from(rule.refill_tokens));
+                for (name, costs) in &state.requests.command_costs {
+                    let Some(cost) = costs.get(pool) else { continue };
+                    let needed = u128::from(*cost) * u128::from(rule.refill_period_ms);
+                    if credit >= needed { continue; }
+                    let refill = (needed - credit).div_ceil(u128::from(rule.refill_tokens));
+                    let reset = from.max(time.lower_ms).saturating_add(u64::try_from(refill).unwrap_or(u64::MAX));
+                    waits.push(serde_json::json!({"pool":pool, "operation":name, "reason":"token refill",
+                        "until_server_ms":reset, "remaining_ms":reset.saturating_sub(time.lower_ms)}));
+                }
+            }
+        }
+        Ok(waits)
+    }
+    pub fn public_ready(&self) -> bool {
+        self.bootstrap_proof.is_some()
+    }
+    pub fn private_ready(&self) -> bool {
+        self.public_ready() && self.initial_clock_verified
     }
     pub fn quiescent(&self) -> bool {
         self.dispatch.is_none() && !self.protection.write_pending()
@@ -1488,7 +1556,7 @@ impl Driver {
             session,
             Instant::now(),
             timestamp,
-            self.bootstrapped && !mutation_inflight,
+            self.public_ready() && !mutation_inflight,
         )?;
         let now = self.clock.now_ns()?;
         for id in engine.state().expired_attempts(now) {
@@ -1534,36 +1602,10 @@ impl Driver {
         let time = accounting_policy.range(timestamp)?;
         if self.bootstrap_proof.is_none() {
             let proof = crate::bootstrap::prepare(
-                engine, &self.config.bootstrap, time, accounting_policy.timeout_ms,
+                engine, &self.config.bootstrap, time,
             )?;
             crate::bootstrap::commit(engine, &proof)?;
             self.bootstrap_proof = Some(proof);
-        }
-        if !crate::bootstrap::ready(
-            self.bootstrap_proof.as_ref().ok_or("bootstrap missing")?,
-            time,
-        ) {
-            return Ok(crate::session::Step::NeedsEvidence(
-                mm_core::engine::Work::WaitUntil {
-                    at_ns: self
-                        .clock
-                        .now_ns()?
-                        .checked_add(100_000_000)
-                        .ok_or("clock overflow")?,
-                },
-            ));
-        }
-        self.bootstrapped = true;
-        if !self.initial_clock_verified {
-            return Ok(crate::session::Step::NeedsEvidence(
-                mm_core::engine::Work::WaitUntil {
-                    at_ns: self
-                        .clock
-                        .now_ns()?
-                        .checked_add(100_000_000)
-                        .ok_or("clock overflow")?,
-                },
-            ));
         }
         let proof = self
             .bootstrap_proof
@@ -1584,6 +1626,17 @@ impl Driver {
                 exclusive_since_ms: proof.exclusive_since_ms,
                 proof_hash: mm_core::joint::controller::fingerprint(proof)?,
             })?;
+        }
+        if !self.initial_clock_verified {
+            return Ok(crate::session::Step::NeedsEvidence(
+                mm_core::engine::Work::WaitUntil {
+                    at_ns: self
+                        .clock
+                        .now_ns()?
+                        .checked_add(100_000_000)
+                        .ok_or("clock overflow")?,
+                },
+            ));
         }
         if time.lower_ms < engine.state().requests.budget.blocked_until_ms
             && !self.protection.write_pending()
