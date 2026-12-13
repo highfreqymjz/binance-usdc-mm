@@ -321,6 +321,27 @@ pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
     }
 }
 
+/// Measured host/cgroup headroom, without the solvers' reservations.
+/// Unavailable when the sample has expired or reports memory pressure.
+/// Foreground evidence admission reads this: a solver's reservation is a
+/// running sum of estimated temporary buffers (`check_solver_memory`),
+/// released only when the whole solve returns, and the foreground does not
+/// yield to learning or solving (OPERATIONS §连续做市运行与放行). Charged
+/// against ingress it shrank the evidence queues to nothing during a long
+/// solve with 1.3 GB available and no memory pressure, and the Trader
+/// stopped on a private record it could not queue (Tokyo, 2026-12-13).
+pub(crate) fn measured_memory_headroom() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let host = host();
+        host.memory_headroom_bytes.filter(|_| !host.stale && !host.memory_pressured)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// The one-event time share of the queue filter: the 5 ms SLO less the
 /// measured P99 of the rest of an event's application; the SLO itself, the
 /// design's bound, while that P99 is not measured yet. None when the rest

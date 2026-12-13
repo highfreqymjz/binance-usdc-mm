@@ -482,10 +482,11 @@ pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
 /// service takes it. The public and private streams hold separate shares,
 /// so a public burst never takes the private stream's memory: each may hold
 /// half of the memory the queues may use, read at every admission — the
-/// live measured unreserved headroom on Linux
-/// (`resource_pressure::unreserved_memory_headroom`, solver reservations
-/// deducted; the queues' own bytes are already outside it and are added
-/// back) or else the physical memory. A record over its share is refused (an
+/// live measured headroom on Linux
+/// (`resource_pressure::measured_memory_headroom`: solver reservations are
+/// not deducted, the foreground does not yield to solving; the queues' own
+/// bytes are already outside it and are added back) or else the physical
+/// memory. A record over its share is refused (an
 /// identified gap: public resubscribes, private stops), never blocks a
 /// stream. Backlog bytes are the measure of arrival rate against service
 /// capacity: a consumer keeping up holds few.
@@ -499,7 +500,7 @@ impl IngressBytes {
     }
     fn share(&self) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
-        match crate::model_lifecycle::resource_pressure::unreserved_memory_headroom() {
+        match crate::model_lifecycle::resource_pressure::measured_memory_headroom() {
             Some(headroom) => headroom
                 .saturating_add(self.used[0].load(Relaxed))
                 .saturating_add(self.used[1].load(Relaxed)) / 2,
