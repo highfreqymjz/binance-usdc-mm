@@ -17,12 +17,12 @@ fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCo
 /// Each channel's marked count measure is Poisson on the shared left-limit
 /// support. The next memory receives all excitations at the covered endpoint.
 #[derive(Debug, Clone)]
-struct Forecast {
+struct Forecast<'a> {
     means: Vec<f64>,
-    support_masses: Vec<f64>,
+    support_masses: &'a [f64],
 }
 
-impl Forecast {
+impl Forecast<'_> {
     fn log_empty_probability(&self) -> f64 {
         -self.means.iter().sum::<f64>()
     }
@@ -41,7 +41,7 @@ impl Forecast {
             }
             let mark = Mark { quantity, offset };
             let log_rate = mean.ln()
-                + context.supported_log_probability(law, channel, &mark, &self.support_masses)?;
+                + context.supported_log_probability(law, channel, &mark, self.support_masses)?;
             if !log_rate.is_finite() {
                 return Err("observed batch mark lies outside its left-limit support".into());
             }
@@ -60,11 +60,18 @@ impl Forecast {
 }
 
 impl Memory {
+    /// Advances the memory in place: on an error it is left partly
+    /// advanced, and the caller (`nll`, the only one) discards it with the
+    /// likelihood. `support_masses` is `context.support_masses(law)`, the
+    /// same for every batch of one likelihood. Cloning the memory and
+    /// recomputing the masses for each batch took about a third of the
+    /// public fit's time in allocation (Tokyo perf, 2026-12-13).
     fn observe_batch_counts(
         &mut self,
         law: &Parameters,
         features: &[f64],
         context: &MarkContext,
+        support_masses: &[f64],
         start: f64,
         end: f64,
         counts: &MarkCounts,
@@ -80,13 +87,10 @@ impl Memory {
         }) {
             return Err("batch cancellation requires a joint finite-book mark law".into());
         }
-        // Score using the common pre-batch features and support. Keep the
-        // projected endpoint private until all marks have been validated.
-        let mut next = self.clone();
+        // Score using the common pre-batch features and support.
         let mut means = law.baseline(features)?;
-        next.compensate_and_advance(law, end, &mut means)?;
-        let support_masses = context.support_masses(law)?;
-        for (mean, mass) in means.iter_mut().zip(&support_masses) {
+        self.compensate_and_advance(law, end, &mut means)?;
+        for (mean, mass) in means.iter_mut().zip(support_masses) {
             if *mass == 0.0 {
                 *mean = 0.0;
             }
@@ -100,9 +104,8 @@ impl Memory {
         let likelihood = forecast.log_probability(law, context, counts)?;
         for (&(channel, quantity, _), &count) in counts {
             let gain = law.channels[channel].excitation_strength(quantity)? * count as f64;
-            next.add_excitation(law, channel, gain)?;
+            self.add_excitation(law, channel, gain)?;
         }
-        *self = next;
         Ok(likelihood)
     }
 }
@@ -165,11 +168,12 @@ pub(in crate::joint) fn nll(
         memory.excite(law, event.channel, &event.mark)?;
     }
     let context = MarkContext { bounds: vec![None; law.channels.len()] };
+    let support_masses = context.support_masses(law)?;
     let mut features = initial_features;
     let mut nll = 0.0;
     for batch in batches {
         let ll = memory.observe_batch_counts(
-            law, features, &context, batch.start, batch.end, &batch.counts,
+            law, features, &context, &support_masses, batch.start, batch.end, &batch.counts,
         )?;
         nll -= ll;
         if let Some(next) = batch.features_after.as_deref() {
