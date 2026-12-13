@@ -501,6 +501,10 @@ pub(crate) fn uniformize_grid_with(
         reserve_solver_items::<RewardMoments>(work, terminal.len())?;
         let ends = terminal.iter().copied().flatten().collect::<Vec<_>>();
         let (grid, probability) = uniformize_certified(rows, &ends, times, tolerance, inherited, indicator, work)?;
+        // The compact solver admits dense RewardMoments. Conversion to
+        // the published optional layout allocates different buffers even
+        // when every row is certified. Admit them as on the sparse path.
+        reserve_solver_items::<Option<RewardMoments>>(work, rows.len().saturating_mul(times.len()))?;
         let grid = grid.into_iter().map(|(values, error)| (values.into_iter().map(Some).collect(), error)).collect();
         return Ok((grid, probability.map(|r| r.into_iter().map(Some).collect())));
     }

@@ -12,6 +12,8 @@
 Description=Execution %i (Live, continuous)
 Wants=network-online.target time-sync.target
 After=network-online.target time-sync.target
+# Also request independent protection if the operator session disappears.
+OnFailure=mm-watchdog@%i.service
 StartLimitIntervalSec=1800
 StartLimitBurst=5
 

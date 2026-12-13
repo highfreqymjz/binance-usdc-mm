@@ -29,6 +29,12 @@ root=${MM_STATE_ROOT:-/var/lib/mm}
 bin=${MM_BIN:-/opt/mm/current/bin/exchange-connectors}
 dir=$root/$instance
 config=$dir/config.json
+# Never let a failed launch reuse the receipt of an earlier invocation.
+receipt=$dir/report.invocation
+if [[ -e $receipt ]]; then
+  rm -f -- "$receipt"
+  sync -f -- "$dir"
+fi
 
 if [[ ! -f $config ]]; then
   echo "mm-real-run: $config is missing" >&2
@@ -38,7 +44,7 @@ if [[ -e $dir/compliance_halt.json ]]; then
   echo "mm-real-run: compliance halt is present; not starting" >&2
   exit 3
 fi
-if [[ -e $dir/emergency/core.wal ]]; then
+if [[ -e $dir/emergency/core.wal || -e $dir/handback.pending ]]; then
   echo "mm-real-run: the watchdog has taken over ($dir/emergency/core.wal); not starting" >&2
   exit 3
 fi
@@ -132,8 +138,6 @@ if [[ -n $invocation && ! $invocation =~ ^[0-9a-f]{32}$ ]]; then
   echo "mm-real-run: invalid systemd invocation ID" >&2
   exit 78
 fi
-receipt=$dir/report.invocation
-rm -f -- "$receipt"
 set +e
 "$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
   real --config "$config" --approved-config-sha256 "$approved_config_sha" ${args[@]+"${args[@]}"} >"$report.new"
@@ -143,8 +147,11 @@ if [[ -s $report.new ]]; then
   cat "$report.new"
   mv -f -- "$report.new" "$report"
   if [[ $rc == 0 && -n $invocation && ! -e $dir/compliance_halt.json ]]; then
+    sync -f -- "$dir"
     printf '%s\n' "$invocation" >"$receipt.new"
+    sync -- "$receipt.new"
     mv -f -- "$receipt.new" "$receipt"
+    sync -f -- "$dir"
   fi
 else
   rm -f -- "$report.new"

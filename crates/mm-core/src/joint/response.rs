@@ -762,13 +762,16 @@ impl PriceResponse {
     ///   (`ResponseOperator::horizon_rounding`): a difference below it is
     ///   not evidence of a numerical error, even when se(Ψ) is zero (every
     ///   observed jump of a channel equal).
-    /// Unknown while a channel's mean jump has no standard error (at most
-    /// one effective event).
+    /// Unknown while a contributing channel's mean jump has no standard
+    /// error. If every a_ijk is exactly zero, d_i drops out of cᵀΦ for
+    /// every memory and horizon. This does not waive the observed jump
+    /// or joint-mark requirements on a trade itself.
     pub fn numerical_check(&self, law: &Parameters, memory_h: &[Vec<f64>]) -> Result<()> {
         let operator = self.operator(law)?;
         let error = operator.decayed(&operator.horizon_error, memory_h, &law.beta, 0.0)?;
         let mut variance = 0.0;
         for (impact, row) in self.impacts.iter().zip(&operator.channel_rows) {
+            let Some(row) = row else { continue };
             let standard_error = impact.jump_standard_error().ok_or(
                 "Unknown: a mean price jump has no standard error (at most one effective event)")?;
             let response = operator.decayed(row, memory_h, &law.beta, 0.0)?;
@@ -837,7 +840,9 @@ pub struct ResponseOperator {
     horizon_rounding: Vec<f64>,
     /// a_iᵀΦ(L) for each event channel i, a_i = A_i flattened: the response
     /// of a unit price jump of channel i, by memory coordinate.
-    channel_rows: Vec<Vec<f64>>,
+    /// None only for a structurally zero excitation row, never for
+    /// numerical cancellation, underflow, or a zero current memory.
+    channel_rows: Vec<Option<Vec<f64>>>,
 }
 
 /// e^{Dv} and Φ(v) = ∫₀ᵛ e^{Ds}ds at v = step·2^m, m = 0..=doublings, with
@@ -996,11 +1001,14 @@ impl ResponseOperator {
             .map(|(coarse, fine)| gamma * (coarse + fine)).collect();
         let channel_rows = (0..channels).map(|i| {
             let flat: Vec<f64> = law.excitation[i].iter().flatten().copied().collect();
+            if flat.iter().all(|&value| value == 0.0) {
+                return None;
+            }
             let mut row = vec![0.0; n];
             row_times(&flat, horizon, n, &mut row);
-            row
+            Some(row)
         }).collect::<Vec<_>>();
-        if horizon_error.iter().chain(&horizon_rounding).chain(channel_rows.iter().flatten()).any(|value| !value.is_finite()) {
+        if horizon_error.iter().chain(&horizon_rounding).chain(channel_rows.iter().flatten().flatten()).any(|value| !value.is_finite()) {
             return Err("conditional price response overflow".into());
         }
         let nodes = dyadic_nodes.into_iter().map(|(propagator, integral)| {

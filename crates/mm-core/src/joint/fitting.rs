@@ -108,7 +108,7 @@ pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
     let mut tail_n = 0.0;
     let tail_start = *edges.last().ok_or("no mark edges")?;
     for q in quantities {
-        let i = edges.iter().take_while(|e| **e <= *q).count();
+        let i = edges.partition_point(|e| *e <= *q);
         counts[i] += 1.0;
         if *q >= tail_start {
             tail_excess += (q - tail_start) as f64;
@@ -357,16 +357,19 @@ fn fit_hawkes_observations(
     let parts: Vec<_> = request.windows.iter().enumerate().map(|(index, window)| {
         let events = exact_events(&window.events);
         let changes = window.changes(window.start, window.end);
-        let batches = batch_endpoints.map(|rows| {
-            super::hawkes::batch::prepare(window.start, &events, &rows[index], changes.clone())
-        }).transpose()?;
+        let (changes, batches) = match batch_endpoints {
+            Some(rows) => (Vec::new(), Some(super::hawkes::batch::prepare(
+                window.start, &events, &rows[index], changes,
+            )?)),
+            None => (changes, None),
+        };
         let origin_event_count = events.partition_point(|event| event.time == window.start);
         Ok(Part {
             window,
             warmup: exact_events(&window.warmup),
             events,
             initial_features: window.features_at(window.start),
-            changes: if batches.is_none() { changes } else { Vec::new() },
+            changes,
             batches,
             origin_event_count,
         })

@@ -180,6 +180,7 @@ impl<W: Write> Write for HashedBody<W> {
 }
 
 fn serialize_body<W: Write>(state: &State, sink: W, limit: u64) -> Result<HashedBody<W>> {
+    crate::finite::check(state)?;
     let mut body = HashedBody { sink, hash: Sha256::new(), size: 0, limit };
     let mut buffered = BufWriter::with_capacity(1 << 16, &mut body);
     serde_json::to_writer(&mut buffered, state).map_err(err)?;

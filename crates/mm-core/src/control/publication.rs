@@ -19,6 +19,7 @@
 //!
 //! One fixed reference per release. Optimize live actions only at the cut.
 
+use std::sync::Arc;
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
@@ -145,7 +146,7 @@ pub(crate) struct PublishedPiece {
 /// reference, and the values every decision reads.
 #[derive(Clone, Debug)]
 pub(crate) struct PublishedValue {
-    pub representatives: Representatives,
+    pub representatives: Arc<Representatives>,
     /// Policy bands ascending in time, each with its rows.
     pub bands: Vec<Band>,
     /// Descending in time: the first piece ends at the bridge.
@@ -200,12 +201,22 @@ pub(crate) struct ValueRead {
 }
 
 impl PublishedValue {
-    /// The published table: what decisions read and the WAL records.
-    pub(crate) fn table(
-        &self, tick_atoms: i64,
+    /// Transfer the selected solution to the table the WAL and live
+    /// decisions consume. The caller reads coverage first. The physical
+    /// graph and stage measurements stay available for accounting.
+    pub(crate) fn take_table(
+        &mut self, tick_atoms: i64,
         condition_partition: &super::condition::ConditionPartition,
         command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
+        work: &mut dyn SolverWork,
     ) -> Result<ReleasedTable> {
+        let reference_count = self.bands.first().map_or(0, |band| band.policy.decisions.len());
+        reserve_solver_items::<(super::reference::DecisionKey, Vec<super::reference::RelativeCommand>)>(work, reference_count)?;
+        reserve_solver_items::<(ModelState, usize)>(work, self.representatives.len())?;
+        reserve_solver_items::<ReleasedPiece>(work, self.pieces.len())?;
+        for piece in &self.pieces {
+            reserve_solver_items::<ReleasedNode>(work, piece.values.nodes.len())?;
+        }
         let rows: Vec<ModelState> = self.representatives.nodes.iter().map(|node| node.state).collect();
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
@@ -216,27 +227,33 @@ impl PublishedValue {
             disposal_reward: self.disposal_reward,
             condition_partition: condition_partition.clone(),
             command_phases,
-            reference: self.bands.first()
-                .map(|band| band.policy.decisions.iter().map(|(key, plan)| (*key, plan.clone())).collect())
+            reference: self.bands.first_mut()
+                .map(|band| std::mem::take(&mut band.policy.decisions).into_iter().collect())
                 .unwrap_or_default(),
             rows,
             rows_by_state,
-            exposure_ended: self.exposure_ended.clone(),
-            pieces: self.pieces.iter().map(|piece| ReleasedPiece {
-                start_ns: piece.start_ns,
-                end_ns: piece.end_ns,
-                available: piece.values.available.clone(),
-                moments: piece.moments.clone(),
-                nodes: piece.values.nodes.iter().map(|node| ReleasedNode {
-                    seconds: node.seconds,
-                    values: node.values.iter().zip(&piece.values.available)
-                        .map(|(value, available)| if *available { *value } else { 0.0 }).collect(),
-                    span_error: node.span_error,
-                }).collect(),
-                interpolation_error: piece.interpolation_error,
-                enclosure: piece.enclosure,
-                reward: piece.reward,
-                solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
+            exposure_ended: self.exposure_ended.take(),
+            pieces: std::mem::take(&mut self.pieces).into_iter().map(|piece| {
+                let PieceValues { available, nodes } = piece.values;
+                let nodes = nodes.into_iter().map(|mut node| {
+                    // Preserve the canonical wire representation of an
+                    // unavailable row. Its mask still forbids a finite read.
+                    for (value, &present) in node.values.iter_mut().zip(&available) {
+                        if !present { *value = 0.0; }
+                    }
+                    ReleasedNode { seconds: node.seconds, values: node.values, span_error: node.span_error }
+                }).collect();
+                ReleasedPiece {
+                    start_ns: piece.start_ns,
+                    end_ns: piece.end_ns,
+                    available,
+                    moments: piece.moments,
+                    nodes,
+                    interpolation_error: piece.interpolation_error,
+                    enclosure: piece.enclosure,
+                    reward: piece.reward,
+                    solve_work: u64::try_from(piece.solve_work).unwrap_or(u64::MAX),
+                }
             }).collect(),
         };
         table.validate()?;
@@ -822,13 +839,13 @@ impl ReleasedReader<'_> {
 
     #[cfg(test)]
     pub(crate) fn read(&self, states: &[Branch]) -> Result<ValueRead> {
-        self.read_wealth(states, false).map(|(read, _)| read)
+        self.read_wealth(states, false, true).map(|(read, _)| read)
     }
 
     /// Read a staged law, each branch at its own reconciled wealth; the
     /// read's independent enclosure half-width is returned beside it.
-    pub(crate) fn read_with_wealth(&self, states: &[Branch]) -> Result<(ValueRead, f64)> {
-        self.read_wealth(states, true)
+    pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<(ValueRead, f64)> {
+        self.read_wealth(states, true, needs_span)
     }
 
     /// A read on physical cash moments: each positive-mass state is read
@@ -838,7 +855,7 @@ impl ReleasedReader<'_> {
     /// read's enclosure (charged to the plan's own rounding), with no span
     /// error shared across plans; `span` bounds every row at the least
     /// wealth read, for the staged law's unresolved mass.
-    fn read_moments(&self, moments: &ReleasedMoments, states: &[Branch], total: f64) -> Result<(ValueRead, f64)> {
+    fn read_moments(&self, moments: &ReleasedMoments, states: &[Branch], total: f64, needs_span: bool) -> Result<(ValueRead, f64)> {
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
         let mut value = Interval::point(0.0);
         let mut ruined = false;
@@ -879,17 +896,24 @@ impl ReleasedReader<'_> {
         let midpoint = value.midpoint();
         let offset = value.sub(Interval::point(midpoint))?;
         let half = offset.upper.max(-offset.lower);
-        let span = moments.shifted_span(least.ok_or("value read needs a state")?, cash_range)?;
+        // Only a positive unresolved probability needs a cross-row span.
+        // An exact staged law depends on its own support alone. Keep an
+        // uncomputed bound infinite so it cannot justify any later truncation.
+        let span = if needs_span {
+            moments.shifted_span(least.ok_or("value read needs a state")?, cash_range)?
+        } else {
+            f64::INFINITY
+        };
         Ok((ValueRead { value: midpoint, weights, span_error: 0.0, span }, half))
     }
 
-    fn read_wealth(&self, states: &[Branch], allow_enclosure: bool) -> Result<(ValueRead, f64)> {
+    fn read_wealth(&self, states: &[Branch], allow_enclosure: bool, needs_span: bool) -> Result<(ValueRead, f64)> {
         let total: f64 = states.iter().map(|branch| branch.mass).sum();
         if !(total.is_finite() && total > 0.0) || states.iter().any(|branch| !branch.mass.is_finite() || branch.mass < 0.0) {
             return Err("value read needs a nonnegative normalized state law".into());
         }
         if let Some(moments) = &self.piece.moments {
-            return self.read_moments(moments, states, total);
+            return self.read_moments(moments, states, total, needs_span);
         }
         let mut law: BTreeMap<usize, f64> = BTreeMap::new();
         // A table without cash moments holds finite node values only
@@ -1465,13 +1489,13 @@ pub(crate) struct Band {
     pub start_ns: u64,
     pub end_ns: u64,
     pub policy: ReferencePolicy,
-    pub rows: JointRows,
+    pub rows: Arc<JointRows>,
 }
 
 /// The ordinary representation, its bands (ascending in time) and their
 /// pieces (descending in time: the first ends at T).
 struct Evaluated {
-    representatives: Representatives,
+    representatives: Arc<Representatives>,
     bands: Vec<Band>,
     pieces: Vec<PublishedPiece>,
 
@@ -1501,13 +1525,13 @@ fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: Interval)
 
 fn band_rows(
     inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policies: &[&ReferencePolicy],
-    work: &mut dyn SolverWork,
+    support_ends: &[usize], work: &mut dyn SolverWork,
 ) -> Result<Vec<JointRows>> {
     loop {
         let mut rows = policies.iter()
             .map(|policy| super::kernel::generator::build_reward_rows(
                 representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
-                Some(inputs.cutoff_ns - inputs.now_ns), inputs.baseline,
+                Some(inputs.cutoff_ns - inputs.now_ns), support_ends,
                 &mut boundary_width(inputs, disposal_duration(inputs.now_ns, inputs.cutoff_ns)?), work,
             ))
             .collect::<Result<Vec<_>>>()?;
@@ -1820,12 +1844,12 @@ fn ordinary_moment_piece(
     )?;
     let unresolved = unresolved.ok_or("missing unresolved column")?;
     reserve_solver_items::<MomentNode>(work, node_count)?;
-    reserve_solver_items::<RewardMoments>(work, node_count.checked_mul(physical.len())
-        .ok_or("Unknown: ordinary reward grid too large")?)?;
+    // Move each grid column into the release. Only the interface at the
+    // start of the band is also required by the preceding calendar piece.
+    reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
     let mut moment_nodes = Vec::with_capacity(node_count);
     for (index, (at, (moments, poisson))) in times.into_iter().zip(grid).enumerate() {
         let elapsed_seconds = if index == count { seconds } else { seconds * index as f64 / count as f64 };
-        moment_nodes.push(MomentNode { seconds: elapsed_seconds, at, moments: moments.clone(), poisson });
         let mut values = vec![0.0; funded.len()];
         for (funded_row, (value, entry)) in values.iter_mut().zip(&mut starts).enumerate() {
             let Some((row, wealth)) = *entry else { continue };
@@ -1868,9 +1892,10 @@ fn ordinary_moment_piece(
         time_error = time_error.max(offset.upper.abs().max(offset.lower.abs()));
         nodes.push(NodeValue { seconds: elapsed, values, span_error: 0.0 });
         if index == count {
-            start_moments = moments;
+            start_moments = moments.clone();
             start_poisson = poisson;
         }
+        moment_nodes.push(MomentNode { seconds: elapsed_seconds, at, moments, poisson });
     }
     if nodes.windows(2).any(|pair| pair[1].seconds <= pair[0].seconds) {
         return Ok(None);
@@ -1953,7 +1978,7 @@ fn ordinary_moment_band(
 }
 
 fn ordinary_values(
-    inputs: &ReleaseInputs<'_>, representatives: Representatives, bands: Vec<Band>, disposal: &Disposal,
+    inputs: &ReleaseInputs<'_>, representatives: Arc<Representatives>, bands: Vec<Band>, disposal: &Disposal,
     tail_budget: f64, interpolation_budget: f64, work: &mut dyn SolverWork,
 ) -> Result<Evaluated> {
     let total = (inputs.bridge_ns - inputs.now_ns) as f64;
@@ -2135,27 +2160,44 @@ fn exposure_resolution(value: &PublishedValue, inputs: &ReleaseInputs<'_>) -> (f
 /// The ordinary generator shared by every candidate H: the representation
 /// and the finite-commitment reference's rows, built once at the bound.
 struct SharedOrdinary {
-    representatives: Representatives,
+    representatives: Arc<Representatives>,
     reference: ReferencePolicy,
-    rows: JointRows,
+    rows: Arc<JointRows>,
 }
 
 impl SharedOrdinary {
     fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<Self> {
         let mut representatives = Representatives::default();
+        // Assign physical rows by *complete* support in decision order,
+        // before adding the aggregate exposure weights. Shared rows keep
+        // their first index and each additional plan pays only its new rows.
+        // This order survives Funding expansion, which only appends rows.
+        let capacity = inputs.candidates.len().checked_add(1).ok_or("support count overflow")?;
+        reserve_solver_items::<usize>(work, capacity)?;
+        let mut support_ends = Vec::with_capacity(capacity);
+        for support in std::iter::once(inputs.baseline).chain(inputs.candidates.iter().map(Vec::as_slice)) {
+            work.charge(support.len())?;
+            let before = representatives.len();
+            for state in support {
+                representatives.admit(state, work)?;
+            }
+            if representatives.len() > before {
+                support_ends.push(representatives.len());
+            }
+        }
         for (state, weight) in inputs.exposure {
             representatives.add_exposure(*state, *weight, work)?;
         }
         let mut reference = inputs.reference.clone();
         reference.tick_atoms = inputs.economics.tick_atoms;
         reference.absorption = Some(super::reference::AbsorptionLegality::of(inputs.contract));
-        let mut rows = band_rows(inputs, &mut representatives, &[&reference], work)?;
+        let mut rows = band_rows(inputs, &mut representatives, &[&reference], &support_ends, work)?;
         let rows = rows.pop().ok_or("missing ordinary generator")?;
-        Ok(Self { representatives, reference, rows })
+        Ok(Self { representatives: Arc::new(representatives), reference, rows: Arc::new(rows) })
     }
 
-    /// The release with the ordinary band ending at `bridge_ns`, on copies
-    /// of the shared rows (their memory reserved): the switch at H, the
+    /// The release with the ordinary band ending at `bridge_ns`, sharing
+    /// the same immutable rows and canonical indices: the switch at H, the
     /// absorbing continuation and the disposal from H, and the moments.
     fn finish(
         &self, inputs: &ReleaseInputs<'_>, bridge_ns: u64, budget: ErrorBudget, work: &mut dyn SolverWork,
@@ -2166,11 +2208,12 @@ impl SharedOrdinary {
         }
         let candidate = ReleaseInputs { bridge_ns, reference: self.reference.clone(), ..*inputs };
         let ErrorBudget { disposal: disposal_budget, tail: tail_budget, interpolation: interpolation_budget } = budget;
-        work.reserve(usize::try_from(self.representatives.heap_bytes().saturating_add(self.rows.heap_bytes()))
-            .unwrap_or(usize::MAX))?;
-        let representatives = self.representatives.clone();
+        // H changes the switch and calendar, never the already admitted
+        // graph. Retaining an earlier solution must not duplicate that graph.
+        work.charge(1)?;
+        let representatives = Arc::clone(&self.representatives);
         let band = Band {
-            start_ns: candidate.now_ns, end_ns: bridge_ns, policy: self.reference.clone(), rows: self.rows.clone(),
+            start_ns: candidate.now_ns, end_ns: bridge_ns, policy: self.reference.clone(), rows: Arc::clone(&self.rows),
         };
         let disposal_started = std::time::Instant::now();
         let disposal = disposal(&candidate, &representatives, disposal_budget, work);

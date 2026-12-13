@@ -141,6 +141,41 @@ pub(crate) struct PendingReduce {
     pub resolved: bool,
 }
 
+/// The same authoritative inventory alternatives seed the release and
+/// constrain the live decision. No probability is assigned across them.
+/// `core_cut_state` applies a known, unbooked protective execution itself
+/// (and checks its collateral), so only the residual delta enters this cut.
+pub(crate) fn inventory_cuts<'cut, 'facts>(
+    inputs: &'cut ControlInputs<'facts>, work: &mut dyn super::inventory::SolverWork,
+) -> Result<([i64; 2], Cow<'cut, [ControlInputs<'facts>]>)> {
+    let support = inputs.unallocated.clone()?;
+    let width = support[1].checked_sub(support[0]).and_then(|span| usize::try_from(span).ok())
+        .and_then(|span| span.checked_add(1)).ok_or("Unknown: invalid unbooked inventory support")?;
+    let applied = inputs.reductions.iter().try_fold(0_i64, |total, reduction| {
+        let Some(lots) = reduction.unbooked_filled_lots else { return Ok::<_, String>(total) };
+        if !matches!(reduction.side, -1 | 1) || lots < 0 {
+            return Err("Unknown: invalid unbooked protective reduction".into());
+        }
+        total.checked_add(i64::from(reduction.side) * lots)
+            .ok_or_else(|| "Unknown: unbooked reduction overflow".to_string())
+    })?;
+    work.charge(width)?;
+    if support == [applied, applied] {
+        return Ok((support, Cow::Borrowed(std::slice::from_ref(inputs))));
+    }
+    super::inventory::reserve_solver_items::<ControlInputs<'_>>(work, width)?;
+    let mut cuts = Vec::new();
+    cuts.try_reserve_exact(width)
+        .map_err(|_| super::inventory::allocation_refused(work, "solver resource exhausted: inventory support"))?;
+    for delta in support[0]..=support[1] {
+        let mut cut = inputs.clone();
+        cut.inventory_lots = delta.checked_sub(applied).and_then(|rest| inputs.inventory_lots.checked_add(rest))
+            .ok_or("Unknown: unbooked inventory overflow")?;
+        cuts.push(cut);
+    }
+    Ok((support, Cow::Owned(cuts)))
+}
+
 impl ControlInputs<'_> {
     /// Commands of `operation` the cut's request windows still admit
     /// before the first of them resets: the fewest over the windows that
@@ -977,6 +1012,14 @@ pub(crate) fn fill_forecasts_of_decision(
     endpoint_ns: u64,
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
+    // A robust minimum over authoritative inventories is not a
+    // probability law. Neither the first inventory nor the booked one
+    // licenses a point label. The caller retains the order exposures
+    // independently when this conditional forecast is unidentified.
+    let support = inputs.unallocated.clone()?;
+    if support[0] != support[1] {
+        return Err("Unknown: no point law for protective inventory alternatives".into());
+    }
     let continuation = control.active_continuation();
     let table = continuation.released.as_ref().ok_or("Unknown: the decision read no released value table")?;
     let mark = continuation.official_mark_risk.as_ref()
@@ -1002,8 +1045,15 @@ pub(crate) fn fill_forecasts_of_decision(
     // The law the decision valued (`Decision::chosen_states`); staged
     // here only for a decision that did not keep it.
     let staged_states = match &decision.chosen_states {
-        Some(states) => states.clone(),
-        None => super::pipeline::stage(inputs, condition, (!plan.commands.is_empty()).then_some(plan), &phases, work)?.states,
+        Some(states) => Cow::Borrowed(states.as_slice()),
+        None => {
+            // A restored decision has no runtime-only staged states.
+            // Reconstruct the same singleton cut, including a known fill.
+            let (_, cuts) = inventory_cuts(inputs, work)?;
+            Cow::Owned(super::pipeline::stage(
+                &cuts[0], condition, (!plan.commands.is_empty()).then_some(plan), &phases, work,
+            )?.states)
+        }
     };
     let states: Vec<_> = staged_states.iter()
         .map(|branch| (super::kernel::generator::ModelState::normalized(branch.state.core, branch.state.phase, None), branch.mass))
@@ -1173,16 +1223,7 @@ pub(crate) fn optimize_live_quotes(
         // where B is the least over the support. Every quantity the Trader
         // holds a conditional belief over (FIFO position, command phase) is
         // integrated in the staged law S_a instead (max E[Q], not E[max Q]).
-        let support = inputs.unallocated.clone()?;
-        let width = support[1].checked_sub(support[0]).and_then(|span| usize::try_from(span).ok())
-            .and_then(|span| span.checked_add(1)).ok_or("empty unbooked inventory support")?;
-        super::inventory::SolverWork::charge(&mut work, width)?;
-        super::inventory::reserve_solver_items::<ControlInputs<'_>>(&mut work, width)?;
-        let cuts = (support[0]..=support[1]).map(|delta| {
-            let mut cut = inputs.clone();
-            cut.inventory_lots = inputs.inventory_lots.checked_add(delta).ok_or("unbooked inventory overflow")?;
-            Ok(cut)
-        }).collect::<Result<Vec<_>>>()?;
+        let (support, cuts) = inventory_cuts(inputs, &mut work)?;
         let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, true, &mut work)?;
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage, selection.search_ended.is_some(),
@@ -1191,7 +1232,7 @@ pub(crate) fn optimize_live_quotes(
         if support != [0, 0] {
             decision.outcome_support = Some(OutcomeSupport {
                 inventory: support,
-                valuations: u32::try_from(support[1] - support[0] + 1).unwrap_or(u32::MAX),
+                valuations: u32::try_from(cuts.len()).unwrap_or(u32::MAX),
             });
         }
         let search_ended = selection.search_ended.is_some();
@@ -1206,21 +1247,14 @@ pub(crate) fn optimize_live_quotes(
             let code = if unknown { OmissionCode::UnvaluedModel } else { OmissionCode::CandidateRejected };
             decision.omissions.push(Omission::text(OmissionSubject::Candidate(candidate.kind), code, reason));
         }
-        // The one selection (`decide::choose`): the plans in the order
-        // valued, the baseline first.
-        decision.evaluated.clear();
-        super::inventory::reserve_solver_items::<Evaluated>(&mut work, selection.valued.len())?;
-        decision.evaluated.try_reserve_exact(selection.valued.len())
-            .map_err(|_| crate::control::inventory::allocation_refused(&mut work, "solver resource exhausted: evaluated plans"))?;
+        // The streaming scan retains only the baseline and its winner.
+        // Both fit the original decision buffer. Do not ask an exhausted
+        // search budget to re-admit already owned plans and states.
+        if selection.valued.len() > decision.evaluated.capacity() {
+            return Err("unexpected non-streaming live selection".into());
+        }
         let numerical_unresolved = selection.numerical_unresolved;
         let numerical_unresolved_posts = selection.numerical_unresolved_posts;
-        for valued in &selection.valued {
-            decision.evaluated.push(Evaluated {
-                candidate: valued.candidate.clone(),
-                score: super::decide::advantage_interval(valued)?,
-                elapsed_seconds,
-            });
-        }
         if selection.baseline_ruin && selection.choice.is_none() {
             return Err("Unknown: Keep reaches certified ruin and no plan has a certified finite value".into());
         }
@@ -1232,10 +1266,12 @@ pub(crate) fn optimize_live_quotes(
             let winner = selection.valued[position].bound();
             search_incomplete || model_unidentified || selection.runner_up_upper >= winner
         });
-        decision.chosen_states = if selection.choice.is_some() {
-            selection.best_states.clone()
+        decision.chosen_states = if cuts.len() != 1 {
+            None
+        } else if selection.choice.is_some() {
+            selection.best_states
         } else {
-            selection.baseline_states.clone()
+            selection.baseline_states
         };
         if let Some(position) = selection.choice {
             let valued = &selection.valued[position];
@@ -1251,6 +1287,11 @@ pub(crate) fn optimize_live_quotes(
                     upper_bound: valued.advantage + valued.error,
                 });
             }
+        }
+        decision.evaluated.clear();
+        for valued in selection.valued {
+            let score = super::decide::advantage_interval(&valued)?;
+            decision.evaluated.push(Evaluated { candidate: valued.candidate, score, elapsed_seconds });
         }
         decision.live_status = Some(LiveStatus {
             positive_economic_advantage: positive,

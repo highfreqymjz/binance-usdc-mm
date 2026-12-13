@@ -58,7 +58,8 @@ use std::{
     time::Instant,
 };
 
-const CHECKPOINT: &str = "trader-learning-v19.json.gz";
+const CHECKPOINT: &str = "trader-learning-v20.json.gz";
+const PRIOR_CHECKPOINT: &str = "trader-learning-v19.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and
@@ -165,10 +166,14 @@ impl LearningCheckpoint {
 }
 
 fn identity(config: &ConfigFile) -> Result<String> {
+    checkpoint_identity(config, "trader-learning-v20")
+}
+
+fn checkpoint_identity(config: &ConfigFile, version: &str) -> Result<String> {
     let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     mm_core::joint::controller::fingerprint(&(
-        "trader-learning-v19",
+        version,
         super::learner::identity(policy, &config.binding)?,
         public_learner::identity(public, &config.binding)?,
     ))
@@ -302,9 +307,8 @@ enum Control {
 #[derive(Default)]
 struct Flow {
     publication_reserve_ns: AtomicU64,
-    /// Measured duration of the last control solve, the solve part of the
-    /// renewal lead (`ControlSnapshot::renewal_due`).
-    last_solve_ns: AtomicU64,
+    /// A single paired observation from an installed nonflat release.
+    renewal_lead_ns: AtomicU64,
     /// The observation thread, to wake it.
     observer: OnceLock<std::thread::Thread>,
     /// The last committed record and the Core clock there.
@@ -466,8 +470,18 @@ impl Formed {
 }
 
 fn read_saved(config: &ConfigFile) -> Result<Option<Saved>> {
+    let directory = crate::daemon::state_dir(config);
+    // v19 lacks the optional mark forgetting estimate. Only migrate if
+    // v20 is absent. Never mask a corrupt or misbound current checkpoint.
+    if matches!(std::fs::symlink_metadata(directory.join(CHECKPOINT)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && directory.join(PRIOR_CHECKPOINT).try_exists().map_err(|e| e.to_string())?
+    {
+        return super::evidence_checkpoint::read_state::<Saved>(
+            &directory, PRIOR_CHECKPOINT, &checkpoint_identity(config, "trader-learning-v19")?, CHECKPOINT_PREFIX,
+        );
+    }
     super::evidence_checkpoint::read_state::<Saved>(
-        &crate::daemon::state_dir(config), CHECKPOINT, &identity(config)?, CHECKPOINT_PREFIX,
+        &directory, CHECKPOINT, &identity(config)?, CHECKPOINT_PREFIX,
     )
 }
 
@@ -748,6 +762,9 @@ enum Job {
 struct Dependencies {
     incumbent: Option<(String, u64, usize, bool)>,
     mark_receipt: Option<u64>,
+    /// The price response's attributed trade evidence (`impact_evidence`):
+    /// read only while a refusal awaits it.
+    impact_evidence: ([u64; 2], u64),
     model_available: bool,
     /// The own-order statistics behind the command and queue laws.
     execution: ExecutionInputs,
@@ -782,6 +799,7 @@ impl Dependencies {
                     candidate.imbalance_levels, candidate.prospective.is_some())
             }),
             mark_receipt: learning.public.official_mark().receipt_sequence(),
+            impact_evidence: learning.public.official_mark().impact_evidence(),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
             execution: learning.control.execution_inputs(state),
@@ -995,10 +1013,9 @@ fn work(
                 let SolveJob { started, mut statistics, incumbent, review_until_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), review_until_ns, &official_mark, public_service,
-                    memory_continuity_interrupted, started, &status_path,
+                    memory_continuity_interrupted, started, flow.renewal_lead_ns.load(Ordering::Acquire),
                     flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
-                flow.last_solve_ns.store(solver.last_solve_ns(), Ordering::Relaxed);
                 let measured = unit.end();
                 Outcome::Solved {
                     generation,
@@ -1028,6 +1045,12 @@ fn work(
             return;
         }
         flow.wake();
+        if let Some(bytes) = solver.pending_status.take() {
+            let _unit = background::Unit::begin(Kind::LearningStatus);
+            if let Err(error) = super::learner::publish_bytes(&status_path, &bytes) {
+                eprintln!("learner status write failed: {error}");
+            }
+        }
     }
 }
 
@@ -1371,7 +1394,7 @@ impl Driver {
             Awaits::MarketLaw => true,
             Awaits::MarketStays => state.model.is_some() && state.model_cuts_verified()
                 && !self.learning.control.has_stays(state),
-            Awaits::PriceResponse => {
+            Awaits::PriceResponse | Awaits::PriceResponseEvents => {
                 let installed = state.market.as_ref().map(|market| market.model_sha256.as_str());
                 installed.is_some()
                     && state.model_cuts_verified()
@@ -1679,8 +1702,7 @@ impl Driver {
                 &state, &self.learning, self.touch_evaluated, self.latest.as_deref(),
             )?;
             let installed = state.applicable_installed_control(now_ns);
-            let lead_ns = self.flow.last_solve_ns.load(Ordering::Relaxed)
-                .saturating_add(self.flow.publication_reserve_ns.load(Ordering::Relaxed));
+            let lead_ns = self.flow.renewal_lead_ns.load(Ordering::Acquire);
             let reference = Reference::at(&state, &installed, self.latest.as_deref(), lead_ns);
             Self::watch(
                 &mut self.status.reference, &mut self.watched_control, &mut self.requests.notes, self.solving,
@@ -1695,6 +1717,12 @@ impl Driver {
             let awaiting = self.awaiting.is_some_and(|awaits| self.awaiting_holds(awaits, &state));
             let trigger = match &self.solved {
                 None => Some("first"),
+                // A refusal that only a new attributed trade can answer is
+                // not retried on every parameter, wealth or Mark change: each
+                // retry was a full pass reaching the same refusal.
+                Some(last) if awaiting && self.awaiting == Some(Awaits::PriceResponseEvents) =>
+                    (last.reference != reference || last.dependencies.impact_evidence != dependencies.impact_evidence)
+                        .then_some("awaited_input"),
                 Some(last) => last.dependencies.changed(&dependencies)
                     .or_else(|| (awaiting && (last.reference != reference ||
                         self.awaiting == Some(Awaits::PriceResponse)
@@ -1907,8 +1935,13 @@ impl Drop for Host {
 }
 
 impl Host {
-    pub(super) fn note_publication_delivery(&self, total_ns: u64) {
-        self.flow.publication_reserve_ns.store(total_ns, Ordering::Relaxed);
+    pub(super) fn note_publication_delivery(&self, publication: &Publication) {
+        let elapsed = u64::try_from(publication.encoded_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let delivery = publication.encoding_ns.saturating_add(elapsed);
+        self.flow.publication_reserve_ns.store(delivery, Ordering::Relaxed);
+        if let Some(solve) = publication.solve_ns.filter(|&ns| ns > 0) {
+            self.flow.renewal_lead_ns.store(solve.saturating_add(delivery), Ordering::Release);
+        }
     }
 
     /// Form the statistics through the Core head, start the observation and

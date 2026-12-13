@@ -313,7 +313,11 @@ pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
     {
         let host = host();
         let headroom = host.memory_headroom_bytes.filter(|_| !host.stale && !host.memory_pressured)?;
-        Some(headroom.saturating_sub(RESERVED_ACTIVE.load(SeqCst)))
+        // Older live allocations are already reflected in the host and
+        // cgroup sample. Subtract at most the unsampled active debits.
+        let remaining = RESERVATION_LIMIT.load(SeqCst).saturating_sub(RESERVED_TOTAL.load(SeqCst));
+        let unsampled = headroom.saturating_sub(remaining);
+        Some(headroom.saturating_sub(RESERVED_ACTIVE.load(SeqCst).min(unsampled)))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -336,7 +340,31 @@ pub(crate) fn measured_memory_headroom() -> Option<u64> {
         let host = host();
         host.memory_headroom_bytes.filter(|_| !host.stale && !host.memory_pressured)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Count only currently free pages. No entitlement to reclaimable
+        // caches or to the installed physical memory is assumed.
+        use std::sync::OnceLock;
+        static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+        // SAFETY: the process owns this host send right for its lifetime.
+        #[allow(deprecated)] // libc exposes this Darwin ABI but recommends an additional binding crate.
+        let port = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+        let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::uninit();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: HOST_VM_INFO64 writes the matching structure, checked
+        // for both return code and number of words before reading.
+        let result = unsafe {
+            libc::host_statistics64(port, libc::HOST_VM_INFO64, info.as_mut_ptr().cast(), &mut count)
+        };
+        if result != libc::KERN_SUCCESS || count != libc::HOST_VM_INFO64_COUNT {
+            return None;
+        }
+        // SAFETY: successful full write above; sysconf takes no pointer.
+        let free = unsafe { info.assume_init().free_count };
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        u64::from(free).checked_mul(page)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -580,8 +608,10 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = additional_bytes;
-        Ok(())
+        match measured_memory_headroom() {
+            Some(room) if (additional_bytes as u64) < room => Ok(()),
+            _ => Err("Unknown: solver allocation lacks measured headroom".into()),
+        }
     }
 }
 

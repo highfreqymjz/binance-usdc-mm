@@ -1429,11 +1429,11 @@ pub(crate) fn build_reward_rows(
     economics: &RowEconomics<'_>,
     horizon_ns: u64,
     disposal_horizon_ns: Option<u64>,
-    first: &[ModelState],
+    support_ends: &[usize],
     boundary_width: BoundaryWidth<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    build_rows_inner(representatives, law, policy, economics, None, Some((horizon_ns, disposal_horizon_ns, first, boundary_width)), work)
+    build_rows_inner(representatives, law, policy, economics, None, Some((horizon_ns, disposal_horizon_ns, support_ends, boundary_width)), work)
 }
 
 /// The remaining cash width ΔV of an unbuilt state's own first-exit
@@ -1447,13 +1447,13 @@ fn build_rows_inner(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-    reward: Option<(u64, Option<u64>, &[ModelState], BoundaryWidth<'_>)>,
+    reward: Option<(u64, Option<u64>, &[usize], BoundaryWidth<'_>)>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
     let retain_rewards = reward.is_some();
     let horizon = reward.as_ref().map_or(0, |(ns, _, _, _)| *ns) as f64 / 1e9;
     let disposal_horizon = reward.as_ref().and_then(|(_, ns, _, _)| *ns).map(|ns| ns as f64 / 1e9);
-    let first: &[ModelState] = reward.as_ref().map_or(&[], |(_, _, first, _)| *first);
+    let support_ends: &[usize] = reward.as_ref().map_or(&[], |(_, _, ends, _)| *ends);
     let mut boundary_width = reward.map(|(_, _, _, width)| width);
     if representatives.nodes.iter().all(|node| node.exposure == 0.0) {
         return Err("generator build needs conditional exposure points".into());
@@ -1468,19 +1468,21 @@ fn build_rows_inner(
     reserve_solver_items::<usize>(work, seeds)?;
     reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, seeds)?;
     let mut order: Vec<_> = (0..seeds).collect();
-    // The baseline's own states first (a release without the baseline
-    // values nothing), then every other declared exposure point (the legal
-    // candidates' supports) by weight, all before any frontier row.
-    // Preserve stable row indices for incoming edges, Funding successors
-    // and publication.
+    // Ordinary exposure rows already form contiguous groups in first
+    // use order (Keep, compatible previous plan, then domain order).
+    // Do not interleave rare branches of one action with the likely
+    // branches of another. Outside those groups keep weight priority.
+    let grouped = support_ends.last().copied().unwrap_or(0);
+    if grouped > seeds || support_ends.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("invalid generator support partition".into());
+    }
     if counting.is_none() {
-        let is_first = |index: usize| first.contains(&representatives.nodes[index].state);
-        order.sort_unstable_by(|&a, &b| {
-            is_first(b).cmp(&is_first(a))
-                .then_with(|| representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure))
+        order[grouped..].sort_unstable_by(|&a, &b| {
+            representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
                 .then_with(|| a.cmp(&b))
         });
     }
+    let mut group = 0;
     let mut built = Vec::with_capacity(seeds);
     built.resize_with(seeds, || Err(RowStatus::Unbuilt));
     let mut events = Vec::new();
@@ -1531,7 +1533,15 @@ fn build_rows_inner(
                     .saturating_add(certification)
                     .saturating_add(sparse.saturating_add(size).saturating_mul(steps))
             });
-            let required = finish.saturating_add(next_row).saturating_add(disposal);
+            // Project the outstanding rows of the *whole* next support,
+            // not just its most likely branch. The estimate only orders
+            // work. Each row still faces real resource admission and any
+            // interruption still needs the usual boundary certificate.
+            while support_ends.get(group).is_some_and(|&end| end <= next) {
+                group += 1;
+            }
+            let pending = support_ends.get(group).map_or(1, |end| *end - next);
+            let required = finish.saturating_add(next_row.saturating_mul(pending)).saturating_add(disposal);
             if work.remaining() <= required || work.time_left().is_some_and(|left| {
                 let elapsed = started.elapsed().as_nanos();
                 let projected = elapsed.saturating_mul(required as u128) / spent.max(1) as u128;

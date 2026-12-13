@@ -143,6 +143,14 @@ enum Mode {
         #[arg(long)]
         wal: PathBuf,
     },
+    /// The open exposure at the head of a WAL (strict tail): position,
+    /// live orders and commands without a final result. The handback takes
+    /// a watchdog ledger only once it holds none, so no inventory or order
+    /// is left unprotected while the Trader starts.
+    WalExposure {
+        #[arg(long)]
+        wal: PathBuf,
+    },
     /// Reconcile the closed operating period recorded in a Core checkpoint.
     OperatingReport {
         #[arg(long)]
@@ -612,6 +620,20 @@ fn run_cli(cli: Cli) -> Result<()> {
                 return Err("WAL tail or checkpoint integrity could not be verified".into());
             }
             Ok(())
+        }
+        Mode::WalExposure { wal } => {
+            let state = mm_core::engine::Engine::inspect_state(
+                wal, cli.maximum_bytes, mm_core::journal::TailPolicy::Strict,
+            )?;
+            if state.config.contract.identity.instrument != cli.symbol {
+                return Err("WAL identity mismatch".into());
+            }
+            write_json(&mut std::io::stdout().lock(), &serde_json::json!({
+                "position": state.ledger.position,
+                "position_confirmed": state.position_confirmed,
+                "live_orders": state.active_orders().len(),
+                "pending_commands": state.pending_commands().count(),
+            }))
         }
         Mode::OperatingReport { config, checkpoint } => {
             let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
