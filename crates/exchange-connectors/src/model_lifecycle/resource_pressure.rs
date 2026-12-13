@@ -765,10 +765,10 @@ pub(crate) use mm_core::control::inventory::thread_cpu_ns;
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Counters {
-    /// `nr_throttled` of each cgroup directory's `cpu.stat`, and the `full`
-    /// stall total of each `memory.pressure` file read.
+    /// `nr_throttled` of each cgroup directory's `cpu.stat`, and the summed
+    /// high/max/oom/oom_kill counts of each `memory.events` file read.
     throttled: BTreeMap<PathBuf, u64>,
-    stalls: BTreeMap<PathBuf, u64>,
+    memory_events: BTreeMap<PathBuf, u64>,
     cpu: Option<CpuSample>,
     /// I/O stall totals (`some`, `full`, microseconds) at the last
     /// observation.
@@ -963,7 +963,7 @@ fn observe_resources(counters: &mut Counters) {
     IO_SOME_PPM.store(some, SeqCst);
     IO_FULL_PPM.store(full, SeqCst);
     let Cgroup { pressured, cpu_throttled, headroom: cgroup, cpu_quota_ppm } =
-        cgroup_pressure(counters, memory.and_then(|(_, full)| full));
+        cgroup_pressure(counters);
     if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok()
         .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
         // SAFETY: `sysconf` reads a constant of the running kernel.
@@ -1008,8 +1008,14 @@ fn observe_resources(counters: &mut Counters) {
 /// What one observation reads of the cgroup hierarchy (`cgroup_pressure`).
 #[cfg(target_os = "linux")]
 struct Cgroup {
-    /// Every task waited for memory at some time since the last observation
-    /// (a `full` stall total grew), or an enforced boundary is reached.
+    /// An enforced boundary is reached, or some level's `memory.events`
+    /// counted a boundary hit or an OOM since the last observation. A grown
+    /// `full` stall total is not pressure: on Tokyo (2026-12-13) page-cache
+    /// reclaim behind the WAL added a few milliseconds of host `full` stall
+    /// every few minutes with 1.3 GB available and no cgroup event, and
+    /// each such growth stopped the solve in progress, so no first value
+    /// release could complete. A shortage of memory itself shows as the
+    /// measured headroom each solver buffer is checked against.
     pressured: bool,
     /// `nr_throttled` of some level's `cpu.stat` grew.
     cpu_throttled: bool,
@@ -1020,21 +1026,19 @@ struct Cgroup {
     cpu_quota_ppm: Option<u64>,
 }
 
-/// The cgroup hierarchy of this process, and the host's memory stalls:
-/// `host_full_us` is the host's `full` memory stall total read for this
-/// observation.
+/// The cgroup hierarchy of this process.
 #[cfg(target_os = "linux")]
-fn cgroup_pressure(counters: &mut Counters, host_full_us: Option<u64>) -> Cgroup {
+fn cgroup_pressure(counters: &mut Counters) -> Cgroup {
     let mut headroom: Option<u64> = None;
     let mut cpu_quota_ppm: Option<u64> = None;
-    let grew = |stalls: &mut BTreeMap<PathBuf, u64>, path: PathBuf, full: Option<u64>| -> bool {
-        let Some(full) = full else {
-            stalls.remove(&path);
+    let grew = |events: &mut BTreeMap<PathBuf, u64>, path: PathBuf, count: Option<u64>| -> bool {
+        let Some(count) = count else {
+            events.remove(&path);
             return false;
         };
-        stalls.insert(path, full).is_some_and(|before| full > before)
+        events.insert(path, count).is_some_and(|before| count > before)
     };
-    let mut pressured = grew(&mut counters.stalls, PathBuf::from("/proc/pressure/memory"), host_full_us);
+    let mut pressured = false;
     let mut throttled_now = false;
     let directories = cgroup_directories();
     for directory in &directories {
@@ -1049,9 +1053,18 @@ fn cgroup_pressure(counters: &mut Counters, host_full_us: Option<u64>) -> Cgroup
                 pressured |= used >= limit;
             }
         }
-        let path = directory.join("memory.pressure");
-        let full = pressure_totals(&path).and_then(|(_, full)| full);
-        pressured |= grew(&mut counters.stalls, path, full);
+        // `memory.events`: boundary hits (high, max) and OOM kills of this
+        // level and below.
+        let path = directory.join("memory.events");
+        let events = std::fs::read_to_string(&path).ok().map(|text| {
+            text.lines().filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let name = fields.next()?;
+                matches!(name, "high" | "max" | "oom" | "oom_kill")
+                    .then(|| fields.next()?.parse::<u64>().ok()).flatten()
+            }).fold(0u64, u64::saturating_add)
+        });
+        pressured |= grew(&mut counters.memory_events, path, events);
         // `cpu.max`: "<quota> <period>" in microseconds, or "max <period>".
         if let Some(quota) = std::fs::read_to_string(directory.join("cpu.max")).ok().and_then(|text| {
             let mut fields = text.split_whitespace();
@@ -1079,7 +1092,7 @@ fn cgroup_pressure(counters: &mut Counters, host_full_us: Option<u64>) -> Cgroup
     // the current hierarchy, independent of the number of migrations.
     let current = |path: &PathBuf| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent));
     counters.throttled.retain(|path, _| current(path));
-    counters.stalls.retain(|path, _| current(path) || path == Path::new("/proc/pressure/memory"));
+    counters.memory_events.retain(|path, _| current(path));
     Cgroup { pressured, cpu_throttled: throttled_now, headroom, cpu_quota_ppm }
 }
 
