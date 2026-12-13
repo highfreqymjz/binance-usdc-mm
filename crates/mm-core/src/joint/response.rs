@@ -513,65 +513,129 @@ impl PriceResponse {
     }
 
     pub fn validate(&self) -> Result<()> {
+        // Each failed condition is reported by name: a cold start lacking one
+        // kind of evidence (say, no price jump yet after one aggressor side)
+        // must be told apart from a malformed response.
+        let fail = |what: &str| -> Result<()> { Err(format!("invalid conditional price response inputs: {what}").into()) };
         if self.market_parameters_sha256.len() != 64
             || !self.market_parameters_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || self.impacts.is_empty()
-            || !(self.maximum_seconds.is_finite() && self.maximum_seconds > 0.0)
-            || self.impacts.iter().any(|impact| !(impact.weight > 0.0 && impact.weight.is_finite())
-                || !(impact.jump_weight > 0.0 && impact.jump_weight.is_finite())
-                || !(impact.effective_jump_events > 0.0 && impact.effective_jump_events.is_finite())
-                || !(impact.shared_node_weight >= 0.0 && impact.shared_node_weight.is_finite())
-                || !(impact.class_forecast_weight >= 0.0 && impact.class_forecast_weight.is_finite())
-                || !(impact.class_log_likelihood <= 0.0 && impact.class_frequency_log_likelihood <= 0.0)
-                || !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0)
-                || !impact.jump_ticks.is_finite()
-                || !(impact.jump_ticks_squared.is_finite() && impact.jump_ticks_squared >= 0.0))
-            || self.classes.len() != self.impacts.len()
-            // The classes partition the trades of their channel: their
-            // weights, and their attributed weights, sum to the channel's to
-            // the rounding of the sum.
-            || self.classes.iter().zip(&self.impacts).any(|(classes, impact)| {
-                let rounding = f64::EPSILON * (classes.len() as f64 + 1.0);
-                let weight: f64 = classes.iter().map(|class| class.weight).sum();
-                let jump_weight: f64 = classes.iter().map(|class| class.jump_weight).sum();
-                (weight - impact.weight).abs() > impact.weight * rounding
-                    || (jump_weight - impact.jump_weight).abs() > impact.jump_weight * rounding
-            })
-            || self.classes.iter().any(|classes| classes.is_empty()
-                || classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots)
-                || classes.iter().any(|class| class.tilt.len() != classes[0].tilt.len()
-                    || class.tilt.iter().any(|value| !value.is_finite()))
-                || classes.iter().any(|class| class.lower_lots < 0
-                    || !(class.weight > 0.0 && class.weight.is_finite())
-                    || !(class.jump_weight >= 0.0 && class.jump_weight.is_finite())
-                    || (class.jump_weight == 0.0 && (class.jump_ticks != 0.0 || class.jump_ticks_squared != 0.0))
-                    || !(class.effective_jump_events >= 0.0 && class.effective_jump_events.is_finite())
-                    || !(class.touch_weight >= 0.0 && class.touch_weight.is_finite())
-                    || !(class.touch_changed_weight >= 0.0 && class.touch_changed_weight <= class.touch_weight)
-                    || !(class.mean_lots.is_finite() && class.mean_lots >= class.lower_lots as f64)
-                    || !(class.excitation_strength > 0.0 && class.excitation_strength < 1.0)
-                    || !class.jump_ticks.is_finite()
-                    || !(class.jump_ticks_squared.is_finite() && class.jump_ticks_squared >= 0.0)
-                    || !(class.forecast_weight.is_finite() && class.forecast_weight >= 0.0)
-                    || !class.forecast_error_ticks.is_finite()
-                    || !(class.forecast_error_ticks_squared.is_finite() && class.forecast_error_ticks_squared >= 0.0)))
-            || (!self.joint_classes.is_empty()
-                && (self.joint_classes.len() != self.impacts.len()
-                    || self.joint_classes.iter().any(|classes| {
-                        classes.windows(2).any(|pair| {
-                                (pair[0].total_lower_lots, pair[0].ordinary_lower_lots)
-                                    >= (pair[1].total_lower_lots, pair[1].ordinary_lower_lots)
-                            })
-                            || classes.iter().any(|class| !class.valid())
-                            || classes.windows(2).filter(|pair| {
-                                pair[0].total_lower_lots == pair[1].total_lower_lots
-                            }).any(|pair| {
-                                pair[0].total_upper_lots != pair[1].total_upper_lots
-                            })
-                    })))
-            || self.prospective.iter().any(|score| !score.valid())
         {
-            return Err("invalid conditional price response inputs".into());
+            return fail("market parameters digest");
+        }
+        if self.impacts.is_empty() {
+            return fail("no channel impact");
+        }
+        if !(self.maximum_seconds.is_finite() && self.maximum_seconds > 0.0) {
+            return fail("maximum seconds");
+        }
+        for (channel, impact) in self.impacts.iter().enumerate() {
+            let what = if !(impact.weight > 0.0 && impact.weight.is_finite()) {
+                "weight"
+            } else if !(impact.jump_weight > 0.0 && impact.jump_weight.is_finite()) {
+                "jump weight (no price jump observed after this channel's trades)"
+            } else if !(impact.effective_jump_events > 0.0 && impact.effective_jump_events.is_finite()) {
+                "effective jump events"
+            } else if !(impact.shared_node_weight >= 0.0 && impact.shared_node_weight.is_finite()) {
+                "shared node weight"
+            } else if !(impact.class_forecast_weight >= 0.0 && impact.class_forecast_weight.is_finite()) {
+                "class forecast weight"
+            } else if !(impact.class_log_likelihood <= 0.0 && impact.class_frequency_log_likelihood <= 0.0) {
+                "class log likelihood"
+            } else if !(impact.excitation_strength > 0.0 && impact.excitation_strength < 1.0) {
+                "excitation strength outside (0, 1)"
+            } else if !impact.jump_ticks.is_finite()
+                || !(impact.jump_ticks_squared.is_finite() && impact.jump_ticks_squared >= 0.0)
+            {
+                "jump ticks"
+            } else {
+                continue;
+            };
+            return fail(&format!("channel {channel} {what}"));
+        }
+        if self.classes.len() != self.impacts.len() {
+            return fail("class lists do not match the channels");
+        }
+        // The classes partition the trades of their channel: their
+        // weights, and their attributed weights, sum to the channel's to
+        // the rounding of the sum.
+        for (channel, (classes, impact)) in self.classes.iter().zip(&self.impacts).enumerate() {
+            let rounding = f64::EPSILON * (classes.len() as f64 + 1.0);
+            let weight: f64 = classes.iter().map(|class| class.weight).sum();
+            let jump_weight: f64 = classes.iter().map(|class| class.jump_weight).sum();
+            if (weight - impact.weight).abs() > impact.weight * rounding
+                || (jump_weight - impact.jump_weight).abs() > impact.jump_weight * rounding
+            {
+                return fail(&format!("channel {channel} class weights do not sum to the channel's"));
+            }
+            if classes.is_empty() {
+                return fail(&format!("channel {channel} has no class"));
+            }
+            if classes.windows(2).any(|pair| pair[0].lower_lots >= pair[1].lower_lots) {
+                return fail(&format!("channel {channel} classes out of order"));
+            }
+            if classes.iter().any(|class| class.tilt.len() != classes[0].tilt.len()
+                || class.tilt.iter().any(|value| !value.is_finite()))
+            {
+                return fail(&format!("channel {channel} class tilts"));
+            }
+            for class in classes {
+                let what = if class.lower_lots < 0 {
+                    "lower lots"
+                } else if !(class.weight > 0.0 && class.weight.is_finite()) {
+                    "weight"
+                } else if !(class.jump_weight >= 0.0 && class.jump_weight.is_finite()) {
+                    "jump weight"
+                } else if class.jump_weight == 0.0 && (class.jump_ticks != 0.0 || class.jump_ticks_squared != 0.0) {
+                    "jump ticks without jump weight"
+                } else if !(class.effective_jump_events >= 0.0 && class.effective_jump_events.is_finite()) {
+                    "effective jump events"
+                } else if !(class.touch_weight >= 0.0 && class.touch_weight.is_finite()) {
+                    "touch weight"
+                } else if !(class.touch_changed_weight >= 0.0 && class.touch_changed_weight <= class.touch_weight) {
+                    "touch changed weight"
+                } else if !(class.mean_lots.is_finite() && class.mean_lots >= class.lower_lots as f64) {
+                    "mean lots"
+                } else if !(class.excitation_strength > 0.0 && class.excitation_strength < 1.0) {
+                    "excitation strength outside (0, 1)"
+                } else if !class.jump_ticks.is_finite()
+                    || !(class.jump_ticks_squared.is_finite() && class.jump_ticks_squared >= 0.0)
+                {
+                    "jump ticks"
+                } else if !(class.forecast_weight.is_finite() && class.forecast_weight >= 0.0)
+                    || !class.forecast_error_ticks.is_finite()
+                    || !(class.forecast_error_ticks_squared.is_finite() && class.forecast_error_ticks_squared >= 0.0)
+                {
+                    "forecast error"
+                } else {
+                    continue;
+                };
+                return fail(&format!("channel {channel} class from {} lots {what}", class.lower_lots));
+            }
+        }
+        if !self.joint_classes.is_empty() {
+            if self.joint_classes.len() != self.impacts.len() {
+                return fail("joint class lists do not match the channels");
+            }
+            for (channel, classes) in self.joint_classes.iter().enumerate() {
+                if classes.windows(2).any(|pair| {
+                    (pair[0].total_lower_lots, pair[0].ordinary_lower_lots)
+                        >= (pair[1].total_lower_lots, pair[1].ordinary_lower_lots)
+                }) {
+                    return fail(&format!("channel {channel} joint classes out of order"));
+                }
+                if classes.iter().any(|class| !class.valid()) {
+                    return fail(&format!("channel {channel} joint class"));
+                }
+                if classes.windows(2)
+                    .filter(|pair| pair[0].total_lower_lots == pair[1].total_lower_lots)
+                    .any(|pair| pair[0].total_upper_lots != pair[1].total_upper_lots)
+                {
+                    return fail(&format!("channel {channel} joint class bounds"));
+                }
+            }
+        }
+        if self.prospective.iter().any(|score| !score.valid()) {
+            return fail("prospective score");
         }
         Ok(())
     }

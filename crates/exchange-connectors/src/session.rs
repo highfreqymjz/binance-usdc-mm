@@ -838,13 +838,13 @@ impl Session {
         // Query timing is exogenous. A Funding-only batch carries the
         // booked amounts. Empty pages and unsupported cash or order batches
         // do not certify absence of unreported fills.
+        // Such a batch is no model sample (`training_exclusion`) and is
+        // applied without an economic review. It does not suspend the market
+        // model: the market memory is driven by public trades alone, and an
+        // empty or unsupported account page carries none (Tokyo 2026-12-13:
+        // every routine empty history page re-formed the memory from rest,
+        // 145 times in 4 minutes, and the model was rebuilt each time).
         let unsupported_query = unsupported_query(engine.state(), &frame);
-        if unsupported_query {
-            Self::suspend_query_model(
-                engine,
-                "historical account query lacks a joint observation contract",
-            )?;
-        }
         let metadata_only = metadata_only(engine.state(), &frame)?;
         let source = ReviewSource {
             name: frame.source.clone(),
@@ -1791,21 +1791,6 @@ impl Session {
             sequence
         };
         Ok(sequence)
-    }
-    /// Preserve the original posterior before a query changes canonical facts.
-    /// Query timing is neither a spontaneous notification hazard nor proof
-    /// of no fill; a later timer cannot repair that missing observation law.
-    fn suspend_query_model(engine: &mut Engine, reason: &str) -> Result<()> {
-        if engine.state().market.is_some()
-            && engine.state().model_fault.is_none()
-            && engine.state().model_unavailable.is_none()
-        {
-            engine.apply(Event::ModelUnavailable {
-                reason: reason.into(),
-                now_ns: engine.state().clock_ns,
-            })?;
-        }
-        Ok(())
     }
     /// See `clear_shutdown_on_reconcile`.
     pub fn set_clear_shutdown_on_reconcile(&mut self, clear: bool) {
