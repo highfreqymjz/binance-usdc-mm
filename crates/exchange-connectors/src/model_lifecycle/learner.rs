@@ -4528,6 +4528,31 @@ impl ControlSolver {
                 Err(reason) => current.last_refusal = Some(format!("model: {reason}")),
             }
         }
+        // The Trader's market memory was formed again (a recovery after a
+        // model outage, a restart) on the held basis: the held model's
+        // prehistory cut no longer covers that formation, so no decision can
+        // read it (`MarketLaw::prehistory_cut_at`). Restate the held law with
+        // the residual at that formation; this needs no new public fit.
+        if revised_market.is_none()
+            && let Some((held, _)) = &model
+            && let Some((sequence, hash, state)) = current.position.as_ref()
+            && let Some(installed) = state.model.as_deref()
+            && state.model_unavailable.is_none() && state.model_fault.is_none()
+            && held.market.shares_memory_basis(&installed.market)
+            && let Some(formed_ns) = state.model_since_ns
+            && held.market.prehistory_cut.as_ref().is_none_or(|bound|
+                !(bound.formed_from_ns..=bound.formed_through_ns).contains(&formed_ns))
+        {
+            let through = Watermark { sequence: *sequence, chain_sha256: mm_core::journal::hex(hash) };
+            let mut market = held.market.clone();
+            match prehistory_cut(&market, &through, formed_ns) {
+                Ok(cut) => {
+                    market.prehistory_cut = Some(cut);
+                    revised_market = Some(market);
+                }
+                Err(reason) => current.last_refusal = Some(format!("model: {reason}")),
+            }
+        }
         let refreshed_public_fit = revised_market.is_some() && candidate.is_some();
         // A newly installed parameter set necessarily started without
         // stays. Promote its own first complete observations even when
