@@ -3256,7 +3256,10 @@ impl State {
                 &coarse
             }
         };
-        let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)?;
+        let law_started = std::time::Instant::now();
+        let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)
+            .map_err(|reason| format!("{reason} (stage event law after {} ns)", law_started.elapsed().as_nanos()))?;
+        let law_ns = u64::try_from(law_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let events = law.as_law();
         let phases = pipeline::CommandPhases {
             laws: [&law.phases[0], &law.phases[1], &law.phases[2]],
@@ -3273,7 +3276,9 @@ impl State {
             .and_then(|record| record.decision.chosen())
             .map(|chosen| &chosen.candidate);
         let exposure_started = std::time::Instant::now();
-        let exposure = decide::exposure(&cut, &decision_law, previous_winner, &|_, _| Ok(()), work)?;
+        let exposure = decide::exposure(&cut, &decision_law, previous_winner, &|_, _| Ok(()), work)
+            .map_err(|reason| format!("{reason} (stage decision exposure after {} ns; event law {law_ns} ns)",
+                exposure_started.elapsed().as_nanos()))?;
         let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
@@ -3285,7 +3290,9 @@ impl State {
             funding: &settlements, budget: resolution,
             reference: self.previous_reference(model, tick, partition)?,
         };
-        let mut published = publication::build(&inputs, work)?;
+        let mut published = publication::build(&inputs, work).map_err(|reason| format!(
+            "{reason}; before it: event law {law_ns} ns, decision exposure {exposure_ns} ns over {} points and {} candidates",
+            exposure.points.len(), exposure.candidates.len()))?;
         let (baseline_valued, candidates_valued) = publication::candidate_coverage(&published, &inputs);
         let candidates_total = exposure.candidates.len();
         let exposure_complete = exposure.ended.is_none();
