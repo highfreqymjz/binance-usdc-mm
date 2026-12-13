@@ -4810,6 +4810,7 @@ impl State {
     pub fn funding_horizon_from_facts(
         &self, model: &Model, through: &crate::control::model::Watermark,
         predictions: &[crate::facts::LocalFundingPrediction],
+        renewal_lead_ns: u64,
     ) -> Result<crate::control::snapshot::HorizonFundingEvidence> {
         let now_ns = self.clock_ns;
         let mut operating_end_ns = self.valuation_end(model, now_ns)?;
@@ -4840,6 +4841,18 @@ impl State {
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(policy.timeout_ms as f64 / 1000.0);
         let disposal_ns = ((command_seconds(1) + rounds * command_seconds(0)) * 1e9).ceil() as u64;
+        // t < H ≤ T ≤ T_g ≤ T_evidence. Funding evidence is the upper bound,
+        // not the horizon. A release must stay applicable while it is
+        // produced and while its successor is: H − t ≥ 2·lead, with lead the
+        // measured solve plus delivery (`renewal_lead_ns`). Past H the
+        // cancel-and-reduce continuation runs to T and the measured disposal
+        // flattens by T_g; a longer T values nothing a decision reads before
+        // the successor replaces this release, so T = t + 2·lead. Before the
+        // first solve is measured (lead 0) only the evidence bounds T, and
+        // that solve's measurement sets the next.
+        if renewal_lead_ns > 0 {
+            operating_end_ns = operating_end_ns.min(now_ns.saturating_add(renewal_lead_ns.saturating_mul(2)));
+        }
         let target = operating_end_ns.saturating_add(disposal_ns);
         let cadence = history.following_regular_settlement_ms(forecast.next_funding_ms)
             .map(|following| following - forecast.next_funding_ms);

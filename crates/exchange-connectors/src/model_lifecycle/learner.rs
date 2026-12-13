@@ -4608,12 +4608,21 @@ impl ControlSolver {
                         super::resource_pressure::check_solver_memory,
                         solve_started,
                         // The command phases are refreshed for the next
-                        // release: they may take what is left before that
-                        // release must be handed over, never the review end.
+                        // release: they may take what is left before the
+                        // release in force must be handed over. Without one,
+                        // one measured renewal lead (solve + delivery); before
+                        // any solve is measured, the memory rule alone. The
+                        // review time bounds nothing here.
                         mm_core::control::inventory::ResourceLimitedWork::budget(
                             state.clock_ns,
-                            state.control.as_ref().map_or(expires_ns, |control| control.active_valid_until_ns().min(expires_ns))
-                                .saturating_sub(publication_reserve_ns),
+                            match state.control.as_ref() {
+                                Some(control) => control.active_valid_until_ns().saturating_sub(publication_reserve_ns),
+                                None if renewal_lead_ns > 0 => state.clock_ns.saturating_add(renewal_lead_ns),
+                                // No time rule: a span no clock reaches and an
+                                // Instant can still add (u64::MAX would overflow
+                                // `ResourceLimitedWork::new`'s deadline).
+                                None => state.clock_ns.saturating_add(u64::MAX >> 2),
+                            },
                         ),
                     )?;
                     let unscored = current.execution.select_command_phases(&mut law, installed_law, &mut work);
@@ -4815,7 +4824,7 @@ impl ControlSolver {
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving && !needs_stays).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
-                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions);
+                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions, renewal_lead_ns);
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {

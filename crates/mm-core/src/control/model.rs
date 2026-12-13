@@ -1835,7 +1835,8 @@ impl Model {
     pub fn same_economic_law(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version
             && self.contract_sha256 == other.contract_sha256
-            && self.expires_ns == other.expires_ns
+            // The review time is not part of the law: a later re-read of
+            // the same evidence changes nothing a decision reads.
             && self.support == other.support
             && self.market.parameters_sha256 == other.market.parameters_sha256
             && self.market.shares_memory_basis(&other.market)
