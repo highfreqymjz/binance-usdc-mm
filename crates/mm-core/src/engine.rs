@@ -11478,10 +11478,14 @@ impl Engine {
         let installed = self.state.model.as_deref().ok_or("model replacement lacks an installed model")?;
         replacement.validate()?;
         self.state.check_model_contract(replacement)?;
-        if now_ns >= replacement.expires_ns || !replacement.covers_model_evidence(installed)
+        // The review time `expires_ns` asks for the evidence to be re-read;
+        // it does not end a model's use (final design §6.2), so a replacement
+        // past it is not refused for that (Tokyo 2026-12-13: a new-basis
+        // publication was deferred as "unexpired" at every turn).
+        if !replacement.covers_model_evidence(installed)
             || replacement.market.shares_memory_basis(&installed.market)
         {
-            return Err("replacement requires an unexpired model with a new memory basis and current evidence".into());
+            return Err("replacement requires a model with a new memory basis and current evidence".into());
         }
         self.authenticate_publication_cuts(model_publication_cuts(replacement))?;
         self.apply(Event::RetireModel {
