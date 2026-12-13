@@ -58,36 +58,94 @@ as_mm() {
 # archived, never deleted. handback.json names the promoted ledger's last
 # record: the Trader resumes it with the takeover halt latched, and only its
 # first complete venue reconciliation clears what the takeover left.
+# The handback is resumable. Its progress is in handback.pending
+# (archive path and verified head), written atomically before anything
+# moves. The emergency ledger stays whole until the promoted copy verifies
+# and handback.json is durable, so an interruption at any step leaves either
+# the watchdog's ledger intact (it is restarted on any failure) or a
+# finished handback; running start again resumes from the marker.
+handback_verify() {
+  as_mm "$bin/exchange-connectors" --venue "$(set -a; . "$env"; echo "$VENUE")" \
+      --environment live --symbol "$(set -a; . "$env"; echo "$SYMBOL")" \
+      wal-verify --wal "$1" | python3 -I -c '
+import json, sys
+report = json.load(sys.stdin)
+head = report["head_sequence"]
+if type(head) is not int or head <= 0 or report.get("gap") or report.get("torn_tail"):
+    sys.exit("ledger is not a complete verified chain")
+print(head)'
+}
+
+handback_fail() {
+  echo "$1: the watchdog keeps protecting on $dir/emergency; run start again to resume" >&2
+  systemctl start "$watchdog"
+  exit 3
+}
+
 handback() {
-  local stamp archive head
+  local stamp archive head promoted marker=$dir/handback.pending
   if systemctl is-active --quiet "$real"; then
     echo "a watchdog takeover is present while the Trader runs: not handing back" >&2
     exit 3
   fi
   systemctl stop "$watchdog"
-  if ! head=$(as_mm "$bin/exchange-connectors" --venue "$(set -a; . "$env"; echo "$VENUE")" \
-      --environment live --symbol "$(set -a; . "$env"; echo "$SYMBOL")" \
-      wal-verify --wal "$dir/emergency/core.wal" | python3 -I -c '
-import json, sys
-report = json.load(sys.stdin)
-head = report["head_sequence"]
-if type(head) is not int or head <= 0 or report.get("gap") or report.get("torn_tail"):
-    sys.exit("emergency ledger is not a complete verified chain")
-print(head)'); then
-    echo "the emergency ledger does not verify: the watchdog keeps protecting; inspect $dir/emergency" >&2
-    systemctl start "$watchdog"
-    exit 3
+  if [[ -f $marker && ! -e $dir/emergency/core.wal ]]; then
+    # Interrupted after the emergency ledger was archived: the promoted
+    # ledger and handback.json are already in place.
+    [[ -f $dir/handback.json ]] || { echo "handback marker without its emergency ledger or handback.json: inspect $dir" >&2; exit 3; }
+    archive=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"])' "$marker")
+    mv -- "$marker" "$archive/handback.pending"
+    sync -f -- "$dir"
+    return 0
   fi
-  stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  archive=$dir/archive/handback-$stamp
+  if [[ -f $marker ]]; then
+    archive=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"])' "$marker")
+    head=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["head"])' "$marker")
+  else
+    head=$(handback_verify "$dir/emergency/core.wal") || handback_fail "the emergency ledger does not verify"
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    archive=$dir/archive/handback-$stamp
+    printf '{"archive":"%s","head":%s}\n' "$archive" "$head" >"$marker.new"
+    chown mm:mm "$marker.new"
+    sync -- "$marker.new"
+    mv -f -- "$marker.new" "$marker"
+    sync -f -- "$dir"
+  fi
   install -d -o mm -g mm -m 0750 "$dir/archive" "$archive" "$archive/primary"
-  find "$dir" -maxdepth 1 -name 'core.wal*' -exec mv -t "$archive/primary" -- {} +
-  find "$dir/emergency" -maxdepth 1 -name 'core.wal*' -exec mv -t "$dir" -- {} +
+  # Primary segments leave for the archive (resumable: what is left moves).
+  # Copies carry the .promoted suffix or sit in promoting/ until the whole
+  # promoted ledger verifies; a resume after a partial promotion archives
+  # those partial segments too and copies again from the intact emergency
+  # ledger, so nothing is lost.
+  find "$dir" -maxdepth 1 -name 'core.wal*' ! -name '*.promoted' -exec mv -t "$archive/primary" -- {} +
+  sync -f -- "$archive/primary"
+  # Copy, never move, the emergency ledger, and verify the copy.
+  for segment in "$dir"/emergency/core.wal*; do
+    [[ -e $segment ]] || continue
+    install -o mm -g mm -m 0640 -- "$segment" "$dir/$(basename -- "$segment").promoted" \
+      || handback_fail "copying $segment failed"
+  done
+  sync -f -- "$dir"
+  install -d -o mm -g mm -m 0750 "$dir/promoting"
+  for segment in "$dir"/core.wal*.promoted; do
+    mv -f -- "$segment" "$dir/promoting/$(basename -- "${segment%.promoted}")"
+  done
+  promoted=$(handback_verify "$dir/promoting/core.wal") || handback_fail "the promoted copy does not verify"
+  [[ $promoted == "$head" ]] || handback_fail "the promoted copy ends at $promoted, not $head"
+  find "$dir/promoting" -maxdepth 1 -name 'core.wal*' -exec mv -t "$dir" -- {} +
+  rmdir -- "$dir/promoting"
+  sync -f -- "$dir"
   printf '{"schema":"mm-handback-v1","last_sequence":%s}\n' "$head" >"$dir/handback.json.new"
   chown mm:mm "$dir/handback.json.new"
   chmod 0640 "$dir/handback.json.new"
+  sync -- "$dir/handback.json.new"
   mv -f -- "$dir/handback.json.new" "$dir/handback.json"
+  sync -f -- "$dir"
+  # Protection ownership moves only now: the promoted ledger is complete and
+  # named. The emergency ledger is archived whole, then the marker leaves.
   mv -- "$dir/emergency" "$archive/emergency"
+  mv -- "$marker" "$archive/handback.pending"
+  sync -f -- "$dir"
   echo "watchdog takeover handed back at record $head; primary segments archived in $archive"
 }
 
@@ -100,7 +158,7 @@ do_start() {
     venue=$(set -a; . "$env"; echo "$VENUE")
     as_mm python3 -I "$bin/mm-mkconfig.py" --venue "$venue" --symbol "$symbol" --out "$dir"
   fi
-  if [[ -e $dir/emergency/core.wal ]]; then
+  if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
     handback
   fi
   systemctl start "$watchdog"
