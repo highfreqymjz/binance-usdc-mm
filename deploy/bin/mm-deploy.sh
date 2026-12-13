@@ -151,6 +151,14 @@ handback() {
   mv -- "$dir/emergency" "$archive/emergency"
   mv -- "$marker" "$archive/handback.pending"
   sync -f -- "$dir"
+  # The stopped watchdog's writer lease (authority.json, CLOCK_MONOTONIC)
+  # must have provably expired before the Trader acquires it; otherwise the
+  # Trader refuses to start and the watchdog takes over again.
+  python3 -I -c '
+import json, sys, time
+lease = json.load(open(sys.argv[1]))["lease"]
+while time.clock_gettime_ns(time.CLOCK_MONOTONIC) <= lease["valid_until_ns"]:
+    time.sleep(0.2)' "$dir/authority.json"
   echo "watchdog takeover handed back at record $head; primary segments archived in $archive"
 }
 
