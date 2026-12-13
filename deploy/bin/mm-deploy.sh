@@ -276,7 +276,14 @@ case $operation in
   stop) do_stop ;;
   restart) do_stop; do_start ;;
   status) do_status ;;
-  switch) do_stop; do_switch "$1"; do_start ;;
+  # A takeover is handed back before the install, which runs with every mm
+  # unit stopped: the watchdog stops only once the promoted ledger and
+  # handback.json are durable, and start brings both units back on it.
+  switch)
+    do_stop
+    if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then handback; fi
+    do_switch "$1"
+    do_start ;;
   *) exit 64 ;;
 esac
 SERVER_SH
