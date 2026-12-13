@@ -16,7 +16,7 @@ REQUIRED = {
     *("bin/" + name for name in (
         "mm-real-run",
         "mm-real-stop", "mm-watchdog-run", "mm-watchdog-stop",
-        "mm-mkconfig.py", "mm-report.py", "mm-preflight.sh",
+        "mm-mkconfig.py",
         "mm-release-manifest.py", "mm-release-install.sh",
     )),
     *("systemd/" + name for name in (
@@ -136,12 +136,6 @@ def verify(root, expected=None, machine=None, production=False):
 
 
 
-AUTHORIZATION_FIELDS = {
-    "schema", "approved_by", "approved_at", "expires_at", "config_sha256",
-    "binary_sha256", "scope",
-}
-
-
 def controlled_bytes(path, maximum, label):
     """Validate permissions and bounded bytes on the same no-follow descriptor."""
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -161,65 +155,6 @@ def controlled_bytes(path, maximum, label):
                 != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
             raise ValueError(label + " changed while being read or exceeds its byte limit")
     return raw
-
-
-def verify_authorization(path, config_path, binary, venue, symbol, environment,
-                         allow_expired_protection=False):
-    """Bind explicit approval to the exact config bytes and executable."""
-    auth = json.loads(controlled_bytes(path, 65536, "authorization"),
-                      object_pairs_hook=unique_object)
-    # Old authorization files may still be needed to unwind real obligations.
-    fields = set(auth) if isinstance(auth, dict) else set()
-    if fields != AUTHORIZATION_FIELDS | {"account_product_access_confirmed"} and not (
-            allow_expired_protection and fields == AUTHORIZATION_FIELDS):
-        raise ValueError("authorization has missing or unknown fields")
-    if not allow_expired_protection and auth.get("account_product_access_confirmed") is not True:
-        raise ValueError("Live launch requires explicit confirmation of account and product eligibility")
-    if auth["schema"] != "mm-real-adaptive-authorization-v1":
-        raise ValueError("unknown Real authorization schema")
-    if not isinstance(auth["approved_by"], str) or not auth["approved_by"].strip():
-        raise ValueError("approved_by is required")
-    def timestamp(key):
-        if not isinstance(auth[key], str):
-            raise ValueError(key + " must be a timestamp string")
-        value = datetime.datetime.fromisoformat(auth[key].replace("Z", "+00:00"))
-        if value.tzinfo is None:
-            raise ValueError(key + " must include its UTC offset")
-        return value
-    approved, expires = timestamp("approved_at"), timestamp("expires_at")
-    now = datetime.datetime.now(datetime.timezone.utc)
-    if approved > now or expires <= approved or (not allow_expired_protection and now >= expires):
-        raise ValueError("authorization approval/expiry interval is not valid for this action")
-    config_bytes = controlled_bytes(config_path, 16 * 1024 * 1024, "config")
-    config = json.loads(config_bytes, object_pairs_hook=unique_object)
-    lifecycle = config.get("model_lifecycle")
-    if not isinstance(lifecycle, dict):
-        raise ValueError("Real authorization requires the configured model lifecycle")
-    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-    delta = expires - epoch
-    expires_ns = ((delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds) * 1000
-    mandate = config["core"]["mandate"]
-    horizon = mandate.get("expires_ns")
-    if type(horizon) is not int or not 0 < horizon <= expires_ns:
-        raise ValueError("adaptive Real requires a finite Core authorization end T within the launch authorization")
-    cutoff = mandate.get("disposal_cutoff_ns")
-    if (cutoff is not None or not allow_expired_protection) and (
-            type(cutoff) is not int or not horizon <= cutoff < (1 << 64)):
-        raise ValueError("adaptive Real requires an explicit Core disposal cutoff T_g at or after T")
-    for key, actual in (("config_sha256", hashlib.sha256(config_bytes).hexdigest()),
-                        ("binary_sha256", digest(Path(binary)))):
-        if not isinstance(auth[key], str) or not re.fullmatch(r"[0-9a-f]{64}", auth[key]) or actual != auth[key]:
-            raise ValueError(key + " differs from the approved artifact")
-    binding = config["binding"]
-    identity = binding["contract"]["identity"]
-    if (venue != "binance" or environment != "live"
-            or (binding["venue"], binding["environment"], identity["instrument"]) != (venue, environment, symbol)):
-        raise ValueError("execution config does not match the service environment")
-    expected = {"venue": venue, "environment": environment, "symbol": symbol,
-                "account": identity["account"], "exit_policy": mandate["exit_policy"]}
-    if not all(isinstance(v, str) and v.strip() for v in expected.values()) or auth["scope"] != expected:
-        raise ValueError("authorization scope differs from account, market or exit policy")
-    return auth["config_sha256"]
 
 
 def main():

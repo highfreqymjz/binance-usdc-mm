@@ -1,9 +1,33 @@
 #!/usr/bin/env bash
-# Run on the operator host. Deployment activation requires stopped services.
+# Operate the one market-making instance on HOST. Run on the operator host.
+#
+#   bash mm-deploy.sh start   HOST
+#   bash mm-deploy.sh stop    HOST
+#   bash mm-deploy.sh restart HOST
+#   bash mm-deploy.sh status  HOST
+#   bash mm-deploy.sh update  HOST OUT_DIR --toolchain VERSION [cross-build options]
+#
+# One fixed instance ("mm"): one Trader (mm-real@mm) and its independent
+# Watchdog (mm-watchdog@mm). The operator provides only /etc/mm/mm.env
+# (VENUE, SYMBOL, ENVIRONMENT=live and the API credentials, mode 0600,
+# owner mm). Operation is continuous: no deadline, policy or approval file.
+#
+# start    first start generates the config from the venue (fresh instance,
+#          inception now); a later start resumes the same WAL and state.
+# stop     cancel every order, reduce the position to zero with reduce-only
+#          orders, reconcile and exit. The Watchdog is stopped only after a
+#          clean flat stop; otherwise it keeps protecting what is left.
+# restart  stop, then start.
+# update   cold upgrade: build and upload the release, stop, install and
+#          switch, then start. Same persistent versions: the state resumes.
+#          A changed model/snapshot/statistics version: the learning cache is
+#          set aside and relearned. A changed Core state version: the stopped
+#          (flat) instance directory is archived whole (WAL and accounting
+#          kept) and a new instance starts with a new WAL.
+# status   release, services, memory and the last stop report.
 set -euo pipefail
 usage() {
-  echo 'usage: bash mm-deploy.sh deploy HOST OUT_DIR [--switch] --toolchain VERSION [cross-build options]' >&2
-  echo '       bash mm-deploy.sh {start|status|stop} HOST INSTANCE' >&2
+  sed -n '4,8p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
   exit 64
 }
 (( $# >= 2 )) || usage
@@ -11,119 +35,145 @@ operation=$1
 host=$2
 shift 2
 [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] || exit 64
-case "$operation" in
-  start|status|stop)
-    (( $# == 1 )) || usage
-    instance=$1
-    [[ $instance =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || usage
-    real="mm-real@$instance.service"
-    watchdog="mm-watchdog@$instance.service"
-    if [[ $operation == status ]]; then
-      exec ssh -o BatchMode=yes "$host" "python3 -I - '$real' '$watchdog'" <<'PY_STATUS'
-import os
-from pathlib import Path
-import subprocess
-import sys
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-print(os.readlink("/opt/mm/current"), flush=True)
-properties = (
-    "Id,ActiveState,SubState,MainPID,ExecMainStartTimestampMonotonic,"
-    "Result,ControlGroup,CPUUsageNSec,MemoryCurrent,MemoryPeak"
-)
-output = subprocess.run(
-    ["systemctl", "show", "--property", properties, *sys.argv[1:]],
-    check=True, text=True, stdout=subprocess.PIPE,
-).stdout
-for block in output.strip().split("\n\n"):
-    fields = dict(line.split("=", 1) for line in block.splitlines())
-    rss = peak_rss = "unavailable"
-    pid = fields.get("MainPID", "")
-    if pid.isdecimal() and int(pid) > 0 and fields.get("ControlGroup"):
-        process = Path("/proc") / pid
-        try:
-            groups = (process / "cgroup").read_text().splitlines()
-            if any(group.rsplit(":", 1)[-1] == fields["ControlGroup"] for group in groups):
-                memory = {}
-                for line in (process / "status").read_text().splitlines():
-                    key, _, value = line.partition(":")
-                    if key in ("VmRSS", "VmHWM"):
-                        number, unit = value.split()
-                        if unit == "kB":
-                            memory[key] = int(number) * 1024
-                rss = memory.get("VmRSS", rss)
-                peak_rss = memory.get("VmHWM", peak_rss)
-        except OSError:
-            pass
-    print(block)
-    print(f"MainRSSBytes={rss}\nMainPeakRSSBytes={peak_rss}\n")
-PY_STATUS
+# The server-side operations, shared by every command.
+read -r -d '' SERVER <<'SERVER_SH' || true
+set -euo pipefail
+instance=mm
+env=/etc/mm/$instance.env
+dir=/var/lib/mm/$instance
+real=mm-real@$instance.service
+watchdog=mm-watchdog@$instance.service
+bin=/opt/mm/current/bin
+
+as_mm() {
+  sudo -n -u mm bash -c 'set -a; . "$1"; set +a; shift; exec "$@"' _ "$env" "$@"
+}
+
+do_start() {
+  [[ -f $env ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
+  if [[ ! -f $dir/config.json ]]; then
+    install -d -o mm -g mm -m 0750 "$dir"
+    # shellcheck disable=SC1090
+    symbol=$(set -a; . "$env"; echo "$SYMBOL")
+    venue=$(set -a; . "$env"; echo "$VENUE")
+    as_mm python3 -I "$bin/mm-mkconfig.py" --venue "$venue" --symbol "$symbol" --out "$dir"
+  fi
+  if [[ -e $dir/emergency/core.wal ]]; then
+    echo "the watchdog has taken over ($dir/emergency/core.wal): resolve the takeover before starting" >&2
+    exit 3
+  fi
+  systemctl start "$watchdog"
+  systemctl start "$real"
+  systemctl --no-pager --lines=0 status "$real" "$watchdog" || true
+}
+
+do_stop() {
+  if systemctl is-active --quiet "$real"; then
+    systemctl stop "$real"
+  fi
+  report=$dir/report.json
+  if [[ -f $report ]] && python3 -I -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)' "$report"; then
+    systemctl stop "$watchdog" || true
+    echo "stopped: flat and reconciled"
+  else
+    echo "stopped unclean or with inventory: the watchdog keeps protecting ($watchdog)" >&2
+    [[ -f $report ]] && python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print({k: r.get(k) for k in ("clean_shutdown","position","halted")})' "$report" >&2
+    exit 1
+  fi
+}
+
+do_status() {
+  readlink /opt/mm/current || true
+  properties="Id,ActiveState,SubState,MainPID,Result,CPUUsageNSec,MemoryCurrent,MemoryPeak"
+  systemctl show --property "$properties" "$real" "$watchdog" || true
+  for f in report.json watchdog-report.json; do
+    if [[ -f $dir/$f ]]; then
+      python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(sys.argv[2], {k: r.get(k) for k in ("clean_shutdown","position","halted","decisions","failures","peak_rss_bytes")})' "$dir/$f" "$f"
     fi
-    exec ssh -o BatchMode=yes "$host" "sudo -n systemctl '$operation' '$real'"
+  done
+  [[ -e $dir/emergency/core.wal ]] && echo "watchdog takeover present: $dir/emergency/core.wal"
+  return 0
+}
+
+# Versions of the persistent formats of a binary, as one JSON line.
+versions() {
+  "$1" --venue binance --environment live --symbol VERSIONS versions 2>/dev/null || echo '{}'
+}
+
+# Install the uploaded release and handle persistent-format changes. The
+# instance is stopped (flat) before this runs.
+do_switch() {
+  dest=$1
+  old=$(versions "$bin/exchange-connectors")
+  new=$(versions "$dest/bin/exchange-connectors")
+  bash "$dest/bin/mm-release-install.sh" --release "$dest" --switch
+  [[ -d $dir ]] || return 0
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  change=$(python3 -I -c '
+import json, sys
+old, new = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+if not old or old.get("state") != new.get("state") or old.get("snapshot") != new.get("snapshot"):
+    print("state")
+elif any(old.get(k) != new.get(k) for k in ("model", "online_stats")):
+    print("model")
+else:
+    print("same")' "$old" "$new")
+  case $change in
+    state)
+      install -d -m 0700 /var/lib/mm-retired
+      mv -- "$dir" "/var/lib/mm-retired/$instance-$stamp"
+      echo "Core state version changed: archived the instance to /var/lib/mm-retired/$instance-$stamp; a new instance starts with a new WAL"
+      ;;
+    model)
+      if [[ -f $dir/model_lifecycle.json ]]; then
+        install -d -o mm -g mm -m 0750 "$dir/archive"
+        mv -- "$dir/model_lifecycle.json" "$dir/archive/model_lifecycle.$stamp.json"
+      fi
+      echo "model version changed: learning cache set aside; the model is relearned"
+      ;;
+    same) echo "persistent versions unchanged: the state resumes" ;;
+  esac
+}
+
+operation=$1
+shift
+case $operation in
+  start) do_start ;;
+  stop) do_stop ;;
+  restart) do_stop; do_start ;;
+  status) do_status ;;
+  switch) do_stop; do_switch "$1"; do_start ;;
+  *) exit 64 ;;
+esac
+SERVER_SH
+
+server() {
+  ssh -o BatchMode=yes "$host" "sudo -n bash -c $(printf '%q' "$SERVER") _ $(printf '%q ' "$@")"
+}
+
+case $operation in
+  start|stop|restart|status)
+    (( $# == 0 )) || usage
+    server "$operation"
     ;;
-  deploy)
+  update)
     (( $# >= 2 )) || usage
+    out=$1
+    shift
+    for arg in "$@"; do
+      case $arg in --out|--deployed-commit|--deployed-build-key|-h|--help) echo "invalid build argument: $arg" >&2; exit 64;; esac
+    done
+    # Always a full release from this source: never old binaries under new scripts.
+    release=$(bash "$here/mm-release-build.sh" --out "$out" "$@")
+    [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid build result' >&2; exit 1; }
+    dest=$(bash "$here/mm-release-upload.sh" "$out/$release" "$host")
+    [[ $dest =~ ^/var/tmp/mm-upload\.[A-Za-z0-9]{10}/[0-9a-f]{64}$ && ${dest##*/} == "$release" ]] || exit 1
+    server switch "$dest"
     ;;
   *) usage ;;
 esac
-out=$1
-shift
-activate=
-if [[ $1 == --switch ]]; then activate=--switch; shift; fi
-(( $# > 0 )) || usage
-for arg in "$@"; do
-  case $arg in --out|--deployed-commit|--deployed-build-key|-h|--help) echo "invalid build argument: $arg" >&2; exit 64;; esac
-done
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-previous=$(ssh -o BatchMode=yes "$host" 'python3 -I -' <<'PY'
-import hashlib, json, os, re
-from pathlib import Path
-current = Path('/opt/mm/current')
-if os.path.lexists(current):
-    if not current.is_symlink():
-        raise SystemExit('current must be a release symlink')
-    release = current.resolve(strict=True)
-    if release.parent != Path('/opt/mm/releases') or not re.fullmatch('[0-9a-f]{64}', release.name):
-        raise SystemExit('unexpected current release path')
-    raw = (release / 'manifest.json').read_bytes()
-    if hashlib.sha256(raw).hexdigest() != release.name:
-        raise SystemExit('current manifest digest mismatch')
-    data = json.loads(raw)
-    commit = data['source_commit']
-    if data.get('source_clean') is not True or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', commit):
-        raise SystemExit('current manifest lacks clean source identity')
-    def verified(name):
-        raw = (release / name).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != data['files'][name]:
-            raise SystemExit('build metadata digest mismatch')
-        return json.loads(raw)
-    if {'abi.json', 'build-provenance.json'} <= data['files'].keys():
-        abi = verified('abi.json')
-        build = verified('build-provenance.json')
-        if build.get('schema') != 'mm-build-provenance-v3' or build.get('cargo_profile') != 'release':
-            raise SystemExit(0)
-        values = [data['rustc'], data['target_triple'], abi['glibc_ceiling'],
-                  build['host_triple'], '1' if build['cross_zig'] else '0',
-                  build['zig_version'] or '', build['cargo_zigbuild_version'] or '',
-                  build['cargo_profile']]
-        print(release.name, commit, hashlib.sha256('\n'.join(values).encode()).hexdigest())
-PY
-)
-base=()
-if [[ -n $previous ]]; then
-  read -r previous_release previous_commit previous_key <<<"$previous"
-  [[ $previous_key =~ ^[0-9a-f]{64}$ ]] || exit 1
-  base=(--deployed-commit "$previous_commit" --deployed-build-key "$previous_key")
-fi
-release=$(bash "$here/mm-release-build.sh" --out "$out" ${base[@]+"${base[@]}"} "$@")
-if [[ -z $release ]]; then
-  echo "unchanged release=$previous_release source=$previous_commit" >&2
-  exit 0
-fi
-[[ $release =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid build result' >&2; exit 1; }
-dest=$(bash "$here/mm-release-upload.sh" "$out/$release" "$host")
-[[ $dest =~ ^/var/tmp/mm-upload\.[A-Za-z0-9]{10}/[0-9a-f]{64}$ && ${dest##*/} == "$release" ]] || exit 1
-cleanup_upload() {
-  ssh -o BatchMode=yes "$host" "rm -rf -- '$(dirname "$dest")'" >/dev/null 2>&1 || true
-}
-trap cleanup_upload EXIT
-ssh -o BatchMode=yes "$host" "bash '$dest/bin/mm-release-install.sh' --release '$dest' $activate"
