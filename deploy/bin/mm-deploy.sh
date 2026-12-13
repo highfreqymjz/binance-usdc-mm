@@ -51,6 +51,46 @@ as_mm() {
   sudo -n -u mm bash -c 'set -a; . "$1"; set +a; shift; exec "$@"' _ "$env" "$@"
 }
 
+# Hand a watchdog takeover back to the Trader. The emergency ledger is a
+# verified continuation of the primary chain (the watchdog forked it after
+# fencing the primary) carrying every protective action and open
+# obligation. It becomes the Trader's WAL; the replaced primary segments are
+# archived, never deleted. handback.json names the promoted ledger's last
+# record: the Trader resumes it with the takeover halt latched, and only its
+# first complete venue reconciliation clears what the takeover left.
+handback() {
+  local stamp archive head
+  if systemctl is-active --quiet "$real"; then
+    echo "a watchdog takeover is present while the Trader runs: not handing back" >&2
+    exit 3
+  fi
+  systemctl stop "$watchdog"
+  if ! head=$(as_mm "$bin/exchange-connectors" --venue "$(set -a; . "$env"; echo "$VENUE")" \
+      --environment live --symbol "$(set -a; . "$env"; echo "$SYMBOL")" \
+      wal-verify --wal "$dir/emergency/core.wal" | python3 -I -c '
+import json, sys
+report = json.load(sys.stdin)
+head = report["head_sequence"]
+if type(head) is not int or head <= 0 or report.get("gap") or report.get("torn_tail"):
+    sys.exit("emergency ledger is not a complete verified chain")
+print(head)'); then
+    echo "the emergency ledger does not verify: the watchdog keeps protecting; inspect $dir/emergency" >&2
+    systemctl start "$watchdog"
+    exit 3
+  fi
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  archive=$dir/archive/handback-$stamp
+  install -d -o mm -g mm -m 0750 "$dir/archive" "$archive" "$archive/primary"
+  find "$dir" -maxdepth 1 -name 'core.wal*' -exec mv -t "$archive/primary" -- {} +
+  find "$dir/emergency" -maxdepth 1 -name 'core.wal*' -exec mv -t "$dir" -- {} +
+  printf '{"schema":"mm-handback-v1","last_sequence":%s}\n' "$head" >"$dir/handback.json.new"
+  chown mm:mm "$dir/handback.json.new"
+  chmod 0640 "$dir/handback.json.new"
+  mv -f -- "$dir/handback.json.new" "$dir/handback.json"
+  mv -- "$dir/emergency" "$archive/emergency"
+  echo "watchdog takeover handed back at record $head; primary segments archived in $archive"
+}
+
 do_start() {
   [[ -f $env ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
   if [[ ! -f $dir/config.json ]]; then
@@ -61,8 +101,7 @@ do_start() {
     as_mm python3 -I "$bin/mm-mkconfig.py" --venue "$venue" --symbol "$symbol" --out "$dir"
   fi
   if [[ -e $dir/emergency/core.wal ]]; then
-    echo "the watchdog has taken over ($dir/emergency/core.wal): resolve the takeover before starting" >&2
-    exit 3
+    handback
   fi
   systemctl start "$watchdog"
   systemctl start "$real"
