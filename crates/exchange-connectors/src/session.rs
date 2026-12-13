@@ -1741,9 +1741,6 @@ impl Session {
             ..
         } = private::stage_fills(&self.binding, engine.state(), fills)?;
         let carried_facts = !extra.is_empty();
-        let observes_terminal_cash = engine.state().config.mandate.expires_ns
-            .zip(engine.state().config.mandate.disposal_cutoff_ns)
-            .is_some_and(|(end, cutoff)| cutoff > end && now_ns > end);
         extra.retain(|fact| match fact {
             mm_core::input::Fact::Cash {
                 id,
@@ -1751,8 +1748,7 @@ impl Session {
                 residual,
                 capital,
                 ..
-            } => (observes_terminal_cash && !*capital)
-                || engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital)),
+            } => engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital)),
             _ => true,
         });
         if carried_facts && extra.is_empty() && fills.is_empty() {

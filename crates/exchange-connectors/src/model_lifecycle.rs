@@ -676,7 +676,7 @@ impl Lifecycle {
             let mandate = &state.config.mandate;
             if mandate.operating.is_some()
                 && state.operating_opening.as_ref().is_some_and(|opening| opening.completed_ns <= now_ns)
-                && mandate.expires_ns.is_some_and(|end| now_ns < end)
+                && state.operating_ledger.closing.is_none()
             {
                 self.status.operating_continuation_samples = self.status.operating_continuation_samples.saturating_add(1);
                 if self.status.phase == Phase::Active
@@ -718,8 +718,8 @@ impl Lifecycle {
             self.status.refusal = Some("published model belongs to another contract".into());
             return Ok(());
         }
-        if Some(model.expires_ns) != engine.state().config.mandate.expires_ns {
-            self.status.refusal = Some("published model binds another authorization end".into());
+        if model.expires_ns <= now_ns {
+            self.status.refusal = Some("published model is past its economic domain".into());
             return Ok(());
         }
         self.status.publication_lag_records = engine.committed_watermark().0

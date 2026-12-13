@@ -150,6 +150,11 @@ enum Mode {
         #[arg(long)]
         checkpoint: PathBuf,
     },
+    /// The persistent-format versions this binary reads and writes (Core
+    /// state/WAL, control snapshot, model, online statistics), offline: the
+    /// deployment entry compares them with an instance's to tell a
+    /// compatible update from a migration to a new WAL.
+    Versions,
     /// Validate a complete execution config offline without requesting credentials.
     ValidateExecution {
         #[arg(long)]
@@ -582,6 +587,15 @@ fn run_cli(cli: Cli) -> Result<()> {
                 note,
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
+        }
+        Mode::Versions => {
+            write_json(&mut std::io::stdout().lock(), &serde_json::json!({
+                "state": mm_core::engine::STATE_VERSION,
+                "snapshot": mm_core::control::snapshot::SNAPSHOT_SCHEMA_VERSION,
+                "model": mm_core::control::model::MODEL_SCHEMA_VERSION,
+                "online_stats": mm_core::joint::online::ONLINE_STATS_VERSION,
+            }))?;
+            Ok(())
         }
         Mode::WalVerify { wal } => {
             let report = mm_core::engine::Engine::verify_offline(wal, cli.maximum_bytes)?;

@@ -36,15 +36,12 @@ if [[ ! -f $config ]]; then
   exit 78
 fi
 
-# Emergency protection uses the same explicitly approved executable/config
-# identity as the primary. An expired risk-start authorization must never
-# disable cancellation or reconciliation of already existing exposure.
-etc=${MM_CONFIG_DIR:-/etc/mm}
-auth=$etc/$instance.authorization.json
-if ! authorization=$(python3 -I - "$auth" "$config" "$bin" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "${BASH_SOURCE[0]}" <<'PY_AUTH'
-import importlib.util, platform, sys
+# The executable and launcher must come from one verified immutable
+# release; the config is run under its own SHA-256 (no separate approval file).
+if ! identity=$(python3 -I - "$config" "$bin" "${BASH_SOURCE[0]}" <<'PY_RELEASE'
+import hashlib, importlib.util, platform, sys
 from pathlib import Path
-path, config_path, binary, venue, symbol, environment, launcher = sys.argv[1:]
+config_path, binary, launcher = sys.argv[1:]
 try:
     binary_path = Path(binary).resolve(strict=True)
     release = binary_path.parent.parent
@@ -55,23 +52,19 @@ try:
     manifest = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(manifest)
     manifest.verify(release, release.name, platform.machine(), production=True)
-    approved_config_sha = manifest.verify_authorization(path, config_path, binary_path, venue, symbol,
-                                  environment, allow_expired_protection=True)
     if "\n" in str(binary_path) or "\r" in str(binary_path):
         raise ValueError("invalid executable path")
-    print(approved_config_sha)
+    print(hashlib.sha256(manifest.controlled_bytes(config_path, 16 * 1024 * 1024, "config")).hexdigest())
     print(binary_path)
 except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
     sys.exit("mm-watchdog-run: " + str(error))
-PY_AUTH
+PY_RELEASE
 )
 then
   exit 77
 fi
-# Execute the exact immutable release path checked above, even if current
-# changes before the child starts. The first line is the approved config SHA.
-approved_config_sha=$(sed -n 1p <<<"$authorization")
-bin=$(sed -n 2p <<<"$authorization")
+approved_config_sha=$(sed -n 1p <<<"$identity")
+bin=$(sed -n 2p <<<"$identity")
 
 # The Rust watchdog owns creation/resume of this pair. Empty pre-created
 # files falsely select resume and break the initial fork/recovery contract.

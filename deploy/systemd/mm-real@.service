@@ -1,9 +1,7 @@
-# Execution on the selected Live account, separately authorized.
-# The config must carry model_lifecycle, execution (private feed +
-# durable-before-send) and an operating authorization in
-# core.mandate. This unit can send orders; it is started only after the user
-# has explicitly authorized account, market, capital, risk mandate, exit
-# policy and deadman/watchdog on this host.
+# Continuous execution on the Live account (started by `mm-deploy.sh start`).
+# The config carries model_lifecycle, execution (private feed +
+# durable-before-send) and the operating permission in core.mandate; it runs
+# until stopped. This unit can send orders.
 #
 # Instance name = run directory under /var/lib/mm, e.g.
 #   mm-real@<instance>.service -> /var/lib/mm/<instance>/config.json
@@ -11,7 +9,7 @@
 # /etc/mm/<instance>.env.
 # See deploy/README.md.
 [Unit]
-Description=Execution %i (Live, separately authorized)
+Description=Execution %i (Live, continuous)
 Wants=network-online.target time-sync.target
 After=network-online.target time-sync.target
 StartLimitIntervalSec=1800
@@ -24,13 +22,13 @@ Group=mm
 EnvironmentFile=/etc/mm/%i.env
 Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=300
 ExecStart=/opt/mm/current/bin/mm-real-run %i
-# Clean stop: write the stop file, then freeze new risk, fence the sender and
-# wait for the service to reconcile and exit by itself.
+# Clean stop: write the stop file; the service cancels every order, reduces
+# the position to zero with reduce-only orders, reconciles and exits. One it
+# cannot flatten in time is terminated and the watchdog keeps protecting.
 ExecStop=/opt/mm/current/bin/mm-real-stop %i
 TimeoutStopSec=330
 KillMode=control-group
-# Real restarts require operator reconciliation and renewed authorization;
-# the independent watchdog handles failure takeover.
+# No automatic restart: the independent watchdog handles failure takeover.
 Restart=no
 RestartSec=30
 RestartSteps=5

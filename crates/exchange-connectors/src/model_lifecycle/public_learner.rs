@@ -39,7 +39,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 30;
+const CANDIDATE_VERSION: u32 = 31;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -122,6 +122,9 @@ pub enum CandidateEvidence {
 pub struct WarmupEvidence {
     window_sha256: String,
     window_records: u64,
+    /// Receipt span of the fitted window (ns): the time the law's evidence
+    /// covers, which bounds how far ahead the model it builds applies.
+    window_ns: u64,
     /// Records the memory bound evicted before this fit: the window covers
     /// only what it still held.
     window_evicted_records: u64,
@@ -229,6 +232,22 @@ pub struct OnlineEvidence {
     seed_cut: CoreWatermark,
     updates: u64,
     exposure_seconds: f64,
+}
+
+impl MarketCandidate {
+    /// The time the candidate's evidence covers (ns): the warmup window's
+    /// receipt span, or the online estimator's exposure since its seed. A
+    /// model built from it forecasts at most this far past its build cut
+    /// (its economic domain T), never by an authorized date.
+    pub fn evidence_span_ns(&self) -> u64 {
+        match &self.evidence {
+            CandidateEvidence::Warmup(warmup) => warmup.window_ns,
+            CandidateEvidence::Online(online) => {
+                let seconds = online.exposure_seconds;
+                if seconds.is_finite() && seconds > 0.0 { (seconds * 1e9).min(u64::MAX as f64) as u64 } else { 0 }
+            }
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for CandidateEvidence {
@@ -678,11 +697,10 @@ impl FitJob {
     /// `until_ns`) and the window's own span. The law in force keeps taking
     /// new data through the online trainer, so a batch fit slower than the
     /// collection of its window would be stale when published.
-    pub(super) fn with_budget(mut self, now_ns: u64, until_ns: Option<u64>) -> Self {
-        let window = std::time::Duration::from_nanos(self.window_ns);
-        let budget = until_ns.map_or(window, |until_ns| {
-            mm_core::control::inventory::ResourceLimitedWork::budget(now_ns, until_ns).min(window)
-        });
+    /// A fit may take at most as long as the window it reads spans: a law
+    /// whose fit outlasts its evidence would be older than that evidence.
+    pub(super) fn with_budget(mut self) -> Self {
+        let budget = std::time::Duration::from_nanos(self.window_ns);
         self.deadline = std::time::Instant::now().checked_add(budget);
         self
     }
@@ -1813,6 +1831,8 @@ fn fit(
     deadline: Option<std::time::Instant>,
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
+    let receipts = || runs.iter().flat_map(|run| run.events.iter().map(|event| event.receive_ns));
+    let window_ns = receipts().max().zip(receipts().min()).map_or(0, |(last, first)| last.saturating_sub(first));
     let window_sha256 =
         mm_core::joint::controller::fingerprint(&(WINDOW_FORMAT, policy.time_origin_ns, &runs))?;
     let mark_bins = mark_bins.select(&runs, mark_forgetting_per_second)?;
@@ -1854,6 +1874,7 @@ fn fit(
         evidence: CandidateEvidence::Warmup(WarmupEvidence {
             window_sha256,
             window_records,
+            window_ns,
             window_evicted_records,
             plan_sha256: fitted.plan_sha256,
             time_resolution: fitted.time_resolution,

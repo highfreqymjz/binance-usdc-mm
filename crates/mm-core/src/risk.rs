@@ -16,19 +16,7 @@ pub struct RiskMandate {
     /// Absence disables new ordinary operating risk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operating: Option<OperatingAuthorization>,
-    /// Approves starting the operating period at the first complete flat
-    /// reconciliation begun on or after this time and completed before T.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operating_start_not_before_ns: Option<u64>,
     pub provenance: String,
-    /// Final design §4.3: what the user must state explicitly before any
-    /// new risk (explicit null: no new risk, protection stays available). The
-    /// absolute authorization end T (ns).
-    #[serde(deserialize_with = "required_nullable")]
-    pub expires_ns: Option<u64>,
-    /// Absolute terminal evaluation cut T_g. Protection has its own authority.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disposal_cutoff_ns: Option<u64>,
     /// Which sides may be quoted (one-sided, two-sided, or neither).
     #[serde(deserialize_with = "required_nullable")]
     pub quote_sides: Option<QuoteSides>,
@@ -37,6 +25,11 @@ pub struct RiskMandate {
     pub exit_policy: Option<String>,
 }
 
+/// Operating is continuous: it lasts until an explicit stop, a protective
+/// trigger or an unrecoverable fault. No operating or disposal deadline is
+/// part of the mandate; the valuation's horizons H, T and T_g are internal
+/// to each value release (final design "持续经营与滚动有限视界").
+///
 /// Permission to operate under the dynamic funds domain. Its presence is
 /// the permission; solvency, margin, exit and pending duties come from the
 /// reconciled account, the exchange's rules and the model, never from a
@@ -63,13 +56,6 @@ impl RiskMandate {
             operating.validate()?;
         }
         if self.provenance.is_empty()
-            || self.operating_start_not_before_ns.is_some_and(|start| {
-                self.operating.is_none() || self.expires_ns.is_none_or(|end| start >= end)
-            })
-            || self.expires_ns == Some(0)
-            || self.disposal_cutoff_ns.is_some_and(|cutoff| {
-                self.expires_ns.is_none_or(|end| cutoff < end) || self.exit_policy.is_none()
-            })
             || self
                 .exit_policy
                 .as_ref()
@@ -79,17 +65,17 @@ impl RiskMandate {
         }
         Ok(())
     }
-    /// Required authorization for new risk (§4.3): T, T_g, quoted sides
-    /// and the approved exit policy. Core derives the funded exposure domain.
+    /// Required authorization for new risk (§4.3): the operating
+    /// permission, quoted sides and the approved exit policy. Core derives
+    /// the funded exposure domain.
     pub fn complete(&self) -> Result<()> {
         self.validate()?;
-        if self.expires_ns.is_none()
-            || self.disposal_cutoff_ns.is_none()
+        if self.operating.is_none()
             || self.quote_sides.is_none_or(|s| !s.bid && !s.ask)
             || self.exit_policy.is_none()
         {
             return Err(
-                "risk mandate incomplete (T, T_g, quoted sides, exit policy g): no new risk"
+                "risk mandate incomplete (operating permission, quoted sides, exit policy g): no new risk"
                     .into(),
             );
         }
@@ -200,10 +186,7 @@ mod tests {
     fn mandate() -> RiskMandate {
         RiskMandate {
             operating: Some(OperatingAuthorization {}),
-            operating_start_not_before_ns: None,
             provenance: "test".into(),
-            expires_ns: Some(10),
-            disposal_cutoff_ns: Some(20),
             quote_sides: Some(QuoteSides { bid: true, ask: true }),
             exit_policy: Some("reduce".into()),
         }

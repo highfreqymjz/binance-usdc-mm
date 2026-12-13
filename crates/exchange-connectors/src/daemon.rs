@@ -1141,9 +1141,6 @@ impl ConfigFile {
             self.public_learning
                 .as_ref()
                 .ok_or("model lifecycle requires the public learning policy")?;
-            if self.core.mandate.expires_ns.is_none() {
-                return Err("model lifecycle requires a finite Core authorization end".into());
-            }
         }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.
@@ -1893,11 +1890,18 @@ pub(crate) fn run_stoppable(
                 // Stopped during startup: nothing was connected or sent, so
                 // there is no exit to wait for; the stop is judged at once
                 // (unclean while an account was never reconciled).
+                // A flat stop needs one recovery cycle to sweep and
+                // reconcile. With inventory the stop reduces it to zero
+                // (reduce-only) and exits only once everything is
+                // reconciled; the unit's stop timeout ends a stop that cannot
+                // settle, and the watchdog keeps protecting what is left.
                 let wait = if startup_interrupted {
                     eprintln!("stop requested during startup; no connection was opened");
                     Duration::ZERO
-                } else {
+                } else if engine.state().ledger.position == 0 {
                     Duration::from_millis(execution.recovery.maximum_cycle_ms)
+                } else {
+                    Duration::from_secs(24 * 60 * 60)
                 };
                 shutdown_deadline = Some(
                     Instant::now()
@@ -2668,18 +2672,6 @@ pub(crate) fn run_stoppable(
             {
                 let now_ns = quiet.unwrap_or(0).max(engine.state().clock_ns);
                 engine.apply(Event::PublicHistoryOrigin { now_ns })?;
-            }
-            if let Some(ceiling) = quiet
-                && let Some(driver) = &mut driver
-            {
-                driver.prepare_timed_disposal(&mut engine, ceiling)?;
-            }
-            if let Some(ceiling) = quiet
-                && engine.state().config.mandate.disposal_cutoff_ns.is_some_and(|cutoff| {
-                    engine.state().clock_ns <= cutoff && cutoff < ceiling
-                })
-            {
-                engine.apply(Event::TerminalCutoffPassed { now_ns: ceiling })?;
             }
             // Safety, leases, deadman, recovery and timeouts are served every
             // loop iteration under bounded ingress; they do not wait for a quiet

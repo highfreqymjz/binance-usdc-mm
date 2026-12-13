@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Start one Real Run (ExecStart of mm-real@.service): authorized Live account execution.
+# Start one Real Run (ExecStart of mm-real@.service): continuous Live account execution.
 # The instance config requires model_lifecycle (the Trader learns in process
 # and installs the model and control snapshot of its background solver),
 # execution (private feed + durable-before-send) and an operating
-# authorization in core.mandate. Credentials come only from
+# permission in core.mandate (no deadline: it runs until stopped). Credentials come only from
 # /etc/mm/INSTANCE.env (BINANCE_API_KEY and BINANCE_API_SECRET).
 #
 # usage: mm-real-run INSTANCE
@@ -38,42 +38,40 @@ if [[ -e $dir/compliance_halt.json ]]; then
   echo "mm-real-run: compliance halt is present; not starting" >&2
   exit 3
 fi
+if [[ -e $dir/emergency/core.wal ]]; then
+  echo "mm-real-run: the watchdog has taken over ($dir/emergency/core.wal); not starting" >&2
+  exit 3
+fi
 
-etc=${MM_CONFIG_DIR:-/etc/mm}
-auth=$etc/$instance.authorization.json
-[[ -f $auth ]] || { echo "mm-real-run: no authorization $auth; Real is not started" >&2; exit 77; }
-set +e
-authorization=$(python3 -I - "$auth" "$config" "$bin" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "${BASH_SOURCE[0]}" <<'PY_AUTH'
-import importlib.util, platform, sys
+# The executable and launcher must come from one verified immutable
+# release; the config is run under its own SHA-256 (no separate approval file).
+if ! identity=$(python3 -I - "$config" "$bin" "${BASH_SOURCE[0]}" <<'PY_RELEASE'
+import hashlib, importlib.util, platform, sys
 from pathlib import Path
-path, config_path, binary, venue, symbol, environment, launcher = sys.argv[1:]
+config_path, binary, launcher = sys.argv[1:]
 try:
     binary_path = Path(binary).resolve(strict=True)
     release = binary_path.parent.parent
     if platform.system() != "Linux" or Path(launcher).resolve(strict=True) != release / "bin/mm-real-run":
-        raise ValueError("Real requires the launcher and binary from the same immutable Linux release")
+        raise ValueError("Real requires its launcher and binary from the same immutable Linux release")
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("release_manifest", release / "bin/mm-release-manifest.py")
     manifest = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(manifest)
     manifest.verify(release, release.name, platform.machine(), production=True)
-    approved_config_sha = manifest.verify_authorization(path, config_path, binary_path, venue, symbol,
-                                  environment, allow_expired_protection=False)
     if "\n" in str(binary_path) or "\r" in str(binary_path):
         raise ValueError("invalid executable path")
-    print(approved_config_sha)
+    print(hashlib.sha256(manifest.controlled_bytes(config_path, 16 * 1024 * 1024, "config")).hexdigest())
     print(binary_path)
 except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
     sys.exit("mm-real-run: " + str(error))
-PY_AUTH
+PY_RELEASE
 )
-status=$?
-set -e
-if ((status)); then exit 77; fi
-# Execute the exact immutable release path checked above, even if current
-# changes before the child starts. The first line is the approved config SHA.
-approved_config_sha=$(sed -n 1p <<<"$authorization")
-bin=$(sed -n 2p <<<"$authorization")
+then
+  exit 77
+fi
+approved_config_sha=$(sed -n 1p <<<"$identity")
+bin=$(sed -n 2p <<<"$identity")
 
 paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "$approved_config_sha" <<'PY'
 import hashlib, json, os, sys
@@ -81,7 +79,7 @@ path, run, venue, symbol, environment, approved_sha = sys.argv[1:]
 with open(path, "rb") as source:
     config_bytes = source.read(16 * 1024 * 1024 + 1)
 if len(config_bytes) > 16 * 1024 * 1024 or hashlib.sha256(config_bytes).hexdigest() != approved_sha:
-    sys.exit("config bytes changed after authorization")
+    sys.exit("config bytes changed during start")
 c = json.loads(config_bytes)
 problems = []
 if not isinstance(c.get("execution"), dict):
@@ -95,7 +93,7 @@ if not isinstance(lifecycle, dict):
     problems.append("Real requires model_lifecycle")
 mandate = c["core"].get("mandate") or {}
 if mandate.get("operating") is None:
-    problems.append("Real requires an operating authorization in core.mandate")
+    problems.append("Real requires the operating permission in core.mandate")
 for name in ("binding", "core"):
     contract = c[name]["contract"]
     caps = contract.get("capabilities") or {}

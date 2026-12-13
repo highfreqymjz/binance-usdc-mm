@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Provision an independently authorized Live execution instance.
+"""Provision the continuously operating Live execution instance.
 
 usage: mm-mkconfig.py --venue binance --symbol SOLUSDC [--bin PATH]
-                      --out DIR --operate-until ISO8601 --dispose-by ISO8601
-                      [--command-key hmac|ed25519] --exclusive-request-scopes
+                      --out DIR [--command-key hmac|ed25519]
 
-The instance is adaptive: no capital, size or quote parameter is configured
-(the dedicated account's equity is the only capital mode, mandate.operating
-is {}). Everything else is read from the account or derived from the venue's
-rules; only the operating and disposal deadlines are the owner's.
+Run by `mm-deploy.sh start` on the first start of the instance. The instance
+is adaptive: no capital, size, quote parameter or deadline is configured (the
+dedicated account's equity is the only capital mode, mandate.operating is {}).
+Everything is read from the account or derived from the venue's rules.
 
 The runtime fetches public exchangeInfo using the instance network guard.
 
@@ -28,7 +27,6 @@ The installed runtime performs the public API read.
 Rule freshness is local. Runtime official reads fetch and validate current rules.
 """
 import argparse
-import datetime
 import decimal
 import re
 import shutil
@@ -409,26 +407,15 @@ BINANCE_CAPABILITIES = {"post_only": True, "cancel": True, "amend_loses_priority
                         "reduce_only_limit": True, "reduce_only_market": True}
 
 
-def iso_ns(text, name):
-    try:
-        moment = datetime.datetime.fromisoformat(text)
-    except ValueError:
-        raise Refused(f"{name} must be an ISO 8601 time")
-    if moment.tzinfo is None:
-        raise Refused(f"{name} needs a UTC offset")
-    return int(moment.timestamp()) * 1_000_000_000 + moment.microsecond * 1_000
-
-
 def derived_policy(args, rules, directory):
     """The instance policy, derived: identity from the instance directory,
     the atom scale from the venue precision, capabilities and fee rounding
     from Binance, the inception at this provisioning (the new instance owns
-    only what it sends from now: old orders and positions are cleared at the
-    handover), and the owner's deadlines from the command line."""
+    only what it sends from now). Operation is continuous: the mandate holds
+    no operating or disposal deadline, both sides are quoted and a stop
+    disposes of inventory with reduce-only orders."""
     name = os.path.basename(directory)
     units = rules["units"]
-    end = iso_ns(args.operate_until, "--operate-until")
-    cutoff = iso_ns(args.dispose_by, "--dispose-by")
     return {
         "deployment": name, "account": name,
         "account_policy": {"leverage": 5, "margin_mode": "isolated", "position_mode": "one_way",
@@ -436,7 +423,8 @@ def derived_policy(args, rules, directory):
         "account_product_access_confirmed": True,
         "money_decimals": max(units["price_decimals"] + units["quantity_decimals"], BINANCE_FEE_ROUNDING_SCALE),
         "capabilities": dict(BINANCE_CAPABILITIES),
-        "mandate": {"operating": {}, "expires_ns": end, "disposal_cutoff_ns": cutoff},
+        "mandate": {"operating": {}, "provenance": "mm-mkconfig continuous operation",
+                    "quote_sides": {"bid": True, "ask": True}, "exit_policy": "reduce-only"},
         "account_inception_ms": time.time_ns() // 1_000_000 - 1,
         "fee_rounding_scale": BINANCE_FEE_ROUNDING_SCALE,
         "command_key": args.command_key,
@@ -451,10 +439,6 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
     mandate = policy["mandate"]
     if args.symbol != "SOLUSDC":
         raise Refused("Live expects SOLUSDC")
-    end = mandate["expires_ns"]
-    cutoff = mandate["disposal_cutoff_ns"]
-    if not time.time_ns() < end <= cutoff <= U64:
-        raise Refused("--operate-until must be in the future and no later than --dispose-by")
     units = rules["units"]
     money = policy["money_decimals"]
     if type(money) is not int or not units["price_decimals"] + units["quantity_decimals"] <= money <= 18:
@@ -584,16 +568,10 @@ def main(argv=None):
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--operate-until", required=True, help="end of the operating authorization (ISO 8601 with offset)")
-    ap.add_argument("--dispose-by", required=True, help="disposal deadline, at or after --operate-until (ISO 8601 with offset)")
     ap.add_argument("--command-key", choices=["hmac", "ed25519"], default="hmac",
                     help="key type of the ws-fapi command connection (credentials come only from the instance env)")
-    ap.add_argument("--exclusive-request-scopes", action="store_true",
-                    help="affirm exclusive use of every configured IP/account/WS request scope")
     a = ap.parse_args(argv)
     try:
-        if not a.exclusive_request_scopes:
-            raise Refused("Live first install needs exclusive request scopes")
         out = os.path.abspath(a.out)
         os.makedirs(out, mode=0o750, exist_ok=True)
         print(json.dumps(prepare_live(a, out), indent=1))
