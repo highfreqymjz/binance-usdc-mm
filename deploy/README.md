@@ -32,15 +32,15 @@ bash deploy/bin/mm-deploy.sh status  "$TARGET_HOST"
 bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_VERSION"
 ```
 
-- `start`：首次启动在 `/var/lib/mm/mm` 由 `mm-mkconfig.py` 从交易所生成配置（新实例，inception 为当前时刻，双边报价，停止时 reduce-only 处置）；之后的启动恢复同一 WAL 与状态。Watchdog 接管（`emergency/core.wal` 存在）期间拒绝启动。
-- `stop`：撤单、reduce-only 清仓至零、核账后退出；干净且平仓才停止 Watchdog，否则 Watchdog 继续保护。
+- `start`：首次启动在 `/var/lib/mm/mm` 由 `mm-mkconfig.py` 从交易所生成配置（新实例，inception 为当前时刻，双边报价，停止时 reduce-only 处置）；之后的启动恢复同一 WAL 与状态。存在 `emergency/core.wal` 或 `handback.pending` 时由启动脚本执行可续交还：验证应急 WAL/checkpoint、复制并核对 head、保留旧账本、交还旧写入租约后恢复核账；不手工删除 WAL，不在责任未明时强行启动。
+- `stop`：撤单、reduce-only 清仓至零、核账后退出；仅本次 systemd 调用的可信停止 receipt、干净且平仓且无接管才停止 Watchdog，否则保留保护。
 - `restart`：stop 后 start。
 - `status`：当前发布、两个服务的状态/CPU/内存与最近停机报告。
 - `update`：冷升级。从当前干净源码构建完整发布（从不混用旧二进制与新脚本），上传，停机，安装切换，再启动。用新旧二进制的 `versions` 子命令比较持久格式：相同则恢复状态；模型/统计版本变化则把 `model_lifecycle.json` 移入 `archive/` 并重新学习；Core 状态或快照版本变化则把已平仓停机的实例目录整体归档到 `/var/lib/mm-retired/mm-<时间>`（WAL 与账务保留），新实例以新 WAL 启动。
 
 交叉编译时在 `update` 命令后追加目标和 glibc 参数；`VERSION` 是已安装并批准的精确 Rust 版本（需同工具链的 `llvm-tools`）。
 
-代码包不携带模型。模型由 Trader 进程内学习得到，有效期由自身证据覆盖决定；超出时暂停新增风险直到下一个模型安装。
+代码包不携带模型。Trader 内持续递归学习同一模型、复用同基统计，统计复核时间不等于生产有效期。前台读取仍适用的完整 Model+Value；新发布原子切换，真实经济/事实/保护不适用时限制对应动作。当前发单资格以 #408 实际证据判定。
 
 ## 只读状态查询
 
@@ -118,3 +118,6 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 
 ## 最终交易连接验收
 普通 Post/Amend/Cancel 只走长期 ws-fapi；核对账户实际密钥支持、权限、唯一发送者、连接轮换、共享 ORDERS 与实际 IP 权重池、未知命令核账、独立 Watchdog。禁止普通 REST 自动回退重发。支持等价且更快的查询/流优先迁移，其余必要 REST 明列原因。目标机按 OPERATIONS 与最终规范实测；没有发单授权不做真实命令实验。
+
+
+交接、恢复异常路径及目标机实际吞吐/首份发布检查见 [实施现状](../docs/IMPLEMENTATION_STATUS.md) 与 [#408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408)；RSI 按 [最终规范 §6.4](../docs/FINAL_SYSTEM_DESIGN.md)。不得以重启代替解决 ingress overload，不得因模型复核/普通参数更新反复丢失可用价值。
