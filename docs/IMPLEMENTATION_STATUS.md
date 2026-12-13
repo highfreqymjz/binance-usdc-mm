@@ -135,6 +135,17 @@ P0 数学：当前 shifts 未限制 BBO 上方跳转，committed_boundary 用订
 - 强平触发阈值，覆盖多/空、精确等于维持保证金、跨界 Unknown、无基差 Unknown；
 - 部分减仓只扣一次自身 taker 费。
 
+### Step 3 删除重复计算（2026-12-13，未测试、未部署）
+基线为 `claude/step2-capital` 90e226ad。本轮只编译，没有运行测试，没有部署。
+- **A7**：经核对，源码已是排序聚合（O(M log M)），并按后继精确累积 R/D/S。本轮只修正了设计文档中过时的"线性查找"描述，代码无改动。
+- **边界证书**：`BoundaryMemo` 按状态缓存一次发布构建内的首次退出证书（`committed_boundary`），扩展优先级（`boundary_width`）、各候选 H 和各时间片共用一份。证书只依赖状态和构建内的常量输入；对更短的视界复用（覆盖区间包含检查）。Funding 费率从各 cursor 起的尾部和每次构建预算一次（`funding_rate_tail`，向外舍入），不再对每个状态遍历日历。SCC、势函数和拓扑原本已由 `JointRows::cash_graph` 共享（OnceLock），未改动。
+- **冻结律**：`ConditionCache` 按 `law_identity` 缓存冻结模型派生的通道方向、命令相位律、BBO 位移律、Mark 更新律和价格包络（`FrozenLaws`）。每次决策的成交预测（`fill_forecasts_of_decision`）与发布共用，不再重建；发布路径复用 `from_model` 已算的身份指纹，不再计算两次。
+- **退出前缀**：整本订单簿的退出前缀缓存到状态上（`exit_prefix_cache`），同一切面的账户切面、风险切面和资金格点共享，不再各自重扫。每个事件开始时以及自有挂单展示量变化时失效；按数量限定的前缀仍由各读者自建。
+- **曝光点**：删除 `Exposure::points` 与 `ReleaseInputs::exposure`。它们是 baseline/candidates 分支的第二份拷贝；权重改为直接从已暂存的律加入（`Exposure::weighted`）。
+- **诊断**：发布曝光枚举不再维护无消费者的逐价 `LevelTally`，它只供决策的 `LiveScanCoverage` 使用。
+- **候选优先**：经核对已实现，包括基准优先、上次赢家/参考计划优先、根计划用 `check_live_plan` 做合法性过滤，以及按预留资源截止。逐批按需暂存的完整 A8 Anytime 未实现。
+- **未做**：系统化排查全部无读者的公共字段；ReleaseStages 的 A0 诊断字段有日志消费者，保留。
+
 ## 每轮交接记录
 
 在现有 issue/PR 记录 base→result SHA、实际部署身份、失败事实/时间窗/来源、首个阻塞与因果假设、相关公式/单位/生产消费者、最小改动、实际反例/测试结果、性能/资源/可估覆盖、真实预测及经济证据、删除项、PASS/FAIL/NotVerified、保留/回退/继续取证。历史由 Git 保留；本页仅维护最新状态。无实际证据不关闭未完成 issue；不要求所有 P1 研究完成才验证首单。

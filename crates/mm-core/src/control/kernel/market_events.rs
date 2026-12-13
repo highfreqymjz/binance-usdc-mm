@@ -206,6 +206,59 @@ pub(crate) struct ProductionLaw<'a> {
     pub resolutions: Option<&'a TradeResolutions>,
     /// Retained predictions of this law across passes; None: none kept.
     pub predictions: Option<&'a PredictionMemo>,
+    /// The first-exit certificates of this release build
+    /// (`committed_boundary`); None: computed at every read.
+    pub boundaries: Option<&'a BoundaryMemo>,
+}
+
+/// The first-exit certificate of each state under one release build
+/// (`ProductionLaw::committed_boundary`): a function of the state and of
+/// release inputs that do not change within the build (contract, Funding
+/// schedule, disposal cutoff, fee schedules, reference decisions), not of
+/// H or of the piece. A certificate holds for every remaining time up to
+/// the horizon it was derived on, so it serves any shorter horizon. The
+/// expansion priority (`boundary_width`), every candidate H and every
+/// piece read the one certificate instead of deriving it again.
+#[derive(Default)]
+pub(crate) struct BoundaryMemo {
+    derived: std::sync::Mutex<std::collections::BTreeMap<ModelState,
+        (Interval, Option<crate::control::value::reward_moments::BoundaryCertificate>)>>,
+    /// Per Funding cursor, the outward-rounded sum of the largest absolute
+    /// signed rate of every settlement from it through the disposal cutoff
+    /// (`funding_rate_tail`).
+    funding_tail: std::sync::OnceLock<Vec<f64>>,
+}
+
+/// Per Funding cursor c, an upper bound of Σ_{k ≥ c, t_k ≤ cutoff}
+/// max(|r_k.lower|, |r_k.upper|), summed with outward rounding from the
+/// last settlement back: the release's calendar read once, not per state.
+fn funding_rate_tail(release: &crate::control::publication::ReleaseInputs<'_>) -> Result<Vec<f64>> {
+    let mut tail = vec![0.0; release.funding.len() + 1];
+    for (cursor, settlement) in release.funding.iter().enumerate().rev() {
+        let rate = if settlement.at_ns <= release.cutoff_ns {
+            settlement.rate.lower.abs().max(settlement.rate.upper.abs())
+        } else { 0.0 };
+        tail[cursor] = Interval::point(tail[cursor + 1]).add(Interval::point(rate))?.upper;
+    }
+    Ok(tail)
+}
+
+impl BoundaryMemo {
+    fn read(&self, state: &ModelState, horizon: Interval)
+        -> Option<Option<crate::control::value::reward_moments::BoundaryCertificate>>
+    {
+        let derived = self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        derived.get(state)
+            .filter(|(covered, _)| covered.lower <= horizon.lower && horizon.upper <= covered.upper)
+            .map(|(_, certificate)| *certificate)
+    }
+
+    fn keep(&self, state: &ModelState, horizon: Interval,
+        certificate: Option<crate::control::value::reward_moments::BoundaryCertificate>)
+    {
+        let mut derived = self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        derived.insert(*state, (horizon, certificate));
+    }
 }
 
 /// The condition chain of one frozen market law and its exposure evidence
@@ -218,6 +271,22 @@ pub(crate) struct ConditionCache {
     /// The event predictions of the one law releases are currently solved
     /// under, kept across passes (`PredictionMemo`).
     predictions: std::sync::Mutex<Option<(String, std::sync::Arc<PredictionMemo>)>>,
+    /// The state-independent laws derived from the frozen model of the
+    /// current law identity (`FrozenLaws`), shared by every release build
+    /// and every decision's fill forecast under it.
+    frozen: std::sync::Mutex<Option<(String, std::sync::Arc<FrozenLaws>)>>,
+}
+
+/// What `ProductionLaw::from_model` derives from the frozen model, Official
+/// Mark evidence and tick alone: the channel aggressors, the command phase
+/// laws, the BBO shift and Mark update laws and their price envelope. A
+/// pure function of `law_identity`; derived once per identity.
+pub(crate) struct FrozenLaws {
+    aggressor: Vec<i8>,
+    phases: [std::result::Result<PhaseLaw, String>; 3],
+    shift: std::result::Result<ShiftLaw, String>,
+    mark: std::result::Result<MarkUpdateLaw, String>,
+    envelope: Option<PriceEnvelope>,
 }
 
 /// The events `ProductionLaw::predict` gave each physical state under one
@@ -250,7 +319,33 @@ struct CachedCondition {
     chain: std::sync::Arc<(crate::control::condition::ConditionLeaves, Vec<ConditionRow>)>,
 }
 
+impl std::fmt::Debug for FrozenLaws {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("FrozenLaws")
+            .field("aggressor", &self.aggressor)
+            .field("phases", &self.phases)
+            .field("shift", &self.shift)
+            .field("mark", &self.mark)
+            .field("envelope", &self.envelope.is_some())
+            .finish()
+    }
+}
+
 impl ConditionCache {
+    /// The frozen laws of `key`: the retained ones when the key is the
+    /// same, otherwise derived by `derive` and retained.
+    fn frozen(&self, key: String, derive: impl FnOnce() -> Result<FrozenLaws>) -> Result<std::sync::Arc<FrozenLaws>> {
+        let mut held = self.frozen.lock().map_err(|_| "frozen law cache poisoned")?;
+        if let Some((current, laws)) = held.as_ref()
+            && *current == key
+        {
+            return Ok(laws.clone());
+        }
+        let laws = std::sync::Arc::new(derive()?);
+        *held = Some((key, laws.clone()));
+        Ok(laws)
+    }
+
     /// The prediction memo of the law identified by `key`: the retained
     /// one when the key is the same, otherwise a new one replacing it.
     pub(crate) fn predictions(&self, key: String) -> Result<std::sync::Arc<PredictionMemo>> {
@@ -339,6 +434,10 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub resolutions: TradeResolutions,
     /// The prediction memo this law reads and fills (`attach_predictions`).
     pub predictions: Option<std::sync::Arc<PredictionMemo>>,
+    /// The first-exit certificates of this build (`BoundaryMemo`).
+    pub boundaries: BoundaryMemo,
+    /// `law_identity` of this law, when it was built through a cache.
+    pub identity: Option<String>,
 }
 
 impl OwnedProductionLaw<'_> {
@@ -368,6 +467,7 @@ impl OwnedProductionLaw<'_> {
             level_law_atoms: Some(&self.level_law_atoms),
             resolutions: Some(&self.resolutions),
             predictions: self.predictions.as_deref(),
+            boundaries: Some(&self.boundaries),
         }
     }
 }
@@ -400,34 +500,45 @@ impl<'a> ProductionLaw<'a> {
         if response.market_parameters_sha256 != model.market.parameters_sha256 {
             return Err("conditional price response belongs to another frozen market law".into());
         }
-        // Only trade channels have a joint mark in the model state. A book,
-        // reference or Mark channel changes coordinates the state does not
-        // carry (the visible depth), and a book removal would count the
-        // queue-ahead removal law a second time: Unknown, not a mapping.
-        let aggressor = model.market.parameters.channels.iter().map(|channel| {
-            match channel.kind {
-                crate::joint::hawkes::EventKind::ConsumeAsk => Ok(1),
-                crate::joint::hawkes::EventKind::ConsumeBid => Ok(-1),
-                kind => Err(format!("Unknown: Hawkes channel {kind:?} has no joint mark in the model state")),
-            }
-        }).collect::<Result<Vec<_>>>()?;
         let queue = model.execution.queue_removal.as_ref();
-        let phases = [
-            crate::control::model::CommandOperation::Post,
-            crate::control::model::CommandOperation::Cancel,
-            crate::control::model::CommandOperation::Amend,
-        ].map(|operation| {
-            model.execution.confirmation_latency.as_ref()
-                .ok_or_else(|| "Unknown: no command resolution law".to_string())
-                .and_then(|latency| PhaseLaw::of(latency, operation, latency.phase_breakpoints(operation)).map_err(|reason| unknown(&reason)))
-        });
-        let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
-        let mark = MarkUpdateLaw::of(mark.mark_updates.as_ref()).map_err(|reason| unknown(&reason));
-        let envelope = match (&shift, &mark) {
-            (Ok(shifts), Ok(marks)) => PriceEnvelope::of(shifts, marks, response,
-                model.execution.disposal_depth.as_ref(), tick_atoms, work)?,
-            _ => None,
+        let mut derive = || -> Result<FrozenLaws> {
+            // Only trade channels have a joint mark in the model state. A book,
+            // reference or Mark channel changes coordinates the state does not
+            // carry (the visible depth), and a book removal would count the
+            // queue-ahead removal law a second time: Unknown, not a mapping.
+            let aggressor = model.market.parameters.channels.iter().map(|channel| {
+                match channel.kind {
+                    crate::joint::hawkes::EventKind::ConsumeAsk => Ok(1),
+                    crate::joint::hawkes::EventKind::ConsumeBid => Ok(-1),
+                    kind => Err(format!("Unknown: Hawkes channel {kind:?} has no joint mark in the model state")),
+                }
+            }).collect::<Result<Vec<_>>>()?;
+            let phases = [
+                crate::control::model::CommandOperation::Post,
+                crate::control::model::CommandOperation::Cancel,
+                crate::control::model::CommandOperation::Amend,
+            ].map(|operation| {
+                model.execution.confirmation_latency.as_ref()
+                    .ok_or_else(|| "Unknown: no command resolution law".to_string())
+                    .and_then(|latency| PhaseLaw::of(latency, operation, latency.phase_breakpoints(operation)).map_err(|reason| unknown(&reason)))
+            });
+            let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
+            let mark = MarkUpdateLaw::of(mark.mark_updates.as_ref()).map_err(|reason| unknown(&reason));
+            let envelope = match (&shift, &mark) {
+                (Ok(shifts), Ok(marks)) => PriceEnvelope::of(shifts, marks, response,
+                    model.execution.disposal_depth.as_ref(), tick_atoms, work)?,
+                _ => None,
+            };
+            Ok(FrozenLaws { aggressor, phases, shift, mark, envelope })
         };
+        let identity = cache.map(|_| law_identity(model, mark, tick_atoms, partition)).transpose()?;
+        let frozen = match (cache, &identity) {
+            (Some(cache), Some(identity)) => cache.frozen(identity.clone(), derive)?,
+            _ => std::sync::Arc::new(derive()?),
+        };
+        let FrozenLaws { aggressor, phases, shift, mark, envelope } = &*frozen;
+        let (aggressor, phases, shift, mark, envelope) =
+            (aggressor.clone(), phases.clone(), shift.clone(), mark.clone(), *envelope);
         Ok(OwnedProductionLaw {
             envelope,
             chain,
@@ -447,6 +558,8 @@ impl<'a> ProductionLaw<'a> {
             level_law_atoms: std::sync::atomic::AtomicUsize::new(0),
             resolutions: TradeResolutions::default(),
             predictions: None,
+            boundaries: BoundaryMemo::default(),
+            identity,
         })
     }
 }
@@ -1797,7 +1910,7 @@ impl ProductionLaw<'_> {
             let Some(price) = ticks.checked_mul(self.tick_atoms) else { return Ok(None) };
             top = top.max(price);
         }
-        work.charge(release.funding.len().saturating_add(contract.maintenance.len()))?;
+        work.charge(contract.maintenance.len().saturating_add(1))?;
         let scale = 10_i128.pow(crate::facts::MARK_EXACT_SCALE.into());
         let basis = envelope.basis;
         let Some(current) = core.official_mark_exact_atoms else { return Ok(None) };
@@ -1842,12 +1955,16 @@ impl ProductionLaw<'_> {
             .add(taker.add(liquidation)?.mul(Interval::from_integer(reduced))?)?;
         let notional = contract.notional(max_mark, peak)?;
         let marked = Interval::from_integer(notional).div_positive(money)?;
-        let mut funding = Interval::point(0.0);
-        for settlement in release.funding.iter().skip(state.funding_cursor) {
-            if settlement.at_ns <= release.cutoff_ns {
-                funding = funding.add(marked.scale(settlement.rate.lower.abs().max(settlement.rate.upper.abs()))?)?;
-            }
-        }
+        let computed;
+        let tail = match self.boundaries {
+            Some(memo) => match memo.funding_tail.get() {
+                Some(tail) => tail,
+                None => { let tail = funding_rate_tail(release)?; memo.funding_tail.get_or_init(|| tail) }
+            },
+            None => { computed = funding_rate_tail(release)?; &computed }
+        };
+        let rate = *tail.get(state.funding_cursor).unwrap_or(&0.0);
+        let funding = marked.scale(rate)?;
         let x = crate::control::reward::EconomicPrice::from_bbo_atoms(bid, ask)?;
         let initial = x.inventory_value(contract, q)?;
         // Terminal sales (or remaining inventory valued at X) cannot
@@ -1902,7 +2019,14 @@ impl EventLaw for ProductionLaw<'_> {
         if horizon.lower < 0.0 { return Err("negative first exit horizon".into()); }
         let zero = Interval::point(0.0);
         if !crate::control::terminal::wealth_is_final(&state.core) {
-            return self.committed_boundary(state, release, work);
+            if let Some(certificate) = self.boundaries.and_then(|memo| memo.read(state, horizon)) {
+                return Ok(certificate);
+            }
+            let certificate = self.committed_boundary(state, release, work)?;
+            if let Some(memo) = self.boundaries {
+                memo.keep(state, horizon, certificate);
+            }
+            return Ok(certificate);
         }
         Ok(Some(BoundaryCertificate {
             moments: RewardMoments::deterministic(zero)?,

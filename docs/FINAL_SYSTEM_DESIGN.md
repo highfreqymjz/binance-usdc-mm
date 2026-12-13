@@ -107,7 +107,7 @@ b_i=∑_{e,m}λ_ep(m)g(i,e,m)+running_i。真实自循环事件仍计经济、�
 同一 Trader 的 Fit/CatchUp/Solve 分段让出，按实际积压年龄、实测成本、交付余量调度；保存同身份下已完成的候选、行、传播及证书，验证相容后恢复，不丢真实事实、不重复评分。不新增服务、固定份额或 TTL；前台不等大型求解。仅适用旧发布可继续服务，其他明确 Unknown/合法 Keep/Wait/真实保护。计算 deadline 与经济 T/T_g、适用 H 分开，扩大预算不自动扩大视界；经济视界须与共同目标/终端相容，不挑选正 B。数据覆盖、价格响应识别、NaN、输入过载和学习停滞与数学优化并行修复。
 
 ### A7 精确流式聚合
-market_events::merge_identical 目前线性查找，最坏 O(M²)。对 changes、condition、phase、observed 及所有后续条件处理所需语义用哈希或排序聚合，期望 O(M) 或 O(M log M)；不改变 complete/report_split/normalize/tilt_fill_marks 的条件类别和顺序。非线性处理结束后按规范后继及必要观测语义积累 R=Σλ、D=Σλc、S=Σλc²、现金支持与责任，不能用 D²/R 代替 S。确定性键、向外舍入、实际临时分配计量；不要求浮点逐位相同但必须覆盖同一精确结果。核对联合概率、倾斜、矩及支持。
+market_events::merge_identical 已按 (condition, phase, observed, changes) 排序聚合，O(M log M)，同键概率相加、保持原顺序；生成元按后继以 BTreeMap 累积 R、D=Σλc、S=Σλc²（`RewardEdge::absorb`，不以 D²/R 代替 S）。不改变 complete/report_split/normalize/tilt_fill_marks 的条件类别和顺序。非线性处理结束后按规范后继及必要观测语义积累 R=Σλ、D=Σλc、S=Σλc²、现金支持与责任，不能用 D²/R 代替 S。确定性键、向外舍入、实际临时分配计量；不要求浮点逐位相同但必须覆盖同一精确结果。核对联合概率、倾斜、矩及支持。
 
 ### A1+A2 价格商、奖励矩提升与自循环
 真实 Core 保留绝对价格；模型用相对锚 b，明确 tick/atoms 单位。所有 BBO、own price、Mark、命令/未报成交价格与条件身份一致映射。若 K=E_iso−u q M，则 Ktilde=K+u q b，E_iso=Ktilde+u q(M−b)；保证金、名义值、强平、费率、取整及合法性仍按绝对值恢复。仅在概率、观测、参考动作、资本、终端和奖励相容区域启用；按内部断点分区，不能只验两端。跨域首次退出保留真实后继与证书；无证保留绝对坐标，统计平移假设不算数值界。

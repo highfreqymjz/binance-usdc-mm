@@ -1527,6 +1527,12 @@ pub struct State {
     economic_observation_cache: OnceLock<(usize, std::result::Result<String, String>)>,
     #[serde(skip)]
     working_transition_cut_cache: OnceLock<Result<String>>,
+    /// The whole covered book's sweep prefix on each reducing side, own
+    /// displayed quantity excluded (`ExitDepth`): read by every exit
+    /// liability of this cut (account cut, risk cut, health check, funded
+    /// lattice) and built once until the next event.
+    #[serde(skip)]
+    exit_prefix_cache: [OnceLock<Result<crate::facts::SweepPrefix>>; 2],
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     #[serde(default, skip_serializing_if = "crate::ledger::cold::Index::is_empty")]
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
@@ -2198,6 +2204,7 @@ impl State {
             execution_signature_cache: OnceLock::new(),
             economic_observation_cache: OnceLock::new(),
             working_transition_cut_cache: OnceLock::new(),
+            exit_prefix_cache: [OnceLock::new(), OnceLock::new()],
             terminal_reports: imbl::OrdMap::new(),
             settled_reports: Default::default(),
             settled_native_terminals: Vec::new(),
@@ -3291,7 +3298,8 @@ impl State {
                 law_started.elapsed().as_nanos(), model.market.conditional_exposure.points.len(), partition.boxes.len()))?;
         // The predictions earlier passes under this same law made carry
         // over: this pass resumes where a stopped one ended.
-        let memo = self.condition_cache.predictions(kernel::market_events::law_identity(model, mark, tick, partition)?)?;
+        let identity = law.identity.clone().ok_or("event law built without its identity")?;
+        let memo = self.condition_cache.predictions(identity)?;
         let retained_predictions = memo.len();
         law.attach_predictions(memo);
         let law_ns = u64::try_from(law_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3357,7 +3365,7 @@ impl State {
             candidates: &exposure.candidates,
             publication_reserve_ns,
             first_release: incumbent.is_none(),
-            exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
+            wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, budget: resolution, rolling,
             reference: self.previous_reference(model, tick, partition)?,
         };
@@ -3367,8 +3375,8 @@ impl State {
                 self.condition_cache.release_predictions();
             }
         }).map_err(|reason| format!(
-            "{reason}; before it: event law {law_ns} ns ({:?}), decision exposure {exposure_ns} ns over {} points and {} candidates",
-            with_condition(Default::default()), exposure.points.len(), exposure.candidates.len()))?;
+            "{reason}; before it: event law {law_ns} ns ({:?}), decision exposure {exposure_ns} ns over {} candidates",
+            with_condition(Default::default()), exposure.candidates.len()))?;
         let (baseline_valued, candidates_valued) = published.coverage;
         let candidates_total = exposure.candidates.len();
         let exposure_complete = exposure.ended.is_none();
@@ -6880,6 +6888,8 @@ impl State {
     }
 
     fn refresh_own_displayed(&mut self, id: u64) {
+        // The exit prefix excludes own displayed quantity.
+        for side in &mut self.exit_prefix_cache { side.take(); }
         if let Some(cached) = self.own_displayed.take() {
             if let Ok(mut index) = cached {
                 let next = self.own_displayed_contribution(id)
@@ -7127,6 +7137,7 @@ impl State {
         self.execution_signature_cache.take();
         self.economic_observation_cache.take();
         self.working_transition_cut_cache.take();
+        for side in &mut self.exit_prefix_cache { side.take(); }
     }
 
     /// The facts of one evidence frame already validated for this
@@ -7575,6 +7586,7 @@ impl State {
                 }
                 if self.config.contract.units().tick != contract.units().tick {
                     self.own_displayed.take();
+                    for side in &mut self.exit_prefix_cache { side.take(); }
                 }
                 Arc::make_mut(&mut self.config).contract = (**contract).clone();
                 self.contract_identity = OnceLock::new();
@@ -12560,10 +12572,15 @@ impl ExitDepth {
         if position == 0 { return Ok(0); }
         let side = if position > 0 { -1 } else { 1 };
         let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
-        let prefix = self.sides[usize::from(side > 0)].get_or_init(|| {
-            state.book.sweep_prefix(side, self.limit.unwrap_or(i64::MAX), None, state.own_displayed_bounds()?)
-                .map_err(|reason| format!("Unknown: exit liability: {reason}"))
-        }).as_ref().map_err(|reason| reason.to_string())?;
+        let build = |limit: i64| state.book.sweep_prefix(side, limit, None, state.own_displayed_bounds()?)
+            .map_err(|reason| format!("Unknown: exit liability: {reason}"));
+        // The whole-book prefix is the cut's (`State::exit_prefix_cache`);
+        // only a quantity-limited one is this reader's own.
+        let slot = usize::from(side > 0);
+        let prefix = match self.limit {
+            None => state.exit_prefix_cache[slot].get_or_init(|| build(i64::MAX)),
+            Some(limit) => self.sides[slot].get_or_init(|| build(limit)),
+        }.as_ref().map_err(|reason| reason.to_string())?;
         prefix.adverse_product(side, reference, quantity)?
             .checked_mul(state.config.contract.notional_multiplier()?).ok_or_else(|| "exit slippage overflow".into())
     }
