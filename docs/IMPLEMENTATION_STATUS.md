@@ -91,6 +91,9 @@ ProductionLaw::committed_boundary 删除仅依赖逐仓/关闭 auto-add/触发�
 ### 二次源码审计（7254727d，未实测）
 P0 数学：当前 shifts 未限制 BBO 上方跳转，committed_boundary 用订单 max_price 计算市场/终端/Mark 全域现金证书，尚无相容证明；#410 核验跨 cap、强平、资金前缀、SCC 与严格 log。完整包络并非已验证。P0 前进性：后台曝光 legal=恒 Ok，全部候选预播种；Switch 同 cursor 全量普通行，逐 H 重建处置；ordinary_moment_piece 全域财富 hull 与全局斜率网格可使实际富足候选 unavailable 或资源耗尽。candidate_coverage 为结构覆盖而非完整经济读数。#407 修复。#409 cgroup v1 缺失、活跃峰值、全 funded lattice 失效、Mark without_basis 与 Missing 回传；区分数据、预算、财富与实际负优势。已确认 Book 持久结构及 SHA OnceLock，不重复优化。未运行测试/部署，实盘资格保持 NotVerified。
 
+### 2026-12-13 最小充分准入审计（基线 18293e00）
+已确认 engine::quote_gate_for_model 对任意 authority_faults 全局拒绝、check_model_available 对任一 public gap 全局拒绝、healthy 对 halted 全局拒绝；其必要依赖/恢复语义须逐项验证，不能直接忽略真实故障。funded_inventory_lattice 对双方向共用最坏退出，FundedExposureBase::check 重复读取退出深度/资本项，是否重复计提须按实际资金桶证明。MarketSupport::of_limits 用订单价格过滤约束 Mark，和 #410 价格支持问题统一。现有 optimize_live_quotes 已接受排名未证的正优势，economic_valid_until 无统计 TTL，health::risk_usable 已按 book/private/account，不能重复实现。§6.1.1 冻结清退合同；本轮未改这些生产 gate 或运行测试，#407/#408/#409/#410/#411 仍待完成。
+
 ## 每轮交接记录
 
 在现有 issue/PR 记录 base→result SHA、实际部署身份、失败事实/时间窗/来源、首个阻塞与因果假设、相关公式/单位/生产消费者、最小改动、实际反例/测试结果、性能/资源/可估覆盖、真实预测及经济证据、删除项、PASS/FAIL/NotVerified、保留/回退/继续取证。历史由 Git 保留；本页仅维护最新状态。无实际证据不关闭未完成 issue；不要求所有 P1 研究完成才验证首单。

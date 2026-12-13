@@ -209,3 +209,6 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 ### 计算阻塞（最终规范 §4.4）
 使用现有 last_refusal、ReleaseMetrics.stages 记录失败阶段、状态/边/标记、退出率来源、CPU/steal/RSS/cgroup v1/v2、积压年龄、完整候选及 Fit/CatchUp/Solve 前进性。#924 台架 OOM 与 #925 东京 CPU deadline 分开；数据覆盖/价格响应/NaN 与算法并行修。不得盲目扩大预算/经济视界/TTL、放宽财富证书或强制报价；适用旧发布可服务，其余明确 Unknown/合法 Keep/Wait/必要保护。验收有用覆盖下 P99≤5ms、首份/连续发布、补单与真实学习，未测不宣告通过。
+
+### 最小充分交易准入排障（FINAL_SYSTEM_DESIGN §6.1.1）
+有价值无单时先区分实际合法域、真实读数、B 下界、当前切面/权威依赖、Attempt。使用现有拒绝记录核每一门的实际消费者；局部不确定性只影响依赖该输入的候选，真实共享账务/权限/保护故障仍阻断。禁止追加统计成熟/全域覆盖/排名完成门，禁止关掉真实安全以追求报价率。已证正 B 的合法候选不等无关后台诊断；验证仍适用旧域、单侧不对称深度、独立保护及真正缺失的反例。
