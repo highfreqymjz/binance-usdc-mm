@@ -18,7 +18,7 @@ fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCo
 /// support. The next memory receives all excitations at the covered endpoint.
 #[derive(Debug, Clone)]
 struct Forecast<'a> {
-    means: Vec<f64>,
+    means: &'a [f64],
     support_masses: &'a [f64],
 }
 
@@ -59,22 +59,38 @@ impl Forecast<'_> {
     }
 }
 
+/// Storage one likelihood reuses for all its batches: the count means and
+/// the per-basis decay and integrated decay of the interval.
+#[derive(Default)]
+struct Scratch {
+    means: Vec<f64>,
+    decay: Vec<f64>,
+    integral: Vec<f64>,
+}
+
 impl Memory {
     /// Advances the memory in place: on an error it is left partly
     /// advanced, and the caller (`nll`, the only one) discards it with the
-    /// likelihood. `support_masses` is `context.support_masses(law)`, the
-    /// same for every batch of one likelihood. Cloning the memory and
-    /// recomputing the masses for each batch took about a third of the
-    /// public fit's time in allocation (Tokyo perf, 2026-12-13).
+    /// likelihood. `baseline` is the law's baseline at the batch's
+    /// pre-batch features and `support_masses` is
+    /// `context.support_masses(law)`; `nll` validated this memory against
+    /// the law once, and every step here keeps it valid (decay factors in
+    /// (0, 1], positive excitations checked finite). The arithmetic is that
+    /// of `compensate_and_advance` on a copy of the baseline. Cloning the
+    /// memory, recomputing the masses and the baseline, allocating the
+    /// factors and revalidating the memory for each batch took a large part
+    /// of the public fit's time (Tokyo perf, 2026-12-13).
+    #[allow(clippy::too_many_arguments)]
     fn observe_batch_counts(
         &mut self,
         law: &Parameters,
-        features: &[f64],
+        baseline: &[f64],
         context: &MarkContext,
         support_masses: &[f64],
         start: f64,
         end: f64,
         counts: &MarkCounts,
+        scratch: &mut Scratch,
     ) -> Result<f64> {
         if start != self.time {
             return Err("covered batch does not begin at the filtered endpoint".into());
@@ -82,14 +98,25 @@ impl Memory {
         if !end.is_finite() || end <= start {
             return Err("batch requires a positive covered interval".into());
         }
-        if law.channels.iter().any(|channel| {
-            matches!(channel.kind, EventKind::RemoveBid | EventKind::RemoveAsk)
-        }) {
-            return Err("batch cancellation requires a joint finite-book mark law".into());
-        }
         // Score using the common pre-batch features and support.
-        let mut means = law.baseline(features)?;
-        self.compensate_and_advance(law, end, &mut means)?;
+        let Scratch { means, decay, integral } = scratch;
+        let dt = end - self.time;
+        decay.clear();
+        integral.clear();
+        for beta in &law.beta {
+            let exponent = -beta * dt;
+            decay.push(exponent.exp());
+            integral.push(Self::integrated_decay(*beta, dt));
+        }
+        means.clear();
+        means.extend_from_slice(baseline);
+        for (value, row) in means.iter_mut().zip(&law.excitation) {
+            *value = self.integrate_excitation(row, |basis| integral[basis], *value * dt);
+            if !value.is_finite() {
+                return Err("integrated intensity overflow".into());
+            }
+        }
+        self.apply_decay(end, decay.iter().copied());
         for (mean, mass) in means.iter_mut().zip(support_masses) {
             if *mass == 0.0 {
                 *mean = 0.0;
@@ -169,14 +196,35 @@ pub(in crate::joint) fn nll(
     }
     let context = MarkContext { bounds: vec![None; law.channels.len()] };
     let support_masses = context.support_masses(law)?;
+    // What each batch checked of the law and the memory, checked once: the
+    // law is fixed for the likelihood and the batches keep the memory valid.
+    if !batches.is_empty() {
+        if law.channels.iter().any(|channel| {
+            matches!(channel.kind, EventKind::RemoveBid | EventKind::RemoveAsk)
+        }) {
+            return Err("batch cancellation requires a joint finite-book mark law".into());
+        }
+        memory.validate(law)?;
+    }
+    let mut scratch = Scratch::default();
     let mut features = initial_features;
+    // The baseline changes only with the features: computed where a batch
+    // first reads features it differs on.
+    let mut baseline: Option<Vec<f64>> = None;
     let mut nll = 0.0;
     for batch in batches {
+        let current = match &mut baseline {
+            Some(current) => current,
+            empty => empty.insert(law.baseline(features)?),
+        };
         let ll = memory.observe_batch_counts(
-            law, features, &context, &support_masses, batch.start, batch.end, &batch.counts,
+            law, current, &context, &support_masses, batch.start, batch.end, &batch.counts, &mut scratch,
         )?;
         nll -= ll;
         if let Some(next) = batch.features_after.as_deref() {
+            if next != features {
+                baseline = None;
+            }
             features = next;
         }
     }
