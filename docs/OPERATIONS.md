@@ -6,7 +6,7 @@
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
-**报价。** 普通 Maker 在合法域内比较 Wait、Keep、Post、Cancel 与 Amend，并按实际余量与订单代际生成差量。同一共同 H 的经济 Rollout 读取含队列/在途状态的参考 V；H 不是 TTL，工作订单机会和未决责任随实际事件复核保留。最新接管进度见[实现状态](IMPLEMENTATION_STATUS.md)。
+**报价。** 普通 Maker 在合法域内比较 Wait、Keep、Post、Cancel 与 Amend，并按实际余量与订单代际生成差量。同一已发布适用域 H 内读取含队列/在途状态的累计现金矩价值；H 不是 TTL，工作订单机会和未决责任随实际事件复核保留。最新接管进度见[实现状态](IMPLEMENTATION_STATUS.md)。
 
 Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面拟合和求解，事件侧按身份、授权、适用域与水位安装完整结果。运行中核对模型/控制版本、状态年龄及 writer/driver gap。
 
@@ -186,8 +186,8 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 | 命令 | 作用 |
 |---|---|
-| `bash deploy/bin/mm-deploy.sh start HOST` | 首次启动从交易所生成配置（新实例，inception 为当前时刻）；之后的启动恢复同一 WAL 与状态。Watchdog 接管（`emergency/core.wal` 存在）期间拒绝启动。 |
-| `bash deploy/bin/mm-deploy.sh stop HOST` | 撤单、reduce-only 清仓至零、核账后停机。干净且平仓才停 Watchdog，否则 Watchdog 继续保护。 |
+| `bash deploy/bin/mm-deploy.sh start HOST` | 首次启动从交易所生成配置（新实例，inception 为当前时刻）；之后的启动恢复同一 WAL 与状态。存在 `emergency/core.wal` 或 `handback.pending` 时执行现有可续交还流程；核实应急 WAL/checkpoint、复制/验证、保留旧账本、旧写入租约到期及新 Trader 核账。失败保留真实责任与保护，不删 WAL。 |
+| `bash deploy/bin/mm-deploy.sh stop HOST` | 撤单、reduce-only 清仓至零、核账后停机。仅本次 systemd 调用的可信 receipt、干净且平仓且无接管才停 Watchdog，否则保持保护；已停止/失败且 Watchdog 正在接管的实例按现有 switch/handback 规则处理。 |
 | `bash deploy/bin/mm-deploy.sh restart HOST` | stop 后 start。 |
 | `bash deploy/bin/mm-deploy.sh status HOST` | 当前发布、服务、内存与最近停机报告。 |
 | `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 冷升级：从当前源码构建完整发布（不混用旧二进制与新脚本）、上传、停机、安装切换、启动。持久版本相同则恢复状态；模型/快照统计版本变化则把学习缓存移入 `archive/` 并重新学习；Core 状态版本变化则把已平仓停机的实例目录整体归档到 `/var/lib/mm-retired/`（WAL 与账务保留），新实例以新 WAL 启动。 |
@@ -200,3 +200,9 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
   operating-report --config /var/lib/mm/mm/config.json --checkpoint "$CORE_CHECKPOINT"
 ```
+
+
+### 交接验收与问题定位
+当前 #903 修复正常 handback 路径租约等待，#902 允许有已验证 checkpoint 的 retention；不是所有恢复分支已验收。中断/失败重试时应急 WAL 可能增长，必须重新核实 head 与 checkpoint 的连接；所有分支检查旧 writer lease 和唯一发送者。Core/快照格式不兼容时不得归档尚未安全结清的接管责任。无人工删除应急 WAL。具体剩余任务见 #408。
+
+日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [RSI §6.4](FINAL_SYSTEM_DESIGN.md)。
