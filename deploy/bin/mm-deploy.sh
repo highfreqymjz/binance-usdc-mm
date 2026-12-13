@@ -232,6 +232,19 @@ do_stop() {
     return 0
   fi
   invocation=$(systemctl show --property=InvocationID --value "$real")
+  # An inactive unit has no InvocationID: its last run's identity is in the
+  # journal (systemd stamps every record of a run with it). Without this an
+  # instance already stopped clean and flat was refused as unclean and the
+  # update stopped before switching (Tokyo, 2026-12-13).
+  if [[ -z $invocation ]]; then
+    invocation=$(journalctl -u "$real" -o json -n 50 --no-pager | python3 -I -c '
+import json, sys
+last = ""
+for line in sys.stdin:
+    record = json.loads(line)
+    last = record.get("INVOCATION_ID") or record.get("_SYSTEMD_INVOCATION_ID") or last
+print(last)')
+  fi
   systemctl stop "$real"
   active=$(systemctl show --property=ActiveState --value "$real")
   report=$dir/report.json
