@@ -363,21 +363,32 @@ struct CandidateExposure {
 impl CandidateExposure {
     /// Follow `candidate` (None: nothing to follow). A different candidate
     /// starts over: its memory and stays are its own.
-    fn track(&mut self, candidate: Option<&super::public_learner::MarketCandidate>, installed: Option<&str>) {
-        let Some(candidate) = candidate.filter(|candidate| Some(candidate.parameters_sha256.as_str()) != installed) else {
+    ///
+    /// A candidate on the installed memory basis needs nothing followed: the
+    /// installed stays are its stays (`candidate_shares_basis`). One on the
+    /// basis already followed keeps the formed memory and the recorded
+    /// stays, now under its own identity: a new estimate of μ and A on the
+    /// same basis does not restart the evidence. Only a new basis starts over.
+    fn track(&mut self, candidate: Option<&super::public_learner::MarketCandidate>, installed: Option<&MarketLaw>) {
+        let Some(candidate) = candidate.filter(|candidate| installed.is_none_or(|market|
+            market.parameters_sha256 != candidate.parameters_sha256 && !candidate_shares_basis(market, candidate)))
+        else {
             *self = Self::default();
             return;
         };
-        if self.law.as_ref().is_some_and(|law| law.parameters_sha256 == candidate.parameters_sha256
-            && law.time_origin_ns == candidate.time_origin_ns
-            && law.features == MarketFeature::law(candidate.imbalance_levels).to_vec())
-        {
-            return;
-        }
         let law = market_law(candidate, candidate.imbalance_levels,
             mm_core::control::model::ConditionalExposureEvidence::empty(
                 candidate.parameters_sha256.clone(), Watermark { sequence: 0, chain_sha256: String::new() }));
-        *self = Self { law: Some(law), ..Self::default() };
+        match &self.law {
+            Some(followed) if followed.parameters_sha256 == candidate.parameters_sha256 => {}
+            Some(followed) if candidate_shares_basis(followed, candidate) => {
+                if self.exposure.parameters_sha256.is_some() {
+                    self.exposure.parameters_sha256 = Some(candidate.parameters_sha256.clone());
+                }
+                self.law = Some(law);
+            }
+            _ => *self = Self { law: Some(law), ..Self::default() },
+        }
     }
 
     /// Form the memory from the retained trades of `state`.
@@ -973,9 +984,21 @@ impl MarketStatistics {
     /// The stay-time evidence of `parameters_sha256` through `through`:
     /// the installed parameters' when they are these, else the followed
     /// candidate's, else empty.
-    fn condition_exposure_for(&self, parameters_sha256: &str, through: Watermark) -> mm_core::control::model::ConditionalExposureEvidence {
+    /// The installed parameters' stays also serve a candidate on their memory
+    /// basis (`candidate_shares_basis`).
+    fn condition_exposure_for(
+        &self, candidate: &super::public_learner::MarketCandidate, installed: Option<&MarketLaw>, through: Watermark,
+    ) -> mm_core::control::model::ConditionalExposureEvidence {
+        let parameters_sha256 = candidate.parameters_sha256.as_str();
         if self.condition_exposure.parameters_sha256.as_deref() == Some(parameters_sha256) {
             return self.condition_exposure.publication(parameters_sha256, through);
+        }
+        if let Some(installed) = installed
+            && self.condition_exposure.parameters_sha256.as_deref() == Some(installed.parameters_sha256.as_str())
+            && candidate_shares_basis(installed, candidate)
+        {
+            return self.condition_exposure.publication(&installed.parameters_sha256, through)
+                .reidentified(parameters_sha256);
         }
         self.candidate_exposure.publication(parameters_sha256, through.clone())
             .unwrap_or_else(|| mm_core::control::model::ConditionalExposureEvidence::empty(parameters_sha256.into(), through))
@@ -3642,8 +3665,7 @@ impl LearnerState {
     /// Follow the public candidate's parameters in the background stay
     /// statistics while another parameter set is installed.
     pub(super) fn track_candidate(&mut self, candidate: Option<&super::public_learner::MarketCandidate>, state: &State) {
-        let installed = state.model.as_deref().map(|model| model.market.parameters_sha256.as_str());
-        self.statistics.candidate_exposure.track(candidate, installed);
+        self.statistics.candidate_exposure.track(candidate, state.model.as_deref().map(|model| &model.market));
     }
     /// The fill forecast counts of the decision labels (by cause and exact
     /// queue leaves), for the run log's per-window deltas.
@@ -3891,6 +3913,22 @@ impl LearnerState {
 }
 
 // ---------------------------------------------------------------- model and snapshot
+
+/// Whether `candidate` reads the memory basis of `market`: the same time
+/// origin, feature law, decays and channel kinds and mark scales. The memory
+/// h_jk evolves by exp(−β_k·dt) and β_k·g(q) with g = q/(q+mark_scale) only
+/// (`hawkes::Memory::excite`), and a stay point is (h, covariates, seconds,
+/// channel events): all of it is the same under every μ and A on this basis.
+/// So the stays recorded under one such parameter set are the stays of
+/// another, observed, not borrowed.
+fn candidate_shares_basis(market: &MarketLaw, candidate: &super::public_learner::MarketCandidate) -> bool {
+    market.time_origin_ns == candidate.time_origin_ns
+        && market.features == MarketFeature::law(candidate.imbalance_levels).to_vec()
+        && market.parameters.beta == candidate.parameters.beta
+        && market.parameters.channels.len() == candidate.parameters.channels.len()
+        && market.parameters.channels.iter().zip(&candidate.parameters.channels)
+            .all(|(old, new)| old.kind == new.kind && old.mark_scale == new.mark_scale)
+}
 
 fn market_law(
     candidate: &super::public_learner::MarketCandidate,
@@ -4332,17 +4370,18 @@ impl ControlSolver {
                 && state.model_cuts_verified() && state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.clock_ns < installed.expires_ns
                 && installed.market.parameters_sha256 != candidate.parameters_sha256
-                && current.statistics.candidate_exposure.publication(&candidate.parameters_sha256, through.clone())
-                    .is_none_or(|evidence| !(evidence.covered_seconds > 0.0))
+                && !(current.statistics.condition_exposure_for(candidate, Some(&installed.market), through.clone())
+                    .covered_seconds > 0.0)
             {
-                // A new fit replaces the installed parameters only with its
-                // own stays (`CandidateExposure`, formed in the background
-                // under its parameters); it never inherits the installed
-                // parameters' observations.
+                // A new fit replaces the installed parameters only with stays
+                // observed on its memory basis: the installed ones when it
+                // shares that basis, else its own (`CandidateExposure`,
+                // formed in the background under its parameters).
                 return false;
             }
             if replacement.is_some() && !matches_replacement(&market_law(candidate, candidate.imbalance_levels,
-                current.statistics.condition_exposure_for(&candidate.parameters_sha256, through))) {
+                current.statistics.condition_exposure_for(candidate,
+                    replay_state.and_then(|state| state.model.as_deref()).map(|model| &model.market), through))) {
                 return false;
             }
             let incumbent = model.as_ref().map(|(model, _)| &**model)
@@ -4399,13 +4438,7 @@ impl ControlSolver {
         let first_release_pending = replay_state.is_some_and(|state| state.control.is_none())
             && last_publication.as_ref().is_none_or(|release| release.snapshot.is_none());
         let parameter_only_update = |m: &Model, candidate: &super::public_learner::MarketCandidate| {
-            m.market.parameters_sha256 != candidate.parameters_sha256
-                && m.market.time_origin_ns == candidate.time_origin_ns
-                && m.market.features == MarketFeature::law(candidate.imbalance_levels).to_vec()
-                && m.market.parameters.beta == candidate.parameters.beta
-                && m.market.parameters.channels.len() == candidate.parameters.channels.len()
-                && m.market.parameters.channels.iter().zip(&candidate.parameters.channels)
-                    .all(|(old, new)| old.kind == new.kind && old.mark_scale == new.mark_scale)
+            m.market.parameters_sha256 != candidate.parameters_sha256 && candidate_shares_basis(&m.market, candidate)
         };
         if let Some(candidate) = candidate {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
@@ -4442,7 +4475,7 @@ impl ControlSolver {
                     let exposure_through = through.clone();
                     let mut market = market_law(candidate, candidate.imbalance_levels,
                         current.statistics.condition_exposure_for(
-                            &candidate.parameters_sha256, exposure_through,
+                            candidate, state.model.as_deref().map(|model| &model.market), exposure_through,
                         ));
                     market.conditional_exposure.fit_partition(&market.parameters)?;
                     let residual_from_ns = if let Some(installed) = &state.model {

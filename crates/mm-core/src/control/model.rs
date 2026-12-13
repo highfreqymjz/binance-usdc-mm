@@ -243,6 +243,14 @@ pub struct ConditionalExposureEvidence {
 }
 
 impl ConditionalExposureEvidence {
+    /// The same observed stays under another parameter identity on the same
+    /// memory basis. The partition is fitted per parameters, so it is left
+    /// for that fit (`fit_partition`).
+    pub fn reidentified(mut self, parameters_sha256: &str) -> Self {
+        self.parameters_sha256 = parameters_sha256.into();
+        self.partition = None;
+        self
+    }
     pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
         Self { partition: None, parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Vec::new() }
     }
