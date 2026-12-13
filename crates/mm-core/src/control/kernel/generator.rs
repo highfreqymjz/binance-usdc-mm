@@ -1428,10 +1428,11 @@ pub(crate) fn build_reward_rows(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     horizon_ns: u64,
+    disposal_horizon_ns: Option<u64>,
     boundary_width: BoundaryWidth<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    build_rows_inner(representatives, law, policy, economics, None, Some((horizon_ns, boundary_width)), work)
+    build_rows_inner(representatives, law, policy, economics, None, Some((horizon_ns, disposal_horizon_ns, boundary_width)), work)
 }
 
 /// The remaining cash width ΔV of an unbuilt state's own first-exit
@@ -1445,12 +1446,13 @@ fn build_rows_inner(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-    reward: Option<(u64, BoundaryWidth<'_>)>,
+    reward: Option<(u64, Option<u64>, BoundaryWidth<'_>)>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
     let retain_rewards = reward.is_some();
-    let horizon = reward.as_ref().map_or(0, |(ns, _)| *ns) as f64 / 1e9;
-    let mut boundary_width = reward.map(|(_, width)| width);
+    let horizon = reward.as_ref().map_or(0, |(ns, _, _)| *ns) as f64 / 1e9;
+    let disposal_horizon = reward.as_ref().and_then(|(_, ns, _)| *ns).map(|ns| ns as f64 / 1e9);
+    let mut boundary_width = reward.map(|(_, _, width)| width);
     if representatives.nodes.iter().all(|node| node.exposure == 0.0) {
         return Err("generator build needs conditional exposure points".into());
     }
@@ -1516,12 +1518,17 @@ fn build_rows_inner(
             let finish = certification.saturating_add(propagation).saturating_add(publication);
             let spent = initial_work.saturating_sub(work.remaining());
             let next_row = spent.div_ceil(next).max(1);
-            let required = finish.saturating_add(next_row);
+            let disposal = disposal_horizon.map_or(0, |duration| {
+                let steps = ((fastest * duration).ceil() as usize).max(1);
+                next_row.saturating_mul(size)
+                    .saturating_add(certification)
+                    .saturating_add(sparse.saturating_add(size).saturating_mul(steps))
+            });
+            let required = finish.saturating_add(next_row).saturating_add(disposal);
             if work.remaining() <= required || work.time_left().is_some_and(|left| {
                 let elapsed = started.elapsed().as_nanos();
                 let projected = elapsed.saturating_mul(required as u128) / spent.max(1) as u128;
-                // Leave another pass for the switched disposal graph.
-                left.as_nanos() <= projected.saturating_add(elapsed.saturating_mul(size as u128) / next as u128)
+                left.as_nanos() <= projected
             }) {
                 break;
             }
@@ -2229,7 +2236,7 @@ pub(crate) mod tests {
         let mut work = usize::MAX;
         let mut states = Representatives::default();
         let start = states.add_exposure(point, 1.0, &mut work).unwrap();
-        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, &mut |_: &ModelState, _: &mut dyn SolverWork| Ok(f64::INFINITY), &mut work).unwrap();
+        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &mut |_: &ModelState, _: &mut dyn SolverWork| Ok(f64::INFINITY), &mut work).unwrap();
         let mut terminal = Vec::new();
         let mut support = Vec::new();
         for node in &states.nodes {

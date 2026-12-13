@@ -300,6 +300,7 @@ enum Control {
 /// guard single slots that either side holds for a move.
 #[derive(Default)]
 struct Flow {
+    publication_reserve_ns: AtomicU64,
     /// The observation thread, to wake it.
     observer: OnceLock<std::thread::Thread>,
     /// The last committed record and the Core clock there.
@@ -991,6 +992,7 @@ fn work(
                 let publication = solver.solve(
                     &config, &mut statistics, incumbent.as_ref(), review_until_ns, &official_mark, public_service,
                     memory_continuity_interrupted, started, &status_path,
+                    flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
                 let measured = unit.end();
                 Outcome::Solved {
@@ -1901,6 +1903,10 @@ impl Drop for Host {
 }
 
 impl Host {
+    pub(super) fn note_publication_delivery(&self, total_ns: u64) {
+        self.flow.publication_reserve_ns.store(total_ns, Ordering::Relaxed);
+    }
+
     /// Form the statistics through the Core head, start the observation and
     /// learning threads and attach the observer. Call before any other
     /// record is applied in this run.

@@ -98,6 +98,8 @@ pub struct Publication {
     /// neither copies nor re-encodes it beyond its WAL record.
     pub snapshot: Option<mm_core::engine::Encoded<ControlSnapshot>>,
     pub snapshot_sha256: Option<String>,
+    pub encoding_ns: u64,
+    pub encoded_at: std::time::Instant,
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
@@ -4073,6 +4075,7 @@ impl ControlSolver {
         memory_continuity_interrupted: bool,
         solve_started: std::time::Instant,
         status_path: &Path,
+        publication_reserve_ns: u64,
     ) -> Result<Option<Arc<Publication>>> {
         let mut model = self.model.take();
         let mut pending_memory_cut = self.pending_memory_cut.take();
@@ -4570,6 +4573,7 @@ impl ControlSolver {
                     official_mark,
                     funding,
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
+                    publication_reserve_ns,
                 };
                 let (continuation, solve, refresh) = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
@@ -4710,6 +4714,7 @@ impl ControlSolver {
                 // changes it: a release that changes only one of the two
                 // keeps the other's encoding, and the snapshot's identity
                 // is the digest of the text just encoded.
+                let encoding_started = std::time::Instant::now();
                 let model = match previous {
                     Some(publication) if publication.model_sha256 == *sha => publication.model.clone(),
                     // The model in force, released again by a learner that
@@ -4735,6 +4740,8 @@ impl ControlSolver {
                     adapter_binding: adapter_binding.clone(),
                     snapshot_sha256: snapshot.as_ref().map(|snapshot| snapshot.value().sha256()).transpose()?,
                     snapshot,
+                    encoding_ns: u64::try_from(encoding_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    encoded_at: std::time::Instant::now(),
                 };
                 last_publication = Some(Arc::new(publication));
             }

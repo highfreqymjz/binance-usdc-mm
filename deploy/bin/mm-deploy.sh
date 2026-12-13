@@ -69,16 +69,35 @@ do_start() {
   systemctl --no-pager --lines=0 status "$real" "$watchdog" || true
 }
 
+unit_never_started() {
+  local load active started
+  load=$(systemctl show --property=LoadState --value "$1") || return 1
+  [[ $load != not-found ]] || return 0
+  [[ $load == loaded ]] || return 1
+  active=$(systemctl show --property=ActiveState --value "$1") || return 1
+  started=$(systemctl show --property=ExecMainStartTimestampMonotonic --value "$1") || return 1
+  [[ $active == inactive && $started == 0 ]]
+}
+
 do_stop() {
-  if systemctl is-active --quiet "$real"; then
-    systemctl stop "$real"
+  local invocation report active
+  if [[ ! -e $dir && ! -L $dir ]] &&
+     unit_never_started "$real" && unit_never_started "$watchdog"; then
+    echo "no previous instance to stop"
+    return 0
   fi
+  invocation=$(systemctl show --property=InvocationID --value "$real")
+  systemctl stop "$real"
+  active=$(systemctl show --property=ActiveState --value "$real")
   report=$dir/report.json
-  if [[ -f $report ]] && python3 -I -c '
+  if [[ $active == inactive &&
+        $invocation =~ ^[0-9a-f]{32}$ && $invocation != 00000000000000000000000000000000 &&
+        -f $dir/report.invocation && $(<"$dir/report.invocation") == "$invocation" &&
+        -f $report && ! -e $dir/emergency/core.wal ]] && python3 -I -c '
 import json, sys
 r = json.load(open(sys.argv[1]))
 sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)' "$report"; then
-    systemctl stop "$watchdog" || true
+    systemctl stop "$watchdog"
     echo "stopped: flat and reconciled"
   else
     echo "stopped unclean or with inventory: the watchdog keeps protecting ($watchdog)" >&2
