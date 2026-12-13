@@ -196,6 +196,13 @@ r = json.load(open(sys.argv[1]))
 sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)' "$report"; then
     systemctl stop "$watchdog"
     echo "stopped: flat and reconciled"
+  elif [[ $active == inactive && -e $dir/emergency/core.wal ]] &&
+       systemctl is-active --quiet "$watchdog"; then
+    # The watchdog has taken over the stopped Trader and protects on its
+    # own ledger: the instance is stopped, and the next start hands the
+    # verified emergency ledger back (`handback`). A release from before the
+    # stop receipt (report.invocation) always ends here.
+    echo "stopped: the watchdog has taken over and keeps protecting; start hands back"
   else
     echo "stopped unclean or with inventory: the watchdog keeps protecting ($watchdog)" >&2
     [[ -f $report ]] && python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print({k: r.get(k) for k in ("clean_shutdown","position","halted")})' "$report" >&2
@@ -227,8 +234,6 @@ do_switch() {
   dest=$1
   old=$(versions "$bin/exchange-connectors")
   new=$(versions "$dest/bin/exchange-connectors")
-  bash "$dest/bin/mm-release-install.sh" --release "$dest" --switch
-  [[ -d $dir ]] || return 0
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   change=$(python3 -I -c '
 import json, sys
@@ -239,6 +244,14 @@ elif any(old.get(k) != new.get(k) for k in ("model", "online_stats")):
     print("model")
 else:
     print("same")' "$old" "$new")
+  # A watchdog takeover is handed back by the new release's start; a Core
+  # state version change would archive the ledger the watchdog protects on.
+  if [[ $change == state && -e $dir/emergency/core.wal ]]; then
+    echo "the Core state version changes while a watchdog takeover is present: not switching" >&2
+    exit 3
+  fi
+  bash "$dest/bin/mm-release-install.sh" --release "$dest" --switch
+  [[ -d $dir ]] || return 0
   case $change in
     state)
       install -d -m 0700 /var/lib/mm-retired
