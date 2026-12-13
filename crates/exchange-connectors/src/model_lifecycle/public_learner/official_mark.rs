@@ -781,6 +781,46 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// quote: the after-state is unobserved, so they are not identified.
     #[serde(skip)]
     identified_without_quote: u64,
+    /// Where the trades of this run went on their way to an attributed price
+    /// change (status only, not statistics).
+    #[serde(skip)]
+    attribution: AttributionCounts,
+}
+
+/// Counts of this run's path from an aggregate trade to an attributed price
+/// change, per aggressor side [sell, buy]: what the price response's
+/// "lack positive attributed price-change evidence" is made of. Status only.
+#[derive(Debug, Default, Clone, Serialize)]
+pub(in crate::model_lifecycle) struct AttributionCounts {
+    /// Trades taken into an open node.
+    observed: [u64; 2],
+    /// Trades refused before a node, by reason (at most `REASONS` distinct
+    /// reasons; the rest under "other").
+    refused: std::collections::BTreeMap<String, u64>,
+    /// Open trades dropped by an interrupt before their node settled.
+    discarded_open: u64,
+    /// Sums started again under a new market observation basis.
+    basis_resets: u64,
+    /// Settled nodes, by side of their first trade: without a quote before
+    /// and at the node; with trades of both sides; with an unclassed trade;
+    /// attributed.
+    nodes_without_quote: u64,
+    nodes_mixed_sides: [u64; 2],
+    nodes_unclassed: [u64; 2],
+    nodes_attributed: [u64; 2],
+}
+
+impl AttributionCounts {
+    const REASONS: usize = 16;
+
+    fn refuse(&mut self, reason: &str) {
+        let key = if self.refused.contains_key(reason) || self.refused.len() < Self::REASONS {
+            reason
+        } else {
+            "other"
+        };
+        *self.refused.entry(key.to_owned()).or_default() += 1;
+    }
 }
 
 /// One element of the ordered identification stream.
@@ -1148,6 +1188,7 @@ impl TradeImpacts {
     }
 
     fn interrupt(&mut self, discarded_trade_ms: Option<u64>) {
+        self.attribution.discarded_open += self.open.len() as u64;
         self.break_identification();
         self.censored_trade_ms = self.censored_trade_ms.max(self.trade_ms).max(discarded_trade_ms);
         self.open.clear();
@@ -1296,22 +1337,31 @@ impl TradeImpacts {
             Ok((model.market_basis_sha256()?, (OpenTrade { side: usize::from(trade.side > 0), category, total_category, aligned_quantities, joint_weight: 0.0, price: trade.price, ms, receive_ns: trade.receive_ns, trade_id: trade.trade_id, trade_ids: trade.trade_ids },
                 excess as f64, strength, categories)))
         })();
-        let Ok((basis, (mut current, lots, strength, categories))) = observed else {
-            self.interrupt(ms);
-            return;
+        let (basis, (mut current, lots, strength, categories)) = match observed {
+            Ok(observed) => observed,
+            Err(reason) => {
+                self.attribution.refuse(&reason.to_string());
+                self.interrupt(ms);
+                return;
+            }
         };
         if self.market_basis_sha256.as_ref() != Some(&basis) {
             let censored_trade_ms = self.censored_trade_ms.max(self.trade_ms);
+            let mut attribution = std::mem::take(&mut self.attribution);
+            attribution.basis_resets += 1;
+            attribution.discarded_open += self.open.len() as u64;
             let identified_events = std::mem::take(&mut self.identified_events);
             let (pending_break, refused, without_quote) =
                 (self.pending_break, self.identified_services_refused, self.identified_without_quote);
             *self = Self {
                 market_basis_sha256: Some(basis), censored_trade_ms, identified_events, pending_break,
                 identified_services_refused: refused, identified_without_quote: without_quote,
+                attribution,
                 ..Self::default()
             };
             self.break_identification();
         }
+        self.attribution.observed[current.side] += 1;
         self.discount(trade.receive_ns, forgetting_rate);
         // The class law forecasts the trade's class from the state it came
         // into, then learns from it.
@@ -1396,6 +1446,7 @@ impl TradeImpacts {
             let before = self.quotes.iter().rev().find(|quote| quote.0 < ms).copied();
             let at = self.quotes.iter().rev().find(|quote| quote.0 <= ms).copied();
             let (Some(before), Some(at)) = (before, at) else {
+                self.attribution.nodes_without_quote += 1;
                 continue;
             };
             let side = node[0].side;
@@ -1493,8 +1544,14 @@ impl TradeImpacts {
             // quote change has no identifiable owner.
             let attributable = node.iter().all(|trade| trade.side == node[0].side && trade.category.is_some());
             if !attributable {
+                if node.iter().any(|trade| trade.side != node[0].side) {
+                    self.attribution.nodes_mixed_sides[node[0].side] += 1;
+                } else {
+                    self.attribution.nodes_unclassed[node[0].side] += 1;
+                }
                 continue;
             }
+            self.attribution.nodes_attributed[node[0].side] += 1;
             let jump = Self::mid_jump(before, at);
             let changed = (at.1, at.2) != (before.1, before.2);
             let shared = node.len() > 1;
@@ -1778,6 +1835,7 @@ pub(super) struct Status<'a> {
     /// (`mark_risk::quantized_basis`) and their weight W.
     mark_update_bases: usize,
     mark_update_weight: f64,
+    trade_attribution: &'a AttributionCounts,
 }
 
 impl Learning {
@@ -1849,6 +1907,7 @@ impl Learning {
         Status {
             mark_update_bases: learned.as_ref().map_or(0, |statistics| statistics.bases.len()),
             mark_update_weight: learned.as_ref().map_or(0.0, |statistics| statistics.weight),
+            trade_attribution: &self.trade_impacts.attribution,
             through: &self.through, observed_updates: self.observed_updates,
             last_observation_sequence: self.last_observation_sequence,
             baseline_updates: self.baseline_updates,
