@@ -4392,9 +4392,30 @@ impl ControlSolver {
         // arrive after the review end: the last solve's measured duration
         // plus the measured encoding, queueing and installation.
         let renewal_lead_ns = self.last_solve_ns.saturating_add(publication_reserve_ns);
+        // One evolving model, not a series of replacements: before the first
+        // value release a model is solved through to that release. A newer
+        // parameter estimate on the same memory basis (same origin, features,
+        // decays and channels: the memory carries over unchanged) waits for
+        // it instead of restarting the solve; it is taken up by the next
+        // release, paired with its own value (`Lifecycle` installs a model
+        // without its control only while no control is in force). Expiry,
+        // a changed basis or a lost memory still rebuild.
+        let first_release_pending = replay_state.is_some_and(|state| state.control.is_none())
+            && last_publication.as_ref().is_none_or(|release| release.snapshot.is_none());
+        let parameter_only_update = |m: &Model, candidate: &super::public_learner::MarketCandidate| {
+            m.market.parameters_sha256 != candidate.parameters_sha256
+                && m.market.time_origin_ns == candidate.time_origin_ns
+                && m.market.features == MarketFeature::law(candidate.imbalance_levels).to_vec()
+                && m.market.parameters.beta == candidate.parameters.beta
+                && m.market.parameters.channels.len() == candidate.parameters.channels.len()
+                && m.market.parameters.channels.iter().zip(&candidate.parameters.channels)
+                    .all(|(old, new)| old.kind == new.kind && old.mark_scale == new.mark_scale)
+        };
         if let Some(candidate) = candidate {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
-                m.market.parameters_sha256 != candidate.parameters_sha256
+                (m.market.parameters_sha256 != candidate.parameters_sha256
+                    && !(first_release_pending && parameter_only_update(m, candidate)
+                        && replay_state.is_some_and(|state| state.clock_ns < m.expires_ns)))
                     || m.market.time_origin_ns != candidate.time_origin_ns
                     || m.market.features != MarketFeature::law(candidate.imbalance_levels).to_vec()
                     || replay_state.is_some_and(|state| state.clock_ns >= m.expires_ns
@@ -4729,8 +4750,13 @@ impl ControlSolver {
             let serving = authorization.is_some()
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
                     let now_ns = state.clock_ns;
-                    state.reconciled_economic_wealth().is_ok()
-                        && reference.active_model_sha256() == sha.as_str()
+                    // Reuse depends on the release's own applicability, not
+                    // on whether the account evidence is current at this cut:
+                    // a lapse between account reads would otherwise rebuild
+                    // a release that still applies, and a rebuild could not
+                    // value that cut either. Each decision rechecks the
+                    // reconciled wealth before anything is sent.
+                    reference.active_model_sha256() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
                         && !reference.renewal_due(now_ns)
                         && reference.covers(now_ns)
