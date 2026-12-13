@@ -68,6 +68,9 @@ pub struct HorizonFundingEvidence {
 /// rechecks the Funding schedule and solves the release on them.
 pub struct ContinuationInputs {
     pub publication_reserve_ns: u64,
+    /// The host's unreserved solver memory headroom, read during the solve
+    /// (`SolverWork::memory_left`); None where the host has no reading.
+    pub memory_headroom: Option<fn() -> Option<u64>>,
     pub official_mark: Result<OfficialMarkRiskEvidence>,
     pub funding: Result<HorizonFundingEvidence>,
     pub solver: ContinuationSolverSettings,
@@ -152,6 +155,42 @@ pub struct LocalContinuation {
 }
 
 impl LocalContinuation {
+    /// Whether the release is time-homogeneous (`ReleasedTable::rolling`):
+    /// solved in remaining economic time at `valid_from_ns`, and read by
+    /// every cut in [valid_from, valid_until) at that table time.
+    pub fn rolling(&self) -> bool {
+        self.released.as_ref().is_some_and(|table| table.rolling)
+    }
+
+    /// The table time of a cut at `now_ns` (`ReleasedTable::table_ns`).
+    pub fn table_ns(&self, now_ns: u64) -> u64 {
+        if self.rolling() { self.valid_from_ns.min(now_ns) } else { now_ns }
+    }
+
+    /// How far a cut at `now_ns` lies after its table time: what an
+    /// absolute calendar instant moves by when it is compared with the
+    /// release's priced calendar (`State::check_funding_domain`).
+    pub fn calendar_shift_ns(&self, now_ns: u64) -> u64 {
+        now_ns.saturating_sub(self.table_ns(now_ns))
+    }
+
+    /// A fill converts remaining order lots into booked inventory. The
+    /// absolute position plus residuals cannot increase along such a path.
+    pub(crate) fn check_portfolio(&self, position: i64, [low, high]: [i64; 2]) -> Result<()> {
+        if !(low..=high).contains(&position) {
+            return Err("invalid reachable inventory interval".into());
+        }
+        self.inventory_boundary.require_lattice_coverage(&(low..=high))
+            .map_err(|reason| format!("Unknown: portfolio outside priced inventory support: {reason}"))?;
+        let orders = high.abs_diff(low);
+        if orders > u64::from(self.maximum_order_portfolio_lots)
+            || position.unsigned_abs() + orders > u64::from(self.maximum_gross_lots)
+        {
+            return Err("Unknown: portfolio exceeds priced order or gross support".into());
+        }
+        Ok(())
+    }
+
     /// Scheduling comparison. Publication validation still binds the full
     /// evidence, including its source, validity and committed WAL watermark.
     pub fn matches_solve_inputs(&self, fresh: &Self) -> bool {
@@ -207,7 +246,10 @@ impl LocalContinuation {
         if self.maximum_order_portfolio_lots > self.maximum_gross_lots || !is_sha256(&self.evidence_sha256)
             || !is_sha256(&self.market_parameters_sha256)
             || self.valid_from_ns >= self.valid_until_ns
-            || self.valid_until_ns > self.operating_end_ns
+            // An absolute table serves no cut past its own end. A rolling
+            // one is read at its table time; its applicability is bounded
+            // by the calendar below, not by T.
+            || (!self.rolling() && self.valid_until_ns > self.operating_end_ns)
             || !self.maximum_remaining_seconds.is_finite()
             || self.maximum_remaining_seconds <= 0.0
         {
@@ -222,8 +264,18 @@ impl LocalContinuation {
             funding.through.validate()?;
             if !is_sha256(&funding.schedule_sha256)
                 || funding.operating_end_ns != self.operating_end_ns
-                || funding.valid_until_ns < self.valid_until_ns
+                // The cut's forecast and clock proofs bound an absolute
+                // table; a rolling one rechecks the current proofs at each
+                // use (`check_funding_domain`).
+                || (!self.rolling() && funding.valid_until_ns < self.valid_until_ns)
                 || funding.first_excluded_earliest_ns <= self.operating_end_ns
+                // Rolling: no settlement in (valid_from, T_g], and every
+                // cut before valid_until still ends its window T_g − valid_from
+                // before the next settlement can start.
+                || (self.rolling() && (!funding.settlements.is_empty() || !funding.disposal.is_empty()
+                    || funding.disposal_cutoff_ns.checked_sub(self.valid_from_ns)
+                        .and_then(|window| window.checked_add(self.valid_until_ns))
+                        .is_none_or(|end| end > funding.first_excluded_earliest_ns)))
                 || funding.settlements.len() != self.inventory_boundary.funding.len()
                 || funding.settlements.windows(2).any(|pair| pair[0].settlement_ms <= pair[1].settlement_ms)
                 || funding.disposal_cutoff_ns < self.operating_end_ns
@@ -293,7 +345,7 @@ impl LocalContinuation {
         self.market_parameters_sha256 == market_parameters_sha256
             && self.operating_end_ns == operating_end_ns
             && (self.valid_from_ns..self.valid_until_ns).contains(&now_ns)
-            && self.operating_end_ns.checked_sub(now_ns).is_some_and(|left| left as f64 / 1e9 <= self.maximum_remaining_seconds)
+            && self.operating_end_ns.checked_sub(self.table_ns(now_ns)).is_some_and(|left| left as f64 / 1e9 <= self.maximum_remaining_seconds)
     }
 
     /// The conditional price response published with the Official Mark

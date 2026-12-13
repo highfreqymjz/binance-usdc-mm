@@ -572,31 +572,26 @@ struct SweepLevel {
 }
 
 impl SweepPrefix {
-    /// Σ max(0, adverse price) × quantity over the levels the whole
-    /// `maximum_quantity` sweeps, in price atoms × quantity atoms, against
-    /// `reference`: below it for a sell (`side` −1, the bids), above it for
-    /// a buy (+1, the asks). A level on the favourable side of `reference`
-    /// credits nothing. Err when the covered depth does not absorb the
-    /// whole quantity: what the rest would cost is not observed.
-    pub(crate) fn adverse_product(&self, side: i8, reference: i64) -> Result<i128> {
+    /// Prices are monotone in sweep order. Remove the favourable prefix
+    /// before subtracting products so a better level cannot offset a worse one.
+    pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<i128> {
         if reference <= 0 || ![-1, 1].contains(&side) {
             return Err("invalid sweep reference".into());
         }
-        if self.levels.last().map_or(0, |level| level.cumulative_quantity) < self.maximum_quantity {
+        let quote = self.quote(quantity)?;
+        if quote.filled != quantity {
             return Err("Unknown: the covered book does not absorb the whole sweep".into());
         }
-        let mut before = 0_i64;
-        let mut total = 0_i128;
-        for level in &self.levels {
-            let take = level.cumulative_quantity - before;
-            before = level.cumulative_quantity;
-            let adverse = if side < 0 { reference - level.price } else { level.price - reference };
-            if adverse > 0 {
-                total = i128::from(adverse).checked_mul(i128::from(take))
-                    .and_then(|cost| total.checked_add(cost)).ok_or("sweep slippage overflow")?;
-            }
-        }
-        Ok(total)
+        let favourable = self.levels.partition_point(|level| {
+            if side < 0 { level.price >= reference } else { level.price <= reference }
+        });
+        let (before, product) = favourable.checked_sub(1).map_or((0, 0), |i| {
+            (self.levels[i].cumulative_quantity, self.levels[i].cumulative_product)
+        });
+        if before >= quantity { return Ok(0); }
+        let at_reference = i128::from(reference) * i128::from(quantity - before);
+        let actual = quote.gross_product_atoms - product;
+        Ok(if side < 0 { at_reference - actual } else { actual - at_reference })
     }
 
     pub(crate) fn quote(&self, quantity: i64) -> Result<Sweep> {

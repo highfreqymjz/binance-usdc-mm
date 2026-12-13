@@ -312,6 +312,13 @@ impl ReactivePolicy for ReferencePolicy {
         super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
     }
 
+    fn continuation_state(&self, state: super::kernel::generator::ModelState) -> super::kernel::generator::ModelState {
+        // The fill reward was booked on entry. Until reports settle the
+        // observable policy can still react to a different inventory.
+        if self.wealth_is_final(&state.core) { super::terminal::disposal_continuation(state) }
+        else { state }
+    }
+
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
         if observed.economic_bbo_atoms.is_none() {
             return Ok(Vec::new());

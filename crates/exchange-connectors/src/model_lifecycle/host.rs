@@ -59,7 +59,6 @@ use std::{
 };
 
 const CHECKPOINT: &str = "trader-learning-v20.json.gz";
-const PRIOR_CHECKPOINT: &str = "trader-learning-v19.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and
@@ -150,7 +149,6 @@ impl LearningCheckpoint {
         let written = copied.and_then(|copied| {
             let Some(SavedAtCut { directory, identity, saved }) = copied else { return Ok(false) };
             super::evidence_checkpoint::publish_state(&directory, CHECKPOINT, &identity, &saved)?;
-            super::evidence_checkpoint::remove_stale_artifacts(&directory, CHECKPOINT_PREFIX, ".json.gz", CHECKPOINT)?;
             Ok(true)
         });
         let refusal = match written {
@@ -166,14 +164,10 @@ impl LearningCheckpoint {
 }
 
 fn identity(config: &ConfigFile) -> Result<String> {
-    checkpoint_identity(config, "trader-learning-v20")
-}
-
-fn checkpoint_identity(config: &ConfigFile, version: &str) -> Result<String> {
     let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     mm_core::joint::controller::fingerprint(&(
-        version,
+        "trader-learning-v20",
         super::learner::identity(policy, &config.binding)?,
         public_learner::identity(public, &config.binding)?,
     ))
@@ -471,15 +465,7 @@ impl Formed {
 
 fn read_saved(config: &ConfigFile) -> Result<Option<Saved>> {
     let directory = crate::daemon::state_dir(config);
-    // v19 lacks the optional mark forgetting estimate. Only migrate if
-    // v20 is absent. Never mask a corrupt or misbound current checkpoint.
-    if matches!(std::fs::symlink_metadata(directory.join(CHECKPOINT)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        && directory.join(PRIOR_CHECKPOINT).try_exists().map_err(|e| e.to_string())?
-    {
-        return super::evidence_checkpoint::read_state::<Saved>(
-            &directory, PRIOR_CHECKPOINT, &checkpoint_identity(config, "trader-learning-v19")?, CHECKPOINT_PREFIX,
-        );
-    }
+
     super::evidence_checkpoint::read_state::<Saved>(
         &directory, CHECKPOINT, &identity(config)?, CHECKPOINT_PREFIX,
     )

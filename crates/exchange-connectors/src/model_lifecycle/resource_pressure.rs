@@ -32,22 +32,27 @@ const MAXIMUM_MISSED_OBSERVATIONS: u32 = 4;
 
 #[cfg(target_os = "linux")]
 static OBSERVER_START: Once = Once::new();
-// A monotone debit allows a new observation to account for allocations
-// admitted while its host files were being read.
+/// Published together so a reader cannot spend a new headroom reading
+/// against the previous observation's generation. No I/O under this lock.
 #[cfg(target_os = "linux")]
-static RESERVED_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// Measured memory headroom at the latest sample (0 under memory pressure).
-#[cfg(target_os = "linux")]
-static HEADROOM: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static RESERVED_ACTIVE: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static RESERVATION_LIMIT: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static OBSERVATION_EXPIRES_MS: AtomicU64 = AtomicU64::new(0);
+struct MemoryWindow {
+    generation: u64,
+    headroom: Option<u64>,
+    pressured: bool,
+    solver_bytes: u64,
+    expires_ms: u64,
+}
 
 #[cfg(target_os = "linux")]
-static MEMORY_PRESSURED: AtomicBool = AtomicBool::new(false);
+static MEMORY: std::sync::Mutex<MemoryWindow> = std::sync::Mutex::new(MemoryWindow {
+    generation: 0, headroom: None, pressured: false, solver_bytes: 0, expires_ms: 0,
+});
+
+#[cfg(target_os = "linux")]
+fn memory_window() -> std::sync::MutexGuard<'static, MemoryWindow> {
+    MEMORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(target_os = "linux")]
 static CPU_THROTTLED: AtomicBool = AtomicBool::new(false);
 /// The tightest cgroup CPU quota over this process's hierarchy (`cpu.max`),
@@ -89,7 +94,7 @@ static SAMPLES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 thread_local! {
-    static SOLVER_RESERVED: Cell<Option<u64>> = const { Cell::new(None) };
+    static SOLVER_RESERVED: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
 
 /// The decision SLO (final design §7): committed cut → Diff P99 ≤ 5 ms,
@@ -311,13 +316,9 @@ pub(crate) fn apply_besides_queue_filter_ns(apply_ns: u64, units: u64) -> Option
 pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let host = host();
-        let headroom = host.memory_headroom_bytes.filter(|_| !host.stale && !host.memory_pressured)?;
-        // Older live allocations are already reflected in the host and
-        // cgroup sample. Subtract at most the unsampled active debits.
-        let remaining = RESERVATION_LIMIT.load(SeqCst).saturating_sub(RESERVED_TOTAL.load(SeqCst));
-        let unsampled = headroom.saturating_sub(remaining);
-        Some(headroom.saturating_sub(RESERVED_ACTIVE.load(SeqCst).min(unsampled)))
+        let window = memory_window();
+        (elapsed_ms() < window.expires_ms && !window.pressured)
+            .then_some(window.headroom?.saturating_sub(window.solver_bytes))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -325,21 +326,26 @@ pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
     }
 }
 
-/// Measured host/cgroup headroom, without the solvers' reservations.
-/// Unavailable when the sample has expired or reports memory pressure.
-/// Foreground evidence admission reads this: a solver's reservation is a
-/// running sum of estimated temporary buffers (`check_solver_memory`),
-/// released only when the whole solve returns, and the foreground does not
-/// yield to learning or solving (OPERATIONS §连续做市运行与放行). Charged
-/// against ingress it shrank the evidence queues to nothing during a long
-/// solve with 1.3 GB available and no memory pressure, and the Trader
-/// stopped on a private record it could not queue (Tokyo, 2026-12-13).
-pub(crate) fn measured_memory_headroom() -> Option<u64> {
+/// Fresh generation and measured queue headroom. A stale observation
+/// cannot increase the queues' previously granted entitlement.
+pub(crate) fn ingress_memory() -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
-        let host = host();
-        host.memory_headroom_bytes.filter(|_| !host.stale && !host.memory_pressured)
+        let window = memory_window();
+        if window.pressured || window.headroom == Some(0) {
+            return Some((window.generation, 0));
+        }
+        (elapsed_ms() < window.expires_ms).then_some((window.generation, window.headroom?))
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Native observation at every admission.
+        Some((0, measured_memory_headroom().unwrap_or(0)))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn measured_memory_headroom() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         // Count only currently free pages. No entitlement to reclaimable
@@ -367,20 +373,6 @@ pub(crate) fn measured_memory_headroom() -> Option<u64> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
-    }
-}
-
-/// Whether the last host reading showed real memory pressure (cgroup
-/// boundary or `memory.events` growth), as opposed to a reading that is
-/// only stale: a stale reading is no evidence of a shortage.
-pub(crate) fn memory_pressured() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        host().memory_pressured
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
     }
 }
 
@@ -542,25 +534,28 @@ pub(crate) fn start_observer() {
     });
 }
 
-/// Collect a solver's estimated bytes for the duration of its computation.
-/// Nested computation uses the same reservation. Returning a result only
-/// releases the active debit. The total is credited by the next host sample,
-/// which also observes publications retained by readers.
+/// Each active solver contributes the sum of the buffer estimates it was
+/// admitted since the latest observation, which then measures them. Nested
+/// calls share a scope.
 pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "linux")]
     {
         struct Reservation;
         impl Drop for Reservation {
             fn drop(&mut self) {
-                let bytes = SOLVER_RESERVED.with(|reserved| reserved.replace(None).unwrap_or(0));
-                RESERVED_ACTIVE.fetch_sub(bytes, SeqCst);
+                if let Some((generation, bytes)) = SOLVER_RESERVED.with(|slot| slot.take()) {
+                    let mut window = memory_window();
+                    if generation == window.generation {
+                        window.solver_bytes -= bytes;
+                    }
+                }
             }
         }
         let _reservation = SOLVER_RESERVED.with(|reserved| {
             if reserved.get().is_some() {
                 None
             } else {
-                reserved.set(Some(0));
+                reserved.set(Some((0, 0)));
                 Some(Reservation)
             }
         });
@@ -570,7 +565,7 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
     compute()
 }
 
-/// Reserve estimated buffer bytes without reading host files or taking a lock.
+/// Check the estimated buffer against concurrent solver demand without host I/O.
 pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()> {
     // A background solver stands still here while the event thread has a
     // backlog; the decision worker and the event thread pass straight on.
@@ -580,43 +575,34 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
         let requested = u64::try_from(additional_bytes)
             .map_err(|_| "inventory allocation size exceeds host address space")?;
         return SOLVER_RESERVED.with(|reserved| {
-            let next = reserved
-                .get()
-                .and_then(|bytes| bytes.checked_add(requested))
-                .ok_or("Unknown: missing solver reservation or allocation size overflow")?;
-            if let Some(cause) = limit_shortage() {
+            let (generation, peak) = reserved.get().ok_or("Unknown: missing solver reservation")?;
+            let mut window = memory_window();
+            if let Some(cause) = limit_shortage(&window) {
+                drop(window);
                 super::background::note_stopped(cause);
                 return Err(match cause {
-                    Shortage::Unobserved => "Unknown: solver unavailable: the host resource observation is stale",
+                    Shortage::Unobserved => "Unknown: solver unavailable: the host resource observation is stale or unavailable",
                     Shortage::CpuQuota => "Unknown: solver unavailable: the cgroup CPU quota throttles the Trader",
                     _ => "Unknown: solver unavailable under memory pressure",
                 }.into());
             }
-            let exceeds_headroom = || -> String {
+            // Every admission since the last observation is summed: none of
+            // them is in the measured headroom yet, and a solve that keeps
+            // its buffers (condition segments, rows) holds all of them.
+            // Charging only the largest let many small retained buffers
+            // pass one by one until the host OOM-killed the Trader (Tokyo,
+            // 2026-12-13 17:15, 1.6 GB anonymous RSS on the learning
+            // thread). The next observation measures what is actually
+            // live, freed temporaries included, and starts a new sum.
+            let prior = if generation == window.generation { peak } else { 0 };
+            let next = prior.checked_add(requested).ok_or("solver reservation size overflow")?;
+            if requested >= window.headroom.unwrap_or(0).saturating_sub(window.solver_bytes) {
+                drop(window);
                 super::background::note_stopped(Shortage::Memory);
-                "Unknown: solver buffer exceeds current memory headroom".into()
-            };
-            if requested == 0 {
-                // A zero-byte probe asks whether any headroom remains now.
-                return (HEADROOM.load(SeqCst) > 0).then_some(()).ok_or_else(exceeds_headroom);
+                return Err("Unknown: solver buffer exceeds current memory headroom".into());
             }
-            // The sample reads cumulative reservations before active ones.
-            // Publish this active reservation before charging the total.
-            RESERVED_ACTIVE
-                .try_update(SeqCst, SeqCst, |bytes| bytes.checked_add(requested))
-                .map_err(|_| "solver reservation size overflow")?;
-            // Each request must fit the measured headroom. The estimates are
-            // of temporary buffers that the solve frees as it runs: charging
-            // their sum refused 570 KB requests at an 870 MiB debit while the
-            // Learner's cgroup peak was 148 MiB with no high/max/OOM events.
-            // Memory stalls and enforced boundaries still refuse (headroom 0),
-            // and the cgroup maximum confines any overrun to the Learner.
-            if requested >= HEADROOM.load(SeqCst) {
-                RESERVED_ACTIVE.fetch_sub(requested, SeqCst);
-                return Err(exceeds_headroom());
-            }
-            RESERVED_TOTAL.fetch_add(requested, SeqCst);
-            reserved.set(Some(next));
+            window.solver_bytes += requested;
+            reserved.set(Some((window.generation, next)));
             Ok(())
         });
     }
@@ -637,9 +623,7 @@ pub(super) fn host_shortage() -> Option<Shortage> {
     #[cfg(target_os = "linux")]
     {
         start_observer();
-        limit_shortage().or_else(|| {
-            (RESERVED_TOTAL.load(SeqCst) >= RESERVATION_LIMIT.load(SeqCst)).then_some(Shortage::Memory)
-        })
+        limit_shortage(&memory_window())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -649,12 +633,12 @@ pub(super) fn host_shortage() -> Option<Shortage> {
 
 /// Which reading refuses any solver buffer now.
 #[cfg(target_os = "linux")]
-fn limit_shortage() -> Option<Shortage> {
-    if elapsed_ms() >= OBSERVATION_EXPIRES_MS.load(SeqCst) {
+fn limit_shortage(window: &MemoryWindow) -> Option<Shortage> {
+    if elapsed_ms() >= window.expires_ms || window.headroom.is_none() {
         Some(Shortage::Unobserved)
     } else if CPU_THROTTLED.load(SeqCst) {
         Some(Shortage::CpuQuota)
-    } else if RESERVATION_LIMIT.load(SeqCst) == 0 {
+    } else if window.headroom.unwrap_or(0) <= window.solver_bytes {
         Some(Shortage::Memory)
     } else {
         None
@@ -681,7 +665,7 @@ pub(super) fn cpu() -> Option<Cpu> {
     #[cfg(target_os = "linux")]
     {
         let cpus = CPUS.load(SeqCst);
-        (cpus != 0 && elapsed_ms() < OBSERVATION_EXPIRES_MS.load(SeqCst)).then(|| Cpu {
+        (cpus != 0 && elapsed_ms() < memory_window().expires_ms).then(|| Cpu {
             cpus,
             steal_ppm: STEAL_PPM.load(SeqCst),
             process_ppm: PROCESS_PPM.load(SeqCst),
@@ -711,10 +695,11 @@ pub(super) struct Host {
 pub(super) fn host() -> Host {
     #[cfg(target_os = "linux")]
     {
-        let stale = elapsed_ms() >= OBSERVATION_EXPIRES_MS.load(SeqCst);
+        let window = memory_window();
+        let stale = elapsed_ms() >= window.expires_ms || window.headroom.is_none();
         Host {
-            memory_headroom_bytes: (!stale).then(|| HEADROOM.load(SeqCst)),
-            memory_pressured: MEMORY_PRESSURED.load(SeqCst),
+            memory_headroom_bytes: if stale { None } else { window.headroom },
+            memory_pressured: window.pressured,
             cpu_throttled: CPU_THROTTLED.load(SeqCst),
             io_stalled_ppm: IO_SOME_PPM.load(SeqCst).checked_sub(1).zip(IO_FULL_PPM.load(SeqCst).checked_sub(1))
                 .filter(|_| !stale),
@@ -966,7 +951,6 @@ fn observe_cpu(previous: &mut Option<CpuSample>, cumulative: &mut crate::runlog:
 fn observe_resources(counters: &mut Counters) {
     use crate::runlog::ResourceSample;
     let observed_ms = elapsed_ms();
-    let total = RESERVED_TOTAL.load(SeqCst);
     let mut cumulative = ResourceSample::default();
     observe_cpu(&mut counters.cpu, &mut cumulative);
     let now = Instant::now();
@@ -1006,7 +990,7 @@ fn observe_resources(counters: &mut Counters) {
     let (some, full) = io_shares.map_or((0, 0), |(some, full)| (some + 1, full + 1));
     IO_SOME_PPM.store(some, SeqCst);
     IO_FULL_PPM.store(full, SeqCst);
-    let Cgroup { pressured, cpu_throttled, headroom: cgroup, cpu_quota_ppm } =
+    let Cgroup { pressured, memory_visible, cpu_throttled, headroom: cgroup, cpu_quota_ppm } =
         cgroup_pressure(counters);
     if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok()
         .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
@@ -1034,24 +1018,32 @@ fn observe_resources(counters: &mut Counters) {
         cumulative.memory_available_bytes = available;
         cumulative.sources |= ResourceSample::MEMORY_AVAILABLE;
     }
-    let headroom = host.into_iter().chain(cgroup).min();
-    let limit = if pressured { 0 } else { headroom.map_or(0, |headroom| total.saturating_add(headroom)) };
-    HEADROOM.store(if pressured { 0 } else { headroom.unwrap_or(0) }, SeqCst);
-    MEMORY_PRESSURED.store(pressured, SeqCst);
+    let headroom = host.filter(|_| memory_visible)
+        .map(|available| cgroup.map_or(available, |room| available.min(room)));
+    let expires_ms = observed_ms.saturating_add(
+        u64::try_from((OBSERVATION_INTERVAL * MAXIMUM_MISSED_OBSERVATIONS).as_millis()).unwrap_or(u64::MAX),
+    );
     CPU_THROTTLED.store(cpu_throttled, SeqCst);
     CPU_QUOTA_PPM.store(cpu_quota_ppm.map_or(0, |quota| quota.saturating_add(1)), SeqCst);
-    RESERVATION_LIMIT.store(limit, SeqCst);
-    OBSERVATION_EXPIRES_MS.store(
-        observed_ms.saturating_add(u64::try_from((OBSERVATION_INTERVAL * MAXIMUM_MISSED_OBSERVATIONS).as_millis()).unwrap_or(u64::MAX)),
-        SeqCst,
-    );
-    cumulative.samples = SAMPLES.fetch_add(1, SeqCst) + 1;
+    {
+        let mut window = memory_window();
+        cumulative.samples = SAMPLES.fetch_add(1, SeqCst) + 1;
+        *window = MemoryWindow {
+            generation: cumulative.samples,
+            headroom: if pressured { Some(0) } else { headroom },
+            pressured,
+            solver_bytes: 0,
+            expires_ms,
+        };
+    }
     *CUMULATIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cumulative);
 }
 
 /// What one observation reads of the cgroup hierarchy (`cgroup_pressure`).
 #[cfg(target_os = "linux")]
 struct Cgroup {
+    /// The advertised memory hierarchy and its finite limits were readable.
+    memory_visible: bool,
     /// An enforced boundary is reached, or some level's `memory.events`
     /// counted a boundary hit or an OOM since the last observation. A grown
     /// `full` stall total is not pressure: on Tokyo (2026-12-13) page-cache
@@ -1082,41 +1074,71 @@ fn cgroup_pressure(counters: &mut Counters) -> Cgroup {
         };
         events.insert(path, count).is_some_and(|before| count > before)
     };
+    let (directories, mut memory_visible) = cgroup_directories();
     let mut pressured = false;
     let mut throttled_now = false;
-    let directories = cgroup_directories();
-    for directory in &directories {
-        let current = std::fs::read_to_string(directory.join("memory.current"))
-            .ok().and_then(|text| text.trim().parse::<u64>().ok());
-        for boundary in ["memory.high", "memory.max"] {
-            let limit = std::fs::read_to_string(directory.join(boundary))
-                .ok().and_then(|text| text.trim().parse::<u64>().ok());
-            if let (Some(used), Some(limit)) = (current, limit) {
-                let available = limit.saturating_sub(used);
-                headroom = Some(headroom.map_or(available, |previous| previous.min(available)));
-                pressured |= used >= limit;
+    for (directory, version) in &directories {
+        let unified = *version == Hierarchy::Unified;
+        let read = |name: &str| std::fs::read_to_string(directory.join(name));
+        if *version != Hierarchy::Cpu {
+            let boundaries: &[&str] = if unified {
+                &["memory.high", "memory.max"]
+            } else {
+                &["memory.limit_in_bytes"]
+            };
+            let mut tightest = None::<u64>;
+            for &name in boundaries {
+                match read(name) {
+                    Ok(text) if text.trim() == "max" && unified => {}
+                    Ok(text) => match text.trim().parse::<u64>() {
+                        Ok(limit) => tightest = Some(tightest.map_or(limit, |old| old.min(limit))),
+                        Err(_) => memory_visible = false,
+                    },
+                    // The unified root and subtrees without a delegated
+                    // memory controller have no local boundary files.
+                    Err(error) if unified && error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => memory_visible = false,
+                }
             }
+            if let Some(limit) = tightest {
+                let usage = if unified { "memory.current" } else { "memory.usage_in_bytes" };
+                if let Some(used) = read(usage).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+                    let available = limit.saturating_sub(used);
+                    headroom = Some(headroom.map_or(available, |old| old.min(available)));
+                    pressured |= used >= limit;
+                } else {
+                    memory_visible = false;
+                }
+            }
+            let path = directory.join(if unified { "memory.events" } else { "memory.failcnt" });
+            let events = std::fs::read_to_string(&path).ok().and_then(|text| {
+                if !unified {
+                    return text.trim().parse::<u64>().ok();
+                }
+                Some(text.lines().filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    match fields.next()? {
+                        "high" | "max" | "oom" | "oom_kill" => fields.next()?.parse::<u64>().ok(),
+                        _ => None,
+                    }
+                }).fold(0u64, u64::saturating_add))
+            });
+            pressured |= grew(&mut counters.memory_events, path, events);
         }
-        // `memory.events`: boundary hits (high, max) and OOM kills of this
-        // level and below.
-        let path = directory.join("memory.events");
-        let events = std::fs::read_to_string(&path).ok().map(|text| {
-            text.lines().filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                let name = fields.next()?;
-                matches!(name, "high" | "max" | "oom" | "oom_kill")
-                    .then(|| fields.next()?.parse::<u64>().ok()).flatten()
-            }).fold(0u64, u64::saturating_add)
-        });
-        pressured |= grew(&mut counters.memory_events, path, events);
-        // `cpu.max`: "<quota> <period>" in microseconds, or "max <period>".
-        if let Some(quota) = std::fs::read_to_string(directory.join("cpu.max")).ok().and_then(|text| {
-            let mut fields = text.split_whitespace();
-            let quota = fields.next()?.parse::<u64>().ok()?;
-            let period = fields.next()?.parse::<u64>().ok().filter(|&period| period != 0)?;
-            u64::try_from(u128::from(quota) * 1_000_000 / u128::from(period)).ok()
-        }) {
-            cpu_quota_ppm = Some(cpu_quota_ppm.map_or(quota, |tightest| tightest.min(quota)));
+        let quota_period = if unified {
+            read("cpu.max").ok().and_then(|text| {
+                let mut fields = text.split_whitespace();
+                Some((fields.next()?.parse::<u64>().ok()?, fields.next()?.parse::<u64>().ok()?))
+            })
+        } else {
+            // A v1 quota of -1 is unlimited.
+            let micros = |name| read(name).ok()?.trim().parse::<u64>().ok();
+            micros("cpu.cfs_quota_us").zip(micros("cpu.cfs_period_us"))
+        };
+        if let Some((quota, period)) = quota_period.filter(|&(_, period)| period != 0)
+            && let Ok(ppm) = u64::try_from(u128::from(quota) * 1_000_000 / u128::from(period))
+        {
+            cpu_quota_ppm = Some(cpu_quota_ppm.map_or(ppm, |old| old.min(ppm)));
         }
         let path = directory.join("cpu.stat");
         if let Some(throttled) = std::fs::read_to_string(&path).ok().and_then(|text| {
@@ -1134,39 +1156,83 @@ fn cgroup_pressure(counters: &mut Counters) -> Cgroup {
     }
     // A cgroup move ends the old counters' scope and bounds these caches by
     // the current hierarchy, independent of the number of migrations.
-    let current = |path: &PathBuf| path.parent().is_some_and(|parent| directories.iter().any(|directory| directory == parent));
+    let current = |path: &PathBuf| path.parent().is_some_and(|parent| directories.contains_key(parent));
     counters.throttled.retain(|path, _| current(path));
     counters.memory_events.retain(|path, _| current(path));
-    Cgroup { pressured, cpu_throttled: throttled_now, headroom, cpu_quota_ppm }
+    Cgroup { pressured, memory_visible, cpu_throttled: throttled_now, headroom, cpu_quota_ppm }
 }
 
-/// Honor ancestor limits as well as the process's leaf. Mount roots can differ
-/// from the namespace-relative membership returned by /proc/self/cgroup.
 #[cfg(target_os = "linux")]
-fn cgroup_directories() -> Vec<PathBuf> {
-    let Some(member) = std::fs::read_to_string("/proc/self/cgroup").ok()
-        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("0::").map(str::to_owned)))
-    else { return Vec::new(); };
-    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else { return Vec::new(); };
-    for line in mounts.lines() {
-        let Some((mount, filesystem)) = line.split_once(" - ") else { continue; };
-        if filesystem.split_whitespace().next() != Some("cgroup2") { continue; }
-        let fields = mount.split_whitespace().collect::<Vec<_>>();
-        let (Some(root), Some(point)) = (fields.get(3), fields.get(4)) else { continue; };
-        let root = mount_path(root);
-        let point = mount_path(point);
-        let member = Path::new(&member);
-        let relative = member.strip_prefix(&root).or_else(|_| member.strip_prefix("/"));
-        let Ok(relative) = relative else { continue; };
-        if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hierarchy {
+    Unified,
+    Memory,
+    Cpu,
+}
+
+/// Match each controller to its own membership, including hybrid hosts.
+/// Keep the widest visible ancestry across bind mounts. Missing access to
+/// an advertised memory hierarchy cannot establish host-only headroom.
+#[cfg(target_os = "linux")]
+fn cgroup_directories() -> (BTreeMap<PathBuf, Hierarchy>, bool) {
+    let mut directories = BTreeMap::new();
+    let (Ok(members), Ok(mounts)) = (
+        std::fs::read_to_string("/proc/self/cgroup"),
+        std::fs::read_to_string("/proc/self/mountinfo"),
+    ) else { return (directories, false); };
+    let mut memory_visible = None;
+    let mut unified_visible = None;
+    for line in members.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(member)) = (fields.next(), fields.next(), fields.next())
+            else { continue; };
+        let version = if id == "0" && controllers.is_empty() {
+            Hierarchy::Unified
+        } else if controllers.split(',').any(|name| name == "memory") {
+            Hierarchy::Memory
+        } else if controllers.split(',').any(|name| name == "cpu") {
+            Hierarchy::Cpu
+        } else {
             continue;
+        };
+        let member = Path::new(member);
+        let mut visible = false;
+        for line in mounts.lines() {
+            let Some((mount, filesystem)) = line.split_once(" - ") else { continue; };
+            let mut fs = filesystem.split_whitespace();
+            let Some(kind) = fs.next() else { continue; };
+            let options = fs.nth(1).unwrap_or_default();
+            if version == Hierarchy::Unified {
+                if kind != "cgroup2" { continue; }
+            } else if kind != "cgroup" || !controllers.split(',')
+                .filter(|name| matches!(*name, "memory" | "cpu"))
+                .all(|name| options.split(',').any(|option| option == name))
+            {
+                continue;
+            }
+            let mut fields = mount.split_whitespace().skip(3);
+            let (Some(root), Some(point)) = (fields.next(), fields.next()) else { continue; };
+            let root = mount_path(root);
+            let point = mount_path(point);
+            let Ok(relative) = member.strip_prefix(&root).or_else(|_| member.strip_prefix("/"))
+                else { continue; };
+            if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+                continue;
+            }
+            let leaf = point.join(relative);
+            if !leaf.is_dir() { continue; }
+            visible = true;
+            for path in leaf.ancestors().take_while(|path| path.starts_with(&point)) {
+                directories.insert(path.to_path_buf(), version);
+            }
         }
-        let leaf = point.join(relative);
-        if !leaf.is_dir() { continue; }
-        return leaf.ancestors().take_while(|path| path.starts_with(&point))
-            .map(Path::to_path_buf).collect();
+        match version {
+            Hierarchy::Unified => unified_visible = Some(visible),
+            Hierarchy::Memory => memory_visible = Some(visible),
+            Hierarchy::Cpu => {}
+        }
     }
-    Vec::new()
+    (directories, memory_visible.or(unified_visible).unwrap_or(true))
 }
 
 #[cfg(target_os = "linux")]

@@ -1162,18 +1162,9 @@ pub(crate) fn optimize_live_quotes(
         if review_ns >= inputs.funding_review_limit_ns {
             return Err("reference review reaches the Funding or clock validity limit".into());
         }
-        let boundary = &control.active_continuation().inventory_boundary;
-        let check_reachable = |state: &DesiredState| -> Result<()> {
-            if state
-                .reachable_inventory_lots
-                .iter()
-                .any(|&lots| !boundary.covers_inventory(lots))
-            {
-                return Err(
-                    "reachable inventory is outside the published reference lattice".into(),
-                );
-            }
-            Ok(())
+        let continuation = control.active_continuation();
+        let check_reachable = |state: &DesiredState| {
+            continuation.check_portfolio(inputs.inventory_lots, state.reachable_inventory_lots)
         };
         check_reachable(&working)?;
         if only_wait {
@@ -1181,7 +1172,6 @@ pub(crate) fn optimize_live_quotes(
         }
         // An exact settled-flat publication supports waiting. A resting
         // order requires a continuation that covers its obligations.
-        let continuation = control.active_continuation();
         let Some(table) = continuation.released.as_ref() else {
             if inputs.orders.iter().any(|order| order.remaining_lots > 0) {
                 return Err("Unknown: no applicable continuation for a resting order at this cut".into());
@@ -1197,7 +1187,7 @@ pub(crate) fn optimize_live_quotes(
         };
         let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
         let condition = table.condition_partition.project(&rates)?;
-        let lattice = &boundary.inventory_lattice;
+        let lattice = &continuation.inventory_boundary.inventory_lattice;
         let decision_law = super::decide::DecisionLaw {
             phases: &phases,
             condition,
@@ -1531,10 +1521,9 @@ mod tests {
     use crate::control::kernel::generator::{ClassKey, ModelState};
     use crate::control::kernel::phases::PhaseLaw;
     use crate::control::pipeline::CommandPhases;
-    use crate::control::publication::{ReleasedNode, ReleasedPiece, ReleasedTable};
+    use crate::control::publication::{MomentNode, ReleasedMoments, ReleasedPiece, ReleasedTable};
     use crate::control::reference::Domain;
 
-    const SPAN_ERROR: f64 = 0.00005;
     const END_NS: u64 = 10_000_000_000;
 
     struct Venue {
@@ -1661,10 +1650,27 @@ mod tests {
         let rows: Vec<ModelState> = states.into_iter().collect();
         let values: Vec<f64> = rows.iter().map(value).collect();
         let n = rows.len();
-        let node = |seconds: f64| ReleasedNode { seconds, values: values.clone(), span_error: SPAN_ERROR };
+        use crate::control::interval::Interval;
+        use crate::control::value::reward_moments::{RewardMoments, CashSupport};
+        let cash: Vec<_> = values.into_iter().map(|v| Interval::point(TEST_WEALTH * v.exp_m1())).collect();
+        let support: Vec<_> = cash.iter().map(|&c| Some(CashSupport::two_sided(c).unwrap())).collect();
+        let zero = Interval::point(0.0);
+        let node = |seconds: f64| MomentNode {
+            seconds, at: Interval::point(seconds), poisson: Default::default(),
+            moments: cash.iter().map(|&c| Some(RewardMoments::deterministic(c).unwrap())).collect(),
+        };
+        let moments = ReleasedMoments {
+            rows: (0..n).map(Some).collect(),
+            support_hull: support.iter().flatten().copied().reduce(CashSupport::hull).unwrap(),
+            support, required_wealth: vec![Some(0.0); n],
+            timing_path_cash: zero, timing_mean_cash: zero, moment_slopes: [0.0; 2],
+            nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], unresolved: vec![Some(zero); n],
+        };
+        let pending_upper = moments.pending_bounds(&rows);
         let table = ReleasedTable {
             tick_atoms: 1,
             operating_end_ns: END_NS,
+            rolling: false,
             bridge_ns: END_NS,
             disposal_reward: None,
             reference: Vec::new(),
@@ -1674,8 +1680,8 @@ mod tests {
             rows_by_state: (0..n).collect(),
             exposure_ended: None,
             pieces: vec![ReleasedPiece {
-                start_ns: 0, end_ns: END_NS, available: vec![true; n], moments: None,
-                nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], interpolation_error: 0.0, enclosure: 0.0,
+                start_ns: 0, end_ns: END_NS, reference_wealth: Interval::point(TEST_WEALTH),
+                pending_upper, moments, interpolation_error: 0.0, enclosure: 0.0,
                 reward: crate::control::EnclosureTerm { moment_errors: None, row: None, reward_lower: None, reward_upper: None, half_width: 0.0, multiplier: 0.0, contribution: 0.0 },
                 solve_work: 0,
             }],

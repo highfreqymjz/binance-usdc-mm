@@ -310,6 +310,7 @@ impl ExitLiability {
 }
 
 struct ControlAccountCut {
+    depth: ExitDepth,
     obligations: BTreeMap<u64, OwnDisplay>,
     reachable: (i64, i64),
     funded_account: Option<(AccountHealth, AccountMargin, i64)>,
@@ -2331,14 +2332,14 @@ impl State {
         let health = self
             .health
             .as_ref()
-            .ok_or("missing reconciled account facts")?;
+            .ok_or("Unknown: missing reconciled account facts")?;
         if now < health.observed_ns
             || now >= health.valid_until_ns
             || self.ledger.missing_fees() != 0
             || health.reconciled_position != self.ledger.position
             || self.halted.contains("reconciliation_required")
         {
-            return Err("stale or unresolved core facts".into());
+            return Err("Unknown: stale or unresolved core facts".into());
         }
         Ok(health)
     }
@@ -2349,7 +2350,7 @@ impl State {
         if let Some(h) = &self.system_health
             && !h.risk_usable(now)
         {
-            return Err("risk feeds not usable".into());
+            return Err("Unknown: risk feeds not usable".into());
         }
         self.reconciled(now)
     }
@@ -2637,22 +2638,11 @@ impl State {
         Ok(amend)
     }
 
-    pub(crate) fn check_risk_horizon(&self, now: u64) -> Result<()> {
-        // The explicit mandate first (§4.3): T, gross and holding limits.
-        self.check_complete_mandate()?;
-        self.check_horizon(now)?;
-        Ok(())
-    }
-    /// Operating is continuous (no authorized end): new risk needs only an
-    /// installed model inside its own economic domain at this cut. A model
-    /// past its domain pauses new risk until the next one is installed
-    /// (WAITING), it never stops the service.
-    fn check_horizon(&self, now: u64) -> Result<()> {
-        let model = self.model.as_ref().ok_or("no installed model: no new risk")?;
-        if model.economic_valid_until(now).is_none() {
-            return Err("the installed model is past its economic domain: no new risk until the next".into());
-        }
-        Ok(())
+    /// A solve uses the model being priced. Live and send paths supply
+    /// the model held at their own committed cut.
+    fn check_horizon(model: &Model, now: u64) -> Result<()> {
+        model.economic_valid_until(now)
+            .map(|_| ()).ok_or_else(|| "Unknown: model outside its economic domain".into())
     }
     /// Prefix exposure and visible exit liquidity need no private balance.
     /// They do not establish margin, reconciliation or whole-path safety.
@@ -2724,23 +2714,19 @@ impl State {
         -> Result<(std::ops::RangeInclusive<i64>, u32)> {
         let account = self.control_account_cut(now_ns)?;
         let lattice = self.funded_inventory_lattice(now_ns, &account)?;
-        let inventory = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs());
-        let lot = self.config.contract.units().lot;
-        let outstanding = account.reachable.1.checked_sub(account.reachable.0)
-            .ok_or("joint order quantity overflow")?;
-        let gross = inventory.checked_add((outstanding / lot) as u64)
+        // Buy and sell residuals can coexist. At this cut their joint
+        // upper bound is the width of the reachable interval, which
+        // already includes live orders. Count the booked position once.
+        let held = self.ledger.position / self.config.contract.units().lot;
+        let gross = held.unsigned_abs().checked_add(lattice.end().abs_diff(*lattice.start()))
             .ok_or("funded gross support overflow")?;
         let gross = u32::try_from(gross).map_err(|_| "funded gross lots exceed continuation encoding")?;
         Ok((lattice, gross))
     }
 
-    fn funded_inventory_lattice(
-        &self,
-        now_ns: u64,
-        account: &ControlAccountCut,
-    ) -> Result<std::ops::RangeInclusive<i64>> {
+    fn check_account_lattice(&self, account: &ControlAccountCut) -> Result<()> {
         let (low, high) = account.reachable;
-        self.check_risk_horizon(now_ns)?;
+        self.check_complete_mandate()?;
         if !self.position_confirmed || self.unsettled_terminal_ids().iter().any(|id| {
             self.orders.get(id).is_none_or(|managed| {
                 let report = &self.terminal_reports[id];
@@ -2750,55 +2736,65 @@ impl State {
         }) {
             return Err("Unknown: inventory lattice requires confirmed inventory and bounded execution obligations".into());
         }
-        let mandate = &self.config.mandate;
         let contract = &self.config.contract;
         let lot = contract.units().lot;
         if lot <= 0 || low % lot != 0 || high % lot != 0 || self.ledger.position % lot != 0 {
             return Err("Unknown: account obligations outside the inventory lot lattice".into());
         }
-        let (margin, price) = account.margin()
+        Ok(())
+    }
+
+    fn funded_inventory_lattice(
+        &self,
+        now_ns: u64,
+        account: &ControlAccountCut,
+    ) -> Result<std::ops::RangeInclusive<i64>> {
+        let (low, high) = account.reachable;
+        self.check_account_lattice(account)?;
+        let mandate = &self.config.mandate;
+        let contract = &self.config.contract;
+        let lot = contract.units().lot;
+        let (health, margin, price) = account.funded_account.as_ref()
             .ok_or("Unknown: inventory lattice requires a reconciled private account")?;
-        let outstanding = high.checked_sub(low).ok_or("inventory obligation overflow")? / lot;
-        // Existing reachable extension from the position in each direction:
-        // resting bids extend long, resting asks extend short.
+        let (mark, price) = (health.mark_price, *price);
         let position = self.ledger.position;
-        let long_extension = high.checked_sub(position).ok_or("inventory extension overflow")? / lot;
-        let short_extension = position.checked_sub(low).ok_or("inventory extension overflow")? / lot;
-        // Arithmetic ceiling only. The search admits size through the
-        // account's money and venue margin checks below.
-        let capacity = i64::MAX / lot - outstanding;
-        let held_exit = self.exit_liability(position, price, price, now_ns).and_then(ExitLiability::total);
-        // Each direction is funded on its own exit liability: an inventory
-        // reached long is closed by selling into the bid book, one reached
-        // short by buying into the ask book, and the account never holds
-        // both at once. Taking the worse direction for both would let thin
-        // depth on one side shrink the other side's funded domain without
-        // any liability the account could incur there. The gross venue
-        // obligations (every resting order plus the new lots) are kept
-        // joint, as the venue margins them. Uncertifiable liability funds
-        // nothing new in its own direction.
-        let can_fund = |direction: i64, extension: i64, lots: i64| -> bool {
-            let gross = (lots + outstanding) * lot;
-            let net = (lots + extension) * lot;
-            let Some(signed) = net.checked_mul(direction) else { return false };
-            let Ok(held) = held_exit.as_ref() else { return false };
+        // Search additional lots. The current endpoints already contain
+        // existing same-side orders, so never append their residual twice.
+        let gross_base = (i128::from(high) - i128::from(low) + i128::from(position).abs())
+            / i128::from(lot);
+        let gross_base = i64::try_from(gross_base).map_err(|_| "inventory obligation overflow")?;
+        let capacity = (i64::MAX / lot - gross_base).max(0);
+        let liability = |signed| {
+            account.depth.liability(self, signed, mark, price, now_ns).and_then(ExitLiability::total)
+        };
+        let held_exit = liability(position);
+        let existing_exit = liability(low.min(0))
+            .and_then(|short| liability(high.max(0)).map(|long| short.max(long)));
+        // Only the new direction expands. The other endpoint retains its
+        // actual liability, including on a crossing through flat. Until
+        // that crossing, the unchanged extreme dominates the exit cost.
+        let can_fund = |direction: i64, lots: i64| -> bool {
+            let (Ok(held), Ok(existing)) = (&held_exit, &existing_exit) else { return false };
+            let gross = (gross_base + lots) * lot;
+            let signed = if direction > 0 { (high + lots * lot).max(0) } else { (low - lots * lot).min(0) };
+            let net = signed.abs().max(low.abs()).max(high.abs());
             contract.notional(price, net)
                 .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
-                .and_then(|_| self.exit_liability(signed, price, price, now_ns)?.total())
-                .and_then(|exit| margin.check_obligations(contract, price, gross, [exit, *held]))
+                .and_then(|_| liability(signed))
+                .and_then(|exit| margin.check_obligations(contract, price, gross, [exit.max(*existing), *held]))
                 .is_ok()
         };
         // Bracket the capacity near the account's actual funded size before
         // bisecting. The arithmetic ceiling can be many orders of magnitude
         // above the position this cut can carry.
-        let funded_in = |direction: i64, extension: i64| -> i64 {
-            if !(mandate.allows_side(direction) || position.signum() == direction) {
+        let funded_in = |direction: i64| -> i64 {
+            if !mandate.allows_side(direction) {
                 return 0;
             }
             let mut funded = 0;
             let mut upper = capacity.min(1);
             while upper > funded {
-                if !can_fund(direction, extension, upper) {
+                if !can_fund(direction, upper) {
                     upper -= 1;
                     break;
                 }
@@ -2807,7 +2803,7 @@ impl State {
             }
             while funded < upper {
                 let middle = upper - (upper - funded) / 2;
-                if can_fund(direction, extension, middle) {
+                if can_fund(direction, middle) {
                     funded = middle;
                 } else {
                     upper = middle - 1;
@@ -2815,12 +2811,10 @@ impl State {
             }
             funded
         };
-        let funded_long = funded_in(1, long_extension);
-        let funded_short = funded_in(-1, short_extension);
-        // Retain actual and still executable obligations even after funding
-        // shrinks, including the interval between the position and flat.
-        let minimum = (low / lot).min(if mandate.allows_side(-1) { -funded_short } else { 0 });
-        let maximum = (high / lot).max(if mandate.allows_side(1) { funded_long } else { 0 });
+        // Retain the booked position, all live obligations and the path
+        // to flat even when no further opening capacity is certifiable.
+        let minimum = (low / lot - funded_in(-1)).min(0);
+        let maximum = (high / lot + funded_in(1)).max(0);
         Ok(minimum..=maximum)
     }
 
@@ -2841,18 +2835,8 @@ impl State {
     /// liability is then not certifiable and whatever new risk depends on
     /// it is refused. Cancels and reductions never read it.
     pub(crate) fn exit_liability(&self, position: i64, reference: i64, fee_price: i64, now_ns: u64) -> Result<ExitLiability> {
-        if position == 0 {
-            return Ok(ExitLiability::default());
-        }
-        let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
-        let side = if position > 0 { -1 } else { 1 };
-        let contract = &self.config.contract;
-        let prefix = self.book.sweep_prefix(side, quantity, None, self.own_displayed_bounds()?)
-            .map_err(|reason| format!("Unknown: exit liability: {reason}"))?;
-        let slippage = prefix.adverse_product(side, reference)?
-            .checked_mul(contract.notional_multiplier()?).ok_or("exit slippage overflow")?;
-        let fee = contract.execution_fee_reserve(fee_price, quantity, true, now_ns)?;
-        Ok(ExitLiability { slippage, fee })
+        let depth = ExitDepth { limit: Some(position.saturating_abs()), ..Default::default() };
+        depth.liability(self, position, reference, fee_price, now_ns)
     }
 
     /// Price an admitted reduce-only request on its pre-attempt facts.
@@ -3027,14 +3011,40 @@ impl State {
             if funding_scope.first_excluded_earliest_ns <= end {
                 return Err("Unknown: Funding calendar does not exclude another settlement through the operating end".into());
             }
-            let valid_until_ns = valid_until_ns.min(funding_scope.valid_until_ns)
-                .min(funding_scope.settlements.last().map_or(end, |next| next.earliest_ns));
+            // Time-homogeneous release (A0, rolling remaining time): no
+            // Funding settlement in (now, T_g], so rows, rewards and the
+            // terminal do not depend on absolute time. Its values then
+            // depend only on the remaining economic time, and every later
+            // cut reads it at this cut's table time, with the same
+            // look-ahead T − now, while the window it reads still ends
+            // before the next settlement can start: until
+            // earliest(next) − (T_g − now). The account, orders, Mark,
+            // fees and proofs are the later cut's own, rechecked at each
+            // use. Inside a calendar boundary the release stays absolute.
+            let window_ns = funding_scope.disposal_cutoff_ns.saturating_sub(now_ns);
+            let rolling_until_ns = (funding_scope.settlements.is_empty() && funding_scope.disposal.is_empty())
+                .then(|| funding_scope.first_excluded_earliest_ns.saturating_sub(window_ns))
+                .filter(|&until| until > now_ns);
+            let valid_until_ns = match rolling_until_ns {
+                Some(until) => until,
+                None => valid_until_ns.min(funding_scope.valid_until_ns)
+                    .min(funding_scope.settlements.last().map_or(end, |next| next.earliest_ns)),
+            };
             if valid_until_ns <= now_ns {
                 return Err("Unknown: continuation order or Funding evidence has expired".into());
             }
-            // Installation checks the achieved H against the live clock.
+            // The compute deadline is where this cut's release could no
+            // longer serve, less its measured delivery: for an absolute
+            // release its applicability end, for a rolling one the end of
+            // its calendar window. It is never T: a short economic horizon
+            // is not a solve deadline, and a longer solve does not lengthen
+            // the look-ahead. Memory admission and the work budget bound
+            // the solve's resources independently.
             let solve_until_ns = valid_until_ns.saturating_sub(inputs.publication_reserve_ns);
             let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, solve_until_ns))?;
+            if let Some(headroom) = inputs.memory_headroom {
+                work = work.with_headroom(headroom);
+            }
             let funding = if end < earliest_ns {
                 let expected = Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), end)?;
                 if !funding_scope.settlements.is_empty() || funding_scope.first_excluded_earliest_ns != earliest_ns
@@ -3110,21 +3120,30 @@ impl State {
             };
             // The release bridges to the cancel-and-reduce continuation at
             // the end of its own validity: past it a new release replaces it.
+            let rolling = rolling_until_ns.is_some();
             let (released, fee_schedule_until_ns, solve, refresh) = self.release_from_facts(
-                model, &mark, &funding_scope, &lattice, now_ns, end, valid_until_ns, inputs.publication_reserve_ns, incumbent, &mut work,
+                model, &mark, &funding_scope, &lattice, now_ns, end,
+                // A rolling release's switch horizon H is economic, inside
+                // (now, T]; only an absolute one is cut at its validity.
+                if rolling { end } else { valid_until_ns },
+                inputs.publication_reserve_ns, rolling, incumbent, &mut work,
             )?;
             // The release's rows are priced on the official fee schedule
             // usable at this cut: it is not reused past that schedule's end
-            // (`RowEconomics::ordinary`; None: no expiry).
-            let valid_until_ns = fee_schedule_until_ns.map_or(valid_until_ns, |until| valid_until_ns.min(until));
+            // (`RowEconomics::ordinary`; None: no expiry). A rolling cut's
+            // read window must end before it too.
+            let valid_until_ns = fee_schedule_until_ns.map_or(valid_until_ns, |until| {
+                valid_until_ns.min(if rolling { until.saturating_sub(window_ns) } else { until })
+            });
             if valid_until_ns <= now_ns {
                 return Err("Unknown: the official fee schedule ends at the continuation's cut".into());
             }
-            // The release covers only to the H it selected
+            // An absolute release covers only to the H it selected
             // (`publication::build`): the continuation, the snapshot's
             // `active_valid_until_ns` and `renewal_due` end there too, so
-            // no reader or renewal schedule outlives the table.
-            let valid_until_ns = valid_until_ns.min(released.bridge_ns);
+            // no reader or renewal schedule outlives the table. A rolling
+            // one is read at its table time, where H is still ahead.
+            let valid_until_ns = if rolling { valid_until_ns } else { valid_until_ns.min(released.bridge_ns) };
             if valid_until_ns <= now_ns {
                 return Err("Unknown: the release's selected horizon ends at the continuation's cut".into());
             }
@@ -3195,7 +3214,7 @@ impl State {
         &self, model: &Model, mark: &crate::control::mark_risk::OfficialMarkRiskEvidence,
         funding: &crate::control::snapshot::HorizonFundingEvidence,
         lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64, valid_until_ns: u64,
-        publication_reserve_ns: u64,
+        publication_reserve_ns: u64, rolling: bool,
         incumbent: Option<IncumbentRelease<'_>>,
         work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>, ReleaseSolve, Option<RefreshOutcome>)> {
@@ -3249,6 +3268,9 @@ impl State {
                 point_rate: settlement.point_rate,
             }).collect();
         settlements.sort_by_key(|settlement| settlement.at_ns);
+        if rolling && !settlements.is_empty() {
+            return Err("a rolling release has a Funding settlement before its disposal cutoff".into());
+        }
         let parameters = &model.market.parameters;
         // Learner owns partition selection. Older snapshots and evidence
         // without identifiable regimes project onto a single box.
@@ -3274,15 +3296,33 @@ impl State {
         // The cut's depth domain under this law's depth queue.
         let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
         let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
-        // Coverage only: a plan the quote gate would refuse at the
-        // decision adds rows, never a value a decision reads for itself.
+        // Filter impossible transitions before staging. A first publication
+        // cannot require an already installed model or spend send quota.
         let previous_winner = self.last_decision.as_deref()
             .and_then(|record| record.decision.chosen())
             .map(|chosen| &chosen.candidate);
         let exposure_started = std::time::Instant::now();
-        let exposure = decide::exposure(&cut, &decision_law, previous_winner, &|_, _| Ok(()), work)
+        let risk = self.plan_risk_cut(now_ns, model, account.depth);
+        let buffers = std::cell::RefCell::new((Vec::new(), Vec::new()));
+        let unavailable = std::cell::RefCell::new(None::<String>);
+        // Only root plans are filtered. Future reactions remain under the
+        // model's domain and are never gated on this cut's account or book.
+        let mut exposure = decide::exposure(&cut, &decision_law, previous_winner, &|candidate, work| {
+            let mut scratch = buffers.borrow_mut();
+            let (overlay, certain) = &mut *scratch;
+            let result = self.check_live_plan(
+                &candidate.plan, now_ns, bridge_ns, model, &account.obligations, &risk, (overlay, certain), work,
+            );
+            if let Err(reason) = &result
+                && reason.starts_with("Unknown:")
+            {
+                unavailable.borrow_mut().get_or_insert_with(|| reason.clone());
+            }
+            result
+        }, work)
             .map_err(|reason| format!("{reason} (stage decision exposure after {} ns; event law {law_ns} ns)",
                 exposure_started.elapsed().as_nanos()))?;
+        exposure.ended = exposure.ended.or(unavailable.into_inner());
         let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
@@ -3291,13 +3331,13 @@ impl State {
             publication_reserve_ns,
             first_release: incumbent.is_none(),
             exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
-            funding: &settlements, budget: resolution,
+            funding: &settlements, budget: resolution, rolling,
             reference: self.previous_reference(model, tick, partition)?,
         };
         let mut published = publication::build(&inputs, work).map_err(|reason| format!(
             "{reason}; before it: event law {law_ns} ns, decision exposure {exposure_ns} ns over {} points and {} candidates",
             exposure.points.len(), exposure.candidates.len()))?;
-        let (baseline_valued, candidates_valued) = publication::candidate_coverage(&published, &inputs);
+        let (baseline_valued, candidates_valued) = published.coverage;
         let candidates_total = exposure.candidates.len();
         let exposure_complete = exposure.ended.is_none();
         let table_started = std::time::Instant::now();
@@ -3378,7 +3418,7 @@ impl State {
         } else {
             None
         };
-        Ok(ControlAccountCut { obligations, reachable, funded_account })
+        Ok(ControlAccountCut { depth: ExitDepth::default(), obligations, reachable, funded_account })
     }
 
     pub fn check_risk(&self, now: u64) -> Result<()> {
@@ -3388,18 +3428,27 @@ impl State {
 
     /// The risk gate (§6.1) on `obligations` with `active` own orders.
     fn check_risk_from(&self, now: u64, obligations: Obligations<'_>, active: usize) -> Result<()> {
-        self.check_risk_at(&self.risk_cut(now)?, now, obligations, active)
+        let model = self.model.as_deref().ok_or("Unknown: no installed model for live risk")?;
+        self.check_risk_at(&self.risk_cut(now, model, ExitDepth::default())?, now, obligations, active)
     }
 
     /// The candidate-independent part of the risk gate at `now`: the
     /// mandate and horizon, the marked account and the funded-exposure base
     /// at the held position. Built once per decision; a candidate adds only
     /// its obligations (`check_risk_at`).
-    fn risk_cut(&self, now: u64) -> Result<RiskCut> {
-        self.check_risk_horizon(now)?;
+    fn risk_cut(&self, now: u64, model: &Model, depth: ExitDepth) -> Result<RiskCut> {
+        self.check_complete_mandate()?;
+        Self::check_horizon(model, now)?;
         let health = self.marked(self.healthy(now)?)?;
-        let base = self.funded_exposure_base(now, &health, self.ledger.position)?;
-        Ok(RiskCut { health, base })
+        let base = self.funded_exposure_base(&depth, &health, self.ledger.position)?;
+        Ok(RiskCut { health, base, depth })
+    }
+
+    /// One read of common maker evidence for all candidates. This proves
+    /// official request limits without reserving or consuming live quota.
+    fn plan_risk_cut(&self, now: u64, model: &Model, depth: ExitDepth) -> Result<RiskCut> {
+        self.authority_rate_gate(now).map_err(|reason| format!("Unknown: {reason}"))?;
+        self.risk_cut(now, model, depth)
     }
 
     /// The risk gate on `obligations` with `active` own orders, from its
@@ -3418,26 +3467,26 @@ impl State {
                 return Err("more than one executable ordinary order on a side".into());
             }
         }
-        base.check(self, now, &cut.health, reachable, gross, funding, price)
+        base.check(self, now, cut, reachable, gross, funding, price)
     }
 
     fn check_maker_send_risk(&self, action: &Action, now_ns: u64) -> Result<()> {
         let obligations = self.execution_obligations()?;
         let obligations = Obligations::of(&obligations);
         self.check_risk_from(now_ns, obligations, self.active_orders().len())?;
-        self.quote_gate_for_model(action, now_ns, self.model.as_deref(), Some(obligations))
+        self.installed_quote_gate(action, now_ns, Some(obligations))
     }
 
     /// The candidate-independent part of the funded-exposure gate at one
     /// position: its margin, operating equity, the stress band
     /// and the held position's stress loss. Obligations are added one by
     /// one; the result equals evaluating them all in one pass.
-    fn funded_exposure_base(&self, _now: u64, health: &AccountHealth, position: i64) -> Result<FundedExposureBase> {
+    fn funded_exposure_base(&self, depth: &ExitDepth, health: &AccountHealth, position: i64) -> Result<FundedExposureBase> {
         let mark = health.mark_price;
         let position_notional = self.config.contract.notional(
             mark, position.checked_abs().ok_or("position overflow")?,
         )?;
-        let (own, needed) = self.position_margin(health, position_notional)?;
+        let (own, needed) = self.position_margin(health, position_notional, depth)?;
         if own < needed {
             return Err("position equity below its margin requirement".into());
         }
@@ -3449,7 +3498,7 @@ impl State {
             || self.safety.health.is_none()
             || self.ledger.missing_fees() != 0
         {
-            return Err("contingent loss requires reconciled inventory, orders and fees".into());
+            return Err("Unknown: contingent loss requires reconciled inventory, orders and fees".into());
         }
         // The funded domain is priced at the reconciled Mark: no configured
         // price scenario widens it (solvency, margin tiers, exit liability
@@ -3465,9 +3514,9 @@ impl State {
     /// (`State::exit_liability`, slippage on the observed book and the
     /// reduce-only fee). Err (Unknown) while that liability is not
     /// certifiable.
-    fn position_margin(&self, h: &AccountHealth, notional: i128) -> Result<(i128, i128)> {
+    fn position_margin(&self, h: &AccountHealth, notional: i128, depth: &ExitDepth) -> Result<(i128, i128)> {
         let (equity, margin) = self.position_margin_without_exit(h, notional)?;
-        let exit = self.exit_liability(self.ledger.position, h.mark_price, h.mark_price, h.observed_ns)?.total()?;
+        let exit = depth.liability(self, self.ledger.position, h.mark_price, h.mark_price, h.observed_ns)?.total()?;
         Ok((equity, margin.checked_add(exit).ok_or("margin reserve overflow")?))
     }
 
@@ -3530,7 +3579,8 @@ impl State {
         }
         let model = self.model.as_deref().ok_or("no installed model")?;
         let account = self.control_account_cut(now)?;
-        let risk = self.risk_cut(now);
+        let risk = self.check_model_available()
+            .and_then(|_| self.plan_risk_cut(now, model, account.depth));
         let mut overlay = Vec::new();
         let mut certain = Vec::new();
         let mut work = usize::MAX;
@@ -4128,7 +4178,7 @@ impl State {
         account: &ControlAccountCut,
     ) -> Result<ControlInputs<'_>> {
         if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
-            return Err(format!("market coordinates unavailable: {reason}"));
+            return Err(format!("Unknown: market coordinates unavailable: {reason}"));
         }
         if now_ns < self.clock_ns {
             return Err("decision clock regression".into());
@@ -4137,12 +4187,12 @@ impl State {
         let units = contract.units();
         units.validate()?;
         if self.current_depth_until_ns(now_ns).is_none() {
-            return Err("canonical depth outside current coverage or transport freshness".into());
+            return Err("Unknown: canonical depth outside current coverage or transport freshness".into());
         }
         if self.current_mark_until_ns(now_ns).is_none() {
-            return Err("canonical Mark outside source or receive freshness".into());
+            return Err("Unknown: canonical Mark outside source or receive freshness".into());
         }
-        let mark = self.current_official_mark().ok_or("canonical Mark outside source or receive freshness")?;
+        let mark = self.current_official_mark().ok_or("Unknown: canonical Mark outside source or receive freshness")?;
         let support = &model.support;
         let touch = self.external_touch()?;
         for touch in [&touch, &self.external_touch_certain(&[])?] {
@@ -4189,7 +4239,7 @@ impl State {
             .fee_schedule
             .as_ref()
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
-            .ok_or("no eligible official fee schedule")?;
+            .ok_or("Unknown: no eligible official fee schedule")?;
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
         let lattice = self.funded_inventory_lattice(now_ns, account)?;
@@ -4500,7 +4550,7 @@ impl State {
             let review_ns = self.market_applicable_until_ns(now_ns).min(deadline);
             // The legal domain's candidate-independent parts, once per
             // decision (`check_live_plan`).
-            let risk = self.risk_cut(now_ns);
+            let risk = self.plan_risk_cut(now_ns, model, account.depth);
             let overlay = std::cell::RefCell::new((
                 Vec::new(), Vec::new(),
             ));
@@ -4666,7 +4716,7 @@ impl State {
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
-        self.model.as_deref().ok_or("Funding validation lacks an installed model")?;
+        Self::check_horizon(self.model.as_deref().ok_or("Funding validation lacks an installed model")?, now_ns)?;
         self.check_control_applicability(control, now_ns)?;
         Ok(control)
     }
@@ -4681,25 +4731,25 @@ impl State {
     /// - Funding: the next official window lies inside the priced window,
     ///   the current forecast rate inside the priced signed rate, and the
     ///   calendar is covered through the terminal reconciliation horizon;
-    /// - inventory and account: the reachable inventory lattice funded by
-    ///   the current reconciled account and obligations lies inside the
-    ///   priced value lattice for the snapshot's gross domain;
-    /// - model and market law: checked by the callers' model identity;
-    /// - order set: every reviewed order and command is checked by the
-    ///   shared kernel against the continuation's price and gross domain.
-    ///
-    /// Outside the domain the control is Unknown: no new risk, protection
-    /// unchanged, and the solve host schedules a new solve.
+    /// - inventory and account: all current execution obligations fit.
+    ///   Additional capacity only affects which candidates can be priced.
+    /// - model and market law: checked by the callers' model identity.
     pub fn check_control_applicability(&self, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
         self.check_inventory_funding_current(control, now_ns)?;
-        let (lattice, gross) = self.funded_continuation_domain(now_ns)?;
-        let continuation = control.active_continuation();
-        if gross > continuation.maximum_gross_lots {
-            return Err("Unknown: the funded gross domain left the priced continuation".into());
-        }
-        continuation.inventory_boundary.require_lattice_coverage(&lattice).map_err(|reason| {
-            format!("Unknown: the current inventory and account domain left the priced lattice: {reason}")
-        })
+        self.check_continuation_obligations(control.active_continuation(), now_ns)
+    }
+
+    /// Current obligations have to fit before serving a release. Potential
+    /// posts and amendments are checked separately on their joint target.
+    pub fn check_continuation_obligations(
+        &self, continuation: &crate::control::snapshot::LocalContinuation, now_ns: u64,
+    ) -> Result<()> {
+        let account = self.control_account_cut(now_ns)?;
+        self.check_account_lattice(&account)?;
+        account.margin().ok_or("Unknown: continuation requires a reconciled private account")?;
+        let lot = self.config.contract.units().lot;
+        let (low, high) = account.reachable;
+        continuation.check_portfolio(self.ledger.position / lot, [low / lot, high / lot])
     }
 
     /// Applicability of the installed continuation before WAL verification.
@@ -4813,7 +4863,6 @@ impl State {
     pub fn funding_horizon_from_facts(
         &self, model: &Model, through: &crate::control::model::Watermark,
         predictions: &[crate::facts::LocalFundingPrediction],
-        renewal_lead_ns: u64,
     ) -> Result<crate::control::snapshot::HorizonFundingEvidence> {
         let now_ns = self.clock_ns;
         let mut operating_end_ns = self.valuation_end(model, now_ns)?;
@@ -4844,19 +4893,16 @@ impl State {
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(policy.timeout_ms as f64 / 1000.0);
         let disposal_ns = ((command_seconds(1) + rounds * command_seconds(0)) * 1e9).ceil() as u64;
-        // t < H ≤ T ≤ T_g ≤ T_evidence. Funding evidence is the upper bound,
-        // not the horizon. A release must stay applicable while it is
-        // produced and while its successor is: H − t ≥ 2·lead, with lead the
-        // measured solve plus delivery (`renewal_lead_ns`). Past H the
-        // cancel-and-reduce continuation runs to T and the measured disposal
-        // flattens by T_g; a longer T values nothing a decision reads before
-        // the successor replaces this release, so T = t + 2·lead. Before the
-        // first installation the caller proposes an observed command
-        // cycle plus setup/delivery allowance, or leaves only the evidence
-        // ceiling when no such cycle has been measured. A missed proposal
-        // may raise the time requested, never the evidence ceiling.
-        if renewal_lead_ns > 0 {
-            operating_end_ns = operating_end_ns.min(now_ns.saturating_add(renewal_lead_ns.saturating_mul(2)));
+        // One ordinary post/cancel cycle, common to every action at this cut.
+        // Without measured response support retain the evidence ceiling.
+        // Solve latency affects renewal scheduling only.
+        if let Some(law) = model.execution.confirmation_latency.as_ref()
+            && let (Some(post), Some(cancel)) = (law.answered[0].last(), law.answered[1].last())
+        {
+            let cycle_ns = ((post.seconds + cancel.seconds) * 1e9).ceil();
+            if cycle_ns.is_finite() && cycle_ns > 0.0 {
+                operating_end_ns = operating_end_ns.min(now_ns.saturating_add(cycle_ns as u64));
+            }
         }
         let target = operating_end_ns.saturating_add(disposal_ns);
         let cadence = history.following_regular_settlement_ms(forecast.next_funding_ms)
@@ -5118,6 +5164,14 @@ impl State {
         let (forecast, clock, window) = self.current_inventory_funding(now_ns)?;
         let scope = continuation.funding_evidence.as_ref()
             .ok_or("Unknown: inventory continuation lacks horizon Funding evidence")?;
+        // A rolling release is read at its table time: the current next
+        // window, moved back by how far this cut lies after it, must still
+        // fall outside the calendar window the release priced (none).
+        let shift = continuation.calendar_shift_ns(now_ns);
+        if shift > 0 && !(scope.settlements.is_empty() && scope.disposal.is_empty()) {
+            return Err("Unknown: a calendar-conditioned release is read only at absolute times".into());
+        }
+        let window = (window.0.saturating_sub(shift), window.1.saturating_sub(shift));
         if !crate::control::model::is_sha256(&scope.schedule_sha256) {
             return Err("Unknown: horizon Funding evidence lacks its schedule identity".into());
         }
@@ -5369,29 +5423,33 @@ impl State {
         Ok(())
     }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
-        self.quote_gate_for_model(action, now_ns, self.model.as_deref(), None)
+        self.installed_quote_gate(action, now_ns, None)
+    }
+
+    fn installed_quote_gate(&self, action: &Action, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
+        if !matches!(action, Action::Post { .. } | Action::Amend { .. }) {
+            return Ok(());
+        }
+        self.check_model_available()?;
+        self.authority_rate_gate(now_ns)?;
+        let model = self.model.as_deref().ok_or("OutOfDomain: no model declares a support")?;
+        self.quote_gate_for_model(action, now_ns, model, obligations)
     }
 
     fn quote_gate_for_model(
         &self,
         action: &Action,
         now_ns: u64,
-        model: Option<&Model>,
+        model: &Model,
         obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
-        if matches!(action, Action::Post { .. } | Action::Amend { .. }) {
-            self.check_model_available()?;
-            let model = model.ok_or("OutOfDomain: no model declares a support")?;
-            self.support_gate(model, action, now_ns, obligations)?;
-            self.authority_rate_gate(now_ns)?;
-            if !self.authority_faults.is_empty() {
-                return Err("official source unavailable".into());
-            }
-            if let Some((side, _)) = self.quote_side_price(action)?
-                && !self.config.mandate.allows_side(side)
-            {
-                return Err("risk mandate does not authorize quoting this side".into());
-            }
+        // exchangeInfo was read by the cut's rate gate. Mark freshness in
+        // support_gate reads the official clock, including its own fault.
+        self.support_gate(model, action, now_ns, obligations)?;
+        if let Some((side, _)) = self.quote_side_price(action)?
+            && !self.config.mandate.allows_side(side)
+        {
+            return Err("risk mandate does not authorize quoting this side".into());
         }
         self.passive_quote_eligibility_from(action, now_ns, obligations)?;
         self.price_band_gate(action, now_ns)
@@ -5537,7 +5595,7 @@ impl State {
         let mark = self
             .current_official_mark()
             .filter(|mark| mark.receive_ns <= now_ns)
-            .ok_or("no current official mark for the price band: new quotes withheld")?;
+            .ok_or("Unknown: no current official mark for the price band: new quotes withheld")?;
         band.quote_bounds(mark.price_atoms)
     }
 
@@ -5569,7 +5627,7 @@ impl State {
             .fee_schedule
             .as_ref()
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
-            .ok_or("no eligible official fee schedule: new quotes withheld")?;
+            .ok_or("Unknown: no eligible official fee schedule: new quotes withheld")?;
         let price = price_ticks
             .checked_mul(self.config.contract.units().tick)
             .ok_or("quote price overflow")?;
@@ -5675,7 +5733,7 @@ impl State {
     /// prepared at `now` until `expires_ns`, every command activates at
     /// once (`Prepared`), and the plan passes what the Core checks before
     /// it sends (`check_maker_send_risk`): each Post/Amend's quote gate
-    /// (with the decision's model and the installed one) and the risk gate
+    /// (under the cut's model) and the risk gate
     /// (margin, fee reserve, the authorized stress loss) on the state the
     /// whole prepared plan leaves. Read without copying the state: the
     /// account's obligations at the cut (`base`, built once per decision)
@@ -5709,12 +5767,25 @@ impl State {
         if plan.commands.is_empty() {
             return Err("live plan has no executable command".into());
         }
+        work.charge(plan.commands.len())?;
         self.check_economic_sides(plan)?;
         self.validate_plan_prefix(plan, now, expires_ns)?;
         overlay.clear();
         certain.clear();
         let mut active = self.active_orders().len();
-        let mut maker = false;
+        let makers = plan.commands.iter()
+            .filter(|command| matches!(command.action, Action::Post { .. } | Action::Amend { .. }))
+            .count();
+        // Missing venue evidence must not look like a zero order limit.
+        // A pure cancellation remains independent of maker evidence.
+        let risk = if makers > 0 {
+            if self.config.mandate.operating.is_none() {
+                return Err("ordinary risk requires operating authorization".into());
+            }
+            Some(risk.as_ref().map_err(Clone::clone)?)
+        } else {
+            None
+        };
         for command in &plan.commands {
             if self.commands.contains_key(&command.id) {
                 return Err("duplicate core command identity".into());
@@ -5739,30 +5810,16 @@ impl State {
                 }
                 Action::Reduce { .. } => return Err("economic quote plan has a protective reduction".into()),
             };
-            if self.config.mandate.operating.is_none() {
-                return Err("ordinary risk requires operating authorization".into());
-            }
-            maker = true;
             let display = Self::display_of(&order, amend)?.ok_or("an activated order holds no obligation")?;
             overlay.push((id, display));
             certain.push((id, Self::certain_display(&order, amend)?));
         }
-        if !maker {
-            return Ok(());
-        }
-        let risk = risk.as_ref().map_err(Clone::clone)?;
+        let Some(risk) = risk else { return Ok(()) };
         let obligations = Obligations { base, overlay, certain };
-        let makers = plan.commands.iter()
-            .filter(|command| matches!(command.action, Action::Post { .. } | Action::Amend { .. }))
-            .count();
         work.charge(obligations.len().max(1).saturating_mul(makers))?;
-        let installed = self.model.as_deref().filter(|installed| !std::ptr::eq(*installed, model));
         for command in &plan.commands {
             if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
-                self.quote_gate_for_model(&command.action, now, Some(model), Some(obligations))?;
-                if let Some(installed) = installed {
-                    self.quote_gate_for_model(&command.action, now, Some(installed), Some(obligations))?;
-                }
+                self.quote_gate_for_model(&command.action, now, model, Some(obligations))?;
             }
         }
         self.check_risk_at(risk, now, obligations, active)
@@ -7053,7 +7110,7 @@ impl State {
                     .checked_abs()
                     .ok_or("position overflow")?;
                 let notional = self.config.contract.notional(m.mark_price, quantity)?;
-                self.position_margin(&m, notional)
+                self.position_margin(&m, notional, &ExitDepth { limit: Some(quantity), ..Default::default() })
             })();
             match margin {
                 Ok((own, needed)) if own < needed => {
@@ -12487,8 +12544,43 @@ impl Engine {
     }
 }
 
+/// Own orders and covered depth stay fixed during a decision. Build each
+/// reducing side only on first use. A missing book side affects only
+/// quantities that actually need it. No prefix survives its source cut.
+#[derive(Default)]
+struct ExitDepth {
+    // One-off health checks need only the current position.
+    limit: Option<i64>,
+    sides: [std::cell::OnceCell<Result<crate::facts::SweepPrefix>>; 2],
+}
+
+impl ExitDepth {
+    fn liability(
+        &self, state: &State, position: i64, reference: i64, fee_price: i64, now_ns: u64,
+    ) -> Result<ExitLiability> {
+        if position == 0 { return Ok(ExitLiability::default()); }
+        let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
+        let slippage = self.slippage(state, position, reference)?;
+        let fee = state.config.contract.execution_fee_reserve(fee_price, quantity, true, now_ns)?;
+        Ok(ExitLiability { slippage, fee })
+    }
+
+    fn slippage(&self, state: &State, position: i64, reference: i64) -> Result<i128> {
+        if position == 0 { return Ok(0); }
+        let side = if position > 0 { -1 } else { 1 };
+        let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
+        let prefix = self.sides[usize::from(side > 0)].get_or_init(|| {
+            state.book.sweep_prefix(side, self.limit.unwrap_or(i64::MAX), None, state.own_displayed_bounds()?)
+                .map_err(|reason| format!("Unknown: exit liability: {reason}"))
+        }).as_ref().map_err(|reason| reason.to_string())?;
+        prefix.adverse_product(side, reference, quantity)?
+            .checked_mul(state.config.contract.notional_multiplier()?).ok_or_else(|| "exit slippage overflow".into())
+    }
+}
+
 /// See `State::risk_cut`.
 struct RiskCut {
+    depth: ExitDepth,
     health: AccountHealth,
     base: FundedExposureBase,
 }
@@ -12533,10 +12625,11 @@ impl FundedExposureBase {
 
     #[allow(clippy::too_many_arguments)]
     fn check(
-        &self, state: &State, now: u64, health: &AccountHealth, (low, high): (i64, i64), gross: i64,
+        &self, state: &State, now: u64, cut: &RiskCut, (low, high): (i64, i64), gross: i64,
         mut funding: AccountMargin, price: i64,
     ) -> Result<()> {
         let contract = &state.config.contract;
+        let health = &cut.health;
         let mark = health.mark_price;
         let (wealth, upper_mark, held) = (self.wealth, self.mark, self.held);
         let margin_price = upper_mark.max(price);
@@ -12546,9 +12639,7 @@ impl FundedExposureBase {
         // observed book against the Mark (`State::exit_liability`; the
         // obligations' fill cost is in `fill_loss`, the reduce-only fee of
         // the largest reachable inventory in `disposal_fee`).
-        let slippage = |position: i64| -> Result<i128> {
-            Ok(state.exit_liability(position, mark, upper_mark, now)?.slippage)
-        };
+        let slippage = |position: i64| cut.depth.slippage(state, position, mark);
         let exit = slippage(low.min(0))?.max(slippage(high.max(0))?);
         let held_exit = slippage(self.position)?;
         let disposal_fee = contract.execution_fee_reserve(upper_mark, maximum_inventory, true, now)?;

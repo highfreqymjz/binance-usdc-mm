@@ -192,7 +192,7 @@ pub(crate) struct Fill {
     pub lots: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub(crate) enum Change {
     /// Send one economic command and retain its intent until the receipt.
     Send { side: usize, command: PendingCommand },
@@ -257,7 +257,7 @@ pub(crate) enum Change {
     ReducePhase { phase: u8 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub(crate) enum Effect {
     Reject,
     Cancel,

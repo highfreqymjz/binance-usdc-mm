@@ -1,7 +1,7 @@
 //! Shared numerical primitives of the value layer: Fox–Glynn Poisson
 //! weights and tails (`PoissonTails`) and the published
 //! per-node values a piece's physical cash moments are read into
-//! (`PieceValues`). The one production value solve is the coupled cash
+//! (`ReleasedMoments`). The one production value solve is the coupled cash
 //! moment propagation of `reward_moments::uniformize_grid`.
 
 use super::inventory::SolverWork;
@@ -367,23 +367,6 @@ impl TailTable {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct NodeValue {
-    pub seconds: f64,
-    /// The log value at this node, per row; meaningful only where available.
-    pub values: Vec<f64>,
-    /// Span bound on the true values − (returned values).
-    pub span_error: f64,
-}
-
-/// A published piece's log values at its remaining-time nodes, read from
-/// its cash moments at each row's reconciled wealth (`publication`).
-#[derive(Clone, Debug)]
-pub(crate) struct PieceValues {
-    pub available: Vec<bool>,
-    pub nodes: Vec<NodeValue>,
-}
-
 /// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
 /// error of an action difference read at the same node of one table.
 pub(crate) fn action_difference_error(
@@ -395,6 +378,7 @@ pub(crate) fn action_difference_error(
     if !(span_error.is_finite() && span_error >= 0.0 && other.is_finite() && other >= 0.0) {
         return Err("invalid action error inputs".into());
     }
+    if span_error == 0.0 { return Ok(other * (1.0 + 4.0 * EPS)); }
     let mut difference = std::collections::BTreeMap::<usize, f64>::new();
     for &(row, weight) in action {
         *difference.entry(row).or_insert(0.0) += weight;

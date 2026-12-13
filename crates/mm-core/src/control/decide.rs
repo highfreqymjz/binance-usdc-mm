@@ -89,18 +89,24 @@ pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
     // score is this plan's arithmetic.
     let immediate = immediate_value(staged)
         .map_err(|reason| format!("Unknown: numerically unresolved: the plan's request reward: {reason}"))?;
-    let q = immediate.midpoint() + read.value;
+    let sum = immediate.add(Interval::point(read.value))?;
+    let q = sum.midpoint();
+    let residual = sum.sub(Interval::point(q))?;
     // An exact staged law needs no bound on unrelated rows. In
     // particular 0 * infinity must not turn a finite read into NaN.
-    let truncation = if staged.error == 0.0 { 0.0 } else { staged.error * read.span };
+    let truncation = if staged.error == 0.0 { 0.0 } else { Interval::point(staged.error).scale(read.span)?.upper };
     if !(q.is_finite() && truncation.is_finite() && truncation >= 0.0) {
         return Err("Unknown: numerically unresolved: the plan's value is not finite".into());
     }
-    Ok(PlanValue { q, weights: read.weights, span_error: read.span_error, truncation, rounding: immediate.width() / 2.0 })
+    Ok(PlanValue { q, weights: read.weights, span_error: read.span_error, truncation, rounding: residual.upper.max(-residual.lower) })
 }
 
 fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<'_>) -> Result<PlanValue> {
-    let (read, enclosure) = match reader.read_with_wealth(&staged.states, staged.error != 0.0) {
+    score_read(staged, reader.read_with_wealth(&staged.states, staged.error != 0.0))
+}
+
+pub(crate) fn score_read(staged: &Staged, result: Result<(ValueRead, f64)>) -> Result<PlanValue> {
+    let (read, enclosure) = match result {
         // −∞ needs every other branch bounded above: mass the staged law
         // left unresolved has no certified upper bound.
         Err(reason) if reason.starts_with(super::economic_value::RUIN) && staged.error > 0.0 => {
@@ -117,8 +123,9 @@ fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<
 /// plus every other arithmetic bound of both reads), pure.
 pub(crate) fn advantage(plan: &PlanValue, baseline: &PlanValue) -> Result<(f64, f64)> {
     let span_error = plan.span_error.max(baseline.span_error);
-    let other = plan.truncation + baseline.truncation + plan.rounding + baseline.rounding
-        + 4.0 * EPS * (plan.q.abs() + baseline.q.abs());
+    let other = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?
+        .add(Interval::point(plan.rounding))?.add(Interval::point(baseline.rounding))?
+        .add(Interval::point(plan.q.abs()).add(Interval::point(baseline.q.abs()))?.scale(4.0 * EPS)?)?.upper;
     let error = action_difference_error(&plan.weights, &baseline.weights, span_error, other)?;
     Ok((plan.q - baseline.q, error))
 }
@@ -647,7 +654,7 @@ fn visit_staged(
         // visit per exposed branch for each of the ordinary and disposal
         // graphs, certification, propagation and publication. Re-estimate
         // with actual sparse costs once the generator is available.
-        if building_release && keep_visited {
+        if building_release && keep_visited && coverage.valued > 1 {
             let visits = coverage.visited.max(1) as u128;
             let future = (exposed_branches as u128).saturating_mul(RELEASE_PASSES_PER_BRANCH).saturating_add(1);
             let spent = enumeration_work.saturating_sub(work.remaining()) as u128;
@@ -778,8 +785,8 @@ pub(crate) struct Exposure {
     /// The visited plans' staged physical states, each plan/cut law with
     /// weight one.
     pub points: Vec<(ModelState, f64)>,
-    pub baseline: Vec<ModelState>,
-    pub candidates: Vec<Vec<ModelState>>,
+    pub baseline: Vec<Staged>,
+    pub candidates: Vec<Vec<Staged>>,
     /// The hull of the visited branches' reconciled wealth: the wealth the
     /// release states its own row values at (None without any).
     pub wealth: Option<Interval>,
@@ -826,18 +833,14 @@ pub(crate) fn exposure(
         // late refusal must not leave orphan states, partial branch mass
         // or a wider wealth interval behind for the following solve.
         let keep = candidate.plan.commands.is_empty();
-        let count = staged.iter().flat_map(|stage| &stage.states)
-            .filter(|branch| branch.mass > 0.0).count();
         if !keep {
-            super::inventory::reserve_solver_items::<Vec<ModelState>>(work, 1)?;
+            super::inventory::reserve_solver_items::<Vec<Staged>>(work, 1)?;
         }
-        super::inventory::reserve_solver_items::<ModelState>(work, count)?;
         for branch in staged.iter().flat_map(|stage| &stage.states) {
             if branch.mass > 0.0 && !points.contains_key(&branch.state) {
                 super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
             }
         }
-        let mut support = Vec::with_capacity(count);
         for stage in &staged {
             let total: f64 = stage.states.iter().map(|branch| branch.mass).sum();
             if !(total.is_finite() && total > 0.0)
@@ -845,20 +848,20 @@ pub(crate) fn exposure(
             {
                 return Err("release exposure needs a nonnegative state law".into());
             }
-            for &super::pipeline::Branch { state, wealth: held, mass, .. } in &stage.states {
+            for &branch in &stage.states {
+                let super::pipeline::Branch { state, wealth: held, mass, .. } = branch;
                 if mass > 0.0 {
                     if let Some(held) = held {
                         wealth = Some(wealth.map_or(held, |hull| hull.hull(held)));
                     }
-                    support.push(state);
                     *points.entry(state).or_insert(0.0) += mass / total;
                 }
             }
         }
         if keep {
-            baseline = support;
-        } else if !support.is_empty() {
-            candidates.push(support);
+            baseline = staged;
+        } else if !staged.is_empty() {
+            candidates.push(staged);
         }
         Ok(true)
     })?;
@@ -975,42 +978,14 @@ impl Selector {
         Ok(())
     }
 
-    fn dominated(&self, stages: &[Staged], reader: &super::publication::ReleasedReader<'_>) -> bool {
-        if self.baseline.is_empty() || stages.len() != self.baseline.len() {
-            return false;
-        }
-        for (stage, baseline) in stages.iter().zip(&self.baseline) {
-            if stage.states.iter().any(|branch| branch.cash != Interval::point(0.0)) { continue; }
-            let Ok(immediate) = immediate_value(stage) else { continue };
-            let Ok(continuation) = reader.score_upper(stage.states.len().saturating_mul(2)) else { continue };
-            if !continuation.is_finite() {
-                continue;
-            }
-            let span = reader.value_span_upper().unwrap_or(f64::INFINITY);
-            let baseline_error = baseline.span_error + baseline.truncation + baseline.rounding;
-            let error = stage.error * span + baseline_error;
-            let upper = Interval::point(continuation).add(Interval::point(immediate.upper))
-                .and_then(|bound| bound.add(Interval::point(error)))
-                .and_then(|bound| bound.sub(Interval::point(baseline.q)));
-            if upper.is_ok_and(|upper| upper.upper.next_up() <= self.incumbent) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Region pruning, sound against the selection rule itself: a plan wins
-    /// only with the largest positive B = Â − ε (`choose`), where Â = q̂_a −
-    /// q̂₀ is the computed advantage and ε ≥ 0. Every computed read is a
-    /// convex combination of available released values, so q̂_a ≤
-    /// `score_upper` (immediate reward zero on this support), hence B ≤ Â ≤
-    /// `score_upper` − q̂₀. The baseline's model error enters ε and only
-    /// lowers B; it cannot make a pruned plan's B exceed the incumbent.
+    // On a flat cut with no hidden fills submitting an ordinary order
+    // changes no cash. Its value is bounded by the maximum certified
+    // terminal gain, divided by the cut's own positive wealth.
     fn entire_region_dominated(&self, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
         !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
-            let Some((support, probability_error)) = cut.zero_reward_support() else { return false };
+            let Some((wealth, probability_error)) = cut.zero_reward_support() else { return false };
             if probability_error != 0.0 { return false; }
-            let Ok(continuation) = reader.score_upper(support.saturating_mul(2)) else { return false };
+            let Some(continuation) = reader.score_upper(None, wealth) else { return false };
             Interval::point(continuation).sub(Interval::point(baseline.q))
                 .is_ok_and(|bound| bound.upper <= self.incumbent)
         })
@@ -1018,9 +993,9 @@ impl Selector {
 
     fn pending_region_dominated(&self, side: usize, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
         !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
-            let Some((support, probability_error)) = cut.zero_reward_support() else { return false };
+            let Some((wealth, probability_error)) = cut.zero_reward_support() else { return false };
             if probability_error != 0.0 { return false; }
-            let Some(continuation) = reader.pending_score_upper(side, support.saturating_mul(2)) else { return false };
+            let Some(continuation) = reader.score_upper(Some(side), wealth) else { return false };
             Interval::point(continuation).sub(Interval::point(baseline.q))
                 .is_ok_and(|bound| bound.upper <= self.incumbent)
         })
@@ -1248,9 +1223,6 @@ pub(crate) fn decide_over_support(
                 Ok(false)
             }
             Err((candidate, staged)) => {
-                if send_now && selector.dominated(&staged, &reader) {
-                    return Ok(false);
-                }
                 let values = staged.iter()
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Vec<_>>();
@@ -1265,7 +1237,7 @@ pub(crate) fn decide_over_support(
                         selector.selection.best_states = first;
                     }
                 }
-                if send_now && valued {
+                if send_now && valued && (baseline || selector.replaced) {
                     region_dominated.set(selector.entire_region_dominated(stage_cuts, &reader));
                     pending_dominated.set([0, 1].map(|side| selector.pending_region_dominated(side, stage_cuts, &reader)));
                 }
