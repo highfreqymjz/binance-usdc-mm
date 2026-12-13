@@ -1367,8 +1367,6 @@ impl OperatingMetrics {
     fn read(&mut self, state: &State, now_ns: u64, review_due: bool, mut latency: Option<&mut Latency>) {
         let mandate = &state.config.mandate;
         let authorized = mandate.operating.is_some()
-            && mandate.operating_start_not_before_ns.is_none_or(|start| now_ns >= start)
-            && mandate.expires_ns.is_some_and(|end| now_ns < end)
             && state.operating_ledger.closing.is_none();
         let private_usable = state.position_confirmed
             && state

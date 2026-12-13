@@ -10,15 +10,14 @@ use serde_json::json;
 pub(crate) type RigResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) const SYMBOL: &str = "TESTUSDC";
+/// The economic domain end of the rig's test models (ns).
+pub(crate) const RIG_MODEL_END_NS: u64 = 600_000_000_000;
 
 /// Dedicated-account authorization for the in-process fixtures.
 pub(crate) fn mandate() -> mm_core::risk::RiskMandate {
     mm_core::risk::RiskMandate {
         operating: None,
-        operating_start_not_before_ns: None,
         provenance: "engine rig".into(),
-        expires_ns: Some(1_000_000_000_000_000_000),
-        disposal_cutoff_ns: Some(1_000_000_000_000_000_000),
         quote_sides: Some(mm_core::risk::QuoteSides { bid: true, ask: true }),
         exit_policy: Some("authorized reduce-only disposal".into()),
     }
@@ -388,8 +387,6 @@ pub(crate) fn quoting_rig_configured(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), configure: impl FnOnce(&mut Config),
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
-    mandate.expires_ns = Some(600_000_000_000);
-    mandate.disposal_cutoff_ns = Some(900_000_000_000);
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
     edit(&mut mandate);
     let mut config = config_with(mandate)?;
@@ -422,7 +419,7 @@ pub(crate) fn quoting_rig_configured(
     let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
     let state = rig.engine.state();
     let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
-    let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
+    let expires_ns = RIG_MODEL_END_NS;
     let units = *state.config.contract.units();
     let model = std::sync::Arc::new(mm_core::control::model::Model::test_quoting(
         contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through.clone(), units.tick, units.lot,
@@ -455,7 +452,7 @@ pub(crate) fn solve_quoting_release(
     let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
     let state = rig.engine.state();
     let units = *state.config.contract.units();
-    let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
+    let expires_ns = RIG_MODEL_END_NS;
     let mark = state.official_mark.as_ref().ok_or("no Official Mark")?;
     let exact = mark.exact_atoms()?;
     let mark_evidence = mm_core::control::mark_risk::OfficialMarkRiskEvidence {
@@ -675,7 +672,7 @@ mod tests {
         let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
         let state = rig.engine.state();
         let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
-        let expires_ns = state.config.mandate.expires_ns.ok_or("rig mandate has no T")?;
+        let expires_ns = RIG_MODEL_END_NS;
         let mut model = mm_core::control::model::Model::test_minimal(contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through)?;
         adjust(&mut model);
         model.validate()?;
@@ -869,24 +866,6 @@ mod tests {
         Ok(())
     }
 
-    /// #406 ordinary Funding: with T after the next Funding settlement
-    /// (the Mark stream's `T`, an hour after the cut) the release must
-    /// price that settlement's cash. The rig has no Learner prediction of
-    /// it (`LocalFundingPrediction`), so by the code the Funding horizon is
-    /// refused (no signed cash evidence) and no release is published: the
-    /// release that carries the settlement needs the Learner's prediction
-    /// (gap, the learner private).
-    #[test]
-    fn a_release_across_a_funding_settlement_needs_its_cash_prediction() -> RigResult {
-        let refused = quoting_rig_with("funding", |mandate| {
-            mandate.expires_ns = Some(4_000_000_000_000);
-            mandate.disposal_cutoff_ns = Some(5_000_000_000_000);
-        }).err().ok_or("a release priced a settlement without its cash prediction")?;
-        assert!(refused.to_string().contains("cash evidence"), "{refused}");
-        Ok(())
-    }
-
-
     /// #407 publication level (a): the installed release values
     /// responsibility classes, not leaves. In some market condition a flat
     /// row with nothing working or in flight and a flat row with an own
@@ -922,102 +901,6 @@ mod tests {
             && summary.interpolation_error_max.is_finite(), "{summary:?}");
         Ok(())
     }
-
-    /// #406 terminal: after T only disposal is sent. A two-sided quote,
-    /// the buy filled in full (with its fee) and the sell resting; at T
-    /// the Driver's protection round (`driver::journal_exit_step`, the
-    /// function the Driver's safe exit runs) journals the Core's exit:
-    /// - no ordinary Post/Amend is decided after T;
-    /// - round 1 cancels the resting sell first and reduces nothing, the
-    ///   whole position kept as the residual;
-    /// - with that cancel in flight the sell is still an obligation on the
-    ///   reducing side: the disposal is cut to |q| − its remaining lots
-    ///   (`disposal_available`), nothing when that is below one lot;
-    /// - once the cancel is acknowledged and the account reconciled, one
-    ///   reduce-only sell of the whole position at the touch.
-    /// The reduce-only capability is the venue's limit reduce-only order.
-    #[test]
-    fn after_t_only_disposal_is_sent_and_cut_by_own_obligations() -> RigResult {
-        let (mut rig, _, now) = quoting_rig("terminal")?;
-        let (_, posts) = decide_and_attempt(&mut rig, now)?;
-        let &(_, buy, _, buy_price, buy_lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
-        let &(_, sell, _, sell_price, sell_lots) = posts.iter().find(|post| post.2 == "SELL").ok_or("no sell Post")?;
-        let ms = MARKET_MS + 60;
-        let (bp, bl, sp, sl) = (buy_price.to_string(), buy_lots.to_string(), sell_price.to_string(), sell_lots.to_string());
-        rig.order_update(ms, buy, 9_101, "BUY", &bp, &bl, "0", "NEW", "NEW", None, now + 1_000_000)?;
-        rig.order_update(ms + 1, sell, 9_102, "SELL", &sp, &sl, "0", "NEW", "NEW", None, now + 2_000_000)?;
-        rig.order_update(ms + 2, buy, 9_101, "BUY", &bp, &bl, &bl, "TRADE", "FILLED",
-            Some((88, &bl, &bp, Some("0"))), now + 3_000_000)?;
-        let position = rig.engine.state().ledger.position;
-        assert_eq!(position, buy_lots);
-        assert_eq!(rig.engine.state().ledger.missing_fees(), 0);
-
-        let end = rig.engine.state().config.mandate.expires_ns.ok_or("no T")?;
-        let admission_ns = 1_000_000;
-        // The book usable through the rounds below: a book ticker within
-        // the health TTL (1 s) before them.
-        rig.stream("testusdc@bookTicker", json!({
-            "e": "bookTicker", "u": 103, "s": SYMBOL, "b": "100", "B": "6", "a": "102", "A": "4",
-            "T": ms + 4, "E": ms + 4
-        }), end - 500_000_000)?;
-        // No ordinary command after T: the Value release ends at T, so the
-        // decision has no release to read (`State::current_publication`).
-        let after = end + 1_000_000;
-        let (state, cut) = rig.engine.shared_cut()?;
-        let refused = state.decide(after, cut, |_| Ok(())).err().ok_or("a decision was made after T")?;
-        assert!(refused.contains("local operating publication expired"), "{refused}");
-
-        // Round 1: cancels first, nothing reduced, the position kept.
-        let first = rig.engine.state().next_command_id()?;
-        let step = crate::driver::journal_exit_step(&mut rig.engine, after, admission_ns)?.ok_or("no exit step at T")?;
-        assert_eq!(step.exit.tier, mm_core::engine::ExitTier::Reduce);
-        assert!(step.exit.reasons.iter().any(|reason| reason == "session_expired"), "{:?}", step.exit.reasons);
-        assert_eq!(step.exit.residual_position, position);
-        assert_eq!(step.exit.residual_reason.as_deref(), Some("cancelling_own_orders_first"));
-        let cancels: Vec<_> = (first..first + step.commands as u64).collect();
-        for &id in &cancels {
-            let action = &rig.engine.state().commands.get(&id).ok_or("exit command missing")?.command.action;
-            assert!(matches!(action, mm_core::joint::control::Action::Cancel { key } if key.id == sell), "{action:?}");
-        }
-        assert_eq!(cancels.len(), 1);
-        rig.engine.take_command(cancels[0], after, accounting_at(after))?;
-
-        // The cancel in flight: the sell still obligates its lots on the
-        // reducing side; the disposal is cut by them.
-        let later = after + 1_000_000;
-        let id = rig.engine.state().next_command_id()?;
-        let (exit, plan) = rig.engine.state().exit_plan(later, id)?.ok_or("no exit plan")?;
-        let available = (position - sell_lots).max(0);
-        if available == 0 {
-            assert!(plan.commands.is_empty(), "{:?}", plan.commands);
-            assert_eq!(exit.residual_position, position);
-            assert_eq!(exit.residual_reason.as_deref(), Some("below_one_lot_or_covered_by_own_orders"));
-        } else {
-            assert!(matches!(plan.commands.as_slice(),
-                [mm_core::joint::control::Command { action: mm_core::joint::control::Action::Reduce { side: -1, lots, .. }, .. }]
-                if *lots == available), "{:?}", plan.commands);
-            assert_eq!(exit.residual_position, position - available);
-        }
-
-        // The cancel acknowledged and the account reconciled: the whole
-        // position is disposed of in one reduce-only sell at the touch.
-        rig.order_update(ms + 3, sell, 9_102, "SELL", &sp, &sl, "0", "CANCELED", "CANCELED", None, later + 1_000_000)?;
-        let cash = rig.engine.state().ledger.cash_product_atoms;
-        rig.reconcile_private(later + 2_000_000, later + 3_000_000, position, cash)?;
-        let last = later + 4_000_000;
-        let first = rig.engine.state().next_command_id()?;
-        let (exit, plan) = rig.engine.state().exit_plan(last, first)?.ok_or("no exit plan after the cancel")?;
-        assert_eq!(plan.commands.len(), 1, "{exit:?}");
-        let step = crate::driver::journal_exit_step(&mut rig.engine, last, admission_ns)?.ok_or("no disposal step")?;
-        assert_eq!(step.commands, 1);
-        assert_eq!(step.exit.residual_position, 0);
-        assert_eq!(step.exit.residual_reason, None);
-        let action = &rig.engine.state().commands.get(&first).ok_or("reduce missing")?.command.action;
-        assert!(matches!(action, mm_core::joint::control::Action::Reduce { side: -1, lots, limit: Some(100) } if *lots == position),
-            "{action:?}");
-        Ok(())
-    }
-
 
     /// An existing value with exact wealth coordinates must be rebuilt
     /// until there is a proof that it covers the new economic cut.

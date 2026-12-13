@@ -1003,16 +1003,6 @@ impl Driver {
         self.note_emergency(engine, step.commands, step.exit.tier, step.exit.residual_reason.as_deref());
         Ok(true)
     }
-    /// The reactor supplies the same causal instant used by the drained
-    /// observation timer. Ordinary protection runs on the driver clock.
-    pub(crate) fn prepare_timed_disposal(&mut self, engine: &mut Engine, now_ns: u64) -> Result<()> {
-        if self.bootstrapped()
-            && engine.state().config.mandate.expires_ns.is_some_and(|end| now_ns >= end)
-        {
-            self.plan_exit(engine, now_ns, true)?;
-        }
-        Ok(())
-    }
     fn safe_exit(
         &mut self,
         engine: &mut Engine,
@@ -2026,10 +2016,6 @@ impl Driver {
             }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
                 self.plan_exit(engine, now, false)?;
-                Ok(crate::session::Step::Progress)
-            }
-            mm_core::engine::Work::FinishSession => {
-                engine.apply(mm_core::engine::Event::CompleteSession)?;
                 Ok(crate::session::Step::Progress)
             }
             other => Ok(crate::session::Step::NeedsEvidence(other)),

@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 221;
+pub const STATE_VERSION: u32 = 222;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -683,16 +683,17 @@ pub enum ExitTier {
     Reduce,
 }
 impl ExitTier {
-    /// Built-in reasons that require inventory to be reduced: loss/margin
-    /// limits, the end of the model session and a watchdog takeover. Every
-    /// other reason (model faults, stale inputs, private-stream or driver
-    /// faults, shutdown, unknown operator reasons) only cancels and stops new
-    /// risk; an operator flattens with `TripReduce`.
+    /// Built-in reasons that require inventory to be reduced: margin
+    /// coverage, a stop (the stop cancels every ordinary order and reduces
+    /// the inventory to zero with reduce-only orders before it exits) and a
+    /// watchdog takeover. Every other reason (model faults, stale inputs,
+    /// private-stream or driver faults, unknown operator reasons) only
+    /// cancels and stops new risk; an operator flattens with `TripReduce`.
     pub fn of(reason: &str) -> Self {
         match reason {
             MARGIN_COVERAGE_HALT
-            | "session_expired"
-            | "watchdog_takeover" => Self::Reduce,
+            | SHUTDOWN_HALT
+            | WATCHDOG_TAKEOVER_HALT => Self::Reduce,
             _ => Self::CancelOnly,
         }
     }
@@ -961,10 +962,6 @@ pub enum EventOf<C, M, D, R, F> {
         cancel_ttl_ns: u64,
         now_ns: u64,
     },
-    /// Advance a quiet committed clock past the terminal evaluation cutoff.
-    TerminalCutoffPassed {
-        now_ns: u64,
-    },
     DeadmanRequested {
         now_ns: u64,
     },
@@ -1041,7 +1038,6 @@ pub enum EventOf<C, M, D, R, F> {
         reason: String,
         note: String,
     },
-    CompleteSession,
     ExpireUnsent {
         now_ns: u64,
     },
@@ -2623,10 +2619,14 @@ impl State {
         self.check_horizon(now)?;
         Ok(())
     }
+    /// Operating is continuous (no authorized end): new risk needs only an
+    /// installed model inside its own economic domain at this cut. A model
+    /// past its domain pauses new risk until the next one is installed
+    /// (WAITING), it never stops the service.
     fn check_horizon(&self, now: u64) -> Result<()> {
-        let mandate = &self.config.mandate;
-        if mandate.expires_ns.is_none_or(|t| now >= t) {
-            return Err("risk mandate expired at its absolute T: no new risk".into());
+        let model = self.model.as_ref().ok_or("no installed model: no new risk")?;
+        if model.economic_valid_until(now).is_none() {
+            return Err("the installed model is past its economic domain: no new risk until the next".into());
         }
         Ok(())
     }
@@ -2827,26 +2827,6 @@ impl State {
         Ok(ExitLiability { slippage, fee })
     }
 
-    /// Price the currently selected protective reduction on the observed book.
-    /// The same exit policy supplies IOC limits, quantities, refusal/backoff and
-    /// outstanding-obligation gates. Receipt and future liquidity uncertainty
-    /// still belong to the conditional execution kernel.
-    pub fn terminal_disposal_depth(&self) -> Result<Option<TerminalDisposalDepth>> {
-        let Some((exit, plan)) = self.protective_exit_plan(self.clock_ns, 0)? else {
-            return Ok(None);
-        };
-        let Some(action) = plan.commands.iter().find_map(|command| {
-            matches!(command.action, Action::Reduce { .. }).then_some(&command.action)
-        }) else {
-            return if self.ledger.position == 0 { Ok(None) } else {
-                Err(format!("Unknown: terminal depth awaits {}",
-                    exit.residual_reason.as_deref().unwrap_or("an applicable reduction")))
-            };
-        };
-        self.terminal_reduction_depth_at(action, self.clock_ns)
-            .map(|(depth, _)| Some(depth))
-    }
-
     /// Price an admitted reduce-only request on its pre-attempt facts.
     /// This returns displayed depth at the request limit and signed fee terms.
     pub fn terminal_reduction_depth_at(
@@ -2999,8 +2979,8 @@ impl State {
             if !through.covers(&mark.through) {
                 return Err("Unknown: continuation inputs exceed the committed evidence watermark".into());
             }
-            if Some(funding_scope.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns {
-                return Err("Unknown: horizon Funding evidence values another disposal cutoff".into());
+            if funding_scope.disposal_cutoff_ns < end {
+                return Err("Unknown: horizon Funding evidence ends its disposal before the valuation end".into());
             }
             funding_scope.through.validate()?;
             if !through.covers(&funding_scope.through) || funding_scope.model_sha256 != model_sha
@@ -3674,9 +3654,6 @@ impl State {
         if model.market.instrument != self.config.contract.identity.instrument {
             return Err("model belongs to another instrument".into());
         }
-        if Some(model.expires_ns) != self.config.mandate.expires_ns {
-            return Err("model authorization end differs from the mandate's T".into());
-        }
         Ok(())
     }
     /// The one constructor of a Value release (final design §6.2): the
@@ -3747,9 +3724,9 @@ impl State {
             }
         }
         if let Some(funding) = &continuation.funding_evidence
-            && Some(funding.disposal_cutoff_ns) != self.config.mandate.disposal_cutoff_ns
+            && funding.disposal_cutoff_ns < funding.operating_end_ns
         {
-            return Err("Unknown: the release values a different authorized disposal cutoff".into());
+            return Err("Unknown: the release's disposal ends before its valuation end".into());
         }
         if snapshot.active_model_sha256() != model.sha256()?
             || snapshot.market_scope_sha256 != ControlSnapshot::market_scope(model)?
@@ -4378,7 +4355,7 @@ impl State {
     /// Learner applies that at maturity as censoring of this endpoint,
     /// never by moving it.
     pub fn label_endpoint_ns(&self, decision: &crate::control::select::Decision) -> u64 {
-        self.config.mandate.expires_ns.map_or(decision.review_ns, |end| decision.review_ns.min(end))
+        decision.review_ns
     }
     /// Identifiable order exposures at the exact decision cut, even when
     /// the background moment solver cannot produce a forecast.
@@ -4775,8 +4752,10 @@ impl State {
     pub fn valuation_end(&self, model: &Model, now: u64) -> Result<u64> {
         self.reconciled(now)?;
         self.current_inventory_funding(now)?;
-        let model_end = model.economic_valid_until(now).ok_or("Unknown: no current economic model horizon")?;
-        let end = model_end.min(self.config.mandate.expires_ns.ok_or("missing operating mandate end")?);
+        // T: the end of the model's own evidence-supported economic domain;
+        // the Funding calendar narrows it further where a settlement cannot
+        // be ordered (`funding_horizon_from_facts`). No operating date bounds it.
+        let end = model.economic_valid_until(now).ok_or("Unknown: no current economic model horizon")?;
         if end <= now { return Err("Unknown: no positive local evaluation horizon".into()); }
         Ok(end)
     }
@@ -4802,69 +4781,78 @@ impl State {
             .ok_or("complete Funding settlement history")?;
         let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(now_ns)
             .map_err(|reason| reason.strip_prefix("Unknown: ").unwrap_or(&reason).to_owned())?;
-        // The release's disposal solves through the authorized cutoff T_g:
-        // the calendar is valued through it.
-        let cutoff_ns = self.config.mandate.disposal_cutoff_ns
-            .filter(|&cutoff| cutoff >= operating_end_ns)
-            .ok_or("Unknown: no authorized disposal cutoff at or after the operating end")?;
-        // Regular cadence supplies the timetable through T_g. Unknown
-        // cadence is material only if a settlement can occur through T_g.
+        // Each release's internal disposal end is bounded by evidence: the
+        // calendar runs through every regular settlement with signed cash
+        // evidence and stops before the first without one (or after the
+        // last known window when the cadence is unverified), so T_g never
+        // crosses a settlement it cannot price. No authorized date bounds it.
         let cadence = history.following_regular_settlement_ms(forecast.next_funding_ms)
             .map(|following| following - forecast.next_funding_ms);
         let mut settlements = Vec::new();
         let mut disposal = Vec::new();
         let mut first_excluded = None;
-        let mut after_disposal = earliest_ns;
         let mut window = (earliest_ns, latest_ns);
-        for steps in 0u64.. {
-            if steps > 0 {
-                let cadence = cadence.ok_or("Unknown: Funding calendar is unverified through the disposal cutoff")?;
-                let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence).ok_or("Funding calendar overflow")?)
+        let mut previous_latest: Option<u64> = None;
+        let (cutoff_ns, after_disposal) = 'calendar: {
+            for steps in 0u64.. {
+                if steps > 0 {
+                    let Some(cadence) = cadence else {
+                        // The next settlement's time is unproven: the
+                        // disposal ends with the last known window.
+                        let last = previous_latest.ok_or("Funding calendar without a first settlement")?;
+                        break 'calendar (last, last.checked_add(1).ok_or("Funding calendar overflow")?);
+                    };
+                    let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence).ok_or("Funding calendar overflow")?)
+                        .ok_or("Funding calendar overflow")?;
+                    window = clock.exchange_clock_bounds_ns(target_ms)
+                        .filter(|&(earliest, _)| earliest > disposal.first().or(settlements.first())
+                            .map_or(0, |previous: &crate::control::snapshot::HorizonFundingSettlement| previous.latest_ns))
+                        .ok_or("following Funding settlement clock is unbounded or overlapping")?;
+                }
+                if window.0 > operating_end_ns && first_excluded.is_none() {
+                    first_excluded = Some(window.0);
+                }
+                if window.0 <= operating_end_ns && window.1 > operating_end_ns {
+                    return Err("Unknown: Funding settlement order at the valuation end is unresolved".into());
+                }
+                let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence.unwrap_or(0)).ok_or("Funding calendar overflow")?)
                     .ok_or("Funding calendar overflow")?;
-                window = clock.exchange_clock_bounds_ns(target_ms)
-                    .filter(|&(earliest, _)| earliest > disposal.first().or(settlements.first())
-                        .map_or(0, |previous: &crate::control::snapshot::HorizonFundingSettlement| previous.latest_ns))
-                    .ok_or("following Funding settlement clock is unbounded or overlapping")?;
+                let Some(prediction) = predictions.get(steps as usize).filter(|prediction| prediction.target_ms == target_ms
+                    && crate::control::model::is_sha256(&prediction.evidence_sha256))
+                else {
+                    // The first settlement without cash evidence: the
+                    // valuation ends strictly before it can occur.
+                    let cutoff = window.0.checked_sub(1).ok_or("Funding calendar underflow")?;
+                    break 'calendar (cutoff, window.0);
+                };
+                prediction.rate.validate()?;
+                prediction.cash.validate()?;
+                if !prediction.rate.contains(prediction.point_rate) {
+                    return Err("Funding point rate outside its prediction support".into());
+                }
+                // The next settlement's support also holds the venue's current
+                // forecast, which each use checks against it.
+                let rate = if steps == 0 { prediction.rate.hull(forecast.rate_interval()?) } else { prediction.rate };
+                let settlement = crate::control::snapshot::HorizonFundingSettlement {
+                    settlement_ms: target_ms,
+                    earliest_ns: window.0, latest_ns: window.1, rate,
+                    point_rate: prediction.point_rate,
+                    cash: prediction.cash.clone(),
+                    point_data_weight: prediction.point_data_weight,
+                    rate_evidence_sha256: prediction.evidence_sha256.clone(),
+                };
+                previous_latest = Some(window.1);
+                // Latest first.
+                if window.1 <= operating_end_ns {
+                    settlements.insert(0, settlement);
+                } else {
+                    disposal.insert(0, settlement);
+                }
             }
-            if window.0 > operating_end_ns && first_excluded.is_none() {
-                first_excluded = Some(window.0);
-            }
-            // A window ending after T_g is the first the release does not
-            // apply; it bounds what it can add at the terminal closeout.
-            if window.1 > cutoff_ns {
-                after_disposal = window.0;
-                break;
-            }
-            if window.0 <= operating_end_ns && window.1 > operating_end_ns {
-                return Err("Unknown: Funding settlement order at the authorized operating end is unresolved".into());
-            }
-            let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence.unwrap_or(0)).ok_or("Funding calendar overflow")?)
-                .ok_or("Funding calendar overflow")?;
-            let prediction = predictions.get(steps as usize).filter(|prediction| prediction.target_ms == target_ms
-                && crate::control::model::is_sha256(&prediction.evidence_sha256))
-                .ok_or("Unknown: Funding settlement through the disposal cutoff lacks signed cash evidence")?;
-            prediction.rate.validate()?;
-            prediction.cash.validate()?;
-            if !prediction.rate.contains(prediction.point_rate) {
-                return Err("Funding point rate outside its prediction support".into());
-            }
-            // The next settlement's support also holds the venue's current
-            // forecast, which each use checks against it.
-            let rate = if steps == 0 { prediction.rate.hull(forecast.rate_interval()?) } else { prediction.rate };
-            let settlement = crate::control::snapshot::HorizonFundingSettlement {
-                settlement_ms: target_ms,
-                earliest_ns: window.0, latest_ns: window.1, rate,
-                point_rate: prediction.point_rate,
-                cash: prediction.cash.clone(),
-                point_data_weight: prediction.point_data_weight,
-                rate_evidence_sha256: prediction.evidence_sha256.clone(),
-            };
-            // Latest first.
-            if window.1 <= operating_end_ns {
-                settlements.insert(0, settlement);
-            } else {
-                disposal.insert(0, settlement);
-            }
+            unreachable!("the Funding calendar ends at the first settlement without evidence")
+        };
+        if cutoff_ns < operating_end_ns {
+            return Err("Unknown: Funding evidence does not reach the valuation end".into());
         }
         let first_excluded = first_excluded.unwrap_or(after_disposal);
         if first_excluded <= operating_end_ns {
@@ -6198,14 +6186,12 @@ impl State {
             _ => false,
         }
     }
-    /// Exclusive send deadline for new risk under the fixed absolute T.
-    /// Protection requests retain their own authorization and deadlines.
+    /// Exclusive send deadline for new risk: the end of the installed
+    /// model's economic domain (the send's applicability, not an operating
+    /// end). Protection requests retain their own authorization and deadlines.
     pub fn risk_send_deadline_ns(&self) -> Result<u64> {
         let model = self.model.as_ref().ok_or("no installed model for new risk")?;
-        Ok(model.expires_ns.min(self.config.mandate.expires_ns.ok_or("missing new-risk authorization end")?))
-    }
-    fn session_expired(&self, now: u64) -> Result<bool> {
-        Ok(self.config.mandate.expires_ns.is_some_and(|end| now >= end))
+        Ok(model.expires_ns)
     }
     fn terminal_report_unsettled(&self, id: u64, report: &TerminalReport) -> bool {
         self.orders.get(&id).is_none_or(|managed| {
@@ -6363,27 +6349,21 @@ impl State {
         snapshot: &crate::recovery::Snapshot,
         report: &crate::recovery::Report,
     ) {
-        let mandate = &self.config.mandate;
-        let Some(end) = mandate.expires_ns else { return };
-        let opening = self.operating_opening.is_none();
-        if (opening && (mandate.operating_start_not_before_ns
-            .is_none_or(|start| snapshot.started_ns < start) || snapshot.completed_ns >= end))
-            || (!opening && (snapshot.started_ns < end
-                || (self.operating_ledger.closing.is_some()
-                    && (snapshot.position != 0 || self.operating_ledger.disposal_settlement.is_some()))))
+        // Continuous operation: a period opens at the first complete
+        // reconciliation of a run and closes at the first complete flat cut
+        // after the stop was latched (the stop cancels and reduces to zero).
+        // A run restarted after a closed period opens the next one. Reports
+        // between any two ledger cuts read the ledger, not these bounds.
+        let stopping = self.halted.contains(SHUTDOWN_HALT);
+        let reopening = self.operating_ledger.closing.is_some() && !stopping;
+        let opening = self.operating_opening.is_none() || reopening;
+        if (!opening && (!stopping || self.operating_ledger.closing.is_some() || snapshot.position != 0))
             || self.adapter_binding.is_none()
             || !snapshot.complete_orders
             || !snapshot.complete_fills
             || !snapshot.complete_cash
             || !report.issues.is_empty()
             || snapshot.position != self.ledger.position
-            // The closing cut waits for the disposal: before the disposal
-            // cutoff the period closes flat, so every exit fill, fee and
-            // Funding falls inside it. Only inventory still held at the
-            // cutoff is closed at the Official Mark (#408). The opening
-            // may carry a position.
-            || (!opening && snapshot.position != 0
-                && mandate.disposal_cutoff_ns.is_none_or(|cutoff| snapshot.started_ns < cutoff))
             || snapshot.orders.iter().any(|order| !order.terminal)
             || !self.execution_settled()
             || self.venue_sweep.open_algo_orders != Some(0)
@@ -6415,15 +6395,13 @@ impl State {
             wal_anchor: None,
         });
         if opening {
+            self.operating_ledger.closing = None;
             self.operating_ledger.start_observed_drawdown(cut_wealth);
             self.operating_opening = boundary;
         } else {
-            if snapshot.position == 0 && self.operating_ledger.disposal_settlement.is_none() {
-                self.operating_ledger.disposal_settlement = boundary.clone();
-            }
-            if self.operating_ledger.closing.is_none() {
-                self.operating_ledger.closing = boundary;
-            }
+            // The closing cut is flat: every exit fill, fee and Funding of
+            // the stop falls inside the period.
+            self.operating_ledger.closing = boundary;
         }
     }
 
@@ -6438,7 +6416,6 @@ impl State {
         for boundary in [
             &mut self.operating_opening,
             &mut self.operating_ledger.closing,
-            &mut self.operating_ledger.disposal_settlement,
         ].into_iter().flatten() {
             if boundary.venue.equity.is_some() || boundary.completed_ns != health.observed_ns
                 || boundary.reconciliation_sha256 != report.snapshot_hash
@@ -6479,7 +6456,6 @@ impl State {
         for boundary in [
             &mut self.operating_opening,
             &mut self.operating_ledger.closing,
-            &mut self.operating_ledger.disposal_settlement,
         ].into_iter().flatten().filter(|boundary| boundary.wal_anchor.is_none())
         {
             boundary.wal_anchor = Some(OperatingWalAnchor {
@@ -6638,11 +6614,6 @@ impl State {
             .filter(|r| r.as_str() != "reconciliation_required")
             .cloned()
             .collect();
-        if self.session_expired(now_ns)? {
-            if !self.session_settled() {
-                reasons.push("session_expired".into());
-            }
-        }
         let quote_only = reasons.is_empty();
         if reasons.is_empty() {
             return Ok(None);
@@ -8215,14 +8186,6 @@ impl State {
                 self.last_decision = None;
                 self.protective_cancel_ttl_ns = Some(*cancel_ttl_ns);
             }
-            Event::TerminalCutoffPassed { now_ns } => {
-                if self.config.mandate.disposal_cutoff_ns.is_none_or(|cutoff| {
-                    self.clock_ns > cutoff || *now_ns <= cutoff
-                }) {
-                    return Err("terminal cutoff timer must cross the authorized disposal cutoff".into());
-                }
-                self.clock(*now_ns)?;
-            }
             Event::DeadmanRequested { now_ns } => {
                 self.clock(*now_ns)?;
                 self.healthy(*now_ns)?;
@@ -8488,20 +8451,6 @@ impl State {
                 item.resolved_evidence = Some(reason);
                 self.remove_pending_command(*command_id);
                 self.activate_ready(*now_ns)?;
-            }
-            Event::CompleteSession => {
-                if !self.session_settled() {
-                    return Err("session has unresolved inventory, orders or commands".into());
-                }
-                self.healthy(self.clock_ns)?;
-                self.model = None;
-                self.model_install = None;
-                self.replacement_market = None;
-                self.model_cuts_verified = false;
-                self.market = None;
-                self.control = None;
-                self.control_cuts_verified = false;
-                self.last_decision = None;
             }
             Event::Attempt {
                 command_id,
@@ -12055,7 +12004,6 @@ pub enum Work {
         plan: Plan,
         expires_ns: u64,
     },
-    FinishSession,
     WaitUntil {
         at_ns: u64,
     },
@@ -12174,13 +12122,6 @@ impl Engine {
             return Ok(Work::RefreshHealth);
         }
         let health = self.state.health.as_ref().ok_or("account health unavailable")?;
-        if self.state.session_expired(now_ns)? {
-            return Ok(if self.state.session_settled() {
-                Work::FinishSession
-            } else {
-                idle(exit)
-            });
-        }
         // No send is automatically replayed. Attempted commands need a response
         // or an explicit timeout event, even when a scheduler is called twice.
         for (id, command) in self.state.pending_commands() {
