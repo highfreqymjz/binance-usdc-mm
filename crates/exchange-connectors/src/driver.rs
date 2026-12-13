@@ -740,14 +740,18 @@ impl Driver {
         evidence: Option<String>,
         status: Option<u16>,
         retry: Option<u64>,
+        counters: std::collections::BTreeMap<String, u64>,
     ) -> Result<()> {
-        if !engine.state().services.contains_key(&id) {
+        let interval = engine.state().services.get(&id).map(|record| record.attempt.accounting_time);
+        // Late throttles still bind the shared pool after service retirement.
+        if engine.state().services.contains_key(&id) {
+            engine.apply(mm_core::engine::Event::ServiceResult {
+                id,
+                evidence_hash: evidence,
+            })?;
+        } else if !matches!(status, Some(418 | 429)) {
             return Ok(());
-        } // retired old generation
-        engine.apply(mm_core::engine::Event::ServiceResult {
-            id,
-            evidence_hash: evidence,
-        })?;
+        }
         let Some(status) = status else {
             return Ok(());
         };
@@ -766,8 +770,22 @@ impl Driver {
                 retry_after_ms: retry.map(|r| r.saturating_mul(1000)),
                 ban: status == 418,
             })?;
-        } else if (200..300).contains(&status) {
-            crate::execution::settle_throttle(engine, now.saturating_sub(uncertainty))?;
+            engine.commit_pending()?;
+        } else if (200..300).contains(&status) && let Some(time) = interval {
+            crate::execution::settle_throttle(engine, time.lower_ms)?;
+        }
+        if let Some(time) = interval {
+            let upper_ms = now.saturating_add(uncertainty);
+            let used: std::collections::BTreeMap<_, _> = counters.into_iter().filter(|(name, _)|
+                engine.state().requests.budget.limits.get(name).is_some_and(|limit|
+                    Some(limit.window_ms) == crate::rest::counter_window_ms(name))).collect();
+            if !used.is_empty() && upper_ms >= time.lower_ms &&
+                upper_ms - time.lower_ms <= mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS {
+                engine.apply(Event::RequestObserved {
+                    time: TimeRange { lower_ms: time.lower_ms, upper_ms }, used,
+                    request: Some(format!("service/{id}")),
+                })?;
+            }
         }
         Ok(())
     }
@@ -1261,7 +1279,7 @@ impl Driver {
     }
     /// Read-only diagnostics for the same possible windows as admission.
     /// A reset estimate is a server timestamp, never a grant of credit.
-    pub(crate) fn request_waits(&self, state: &mm_core::engine::State) -> Result<Vec<serde_json::Value>> {
+    pub(crate) fn request_waits(&self, state: &mm_core::engine::State, message_wait_ms: Option<u64>) -> Result<Vec<serde_json::Value>> {
         let budget = &state.requests.budget;
         let policy = mm_core::input::AccountingTimePolicy {
             uncertainty_ms: crate::clock_check::uncertainty_ms(state),
@@ -1275,14 +1293,23 @@ impl Driver {
                 "until_server_ms": budget.blocked_until_ms, "remaining_ms": budget.blocked_until_ms - time.lower_ms}));
         }
         for (pool, limit) in &budget.limits {
+            if pool == "ws-message-local" && let Some(delay) = message_wait_ms {
+                if delay > 0 {
+                    waits.push(serde_json::json!({"pool": pool, "operation": "ws_message",
+                        "reason": "rolling message capacity", "remaining_ms": delay,
+                        "until_server_ms": time.lower_ms.saturating_add(delay)}));
+                }
+                continue;
+            }
             let windows = budget.usage.get(pool);
             for start in budget.window_starts(pool, time)? {
                 let usage = windows.and_then(|windows| windows.get(&start));
                 let used = usage.map(|usage| usage.upper_bound()).transpose()?;
                 let reserve = budget.protected.get(pool).copied().unwrap_or(0);
                 let blocked: Vec<_> = state.requests.command_costs.iter().filter_map(|(name, costs)| {
-                    let cost = *costs.get(pool)?;
+                    let cost = costs.get(pool).copied().unwrap_or(0);
                     let protected = if matches!(name.as_str(), "place" | "amend") { reserve } else { 0 };
+                    if cost == 0 && protected == 0 { return None; }
                     used.is_none_or(|n| n.saturating_add(cost).saturating_add(protected) > limit.capacity)
                         .then_some(name)
                 }).collect();
@@ -1301,8 +1328,11 @@ impl Driver {
                 let credit = token.map_or(0, |t| t.credit_units).saturating_add(
                     u128::from(time.lower_ms.saturating_sub(from)) * u128::from(rule.refill_tokens));
                 for (name, costs) in &state.requests.command_costs {
-                    let Some(cost) = costs.get(pool) else { continue };
-                    let needed = u128::from(*cost) * u128::from(rule.refill_period_ms);
+                    let protected = if matches!(name.as_str(), "place" | "amend") {
+                        budget.protected.get(pool).copied().unwrap_or(0)
+                    } else { 0 };
+                    let cost = costs.get(pool).copied().unwrap_or(0);
+                    let needed = u128::from(cost.saturating_add(protected)) * u128::from(rule.refill_period_ms);
                     if credit >= needed { continue; }
                     let refill = (needed - credit).div_ceil(u128::from(rule.refill_tokens));
                     let reset = from.max(time.lower_ms).saturating_add(u64::try_from(refill).unwrap_or(u64::MAX));
@@ -1316,8 +1346,23 @@ impl Driver {
     pub fn public_ready(&self) -> bool {
         self.bootstrap_proof.is_some()
     }
-    pub fn private_ready(&self) -> bool {
-        self.public_ready() && self.initial_clock_verified
+    /// Do not repeatedly create listen keys while the connection pool
+    /// is unknown. This is a hint only. Each write still needs its permit.
+    pub(crate) fn stream_ready(&self, state: &mm_core::engine::State, private: bool) -> bool {
+        if !self.public_ready() || (private && !self.initial_clock_verified) { return false; }
+        let budget = &state.requests.budget;
+        let Ok(wall) = crate::rest::system_wall_ms() else { return false };
+        let now = wall.saturating_sub(crate::clock_check::uncertainty_ms(state))
+            .max(budget.latest_server_lower_ms);
+        if now < budget.blocked_until_ms { return false; }
+        let operation = if private { "ws_connect" } else { "public_read" };
+        state.requests.command_costs.get(operation).is_some_and(|costs| costs.iter().all(|(key, cost)| {
+            let Some(limit) = budget.limits.get(key) else { return false };
+            let start = now / limit.window_ms * limit.window_ms;
+            budget.usage.get(key).and_then(|windows| windows.get(&start))
+                .and_then(|usage| usage.upper_bound().ok())
+                .is_some_and(|used| used.saturating_add(*cost) <= limit.capacity)
+        }))
     }
     pub fn quiescent(&self) -> bool {
         self.dispatch.is_none() && !self.protection.write_pending()

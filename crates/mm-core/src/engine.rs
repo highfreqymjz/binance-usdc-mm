@@ -7926,6 +7926,16 @@ impl State {
                 {
                     return Err("model installation does not match the recorded replacement market".into());
                 }
+                // A strictly newer fit may supersede the retired target only
+                // with a fresh reconstruction and a replayable trade bridge.
+                if let Some(expected) = &self.replacement_market
+                    && expected.changes_basis(&model.market)?
+                    && !(model.market.prehistory_cut.as_ref().is_some_and(|bound|
+                        bound.formed_from_ns <= *now_ns && bound.through.covers(&model.market.trained_through))
+                        && memory_cut.is_some_and(|cut| self.public_trade_bridge.covers(cut)))
+                {
+                    return Err("market memory reconstruction does not match the installation cut".into());
+                }
                 if memory_cut.is_some_and(|cut| cut > self.sequence) {
                     return Err("model installation cut is ahead of the Core state".into());
                 }

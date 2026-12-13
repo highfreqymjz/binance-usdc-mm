@@ -39,7 +39,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 31;
+const CANDIDATE_VERSION: u32 = 32;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -122,8 +122,7 @@ pub enum CandidateEvidence {
 pub struct WarmupEvidence {
     window_sha256: String,
     window_records: u64,
-    /// Receipt span of the fitted window (ns): the time the law's evidence
-    /// covers, which bounds how far ahead the model it builds applies.
+    /// Receipt span of the fitted window (ns), for training diagnostics.
     window_ns: u64,
     /// Records the memory bound evicted before this fit: the window covers
     /// only what it still held.
@@ -232,23 +231,6 @@ pub struct OnlineEvidence {
     seed_cut: CoreWatermark,
     updates: u64,
     exposure_seconds: f64,
-}
-
-impl MarketCandidate {
-    /// Fit coverage and prospective scoring can overlap. Use the longer
-    /// observed interval, never the sum of two overlapping windows.
-    pub fn support_ns(&self) -> u64 {
-        let fitted = match &self.evidence {
-            CandidateEvidence::Warmup(warmup) => warmup.window_ns,
-            CandidateEvidence::Online(online) => {
-                let seconds = online.exposure_seconds;
-                if seconds.is_finite() && seconds > 0.0 { (seconds * 1e9).min(u64::MAX as f64) as u64 } else { 0 }
-            }
-        };
-        self.prospective.as_ref().filter(|score| score.events > 0
-            && score.exposure_seconds.is_finite() && score.exposure_seconds > 0.0)
-            .map_or(fitted, |score| fitted.max((score.exposure_seconds * 1e9) as u64))
-    }
 }
 
 impl<'de> Deserialize<'de> for CandidateEvidence {
@@ -579,6 +561,9 @@ impl ProspectiveScore {
 #[serde(deny_unknown_fields)]
 struct Incumbent {
     candidate: MarketCandidate,
+    /// The last receipt used to select an untrained Poisson reduction.
+    reduction_receipt_ns: Option<u64>,
+    reduction_exposure_seconds: Option<f64>,
 }
 
 /// One operation a trainer adopted later must still apply, in WAL order:
@@ -1099,18 +1084,24 @@ impl PublicState {
                 let stats = &seed.score.filter.stats;
                 if seed.score.failure.is_some() || stats.unsupported_events > 0 ||
                     !stats.log_likelihood().is_finite() { return None; }
+                if seed.score.ordinal.is_none() || !stats.channels.iter().any(|channel| channel.events > 0)
+                    || !(stats.exposure_seconds.is_finite() && stats.exposure_seconds > 0.0) { return None; }
                 let observed = stats.time.filter(|time| time.is_finite() && *time >= 0.0)?;
                 let at = candidate.time_origin_ns.checked_add((observed * 1e9).round() as u64)?;
                 let exposure = seed.score.filter.completed_learning_exposure().unwrap_or(0.0);
-                let span = (candidate.support_ns() as f64 / 1e9).max(exposure);
+                // Only the ongoing predictor's completed exposure supports
+                // renewal. The training span cannot lengthen its forecast.
+                let span = stats.exposure_seconds.max(exposure);
                 let rate = stats.estimator.as_ref().map_or(0.0, |e| e.forgetting.rate);
                 let effective = if rate > 0.0 { -(-rate * span).exp_m1() / rate } else { span };
                 (at, effective)
             }
-            // The Poisson reduction has no online trainer. Its own
-            // retained public window supplies the last observed instant.
-            None => (self.runs.iter().filter_map(|run| run.events.back().map(|event| event.receive_ns)).max()?,
-                candidate.support_ns() as f64 / 1e9),
+            // A later account cut or an unscored replacement window
+            // cannot move the reduction's original selection receipt.
+            None => {
+                let incumbent = self.incumbent.as_ref()?;
+                (incumbent.reduction_receipt_ns?, incumbent.reduction_exposure_seconds?)
+            }
         };
         let end = at.min(now_ns).checked_add((span * 1e9) as u64)?;
         (end > now_ns).then_some(end)
@@ -1240,7 +1231,7 @@ impl PublicState {
         if let CandidateEvidence::Warmup(warmup) = &candidate.evidence {
             next.mark_bins = warmup.mark_bins.clone();
         }
-        next.incumbent = Some(Incumbent { candidate });
+        next.incumbent = Some(Incumbent { candidate, reduction_receipt_ns: None, reduction_exposure_seconds: None });
         next.trainer = Some((trainer, learned));
         // This state's gate refuses whatever the observing state's refused,
         // so its open run continues the window's.
@@ -1306,6 +1297,15 @@ impl PublicState {
             return Ok(false);
         };
         let cut = CoreWatermark { sequence: *sequence, chain_hash: mm_core::journal::hex(hash) };
+        if self.qualified && seed.score.filter.stats.unsupported_events != 0 {
+            // This cumulative score cannot recover by appending events.
+            // Start a new fit from subsequent covered public observations.
+            self.trainer = None;
+            self.incumbent = None;
+            self.qualified = false;
+            self.last_refusal = Some("qualified public law lost event support; refitting".into());
+            return Ok(true);
+        }
         if !self.qualified && seed.score.filter.stats.unsupported_events != 0 {
             let reason = format!("warmup law {} gave a later observation no likelihood", seed.candidate.parameters_sha256);
             return self.refute_trial(reason).map(|()| true);
@@ -1367,7 +1367,7 @@ impl PublicState {
             "published adaptive law {}: Wald distance {distance:e} from the law in force on {degrees} degrees of freedom",
             candidate.parameters_sha256,
         ));
-        self.incumbent = Some(Incumbent { candidate });
+        self.incumbent = Some(Incumbent { candidate, reduction_receipt_ns: None, reduction_exposure_seconds: None });
         self.parameter_publications += 1;
         Ok(true)
     }
@@ -1377,9 +1377,17 @@ impl PublicState {
     /// window held by then and seeds a new online estimator.
     fn refute_trial(&mut self, reason: String) -> Result<()> {
         let (seed, _) = self.trainer.take().ok_or("public trial without a trainer")?;
-        let reduced = poisson_reduction(&seed.candidate)?;
+        let mut reduced = poisson_reduction(&seed.candidate)?;
+        // Selection used the trial observations, not just the original fit.
+        let (sequence, hash) = self.position.ok_or("Poisson selection lacks a committed cut")?;
+        reduced.trained_through = CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) };
         self.last_decision = Some(format!("published Poisson reduction {} of the refuted warmup law", reduced.parameters_sha256));
-        self.incumbent = Some(Incumbent { candidate: reduced });
+        self.incumbent = Some(Incumbent {
+            candidate: reduced,
+            reduction_exposure_seconds: Some(seed.score.filter.stats.exposure_seconds)
+                .filter(|seconds| seconds.is_finite() && *seconds > 0.0),
+            reduction_receipt_ns: self.runs.back().and_then(|run| run.events.back()).map(|e| e.receive_ns),
+        });
         self.parameter_publications += 1;
         self.fits_refused += 1;
         self.last_refusal = Some(reason);

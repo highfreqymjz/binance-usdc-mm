@@ -48,6 +48,10 @@ pub fn prepare(
     // were charged to every possible window before dispatch. An earlier
     // WAL cut proves exclusivity for windows beginning after its entire
     // accounting range, even if the process slept through a reset.
+    if policy.readings.iter().any(|r| r.requested_ms == 0 || r.requested_ms > r.received_ms
+        || r.received_ms > time.upper_ms || r.counts.keys().any(|key| !scopes.contains(key))) {
+        return Err("invalid provisioning counter time or scope".into());
+    }
     let mut exclusive_since_ms = time.upper_ms.saturating_add(1);
     if budget.latest_server_lower_ms != 0 && budget.last_serial != 0 {
         exclusive_since_ms = exclusive_since_ms.min(budget.latest_server_lower_ms
@@ -66,18 +70,16 @@ pub fn prepare(
             // already include the GETs, handshake and session.status.
             let persisted = budget.usage.get(dimension).and_then(|windows| windows.get(&start));
             let mut observed = persisted.map(|usage| usage.observed);
-            if persisted.is_none() {
-                for reading in &policy.readings {
-                    let Some(&used) = reading.counts.get(dimension) else { continue };
-                    let uncertainty = crate::rest::BINANCE_RECV_WINDOW_MS;
-                    if reading.requested_ms <= reading.received_ms
-                        && reading.received_ms <= time.upper_ms
-                        && reading.requested_ms.saturating_sub(uncertainty) >= start
-                        && reading.received_ms.saturating_add(uncertainty) < start.saturating_add(limit.window_ms)
-                        && crate::rest::counter_window_ms(dimension) == Some(limit.window_ms)
-                    {
-                        observed = Some(observed.map_or(used, |prior| prior.max(used)));
-                    }
+            // Inclusive observations merge by maximum, including when
+            // a fresh provisioning response advances a WAL counter.
+            for reading in &policy.readings {
+                let Some(&used) = reading.counts.get(dimension) else { continue };
+                let uncertainty = crate::rest::BINANCE_RECV_WINDOW_MS;
+                if reading.requested_ms.saturating_sub(uncertainty) >= start
+                    && reading.received_ms.saturating_add(uncertainty) < start.saturating_add(limit.window_ms)
+                    && crate::rest::counter_window_ms(dimension) == Some(limit.window_ms)
+                {
+                    observed = Some(observed.map_or(used, |prior| prior.max(used)));
                 }
             }
             if let Some(used) = observed {

@@ -1594,8 +1594,11 @@ pub(crate) fn run_stoppable(
     let public_gate = Arc::new(AtomicBool::new(false));
     let private_gate = Arc::new(AtomicBool::new(false));
     let (budget_tx, budget_rx) = mpsc::sync_channel(broker_queue_capacity(&engine.state().requests)?);
+    // A full admission queue must never discard a throttle. Each permit
+    // produces at most one completion. Drain those before new admissions.
+    let (completed_tx, completed_rx) = mpsc::channel();
     let broker = crate::broker::Broker::new(
-        budget_tx,
+        budget_tx, completed_tx,
         Duration::from_millis(config.timeout_ms),
         &engine.state().requests,
     );
@@ -1994,7 +1997,7 @@ pub(crate) fn run_stoppable(
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
-                let Ok(message) = budget_rx.try_recv() else {
+                let Ok(message) = completed_rx.try_recv().or_else(|_| budget_rx.try_recv()) else {
                     break;
                 };
                 if let Some(driver) = &mut driver {
@@ -2004,16 +2007,16 @@ pub(crate) fn run_stoppable(
                             if let Err(sent) = reply.send(result)
                                 && let Ok(ticket) = sent.0
                             {
-                                driver.finish_stream(&mut engine, ticket.id, None, None, None)?;
+                                driver.finish_stream(&mut engine, ticket.id, None, None, None, Default::default())?;
                             }
                         }
                         crate::broker::Message::Complete {
                             id,
                             evidence,
                             status,
-                            retry_after,
+                            retry_after, counters,
                         } => {
-                            driver.finish_stream(&mut engine, id, evidence, status, retry_after)?
+                            driver.finish_stream(&mut engine, id, evidence, status, retry_after, counters)?
                         }
                     }
                 }
@@ -2041,7 +2044,7 @@ pub(crate) fn run_stoppable(
             // large share of the loop's CPU.
             if last_status.is_none_or(|at: Instant| at.elapsed() >= STATUS_INTERVAL) {
                 let runtime = crate::status_server::RuntimeStatus {
-                    request_waits: driver.as_ref().map(|driver| driver.request_waits(engine.state())
+                    request_waits: driver.as_ref().map(|driver| driver.request_waits(engine.state(), broker.message_wait_ms())
                         .unwrap_or_else(|reason| vec![serde_json::json!({"reason": reason})])).unwrap_or_default(),
                     ingress_records: records,
                     retained_wal_bytes: engine.retained_wal_bytes(),
@@ -2746,8 +2749,8 @@ pub(crate) fn run_stoppable(
                 driver.release_cancel(&mut engine, &session)?;
             }
             if let Some(driver) = &driver {
-                public_gate.store(driver.public_ready(), Ordering::Relaxed);
-                private_gate.store(driver.private_ready(), Ordering::Relaxed);
+                public_gate.store(driver.stream_ready(engine.state(), false), Ordering::Relaxed);
+                private_gate.store(driver.stream_ready(engine.state(), true), Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
             if let Some(driver) = &mut driver

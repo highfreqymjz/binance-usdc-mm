@@ -344,14 +344,11 @@ impl Keepalive {
                     }
                     let renewed = (|| -> Result<()> {
                         let ticket = crate::broker::permit(&broker, mm_core::service::Kind::ListenKey)?;
-                        let result = client.binance_listen_key(&credentials, Some(&key));
-                        let status = result
-                            .as_ref()
-                            .err()
-                            .and_then(|e| e.strip_prefix("listen-key HTTP "))
-                            .and_then(|e| e.split_whitespace().next())
-                            .and_then(|e| e.parse::<u16>().ok());
-                        crate::broker::finish(ticket, result.is_ok(), status, None);
+                        let result = client.binance_listen_key(&credentials, Some(&key), |status, retry, counters| {
+                            if let Some(permit) = ticket {
+                                permit.finish_counted(status == 200, Some(status), retry, counters);
+                            }
+                        });
                         result.map(|_| ())
                     })();
                     if let Err(reason) = renewed {
@@ -586,22 +583,15 @@ pub fn run_with_clock(
             let routes = if private {
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
-                let result = client
-                    .binance_listen_key(credentials.as_ref().ok_or("missing credentials")?, None);
-                let status = result
-                    .as_ref()
-                    .err()
-                    .and_then(|e| e.strip_prefix("listen-key HTTP "))
-                    .and_then(|e| e.split_whitespace().next())
-                    .and_then(|e| e.parse::<u16>().ok());
-                crate::broker::finish(ticket, result.is_ok(), status, None);
-                if let Some(status @ (418 | 429)) = status {
-                    failure = Some(network::ConnectError::Throttled {
-                        status,
-                        retry_after_seconds: None,
-                    });
-                }
-                let key = result?;
+                let key = client.binance_listen_key(credentials.as_ref().ok_or("missing credentials")?, None,
+                    |status, retry_after_seconds, counters| {
+                        if let Some(permit) = ticket {
+                            permit.finish_counted(status == 200, Some(status), retry_after_seconds, counters);
+                        }
+                        if matches!(status, 418 | 429) {
+                            failure = Some(network::ConnectError::Throttled { status, retry_after_seconds });
+                        }
+                    })?;
                 let route = venue.private_websocket_route(Some(&key))?;
                 listen_key = Some(key);
                 vec![route]
@@ -654,13 +644,11 @@ pub fn run_with_clock(
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
                 let result = snapshot(&client, symbol);
-                crate::broker::finish(
-                    ticket,
-                    result.as_ref().is_ok_and(|r| r.complete),
-                    result.as_ref().ok().map(|r| r.status),
-                    result.as_ref().ok().and_then(|r| r.retry_after_seconds),
-                );
                 let snapshot = result?;
+                if let Some(permit) = ticket {
+                    permit.finish_counted(snapshot.complete, Some(snapshot.status),
+                        snapshot.retry_after_seconds, snapshot.counters.clone());
+                }
                 if matches!(snapshot.status, 418 | 429) {
                     failure = Some(network::ConnectError::Throttled {
                         status: snapshot.status,
@@ -897,7 +885,7 @@ pub fn run_with_clock(
                 let ended_attempt = attempt;
                 if stable {
                     unstable = 0;
-                } else if !planned && !overloaded {
+                } else if !planned && !overloaded && !crate::driver::budget_refused(&reason) {
                     unstable = unstable.saturating_add(1);
                 }
                 // No reconnect count: every attempt is admitted through the

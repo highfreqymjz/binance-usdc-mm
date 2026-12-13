@@ -672,7 +672,7 @@ mod protocol_counterexamples {
         // The overload refusal of a new order (-1008, 503) likewise.
         let rest_throttle = receipt_of(binding, state, id, &rest_answer(503, serde_json::json!({ "code": -1008, "msg": "overload" })), "rest")?;
         let ws_throttle = ws_receipt(binding, state, id, Some(CommandEvent::Throttled {
-            epoch: 0, request_id: "0-1".into(), command_id: id, attempt: 1, receive_ns: 1, status: 503, code: -1008,
+            epoch: 0, request_id: "0-1".into(), command_id: id, attempt: 1, receive_ns: 1, status: 503, code: -1008, retry_after_seconds: None,
             rate_limits: Vec::new(), after_unknown: false,
         }))?;
         assert_eq!(booked(&rest_throttle), booked(&ws_throttle));

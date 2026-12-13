@@ -314,11 +314,6 @@ impl ClockCheck {
         .map_err(|e| e.to_string())?;
         engine.apply(Event::ServiceResponse { id, raw: raw.into() })?;
         engine.commit_pending()?;
-        if pending.retired {
-            return Ok(Some(Outcome::Failed(
-                "discarded clock response from an invalidated request".into(),
-            )));
-        }
         // Sample after dequeuing and durability: sampling before try_recv can
         // race a new arrival and falsely label its genuine receipt as future.
         let sampled = Instant::now();
@@ -364,8 +359,11 @@ impl ClockCheck {
         if engine.state().services.contains_key(&id) {
             engine.apply(Event::ServiceResult {
                 id,
-                evidence_hash: usable.then(|| crate::hash(&response.body)),
+                evidence_hash: (usable && !pending.retired).then(|| crate::hash(&response.body)),
             })?;
+        }
+        if pending.retired {
+            return Ok(Some(Outcome::Failed("discarded invalidated clock authority after accounting".into())));
         }
         if !usable {
             return self

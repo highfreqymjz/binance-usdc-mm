@@ -358,13 +358,15 @@ impl ReplacementMarket {
     }
 
     pub fn covers(&self, market: &MarketLaw) -> Result<bool> {
-        if !market.trained_through.covers(&self.trained_through)
-            || market.basis_sha256()? != self.basis_sha256
-        {
+        if !market.trained_through.covers(&self.trained_through) {
             return Ok(false);
         }
         Ok(market.trained_through.sequence > self.trained_through.sequence
             || market.trained_law_sha256()? == self.trained_law_sha256)
+    }
+
+    pub(crate) fn changes_basis(&self, market: &MarketLaw) -> Result<bool> {
+        Ok(market.basis_sha256()? != self.basis_sha256)
     }
 }
 
@@ -1822,6 +1824,8 @@ impl Model {
             && self.support == other.support
             && self.market.parameters_sha256 == other.market.parameters_sha256
             && self.market.shares_memory_basis(&other.market)
+            && self.market.conditional_exposure == other.market.conditional_exposure
+            && self.queue_filter_budget == other.queue_filter_budget
             && self.execution.same_execution_parameters(&other.execution)
     }
 

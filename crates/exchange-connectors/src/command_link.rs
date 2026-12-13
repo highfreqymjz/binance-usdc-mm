@@ -160,12 +160,14 @@ pub(crate) const UNKNOWN_PREFIX: &str = "ws-fapi outcome unknown";
 /// its `rateLimits` report (`counters_of`). Err: no answer the outcome
 /// rules can read (unknown, or the session revoked): the outcome is unknown.
 pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response> {
+    let mut retry_after_seconds = None;
     let (status, body, rate_limits) = match event {
         Some(CommandEvent::Accepted { result, rate_limits, .. }) => (200, result, rate_limits),
         Some(CommandEvent::Rejected { status, code, msg, rate_limits, .. }) => {
             (status, serde_json::json!({ "code": code, "msg": msg }), rate_limits)
         }
-        Some(CommandEvent::Throttled { status, code, rate_limits, .. }) => {
+        Some(CommandEvent::Throttled { status, code, rate_limits, retry_after_seconds: retry, .. }) => {
+            retry_after_seconds = retry;
             (status, serde_json::json!({ "code": code }), rate_limits)
         }
         Some(CommandEvent::Unknown { cause, .. }) => return Err(format!("{UNKNOWN_PREFIX}: {cause:?}")),
@@ -179,7 +181,7 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         complete: true,
         status,
         body: serde_json::to_vec(&body).map_err(|error| error.to_string())?,
-        retry_after_seconds: None,
+        retry_after_seconds,
         counters: counters_of(&rate_limits)?,
         derived: None,
     })

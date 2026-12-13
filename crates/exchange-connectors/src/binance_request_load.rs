@@ -857,7 +857,7 @@ pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<BTreeMap<
         interval: String,
         interval_num: u64,
         limit: u64,
-        count: u64,
+        count: Option<u64>,
     }
     let rows = Vec::<Row>::deserialize(rate_limits)
         .map_err(|e| format!("invalid WebSocket API rateLimits: {e}"))?;
@@ -871,7 +871,10 @@ pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<BTreeMap<
             return Err(format!("duplicate WebSocket API rate limit dimension {dimension}"));
         }
     }
-    Ok(windows)
+    // Capacity alone is not evidence of usage. Omit only unobserved
+    // counters after validating the complete set of dimensions.
+    Ok(windows.into_iter().filter_map(|(key, (limit, count))|
+        count.map(|used| (key, (limit, used)))).collect())
 }
 
 

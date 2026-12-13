@@ -9,9 +9,8 @@
 //! the one resource that was short (§7: CPU, steal, memory and backlog
 //! are counted apart):
 //!
-//! - `ingress_backlog`: the event thread ended its last turn with a record
-//!   still queued, or was behind for a share of the last observation
-//!   interval that leaves the unit too little time.
+//! - `ingress_backlog`: the event thread was behind for a share of the
+//!   interval that leaves too little time on shared CPU capacity.
 //! - `foreground_cpu`: the Trader's other threads occupy the cores the host
 //!   delivers.
 //! - `steal`: the hypervisor withheld CPU (`/proc/stat` steal: exhausted
@@ -172,10 +171,8 @@ static NEED_CPU_NS: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
 /// Units of each kind that were stopped before they completed.
 static STOPPED_UNITS: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
 /// The rate (millionths of a core, plus one) the last unit of the kind
-/// obtained when it was stopped for want of CPU, and that cause (index +
-/// 1); 0 once a unit of the kind has completed.
+/// obtained when it was stopped for want of CPU for diagnostics; 0 once a unit of the kind has completed.
 static STOPPED_RATE: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
-static STOPPED_CAUSE: Counters<KINDS> = [const { AtomicU64::new(0) }; KINDS];
 /// Times the learning thread stood still inside a unit for the event
 /// thread's backlog, and for how long.
 static PAUSES: AtomicU64 = AtomicU64::new(0);
@@ -370,7 +367,10 @@ fn rate_of(cpu: resource_pressure::Cpu, behind_ppm: u64) -> Rate {
     };
     let unquoted = cpu.cpus.saturating_mul(delivered).saturating_sub(demand).min(delivered);
     let spare = cpu.quota_ppm.map_or(unquoted, |quota| unquoted.min(quota.saturating_sub(consumed)));
-    let kept_up = 1_000_000u64.saturating_sub(behind_ppm.min(1_000_000));
+    // Backlog on the event core does not consume a separate idle core.
+    // Discount only the CPU share that actually contends with it.
+    let shared = 1_000_000u64.saturating_sub(spare);
+    let kept_up = 1_000_000u64.saturating_sub(behind_ppm.min(shared));
     let obtainable = u64::try_from(u128::from(spare) * u128::from(kept_up) / 1_000_000).unwrap_or(0);
     Rate { delivered, spare, unquoted, obtainable, cpu }
 }
@@ -385,9 +385,6 @@ fn rate_of(cpu: resource_pressure::Cpu, behind_ppm: u64) -> Rate {
 pub(crate) fn shortage(need: Option<Need>) -> Option<Shortage> {
     if let Some(cause) = resource_pressure::host_shortage() {
         return Some(cause);
-    }
-    if backlog_age_ns().is_some() {
-        return Some(Shortage::IngressBacklog);
     }
     rate_shortage(&background_rate()?, need)
 }
@@ -419,17 +416,6 @@ fn rate_shortage(rate: &Rate, need: Option<Need>) -> Option<Shortage> {
     };
     (!completes_at(rate.obtainable)).then(|| cause_of(&completes_at))
 }
-
-/// A unit of `kind` was stopped for want of CPU and none has completed
-/// since: another is worth starting only once the host delivers more than
-/// that one obtained. Its need is not known, only that the CPU it got
-/// before it was stopped was not enough.
-pub(crate) fn stopped_shortage(kind: Kind) -> Option<Shortage> {
-    let obtained = STOPPED_RATE[kind as usize].load(SeqCst).checked_sub(1)?;
-    let cause = Shortage::from_code(STOPPED_CAUSE[kind as usize].load(SeqCst))?;
-    (background_rate()?.obtainable <= obtained).then_some(cause)
-}
-
 
 /// Record that a unit of `kind` was not started for `cause`. Returns whether
 /// the cause is new in the kind's current episode.
@@ -476,7 +462,7 @@ fn slot() -> Option<MutexGuard<'static, ()>> {
 /// The slot for one rebuildable job, when nothing is short and no other job
 /// holds it. Never waits: the event thread takes routine checkpoints here.
 pub(crate) fn try_slot(kind: Kind, need: Option<Need>) -> Option<MutexGuard<'static, ()>> {
-    if let Some(cause) = shortage(need).or_else(|| stopped_shortage(kind)) {
+    if let Some(cause) = shortage(need) {
         note_deferred(kind, cause);
         return None;
     }
@@ -568,11 +554,10 @@ impl Unit {
             // What the host delivered to a unit stopped for want of CPU; a
             // stop for memory, staleness or the unit's own need says nothing
             // about the rate another attempt requires.
-            if let (Some(cause), Some(cpu_ns)) = (refused.filter(|cause| cause.is_cpu()), cpu_ns)
+            if let (Some(_), Some(cpu_ns)) = (refused.filter(|cause| cause.is_cpu()), cpu_ns)
                 && wall_ns != 0
             {
                 let obtained = u128::from(cpu_ns) * 1_000_000 / u128::from(wall_ns);
-                STOPPED_CAUSE[at].store(cause as u64 + 1, SeqCst);
                 STOPPED_RATE[at].store(u64::try_from(obtained).unwrap_or(1_000_000).saturating_add(1), SeqCst);
             }
         } else {
@@ -584,7 +569,6 @@ impl Unit {
                 NEED_CPU_NS[at].store(cpu_ns.max(1), SeqCst);
             }
             STOPPED_RATE[at].store(0, SeqCst);
-            STOPPED_CAUSE[at].store(0, SeqCst);
         }
         Measured { wall }
     }
@@ -858,8 +842,8 @@ mod tests {
         // Two cores without steal, the foreground occupying 1.8 of them.
         let busy = rate_of(cpu(2, 0, 1_800_000, 0, None), 0);
         assert_eq!(rate_shortage(&busy, Some(NEED)), Some(Shortage::ForegroundCpu));
-        // The event thread behind 80% of the interval on an idle host.
-        let behind = rate_of(cpu(2, 0, 0, 0, None), 800_000);
+        // The event thread behind 80% of the interval with 0.5 cores spare.
+        let behind = rate_of(cpu(2, 0, 1_500_000, 0, None), 800_000);
         assert_eq!(rate_shortage(&behind, Some(NEED)), Some(Shortage::IngressBacklog));
         // A need no core completes within its budget.
         let whole = rate_of(cpu(2, 0, 0, 0, None), 0);

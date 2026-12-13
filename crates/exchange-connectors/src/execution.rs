@@ -304,6 +304,7 @@ pub(crate) fn record_usage(
             retry_after_ms: throttle.retry_after_ms,
             ban: throttle.ban,
         })?;
+        engine.commit_pending()?;
     } else if (200..300).contains(&response.status) {
         settle_throttle(engine, time.lower_ms)?;
     }

@@ -398,7 +398,7 @@ fn quota_admits(cut: &ControlInputs<'_>, plan: &Plan) -> Result<bool> {
                 | (Action::Cancel { .. }, CommandOperation::Cancel)
                 | (Action::Amend { .. }, CommandOperation::Amend)
         )).count() as u64;
-        if count > cut.admitted(operation)? {
+        if count > 0 && count > cut.admitted(operation)? {
             return Ok(false);
         }
     }
