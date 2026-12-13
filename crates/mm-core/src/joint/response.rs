@@ -279,7 +279,8 @@ impl JointQuantityImpact {
         Interval::point(exact).add(unresolved)?.add(other)
     }
 
-    fn valid(&self) -> bool {
+    /// The first condition this class fails, by name.
+    fn failure(&self) -> Option<&'static str> {
         let ordinary_valid = match (self.ordinary_lower_lots, self.ordinary_upper_lots) {
             (None, upper) => upper.is_none(),
             (Some(lower), upper) => {
@@ -287,30 +288,30 @@ impl JointQuantityImpact {
                     && self.total_upper_lots.is_none_or(|total| upper.is_some_and(|upper| upper <= total))
             }
         };
-        self.total_lower_lots > 0
-            && self.total_upper_lots.is_none_or(|upper| upper >= self.total_lower_lots)
-            && ordinary_valid
-            && self.weight.is_finite() && self.weight > 0.0
-            && self.tilt.iter().all(|value| value.is_finite())
-            && self.excitation_strength > 0.0 && self.excitation_strength <= 1.0
-            && self.jump_weight == self.touch_weight
-            && self.touch_weight >= 0.0 && self.touch_weight <= self.weight
-            && self.touch_changed_weight >= 0.0 && self.touch_changed_weight <= self.touch_weight
-            && self.jump_ticks.is_finite()
-            && self.jump_ticks_squared.is_finite() && self.jump_ticks_squared >= 0.0
-            && self.unresolved_quantity_weight.is_none_or(|weight| weight.is_finite() && weight >= 0.0)
-            && (self.unresolved_quantity_weight.is_some() || self.quantity_weights.is_empty())
-            && self.quantity_weights.windows(2).all(|pair| pair[0].0 < pair[1].0)
-            && self.quantity_weights.iter().all(|&(lots, weight)| {
+        let checks: [(bool, &'static str); 18] = [
+            (self.total_lower_lots > 0, "total lower lots"),
+            (self.total_upper_lots.is_none_or(|upper| upper >= self.total_lower_lots), "total upper lots"),
+            (ordinary_valid, "ordinary lots"),
+            (self.weight.is_finite() && self.weight > 0.0, "weight"),
+            (self.tilt.iter().all(|value| value.is_finite()), "tilt"),
+            (self.excitation_strength > 0.0 && self.excitation_strength <= 1.0, "excitation strength"),
+            (self.jump_weight == self.touch_weight, "jump weight differs from touch weight"),
+            (self.touch_weight >= 0.0 && self.touch_weight <= self.weight, "touch weight above weight"),
+            (self.touch_changed_weight >= 0.0 && self.touch_changed_weight <= self.touch_weight, "touch changed weight above touch weight"),
+            (self.jump_ticks.is_finite() && self.jump_ticks_squared.is_finite() && self.jump_ticks_squared >= 0.0, "jump ticks"),
+            (self.unresolved_quantity_weight.is_none_or(|weight| weight.is_finite() && weight >= 0.0), "unresolved quantity weight"),
+            (self.unresolved_quantity_weight.is_some() || self.quantity_weights.is_empty(), "quantity weights without unresolved weight"),
+            (self.quantity_weights.windows(2).all(|pair| pair[0].0 < pair[1].0), "quantity weights out of order"),
+            (self.quantity_weights.iter().all(|&(lots, weight)| {
                 self.contains_total(lots) && weight.is_finite() && weight > 0.0
-            })
-            && self.unresolved_quantity_weight.is_none_or(|unresolved| {
+            }), "quantity weight entry"),
+            (self.unresolved_quantity_weight.is_none_or(|unresolved| {
                 let represented = self.quantity_weights.iter().map(|entry| entry.1).sum::<f64>() + unresolved;
                 represented.is_finite()
                     && represented <= self.weight * (1.0 + f64::EPSILON * (self.quantity_weights.len() + 2) as f64)
-            })
-            && self.aligned_marks.windows(2).all(|pair| pair[0].0 < pair[1].0)
-            && self.aligned_marks.iter().all(|(mark, weight)| {
+            }), "represented quantity weight above weight"),
+            (self.aligned_marks.windows(2).all(|pair| pair[0].0 < pair[1].0), "aligned marks out of order"),
+            (self.aligned_marks.iter().all(|(mark, weight)| {
                 *weight > 0.0 && weight.is_finite()
                     && mark.total_lots >= self.total_lower_lots
                     && self.total_upper_lots.is_none_or(|upper| mark.total_lots <= upper)
@@ -325,9 +326,12 @@ impl JointQuantityImpact {
                         }
                         _ => false,
                     }
-            })
-            && self.aligned_marks.iter().map(|(_, weight)| weight).sum::<f64>()
-                <= self.touch_weight * (1.0 + f64::EPSILON * (self.aligned_marks.len() + 2) as f64)
+            }), "aligned mark entry"),
+            (self.aligned_marks.iter().map(|(_, weight)| weight).sum::<f64>()
+                <= self.touch_weight * (1.0 + f64::EPSILON * (self.aligned_marks.len() + 2) as f64),
+                "aligned mark weight above touch weight"),
+        ];
+        checks.iter().find(|(holds, _)| !holds).map(|(_, what)| *what)
     }
 
 }
@@ -623,8 +627,8 @@ impl PriceResponse {
                 }) {
                     return fail(&format!("channel {channel} joint classes out of order"));
                 }
-                if classes.iter().any(|class| !class.valid()) {
-                    return fail(&format!("channel {channel} joint class"));
+                if let Some((class, what)) = classes.iter().find_map(|class| class.failure().map(|what| (class, what))) {
+                    return fail(&format!("channel {channel} joint class from {} lots: {what}", class.total_lower_lots));
                 }
                 if classes.windows(2)
                     .filter(|pair| pair[0].total_lower_lots == pair[1].total_lower_lots)
