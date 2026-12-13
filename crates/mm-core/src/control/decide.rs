@@ -398,7 +398,7 @@ fn quota_admits(cut: &ControlInputs<'_>, plan: &Plan) -> Result<bool> {
                 | (Action::Cancel { .. }, CommandOperation::Cancel)
                 | (Action::Amend { .. }, CommandOperation::Amend)
         )).count() as u64;
-        if count > cut.admitted(operation)? {
+        if count > 0 && count > cut.admitted(operation)? {
             return Ok(false);
         }
     }
@@ -774,6 +774,7 @@ pub(crate) struct Exposure {
     /// The visited plans' staged physical states, each plan's law with
     /// weight one.
     pub points: Vec<(ModelState, f64)>,
+    pub baseline: Vec<ModelState>,
     /// The hull of the visited branches' reconciled wealth: the wealth the
     /// release states its own row values at (None without any).
     pub wealth: Option<Interval>,
@@ -799,9 +800,10 @@ pub(crate) fn exposure(
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
     let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
+    let mut baseline = Vec::new();
     let mut wealth: Option<Interval> = None;
     let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, previous, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
-        let StagedPlan::Staged(_, staged) = plan else {
+        let StagedPlan::Staged(candidate, staged) = plan else {
             return Ok(false);
         };
         for stage in &staged {
@@ -816,6 +818,10 @@ pub(crate) fn exposure(
                     if let Some(held) = held {
                         wealth = Some(wealth.map_or(held, |hull| hull.hull(held)));
                     }
+                    if candidate.plan.commands.is_empty() {
+                        super::inventory::reserve_solver_items::<ModelState>(work, 1)?;
+                        baseline.push(state);
+                    }
                     if !points.contains_key(&state) {
                         super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
                     }
@@ -828,7 +834,7 @@ pub(crate) fn exposure(
     if points.is_empty() {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    Ok(Exposure { points: points.into_iter().collect(), wealth, ended })
+    Ok(Exposure { points: points.into_iter().collect(), baseline, wealth, ended })
 }
 
 /// The least advantage interval over the inventories of an unbooked

@@ -188,7 +188,7 @@ impl ConditionExposureStatistics {
         // stay that ended at that instant (the newest point, of the same
         // parameters): same-instant events differ from it only by the
         // excitation of the earlier ones at that instant (declared).
-        if after.clock_ns <= before.clock_ns
+        if self.complete && after.clock_ns == before.clock_ns
             && let Some(channel) = channel
             && after.model.as_deref().is_some_and(|model| self.parameters_sha256.as_deref() == Some(model.market.parameters_sha256.as_str()))
             && self.count_same_instant(channel)
@@ -217,7 +217,9 @@ impl ConditionExposureStatistics {
             return;
         }
         let parameters_sha256 = &model.market.parameters_sha256;
-        if self.parameters_sha256.as_deref() != Some(parameters_sha256) {
+        // A failed interval closes this sample. Start a new contiguous
+        // sample instead of mixing through a gap or poisoning the law forever.
+        if !self.complete || self.parameters_sha256.as_deref() != Some(parameters_sha256) {
             *self = Self { parameters_sha256: Some(parameters_sha256.clone()), complete: true, ..Self::default() };
         }
         let mut memory = market.memory.clone();
@@ -3057,6 +3059,9 @@ fn local_mark_risk(
             let numerical = state.market.as_ref().filter(|market| market.degraded.is_none())
                 .ok_or_else(|| -> String { "market coordinates unavailable".into() })
                 .and_then(|market| {
+                    if !state.model.as_ref().is_some_and(|installed| installed.market.shares_memory_basis(&model.market)) {
+                        return Err("candidate needs its own market memory".into());
+                    }
                     let mut memory = market.memory.clone();
                     memory.advance(&model.market.parameters, model.market.model_time(state.clock_ns)?)?;
                     response.numerical_check(&model.market.parameters, &memory.h)
@@ -3573,6 +3578,12 @@ impl LearnerState {
         self.previous
     }
 
+    pub(super) fn has_stays(&self, state: &State) -> bool {
+        let stats = &self.statistics.condition_exposure;
+        stats.complete && !stats.points.is_empty() && state.model.as_deref().is_some_and(|model|
+            stats.parameters_sha256.as_ref() == Some(&model.market.parameters_sha256))
+    }
+
     /// Inputs for the next model’s private execution laws (`ExecutionStatistics::law_inputs`).
     pub(super) fn execution_inputs(&self, state: &State) -> ExecutionInputs {
         let fee_schedule = mm_core::control::reward::MakerFee::new(
@@ -3986,9 +3997,10 @@ fn installed_law_in_force<'a>(state: &'a State, market: &MarketLaw) -> Option<&'
 pub(super) enum Awaits {
     /// No market law: neither a public incumbent nor an installed model.
     MarketLaw,
-    /// The control needs the Official-Mark conditional law, which has not
-    /// frozen; the model release itself stands.
-    OfficialMarkLaw,
+    /// The installed parameters still lack a complete observed interval.
+    MarketStays,
+    /// The public response requires new trade or Mark observations.
+    PriceResponse,
 }
 
 /// Work the background solver keeps between solves: the model it last
@@ -4055,9 +4067,11 @@ impl ControlSolver {
         config: &ConfigFile,
         current: &mut LearnerState,
         incumbent: Option<&super::public_learner::MarketCandidate>,
+        expires_ns: Option<u64>,
         official_mark: &super::public_learner::official_mark::Learning,
         public_service: mm_core::control::model::PublicServiceLaw,
         memory_continuity_interrupted: bool,
+        solve_started: std::time::Instant,
         status_path: &Path,
     ) -> Result<Option<Arc<Publication>>> {
         let mut model = self.model.take();
@@ -4105,22 +4119,22 @@ impl ControlSolver {
             }
         }
         let replay_state = current.position.as_ref().map(|(_, _, state)| state.as_ref());
+        if let Some(state) = replay_state
+            && last_publication.as_ref().is_some_and(|release| release.model.expires_ns <= state.clock_ns)
+        {
+            last_publication = None;
+            self.release_solve = None;
+        }
         let replacement = replay_state.and_then(|state| state.replacement_market.as_ref());
         let matches_replacement = |market: &MarketLaw| {
             replacement.is_none_or(|expected| expected.covers(market).unwrap_or(false))
         };
-        if model.as_ref().is_some_and(|(model, _)| !matches_replacement(&model.market)) {
+        if model.as_ref().is_some_and(|(model, _)| !matches_replacement(&model.market)
+            || replay_state.is_some_and(|state| state.clock_ns >= model.expires_ns)) {
             model = None;
             pending_memory_cut = None;
             execution_evaluated_cut = None;
         }
-        // T of a model built now: its build cut plus the time its public
-        // evidence covers (`MarketCandidate::evidence_span_ns`). A model
-        // never forecasts past what its evidence spans; no authorized date
-        // enters it.
-        let expires_ns = replay_state.zip(incumbent)
-            .map(|(state, candidate)| state.clock_ns.saturating_add(candidate.evidence_span_ns()))
-            .filter(|&end| replay_state.is_some_and(|state| end > state.clock_ns));
         if model.is_none()
             && let Some(state) = replay_state
             && state.model_cuts_verified()
@@ -4140,10 +4154,18 @@ impl ControlSolver {
         });
         let candidate = incumbent.filter(|candidate| {
             let Some(through) = exposure_through.clone() else { return false };
-            let exposure = current.statistics.condition_exposure.publication(
-                &candidate.parameters_sha256, through,
-            );
-            if replacement.is_some() && !matches_replacement(&market_law(candidate, candidate.imbalance_levels, exposure)) {
+            if let Some(state) = replay_state
+                && let Some(installed) = state.model.as_deref()
+                && state.model_cuts_verified() && state.model_fault.is_none() && state.model_unavailable.is_none()
+                && state.clock_ns < installed.expires_ns
+                && installed.market.parameters_sha256 != candidate.parameters_sha256
+            {
+                // Stay-time evidence is collected only for installed
+                // parameters. A new fit cannot inherit those observations.
+                return false;
+            }
+            if replacement.is_some() && !matches_replacement(&market_law(candidate, candidate.imbalance_levels,
+                current.statistics.condition_exposure.publication(&candidate.parameters_sha256, through))) {
                 return false;
             }
             let incumbent = model.as_ref().map(|(model, _)| &**model)
@@ -4184,13 +4206,14 @@ impl ControlSolver {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
                 m.market.parameters_sha256 != candidate.parameters_sha256
                     || m.market.time_origin_ns != candidate.time_origin_ns
-                    || m.market.trained_through.sequence != candidate.trained_through.sequence
-                    || m.market.trained_through.chain_sha256 != candidate.trained_through.chain_hash
-                    || m.market.qualification.as_ref().map(|proof| {
-                        (proof.scored_through.sequence, proof.scored_through.chain_sha256.as_str())
-                    }) != candidate.prospective.as_ref().map(|proof| {
-                        (proof.scored_through.sequence, proof.scored_through.chain_hash.as_str())
-                    })
+                    || m.market.features != MarketFeature::law(candidate.imbalance_levels).to_vec()
+                    || replay_state.is_some_and(|state| state.clock_ns >= m.expires_ns
+                        || (expires_ns.is_some_and(|end| end > m.expires_ns)
+                            && state.control.as_ref().map_or_else(
+                                || expires_ns.is_some_and(|end|
+                                    end.saturating_sub(m.expires_ns) >= m.expires_ns.saturating_sub(state.clock_ns)),
+                                |control| control.renewal_due(state.clock_ns))))
+                    || m.market.qualification.is_some() != candidate.prospective.is_some()
                     || current.position.as_ref().is_some_and(|(sequence, _, state)| {
                         if let Some(installed) = &state.model {
                             state.model_unavailable.is_none()
@@ -4207,11 +4230,11 @@ impl ControlSolver {
             });
             if needs_model {
                 let built = (|| -> Result<MarketLaw> {
-                    expires_ns.ok_or("public evidence spans no time past the build cut")?;
+                    expires_ns.ok_or("public estimator lacks current scored coverage")?;
                     let (seq, hash, state) = current.position.as_ref()
                         .ok_or("market candidate lacks a verified Core cut")?;
                     let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                    let exposure_through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
+                    let exposure_through = through.clone();
                     let mut market = market_law(candidate, candidate.imbalance_levels,
                         current.statistics.condition_exposure.publication(
                             &candidate.parameters_sha256, exposure_through,
@@ -4265,6 +4288,33 @@ impl ControlSolver {
                 Err(reason) => current.last_refusal = Some(format!("model: {reason}")),
             }
         }
+        let refreshed_public_fit = revised_market.is_some() && candidate.is_some();
+        // A newly installed parameter set necessarily started without
+        // stays. Promote its own first complete observations even when
+        // the public fit has not changed, then refresh at renewal.
+        if revised_market.is_none()
+            && let Some((held, held_sha)) = &model
+            && let Some(state) = replay_state
+            && state.clock_ns < held.expires_ns
+            && let Some(through) = exposure_through
+        {
+            let stats = &current.statistics.condition_exposure;
+            let prior = &held.market.conditional_exposure;
+            let due = state.control.as_ref().is_some_and(|control|
+                control.renewal_due(state.clock_ns)
+                    && control.active_model_sha256() == held_sha.as_str());
+            if stats.complete && !stats.points.is_empty()
+                && stats.parameters_sha256.as_ref() == Some(&held.market.parameters_sha256)
+                && (prior.points.is_empty() || !prior.complete || due
+                    || (state.control.is_none() && stats.covered_seconds >= 2.0 * prior.covered_seconds))
+                && through.sequence > prior.through.sequence
+            {
+                let mut market = held.market.clone();
+                market.conditional_exposure = stats.publication(&market.parameters_sha256, through);
+                market.conditional_exposure.fit_partition(&market.parameters)?;
+                revised_market = Some(market);
+            }
+        }
         let previous_model = model.as_ref().map(|(model, _)| model);
         let market = revised_market.as_ref().or_else(|| previous_model.map(|model| &model.market));
         // The installed execution law this pass keeps, and what the
@@ -4284,7 +4334,11 @@ impl ControlSolver {
             Some((installed.clone(), current.execution.missing_from(installed, true)?))
         });
         if let Some(market) = market
-            && let Some(expires_ns) = expires_ns
+            && let Some(expires_ns) = if refreshed_public_fit {
+                expires_ns
+            } else {
+                previous_model.map(|model| model.expires_ns)
+            }
             && let Some((seq, hash, state)) = &current.position
             && (revised_market.is_some() || execution_evaluated_cut != Some((*seq, *hash)))
         {
@@ -4312,7 +4366,7 @@ impl ControlSolver {
                     let mut work = mm_core::control::inventory::ResourceLimitedWork::new(
                         usize::MAX,
                         super::resource_pressure::check_solver_memory,
-                        std::time::Instant::now(),
+                        solve_started,
                         mm_core::control::inventory::ResourceLimitedWork::budget(state.clock_ns, expires_ns),
                     )?;
                     let unscored = current.execution.select_command_phases(&mut law, installed_law, &mut work);
@@ -4368,7 +4422,7 @@ impl ControlSolver {
                             // The budget is kept until the measurements since
                             // its publication refute it (`queue_filter_budget`):
                             // only a refuted or first budget rebuilds.
-                            previous.queue_filter_budget == queue_filter_budget &&
+                            previous.expires_ns > state.clock_ns && previous.queue_filter_budget == queue_filter_budget &&
                             // Publish the observation watermark even when the
                             // new observations leave the mean rate unchanged.
                             previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
@@ -4441,9 +4495,11 @@ impl ControlSolver {
                 };
                 let sha = control.active_model_sha256();
                 (sha != candidate_sha.as_str()
+                    && model.expires_ns > state.clock_ns
                     && model.sha256().is_ok_and(|model_sha| model_sha == sha)
                     && model.market.shares_memory_basis(&candidate.market))
-                    .then(|| (model, sha.to_owned(), control.renewal_due(state.clock_ns)))
+                    .then(|| (model, sha.to_owned(), control.renewal_due(state.clock_ns)
+                        && model.market.parameters_sha256 != candidate.market.parameters_sha256))
             });
             // `encoded`: the candidate comes with its journal encoding; the
             // model in force is the one already published or installed.
@@ -4455,7 +4511,6 @@ impl ControlSolver {
             let mut snapshot = last_snapshot.cloned();
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
-            let solve_started = std::time::Instant::now();
             // The continuation, its model and the release all stand at the
             // snapshot's cut: the event thread hands over confirmed cuts only.
             let solve_cut = current.position.clone();
@@ -4477,15 +4532,16 @@ impl ControlSolver {
             // no continuation, no reference rows (K5: the reference is
             // updated on its actual dependencies, not at every cut).
             let serving = authorization.is_some()
-                && solve_cut.as_ref().is_none_or(|(_, _, state)| state.reconciled_economic_wealth().is_err())
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
                     let now_ns = state.clock_ns;
-                    reference.active_model_sha256() == sha.as_str()
+                    state.reconciled_economic_wealth().is_ok()
+                        && reference.active_model_sha256() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
                         && !reference.renewal_due(now_ns)
                         && reference.covers(now_ns)
                         && state.check_control_applicability(reference, now_ns).is_ok()
                 });
+            if serving { current.last_refusal = None; }
             // The release in force, offered for reuse (§6.2): its table, the
             // solve this Learner kept for it, and the model it was solved for.
             let incumbent_model = last_snapshot.and_then(|control| match (previous, published_snapshot) {
@@ -4497,7 +4553,14 @@ impl ControlSolver {
                 let (key, solve) = self.release_solve.as_ref()?;
                 (control.sha256().ok()? == *key).then_some(mm_core::engine::IncumbentRelease { model, solve, table })
             });
-            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            // A cold basis has no calibrated stays yet. Publish the model
+            // immediately so Trader can collect them before solving a table.
+            let exposure = &m.market.conditional_exposure;
+            let needs_stays = !exposure.complete || exposure.points.is_empty();
+            if !serving && needs_stays {
+                current.last_refusal = Some("Unknown: awaiting covered market stays for installed parameters".into());
+            }
+            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving && !needs_stays).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
                 let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions);
@@ -4676,6 +4739,14 @@ impl ControlSolver {
                 last_publication = Some(Arc::new(publication));
             }
         }
+        if let Some((_, _, state)) = current.position.as_ref() {
+            let age = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            if last_publication.as_ref().is_some_and(|p| state.clock_ns.saturating_add(age) >= p.model.expires_ns) {
+                last_publication = None;
+                self.release_solve = None;
+                current.last_refusal.get_or_insert_with(|| "Unknown: model expired while queued or solving".into());
+            }
+        }
         let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
             state.calibration_index_budget_bytes() as usize
         });
@@ -4731,8 +4802,12 @@ impl ControlSolver {
         self.last_publication = last_publication.clone();
         self.awaits = if self.model.is_none() && incumbent.is_none() {
             Some(Awaits::MarketLaw)
-        } else if config.core.mandate.operating.is_some() && official_mark.frozen_sha256().is_none() {
-            Some(Awaits::OfficialMarkLaw)
+        } else if self.model.as_ref().is_some_and(|(m, _)| !m.market.conditional_exposure.complete
+            || m.market.conditional_exposure.points.is_empty()) {
+            Some(Awaits::MarketStays)
+        } else if current.last_refusal.as_deref().is_some_and(|reason|
+            reason.starts_with("Unknown: conditional price response:")) {
+            Some(Awaits::PriceResponse)
         } else {
             None
         };

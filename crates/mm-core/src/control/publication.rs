@@ -91,6 +91,7 @@ pub(crate) struct ReleaseInputs<'a> {
     /// The decision exposure: the post-submission states of the decisions
     /// this release serves, with their weights.
     pub exposure: &'a [(ModelState, f64)],
+    pub baseline: &'a [ModelState],
     /// The hull of the exposure's reconciled wealth (`decide::Exposure::wealth`).
     pub wealth: Interval,
     /// The resource that ended the exposure's enumeration before every
@@ -1990,15 +1991,9 @@ impl ErrorBudget {
 /// part that depends on H is recomputed per candidate: the switch at H,
 /// the continuation from H, and the moment propagation over [now, H).
 ///
-/// Selection is by the resolution of action differences, not by the level
-/// of the value: a decision's ε (`value::action_difference_error`) is
-/// ‖w_a − w_0‖₁·E/2 + other, with E the node span error plus the piece's
-/// reward enclosure, common to every row read. The release keeps the H with
-/// the smallest E over the start node, all exposure rows available; on a
-/// tie the longer H is kept. It halves H while the work left covers the
-/// measured cost of one more candidate (the shared rows excluded), and
-/// stops at the first candidate that is not certified, does not fit, or
-/// does not resolve better.
+/// Start inside the applicability window. Prefer covered exposure mass,
+/// then smaller error, then longer service. Never turn an unknown row into
+/// a value. All attempts share one work counter and one deadline.
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
     let budget = ErrorBudget::targets(inputs.budget);
     budget.validate()?;
@@ -2014,53 +2009,77 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // utility at its own wealth.
     reference_wealth(inputs)?;
     let shared = SharedOrdinary::build(inputs, work)?;
-    let start = work.remaining();
-    let mut best = shared.finish(inputs, inputs.bridge_ns, budget, work)?;
-    let Some(mut best_error) = exposure_resolution(&best) else { return Ok(best) };
-    let mut spent = start.saturating_sub(work.remaining());
-    let mut horizon = inputs.bridge_ns - inputs.now_ns;
+    let limit = inputs.bridge_ns - inputs.now_ns;
+    // Keep the time already spent on the cut inside H. A shorter
+    // horizon would expire before the shared rows even reach the solver.
+    let spent_ns = u64::try_from(work.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    if spent_ns >= limit { return Err("Unknown: applicability elapsed building ordinary rows".into()); }
+    let mut horizon = spent_ns + (limit - spent_ns).div_ceil(2);
+    let mut best = None;
+    let mut score = (0.0, f64::INFINITY, 0);
+    let mut refusal = None;
     loop {
-        horizon /= 2;
-        if horizon == 0 || work.remaining() <= spent
-            || work.time_left().is_some_and(|left| left.is_zero())
-        {
-            break;
-        }
-        let start = work.remaining();
+        let before = work.remaining();
+        let remaining = work.time_left();
         let refused = work.refusals();
-        let candidate = match shared.finish(inputs, inputs.now_ns + horizon, budget, work) {
-            Ok(candidate) => candidate,
+        match shared.finish(inputs, inputs.now_ns + horizon, budget, work) {
+            Ok(candidate) => {
+                let (mass, error, complete) = exposure_resolution(&candidate, inputs.baseline);
+                if mass > 0.0 && error.is_finite() &&
+                    (mass > score.0 || (mass == score.0 && (error < score.1 ||
+                        (error == score.1 && horizon > score.2))))
+                {
+                    score = (mass, error, horizon);
+                    best = Some(candidate);
+                }
+                if complete && best.is_some() { break; }
+            }
             Err(reason) if reason.starts_with("Unknown:") || work.refused_since(refused) => {
                 if work.refused_since(refused) { work.recovered(); }
-                break;
+                refusal = Some(reason);
             }
             Err(reason) => return Err(reason),
-        };
-        spent = start.saturating_sub(work.remaining());
-        match exposure_resolution(&candidate) {
-            Some(error) if error < best_error => {
-                best = candidate;
-                best_error = error;
-            }
-            _ => break,
         }
+        let elapsed = work.elapsed().as_nanos();
+        if u128::from(horizon) <= elapsed + 1 { break; }
+        horizon = elapsed as u64 + (horizon - elapsed as u64) / 2;
+        let spent = before.saturating_sub(work.remaining());
+        if horizon == 0 || work.remaining() == 0 || work.time_left().is_some_and(|left| {
+            left.is_zero() || u128::from(horizon) <= elapsed ||
+                best.is_some() && remaining.is_some_and(|prior| {
+                    let estimate = prior.saturating_sub(left);
+                    left <= estimate || u128::from(score.2) <= elapsed + estimate.as_nanos()
+                })
+        }) || best.is_some() && work.remaining() <= spent { break; }
     }
-    Ok(best)
+    if best.is_some() && work.elapsed().as_nanos() >= u128::from(score.2) {
+        return Err("Unknown: selected release expired during propagation".into());
+    }
+    best.ok_or_else(|| refusal.unwrap_or_else(||
+        "Unknown: release lacks a certified baseline at its start".into()))
 }
 
-/// The value error E every decision at the release's start reads (node span
-/// error plus the piece's reward enclosure), when every exposure row is
-/// available there; None otherwise.
-fn exposure_resolution(value: &PublishedValue) -> Option<f64> {
-    let piece = value.pieces.last()?;
-    let node = piece.values.nodes.last()?;
+fn exposure_resolution(value: &PublishedValue, baseline: &[ModelState]) -> (f64, f64, bool) {
+    let Some(piece) = value.pieces.last() else { return (0.0, f64::INFINITY, false) };
+    let Some(node) = piece.values.nodes.last() else { return (0.0, f64::INFINITY, false) };
+    let available = |row| piece.values.available.get(row) == Some(&true)
+        && node.values.get(row).is_some_and(|v: &f64| v.is_finite());
+    if baseline.is_empty() || !baseline.iter().all(|state|
+        value.representatives.index(state).is_some_and(available))
+    {
+        return (0.0, f64::INFINITY, false);
+    }
+    let mut covered = 0.0;
+    let mut complete = true;
     for (row, representative) in value.representatives.nodes.iter().enumerate() {
         if representative.exposure <= 0.0 { continue; }
-        if !*piece.values.available.get(row)? { return None; }
-        if !node.values.get(row)?.is_finite() { return None; }
+        if available(row) {
+            covered += representative.exposure;
+        } else {
+            complete = false;
+        }
     }
-    let error = node.span_error + piece.enclosure;
-    error.is_finite().then_some(error)
+    (covered, node.span_error + piece.enclosure, complete)
 }
 
 /// The ordinary generator shared by every candidate H: the representation

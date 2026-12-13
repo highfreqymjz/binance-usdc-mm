@@ -888,6 +888,19 @@ impl Lifecycle {
                     }
                     return Ok(());
                 }
+                // A different observation basis requires a new epoch.
+                // Keep a serving release and let its existing memory collect
+                // the first response samples before another cold switch.
+                if engine.state().model_cuts_verified()
+                    && engine.state().model_unavailable.is_none()
+                    && engine.state().model_fault.is_none()
+                    && now_ns < installed.expires_ns
+                    && (engine.state().applicable_installed_control(now_ns).is_ok()
+                        || snapshot.is_none() && engine.state().control.is_none())
+                {
+                    self.status.refusal = Some("retaining live market memory until renewal".into());
+                    return Ok(());
+                }
                 if engine.state().check_model_retirement(now_ns).is_ok()
                     && engine.state().active_orders().len() == 0
                     && engine.state().pending_commands().count() == 0

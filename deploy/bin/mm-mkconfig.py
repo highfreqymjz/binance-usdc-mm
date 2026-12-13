@@ -69,7 +69,7 @@ WS_WEIGHT_PREFIX = "ws-fapi-used-weight-"
 UNIT_MS = {"SECOND": ("s", 1_000), "MINUTE": ("m", 60_000), "HOUR": ("h", 3_600_000), "DAY": ("d", 86_400_000)}
 
 
-def read_ws_limits(binary, venue, symbol, directory):
+def read_ws_limits(binary, venue, symbol, directory, readings):
     """The WebSocket API's own request-weight windows, read at deployment as
     exchangeInfo gives the REST ones: the rateLimits of one unsigned
     session.status on the command endpoint (the runtime calibrates them on
@@ -100,12 +100,23 @@ def read_ws_limits(binary, venue, symbol, directory):
         raise Refused("the WebSocket API answer carries no REQUEST_WEIGHT limit")
     print("mm-mkconfig: WebSocket API request-weight windows %s (this read spent weight %r)"
           % (json.dumps(windows, sort_keys=True), evidence.get("weight_spent")), file=sys.stderr)
+    readings.append({"requested_ms": evidence["requested_at_ms"], "received_ms": evidence["received_at_ms"],
+                     "counts": evidence["counters"]})
     return windows
 
 
-def read_instruments(binary, venue, symbol, directory):
+def read_instruments(binary, venue, symbol, directory, readings):
     evidence = read_evidence(binary, venue, symbol, directory, "instruments", "/fapi/v1/exchangeInfo")
+    remember_rest(readings, evidence)
     return evidence["payload"], evidence["source"]["body_sha256"]
+
+
+def remember_rest(readings, evidence):
+    # A header is inclusive of this request. A later REST read without
+    # that header invalidates the previous total for that weight pool.
+    source = evidence["source"]
+    readings[:] = [{"requested_ms": source["requested_at_ms"], "received_ms": source["received_at_ms"],
+                    "counts": evidence["counters"]}]
 
 
 def decimals_of(value, what):
@@ -364,10 +375,12 @@ def initialize_public_learning(config, rules, origin):
     config["public_learning"] = {"time_origin_ns": origin}
 
 
-def public_request_policy(limits):
+def public_request_policy(limits, readings):
     # The venue clock uncertainty is calibrated at runtime from each
     # measured round trip (clock_check::calibrate), never configured.
-    return {"bootstrap": {"exclusive_scopes": sorted(limits)}}
+    for reading in readings:
+        reading["counts"] = {k: v for k, v in reading["counts"].items() if k in limits}
+    return {"bootstrap": {"exclusive_scopes": sorted(limits), "readings": readings}}
 
 
 def publish_config(directory, config, binary, venue, symbol):
@@ -431,7 +444,7 @@ def derived_policy(args, rules, directory):
     }
 
 
-def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity):
+def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity, readings):
     if policy["command_key"] == "hmac":
         print("mm-mkconfig: review: command_key hmac: an already authorized Ed25519 API key of this "
               "account is preferred (--command-key ed25519, session.logon). No key is created or changed.",
@@ -448,10 +461,15 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
         raise Refused("Live account inception must be an explicit earlier exchange time in milliseconds")
 
     read = (args.bin, args.venue, args.symbol, directory)
-    account = read_evidence(*read, "account-config", "/fapi/v1/accountConfig", True, symbol_scoped=False)["payload"]
+    def observed_read(*args, **kwargs):
+        evidence = read_evidence(*read, *args, **kwargs)
+        remember_rest(readings, evidence)
+        return evidence
+
+    account = observed_read("account-config", "/fapi/v1/accountConfig", True, symbol_scoped=False)["payload"]
     if account.get("canTrade") is not True or account.get("multiAssetsMargin") is not False or account.get("dualSidePosition") is not False:
         raise Refused("Live requires a trade-enabled single-asset one-way account")
-    rows = read_evidence(*read, "symbol-config", "/fapi/v1/symbolConfig", True)["payload"]
+    rows = observed_read("symbol-config", "/fapi/v1/symbolConfig", True)["payload"]
     observed = one(rows, args.symbol, "symbol")
     auto_add = observed.get("isAutoAddMargin")
     if observed.get("marginType") != "ISOLATED" or not (auto_add is False or auto_add == "false"):
@@ -462,8 +480,8 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                        "position_mode": "one_way", "auto_add_margin": False}
     if observed_policy != policy["account_policy"]:
         raise Refused("actual account settings differ from the authorized leverage or margin policy")
-    commission = read_evidence(*read, "commission", "/fapi/v1/commissionRate", True)
-    tiers = read_evidence(*read, "leverage-bracket", "/fapi/v1/leverageBracket", True,
+    commission = observed_read("commission", "/fapi/v1/commissionRate", True)
+    tiers = observed_read("leverage-bracket", "/fapi/v1/leverageBracket", True,
                           ("--money-decimals", str(money)))["normalized"]
     if tiers.get("money_decimals") != money or not tiers.get("maintenance"):
         raise Refused("missing account maintenance brackets in the authorized settlement scale")
@@ -534,11 +552,12 @@ def prepare_live(args, directory):
         raise Refused("Live initialization requires a fresh Trader directory")
     if os.path.realpath(directory) != directory:
         raise Refused("Live Trader directory must be unaliased")
-    body, digest = read_instruments(args.bin, args.venue, args.symbol, directory)
+    readings = []
+    body, digest = read_instruments(args.bin, args.venue, args.symbol, directory, readings)
     rules, multiplier, limits, band, market = binance(body, args.symbol)
     check_rules(rules)
     policy = derived_policy(args, rules, directory)
-    config = live_initial_config(policy, args, rules, multiplier, band, market, directory, market_identity(body, args.symbol))
+    config = live_initial_config(policy, args, rules, multiplier, band, market, directory, market_identity(body, args.symbol), readings)
     symbol = one(body["symbols"], args.symbol, "symbol")
     raw_fee = symbol.get("liquidationFee")
     binance_decimal(raw_fee, "liquidationFee")
@@ -546,9 +565,9 @@ def prepare_live(args, directory):
     if not 0 <= fee <= 10**18:
         raise Refused("invalid liquidationFee")
     config["core"]["contract"]["liquidation_fee_18"] = fee
-    limits.update(read_ws_limits(args.bin, args.venue, args.symbol, directory))
+    limits.update(read_ws_limits(args.bin, args.venue, args.symbol, directory, readings))
     rebuild_request_limits(config["core"]["requests"], limits)
-    config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"]))
+    config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"], readings))
     origin = time.time_ns()
     initialize_public_learning(config, rules, origin)
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),

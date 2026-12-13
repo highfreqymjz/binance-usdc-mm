@@ -1773,52 +1773,40 @@ impl Learning {
         Ok(statistics)
     }
 
-    /// The Official Mark coverage of a committed valuation cut: the frozen
-    /// QR law, the continuous Mark source and the cut's own Mark agree. The
-    /// identity binds the evidence; no Mark variation is estimated from it
-    /// (the operating risk is R_X on the BBO, final design §2).
+    /// Price response and Mark receipt statistics are evaluated separately.
+    /// The diagnostic QR regression may still be fitting a different basis.
     pub(in crate::model_lifecycle) fn coverage_at_cut(
         &self, state: &State, market: &MarketLaw, through: &mm_core::control::model::Watermark,
     ) -> Result<String> {
-    let estimates = self;
-    let cut = estimates.through.as_ref().ok_or("Official Mark has no committed QR evidence")?;
-    let scored = mm_core::control::model::Watermark { sequence: cut.sequence, chain_sha256: cut.chain_hash.clone() };
-    let law = estimates.frozen.as_ref().ok_or("Official Mark lacks a frozen QR law")?;
-    let prior = estimates.previous.as_ref().ok_or("Official Mark coverage interrupted")?;
-    let mark = state.official_mark.as_ref().ok_or("missing Official Mark")?;
-    let cursor = state.public_sources.get(mm_core::input::PublicStream::Mark.source())
-        .filter(|cursor| !cursor.identified_gap()).and_then(|cursor| cursor.last.as_ref())
-        .ok_or("Official Mark source lacks continuous observations")?;
-    // The installed model caches the identity of its own law.
-    let basis = match state.model.as_deref() {
-        Some(installed) if std::ptr::eq(market, &installed.market) => installed.market_basis_sha256()?,
-        _ => market.basis_sha256()?,
-    };
-    // The rate uses only the frozen law and the cut's own coordinates. No
-    // information after the cut enters it when the law was trained before
-    // the cut. The estimates' latest Mark may postdate the cut (an earlier
-    // confirmed account cut) or predate it (a checkpoint behind the cut); the
-    // cut's own Mark cursor attests continuous coverage, and the same
-    // receipt must agree on price.
-    if law.trained_through_sequence > through.sequence
-        || law.market_basis_sha256 != basis || prior.market_basis_sha256 != basis
-        || (prior.receive_ns == mark.receive_ns && (prior.price_atoms != mark.price_atoms
-            || prior.residual.is_some_and(|residual| mark.residual != Some(residual))))
-        || cursor.sampled_receive_ns != Some(mark.receive_ns)
-        || prior.connection != cursor.connection || prior.epoch != cursor.epoch
-    {
-        return Err("Official Mark QR source does not match the committed valuation cut".into());
+        let cut = self.through.as_ref().ok_or("Official Mark statistics lack a WAL cut")?;
+        if cut.sequence != through.sequence || cut.chain_hash != through.chain_sha256 {
+            return Err("Official Mark statistics belong to another WAL cut".into());
+        }
+        self.validate_committed_cut()?;
+        let mark = state.official_mark.as_ref().filter(|m| m.valid() && m.receive_ns <= state.clock_ns)
+            .ok_or("Official Mark missing or invalid at valuation")?;
+        let cursor = state.public_sources.get(mm_core::input::PublicStream::Mark.source())
+            .filter(|source| !source.identified_gap() && source.last_receive_ns <= state.clock_ns)
+            .and_then(|source| source.last.as_ref())
+            .ok_or("Official Mark source lacks continuous observations")?;
+        if cursor.sampled_receive_ns != Some(mark.receive_ns) {
+            return Err("Official Mark receipt differs from the committed source cursor".into());
+        }
+        if let Some(prior) = &self.previous
+            && prior.receive_ns == mark.receive_ns
+            && (prior.price_atoms != mark.price_atoms || prior.residual != mark.residual
+                || prior.connection != cursor.connection || prior.epoch != cursor.epoch)
+        {
+            return Err("Official Mark conflicting observations at the same receipt".into());
+        }
+        fingerprint(&("official-mark-receipt-v3", through, cursor.connection, cursor.epoch,
+            &market.parameters_sha256, mark))
     }
-    let current_coordinates = coordinates_for_market(state, market, state.clock_ns, &basis)?;
-    fingerprint(&("local-mark-qr-coverage-v2", scored, law, prior, through,
-        &market.parameters_sha256, current_coordinates, mark))
-}
 }
 
 impl Learning {
-    /// Identity of the frozen conditional law, if one is frozen.
-    pub(in crate::model_lifecycle) fn frozen_sha256(&self) -> Option<&str> {
-        self.frozen.as_ref().map(|law| law.sha256.as_str())
+    pub(in crate::model_lifecycle) fn receipt_sequence(&self) -> Option<u64> {
+        self.last_observation_sequence
     }
 
     pub(super) fn status(&self) -> Status<'_> {

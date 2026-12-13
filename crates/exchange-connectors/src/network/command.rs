@@ -131,7 +131,7 @@ pub(crate) enum SetupRequest {
 }
 
 /// Admits a setup request before it leaves; Err refuses it.
-pub(crate) type SetupBudget = std::sync::Arc<dyn Fn(SetupRequest) -> std::result::Result<(), String> + Send + Sync>;
+pub(crate) type SetupBudget = std::sync::Arc<dyn Fn(SetupRequest) -> std::result::Result<crate::broker::Permit, String> + Send + Sync>;
 
 /// Why a write was not sent. Nothing left the process for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +184,7 @@ pub(crate) enum CommandEvent {
     /// before this answer arrived.
     Accepted { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, result: Value, rate_limits: Vec<RateLimit>, after_unknown: bool },
     Rejected { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, msg: String, rate_limits: Vec<RateLimit>, after_unknown: bool },
-    Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, rate_limits: Vec<RateLimit>, after_unknown: bool },
+    Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, retry_after_seconds: Option<u64>, rate_limits: Vec<RateLimit>, after_unknown: bool },
     Unknown { epoch: u64, request_id: String, command_id: u64, attempt: u64, cause: UnknownCause },
     /// The session's key or permissions were revoked: nothing is sent again
     /// until the operator acts.
@@ -194,7 +194,7 @@ pub(crate) enum CommandEvent {
     EpochStarted { epoch: u64, receive_ns: u64, setup_ns: u64 },
     /// The answer to the channel's own `session.logon`, with the rate
     /// limits the venue reported, for the caller's budget reconciliation.
-    SessionAnswered { receive_ns: u64, status: u16, rate_limits: Vec<RateLimit> },
+    SessionAnswered { receive_ns: u64, status: u16, rate_limits: Vec<RateLimit>, services: [Option<u64>; 2] },
     /// A setup request the budget hook refused: nothing left for it.
     SetupRefused { request: SetupRequest, reason: String },
     /// A connection ended; its unanswered requests were reported Unknown.
@@ -394,6 +394,8 @@ struct Connection<T> {
     ready_ns: Option<u64>,
     /// The id of the logon request awaiting its answer.
     logon: Option<String>,
+    logon_permit: Option<crate::broker::Permit>,
+    handshake_id: Option<u64>,
     /// Why its logon was refused, if it was.
     refused: Option<String>,
     /// The last ping the venue sent, or the handshake start before the
@@ -415,8 +417,6 @@ pub(crate) struct CommandChannel<T> {
     /// The largest ORDERS limit the venue reported: no more requests than
     /// that can be legitimately unanswered on one connection.
     orders_limit: Option<u64>,
-    /// Admits the channel's own setup requests (`SetupRequest`).
-    setup_budget: Option<SetupBudget>,
     /// The sending connection.
     current: Option<Connection<T>>,
     /// A successor between its handshake and its readiness (logon).
@@ -445,7 +445,6 @@ impl<T: Transport> CommandChannel<T> {
             signing,
             run: run.to_owned(),
             orders_limit: None,
-            setup_budget: None,
             current: None,
             pending: None,
             draining: Vec::new(),
@@ -463,20 +462,6 @@ impl<T: Transport> CommandChannel<T> {
         self.current.iter().chain(&self.draining).map(|connection| connection.in_flight.len()).sum()
     }
 
-    /// The hook that prices and admits the channel's own setup requests.
-    pub(crate) fn set_setup_budget(&mut self, budget: SetupBudget) {
-        self.setup_budget = Some(budget);
-    }
-
-    /// Admit one setup request through the budget hook.
-    fn admit(&mut self, request: SetupRequest) -> std::result::Result<(), NotSent> {
-        let Some(budget) = &self.setup_budget else { return Ok(()) };
-        budget(request).map_err(|reason| {
-            self.events.push_back(CommandEvent::SetupRefused { request, reason: reason.clone() });
-            NotSent::Budget(reason)
-        })
-    }
-
     /// The epoch of the sending connection.
     #[cfg(test)]
     fn epoch(&self) -> Option<u64> {
@@ -488,7 +473,8 @@ impl<T: Transport> CommandChannel<T> {
     /// before the logon is answered; otherwise it is ready at once. When it
     /// becomes ready it takes over sending and the earlier connection
     /// drains. `wall_ms`: UTC milliseconds for the logon timestamp.
-    pub(crate) fn adopt(&mut self, mut transport: T, started_ns: u64, now_ns: u64, wall_ms: u64) -> std::result::Result<(), NotSent> {
+    pub(crate) fn adopt(&mut self, mut transport: T, started_ns: u64, now_ns: u64, wall_ms: u64,
+        handshake_id: Option<u64>, logon_permit: Option<crate::broker::Permit>) -> std::result::Result<(), NotSent> {
         if self.revoked {
             transport.close();
             return Err(NotSent::AuthRevoked);
@@ -496,13 +482,7 @@ impl<T: Transport> CommandChannel<T> {
         if let Some(mut earlier) = self.pending.take() {
             earlier.transport.close();
         }
-        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
-        if self.signing.session()
-            && let Err(refused) = self.admit(SetupRequest::SessionLogon)
-        {
-            connection.transport.close();
-            return Err(refused);
-        }
+        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, logon_permit, handshake_id, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
         match &self.signing {
             Signing::Ed25519 { api_key, signer } => {
                 let mut params = BTreeMap::from([
@@ -515,6 +495,9 @@ impl<T: Transport> CommandChannel<T> {
                 let id = format!("{}-logon-{}", self.run, self.logons);
                 self.logons += 1;
                 let frame = frame(&id, "session.logon", &params);
+                if let Some(permit) = &connection.logon_permit {
+                    permit.check().map_err(NotSent::Budget)?;
+                }
                 match connection.transport.send_text(&frame) {
                     Ok(_) => {}
                     Err(WriteError::NotTaken(error) | WriteError::MaybeWritten(error)) => {
@@ -724,6 +707,16 @@ impl<T: Transport> CommandChannel<T> {
         let rate_limits = rate_limits(&response);
         let error = response.get("error");
         let code = error.and_then(|e| e.get("code")).and_then(Value::as_i64);
+        // WS retryAfter denotes a server timestamp in milliseconds.
+        // Prefer the venue's own timestamp when it accompanies the error.
+        let retry_after_seconds = response.get("retryAfter")
+            .or_else(|| error?.get("data")?.get("retryAfter"))
+            .and_then(Value::as_u64).and_then(|until| {
+                let now = error.and_then(|e| e.get("data")?.get("serverTime")).and_then(Value::as_u64)
+                    .or_else(|| crate::rest::system_wall_ms().ok().map(|wall|
+                        wall.saturating_sub(crate::rest::BINANCE_RECV_WINDOW_MS)))?;
+                Some(until.saturating_sub(now).div_ceil(1000))
+            });
         let msg = error.and_then(|e| e.get("msg")).and_then(Value::as_str).unwrap_or_default().to_owned();
         if code == Some(-2015) || status == 401 {
             self.revoked = true;
@@ -732,7 +725,11 @@ impl<T: Transport> CommandChannel<T> {
         let Some(id) = response.get("id").and_then(Value::as_str).map(str::to_owned) else { return };
         if connection.logon.as_deref() == Some(id.as_str()) {
             connection.logon = None;
-            self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, rate_limits: rate_limits.clone() });
+            let permit = connection.logon_permit.take();
+            let services = [connection.handshake_id.take(), permit.as_ref().map(crate::broker::Permit::id)];
+            let throttle = if status != 418 && matches!(code, Some(-1003 | -1015 | -1008)) { 429 } else { status };
+            crate::broker::finish(permit, status == 200, Some(throttle), retry_after_seconds);
+            self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, rate_limits: rate_limits.clone(), services });
             if status != 200 {
                 // A refused logon leaves nothing to send on: `poll` ends it.
                 connection.refused = Some(format!("logon refused: {code:?} {msg}"));
@@ -752,7 +749,7 @@ impl<T: Transport> CommandChannel<T> {
             },
             (_, Some(code @ (-1007 | -1006))) => CommandEvent::Unknown { epoch, request_id, command_id, attempt, cause: UnknownCause::Timeout(code) },
             (418 | 429, code) | (_, code @ Some(-1003 | -1015 | -1008)) => CommandEvent::Throttled {
-                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), rate_limits, after_unknown,
+                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), retry_after_seconds, rate_limits, after_unknown,
             },
             (_, code) => CommandEvent::Rejected {
                 epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), msg, rate_limits, after_unknown,
@@ -877,8 +874,7 @@ impl CommandIo {
         waker: crate::wake::Waker,
         setup_budget: SetupBudget,
     ) -> std::result::Result<Self, String> {
-        let mut channel = CommandChannel::new(signing, run)?;
-        channel.set_setup_budget(std::sync::Arc::clone(&setup_budget));
+        let channel = CommandChannel::new(signing, run)?;
         let poll = mio::Poll::new().map_err(|error| error.to_string())?;
         let interrupt = std::sync::Arc::new(mio::Waker::new(poll.registry(), INTERRUPT).map_err(|error| error.to_string())?);
         let shared = std::sync::Arc::new((
@@ -1002,7 +998,9 @@ fn io_loop(
     setup_budget: SetupBudget,
     interrupt: std::sync::Arc<mio::Waker>,
 ) {
-    type Handshake = std::sync::mpsc::Receiver<std::result::Result<Feed, ConnectError>>;
+    type Handshake = std::sync::mpsc::Receiver<std::result::Result<
+        (Feed, u64, Option<crate::broker::Permit>), ConnectError>>;
+    let session = shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel.signing.session();
     let (lock, arrived) = &*shared;
     let lock = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut events = mio::Events::with_capacity(8);
@@ -1038,15 +1036,15 @@ fn io_loop(
             };
             if let Some(result) = finished {
                 connecting = None;
-                let registered = result.and_then(|mut feed| {
+                let registered = result.and_then(|(mut feed, id, permit)| {
                     super::register(&poll, &mut feed, mio::Token(next_token)).map_err(ConnectError::Transport)?;
-                    Ok(feed)
+                    Ok((feed, id, permit))
                 });
                 match registered {
-                    Ok(feed) => {
+                    Ok((feed, id, permit)) => {
                         next_token += 1;
                         let wall_ms = crate::rest::system_wall_ms().unwrap_or(0);
-                        let adopted = lock().channel.adopt(feed, started_ns, clock(), wall_ms);
+                        let adopted = lock().channel.adopt(feed, started_ns, clock(), wall_ms, Some(id), permit);
                         match adopted {
                             Ok(()) => failures = 0,
                             Err(NotSent::AuthRevoked) => {
@@ -1060,6 +1058,12 @@ fn io_loop(
                                 }
                             }
                         }
+                    }
+                    Err(ConnectError::Transport(reason)) if crate::driver::budget_refused(&reason) => {
+                        // No network failure. Recheck at the ordinary first
+                        // retry interval without growing the outage backoff.
+                        retry_at = super::reconnect_delay(None, 0).map(|delay|
+                            clock().saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)));
                     }
                     Err(error) => {
                         if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
@@ -1081,32 +1085,39 @@ fn io_loop(
         }
         if want && !halted && connecting.is_none() && retry_at.is_none_or(|at| now_ns >= at) {
             retry_at = None;
-            // The handshake costs WS IP weight: the budget admits it first,
-            // and a refusal waits like a failed connection.
-            match setup_budget(SetupRequest::Handshake) {
-                Err(reason) => {
-                    lock().session.push_back(CommandEvent::SetupRefused { request: SetupRequest::Handshake, reason });
-                    waker.wake();
-                    if let Some(reason) = back_off(None, now_ns, &mut failures, &mut retry_at) {
+            // Never wait for the Trader's durable admission on the poll
+            // thread or under its channel mutex. The old epoch still serves.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let wake = std::sync::Arc::clone(&interrupt);
+            let budget = std::sync::Arc::clone(&setup_budget);
+            let events = std::sync::Arc::clone(&shared);
+            let notify = waker.clone();
+            let spawned = std::thread::Builder::new().name("ws-fapi-connect".into()).spawn(move || {
+                crate::model_lifecycle::placement::leave_event_core();
+                let admit = |request| budget(request).map_err(|reason| {
+                    events.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .session.push_back(CommandEvent::SetupRefused { request, reason: reason.clone() });
+                    notify.wake();
+                    ConnectError::Transport(reason)
+                });
+                let result = admit(SetupRequest::Handshake).and_then(|permit| {
+                    let id = permit.id();
+                    let result = permit.check().map_err(ConnectError::Transport).and_then(|_| connect_feed(policy));
+                    let throttle = result.as_ref().err().and_then(ConnectError::throttle);
+                    permit.finish(result.is_ok(), throttle.map(|t| t.0), throttle.and_then(|t| t.1));
+                    let feed = result?;
+                    let logon = session.then(|| admit(SetupRequest::SessionLogon)).transpose()?;
+                    Ok((feed, id, logon))
+                });
+                let _ = sender.send(result);
+                let _ = wake.wake();
+            });
+            match spawned {
+                Ok(_) => connecting = Some((clock(), receiver)),
+                Err(error) => {
+                    let error = ConnectError::Transport(format!("handshake thread: {error}"));
+                    if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
                         lock().halted.get_or_insert(reason);
-                    }
-                }
-                Ok(()) => {
-                    let (sender, receiver) = std::sync::mpsc::channel();
-                    let wake = std::sync::Arc::clone(&interrupt);
-                    let spawned = std::thread::Builder::new().name("ws-fapi-connect".into()).spawn(move || {
-                        crate::model_lifecycle::placement::leave_event_core();
-                        let _ = sender.send(connect_feed(policy));
-                        let _ = wake.wake();
-                    });
-                    match spawned {
-                        Ok(_) => connecting = Some((clock(), receiver)),
-                        Err(error) => {
-                            let error = ConnectError::Transport(format!("handshake thread: {error}"));
-                            if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
-                                lock().halted.get_or_insert(reason);
-                            }
-                        }
                     }
                 }
             }
@@ -1217,7 +1228,7 @@ mod tests {
     fn out_of_order_answers_reach_their_own_attempts() {
         let mock = Mock::default();
         let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 10, 1_000).unwrap();
+        channel.adopt(mock.clone(), 0, 10, 1_000, None, None).unwrap();
         let first = channel.send(write(1, 1_000), 20, 1_000).unwrap();
         let second = channel.send(write(2, 1_000), 30, 1_000).unwrap();
         assert_eq!((first.epoch, second.epoch), (0, 0));
@@ -1243,7 +1254,7 @@ mod tests {
     fn a_deadline_reports_unknown_once_and_a_late_answer_still_arrives() {
         let mock = Mock::default();
         let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
         let late = channel.send(write(1, 100), 10, 1_000).unwrap();
         let timed_out = channel.send(write(2, 1_000), 10, 1_000).unwrap();
         let events = poll(&mut channel, 200);
@@ -1263,10 +1274,10 @@ mod tests {
     fn rotation_drains_the_earlier_epoch() {
         let (old, new) = (Mock::default(), Mock::default());
         let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(old.clone(), 0, 0, 1_000).unwrap();
+        channel.adopt(old.clone(), 0, 0, 1_000, None, None).unwrap();
         let answered = channel.send(write(1, 10_000), 1, 1_000).unwrap();
         let unanswered = channel.send(write(2, 10_000), 1, 1_000).unwrap();
-        channel.adopt(new.clone(), 5, 6, 1_000).unwrap();
+        channel.adopt(new.clone(), 5, 6, 1_000, None, None).unwrap();
         let moved = channel.send(write(3, 10_000), 7, 1_000).unwrap();
         assert_eq!((answered.epoch, unanswered.epoch, moved.epoch), (0, 0, 1));
         assert_eq!(new.sent.borrow().len(), 1);
@@ -1286,7 +1297,7 @@ mod tests {
     fn auth_revoked_stops_sending() {
         let mock = Mock::default();
         let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
         mock.answer(serde_json::json!({ "id": null, "status": 401, "error": { "code": -2015, "msg": "Invalid API-key, IP, or permissions for action." } }));
         let events = poll(&mut channel, 10);
         assert!(events.iter().any(|event| matches!(event, CommandEvent::AuthRevoked { code: -2015, .. })));
@@ -1305,7 +1316,7 @@ mod tests {
         ).unwrap()).collect();
         let mock = Mock::default();
         let mut channel = CommandChannel::new(Signing::ed25519("test-key".into(), der).unwrap(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
         let logon: Value = serde_json::from_str(&mock.sent.borrow()[0]).unwrap();
         assert_eq!(logon["method"], "session.logon");
         assert!(logon["params"]["signature"].is_string());
@@ -1327,7 +1338,7 @@ mod tests {
     fn a_buffered_or_maybe_written_frame_is_sent_and_only_an_untaken_one_is_not() {
         let mock = Mock::default();
         let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
         *mock.next_write.borrow_mut() = Some(Ok(Written::Buffered));
         let buffered = channel.send(write(1, 10_000), 1, 1_000).unwrap();
         assert_eq!(channel.in_flight(), 1);
@@ -1355,7 +1366,7 @@ mod tests {
     fn a_connection_without_pings_past_the_pong_deadline_is_dead() {
         let mock = Mock::default();
         let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
         let sent = channel.send(write(1, u64::MAX), 1, 1_000).unwrap();
         assert!(sent.request_id.starts_with("run1-0-"));
         mock.incoming.borrow_mut().push_back(Incoming::Ping(Vec::new()));
@@ -1371,7 +1382,7 @@ mod tests {
     fn a_parameter_outside_the_plain_characters_is_refused() {
         let mock = Mock::default();
         let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000).unwrap();
+        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
         let mut bad = write(1, 1_000);
         bad.params.insert("newClientOrderId".into(), "a:b".into());
         assert!(matches!(channel.send(bad, 1, 1_000), Err(NotSent::Invalid(_))));

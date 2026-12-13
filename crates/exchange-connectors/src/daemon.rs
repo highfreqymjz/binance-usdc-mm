@@ -1591,10 +1591,14 @@ pub(crate) fn run_stoppable(
     // Clock measurement is a budgeted, durable driver operation. Observe
     // a stop before connecting streams or beginning that bootstrap.
     startup_interrupted |= startup_stop();
-    let gate = Arc::new(AtomicBool::new(false));
+    let public_gate = Arc::new(AtomicBool::new(false));
+    let private_gate = Arc::new(AtomicBool::new(false));
     let (budget_tx, budget_rx) = mpsc::sync_channel(broker_queue_capacity(&engine.state().requests)?);
+    // A full admission queue must never discard a throttle. Each permit
+    // produces at most one completion. Drain those before new admissions.
+    let (completed_tx, completed_rx) = mpsc::channel();
     let broker = crate::broker::Broker::new(
-        budget_tx,
+        budget_tx, completed_tx,
         Duration::from_millis(config.timeout_ms),
         &engine.state().requests,
     );
@@ -1626,7 +1630,9 @@ pub(crate) fn run_stoppable(
                 crate::network::command::SetupRequest::Handshake => mm_core::service::Kind::WsCommandHandshake,
                 crate::network::command::SetupRequest::SessionLogon => mm_core::service::Kind::WsCommandLogon,
             };
-            crate::broker::permit(&setup_broker, kind).map(|permit| crate::broker::finish(permit, true, None, None))
+            let permit = setup_broker.authorize(kind)?;
+            permit.check()?;
+            Ok(permit)
         });
         // Without a command connection the Trader still runs: ordinary
         // commands are not admitted, protection keeps its REST path.
@@ -1674,7 +1680,7 @@ pub(crate) fn run_stoppable(
         let options = stream::Options {
             binding: stream_binding.clone(),
             broker: broker.clone(),
-            gate: gate.clone(),
+            gate: if private { private_gate.clone() } else { public_gate.clone() },
             timeout_ms: config.timeout_ms,
             maximum_bytes: config.maximum_record_bytes,
             duration,
@@ -1927,7 +1933,8 @@ pub(crate) fn run_stoppable(
                 clock_jumps = clock_jumps.saturating_add(1);
                 let authority_minimum_request_ns =
                     base_ns.checked_add(mono).ok_or("clock reset overflow")?;
-                gate.store(false, Ordering::Relaxed);
+                public_gate.store(false, Ordering::Relaxed);
+                private_gate.store(false, Ordering::Relaxed);
                 for endpoint in ["/fapi/v1/exchangeInfo", "/fapi/v1/time"] {
                     engine.apply(Event::AuthorityUnavailable {
                         endpoint: endpoint.into(),
@@ -1990,7 +1997,7 @@ pub(crate) fn run_stoppable(
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
-                let Ok(message) = budget_rx.try_recv() else {
+                let Ok(message) = completed_rx.try_recv().or_else(|_| budget_rx.try_recv()) else {
                     break;
                 };
                 if let Some(driver) = &mut driver {
@@ -2000,16 +2007,16 @@ pub(crate) fn run_stoppable(
                             if let Err(sent) = reply.send(result)
                                 && let Ok(ticket) = sent.0
                             {
-                                driver.finish_stream(&mut engine, ticket.id, None, None, None)?;
+                                driver.finish_stream(&mut engine, ticket.id, None, None, None, Default::default())?;
                             }
                         }
                         crate::broker::Message::Complete {
                             id,
                             evidence,
                             status,
-                            retry_after,
+                            retry_after, counters,
                         } => {
-                            driver.finish_stream(&mut engine, id, evidence, status, retry_after)?
+                            driver.finish_stream(&mut engine, id, evidence, status, retry_after, counters)?
                         }
                     }
                 }
@@ -2037,6 +2044,8 @@ pub(crate) fn run_stoppable(
             // large share of the loop's CPU.
             if last_status.is_none_or(|at: Instant| at.elapsed() >= STATUS_INTERVAL) {
                 let runtime = crate::status_server::RuntimeStatus {
+                    request_waits: driver.as_ref().map(|driver| driver.request_waits(engine.state(), broker.message_wait_ms())
+                        .unwrap_or_else(|reason| vec![serde_json::json!({"reason": reason})])).unwrap_or_default(),
                     ingress_records: records,
                     retained_wal_bytes: engine.retained_wal_bytes(),
                     shed_records: dropped,
@@ -2739,8 +2748,9 @@ pub(crate) fn run_stoppable(
             if let Some(driver) = &mut driver {
                 driver.release_cancel(&mut engine, &session)?;
             }
-            if driver.as_ref().is_some_and(|d| d.bootstrapped()) {
-                gate.store(true, Ordering::Relaxed);
+            if let Some(driver) = &driver {
+                public_gate.store(driver.stream_ready(engine.state(), false), Ordering::Relaxed);
+                private_gate.store(driver.stream_ready(engine.state(), true), Ordering::Relaxed);
             }
             watch.observe(&runlog, engine.state(), now);
             if let Some(driver) = &mut driver

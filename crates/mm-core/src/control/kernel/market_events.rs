@@ -256,15 +256,17 @@ impl<'a> ProductionLaw<'a> {
         if !model.built_through.covers(&model.market.conditional_exposure.through) {
             return Err("Unknown: condition exposure is outside the frozen model cut".into());
         }
+        if let Some(reason) = &mark.price_response_unavailable {
+            return Err(format!("Unknown: conditional price response: {reason}"));
+        }
+        let response = mark.price_response.as_ref()
+            .ok_or("Unknown: no conditional price response")?;
         let chain = match cache {
             Some(cache) => cache.chain(&model.market.parameters, &model.market.conditional_exposure, partition, work)?,
             None => std::sync::Arc::new(crate::control::condition::build_evidence_rows(
                 &model.market.parameters, &model.market.conditional_exposure, partition, work,
             )?),
         };
-        let response = mark.price_response.as_ref()
-            .filter(|_| mark.price_response_unavailable.is_none())
-            .ok_or("Unknown: no qualified conditional price response")?;
         if response.market_parameters_sha256 != model.market.parameters_sha256 {
             return Err("conditional price response belongs to another frozen market law".into());
         }

@@ -741,10 +741,8 @@ enum Job {
 /// itself a reason to solve (final design §6.2: publication driven by evidence).
 #[derive(PartialEq)]
 struct Dependencies {
-    /// The public market law (parameters and the cut it is trained through).
-    incumbent: Option<(String, CoreWatermark)>,
-    /// A decision asked for a reference with evidence through this cut.
-    official_mark_law: Option<String>,
+    incumbent: Option<(String, u64, usize, bool)>,
+    mark_receipt: Option<u64>,
     model_available: bool,
     /// The own-order statistics behind the command and queue laws.
     execution: ExecutionInputs,
@@ -775,10 +773,12 @@ impl Dependencies {
         };
         Ok(Self {
             incumbent: learning.public.incumbent().map(|candidate| {
-                (candidate.parameters_sha256.clone(), candidate.trained_through.clone())
+                (candidate.parameters_sha256.clone(), candidate.time_origin_ns,
+                    candidate.imbalance_levels, candidate.prospective.is_some())
             }),
-            official_mark_law: learning.public.official_mark().frozen_sha256().map(str::to_owned),
-            model_available: state.model_fault.is_none() && state.model_unavailable.is_none(),
+            mark_receipt: learning.public.official_mark().receipt_sequence(),
+            model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
+                && state.model.as_ref().is_some_and(|model| state.clock_ns < model.expires_ns),
             execution: learning.control.execution_inputs(state),
             touch_due,
             queue_filter_budget_due: (state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
@@ -795,7 +795,6 @@ impl Dependencies {
     fn changed(&self, later: &Self) -> Option<&'static str> {
         [
             (self.incumbent != later.incumbent, "market_law"),
-            (self.official_mark_law != later.official_mark_law, "official_mark_law"),
             (self.model_available != later.model_available, "model_availability"),
             (self.execution != later.execution, "execution_statistics"),
             (self.touch_due != later.touch_due, "touch_law_refuted"),
@@ -909,8 +908,10 @@ pub struct ReferenceStatus {
 }
 
 struct SolveJob {
+    started: Instant,
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
+    review_until_ns: Option<u64>,
     official_mark: public_learner::official_mark::Learning,
     /// The published public FIFO service law, read at the cut of the
     /// Official Mark snapshot above. Without evidence it is the structural
@@ -925,6 +926,7 @@ enum Outcome {
     Fit(u64, Result<Scored>),
     CaughtUp(u64, Result<(Scored, mm_core::joint::hawkes::Parameters)>),
     Solved {
+        generation: u64,
         publication: Result<Option<Arc<Publication>>>,
         refusal: Option<String>,
         awaits: Option<Awaits>,
@@ -937,7 +939,7 @@ enum Outcome {
         unreleased_model: Option<String>,
         /// The command outcome counts this solve reconciled on its copy of
         /// the statistics of this learning generation.
-        reconciliation: Option<(u64, CommandReconciliation)>,
+        reconciliation: Option<CommandReconciliation>,
         /// The lots the disposal depth law must track (#407 K4/K6).
         exit_depth_required: Option<usize>,
         /// `ControlSolver::take_release_refresh` after the pass: how the
@@ -959,9 +961,10 @@ fn work(
     flow: Arc<Flow>,
     status: StatusSlot,
 ) {
-    // Every other thread of the Trader goes first (idle scheduling class).
+    // Lower scheduling priority without requiring an idle host.
     background::enter_learning_thread();
     let mut solver = ControlSolver::default();
+    let mut solver_generation = 0;
     let status_path = crate::daemon::state_dir(&config).join(super::learner::STATUS_FILE);
     while let Ok(job) = jobs.recv() {
         let outcome = match job {
@@ -980,20 +983,25 @@ fn work(
             }
             Job::Solve(generation, job) => {
                 let unit = background::Unit::begin(Kind::ControlSolve);
-                let SolveJob { mut statistics, incumbent, official_mark, public_service, memory_continuity_interrupted } = *job;
+                if solver_generation != generation {
+                    solver = ControlSolver::default();
+                    solver_generation = generation;
+                }
+                let SolveJob { started, mut statistics, incumbent, review_until_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
-                    &config, &mut statistics, incumbent.as_ref(), &official_mark, public_service,
-                    memory_continuity_interrupted, &status_path,
+                    &config, &mut statistics, incumbent.as_ref(), review_until_ns, &official_mark, public_service,
+                    memory_continuity_interrupted, started, &status_path,
                 );
                 let measured = unit.end();
                 Outcome::Solved {
+                    generation,
                     awaits: publication.as_ref().ok().and(solver.awaits()),
                     publication,
                     refusal: statistics.last_refusal().map(str::to_owned),
                     measured,
                     touch_evaluated: solver.touch_evidence_evaluated(),
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
-                    reconciliation: solver.take_reconciliation().map(|reconciliation| (generation, reconciliation)),
+                    reconciliation: solver.take_reconciliation(),
                     exit_depth_required: solver.take_exit_depth_required(),
                     release_refresh: solver.take_release_refresh(),
                     release_metrics: solver.take_release_metrics(),
@@ -1055,7 +1063,7 @@ pub struct LearningStatus {
     pub solve_failures: u64,
     pub last_solve_error: Option<String>,
     /// What the last solve's refusal waits for, if no later cut alone can
-    /// change it (`MarketLaw`, `OfficialMarkLaw`).
+    /// change it (`MarketLaw`, `PriceResponse`).
     pub solve_awaits: Option<String>,
     pub cost: LearningCost,
     /// Host capacity, background CPU, deferrals and their causes. The wall
@@ -1354,7 +1362,10 @@ impl Driver {
     fn awaiting_holds(&self, awaits: Awaits, state: &State) -> bool {
         match awaits {
             Awaits::MarketLaw => true,
-            Awaits::OfficialMarkLaw => {
+            Awaits::MarketStays => state.model.as_ref().is_some_and(|model|
+                state.clock_ns < model.expires_ns && state.model_cuts_verified()
+                    && !self.learning.control.has_stays(state)),
+            Awaits::PriceResponse => {
                 let installed = state.market.as_ref().map(|market| market.model_sha256.as_str());
                 installed.is_some()
                     && state.model_cuts_verified()
@@ -1473,10 +1484,14 @@ impl Driver {
                 self.decided = true;
             }
             Outcome::Solved {
-                publication, refusal, awaits, measured,
+                generation, publication, refusal, awaits, measured,
                 touch_evaluated, unreleased_model, reconciliation, exit_depth_required, release_refresh, release_metrics,
             } => {
                 self.solving = false;
+                if generation != self.generation || self.learning.failure.is_some() {
+                    self.renewing = false;
+                    return Ok(());
+                }
                 self.status.solves += 1;
                 self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
                 self.awaiting = awaits.filter(|_| self.solved.is_some());
@@ -1494,11 +1509,6 @@ impl Driver {
                     self.status.reference.maximum_renewal_pass_ns =
                         self.status.reference.maximum_renewal_pass_ns.max(wall_ns);
                 }
-                // Statistics formed again since that solve began are not
-                // the ones it reconciled: their own first solve does.
-                let reconciliation = reconciliation
-                    .filter(|(generation, _)| *generation == self.generation)
-                    .map(|(_, reconciliation)| reconciliation);
                 self.learning.control.note_refusal(refusal);
                 // The disposal depth law observes on these statistics, not
                 // on the solve's copy: the funded domain it needs comes back.
@@ -1526,7 +1536,10 @@ impl Driver {
                         self.latest = Some(publication);
                         self.status.last_solve_error = None;
                     }
-                    Ok(None) => self.status.last_solve_error = None,
+                    Ok(None) => {
+                        self.latest = None;
+                        self.status.last_solve_error = None;
+                    }
                     Err(reason) => {
                         self.status.solve_failures += 1;
                         self.status.last_solve_error = Some(reason);
@@ -1584,6 +1597,9 @@ impl Driver {
                 // again, and one after a gap waits for the WAL.
                 self.held = None;
                 self.generation += 1;
+                self.latest = None;
+                self.status.solve_awaits = None;
+                self.status.release_metrics = None;
                 self.solved = None;
                 self.awaiting = None;
                 self.touch_evaluated = None;
@@ -1650,6 +1666,11 @@ impl Driver {
         {
             let judging = Instant::now();
             let now_ns = state.clock_ns;
+            if self.latest.as_ref().is_some_and(|p| now_ns >= p.model.expires_ns) {
+                self.latest = None;
+                self.awaiting = None;
+                self.status.solve_awaits = None;
+            }
             let dependencies = Dependencies::at(
                 &state, &self.learning, self.touch_evaluated, self.latest.as_deref(),
             )?;
@@ -1669,7 +1690,9 @@ impl Driver {
             let trigger = match &self.solved {
                 None => Some("first"),
                 Some(last) => last.dependencies.changed(&dependencies)
-                    .or_else(|| (awaiting && last.reference != reference).then_some("awaited_input"))
+                    .or_else(|| (awaiting && (last.reference != reference ||
+                        self.awaiting == Some(Awaits::PriceResponse)
+                            && last.dependencies.mark_receipt != dependencies.mark_receipt)).then_some("awaited_input"))
                     .or_else(|| (!awaiting && self.unreleased_model.is_some()
                         && self.unreleased_model != self.unreleased_model_tried).then_some("unreleased_model"))
                     .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
@@ -1715,9 +1738,11 @@ impl Driver {
                     let official_mark = self.learning.public.official_mark()
                         .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
                     let job = SolveJob {
+                        started,
                         memory_continuity_interrupted: self.learning.control.take_memory_continuity_interrupted(),
                         statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,
                         incumbent: self.learning.public.incumbent().cloned(),
+                        review_until_ns: self.learning.public.review_until_ns(now_ns),
                         official_mark,
                         public_service: self.learning.public.public_service_law(),
                     };

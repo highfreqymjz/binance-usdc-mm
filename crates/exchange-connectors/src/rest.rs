@@ -355,7 +355,8 @@ impl Client {
     }
 
     /// Session management only; never submits, changes or cancels orders.
-    pub fn binance_listen_key(&self, c: &Credentials, existing: Option<&str>) -> Result<String> {
+    pub fn binance_listen_key(&self, c: &Credentials, existing: Option<&str>,
+        received: impl FnOnce(u16, Option<u64>, BTreeMap<String, u64>)) -> Result<String> {
         self.egress.check()?;
         let host = self.venue.rest_host();
         let url = format!("https://{host}/fapi/v1/listenKey");
@@ -377,6 +378,8 @@ impl Client {
             "/fapi/v1/listenKey",
             response.status().as_u16(),
         )?;
+        let (retry, counters) = rate_headers(response.headers());
+        received(response.status().as_u16(), retry, counters);
         if response.status().as_u16() != 200 {
             return Err(format!("listen-key HTTP {}", response.status().as_u16()));
         }
@@ -666,29 +669,7 @@ impl Client {
         let status = response.status().as_u16();
         // 451/403 becomes an error, so a mutation stays UNKNOWN, not rejected.
         self.egress.observe("rest", host, path, status)?;
-        let retry_after_seconds = response
-            .headers()
-            .get_all("retry-after")
-            .iter()
-            .filter_map(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-            .max();
-        // Repeated valid headers must not lower the debit just because a
-        // smaller value happened to arrive later in the same response.
-        let mut counters = BTreeMap::<String, u64>::new();
-        for (name, value) in response.headers() {
-            let name = name.as_str();
-            if counter_window_ms(name).is_some()
-                && let Some(used) = value
-                    .to_str()
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-            {
-                counters
-                    .entry(name.into())
-                    .and_modify(|n| *n = (*n).max(used))
-                    .or_insert(used);
-            }
-        }
+        let (retry_after_seconds, counters) = rate_headers(response.headers());
         let body = response
             .body_mut()
             .with_config()
@@ -791,4 +772,30 @@ mod tests {
                 .is_err()
         );
     }
+}
+
+fn rate_headers(headers: &ureq::http::HeaderMap) -> (Option<u64>, BTreeMap<String, u64>) {
+    let retry_after_seconds = headers
+        .get_all("retry-after")
+        .iter()
+        .filter_map(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+        .max();
+    // Repeated valid headers must not lower the debit just because a
+    // smaller value happened to arrive later in the same response.
+    let mut counters = BTreeMap::<String, u64>::new();
+    for (name, value) in headers {
+        let name = name.as_str();
+        if counter_window_ms(name).is_some()
+            && let Some(used) = value
+                .to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            counters
+                .entry(name.into())
+                .and_modify(|n| *n = (*n).max(used))
+                .or_insert(used);
+        }
+    }
+    (retry_after_seconds, counters)
 }

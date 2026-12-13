@@ -136,22 +136,31 @@ fn connect_addresses(
             .checked_sub(started.elapsed())
             .filter(|t| !t.is_zero())
             .ok_or_else(expired)?;
-        match connect_at(host, path, addr, config.clone(), left, max_message) {
+        // Only TCP failures are safe to retry under the same permit.
+        // After TLS begins a failed upgrade can already have been charged.
+        let tcp = match BlockingTcp::connect_timeout(&addr, left) {
+            Ok(tcp) => tcp,
+            Err(error) => {
+                last = ConnectError::Transport(error.to_string());
+                continue;
+            }
+        };
+        let left = timeout.checked_sub(started.elapsed()).ok_or_else(expired)?;
+        match connect_at(host, path, tcp, config.clone(), left, max_message) {
             Ok(feed) => return Ok(feed),
             Err(ConnectError::Compliance { status }) => {
                 egress.trip("websocket", host, path, status);
                 return Err(ConnectError::Compliance { status });
             }
-            Err(e @ ConnectError::Throttled { .. }) => return Err(e),
-            Err(e) => last = e,
+            Err(e) => return Err(e),
         }
     }
     Err(last)
 }
-pub fn connect_at(
+fn connect_at(
     host: &str,
     path: &str,
-    address: SocketAddr,
+    tcp: BlockingTcp,
     config: Arc<ClientConfig>,
     timeout: Duration,
     max_message: usize,
@@ -162,7 +171,6 @@ pub fn connect_at(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| io("handshake deadline overflow"))?;
-    let tcp = BlockingTcp::connect_timeout(&address, timeout).map_err(io)?;
     tcp.set_read_timeout(Some(timeout)).map_err(io)?;
     tcp.set_write_timeout(Some(timeout)).map_err(io)?;
     tcp.set_nodelay(true).map_err(io)?;
