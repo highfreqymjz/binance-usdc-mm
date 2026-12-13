@@ -4,7 +4,7 @@
 
 ## 审计基线与当前结论
 
-2026-12-13 UTC，代码审计基线 `b06713d2289418aea03874d4449d94a21369caac`（#903）。产品 1.0.0；内部 STATE/MODEL/SNAPSHOT/ONLINE_STATS/WAL/配置版本以当前源码及二进制 versions 为准，独立兼容语义，不统一重置。冷升级保留真实账务与未决责任，兼容统计尽量保留，确不兼容的状态按真实格式规则归档。合作者每次先核对 main、部署 SHA 与配置身份，不把本页审计基线当当前运行版本。
+2026-12-13 UTC，代码审计基线 `b06713d2289418aea03874d4449d94a21369caac`（#903）；交接期间 #904 合并至 `0a3b46979e1d0103334957c57d42124e0c628d2f`。产品 1.0.0；内部 STATE/MODEL/SNAPSHOT/ONLINE_STATS/WAL/配置版本以当前源码及二进制 versions 为准，独立兼容语义，不统一重置。冷升级保留真实账务与未决责任，兼容统计尽量保留，确不兼容的状态按真实格式规则归档。合作者每次先核对 main、部署 SHA 与配置身份，不把本页审计基线当当前运行版本。
 
 **未取得最新实盘资格证据。** #897、#898 PR 报告 workspace cargo check 通过，#900 报告 cargo check 通过，#899/#901–#903 报告 bash -n 通过；最新完整 workspace 测试、稳定发单/补单/递归反馈尚未验证。旧夹具 liquidationFee 的修复及长用例仍须实际测试。代码合并不代表生产链完成，更不证明盈利。
 
@@ -31,17 +31,18 @@
 ## 已完成的代码接管与已知现场故障
 
 - #896：分池启动、真实 WAL/请求计数、首份发布/基准优先、正常财富复用、短 H 重试、资源准入改进；未知计数不给额度，429/418/保护维持真实语义。
-- #897/#898：普通同基参数持续更新，候选可共享相容驻留点，首份发布不被普通参数变化中止；模型/价值配对切换；复核时间不再直接决定生产模型有效域的主要路径；测量续发 H−t≤solve+delivery、实际交付预留、联合候选支持覆盖；当前 T=t+2·lead 是调度提案，由证据约束（lead=0 冷启动仍可能过长）；T_g 按候选资金可达域和处置估计；Funding 只是上界。新时钟证明重新核对定价窗口，不以旧证明刷新时间无条件废弃求解。仍有 review 字段消费者需要清理。
+- #897/#898：普通同基参数持续更新，候选可共享相容驻留点，首份发布不被普通参数变化中止；模型/价值配对切换；复核时间不再直接决定生产模型有效域的主要路径；测量续发 H−t≤solve+delivery、实际交付预留、联合候选支持覆盖；当前 T=t+2·lead 是调度提案，由证据约束（lead=0 冷启动仍可能过长）；T_g 按候选资金可达域和处置估计；Funding 只是上界。新时钟证明重新核对定价窗口，不以旧证明刷新时间无条件废弃求解。剩余复核时间误用由 #904 修复，需实际回归验证。
 - #899–#903：旧无 receipt/异常失败实例升级、恢复市场记忆后的 prehistory cut、应急 WAL retention/checkpoint、接管交还及租约等待已逐次修复实际错误。正常路径有源码实现，异常中断及再执行仍须验收。
+- #904：剩余 review 生产门清理、每次 handback 重新验证应急 head 与成功分支租约等待。PR 报告 workspace cargo check exit 0、0 warnings，无测试；源码抽查确认驻留提升及 host model_available 的过期门已移除，实际恢复/首份发布仍需核验。
 - 旧 c6e7ec69 约4小时：313 次模型安装、0 次 control installs，拒绝为 published model is past its economic domain；online exposure/updates=0，学习切面落后约6100条。e0787a05：575 次 switch，market memory has no prehistory cut at its formation cut。随后实盘 ingress overload 退出、Watchdog 接管；#901 修复的是停止/更新，不是吞吐原因。#903 修复此前旧 writer lease 尚未过期的恢复拒绝。均为历史版本现场证据，必须以新部署重测。
 - 无独立 Learner/Shadow、回测/模拟成交、财富网格、Schur/居中传播/发布内策略迭代；进程内 learner/public_learner/private_calibration 与已有状态/诊断实际服务生产，不能按名称删除。
 
 ## P0：合作者工作顺序（不需要新架构）
 
-1. [#409 工程、吞吐和 RSI](https://github.com/highfreqymjz/binance-usdc-mm/issues/409)：锁定真实运行 SHA，读现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、systemd journal；查第一个实际失败依赖，先解决 ingress overload 和 observer lag。测量到达/处理速率、积压时间、Core apply/Book/FIFO/WAL、哈希/编码、核账、前后台 CPU/steal/RSS；仅删除重复工作、无关门或实行保留真实语义的合批，不丢行情、不扩大缓冲掩盖积压。核对公共 scorer 的实际前瞻暴露和更新、连续事件覆盖、模型恢复后的证据切面。清理 `learner.rs` held.expires_ns 限制 stays、`host.rs` model_available 等仍将统计复核误用为可用期限的消费者。保留真正覆盖/保护/合法性。
+1. [#409 工程、吞吐和 RSI](https://github.com/highfreqymjz/binance-usdc-mm/issues/409)：锁定真实运行 SHA，读现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、systemd journal；查第一个实际失败依赖，先解决 ingress overload 和 observer lag。测量到达/处理速率、积压时间、Core apply/Book/FIFO/WAL、哈希/编码、核账、前后台 CPU/steal/RSS；仅删除重复工作、无关门或实行保留真实语义的合批，不丢行情、不扩大缓冲掩盖积压。核对公共 scorer 的实际前瞻暴露和更新、连续事件覆盖、模型恢复后的证据切面。验证 #904 对 `learner.rs` held.expires_ns 限制 stays、`host.rs` model_available 等消费者的修复无回归；排查其他真实误用。保留真正覆盖/保护/合法性。
 2. [#407 数学与首次价值](https://github.com/highfreqymjz/binance-usdc-mm/issues/407)：沿真实 local_continuation_from_facts→release_from_facts→exposure→普通生成元→处置→矩传播→编码/安装。ReleaseMetrics.stages 及现有拒绝原因定位瓶颈；基准及至少一个完整非基准合法候选优先，保留资源完成传播/交付。无实测 lead 时避免以 Funding 日历充当数小时经济视界；同一求解器资源可行提案与有证终端责任；不为挑正 B 改目标/终端。统计 review 不等于 T/H，T_g 估计不保证结清。检查联合候选的 stage/财富/误差而非仅行覆盖。正 B 与 Unknown/合法域/未搜索分别报告。
 3. [#410 经济责任](https://github.com/highfreqymjz/binance-usdc-mm/issues/410)：真实动态权益决定资金合法域，逐交易/费/Funding/外部资本流核对；现金 atoms 必须按配置实际单位转换；不固定金额/比例、不强制用满、无手工 T/T_g 日期。严格 log 正性区分真实破产、保守包络和数值缺口；若全候选 Unknown，检查 price support/committed_boundary/required_start_wealth/terminal 及实际逐仓责任；只收紧有证边界，不造价格范围、不删除真实保护。独立 Watchdog、真实保护权限及账户配置不因学习自动改变。
-4. [#408 真实验收](https://github.com/highfreqymjz/binance-usdc-mm/issues/408)：确定性 production fixture 正机会→Desired→durable Attempt（无实际网络发单），合法负机会/Keep、双侧、撤改单在途、部分成交/补单、隐藏成交、结算和费用。目标机执行完整 workspace check/test/release（维护者此前本机不跑测试，安排获准 CI/其他机器）。获准经营再验证真正 WS Attempt→ACK/Effect→Fill→库存→补单→反馈。保护恢复用本次停机 receipt、最新 verified WAL head/checkpoint、真实写入租约和唯一写者；handback.pending 若失败后 watchdog 再写须重新核实 head，所有完成/恢复分支均应统一检查租约；不能仅凭旧报告、文件存在或保留 checkpoint 即证明结清。中断/断流/异常退出都须验收，保持账务和责任。
+4. [#408 真实验收](https://github.com/highfreqymjz/binance-usdc-mm/issues/408)：确定性 production fixture 正机会→Desired→durable Attempt（无实际网络发单），合法负机会/Keep、双侧、撤改单在途、部分成交/补单、隐藏成交、结算和费用。目标机执行完整 workspace check/test/release（维护者此前本机不跑测试，安排获准 CI/其他机器）。获准经营再验证真正 WS Attempt→ACK/Effect→Fill→库存→补单→反馈。保护恢复用本次停机 receipt、最新 verified WAL head/checkpoint、真实写入租约和唯一写者；#904 已实现每次交还重核 head 及成功分支租约等待；实测 handback.pending 失败后 Watchdog 再写、所有完成/恢复分支；不能仅凭旧报告、文件存在或保留 checkpoint 即证明结清。中断/断流/异常退出都须验收，保持账务和责任。
 5. [#411 真实遗留清理](https://github.com/highfreqymjz/binance-usdc-mm/issues/411)：按生产消费者和 profiling 删除确认冗余/无依据硬编码、失效的旧版本语义；不得为清理重做结构。每项注明替代/删除依据、反例、兼容性、测试；现行总协调 [#406](https://github.com/highfreqymjz/binance-usdc-mm/issues/406)，旧 #485 已合并关闭。先解决 P0，不把长期研究加入上线前置。
 
 ## 生产流水线与证据分级
