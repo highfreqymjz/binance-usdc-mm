@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Provision an independently authorized Live execution instance.
 
-usage: mm-mkconfig.py --venue binance --symbol SYMBOL [--bin PATH]
-                      --out DIR --live-policy PATH
-                      --exclusive-request-scopes
+usage: mm-mkconfig.py --venue binance --symbol SOLUSDC [--bin PATH]
+                      --out DIR --operate-until ISO8601 --dispose-by ISO8601
+                      [--command-key hmac|ed25519] --exclusive-request-scopes
+
+The instance is adaptive: no capital, size or quote parameter is configured
+(the dedicated account's equity is the only capital mode, mandate.operating
+is {}). Everything else is read from the account or derived from the venue's
+rules; only the operating and disposal deadlines are the owner's.
 
 The runtime fetches public exchangeInfo using the instance network guard.
 
@@ -23,6 +28,7 @@ The installed runtime performs the public API read.
 Rule freshness is local. Runtime official reads fetch and validate current rules.
 """
 import argparse
+import datetime
 import decimal
 import re
 import shutil
@@ -394,37 +400,61 @@ def publish_config(directory, config, binary, venue, symbol):
         os.close(fd)
 
 
+# Binance USDⓈ-M reports trade commissions with 8 decimal places.
+BINANCE_FEE_ROUNDING_SCALE = 8
+# Every order type the Trader sends on Binance USDⓈ-M (GTX quotes, modify,
+# cancel, IOC and MARKET reduce-only); instrument.rs checks each against
+# the symbol's exchangeInfo at load.
+BINANCE_CAPABILITIES = {"post_only": True, "cancel": True, "amend_loses_priority": True,
+                        "reduce_only_limit": True, "reduce_only_market": True}
+
+
+def iso_ns(text, name):
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        raise Refused(f"{name} must be an ISO 8601 time")
+    if moment.tzinfo is None:
+        raise Refused(f"{name} needs a UTC offset")
+    return int(moment.timestamp()) * 1_000_000_000 + moment.microsecond * 1_000
+
+
+def derived_policy(args, rules, directory):
+    """The instance policy, derived: identity from the instance directory,
+    the atom scale from the venue precision, capabilities and fee rounding
+    from Binance, the inception at this provisioning (the new instance owns
+    only what it sends from now: old orders and positions are cleared at the
+    handover), and the owner's deadlines from the command line."""
+    name = os.path.basename(directory)
+    units = rules["units"]
+    end = iso_ns(args.operate_until, "--operate-until")
+    cutoff = iso_ns(args.dispose_by, "--dispose-by")
+    return {
+        "deployment": name, "account": name,
+        "account_policy": {"leverage": 5, "margin_mode": "isolated", "position_mode": "one_way",
+                           "auto_add_margin": False},
+        "account_product_access_confirmed": True,
+        "money_decimals": max(units["price_decimals"] + units["quantity_decimals"], BINANCE_FEE_ROUNDING_SCALE),
+        "capabilities": dict(BINANCE_CAPABILITIES),
+        "mandate": {"operating": {}, "expires_ns": end, "disposal_cutoff_ns": cutoff},
+        "account_inception_ms": time.time_ns() // 1_000_000 - 1,
+        "fee_rounding_scale": BINANCE_FEE_ROUNDING_SCALE,
+        "command_key": args.command_key,
+    }
+
+
 def live_initial_config(policy, args, rules, multiplier, band, market_rules, directory, identity):
-    required = {"deployment", "account", "account_policy", "account_product_access_confirmed", "money_decimals",
-                "capabilities", "mandate", "account_inception_ms", "fee_rounding_scale", "command_key"}
-    if not isinstance(policy, dict) or set(policy) != required:
-        raise Refused("Live policy requires " + ", ".join(sorted(required)))
-    # The ws-fapi command connection's key type, declared by the approver in
-    # the policy. Selection (final design, "Binance 连接"):
-    # an already authorized Ed25519 key of this account is
-    # preferred (ed25519: one session.logon per connection; every command
-    # still carries timestamp and recvWindow); hmac only when the account has
-    # no authorized Ed25519 key. This tool never creates, changes or reads a
-    # key, nor opens a key file or the instance environment to choose.
-    if policy["command_key"] not in ("hmac", "ed25519"):
-        raise Refused("command_key must be hmac or ed25519 (the key type of the ws-fapi command connection)")
     if policy["command_key"] == "hmac":
-        print("mm-mkconfig: review: command_key hmac: confirm this account has no already authorized "
-              "Ed25519 API key; an existing authorized Ed25519 key is preferred (command_key ed25519, "
-              "session.logon). No key is created or changed for this.", file=sys.stderr)
-    if policy["account_product_access_confirmed"] is not True:
-        raise Refused("account product eligibility must be confirmed")
+        print("mm-mkconfig: review: command_key hmac: an already authorized Ed25519 API key of this "
+              "account is preferred (--command-key ed25519, session.logon). No key is created or changed.",
+              file=sys.stderr)
     mandate = policy["mandate"]
-    if args.symbol != "SOLUSDC" or mandate.get("operating") != {}:
-        raise Refused("Live expects SOLUSDC and an operating authorization ({}; the dedicated account's "
-                      "equity is the only capital mode and no stress scenario is configured)")
-    for retired in ("capital_authorization",):
-        if retired in mandate:
-            raise Refused(f"mandate.{retired} is retired: the dedicated account's equity is the only capital mode")
-    end = mandate.get("expires_ns")
-    cutoff = mandate.get("disposal_cutoff_ns")
-    if type(end) is not int or type(cutoff) is not int or not time.time_ns() < end <= cutoff <= U64:
-        raise Refused("Live policy requires reviewed operating and disposal deadlines")
+    if args.symbol != "SOLUSDC":
+        raise Refused("Live expects SOLUSDC")
+    end = mandate["expires_ns"]
+    cutoff = mandate["disposal_cutoff_ns"]
+    if not time.time_ns() < end <= cutoff <= U64:
+        raise Refused("--operate-until must be in the future and no later than --dispose-by")
     units = rules["units"]
     money = policy["money_decimals"]
     if type(money) is not int or not units["price_decimals"] + units["quantity_decimals"] <= money <= 18:
@@ -520,11 +550,10 @@ def prepare_live(args, directory):
         raise Refused("Live initialization requires a fresh Trader directory")
     if os.path.realpath(directory) != directory:
         raise Refused("Live Trader directory must be unaliased")
-    with open(args.live_policy) as source:
-        policy = json.load(source)
     body, digest = read_instruments(args.bin, args.venue, args.symbol, directory)
     rules, multiplier, limits, band, market = binance(body, args.symbol)
     check_rules(rules)
+    policy = derived_policy(args, rules, directory)
     config = live_initial_config(policy, args, rules, multiplier, band, market, directory, market_identity(body, args.symbol))
     symbol = one(body["symbols"], args.symbol, "symbol")
     raw_fee = symbol.get("liquidationFee")
@@ -555,7 +584,10 @@ def main(argv=None):
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--live-policy", required=True, help="reviewed Live account and funding authority for a fresh instance")
+    ap.add_argument("--operate-until", required=True, help="end of the operating authorization (ISO 8601 with offset)")
+    ap.add_argument("--dispose-by", required=True, help="disposal deadline, at or after --operate-until (ISO 8601 with offset)")
+    ap.add_argument("--command-key", choices=["hmac", "ed25519"], default="hmac",
+                    help="key type of the ws-fapi command connection (credentials come only from the instance env)")
     ap.add_argument("--exclusive-request-scopes", action="store_true",
                     help="affirm exclusive use of every configured IP/account/WS request scope")
     a = ap.parse_args(argv)
