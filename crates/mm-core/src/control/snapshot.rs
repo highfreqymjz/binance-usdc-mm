@@ -533,13 +533,13 @@ impl ControlSnapshot {
         self.schema_version == SNAPSHOT_SCHEMA_VERSION && (self.published_at_ns..self.valid_until_ns).contains(&now_ns)
     }
 
-    /// Whether half of the time this reference covers has passed since the
-    /// cut its values were solved at. The cover ends at `active_valid_until_ns`
-    /// (validity and the continuation's validity).
-    /// This is a scheduling trigger. Installation must still check H.
-    pub fn renewal_due(&self, now_ns: u64) -> bool {
-        let covered_ns = self.active_valid_until_ns().saturating_sub(self.published_at_ns);
-        now_ns >= self.published_at_ns.saturating_add(covered_ns / 2)
+    /// Whether a successor must start now to be installed before this
+    /// reference's cover ends at `active_valid_until_ns` (validity and the
+    /// continuation's validity): H − t ≤ Ĉ_solve + Ĉ_delivery, with
+    /// `lead_ns` the measured solve and delivery cost (no fixed fraction of
+    /// H). This is a scheduling trigger. Installation must still check H.
+    pub fn renewal_due(&self, now_ns: u64, lead_ns: u64) -> bool {
+        self.active_valid_until_ns().saturating_sub(now_ns) <= lead_ns
     }
 }
 

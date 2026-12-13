@@ -4443,14 +4443,16 @@ impl ControlSolver {
         if let Some(candidate) = candidate {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
                 (m.market.parameters_sha256 != candidate.parameters_sha256
-                    && !(first_release_pending && parameter_only_update(m, candidate)
-                        && replay_state.is_some_and(|state| state.clock_ns < m.expires_ns)))
+                    && !(first_release_pending && parameter_only_update(m, candidate)))
                     || m.market.time_origin_ns != candidate.time_origin_ns
                     || m.market.features != MarketFeature::law(candidate.imbalance_levels).to_vec()
-                    || replay_state.is_some_and(|state| state.clock_ns >= m.expires_ns
+                    // Reaching the review time re-reads the evidence, except
+                    // while the first release is still being solved: that
+                    // solve is carried through (the review bounds no use).
+                    || replay_state.is_some_and(|state| !first_release_pending && (state.clock_ns >= m.expires_ns
                         || (expires_ns.is_some_and(|end| end > m.expires_ns)
                             && (m.expires_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
-                                || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns)))))
+                                || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns, renewal_lead_ns))))))
                     || m.market.qualification.is_some() != candidate.prospective.is_some()
                     || current.position.as_ref().is_some_and(|(sequence, _, state)| {
                         if let Some(installed) = &state.model {
@@ -4539,7 +4541,7 @@ impl ControlSolver {
             let stats = &current.statistics.condition_exposure;
             let prior = &held.market.conditional_exposure;
             let due = state.control.as_ref().is_some_and(|control|
-                control.renewal_due(state.clock_ns)
+                control.renewal_due(state.clock_ns, renewal_lead_ns)
                     && control.active_model_sha256() == held_sha.as_str());
             if stats.complete && !stats.points.is_empty()
                 && stats.parameters_sha256.as_ref() == Some(&held.market.parameters_sha256)
@@ -4743,7 +4745,7 @@ impl ControlSolver {
                     && model.expires_ns > state.clock_ns
                     && model.sha256().is_ok_and(|model_sha| model_sha == sha)
                     && model.market.shares_memory_basis(&candidate.market))
-                    .then(|| (model, sha.to_owned(), control.renewal_due(state.clock_ns)
+                    .then(|| (model, sha.to_owned(), control.renewal_due(state.clock_ns, renewal_lead_ns)
                         && model.market.parameters_sha256 != candidate.market.parameters_sha256))
             });
             // `encoded`: the candidate comes with its journal encoding; the
@@ -4787,7 +4789,7 @@ impl ControlSolver {
                     // reconciled wealth before anything is sent.
                     reference.active_model_sha256() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
-                        && !reference.renewal_due(now_ns)
+                        && !reference.renewal_due(now_ns, renewal_lead_ns)
                         && reference.covers(now_ns)
                         && state.check_control_applicability(reference, now_ns).is_ok()
                 });
@@ -4896,7 +4898,7 @@ impl ControlSolver {
                     // incumbent stays only while it still applies (a
                     // partial, defaulted or no longer applicable table is
                     // never published).
-                    let renewal_due = last_snapshot.is_some_and(|previous| previous.renewal_due(now_ns));
+                    let renewal_due = last_snapshot.is_some_and(|previous| previous.renewal_due(now_ns, renewal_lead_ns));
                     let (next, refusal) = mm_core::control::snapshot::next_publication(
                         snapshot.take(), incumbent_usable, renewal_due,
                         || if m.evidence_covered_by(&evidence_through) {
