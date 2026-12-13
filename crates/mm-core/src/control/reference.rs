@@ -467,6 +467,17 @@ pub(crate) struct SideDomain {
 }
 
 impl SideDomain {
+    /// Only the independently tracked own level can precede the sorted
+    /// run. The rest were generated in increasing improvement order.
+    pub(crate) fn level_index(&self, improve: i64) -> Option<usize> {
+        let (first, ordered) = self.levels.split_first()?;
+        if first.improve_ticks == improve {
+            Some(0)
+        } else {
+            ordered.binary_search_by_key(&improve, |level| level.improve_ticks).ok().map(|index| index + 1)
+        }
+    }
+
     fn command(&self, side: usize, level: &Level, lots: u64) -> RelativeCommand {
         if self.amend {
             RelativeCommand::Amend { side, improve_ticks: level.improve_ticks, lots }
@@ -628,13 +639,19 @@ impl CandidateDomain {
                 let distance = inside.unsigned_abs();
                 inside < 0 && usize::try_from(distance - 1).ok().is_none_or(|index| index >= depth.len() || !lawful(index))
             });
-            out.lawless_prices = u32::try_from((0..depth.len()).filter(|&index| !lawful(index)).count()).unwrap_or(u32::MAX);
+            let lawless = (0..depth.len()).filter(|&index| !lawful(index)).count();
+            out.lawless_prices = u32::try_from(lawless).unwrap_or(u32::MAX);
             out.covered_depth_ticks = (0..depth.len()).rposition(lawful).map_or(0, |index| index as u64 + 1);
             let deep = (0..depth.len()).rev().filter_map(|index| lawful(index).then_some(-((index + 1) as i64)));
-            let prices: Vec<i64> = tracked.into_iter().chain(deep).chain(0..spread).collect();
-            super::inventory::reserve_solver_items::<Level>(work, prices.len())?;
-            out.levels.try_reserve_exact(prices.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: candidate levels"))?;
-            for improve_ticks in prices {
+            // The price interval may span many ticks. Admit the real
+            // levels before enumerating it, with no duplicate price vector.
+            let count = usize::try_from(spread).ok()
+                .and_then(|n| n.checked_add(depth.len() - lawless))
+                .and_then(|n| n.checked_add(usize::from(tracked.is_some())))
+                .ok_or("candidate price count overflow")?;
+            super::inventory::reserve_solver_items::<Level>(work, count)?;
+            out.levels.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: candidate levels"))?;
+            for improve_ticks in tracked.into_iter().chain(deep).chain(0..spread) {
                 let Ok(price_ticks) = price(best, side, improve_ticks) else { continue };
                 let (least, most) = sizes.sizes(side, price_ticks, amend)?;
                 let minimum = least.max(1);
@@ -657,8 +674,10 @@ impl CandidateDomain {
                 RelativeCommand::Post { improve_ticks, lots, .. } => (false, improve_ticks, lots),
                 RelativeCommand::Amend { improve_ticks, lots, .. } => (true, improve_ticks, lots),
             };
-            side.amend == amend && side.levels.iter()
-                .any(|level| level.improve_ticks == improve && (level.minimum..=level.maximum).contains(&lots))
+            side.amend == amend && side.level_index(improve).is_some_and(|index| {
+                let level = &side.levels[index];
+                (level.minimum..=level.maximum).contains(&lots)
+            })
         })
     }
 
@@ -669,11 +688,25 @@ impl CandidateDomain {
         let mut pairs = u128::from(bid.cancel).saturating_mul(ask.count())
             .saturating_add(u128::from(ask.cancel).saturating_mul(bid.count()))
             .saturating_sub(u128::from(bid.cancel && ask.cancel));
-        for bid_level in &bid.levels {
-            for ask_level in ask.levels.iter().filter(|ask_level| bid_level.price_ticks < ask_level.price_ticks) {
-                pairs = pairs.saturating_add(
-                    u128::from(bid_level.sizes()).saturating_mul(u128::from(ask_level.sizes())),
-                );
+        // Only the optional leading tracked level can be out of
+        // price order. Count it separately on each side. The rest are
+        // increasing bids and decreasing asks: once an ask crosses a
+        // bid it also crosses all higher bids. Sweep each level once.
+        if let (Some((first_bid, bids)), Some((first_ask, asks))) =
+            (bid.levels.split_first(), ask.levels.split_first())
+        {
+            let above = ask.levels.iter().filter(|a| first_bid.price_ticks < a.price_ticks)
+                .map(|a| u128::from(a.sizes())).sum::<u128>();
+            pairs = pairs.saturating_add(u128::from(first_bid.sizes()).saturating_mul(above));
+            let mut end = asks.len();
+            let mut available = asks.iter().map(|a| u128::from(a.sizes())).sum::<u128>();
+            for b in bids {
+                while end > 0 && asks[end - 1].price_ticks <= b.price_ticks {
+                    end -= 1;
+                    available -= u128::from(asks[end].sizes());
+                }
+                let tracked = if first_ask.price_ticks > b.price_ticks { u128::from(first_ask.sizes()) } else { 0 };
+                pairs = pairs.saturating_add(u128::from(b.sizes()).saturating_mul(available + tracked));
             }
         }
         1_u128.saturating_add(bid.count()).saturating_add(ask.count()).saturating_add(pairs)
@@ -693,7 +726,8 @@ impl CandidateDomain {
     fn crosses(&self, plan: &[RelativeCommand]) -> bool {
         let level = |command: RelativeCommand| match command {
             RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => {
-                self.sides[side].levels.iter().find(|level| level.improve_ticks == improve_ticks).map(|level| level.price_ticks)
+                let domain = &self.sides[side];
+                domain.level_index(improve_ticks).map(|index| domain.levels[index].price_ticks)
             }
             RelativeCommand::Cancel { .. } => None,
         };

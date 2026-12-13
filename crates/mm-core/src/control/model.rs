@@ -243,6 +243,12 @@ pub struct ConditionalExposureEvidence {
 }
 
 impl ConditionalExposureEvidence {
+    fn same_support(&self, other: &Self) -> bool {
+        self.parameters_sha256 == other.parameters_sha256
+            && self.partition == other.partition && self.complete == other.complete
+            && self.covered_seconds == other.covered_seconds && self.points == other.points
+    }
+
     /// The same observed stays under another parameter identity on the same
     /// memory basis. The partition is fitted per parameters, so it is left
     /// for that fit (`fit_partition`).
@@ -1482,6 +1488,21 @@ pub struct PhaseSelection {
 }
 
 impl ConfirmationLatencyLaw {
+    // Selection gains and sample clocks govern prospective scoring only.
+    // Keep support, outcome sources, the selected phases and error bounds.
+    fn same_prediction(&self, other: &Self) -> bool {
+        self.operations == other.operations && self.answered == other.answered
+            && self.amend_terminated == other.amend_terminated && self.rejected == other.rejected
+            && self.thinning == other.thinning && self.resolution == other.resolution
+            && self.answered_tail_seconds == other.answered_tail_seconds
+            && self.phase_breakpoints == other.phase_breakpoints
+            && self.basis.iter().zip(&other.basis).all(|(a, b)|
+                a.source == b.source && a.hazard_ratio == b.hazard_ratio
+                && a.outcome_share_known == b.outcome_share_known
+                && a.rejection_share == b.rejection_share && a.termination_share == b.termination_share
+                && a.rejection_source == b.rejection_source)
+    }
+
     /// The production phase breakpoints of `operation` (None: every
     /// retained point).
     pub fn phase_breakpoints(&self, operation: CommandOperation) -> Option<&[f64]> {
@@ -1657,13 +1678,31 @@ impl ExecutionLaw {
     /// cut (Tokyo 2026-12-13: 580 switches in 3 minutes, each differing only
     /// in `queue_removal` evidence and the build cut).
     pub fn same_command_parameters(&self, other: &Self) -> bool {
-        self.service == other.service
+        // Compare the functions read by the kernel. Observation counts
+        // stay on the frozen law for recovery checks (missing_from), and
+        // advance independently in the learner's evidence checkpoint.
+        let delay = |law: &ReportDelayLaw| (law.immediate_share(), law.rate());
+        self.service.public == other.service.public
+            && self.service.rows.len() == other.service.rows.len()
+            && self.service.rows.iter().zip(&other.service.rows).all(|(a, b)|
+                a.condition == b.condition && a.allocation_probability == b.allocation_probability)
             && self.disposal_depth == other.disposal_depth
-            && self.touch_depth == other.touch_depth
-            && self.report_delay == other.report_delay
-            && self.fee_residual == other.fee_residual
-            && self.price_residual == other.price_residual
-            && self.confirmation_latency == other.confirmation_latency
+            && match (&self.touch_depth, &other.touch_depth) {
+                (Some(a), Some(b)) => a.lot_atoms == b.lot_atoms && a.after_shift == b.after_shift,
+                (None, None) => true,
+                _ => false,
+            }
+            && self.report_delay.as_ref().map(delay) == other.report_delay.as_ref().map(delay)
+            && (self.fee_residual.observations == 0) == (other.fee_residual.observations == 0)
+            && self.fee_residual.schedule == other.fee_residual.schedule
+            && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate
+            && self.price_residual.identified == other.price_residual.identified
+            && self.price_residual.tilt == other.price_residual.tilt
+            && match (&self.confirmation_latency, &other.confirmation_latency) {
+                (Some(a), Some(b)) => a.same_prediction(b),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1845,7 +1884,7 @@ impl Model {
             && self.support == other.support
             && self.market.parameters_sha256 == other.market.parameters_sha256
             && self.market.shares_memory_basis(&other.market)
-            && self.market.conditional_exposure == other.market.conditional_exposure
+            && self.market.conditional_exposure.same_support(&other.market.conditional_exposure)
             && self.queue_filter_budget == other.queue_filter_budget
             && self.execution.same_execution_parameters(&other.execution)
     }

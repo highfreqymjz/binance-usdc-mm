@@ -210,10 +210,20 @@ impl<'a> LearningReceipt<'a> {
     /// discarded the open trade nodes (Tokyo 12-13: Official-Mark
     /// `uncovered_updates` 252 of 562 at 1 s marks).
     pub(crate) fn observes_history_frame(frame: &Frame) -> bool {
-        !frame.source.starts_with("private/")
-            && !matches!(frame.source.as_str(), "public/transport" | "public/transport/depth")
-            && !(!frame.source.starts_with("public/")
-                && frame.facts.iter().all(|fact| matches!(fact, mm_core::input::Fact::AuthorityObservation(_))))
+        use mm_core::input::Fact;
+        if frame.source.starts_with("private/")
+            || matches!(frame.source.as_str(), "public/transport" | "public/transport/depth")
+        {
+            return false;
+        }
+        // Recovery can commit historical Funding, account and matching
+        // receipts long after capture. Those update Core and private
+        // statistics, never the public receive clock. A mixed frame with
+        // any market fact still passes through every continuity gate.
+        frame.source.starts_with("public/") || frame.facts.iter().any(|fact| matches!(fact,
+            Fact::PublicObservation(_) | Fact::OfficialMark(_) | Fact::ReferencePrice(_)
+            | Fact::PublicTrade(_) | Fact::HistoricalPublicTrade(_) | Fact::Ticker(_)
+            | Fact::BookSnapshot(_) | Fact::BookDelta(_) | Fact::BookInvalid(_)))
     }
 
     /// Reconstruct a Learner observation from one committed EvidenceApplied record.

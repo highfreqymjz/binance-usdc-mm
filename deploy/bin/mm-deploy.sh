@@ -47,6 +47,27 @@ real=mm-real@$instance.service
 watchdog=mm-watchdog@$instance.service
 bin=/opt/mm/current/bin
 
+# Serialize maintenance (including handback) on the target. Only the Rust
+# authority grants a send permit. This lock just excludes another operator.
+if [[ $1 != status ]]; then
+  exec 9>/run/lock/mm-deploy-$instance.lock
+  flock -n 9 || { echo "another mm operation is in progress" >&2; exit 75; }
+fi
+protect_on_exit=0
+restore_protection() {
+  local rc=$?
+  trap - EXIT
+  if (( protect_on_exit )); then
+    echo "operation interrupted or refused; requesting independent watchdog" >&2
+    systemctl start "$watchdog" || { echo "watchdog start failed" >&2; exit 3; }
+  fi
+  exit "$rc"
+}
+trap restore_protection EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 as_mm() {
   sudo -n -u mm bash -c 'set -a; . "$1"; set +a; shift; exec "$@"' _ "$env" "$@"
 }
@@ -65,8 +86,8 @@ as_mm() {
 # the watchdog's ledger intact (it is restarted on any failure) or a
 # finished handback; running start again resumes from the marker.
 handback_verify() {
-  as_mm "$bin/exchange-connectors" --venue "$(set -a; . "$env"; echo "$VENUE")" \
-      --environment live --symbol "$(set -a; . "$env"; echo "$SYMBOL")" \
+  as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
+      --environment live --symbol "$(as_mm printenv SYMBOL)" \
       wal-verify --wal "$1" | python3 -I -c '
 import json, sys
 report = json.load(sys.stdin)
@@ -78,82 +99,137 @@ retained = not report.get("gap") or any(isinstance(result, dict) and "Ok" in res
                                         for _, result in checkpoints)
 if type(head) is not int or head <= 0 or report.get("torn_tail") or not retained:
     sys.exit("ledger is not a complete verified chain")
-print(head)'
+print(head, report["head_sha256"])'
 }
 
 handback_fail() {
-  echo "$1: the watchdog keeps protecting on $dir/emergency; run start again to resume" >&2
-  systemctl start "$watchdog"
+  echo "$1: handback incomplete; run start again to resume" >&2
   exit 3
 }
 
-# The stopped watchdog's writer lease (authority.json, CLOCK_MONOTONIC)
-# must have provably expired before the Trader acquires it; otherwise the
-# Trader refuses to start and the watchdog takes over again. Every branch
-# that ends a handback passes here.
-handback_lease_expired() {
-  python3 -I -c '
-import json, sys, time
-lease = json.load(open(sys.argv[1]))["lease"]
-while time.clock_gettime_ns(time.CLOCK_MONOTONIC) <= lease["valid_until_ns"]:
-    time.sleep(0.2)' "$dir/authority.json"
+# Release the shared lock before sleeping. Neither a torn read nor a
+# previous boot's later monotonic sample can serve as a lease receipt.
+start_primary() {
+  python3 -I - "$dir/config.json" "$real" <<'PY_LEASE'
+import fcntl, hashlib, json, subprocess, sys, time
+config, unit = sys.argv[1:]
+execution = json.load(open(config))["execution"]
+clock = time.monotonic_ns
+def systemd(*args):
+    data = json.loads(subprocess.check_output(["busctl", "--json=short", *args]))["data"]
+    return data[0] if isinstance(data, list) else data
+# The unit's own start timeout, including its manager default. The lease
+# duration governs fencing only, not the time needed to replay the WAL.
+manager = "org.freedesktop.systemd1"
+path = systemd("call", manager, "/org/freedesktop/systemd1", manager + ".Manager", "LoadUnit", "s", unit)
+timeout = systemd("get-property", manager, path, manager + ".Service", "TimeoutStartUSec")
+if not 0 < timeout < 2**64 - 1:
+    sys.exit("a finite systemd start timeout is required")
+def read_lease():
+    try:
+        source = open(execution["authority"], "rb")
+    except FileNotFoundError:
+        return None
+    with source:
+        fcntl.flock(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        record = json.load(source)
+    lease = record["lease"]
+    encoded = json.dumps(lease, ensure_ascii=False, separators=(",", ":")).encode()
+    if record["hash"] != hashlib.sha256(encoded).hexdigest() or lease["epoch"] != execution["clock_epoch"]:
+        sys.exit("invalid authority hash or epoch")
+    if lease["last_lower_ns"] > clock():
+        sys.exit("fencing clock regressed; cannot establish lease expiry")
+    return lease
+def active():
+    return subprocess.check_output(["systemctl", "show", "--value", "-p", "ActiveState", unit], text=True).strip()
+def wait_for(mode, since):
+    deadline = since + timeout * 1000
+    while clock() < deadline:
+        try:
+            lease = read_lease()
+            if mode == "expired":
+                if lease is None or lease["valid_until_ns"] <= clock():
+                    return
+            elif (lease and lease["owner"] == execution["owner"] and lease["term"] > 0
+                  and since <= lease["last_lower_ns"] and clock() < lease["valid_until_ns"]):
+                return
+        except (BlockingIOError, json.JSONDecodeError):
+            pass
+        if mode == "primary" and active() != "active":
+            sys.exit("Trader stopped before confirming its writer lease")
+        time.sleep(0.2)
+    sys.exit("systemd startup budget expired waiting for " + mode + " lease")
+state = active()
+if state in ("inactive", "failed"):
+    wait_for("expired", clock())
+    since = clock()
+    subprocess.run(["systemctl", "start", unit], check=True)
+elif state == "active":
+    # A repeated start must observe renewal, not a term change. The
+    # previous instance's unexpired lease cannot satisfy this check.
+    since = clock()
+else:
+    sys.exit("Trader changing state: " + state)
+wait_for("primary", since)
+PY_LEASE
 }
 
 handback() {
-  local stamp archive head promoted marker=$dir/handback.pending
-  if systemctl is-active --quiet "$real"; then
+  local active archive head identity promoted backup staging marker=$dir/handback.pending
+  active=$(systemctl show --value -p ActiveState "$real")
+  if [[ $active != inactive && $active != failed ]]; then
     echo "a watchdog takeover is present while the Trader runs: not handing back" >&2
     exit 3
   fi
   systemctl stop "$watchdog"
+  if [[ -f $marker ]]; then
+    archive=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"])' "$marker")
+    [[ $archive == "$dir/archive/handback-"* && $archive == "$(realpath -e -- "$archive")" &&
+       ${archive##*/} =~ ^handback-[a-zA-Z0-9]+$ ]] || handback_fail "invalid handback archive"
+  fi
   if [[ -f $marker && ! -e $dir/emergency/core.wal ]]; then
     # Interrupted after the emergency ledger was archived: the promoted
     # ledger and handback.json are already in place.
     [[ -f $dir/handback.json ]] || { echo "handback marker without its emergency ledger or handback.json: inspect $dir" >&2; exit 3; }
-    archive=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"])' "$marker")
+    identity=$(handback_verify "$archive/emergency/core.wal")
+    promoted=$(handback_verify "$dir/core.wal")
+    [[ $identity == "$promoted" ]] || handback_fail "archived and promoted ledgers differ"
     mv -- "$marker" "$archive/handback.pending"
     sync -f -- "$dir"
-    handback_lease_expired
     return 0
   fi
   # The head is read from the emergency ledger itself on every attempt: a
   # failed attempt restarts the watchdog, which may append to it before
   # the resume, so a head kept in the marker could be stale.
-  head=$(handback_verify "$dir/emergency/core.wal") || handback_fail "the emergency ledger does not verify"
-  if [[ -f $marker ]]; then
-    archive=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"])' "$marker")
-  else
-    stamp=$(date -u +%Y%m%dT%H%M%SZ)
-    archive=$dir/archive/handback-$stamp
+  identity=$(handback_verify "$dir/emergency/core.wal") || handback_fail "the emergency ledger does not verify"
+  head=${identity%% *}
+  if [[ ! -f $marker || -e $archive/emergency ]]; then
+    install -d -o mm -g mm -m 0750 "$dir/archive"
+    archive=$(mktemp -d "$dir/archive/handback-XXXXXXXXXX")
+    chown mm:mm "$archive"
   fi
   printf '{"archive":"%s","head":%s}\n' "$archive" "$head" >"$marker.new"
   chown mm:mm "$marker.new"
   sync -- "$marker.new"
   mv -f -- "$marker.new" "$marker"
   sync -f -- "$dir"
-  install -d -o mm -g mm -m 0750 "$dir/archive" "$archive" "$archive/primary"
-  # Primary segments leave for the archive (resumable: what is left moves).
-  # Copies carry the .promoted suffix or sit in promoting/ until the whole
-  # promoted ledger verifies; a resume after a partial promotion archives
-  # those partial segments too and copies again from the intact emergency
-  # ledger, so nothing is lost.
-  find "$dir" -maxdepth 1 -name 'core.wal*' ! -name '*.promoted' -exec mv -t "$archive/primary" -- {} +
-  sync -f -- "$archive/primary"
-  # Copy, never move, the emergency ledger, and verify the copy.
+  # Never reuse staged files: the emergency writer may have advanced
+  # and reclaimed segments since a previous attempt. Keep every displaced
+  # primary (including partial promotions) in a distinct archive directory.
+  staging=$(mktemp -d "$dir/promoting-XXXXXXXXXX")
+  chown mm:mm "$staging"
   for segment in "$dir"/emergency/core.wal*; do
     [[ -e $segment ]] || continue
-    install -o mm -g mm -m 0640 -- "$segment" "$dir/$(basename -- "$segment").promoted" \
-      || handback_fail "copying $segment failed"
+    install -o mm -g mm -m 0640 -- "$segment" "$staging/$(basename -- "$segment")"
   done
-  sync -f -- "$dir"
-  install -d -o mm -g mm -m 0750 "$dir/promoting"
-  for segment in "$dir"/core.wal*.promoted; do
-    mv -f -- "$segment" "$dir/promoting/$(basename -- "${segment%.promoted}")"
-  done
-  promoted=$(handback_verify "$dir/promoting/core.wal") || handback_fail "the promoted copy does not verify"
-  [[ $promoted == "$head" ]] || handback_fail "the promoted copy ends at $promoted, not $head"
-  find "$dir/promoting" -maxdepth 1 -name 'core.wal*' -exec mv -t "$dir" -- {} +
-  rmdir -- "$dir/promoting"
+  sync -f -- "$staging"
+  promoted=$(handback_verify "$staging/core.wal") || handback_fail "the promoted copy does not verify"
+  [[ $promoted == "$identity" ]] || handback_fail "the WAL sequence or chain hash changed"
+  backup=$(mktemp -d "$archive/primary-XXXXXXXXXX")
+  find "$dir" -maxdepth 1 -name 'core.wal*' -exec mv -t "$backup" -- {} +
+  sync -f -- "$backup"
+  find "$staging" -maxdepth 1 -name 'core.wal*' -exec mv -t "$dir" -- {} +
+  rmdir -- "$staging"
   sync -f -- "$dir"
   printf '{"schema":"mm-handback-v1","last_sequence":%s}\n' "$head" >"$dir/handback.json.new"
   chown mm:mm "$dir/handback.json.new"
@@ -163,55 +239,31 @@ handback() {
   sync -f -- "$dir"
   # Protection ownership moves only now: the promoted ledger is complete and
   # named. The emergency ledger is archived whole, then the marker leaves.
-  mv -- "$dir/emergency" "$archive/emergency"
+  mv -T -- "$dir/emergency" "$archive/emergency"
+  sync -f -- "$dir"
   mv -- "$marker" "$archive/handback.pending"
   sync -f -- "$dir"
-  handback_lease_expired
   echo "watchdog takeover handed back at record $head; primary segments archived in $archive"
 }
 
 do_start() {
+  protect_on_exit=1
   [[ -f $env ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
   if [[ ! -f $dir/config.json ]]; then
     install -d -o mm -g mm -m 0750 "$dir"
-    # shellcheck disable=SC1090
-    symbol=$(set -a; . "$env"; echo "$SYMBOL")
-    venue=$(set -a; . "$env"; echo "$VENUE")
+    symbol=$(as_mm printenv SYMBOL)
+    venue=$(as_mm printenv VENUE)
     as_mm python3 -I "$bin/mm-mkconfig.py" --venue "$venue" --symbol "$symbol" --out "$dir"
   fi
   if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
     handback
   fi
-  # The Trader takes the writer lease before the watchdog starts. The
-  # watchdog takes over the moment it sees an expired lease
-  # (watchdog.rs: no grace), and every start begins with one: after a stop
-  # or a handback nobody renews it. Started first, the watchdog won that
-  # race while the Trader was still reading its WAL, and the Trader then
-  # refused the watchdog's fresh lease (Tokyo, 2026-12-13 06:37:46 UTC).
-  # The watchdog starts once the Trader holds a newer term, or once the
-  # Trader has stopped, in which case it takes over and protects.
-  local term
-  term=$(lease_term)
-  systemctl start "$real"
-  while systemctl is-active --quiet "$real" && (( $(lease_term) <= term )); do
-    sleep 0.2
-  done
+  start_primary
   systemctl start "$watchdog"
+  systemctl is-active --quiet "$watchdog"
+  systemctl is-active --quiet "$real"
+  protect_on_exit=0
   systemctl --no-pager --lines=0 status "$real" "$watchdog" || true
-}
-
-# The writer lease's term (authority.json), 0 before the first lease and -1
-# while a write in progress leaves the record unreadable (read again).
-lease_term() {
-  python3 -I -c '
-import json, os, sys
-if not os.path.exists(sys.argv[1]):
-    print(0)
-else:
-    try:
-        print(int(json.load(open(sys.argv[1]))["lease"]["term"]))
-    except (ValueError, KeyError, TypeError):
-        print(-1)' "$dir/authority.json"
 }
 
 unit_never_started() {
@@ -231,24 +283,25 @@ do_stop() {
     echo "no previous instance to stop"
     return 0
   fi
+  protect_on_exit=1
   invocation=$(systemctl show --property=InvocationID --value "$real")
   # An inactive unit has no InvocationID: its last run's identity is in the
   # journal (systemd stamps every record of a run with it). Without this an
   # instance already stopped clean and flat was refused as unclean and the
   # update stopped before switching (Tokyo, 2026-12-13).
-  if [[ -z $invocation ]]; then
-    invocation=$(journalctl -u "$real" -o json -n 50 --no-pager | python3 -I -c '
+  if [[ -z $invocation || $invocation == 00000000000000000000000000000000 ]]; then
+    invocation=$(journalctl -u "$real" -o json -n 1 --no-pager | python3 -I -c '
 import json, sys
 last = ""
 for line in sys.stdin:
     record = json.loads(line)
-    last = record.get("INVOCATION_ID") or record.get("_SYSTEMD_INVOCATION_ID") or last
+    last = record.get("INVOCATION_ID") or record.get("_SYSTEMD_INVOCATION_ID") or ""
 print(last)')
   fi
   systemctl stop "$real"
   active=$(systemctl show --property=ActiveState --value "$real")
   report=$dir/report.json
-  if [[ $active == inactive &&
+  if [[ $active == inactive && ! -e $dir/handback.pending && ! -e $dir/handback.json &&
         $invocation =~ ^[0-9a-f]{32}$ && $invocation != 00000000000000000000000000000000 &&
         -f $dir/report.invocation && $(<"$dir/report.invocation") == "$invocation" &&
         -f $report && ! -e $dir/emergency/core.wal ]] && python3 -I -c '
@@ -256,6 +309,11 @@ import json, sys
 r = json.load(open(sys.argv[1]))
 sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)' "$report"; then
     systemctl stop "$watchdog"
+    if [[ -e $dir/emergency/core.wal ]]; then
+      echo "takeover during stop; no flat receipt for the emergency WAL" >&2
+      exit 3
+    fi
+    protect_on_exit=0
     echo "stopped: flat and reconciled"
   elif [[ ( $active == inactive || $active == failed ) && -e $dir/emergency/core.wal ]] &&
        systemctl is-active --quiet "$watchdog"; then
@@ -264,9 +322,10 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
     # verified emergency ledger back (`handback`). A release from before the
     # stop receipt (report.invocation), or a Trader that failed and was taken
     # over, ends here.
+    protect_on_exit=0
     echo "stopped: the watchdog has taken over and keeps protecting; start hands back"
   else
-    echo "stopped unclean or with inventory: the watchdog keeps protecting ($watchdog)" >&2
+    echo "stop not certified flat; requesting independent protection ($watchdog)" >&2
     [[ -f $report ]] && python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print({k: r.get(k) for k in ("clean_shutdown","position","halted")})' "$report" >&2
     exit 1
   fi
@@ -287,28 +346,35 @@ do_status() {
 
 # Versions of the persistent formats of a binary, as one JSON line.
 versions() {
-  "$1" --venue binance --environment live --symbol VERSIONS versions 2>/dev/null || echo '{}'
+  "$1" --venue binance --environment live --symbol VERSIONS versions
 }
 
 # Install the uploaded release and handle persistent-format changes. The
 # instance is stopped (flat) before this runs.
 do_switch() {
   dest=$1
-  old=$(versions "$bin/exchange-connectors")
+  old='{}'
+  instance_state=fresh
+  if [[ -d $dir ]]; then
+    instance_state=existing
+    old=$(versions "$bin/exchange-connectors")
+  fi
   new=$(versions "$dest/bin/exchange-connectors")
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   change=$(python3 -I -c '
 import json, sys
 old, new = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+for v in ([old, new] if sys.argv[3] == "existing" else [new]):
+    if not all(type(v.get(k)) is int for k in ("state", "snapshot", "model", "online_stats")):
+        sys.exit("persistent versions unavailable; refusing switch")
 if not old or old.get("state") != new.get("state") or old.get("snapshot") != new.get("snapshot"):
     print("state")
 elif any(old.get(k) != new.get(k) for k in ("model", "online_stats")):
     print("model")
 else:
-    print("same")' "$old" "$new")
-  # A watchdog takeover is handed back by the new release's start; a Core
-  # state version change would archive the ledger the watchdog protects on.
-  if [[ $change == state && -e $dir/emergency/core.wal ]]; then
+    print("same")' "$old" "$new" "$instance_state")
+  # A format change must not archive a promoted but unreconciled ledger.
+  if [[ $change == state && ( -e $dir/emergency/core.wal || -e $dir/handback.pending || -e $dir/handback.json ) ]]; then
     echo "the Core state version changes while a watchdog takeover is present: not switching" >&2
     exit 3
   fi
@@ -339,11 +405,13 @@ case $operation in
   restart) do_stop; do_start ;;
   status) do_status ;;
   # A takeover is handed back before the install, which runs with every mm
-  # unit stopped: the watchdog stops only once the promoted ledger and
-  # handback.json are durable, and start brings both units back on it.
+  # unit stopped. The trap remains armed from handback through startup.
   switch)
     do_stop
-    if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then handback; fi
+    if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
+      protect_on_exit=1
+      handback
+    fi
     do_switch "$1"
     do_start ;;
   *) exit 64 ;;

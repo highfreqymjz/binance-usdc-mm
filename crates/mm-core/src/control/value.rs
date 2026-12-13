@@ -144,6 +144,7 @@ struct TailTable {
 }
 
 impl PoissonTails {
+    #[cfg(test)]
     pub(crate) fn new(mean: f64) -> Result<Self> {
         if !(mean.is_finite() && mean >= 0.0) {
             return Err("invalid Poisson mean".into());

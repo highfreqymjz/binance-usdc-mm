@@ -76,27 +76,58 @@ pub fn minimize(
     }
     let mut step = 1.0;
     let mut evaluations = 1;
+    let mut origin = x.clone();
+    let mut trial = x.clone();
     let termination = 'search: loop {
+        origin.copy_from_slice(&x);
         let mut moved = false;
         for j in 0..x.len() {
             for sign in [-1.0, 1.0] {
                 if let Some(reason) = stop() {
                     break 'search reason;
                 }
-                let mut candidate = x.clone();
-                candidate[j] += sign * step;
+                let previous = x[j];
+                x[j] += sign * step;
+                if x[j] == previous {
+                    continue;
+                }
                 evaluations += 1;
-                if let Ok(v) = objective(&candidate)
+                if let Ok(v) = objective(&x)
                     && v.is_finite()
                     && v < best - objective_resolution * best.abs()
                 {
-                    x = candidate;
                     best = v;
                     moved = true;
+                } else {
+                    x[j] = previous;
                 }
             }
         }
-        if !moved {
+        if moved {
+            // Pattern extension along the accepted sweep. Coupled cap and
+            // intercept moves can otherwise crawl along a likelihood ridge
+            // for many full sweeps at a fine mesh. Each extension doubles
+            // displacement from the sweep origin, and must pass the same
+            // full stable-law objective, improvement and resource checks.
+            loop {
+                if let Some(reason) = stop() {
+                    break 'search reason;
+                }
+                for ((target, value), base) in trial.iter_mut().zip(&x).zip(&origin) {
+                    *target = value + (value - base);
+                }
+                if trial == x || trial.iter().any(|value| !value.is_finite()) {
+                    break;
+                }
+                evaluations += 1;
+                let Ok(v) = objective(&trial) else { break };
+                if !v.is_finite() || v >= best - objective_resolution * best.abs() {
+                    break;
+                }
+                std::mem::swap(&mut x, &mut trial);
+                best = v;
+            }
+        } else {
             step *= 0.5;
         }
         let scale = x.iter().fold(1.0_f64, |largest, value| largest.max(value.abs()));

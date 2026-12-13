@@ -316,6 +316,9 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
                 .and_then(|lots| u64::try_from(lots).ok())
                 .ok_or("the cut's reduction booked more than it requested")?;
             if let Some(executed) = executed {
+                if executed > requested {
+                    return Err("Unknown: unbooked reduction exceeds remaining request".into());
+                }
                 let lots = i64::try_from(executed).map_err(|_| "reduction lots overflow")?;
                 initial.inventory = if side == 0 { initial.inventory.checked_add(lots) } else { initial.inventory.checked_sub(lots) }
                     .ok_or("reduction inventory overflow")?;

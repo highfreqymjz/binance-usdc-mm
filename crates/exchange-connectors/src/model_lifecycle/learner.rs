@@ -40,31 +40,6 @@ pub(crate) const MAX_CONTROL_BYTES: u64 = 1 << 20;
 
 // ---------------------------------------------------------------- control files
 
-/// Atomic, fsynced JSON publication bounded by `maximum_bytes`.
-fn publish_control(path: &Path, data: &impl Serialize, maximum_bytes: u64) -> Result<()> {
-    let tmp = path.with_extension("json.partial");
-    let file = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .create(true)
-        .mode(0o640)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let mut writer = std::io::BufWriter::with_capacity(1 << 16, file);
-    serde_json::to_writer(
-        super::evidence_checkpoint::LimitedWriter::new(&mut writer, maximum_bytes),
-        data,
-    )
-    .map_err(|e| e.to_string())?;
-    writer
-        .flush()
-        .and_then(|_| writer.get_ref().sync_all())
-        .map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    sync_directory(path.parent().ok_or("publication directory missing")?)
-}
-
 /// Atomic, fsynced write of bytes already encoded elsewhere.
 pub(super) fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("json.partial");
@@ -81,8 +56,12 @@ pub(super) fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_directory(path.parent().ok_or("status directory missing")?)
 }
 
-fn publish(path: &Path, data: &impl Serialize) -> Result<()> {
-    publish_control(path, data, MAX_CONTROL_BYTES)
+fn encode_status(data: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    serde_json::to_writer(
+        super::evidence_checkpoint::LimitedWriter::new(&mut bytes, MAX_CONTROL_BYTES), data,
+    ).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// One release of the model and its operating evidence, handed from the
@@ -98,6 +77,9 @@ pub struct Publication {
     /// neither copies nor re-encodes it beyond its WAL record.
     pub snapshot: Option<mm_core::engine::Encoded<ControlSnapshot>>,
     pub snapshot_sha256: Option<String>,
+    /// Only a fresh nonflat release measures propagation. Kept with
+    /// this exact payload until Core commits its installation.
+    pub solve_ns: Option<u64>,
     pub encoding_ns: u64,
     pub encoded_at: std::time::Instant,
 }
@@ -4222,20 +4204,10 @@ pub(super) enum Awaits {
 /// built and the observations its operator status reports.
 #[derive(Default)]
 pub(super) struct ControlSolver {
-    /// Measured wall time of the last completed solve (ns): with the
-    /// measured publication delivery it is how long before an installed
-    /// model's review end its successor must start (`renewal_lead_ns`).
-    last_solve_ns: u64,
-    /// Before any solve has delivered a control: a lower bound on the
-    /// renewal lead the solves so far have shown, doubled by each pass that
-    /// delivered none (`funding_horizon_from_facts`'s T = t + 2·lead). The
-    /// solve cost grows with T, so the T = 2·(cost + delivery) iteration is
-    /// started from below and rises to its fixed point, rather than the
-    /// first pass propagating to the end of the Funding evidence (hours) on
-    /// an unbounded budget before any release exists. Doubling reaches the
-    /// evidence end, the previous first horizon, in logarithmically many
-    /// passes if shorter horizons never deliver. 0 once a solve is measured.
-    unmeasured_lead_ns: u64,
+    pub(super) pending_status: Option<Vec<u8>>,
+    /// A censored attempt proves only that this much cover did not
+    /// suffice. It never becomes the measured renewal cost.
+    insufficient_cover_ns: u64,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -4301,14 +4273,14 @@ impl ControlSolver {
         public_service: mm_core::control::model::PublicServiceLaw,
         memory_continuity_interrupted: bool,
         solve_started: std::time::Instant,
-        status_path: &Path,
+        renewal_lead_ns: u64,
         publication_reserve_ns: u64,
     ) -> Result<Option<Arc<Publication>>> {
         let mut model = self.model.take();
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
         let mut last_publication = self.last_publication.take();
-        let snapshot_before = last_publication.as_ref().and_then(|publication| publication.snapshot_sha256.clone());
+        self.pending_status = None;
         // Statistics formed since the last reconciliation (restored, continued
         // across unobserved records, rebuilt or started empty) take the
         // outcome counts of every command the Core state retains before any
@@ -4440,15 +4412,14 @@ impl ControlSolver {
         // release. A model is renewed when its successor would otherwise
         // arrive after the review end: the last solve's measured duration
         // plus the measured encoding, queueing and installation.
-        let renewal_lead_ns = self.last_solve_ns.saturating_add(publication_reserve_ns);
         // One evolving model, not a series of replacements: before the first
         // value release a model is solved through to that release. A newer
         // parameter estimate on the same memory basis (same origin, features,
         // decays and channels: the memory carries over unchanged) waits for
         // it instead of restarting the solve; it is taken up by the next
         // release, paired with its own value (`Lifecycle` installs a model
-        // without its control only while no control is in force). Expiry,
-        // a changed basis or a lost memory still rebuild.
+        // without its control only while no control is in force). A changed
+        // basis or loss of memory still requires reconstruction.
         let first_release_pending = replay_state.is_some_and(|state| state.control.is_none())
             && last_publication.as_ref().is_none_or(|release| release.snapshot.is_none());
         let parameter_only_update = |m: &Model, candidate: &super::public_learner::MarketCandidate| {
@@ -4467,7 +4438,7 @@ impl ControlSolver {
                         || (expires_ns.is_some_and(|end| end > m.expires_ns)
                             && (m.expires_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
                                 || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns, renewal_lead_ns))))))
-                    || m.market.qualification.is_some() != candidate.prospective.is_some()
+                    || (!first_release_pending && m.market.qualification.is_some() != candidate.prospective.is_some())
                     || current.position.as_ref().is_some_and(|(sequence, _, state)| {
                         if let Some(installed) = &state.model {
                             state.model_unavailable.is_none()
@@ -4654,7 +4625,7 @@ impl ControlSolver {
                             state.clock_ns,
                             match state.control.as_ref() {
                                 Some(control) => control.active_valid_until_ns().saturating_sub(publication_reserve_ns),
-                                None if self.last_solve_ns > 0 => state.clock_ns.saturating_add(renewal_lead_ns),
+                                None if renewal_lead_ns > 0 => state.clock_ns.saturating_add(renewal_lead_ns),
                                 // No time rule: a span no clock reaches and an
                                 // Instant can still add (u64::MAX would overflow
                                 // `ResourceLimitedWork::new`'s deadline).
@@ -4716,10 +4687,7 @@ impl ControlSolver {
                             // its publication refute it (`queue_filter_budget`):
                             // only a refuted or first budget rebuilds.
                             previous.queue_filter_budget == queue_filter_budget &&
-                            // Publish the observation watermark even when the
-                            // new observations leave the mean rate unchanged.
                             previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
-                                && execution.fee_residual.observations == prior.fee_residual.observations
                                 && (execution.same_execution_parameters(prior)
                                     || (execution.same_command_parameters(prior)
                                     && execution.queue_removal.is_some() == prior.queue_removal.is_some()
@@ -4801,6 +4769,7 @@ impl ControlSolver {
                 None => (&**candidate, candidate_sha, false, Some(candidate)),
             };
             let mut snapshot = last_snapshot.cloned();
+            let mut priced = false;
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
             // The continuation, its model and the release all stand at the
@@ -4860,16 +4829,24 @@ impl ControlSolver {
             let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving && !needs_stays).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
-                // Unmeasured lead: what this pass has already spent is a
-                // lower bound on its own cost, together with the doubled
-                // bound of the passes before it.
-                let horizon_lead_ns = if self.last_solve_ns == 0 {
-                    let spent = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    renewal_lead_ns.max(self.unmeasured_lead_ns).max(spent.saturating_add(publication_reserve_ns))
-                } else {
-                    renewal_lead_ns
-                };
-                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions, horizon_lead_ns);
+                // Before any installation use a real observed command
+                // cycle as a scheduling scale, not the Funding calendar.
+                // Include setup already paid on this cut. Never fabricate
+                // a clock for a command with no evidence. A missed window
+                // expands the next proposal, subject to the same calendar.
+                let cycle = m.execution.confirmation_latency.as_ref().and_then(|law| {
+                    let post = law.answered[0].last()?.seconds;
+                    let cancel = law.answered[1].last()?.seconds;
+                    let ns = (post + cancel) * 1e9;
+                    (ns.is_finite() && ns > 0.0).then(|| ns.ceil() as u64)
+                });
+                let elapsed_ns = || u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let proposal = if renewal_lead_ns == 0 {
+                    cycle.map_or(0, |ns| ns.max(elapsed_ns()).saturating_add(publication_reserve_ns))
+                } else { renewal_lead_ns };
+                let proposal = proposal.max(self.insufficient_cover_ns);
+                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions, proposal);
+                let cover = funding.as_ref().ok().and_then(|scope| scope.operating_end_ns.checked_sub(state.clock_ns));
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
                 let inputs = mm_core::control::snapshot::ContinuationInputs {
@@ -4878,10 +4855,20 @@ impl ControlSolver {
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                     publication_reserve_ns,
                 };
-                let (continuation, solve, refresh) = state.local_continuation_from_facts(
+                let result = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
                     incumbent,
-                )?;
+                );
+                if let Some(span) = cover
+                    && span == proposal.saturating_mul(2)
+                    && elapsed_ns().saturating_add(publication_reserve_ns) >= span
+                    && result.is_err()
+                {
+                    // The proposal itself bound this attempt, not an
+                    // earlier settlement. Never shrink on a failure.
+                    self.insufficient_cover_ns = self.insufficient_cover_ns.max(span);
+                }
+                let (continuation, solve, refresh) = result?;
 
                 Ok((Arc::new(continuation), solve, refresh))
             })).transpose();
@@ -4943,7 +4930,7 @@ impl ControlSolver {
                             && state.check_inventory_funding(m, previous, now_ns).is_ok()
                     });
                     // A new Value release of this model at this cut when the one in force no longer applies or its
-                    // renewal is due (half its cover elapsed,
+                    // renewal is due (remaining cover within the installed lead,
                     // `ControlSnapshot::renewal_due`): one compatible
                     // Model+Value whole from the continuation
                     // `local_continuation_from_facts` just solved for `m`.
@@ -4967,7 +4954,9 @@ impl ControlSolver {
                             current.last_refusal = None;
                             // Keep the solve of the release just built for
                             // the next pass's refresh.
-                            self.release_solve = match (snapshot.as_ref(), fresh_solve.clone()) {
+                            priced = fresh_solve.is_some();
+                            if priced { self.insufficient_cover_ns = 0; }
+                            self.release_solve = match (snapshot.as_ref(), fresh_solve) {
                                 (Some(fresh), Some(solve)) => Some((fresh.sha256()?, solve)),
                                 _ => None,
                             };
@@ -5042,34 +5031,18 @@ impl ControlSolver {
                     adapter_binding: adapter_binding.clone(),
                     snapshot_sha256: snapshot.as_ref().map(|snapshot| snapshot.value().sha256()).transpose()?,
                     snapshot,
+                    solve_ns: priced.then(|| u64::try_from(encoding_started.saturating_duration_since(solve_started).as_nanos()).unwrap_or(u64::MAX)),
                     encoding_ns: u64::try_from(encoding_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     encoded_at: std::time::Instant::now(),
                 };
                 last_publication = Some(Arc::new(publication));
             }
         }
-        // The measured solve is the duration of a pass that delivered a new
-        // control snapshot. A pass stopped at its budget, refused, or one
-        // that only republished a model measures nothing: taking its length
-        // made the next budget that length again (Tokyo cc58fd1f,
-        // 2026-12-13: every first-release solve stopped at "publication
-        // deadline" after about 10 ms, 4957 times). Until a solve completes,
-        // the first solve is bounded by evidence only (final design §6.2).
-        let snapshot_after = last_publication.as_ref().and_then(|publication| publication.snapshot_sha256.as_ref());
-        if snapshot_after.is_some() && snapshot_after != snapshot_before.as_ref() {
-            self.last_solve_ns = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.unmeasured_lead_ns = 0;
-        } else if self.last_solve_ns == 0 {
-            let spent = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.unmeasured_lead_ns = self.unmeasured_lead_ns.saturating_mul(2).max(spent);
-        }
-        // A release the solve outlived is not withdrawn by its model's review
-        // time: its own H decides, at installation.
+        // Disk I/O runs after the release is handed to the observer.
         let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
             state.calibration_index_budget_bytes() as usize
         });
-        publish(
-            status_path,
+        self.pending_status = encode_status(
             &Status {
                 contract: &learner_identity,
                 wal_sequence: current.position.as_ref().map(|p| p.0),
@@ -5110,7 +5083,7 @@ impl ControlSolver {
                 statistics_began_without_history: current.began_without_history.as_deref(),
                 last_refusal: current.last_refusal.as_deref(),
             },
-        )?;
+        ).map_err(|error| eprintln!("learner status encoding failed: {error}")).ok();
         }
         Ok(())
         })();
@@ -5137,12 +5110,6 @@ impl ControlSolver {
     }
 
     /// What the last solve's refusal waits for, if no later cut can change it.
-    /// The measured duration of the last pass that delivered a new control
-    /// snapshot; 0 before the first.
-    pub(super) fn last_solve_ns(&self) -> u64 {
-        self.last_solve_ns
-    }
-
     pub(super) fn awaits(&self) -> Option<Awaits> {
         self.awaits
     }

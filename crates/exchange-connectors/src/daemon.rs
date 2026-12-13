@@ -485,18 +485,18 @@ pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
 /// live measured headroom on Linux
 /// (`resource_pressure::measured_memory_headroom`: solver reservations are
 /// not deducted, the foreground does not yield to solving; the queues' own
-/// bytes are already outside it and are added back) or else the physical
-/// memory. A record over its share is refused (an
+/// bytes are already outside it and are added back). An expired or
+/// unavailable measurement grants no new bytes. A record over its share is refused (an
 /// identified gap: public resubscribes, private stops), never blocks a
 /// stream. Backlog bytes are the measure of arrival rate against service
 /// capacity: a consumer keeping up holds few.
 pub struct IngressBytes {
     used: [std::sync::atomic::AtomicU64; 2],
-    physical: u64,
 }
 impl IngressBytes {
     pub fn new() -> Result<Self> {
-        Ok(Self { used: Default::default(), physical: physical_memory_bytes()? })
+        crate::model_lifecycle::resource_pressure::start_observer();
+        Ok(Self { used: Default::default() })
     }
     fn share(&self) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
@@ -504,7 +504,7 @@ impl IngressBytes {
             Some(headroom) => headroom
                 .saturating_add(self.used[0].load(Relaxed))
                 .saturating_add(self.used[1].load(Relaxed)) / 2,
-            None => self.physical / 2,
+            None => 0,
         }
     }
     /// Charges `bytes` to `side` (0 public, 1 private) if they fit its share.
@@ -519,13 +519,6 @@ impl IngressBytes {
         let _ = self.used[side].try_update(std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire, |used| Some(used.saturating_sub(bytes)));
     }
-}
-fn physical_memory_bytes() -> Result<u64> {
-    // SAFETY: sysconf reads process-independent configuration values.
-    let (pages, page) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
-    let (pages, page) = (u64::try_from(pages).map_err(|_| "physical memory unavailable")?,
-        u64::try_from(page).map_err(|_| "page size unavailable")?);
-    pages.checked_mul(page).filter(|bytes| *bytes > 0).ok_or_else(|| "physical memory unavailable".into())
 }
 /// Capacity of the broker's request queue: every permit sends at most an
 /// authorization and a completion, and each live permit holds at least one
