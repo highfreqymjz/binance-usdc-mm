@@ -196,12 +196,13 @@ r = json.load(open(sys.argv[1]))
 sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)' "$report"; then
     systemctl stop "$watchdog"
     echo "stopped: flat and reconciled"
-  elif [[ $active == inactive && -e $dir/emergency/core.wal ]] &&
+  elif [[ ( $active == inactive || $active == failed ) && -e $dir/emergency/core.wal ]] &&
        systemctl is-active --quiet "$watchdog"; then
     # The watchdog has taken over the stopped Trader and protects on its
     # own ledger: the instance is stopped, and the next start hands the
     # verified emergency ledger back (`handback`). A release from before the
-    # stop receipt (report.invocation) always ends here.
+    # stop receipt (report.invocation), or a Trader that failed and was taken
+    # over, ends here.
     echo "stopped: the watchdog has taken over and keeps protecting; start hands back"
   else
     echo "stopped unclean or with inventory: the watchdog keeps protecting ($watchdog)" >&2
