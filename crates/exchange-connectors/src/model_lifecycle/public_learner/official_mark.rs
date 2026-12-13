@@ -725,7 +725,7 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     quote_ms: Option<u64>,
     trade_ms: Option<u64>,
     /// A discarded partial millisecond cannot later become a singleton.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     censored_trade_ms: Option<u64>,
     market_basis_sha256: Option<String>,
     /// [aggressor sell, aggressor buy][class category] = `Sum` entries, J
@@ -733,7 +733,6 @@ pub(in crate::model_lifecycle) struct TradeImpacts {
     /// order, its tail.
     sums: [Vec<[f64; SUMS]>; 2],
     /// Sparse counts indexed by total and ordinary quantity class.
-    #[serde(default)]
     joint_sums: [Vec<JointTradeSum>; 2],
     /// Receipt clock the sums were last discounted to.
     discounted_ns: Option<u64>,
@@ -877,7 +876,7 @@ pub(in crate::model_lifecycle) struct IdentifiedService {
 
 /// The first three fields retain the checkpoint's (ms, bid, ask) layout.
 #[derive(Clone, Copy, Serialize, Deserialize)]
-struct TouchQuote(u64, i64, i64, #[serde(default)] Option<[i64; 2]>, #[serde(default)] bool);
+struct TouchQuote(u64, i64, i64, Option<[i64; 2]>, bool);
 
 /// Entries of one category's discounted sums (`TradeImpacts::sums`). w is
 /// a trade's weight: 1 at its receipt, decaying with the forgetting rate.
@@ -922,17 +921,14 @@ struct JointTradeSum {
     total: usize,
     ordinary: Option<usize>,
     sums: [f64; SUMS],
-    #[serde(default)]
     aligned_marks: Vec<(mm_core::joint::response::AlignedTradeMark, f64)>,
-    #[serde(default)]
     quantity_weights: Vec<(i64, f64)>,
-    #[serde(default)]
-    unresolved_quantity_weight: Option<f64>,
+    unresolved_quantity_weight: f64,
 }
 
 impl JointTradeSum {
     fn observe_quantity(&mut self, lots: i64, weight: f64) {
-        let unresolved = self.unresolved_quantity_weight.get_or_insert(0.0);
+        let unresolved = &mut self.unresolved_quantity_weight;
         match self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0) {
             Ok(index) => self.quantity_weights[index].1 += weight,
             // Under a memory shortage a new quantity is not tracked: its
@@ -1179,7 +1175,7 @@ impl TradeImpacts {
             Err(index) => {
                 classes.insert(index, JointTradeSum {
                     total, ordinary: trade.category, sums: [0.0; SUMS], aligned_marks: Vec::new(),
-                    quantity_weights: Vec::new(), unresolved_quantity_weight: None,
+                    quantity_weights: Vec::new(), unresolved_quantity_weight: 0.0,
                 });
                 index
             }
@@ -1228,9 +1224,7 @@ impl TradeImpacts {
                 for (_, weight) in &mut class.quantity_weights {
                     *weight *= decay;
                 }
-                if let Some(weight) = &mut class.unresolved_quantity_weight {
-                    *weight *= decay;
-                }
+                class.unresolved_quantity_weight *= decay;
             }
             for sum in self.sums.iter_mut().flatten() {
                 for (index, value) in sum.iter_mut().enumerate() {
@@ -1636,8 +1630,7 @@ impl TradeImpacts {
                         && class.quantity_weights.iter().all(|&(lots, weight)| {
                             lots > 0 && weight.is_finite() && weight >= 0.0
                         })
-                        && class.unresolved_quantity_weight.is_none_or(|weight| weight.is_finite() && weight >= 0.0)
-                        && (class.unresolved_quantity_weight.is_some() || class.quantity_weights.is_empty())
+                        && class.unresolved_quantity_weight.is_finite() && class.unresolved_quantity_weight >= 0.0
                 })
             })
     }

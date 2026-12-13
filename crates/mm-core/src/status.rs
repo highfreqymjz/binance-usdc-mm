@@ -198,7 +198,6 @@ pub enum OperatingPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
-    #[serde(default)]
     pub phase: OperatingPhase,
     pub model_sha256: Option<String>,
     pub model_epoch: u64,
@@ -225,7 +224,7 @@ pub struct Status {
     pub equivalent_cash: i128,
     pub marked_wealth: Option<i128>,
     pub missing_fees: usize,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub retained_facts: Option<RetainedFacts>,
     pub active_orders: usize,
     pub pending_commands: usize,

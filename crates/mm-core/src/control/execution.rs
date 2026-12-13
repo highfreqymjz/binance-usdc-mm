@@ -849,7 +849,6 @@ pub struct QueueEntry {
     /// The prints at the price (`Print`).
     prints: imbl::Vector<Print>,
     // Allocation law in force at each closing cut where the odds changed.
-    #[serde(default)]
     odds_by_cut: imbl::OrdMap<u64, f64>,
 }
 

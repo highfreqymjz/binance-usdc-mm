@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 222;
+pub const STATE_VERSION: u32 = 223;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -224,7 +224,6 @@ pub struct ReleaseMetrics {
     /// False when the exposure enumeration ended before every legal plan.
     pub exposure_complete: bool,
     /// Measured time of each solve stage (`publication::ReleaseStages`).
-    #[serde(default)]
     pub stages: crate::control::publication::ReleaseStages,
 }
 
@@ -1544,7 +1543,8 @@ pub struct State {
     pub health: Option<AccountHealth>,
     #[serde(deserialize_with = "required_option")]
     pub system_health: Option<crate::health::SystemHealth>,
-    /// WAL-ordered budget for new K8 samples. Legacy checkpoints start paused.
+    /// WAL-ordered budget for new K8 samples. None: no budget granted yet,
+    /// sampling paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     calibration_index_budget: Option<u32>,
     /// The installed released model (final design §10): shared, immutable.
@@ -3272,8 +3272,8 @@ impl State {
             return Err("a rolling release has a Funding settlement before its disposal cutoff".into());
         }
         let parameters = &model.market.parameters;
-        // Learner owns partition selection. Older snapshots and evidence
-        // without identifiable regimes project onto a single box.
+        // Learner owns partition selection. Evidence without identifiable
+        // regimes projects onto a single box.
         let coarse;
         let partition = match &model.market.conditional_exposure.partition {
             Some(partition) => partition,

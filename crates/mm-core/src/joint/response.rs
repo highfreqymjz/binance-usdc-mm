@@ -246,10 +246,10 @@ pub struct JointQuantityImpact {
     /// Exact total-quantity frequencies, including trades without aligned quotes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantity_weights: Vec<(i64, f64)>,
-    /// Weight whose exact quantity was not retained. Older releases only
-    /// carried the class total, so their entire class weight is unresolved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unresolved_quantity_weight: Option<f64>,
+    /// Weight whose exact quantity was not retained (a quantity not
+    /// tracked under a memory shortage). Class weight that no entry
+    /// represents is also bounded as unresolved (`total_weight_upper`).
+    pub unresolved_quantity_weight: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -267,9 +267,7 @@ impl JointQuantityImpact {
         if self.total_upper_lots == Some(self.total_lower_lots) {
             return Ok(Interval::point(self.weight));
         }
-        let Some(unresolved) = self.unresolved_quantity_weight else {
-            return Ok(Interval::point(self.weight));
-        };
+        let unresolved = self.unresolved_quantity_weight;
         let exact = self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0)
             .ok().map_or(0.0, |index| self.quantity_weights[index].1);
         let unresolved = Interval::point(unresolved);
@@ -288,7 +286,7 @@ impl JointQuantityImpact {
                     && self.total_upper_lots.is_none_or(|total| upper.is_some_and(|upper| upper <= total))
             }
         };
-        let checks: [(bool, &'static str); 18] = [
+        let checks: [(bool, &'static str); 17] = [
             (self.total_lower_lots > 0, "total lower lots"),
             (self.total_upper_lots.is_none_or(|upper| upper >= self.total_lower_lots), "total upper lots"),
             (ordinary_valid, "ordinary lots"),
@@ -299,17 +297,16 @@ impl JointQuantityImpact {
             (self.touch_weight >= 0.0 && self.touch_weight <= self.weight, "touch weight above weight"),
             (self.touch_changed_weight >= 0.0 && self.touch_changed_weight <= self.touch_weight, "touch changed weight above touch weight"),
             (self.jump_ticks.is_finite() && self.jump_ticks_squared.is_finite() && self.jump_ticks_squared >= 0.0, "jump ticks"),
-            (self.unresolved_quantity_weight.is_none_or(|weight| weight.is_finite() && weight >= 0.0), "unresolved quantity weight"),
-            (self.unresolved_quantity_weight.is_some() || self.quantity_weights.is_empty(), "quantity weights without unresolved weight"),
+            (self.unresolved_quantity_weight.is_finite() && self.unresolved_quantity_weight >= 0.0, "unresolved quantity weight"),
             (self.quantity_weights.windows(2).all(|pair| pair[0].0 < pair[1].0), "quantity weights out of order"),
             (self.quantity_weights.iter().all(|&(lots, weight)| {
                 self.contains_total(lots) && weight.is_finite() && weight > 0.0
             }), "quantity weight entry"),
-            (self.unresolved_quantity_weight.is_none_or(|unresolved| {
-                let represented = self.quantity_weights.iter().map(|entry| entry.1).sum::<f64>() + unresolved;
+            ({
+                let represented = self.quantity_weights.iter().map(|entry| entry.1).sum::<f64>() + self.unresolved_quantity_weight;
                 represented.is_finite()
                     && represented <= self.weight * (1.0 + f64::EPSILON * (self.quantity_weights.len() + 2) as f64)
-            }), "represented quantity weight above weight"),
+            }, "represented quantity weight above weight"),
             (self.aligned_marks.windows(2).all(|pair| pair[0].0 < pair[1].0), "aligned marks out of order"),
             (self.aligned_marks.iter().all(|(mark, weight)| {
                 *weight > 0.0 && weight.is_finite()
@@ -1132,7 +1129,7 @@ impl PriceResponse {
             total_lower_lots: 1, total_upper_lots: Some(1), ordinary_lower_lots: Some(0), ordinary_upper_lots: Some(1),
             weight: 10.0, tilt: Vec::new(), excitation_strength: 0.5, jump_weight: 10.0, jump_ticks: 0.0,
             jump_ticks_squared: 0.0, touch_weight: 10.0, touch_changed_weight: 0.0,
-            aligned_marks: vec![(mark, 10.0)], quantity_weights: Vec::new(), unresolved_quantity_weight: None,
+            aligned_marks: vec![(mark, 10.0)], quantity_weights: Vec::new(), unresolved_quantity_weight: 0.0,
         };
         Self::new(
             market_parameters_sha256, vec![impact.clone(), impact], vec![vec![class.clone()], vec![class]],

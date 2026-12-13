@@ -1317,7 +1317,6 @@ pub struct LiveScanCoverage {
     /// Plans the enumeration reached: valued, or omitted with a reason.
     pub plans_visited: u64,
     /// Plans skipped under one upper bound for the remaining region.
-    #[serde(default)]
     pub plans_bounded: u64,
     /// Plans the quote gate, request quota, mandate or reachable lattice
     /// refused; of them, those the request windows refused now.
