@@ -34,6 +34,7 @@
 - #897/#898：普通同基参数持续更新，候选可共享相容驻留点，首份发布不被普通参数变化中止；模型/价值配对切换；复核时间不再直接决定生产模型有效域的主要路径；测量续发 H−t≤solve+delivery、实际交付预留、联合候选支持覆盖；当前 T=t+2·lead 是调度提案，由证据约束（lead=0 冷启动仍可能过长）；T_g 按候选资金可达域和处置估计；Funding 只是上界。新时钟证明重新核对定价窗口，不以旧证明刷新时间无条件废弃求解。剩余复核时间误用由 #904 修复，需实际回归验证。
 - #899–#903：旧无 receipt/异常失败实例升级、恢复市场记忆后的 prehistory cut、应急 WAL retention/checkpoint、接管交还及租约等待已逐次修复实际错误。正常路径有源码实现，异常中断及再执行仍须验收。
 - #904：剩余 review 生产门清理、每次 handback 重新验证应急 head 与成功分支租约等待。PR 报告 workspace cargo check exit 0、0 warnings，无测试；源码抽查确认驻留提升及 host model_available 的过期门已移除，实际恢复/首份发布仍需核验。
+- #905：ingress overload 的现场原因（东京 53432b40，2026-12-13 05:37:42 UTC）：三条公共连接与私有流同时过载，退出前窗口 RSS 182 MB、MemAvailable 1.33 GB、PSI memory 0、CPU 空闲 614/1443、steal 2、236 事件，不是到达率超过处理能力。行情队列份额原取实测余量减求解器预留，预留是长求解期间临时缓冲估计的累加，到求解返回才释放，把份额压到队列自身字节的一半。现改为只按实测余量（过期或内存压力样本仍排除）准入，求解器消费者不变。cargo check exit 0、0 warnings，Linux zigbuild exit 0，无测试；须新部署回归核验。observer/publication lag（旧发布 22821 条）未单独定位。
 - 旧 c6e7ec69 约4小时：313 次模型安装、0 次 control installs，拒绝为 published model is past its economic domain；online exposure/updates=0，学习切面落后约6100条。e0787a05：575 次 switch，market memory has no prehistory cut at its formation cut。随后实盘 ingress overload 退出、Watchdog 接管；#901 修复的是停止/更新，不是吞吐原因。#903 修复此前旧 writer lease 尚未过期的恢复拒绝。均为历史版本现场证据，必须以新部署重测。
 - 无独立 Learner/Shadow、回测/模拟成交、财富网格、Schur/居中传播/发布内策略迭代；进程内 learner/public_learner/private_calibration 与已有状态/诊断实际服务生产，不能按名称删除。
 
