@@ -209,6 +209,7 @@ impl Learning {
             }
         }
         let policy = self.config.public_learning.as_ref().ok_or("learning requires the public policy")?;
+        self.control.track_candidate(self.public.incumbent(), before);
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
         self.public.observe(policy, &self.spec, sequence, hash, before, event, after)
     }
