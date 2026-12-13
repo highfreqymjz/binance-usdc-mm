@@ -2988,10 +2988,14 @@ impl State {
             };
             solver.validate()?;
             let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(now_ns)?;
-            // Structural ends only: the next official settlement window and
-            // the clock proof that maps it. Forecast age is rechecked at use.
-            let valid_until_ns = valid_until_ns
-                .min(earliest_ns).min(clock.valid_until_ns.unwrap_or(now_ns));
+            // Structural end only: the next official settlement window. The
+            // clock proof's freshness does not end the valuation: the proof
+            // is renewed, and each use maps the settlement again with the
+            // current proof and requires its window inside the priced one
+            // (`check_inventory_funding_at`), refusing only when it is not.
+            // Forecast age is rechecked at use.
+            let _ = &clock;
+            let valid_until_ns = valid_until_ns.min(earliest_ns);
             let model_sha = model.sha256()?;
             let cut_sha = self.working_transition_cut()?;
             let authorization_sha = self.authorization_identity()?.to_owned();
