@@ -4211,6 +4211,11 @@ pub(super) enum Awaits {
     MarketStays,
     /// The public response requires new trade or Mark observations.
     PriceResponse,
+    /// A channel's mean price jump has at most one effective event: only a
+    /// newly attributed trade node (or a new observation basis, which
+    /// restarts the sums) can give it a standard error. Market-law
+    /// parameters, wealth and Mark receipts alone cannot.
+    PriceResponseEvents,
 }
 
 /// Work the background solver keeps between solves: the model it last
@@ -5097,7 +5102,11 @@ impl ControlSolver {
             Some(Awaits::MarketStays)
         } else if current.last_refusal.as_deref().is_some_and(|reason|
             reason.starts_with("Unknown: conditional price response:")) {
-            Some(Awaits::PriceResponse)
+            if current.last_refusal.as_deref().is_some_and(|reason| reason.contains("at most one effective event")) {
+                Some(Awaits::PriceResponseEvents)
+            } else {
+                Some(Awaits::PriceResponse)
+            }
         } else {
             None
         };

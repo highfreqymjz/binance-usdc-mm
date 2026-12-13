@@ -177,6 +177,20 @@ fn training_exclusion(
         None
     }
 }
+/// Whether a record changed a public input the public window reads: the
+/// book, the Official Mark and reference, the public source cursors or the
+/// configuration (contract units and support).
+fn public_inputs_changed(before: &mm_core::engine::State, after: &mm_core::engine::State) -> bool {
+    let book = |state: &mm_core::engine::State| {
+        (state.book.epoch, state.book.sequence, state.book.receive_ns, state.book.invalid.clone())
+    };
+    let mark = |mark: &Option<mm_core::facts::OfficialMark>| serde_json::to_vec(mark).ok();
+    !std::sync::Arc::ptr_eq(&before.config, &after.config)
+        || book(before) != book(after)
+        || before.public_sources != after.public_sources
+        || mark(&before.official_mark) != mark(&after.official_mark)
+        || mark(&before.reference_price) != mark(&after.reference_price)
+}
 fn causal_gap(after: &mm_core::engine::State) -> Option<String> {
     after
         .public_sources
@@ -212,6 +226,18 @@ impl<'a> LearningReceipt<'a> {
     ) -> Result<Option<Self>> {
         // The own-order learner consumes private facts separately.
         if !Self::observes_history_frame(frame) {
+            return Ok(None);
+        }
+        // A frame the Trader itself commits (recovery, history queries)
+        // carries the service clock at commit, not a public receipt time:
+        // public frames received before it may still be queued. When it
+        // leaves every public input the window reads unchanged (book, Mark,
+        // reference, public cursors, contract), it is no public observation,
+        // as private frames are not; own-order changes reach the window the
+        // same way theirs do, through the own-display gate of the next public
+        // receipt. Read as one, its later stamp ended the run as a receive
+        // clock regression at the next queued public frame.
+        if !frame.source.starts_with("public/") && !public_inputs_changed(before, after) {
             return Ok(None);
         }
         Ok(Some(Self {

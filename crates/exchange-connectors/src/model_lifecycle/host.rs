@@ -748,6 +748,9 @@ enum Job {
 struct Dependencies {
     incumbent: Option<(String, u64, usize, bool)>,
     mark_receipt: Option<u64>,
+    /// The price response's attributed trade evidence (`impact_evidence`):
+    /// read only while a refusal awaits it.
+    impact_evidence: ([u64; 2], u64),
     model_available: bool,
     /// The own-order statistics behind the command and queue laws.
     execution: ExecutionInputs,
@@ -782,6 +785,7 @@ impl Dependencies {
                     candidate.imbalance_levels, candidate.prospective.is_some())
             }),
             mark_receipt: learning.public.official_mark().receipt_sequence(),
+            impact_evidence: learning.public.official_mark().impact_evidence(),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
             execution: learning.control.execution_inputs(state),
@@ -1371,7 +1375,7 @@ impl Driver {
             Awaits::MarketLaw => true,
             Awaits::MarketStays => state.model.is_some() && state.model_cuts_verified()
                 && !self.learning.control.has_stays(state),
-            Awaits::PriceResponse => {
+            Awaits::PriceResponse | Awaits::PriceResponseEvents => {
                 let installed = state.market.as_ref().map(|market| market.model_sha256.as_str());
                 installed.is_some()
                     && state.model_cuts_verified()
@@ -1695,6 +1699,12 @@ impl Driver {
             let awaiting = self.awaiting.is_some_and(|awaits| self.awaiting_holds(awaits, &state));
             let trigger = match &self.solved {
                 None => Some("first"),
+                // A refusal that only a new attributed trade can answer is
+                // not retried on every parameter, wealth or Mark change: each
+                // retry was a full pass reaching the same refusal.
+                Some(last) if awaiting && self.awaiting == Some(Awaits::PriceResponseEvents) =>
+                    (last.reference != reference || last.dependencies.impact_evidence != dependencies.impact_evidence)
+                        .then_some("awaited_input"),
                 Some(last) => last.dependencies.changed(&dependencies)
                     .or_else(|| (awaiting && (last.reference != reference ||
                         self.awaiting == Some(Awaits::PriceResponse)

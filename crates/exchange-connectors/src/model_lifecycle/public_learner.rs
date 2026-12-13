@@ -608,6 +608,19 @@ pub(super) struct PublicState {
     /// `collected` when the last fit was started: a fit reads the window, so
     /// the next one waits for a record it did not see.
     fitted_at: u64,
+    /// After a refused fit: the `collected` count before which no refit
+    /// starts, the refused fit's start plus the records its window held.
+    /// Each refit then reads at least twice the records the refused one
+    /// read, so the full fits a window takes before one is adopted cost at
+    /// most twice the last one (a geometric series) and their share of a
+    /// core falls as the window grows, instead of a refit over one more
+    /// record starting as soon as a refusal returns. No record is dropped:
+    /// the window keeps collecting meanwhile. 0: none.
+    #[serde(default)]
+    refit_at: u64,
+    /// The records the window held when the running fit started.
+    #[serde(default)]
+    fit_read: u64,
     incumbent: Option<Incumbent>,
     /// The warmup law fixes the observation basis for the adaptive trainer.
     trainer: Option<(Scored, Parameters)>,
@@ -890,6 +903,7 @@ impl PublicState {
                     self.trainer = None;
                     self.qualified = false;
                     self.runs.clear();
+                    self.refit_at = 0;
                     self.held = 0;
                     self.aggressors = [0; 2];
                     self.last_decision = Some(format!(
@@ -1143,6 +1157,7 @@ impl PublicState {
             || self.trainer.is_some()
             || self.adoption.is_some()
             || self.collected == self.fitted_at
+            || self.collected < self.refit_at
             || buys < 2
             || sells < 2
         {
@@ -1162,6 +1177,7 @@ impl PublicState {
         let window_ns = receipts().max().zip(receipts().min()).map_or(0, |(last, first)| last.saturating_sub(first));
         // The window the fit reads: the next fit waits for a later record.
         self.fitted_at = self.collected;
+        self.fit_read = runs.iter().map(|run| run.events.len() as u64).sum();
         self.fits_started += 1;
         // The adoption state holds no window: the window is set aside while
         // the rest is copied, rather than copied whole and dropped, on the
@@ -1209,6 +1225,7 @@ impl PublicState {
             }
             Err(reason) => {
                 self.adoption = None;
+                self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
                 self.fits_refused += 1;
                 self.last_refusal = Some(reason);
                 Ok(None)
@@ -1245,6 +1262,8 @@ impl PublicState {
         next.fits_started = self.fits_started;
         next.fits_refused = self.fits_refused;
         next.fitted_at = self.fitted_at;
+        next.refit_at = 0;
+        next.fit_read = self.fit_read;
         next.parameter_publications = self.parameter_publications + 1;
         next.last_refusal = None;
         *self = next;
