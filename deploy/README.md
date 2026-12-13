@@ -131,3 +131,6 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 
 
 交接、恢复异常路径及目标机实际吞吐/首份发布检查见 [实施现状](../docs/IMPLEMENTATION_STATUS.md) 与 [#408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408)；RSI 按 [最终规范 §6.4](../docs/FINAL_SYSTEM_DESIGN.md)。不得以重启代替解决 ingress overload，不得因模型复核/普通参数更新反复丢失可用价值。
+
+### 算法资源验收
+最终规范 §4.4 A0/A1–A10 不是部署授权或实现完成证明。获准版本记录实际 SHA、首份/连续发布、完整候选、失败阶段、状态/边数、CPU/steal/RSS/cgroup v1/v2、积压与学习。不能用扩容、延长视界/TTL、放宽财富证书、强制交易或无报价低延迟冒充通过。保护、WAL、交还不变；见 #407/#408/#409。

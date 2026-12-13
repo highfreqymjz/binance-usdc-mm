@@ -206,3 +206,6 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 当前 #903 修复正常 handback 路径租约等待，#902 允许有已验证 checkpoint 的 retention；不是所有恢复分支已验收。中断/失败重试时应急 WAL 可能增长，必须重新核实 head 与 checkpoint 的连接；所有分支检查旧 writer lease 和唯一发送者。Core/快照格式不兼容时不得归档尚未安全结清的接管责任。无人工删除应急 WAL。具体剩余任务见 #408。
 
 日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [RSI §6.4](FINAL_SYSTEM_DESIGN.md)。
+
+### 计算阻塞（最终规范 §4.4）
+使用现有 last_refusal、ReleaseMetrics.stages 记录失败阶段、状态/边/标记、退出率来源、CPU/steal/RSS/cgroup v1/v2、积压年龄、完整候选及 Fit/CatchUp/Solve 前进性。#924 台架 OOM 与 #925 东京 CPU deadline 分开；数据覆盖/价格响应/NaN 与算法并行修。不得盲目扩大预算/经济视界/TTL、放宽财富证书或强制报价；适用旧发布可服务，其余明确 Unknown/合法 Keep/Wait/必要保护。验收有用覆盖下 P99≤5ms、首份/连续发布、补单与真实学习，未测不宣告通过。
