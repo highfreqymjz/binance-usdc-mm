@@ -182,9 +182,36 @@ do_start() {
   if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
     handback
   fi
-  systemctl start "$watchdog"
+  # The Trader takes the writer lease before the watchdog starts. The
+  # watchdog takes over the moment it sees an expired lease
+  # (watchdog.rs: no grace), and every start begins with one: after a stop
+  # or a handback nobody renews it. Started first, the watchdog won that
+  # race while the Trader was still reading its WAL, and the Trader then
+  # refused the watchdog's fresh lease (Tokyo, 2026-12-13 06:37:46 UTC).
+  # The watchdog starts once the Trader holds a newer term, or once the
+  # Trader has stopped, in which case it takes over and protects.
+  local term
+  term=$(lease_term)
   systemctl start "$real"
+  while systemctl is-active --quiet "$real" && (( $(lease_term) <= term )); do
+    sleep 0.2
+  done
+  systemctl start "$watchdog"
   systemctl --no-pager --lines=0 status "$real" "$watchdog" || true
+}
+
+# The writer lease's term (authority.json), 0 before the first lease and -1
+# while a write in progress leaves the record unreadable (read again).
+lease_term() {
+  python3 -I -c '
+import json, os, sys
+if not os.path.exists(sys.argv[1]):
+    print(0)
+else:
+    try:
+        print(int(json.load(open(sys.argv[1]))["lease"]["term"]))
+    except (ValueError, KeyError, TypeError):
+        print(-1)' "$dir/authority.json"
 }
 
 unit_never_started() {
