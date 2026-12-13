@@ -188,7 +188,6 @@ pub enum Reason {
     HaltAccountRefreshRequired,
     HaltWatchdogTakeover,
     HaltReconciliationRequired,
-    HaltModelObservationUnsupported,
     HaltOther,
     HaltCleared,
     EmergencyPlanPrepared,
@@ -215,7 +214,6 @@ pub enum Reason {
     // Added with the ingress overload policy and the reduce-refusal backoff.
     ReconnectIngressOverload,
     PrivateIngressOverload,
-    HaltPublicIngressOverload,
     HaltReduceRefusedRepeatedly,
     // Added with the core WAL reserve stop of public observation.
     PublicStoppedWalReserve,
@@ -386,11 +384,9 @@ impl Reason {
             "account_refresh_required" => Self::HaltAccountRefreshRequired,
             "watchdog_takeover" => Self::HaltWatchdogTakeover,
             "reconciliation_required" => Self::HaltReconciliationRequired,
-            "model_observation_unsupported" => Self::HaltModelObservationUnsupported,
             "compliance_halt" => Self::HaltComplianceHalt,
             mm_core::engine::MARGIN_COVERAGE_HALT => Self::HaltMarginCoverageInsufficient,
             h if h == mm_core::engine::WAL_BUDGET_HALT => Self::HaltWalBudget,
-            h if h == crate::daemon::PUBLIC_OVERLOAD_HALT => Self::HaltPublicIngressOverload,
             h if h == mm_core::engine::REDUCE_REFUSED_HALT => Self::HaltReduceRefusedRepeatedly,
             h if h == crate::clock_check::SERVER_CLOCK_HALT => Self::HaltServerClockOffset,
             h if h == crate::outcome::ACCOUNT_RESTRICTED_HALT => Self::HaltComplianceHalt,

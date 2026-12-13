@@ -1760,13 +1760,6 @@ impl MarketSupport {
         Ok(support)
     }
 
-    /// The exact Official Marks, in ticks, whose tick floor lies in the
-    /// support: the closure [minimum, maximum + 1].
-    pub(crate) fn mark_ticks_interval(&self) -> Result<Interval> {
-        Interval::new(Interval::from_integer(i128::from(self.minimum_mark_ticks)).lower,
-            Interval::from_integer(i128::from(self.maximum_mark_ticks) + 1).upper)
-    }
-
     pub fn validate(&self) -> Result<()> {
         if self.minimum_mark_ticks <= 0
             || self.maximum_mark_ticks < self.minimum_mark_ticks

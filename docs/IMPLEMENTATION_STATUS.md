@@ -108,6 +108,33 @@ P0 数学：当前 shifts 未限制 BBO 上方跳转，committed_boundary 用订
 ### 2026-12-13 最小充分准入审计（基线 18293e00）
 已确认 engine::quote_gate_for_model 对任意 authority_faults 全局拒绝、check_model_available 对任一 public gap 全局拒绝、healthy 对 halted 全局拒绝；其必要依赖/恢复语义须逐项验证，不能直接忽略真实故障。funded_inventory_lattice 对双方向共用最坏退出，FundedExposureBase::check 重复读取退出深度/资本项，是否重复计提须按实际资金桶证明。MarketSupport::of_limits 用订单价格过滤约束 Mark，和 #410 价格支持问题统一。现有 optimize_live_quotes 已接受排名未证的正优势，economic_valid_until 无统计 TTL，health::risk_usable 已按 book/private/account，不能重复实现。§6.1.1 冻结清退合同；本轮未改这些生产 gate 或运行测试，#407/#408/#409/#410/#411 仍待完成。
 
+### Step 2 资本责任与准入（2026-12-13，未测试、未部署）
+基线为 `claude/step1-progress` 6cf8eb33。本轮只编译（`cargo check --workspace --all-targets`），没有运行测试，没有部署；实盘状态为 NotVerified。
+- **公共 gap**：只有 aggTrade 历史 gap 会让模型不可用，并让 epoch 退役（`has_model_input_gap`），因为只有成交事件会激发市场记忆。depth gap 只让当前市场降级，并按现状由 `has_current_depth_coverage` 拒绝。Mark 与 bookTicker 的 gap 只影响各自的消费者（`current_official_mark`、`current_book_ticker`），不再让模型退役。
+- **ModelFault**：不再写入全局 halt `model_observation_unsupported`。`model_fault` 已由 `check_model_available` 拒绝全部经济决策，保护、减仓和 deadman 按各自的证据运行。同时删除了旧版 `public_ingress_overload` halt 的兼容清除，以及两个 runlog 死码。
+- **PRICE_FILTER**：Funding 发布节点原来带有 `cash_by_state`，它用 PRICE_FILTER 上下限作为未来 Mark 的包络，而发布链实际按各状态自己的 Mark 结算 Funding（`physical_funding_successor`）。现已删除 `cash_by_state`、`inventory_funding_cash_per_long_lot`、`official_mark_support_money_per_lot`、`valuation_mark_ticks`、无消费者的 `ControlInputs::mark_domain_ticks`、`MarketSupport::mark_ticks_interval` 和 `check_mark_valuation_domain`。Funding 检查只核对官方下一结算节点；节点现金在快照校验时与签名证据逐项核对。
+- **重复计提**：
+  - 生成器中的逐仓部分减仓原来按 `max_price` 另扣一次费用准备。现在逐仓基差只扣该笔成交按自身价格已计入 `net_cash` 的 taker 费（`taker_reduction_with_fee`）。
+  - 控制账户切面原来对 reduce-only 挂单按 `max_price` 预留费用，与可达库存退出负债中同一笔减仓的 taker 费重复，已删除该预留；其价格仍参与保证金价格。
+- **按方向资金域**：`funded_inventory_lattice` 扩张某一方向时，只读取同向极值的退出负债，反向极值负债已定义时才参与取 max。反向盘口不可认证（Unknown）只影响反方向，不再否决本方向。
+- **适用性**：`check_control_applicability` 不再因当前组合超出旧格点而撤下已安装的发布，仍检查 Funding 日历、账户格点和保证金。每个决策逐个检查基准与候选（`check_reachable`）。
+- **矩与财富**：即时请求回报是物理现金，不再要求财富；财富资格只在 `ReleasedMoments::read_law` 中按分支判断一次。
+- **发送复验**：同一切面（同时间、同序号）的决策不再重算 review 截止与选中计划。延迟切面与同时间但序号不同的切面统一按延迟规则绑定：执行签名不变，记录自身的经济/工作切面有效，并按当前状态重算。
+- **STATE 224，SNAPSHOT 131**。
+
+**逐仓强平现金边界（`committed_boundary`）证明及前提。** 记 q 为当前库存原子，P、S 为承诺势 `commitment_potential` 给出的最多买入/卖出原子，long = max(q,0)+P，short = S−min(q,0)。
+- 首次退出前的任何执行，包括普通成交、taker 减仓和场所强平，都只能交易这些原子：买入总量 ≤ P+short，卖出总量 ≤ S+long。
+- 每原子成交价 ≤ cap = max(top + sweep, ⌈Mark 包络上界⌉)。
+- 每笔费用不超过 cap 处按原子向上取整的 maker 费（opening 部分），或 taker 费加清算费（reduced = |q|+opening 部分）。
+- Funding 不超过 cap 名义（peak 原子）乘以已签名费率的绝对上界。
+- 因此现金变化 C ∈ unit·[−(P+short), S+long] − X·q ± (fees + funding)，即代码中的 `change`；`support` 再与 0 取 hull。
+- 资本 = 维持保证金（在跨越的 tier 上取 max）+ opening 名义 + fees + 名义 − support 下界；任何超出最后一个 tier 的情况返回 None（Unknown）。
+- 前提（未证明，代码不据此收紧）：空头被强平时的回补价 ≤ cap。逐仓亏损由保险基金吸收属于有条件规则，不作为证书依据。前提不成立时，下界只在包络（不扩张参考策略、价格不跳出 top+sweep）内有效。
+
+新增 `joint_fill` 测试，均未运行：
+- 强平触发阈值，覆盖多/空、精确等于维持保证金、跨界 Unknown、无基差 Unknown；
+- 部分减仓只扣一次自身 taker 费。
+
 ## 每轮交接记录
 
 在现有 issue/PR 记录 base→result SHA、实际部署身份、失败事实/时间窗/来源、首个阻塞与因果假设、相关公式/单位/生产消费者、最小改动、实际反例/测试结果、性能/资源/可估覆盖、真实预测及经济证据、删除项、PASS/FAIL/NotVerified、保留/回退/继续取证。历史由 Git 保留；本页仅维护最新状态。无实际证据不关闭未完成 issue；不要求所有 P1 研究完成才验证首单。

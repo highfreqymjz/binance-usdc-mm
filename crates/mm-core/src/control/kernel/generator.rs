@@ -989,20 +989,13 @@ fn physical_successor(
                 let x = price(next)?;
                 let prior = next.inventory;
                 next.apply_change([0; 2], change)?;
-                let (_, net_cash) = economics.pricing.taker_reduction(x, side, filled_lots, cost_ticks)?;
+                let (_, net_cash, fee) = economics.pricing.taker_reduction_with_fee(x, side, filled_lots, cost_ticks)?;
                 if next.isolated_basis.is_some() && filled_lots > 0 {
-                    // A reduce-only execution cannot open a new lot. Its
-                    // fee is bounded at the largest execution notional.
-                    let contract = economics.pricing.contract;
-                    let quantity = economics.pricing.quantity_atoms(filled_lots)?;
-                    let fee = if next.inventory == 0 { 0 } else {
-                        if contract.limits.max_price <= 0 {
-                            return Err("Unknown: partial reduction lacks an execution price bound".into());
-                        }
-                        contract.execution_fee_reserve(contract.limits.max_price, quantity, true, economics.segment_ns)?
-                    };
-                    next.collateral_fill(contract, prior, 0, Interval::from_integer(fee)
-                        .div_positive(Interval::from_integer(10_i128.pow(contract.money_decimals.into())))?)?;
+                    // A reduce-only execution cannot open a new lot. The
+                    // isolated margin pays the fee this execution charged
+                    // at its own prices (the one already in `net_cash`),
+                    // not a second reserve at the PRICE_FILTER maximum.
+                    next.collateral_fill(economics.pricing.contract, prior, 0, fee)?;
                 }
                 cash = cash.add(net_cash)?;
             }

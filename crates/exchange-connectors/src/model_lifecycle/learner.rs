@@ -4920,7 +4920,7 @@ impl ControlSolver {
                             && previous.active_continuation().matches_solve_inputs(continuation)
                             && previous.covers(now_ns)
                             && previous.active_valid_until_ns() <= evidence_until_ns
-                            && state.check_inventory_funding(m, previous, now_ns).is_ok()
+                            && state.check_inventory_funding(previous, now_ns).is_ok()
                     });
                     // A new Value release of this model at this cut when the one in force no longer applies or its
                     // renewal is due (remaining cover within the installed lead,

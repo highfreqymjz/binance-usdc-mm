@@ -75,9 +75,13 @@ pub(crate) struct PlanValue {
     pub rounding: f64,
 }
 
+/// The request reward is physical cash: it needs the staged states, not
+/// their wealth. Whether a state's wealth qualifies the read of its
+/// published moments is the read's own question (`ReleasedMoments::read_law`,
+/// per branch), asked once there.
 fn immediate_value(staged: &Staged) -> Result<Interval> {
-    if staged.states.is_empty() || staged.states.iter().any(|branch| branch.mass > 0.0 && branch.wealth.is_none()) {
-        return Err("Unknown: economic plan has no reconciled wealth state".into());
+    if staged.states.is_empty() {
+        return Err("Unknown: economic plan has no staged state".into());
     }
     staged.immediate.profit.validate()?;
     Ok(staged.immediate.profit)

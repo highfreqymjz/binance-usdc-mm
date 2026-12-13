@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 223;
+pub const STATE_VERSION: u32 = 224;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -2768,13 +2768,21 @@ impl State {
             account.depth.liability(self, signed, mark, price, now_ns).and_then(ExitLiability::total)
         };
         let held_exit = liability(position);
-        let existing_exit = liability(low.min(0))
-            .and_then(|short| liability(high.max(0)).map(|long| short.max(long)));
-        // Only the new direction expands. The other endpoint retains its
-        // actual liability, including on a crossing through flat. Until
-        // that crossing, the unchanged extreme dominates the exit cost.
+        // Per direction: the liability of each current extreme is read
+        // only where it is defined. Expanding one direction does not change
+        // the other extreme, which was funded when its order was admitted
+        // and stays under its own protection; an opposite extreme whose
+        // exit is not certifiable now (its reducing book side) is that
+        // side's Unknown and does not veto this direction. A defined
+        // opposite liability still enters the max: only one extreme is
+        // realized, and the larger one is what the account must carry.
+        let extreme_exit = [liability(low.min(0)), liability(high.max(0))];
         let can_fund = |direction: i64, lots: i64| -> bool {
-            let (Ok(held), Ok(existing)) = (&held_exit, &existing_exit) else { return false };
+            let Ok(held) = &held_exit else { return false };
+            let (same, opposite) = if direction > 0 { (&extreme_exit[1], &extreme_exit[0]) } else { (&extreme_exit[0], &extreme_exit[1]) };
+            let Ok(same) = same else { return false };
+            let existing = match opposite { Ok(opposite) => (*same).max(*opposite), Err(_) => *same };
+            let existing = &existing;
             let gross = (gross_base + lots) * lot;
             let signed = if direction > 0 { (high + lots * lot).max(0) } else { (low - lots * lot).min(0) };
             let net = signed.abs().max(low.abs()).max(high.abs());
@@ -3085,11 +3093,6 @@ impl State {
                         return Err("Unknown: Funding windows must be disjoint, ordered and within the operating horizon".into());
                     }
                     previous = Some(settlement.earliest_ns);
-                    let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, settlement.rate)?;
-                    let cash_by_state = lattice.clone().map(|lots| {
-                        cash_per_long_lot.mul(Interval::from_integer(i128::from(lots)))
-                            .map(|support| support.hull(Interval::point(settlement.cash.at(lots))))
-                    }).collect::<Result<Vec<_>>>()?;
                     let remaining = end.saturating_sub(settlement.latest_ns) as f64 / 1e9;
                     let earliest_remaining = end.saturating_sub(settlement.earliest_ns) as f64 / 1e9;
                     funding.push(InventoryFunding {
@@ -3098,7 +3101,6 @@ impl State {
                         earliest_remaining_seconds: earliest_remaining,
                         settlement_ns: settlement.latest_ns,
                         remaining_seconds: remaining,
-                        cash_by_state,
                         cash: settlement.cash.clone(),
                     });
                 }
@@ -3170,7 +3172,7 @@ impl State {
             };
             continuation.validate()?;
             self.check_official_mark_risk_units(&continuation)?;
-            self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
+            self.check_inventory_funding_at(&continuation, now_ns)?;
             return Ok((continuation, Some(solve), refresh));
         }
         // The exact flat policy has no event transitions and no
@@ -3195,7 +3197,7 @@ impl State {
             released: None, solve_bytes_per_state: None,
         };
         continuation.validate()?;
-        self.check_inventory_funding_at(model, &continuation, now_ns, lattice)?;
+        self.check_inventory_funding_at(&continuation, now_ns)?;
         Ok((continuation, None, None))
     }
 
@@ -3422,18 +3424,20 @@ impl State {
             AccountMargin::at_position(health, self.ledger.position);
         let mut worst_price = health.mark_price;
         for (id, display) in obligations.iter() {
-            let reduce_only = self.orders.get(&id).is_some_and(|order| order.reduce_only);
             let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
             let mut fee = 0;
             for open_price in display.prices.iter() {
                 worst_price = worst_price.max(open_price);
-                let mut price = open_price;
-                if reduce_only && !matches!(self.commands.get(&id).map(|intent| &intent.command.action),
-                    Some(Action::Reduce { side: 1, limit: Some(_), .. }))
-                { price = contract.limits.max_price; }
-                fee = fee.max(contract.execution_fee_reserve(price, quantity, reduce_only, now)?);
+                fee = fee.max(contract.execution_fee_reserve(open_price, quantity, false, now)?);
             }
-            margin.reserve_fee(fee)?;
+            // A reduce-only fill only retires inventory the reachable exit
+            // liability already prices with its taker fee (`ExitDepth::
+            // liability`, charged once in `check_obligations`); reserving
+            // its fee again, at the PRICE_FILTER maximum, charged the same
+            // trade twice. Its price still bounds the margin price.
+            if !self.orders.get(&id).is_some_and(|order| order.reduce_only) {
+                margin.reserve_fee(fee)?;
+            }
         }
         Ok((margin, worst_price))
     }
@@ -3833,7 +3837,7 @@ impl State {
             continuation,
         };
         self.check_control_binding(model, &snapshot)?;
-        self.check_inventory_funding(model, &snapshot, published_at_ns)?;
+        self.check_inventory_funding(&snapshot, published_at_ns)?;
         Ok(snapshot)
     }
 
@@ -3898,8 +3902,22 @@ impl State {
         Ok(())
     }
 
+    /// A gap in the history the installed market memory reads: the
+    /// aggregate trades that excite it (`Event::PublicTrade`). The depth,
+    /// Mark and book-ticker streams carry no history into the memory: each
+    /// consumer checks its own stream's current gap-free run
+    /// (`has_current_depth_coverage`, `current_official_mark`,
+    /// `current_book_ticker`), so a gap there degrades only what reads it
+    /// and never retires the model epoch.
     fn has_model_input_gap(&self) -> bool {
-        self.public_sources.values().any(crate::input::PublicCursor::identified_gap)
+        self.public_sources.get(crate::input::PublicStream::AggregateTrade.source())
+            .is_some_and(crate::input::PublicCursor::identified_gap)
+    }
+
+    /// A gap in the depth stream the market covariates read now.
+    fn has_depth_gap(&self) -> bool {
+        self.public_sources.get(crate::input::PublicStream::DepthDelta.source())
+            .is_some_and(crate::input::PublicCursor::identified_gap)
     }
 
     /// Official eligibility and execution safety for a quote, rechecked at
@@ -3914,7 +3932,7 @@ impl State {
         }
         if self.has_model_input_gap()
         {
-            return Err("ModelUnavailable: public observation history gap".into());
+            return Err("ModelUnavailable: public trade history gap".into());
         }
         Ok(())
     }
@@ -3940,7 +3958,7 @@ impl State {
         let inputs = MarketInputs {
             own_displayed: self.own_displayed_index()?.totals.clone(),
             book: self.book.clone(),
-            gap: self.has_model_input_gap(),
+            gap: self.has_model_input_gap() || self.has_depth_gap(),
             model,
         };
         let market = self.market.as_ref().ok_or("market state missing")?;
@@ -3953,7 +3971,7 @@ impl State {
         if inputs.book.invalid.is_some() {
             market.degrade("canonical book invalid");
         } else if inputs.gap {
-            market.degrade("identified public history gap");
+            market.degrade("identified public trade history or depth gap");
         } else {
             market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed)?;
         }
@@ -4304,7 +4322,6 @@ impl State {
                 .and_then(|(health, _, _)| health.isolated_account)
                 .map(|cut| cut.margin_basis(contract, self.ledger.position)).transpose()?,
             official_mark: mark,
-            mark_domain_ticks: self.valuation_mark_ticks(model)?,
             inventory_lots,
             touch,
             economic_bbo,
@@ -4764,9 +4781,20 @@ impl State {
     /// - inventory and account: all current execution obligations fit.
     ///   Additional capacity only affects which candidates can be priced.
     /// - model and market law: checked by the callers' model identity.
+    /// An installed release applies while its Funding calendar is current
+    /// and the account carries confirmed, lattice-aligned obligations. It
+    /// is not retired because the current portfolio or the funded domain
+    /// left its lattice: each decision checks its baseline and every
+    /// candidate's reachable inventory against the released lattice
+    /// (`check_reachable`), so the release stays installed and serves again
+    /// as soon as the portfolio is back inside, while a successor for the
+    /// wider domain is built.
     pub fn check_control_applicability(&self, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
         self.check_inventory_funding_current(control, now_ns)?;
-        self.check_continuation_obligations(control.active_continuation(), now_ns)
+        let account = self.control_account_cut(now_ns)?;
+        self.check_account_lattice(&account)?;
+        account.margin().ok_or("Unknown: continuation requires a reconciled private account")?;
+        Ok(())
     }
 
     /// Current obligations have to fit before serving a release. Potential
@@ -4813,10 +4841,8 @@ impl State {
 
     /// Tie the next published settlement to the current official forecast.
     /// The schedule encloses the cash over the whole certified mark domain.
-    pub fn check_inventory_funding(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
-        self.check_inventory_funding_at(
-            model, control.active_continuation(), now_ns, control.active_continuation().inventory_boundary.lots(),
-        )
+    pub fn check_inventory_funding(&self, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        self.check_inventory_funding_at(control.active_continuation(), now_ns)
     }
 
     fn check_inventory_funding_current(
@@ -5066,74 +5092,12 @@ impl State {
         })
     }
 
-    fn inventory_funding_cash_per_long_lot(
-        &self, model: &Model, rate: crate::control::interval::Interval,
-    ) -> Result<crate::control::interval::Interval> {
-        rate.validate()?;
-        self.official_mark_support_money_per_lot(model)?.mul(rate)?.scale(-1.0)
-    }
-
-    /// The Official Mark domain, in money per lot, that valuations price:
-    /// the current Official Mark within the authorized operating stress move
-    /// (the price shock the risk checks already assume), inside the model's
-    /// market support. Without an authorized stress scenario it is the whole
-    /// support. A valuation applies while the current Official Mark lies in
-    /// the domain it priced (`check_mark_valuation_domain`).
-    pub fn official_mark_support_money_per_lot(
-        &self, model: &Model,
-    ) -> Result<crate::control::interval::Interval> {
-        use crate::control::interval::Interval;
-
-        let contract = &self.config.contract;
-        let units = contract.units();
-        let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
-            .ok_or("Official Mark money scale overflow")?;
-        let minimum_mark = i128::from(model.support.minimum_mark_ticks) * i128::from(units.tick);
-        // Market support uses floored ticks. Valuation uses every exact
-        // Official Mark in those ticks: the closure of the last tick.
-        let maximum_mark = (i128::from(model.support.maximum_mark_ticks) + 1) * i128::from(units.tick);
-        let mark = Interval::from_integer(minimum_mark).hull(Interval::from_integer(maximum_mark));
-        let money = Interval::from_integer(contract.notional(1, units.lot)?)
-            .div_positive(Interval::from_integer(money_scale))?;
-        mark.mul(money)
-    }
-
-    /// The Official Mark ticks valuations price: the current Official Mark
-    /// within the authorized operating stress move, inside the model's market
-    /// support (the same domain as `official_mark_support_money_per_lot`).
-    pub fn valuation_mark_ticks(&self, model: &Model) -> Result<crate::control::interval::Interval> {
-        model.support.mark_ticks_interval()
-    }
-
-    /// The current Official Mark lies in a priced valuation domain.
-    pub fn check_mark_valuation_domain(&self, priced: crate::control::interval::Interval) -> Result<()> {
-        use crate::control::interval::Interval;
-        let contract = &self.config.contract;
-        let units = contract.units();
-        let money_scale = 10_i128.checked_pow(u32::from(contract.money_decimals))
-            .ok_or("Official Mark money scale overflow")?;
-        // The exact Official Mark in price atoms.
-        let exact = self.official_mark.as_ref()
-            .ok_or("Unknown: valuation needs a current Official Mark")?.exact_atoms()?;
-        let mark = Interval::from_integer(exact).div_positive(Interval::from_integer(
-            10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE))))?;
-        let current = mark.mul(Interval::from_integer(contract.notional(1, units.lot)?)
-            .div_positive(Interval::from_integer(money_scale))?)?;
-        if current.lower < priced.lower || current.upper > priced.upper {
-            return Err("Unknown: the current Official Mark left the priced valuation domain".into());
-        }
-        Ok(())
-    }
 
     fn check_inventory_funding_at(
         &self,
-        model: &Model,
         continuation: &crate::control::snapshot::LocalContinuation,
         now_ns: u64,
-        inventory: impl IntoIterator<Item = i64>,
     ) -> Result<()> {
-        use crate::control::interval::Interval;
-
         let boundary = &continuation.inventory_boundary;
         if matches!(&continuation.approximation, crate::control::snapshot::ContinuationApproximation::ExactSettledFlat) {
             if !boundary.funding.is_empty() {
@@ -5149,31 +5113,16 @@ impl State {
             if next.is_some() { return Err("Unknown: published Funding precedes the official next settlement".into()); }
             return Ok(());
         }
-        let cash = next.filter(|cash| cash.settlement_ms == forecast.next_funding_ms
+        // The published node is the official next settlement. Its cash is
+        // the signed evidence's per-lot function (`SettlementCash::at`),
+        // checked against that evidence when the snapshot is validated, and
+        // the release prices it at each state's own Official Mark
+        // (`physical_funding_successor`): no PRICE_FILTER bound stands in
+        // for the future Mark, and no inventory coverage is required.
+        next.filter(|cash| cash.settlement_ms == forecast.next_funding_ms
             && cash.earliest_ns > now_ns && cash.earliest_ns <= earliest_ns
             && cash.settlement_ns >= latest_ns)
             .ok_or("Unknown: inventory continuation lacks the next Funding boundary")?;
-        let cash_per_long_lot = self.inventory_funding_cash_per_long_lot(model, forecast.rate_interval()?)?;
-        let scope = continuation.funding_evidence.as_ref()
-            .ok_or("Unknown: inventory continuation lacks signed Funding evidence")?;
-        for (settlement, cash) in scope.settlements.iter().zip(&boundary.funding) {
-            let signed_cash_per_lot = self.inventory_funding_cash_per_long_lot(model, settlement.rate)?;
-            for (lots, published) in boundary.lots().zip(&cash.cash_by_state) {
-                let support = signed_cash_per_lot.mul(Interval::from_integer(i128::from(lots)))?;
-                if *published != support.hull(Interval::point(settlement.cash.at(lots))) {
-                    return Err("Unknown: Funding cash differs from its signed rate and inventory support".into());
-                }
-            }
-        }
-        for lots in inventory {
-            let index = i128::from(lots) - i128::from(*boundary.inventory_lattice.start());
-            let bound = usize::try_from(index).ok().and_then(|i| cash.cash_by_state.get(i))
-                .ok_or("Unknown: no Funding cash bound for the inventory coordinate")?;
-            let expected = cash_per_long_lot.mul(Interval::from_integer(i128::from(lots)))?;
-            if bound.lower > expected.lower || bound.upper < expected.upper {
-                return Err("Unknown: inventory Funding cash does not enclose current rate and mark support".into());
-            }
-        }
         Ok(())
     }
 
@@ -5289,7 +5238,14 @@ impl State {
         // and the record's own economic and working cuts stand for that cut.
         // Every account, risk and legality check below uses the current state.
         let evaluated_ns = record.decision.now_ns;
-        let deferred = evaluated_ns < now_ns;
+        // The same cut: evaluated on this very state at this very time, so
+        // every input it read is the one this state gives. Otherwise the
+        // record binds its own earlier cut by the rule above, whether time
+        // or only unrelated WAL records came between (one rule for both: a
+        // record evaluated at the present time is not held to a stricter
+        // identity than one evaluated earlier).
+        let same_cut = evaluated_ns == now_ns && record.sequence == self.sequence;
+        let deferred = !same_cut;
         // Its cut's market applicability is its review (`review_ns`, the
         // per-source validity of the facts it read), checked below.
         if deferred && record.sequence > self.sequence {
@@ -5308,9 +5264,7 @@ impl State {
                 )
             }).transpose()?
         };
-        let unbound = if !deferred && record.sequence != self.sequence {
-            Some("sequence")
-        } else if evaluated_ns > now_ns {
+        let unbound = if evaluated_ns > now_ns {
             Some("evaluation time")
         } else if record.decision.model_sha256 != model.sha256()? {
             Some("model")
@@ -5373,12 +5327,18 @@ impl State {
                     return Err("decision certificate does not describe its plan".into());
                 }
                 {
-                    let inputs = self.control_inputs(now_ns)?;
-                    if record.review_ns > Self::economic_review_deadline(control, &model, inputs.funding_review_limit_ns) {
-                        return Err("economic decision exceeds its review deadline".into());
-                    }
-                    if record.decision.selected_plan(&inputs)? != record.plan {
-                        return Err("economic plan does not match the committed desired state".into());
+                    // On the same cut the decision derived its review
+                    // deadline and plan from exactly these inputs
+                    // (`decide`): they are not recomputed. A later cut
+                    // derives them again from the current state.
+                    if deferred {
+                        let inputs = self.control_inputs(now_ns)?;
+                        if record.review_ns > Self::economic_review_deadline(control, &model, inputs.funding_review_limit_ns) {
+                            return Err("economic decision exceeds its review deadline".into());
+                        }
+                        if record.decision.selected_plan(&inputs)? != record.plan {
+                            return Err("economic plan does not match the committed desired state".into());
+                        }
                     }
                     let risk_increasing = record.plan.commands.iter().any(|command| {
                         matches!(command.action, Action::Post { .. } | Action::Amend { .. })
@@ -7413,7 +7373,7 @@ impl State {
         {
             self.apply_inner(&Event::ModelUnavailable {
                 reason:
-                    "identified public history gap; the market memory is re-formed on recovery"
+                    "identified public trade history gap; the market memory is re-formed on recovery"
                         .into(),
                 now_ns: frame.receive_ns,
             })?;
@@ -7782,9 +7742,13 @@ impl State {
                 self.clock(self.clock_ns.max(*receive_ns))?;
             }
             Event::ModelFault { reason } => {
+                // The fault is the model's: `check_model_available` refuses
+                // every economic decision until the epoch is retired and a
+                // model is formed again. It is no account or protection
+                // fact, so it latches no halt: protection, reductions and
+                // the deadman stay on their own evidence.
                 self.model_fault = Some(reason.clone());
                 self.last_decision = None;
-                self.halted.insert("model_observation_unsupported".into());
                 self.safety.health = None;
             }
             Event::MarketRecovered { now_ns } => {
@@ -8227,11 +8191,8 @@ impl State {
             Event::InstallControl { snapshot, now_ns, cuts_verified } => {
                 self.clock(*now_ns)?;
                 self.check_control_contract(snapshot)?;
-                self.check_inventory_funding(
-                    self.model.as_deref().ok_or("control snapshot without an installed model")?,
-                    snapshot,
-                    *now_ns,
-                )?;
+                self.model.as_deref().ok_or("control snapshot without an installed model")?;
+                self.check_inventory_funding(snapshot, *now_ns)?;
                 self.check_control_publication_order(snapshot, *now_ns)?;
                 if let Some(installed) = &self.control {
                     let publication_time = snapshot.active_published_at_ns();
@@ -8269,7 +8230,7 @@ impl State {
                 let previous = self.model.as_ref().ok_or("model switch lacks an installed model")?;
                 if let Some(snapshot) = snapshot {
                     self.check_control_binding(model, snapshot)?;
-                    self.check_inventory_funding(model, snapshot, *now_ns)?;
+                    self.check_inventory_funding(snapshot, *now_ns)?;
                     self.check_control_publication_order(snapshot, *now_ns)?;
                 }
                 let previous_law = &previous.market;
