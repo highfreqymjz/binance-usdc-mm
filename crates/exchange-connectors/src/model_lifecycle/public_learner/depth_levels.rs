@@ -98,10 +98,39 @@ impl DepthLevels {
         let channels = parameters.channels.len();
         // Candidates: every count covered so far; one a record does not
         // cover leaves.
+        // A count is a covariate only if the Core book supplies it at every
+        // record: one a record does not cover leaves for good (it would
+        // degrade the Trader's market memory, `MarketState::observe_book`),
+        // even the count in force. A wider book after the next snapshot
+        // does not bring it back.
         let covered = imbalances.len();
-        let before = self.candidates.len();
-        self.candidates.retain(|&levels, _| levels <= covered || levels == self.in_force);
-        self.uncovered = self.uncovered.saturating_add((before - self.candidates.len()) as u64);
+        let uncovered: Vec<usize> = self.candidates.keys().copied().filter(|&levels| levels > covered)
+            .chain((self.in_force > covered && !self.candidates.contains_key(&self.in_force)).then_some(self.in_force))
+            .collect();
+        for levels in &uncovered {
+            self.candidates.remove(levels);
+            self.gains.remove(levels);
+            if !self.dropped.contains(levels) {
+                self.dropped.push(*levels);
+            }
+        }
+        self.uncovered = self.uncovered.saturating_add(uncovered.len() as u64);
+        // The count in force left: the covered count with the largest
+        // accumulated gain over it comes in force, else the largest covered
+        // count still a candidate, else one level (always covered when any
+        // level is). The evidence starts over, as at any change.
+        if covered > 0 && self.in_force > covered {
+            let next = self.gains.iter().filter(|(levels, _)| **levels <= covered)
+                .max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(levels, _)| *levels)
+                .or_else(|| self.candidates.keys().rev().copied().find(|&levels| levels <= covered))
+                .unwrap_or(1);
+            self.in_force = next;
+            self.gains.clear();
+            self.changes = self.changes.saturating_add(1);
+            self.changed_ns = Some(receive_ns);
+            self.previous = Some((time, imbalances.to_vec()));
+            return Ok(Some(next));
+        }
         for levels in 1..=covered {
             if self.dropped.contains(&levels) || self.candidates.contains_key(&levels) {
                 continue;
