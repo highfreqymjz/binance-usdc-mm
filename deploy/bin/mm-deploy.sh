@@ -102,6 +102,17 @@ if type(head) is not int or head <= 0 or report.get("torn_tail") or not retained
 print(head, report["head_sha256"])'
 }
 
+handback_exposure() {
+  as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
+      --environment live --symbol "$(as_mm printenv SYMBOL)" \
+      wal-exposure --wal "$1" | python3 -I -c '
+import json, sys
+e = json.load(sys.stdin)
+print(e, file=sys.stderr)
+sys.exit(0 if e["position_confirmed"] is True and e["position"] == 0
+         and e["live_orders"] == 0 and e["pending_commands"] == 0 else 1)'
+}
+
 handback_fail() {
   echo "$1: handback incomplete; run start again to resume" >&2
   exit 3
@@ -202,6 +213,13 @@ handback() {
   # failed attempt restarts the watchdog, which may append to it before
   # the resume, so a head kept in the marker could be stale.
   identity=$(handback_verify "$dir/emergency/core.wal") || handback_fail "the emergency ledger does not verify"
+  # The Trader holds no lease while it reads its WAL and restores its
+  # statistics, and the watchdog only starts once it does: whatever the
+  # emergency ledger still holds would be unprotected for that time. The
+  # watchdog's authorized exit (cancel, reduce-only) is finished first; until
+  # then it keeps protecting and the start is refused.
+  handback_exposure "$dir/emergency/core.wal" ||
+    handback_fail "the watchdog ledger still holds inventory, live orders or unresolved commands; it keeps protecting until they are closed"
   head=${identity%% *}
   if [[ ! -f $marker || -e $archive/emergency ]]; then
     install -d -o mm -g mm -m 0750 "$dir/archive"
