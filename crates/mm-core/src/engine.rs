@@ -3257,7 +3257,7 @@ impl State {
             }
         };
         let law_started = std::time::Instant::now();
-        let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, None, work)
+        let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, Some(&self.condition_cache), work)
             .map_err(|reason| format!("{reason} (stage event law after {} ns)", law_started.elapsed().as_nanos()))?;
         let law_ns = u64::try_from(law_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let events = law.as_law();
