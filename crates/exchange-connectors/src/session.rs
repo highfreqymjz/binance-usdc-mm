@@ -185,9 +185,21 @@ fn causal_gap(after: &mm_core::engine::State) -> Option<String> {
         .map(|(source, cursor)| format!("{source}: {:?}", cursor.gap))
 }
 impl<'a> LearningReceipt<'a> {
+    /// A frame the public Learner reads. Not the own-order streams nor the
+    /// transport heartbeats, and not a frame of authority metadata alone:
+    /// the light account refresh commits a frame with no fact at all
+    /// (`auto_recovery`, every few seconds within the account health TTL)
+    /// and the exchangeInfo refresh one with only its `AuthorityObservation`.
+    /// Neither observes the public market nor interrupts its streams, which
+    /// keep their own gap identities (`PublicCursor`); read as a
+    /// "metadata" exclusion, each ended the public conditioning run and
+    /// discarded the open trade nodes (Tokyo 12-13: Official-Mark
+    /// `uncovered_updates` 252 of 562 at 1 s marks).
     pub(crate) fn observes_history_frame(frame: &Frame) -> bool {
         !frame.source.starts_with("private/")
             && !matches!(frame.source.as_str(), "public/transport" | "public/transport/depth")
+            && !(!frame.source.starts_with("public/")
+                && frame.facts.iter().all(|fact| matches!(fact, mm_core::input::Fact::AuthorityObservation(_))))
     }
 
     /// Reconstruct a Learner observation from one committed EvidenceApplied record.
@@ -2124,5 +2136,37 @@ impl Clone for DecisionWorkerSlot {
 impl std::fmt::Debug for DecisionWorkerSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DecisionWorkerSlot")
+    }
+}
+
+#[cfg(test)]
+mod learning_receipt_tests {
+    use super::LearningReceipt;
+    use mm_core::input::Frame;
+
+    fn frame(source: &str, facts: Vec<mm_core::input::Fact>) -> Frame {
+        Frame {
+            run_id: "rig".into(),
+            identity: mm_core::joint::controller::Identity {
+                venue: "binance".into(), account: "rig".into(), instrument: "SOLUSDC".into(),
+                settlement_currency: "USDC".into(), rules_version: 1, model_version: 1, mandate_version: 1,
+            },
+            source: source.into(), epoch: 1, sequence: 1, receive_ns: 1, wall_time_ns: 0,
+            exchange_time_ns: None, evidence_hash: "0".repeat(64), facts,
+        }
+    }
+
+    /// The light account refresh's empty frame is no public observation:
+    /// read as one, every refresh ended the public conditioning run.
+    #[test]
+    fn authority_metadata_frames_are_not_public_observations() {
+        assert!(!LearningReceipt::observes_history_frame(&frame("recovery/account_refresh", Vec::new())));
+        assert!(!LearningReceipt::observes_history_frame(&frame("private/ACCOUNT_UPDATE", Vec::new())));
+        assert!(!LearningReceipt::observes_history_frame(&frame("public/transport", Vec::new())));
+        // A public source is read whatever it carries: its own gates decide.
+        assert!(LearningReceipt::observes_history_frame(&frame("public/depth", Vec::new())));
+        // Recovery history carrying market facts is still read.
+        let history = frame("recovery/history", vec![mm_core::input::Fact::BookInvalid(Default::default())]);
+        assert!(LearningReceipt::observes_history_frame(&history));
     }
 }
