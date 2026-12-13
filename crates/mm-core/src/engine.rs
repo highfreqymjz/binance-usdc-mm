@@ -11245,7 +11245,14 @@ impl Engine {
         // A non-finite number would be journaled as `null` and leave a
         // durable record that recovery and the Watchdog cannot read: the
         // event is refused here, before any state changes, naming the field.
-        crate::finite::check(&event)?;
+        // An event that came with encoded values (`apply_embedding`: model,
+        // control, decision, service response) carries them through
+        // `Encoded::of`, its only constructor, which already checked them off
+        // the event thread; its other fields are integers, flags and text.
+        // Walking a 2 MB model again here would only repeat that check.
+        if values.is_empty() {
+            crate::finite::check(&event)?;
+        }
         match &mut event {
             Event::InstallModel { cuts_verified, .. }
             | Event::InstallControl { cuts_verified, .. }
