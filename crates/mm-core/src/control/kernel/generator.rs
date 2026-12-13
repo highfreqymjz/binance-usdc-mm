@@ -1429,10 +1429,11 @@ pub(crate) fn build_reward_rows(
     economics: &RowEconomics<'_>,
     horizon_ns: u64,
     disposal_horizon_ns: Option<u64>,
+    first: &[ModelState],
     boundary_width: BoundaryWidth<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
-    build_rows_inner(representatives, law, policy, economics, None, Some((horizon_ns, disposal_horizon_ns, boundary_width)), work)
+    build_rows_inner(representatives, law, policy, economics, None, Some((horizon_ns, disposal_horizon_ns, first, boundary_width)), work)
 }
 
 /// The remaining cash width ΔV of an unbuilt state's own first-exit
@@ -1446,13 +1447,14 @@ fn build_rows_inner(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
-    reward: Option<(u64, Option<u64>, BoundaryWidth<'_>)>,
+    reward: Option<(u64, Option<u64>, &[ModelState], BoundaryWidth<'_>)>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
     let retain_rewards = reward.is_some();
-    let horizon = reward.as_ref().map_or(0, |(ns, _, _)| *ns) as f64 / 1e9;
-    let disposal_horizon = reward.as_ref().and_then(|(_, ns, _)| *ns).map(|ns| ns as f64 / 1e9);
-    let mut boundary_width = reward.map(|(_, _, width)| width);
+    let horizon = reward.as_ref().map_or(0, |(ns, _, _, _)| *ns) as f64 / 1e9;
+    let disposal_horizon = reward.as_ref().and_then(|(_, ns, _, _)| *ns).map(|ns| ns as f64 / 1e9);
+    let first: &[ModelState] = reward.as_ref().map_or(&[], |(_, _, first, _)| *first);
+    let mut boundary_width = reward.map(|(_, _, _, width)| width);
     if representatives.nodes.iter().all(|node| node.exposure == 0.0) {
         return Err("generator build needs conditional exposure points".into());
     }
@@ -1466,11 +1468,16 @@ fn build_rows_inner(
     reserve_solver_items::<usize>(work, seeds)?;
     reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, seeds)?;
     let mut order: Vec<_> = (0..seeds).collect();
-    // Work on the largest declared exposure first. Preserve stable row
-    // indices for incoming edges, Funding successors and publication.
+    // The baseline's own states first (a release without the baseline
+    // values nothing), then every other declared exposure point (the legal
+    // candidates' supports) by weight, all before any frontier row.
+    // Preserve stable row indices for incoming edges, Funding successors
+    // and publication.
     if counting.is_none() {
+        let is_first = |index: usize| first.contains(&representatives.nodes[index].state);
         order.sort_unstable_by(|&a, &b| {
-            representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure)
+            is_first(b).cmp(&is_first(a))
+                .then_with(|| representatives.nodes[b].exposure.total_cmp(&representatives.nodes[a].exposure))
                 .then_with(|| a.cmp(&b))
         });
     }
@@ -2236,7 +2243,7 @@ pub(crate) mod tests {
         let mut work = usize::MAX;
         let mut states = Representatives::default();
         let start = states.add_exposure(point, 1.0, &mut work).unwrap();
-        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &mut |_: &ModelState, _: &mut dyn SolverWork| Ok(f64::INFINITY), &mut work).unwrap();
+        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &[], &mut |_: &ModelState, _: &mut dyn SolverWork| Ok(f64::INFINITY), &mut work).unwrap();
         let mut terminal = Vec::new();
         let mut support = Vec::new();
         for node in &states.nodes {

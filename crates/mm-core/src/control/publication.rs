@@ -1280,7 +1280,7 @@ fn moment_disposal(
             }
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, segment_policy, economics, at_ns - piece_start, None,
+            &mut physical, inputs.law, segment_policy, economics, at_ns - piece_start, None, &[],
             &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
@@ -1323,7 +1323,7 @@ fn moment_disposal(
         physical = next;
     }
     let rows = super::kernel::generator::build_reward_rows(
-        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, None,
+        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, None, &[],
         &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
     )?;
     let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
@@ -1487,7 +1487,7 @@ fn band_rows(
         let mut rows = policies.iter()
             .map(|policy| super::kernel::generator::build_reward_rows(
                 representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
-                Some(inputs.cutoff_ns - inputs.now_ns),
+                Some(inputs.cutoff_ns - inputs.now_ns), inputs.baseline,
                 &mut boundary_width(inputs, disposal_duration(inputs.now_ns, inputs.cutoff_ns)?), work,
             ))
             .collect::<Result<Vec<_>>>()?;
@@ -2070,6 +2070,20 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     }
     best.ok_or_else(|| refusal.unwrap_or_else(||
         "Unknown: release lacks a certified baseline at its start".into()))
+}
+
+/// What a published value covers at its start, over the exposure it was
+/// built for: whether every baseline state is valued, and how many of the
+/// legal candidates have their whole staged support valued (a candidate
+/// is estimable only on its joint support, never on state mass alone).
+pub(crate) fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>) -> (bool, usize) {
+    let Some(piece) = value.pieces.last() else { return (false, 0) };
+    let Some(node) = piece.values.nodes.last() else { return (false, 0) };
+    let available = |row| piece.values.available.get(row) == Some(&true)
+        && node.values.get(row).is_some_and(|v: &f64| v.is_finite());
+    let covered = |states: &[ModelState]| !states.is_empty() && states.iter().all(|state|
+        value.representatives.index(state).is_some_and(available));
+    (covered(inputs.baseline), inputs.candidates.iter().filter(|states| covered(states)).count())
 }
 
 fn exposure_resolution(value: &PublishedValue, inputs: &ReleaseInputs<'_>) -> (f64, f64, bool) {

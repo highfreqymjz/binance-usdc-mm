@@ -212,6 +212,17 @@ pub struct ReleaseMetrics {
     pub table_bytes: u64,
     pub currently_covered_states: usize,
     pub level_law_atoms: usize,
+    /// Coverage over the joint support of the plans the release serves:
+    /// whether the baseline is valued, and how many of the legal
+    /// candidates (`candidates_total`) are valued on their whole staged
+    /// support. Whether a valued candidate then shows a positive
+    /// advantage, an unresolved sign or none is the decision's
+    /// (`Selection::numerical_unresolved`, `no_positive_edge`).
+    pub baseline_valued: bool,
+    pub candidates_valued: usize,
+    pub candidates_total: usize,
+    /// False when the exposure enumeration ended before every legal plan.
+    pub exposure_complete: bool,
 }
 
 #[derive(Clone)]
@@ -227,6 +238,10 @@ pub struct ReleaseSolve {
     pub(crate) representation_bytes: u64,
     pub(crate) table_bytes: u64,
     pub(crate) currently_covered_states: usize,
+    pub(crate) baseline_valued: bool,
+    pub(crate) candidates_valued: usize,
+    pub(crate) candidates_total: usize,
+    pub(crate) exposure_complete: bool,
 }
 
 impl ReleaseSolve {
@@ -238,6 +253,10 @@ impl ReleaseSolve {
             representation_bytes: self.representation_bytes,
             table_bytes: self.table_bytes,
             currently_covered_states: self.currently_covered_states,
+            baseline_valued: self.baseline_valued,
+            candidates_valued: self.candidates_valued,
+            candidates_total: self.candidates_total,
+            exposure_complete: self.exposure_complete,
             level_law_atoms: self.level_law_atoms,
         }
     }
@@ -3254,6 +3273,9 @@ impl State {
             reference: self.previous_reference(model, tick, partition)?,
         };
         let published = publication::build(&inputs, work)?;
+        let (baseline_valued, candidates_valued) = publication::candidate_coverage(&published, &inputs);
+        let candidates_total = exposure.candidates.len();
+        let exposure_complete = exposure.ended.is_none();
         let table = published.table(tick, partition, law.phases.clone())?;
         let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
@@ -3269,6 +3291,7 @@ impl State {
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
+            baseline_valued, candidates_valued, candidates_total, exposure_complete,
         }, refresh))
     }
 
